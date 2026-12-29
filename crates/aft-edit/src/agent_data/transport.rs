@@ -70,6 +70,15 @@ impl ModuleTransport {
     }
 
     fn request(&self, body: Vec<u8>, timeout: Duration) -> Result<Value, DoorError> {
+        self.request_sync(body, timeout, false)
+    }
+
+    fn request_sync(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+        permission_read: bool,
+    ) -> Result<Value, DoorError> {
         let this = self.clone();
         // SDK consumers run an async receive loop. A dedicated thread avoids
         // entering a second Tokio runtime on an async caller's executor thread.
@@ -78,7 +87,15 @@ impl ModuleTransport {
                 .enable_all()
                 .build()
                 .map_err(|error| DoorError::unavailable(error.to_string()))?;
-            runtime.block_on(this.request_async(body, timeout))
+            runtime.block_on(async {
+                if permission_read {
+                    tokio::time::timeout(timeout, this.request_inner(body, timeout))
+                        .await
+                        .map_err(|error| DoorError::unavailable(error.to_string()))?
+                } else {
+                    this.request_async(body, timeout).await
+                }
+            })
         })
         .join()
         .map_err(|_| DoorError::unavailable("module transport thread panicked"))?
@@ -90,6 +107,10 @@ impl ModuleTransport {
                 "AFT module launch identity is unavailable",
             ));
         }
+        self.request_inner(body, timeout).await
+    }
+
+    async fn request_inner(self, body: Vec<u8>, timeout: Duration) -> Result<Value, DoorError> {
         let consumer = aft_base::registration::connect_consumer(
             "agent_data",
             &self.connection_file,
@@ -174,6 +195,29 @@ impl EntorhinalRegistry {
             connection_file,
             BindIdentity::new("aft", "aft-history-project-registry"),
         ))
+    }
+
+    pub(super) fn for_permissions(connection_file: PathBuf) -> Self {
+        Self(ModuleTransport::entorhinal(
+            connection_file,
+            BindIdentity::new("aft", "aft-permission-project-registry"),
+        ))
+    }
+
+    pub(super) fn resolve_for_permissions(&self, path: &Path) -> Result<ResolveReply, String> {
+        Self::decode(self.permission_read(resolve_request(path)?)?)
+    }
+
+    pub(super) fn enumerate_for_permissions<R: DeserializeOwned>(&self) -> Result<R, String> {
+        Self::decode(self.permission_read(enumerate_request())?)
+    }
+
+    // These two project reads are open to ordinary daemon consumers, including doctor.
+    fn permission_read<P: serde::Serialize>(&self, request: Request<P>) -> Result<Value, String> {
+        let body = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+        self.0
+            .request_sync(body, Duration::from_secs(2), true)
+            .map_err(|error| error.code)
     }
 
     #[doc(hidden)]

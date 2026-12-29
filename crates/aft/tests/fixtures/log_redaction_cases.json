@@ -2,6 +2,14 @@
   "_comment": "Shared by the Rust log redactor (crates/aft/src/log_redact.rs) and the CLI issue sanitizer (packages/aft-cli/src/lib/sanitize.ts). masked/untouched apply to general log text. command_masked/command_untouched apply only to shell command text; command_logs verify spawn-log metadata stays readable. Masked inputs must match their expected output exactly, and untouched inputs must remain byte-for-byte unchanged.",
   "masked": [
     {
+      "input": "pass=22895 fail=0 PW=12345678",
+      "expected": "pass=<REDACTED_SECRET> fail=0 PW=<REDACTED_SECRET>"
+    },
+    {
+      "input": "ssh://git@github.com/org/repo",
+      "expected": "ssh://***@github.com/org/repo"
+    },
+    {
       "input": "NameError: name 'cfat_synthetic_example_only' is not defined",
       "expected": "NameError: name '<REDACTED_SECRET>' is not defined"
     },
@@ -34,6 +42,10 @@
       "expected": "GH_TOKEN <REDACTED_SECRET> set"
     },
     {
+      "input": "fetch https://alice:pa'ss@git.example.com/repo",
+      "expected": "fetch https://***@git.example.com/repo"
+    },
+    {
       "input": "fetch https://alice:hunter2@git.example.com/org/repo.git",
       "expected": "fetch https://***@git.example.com/org/repo.git"
     },
@@ -54,7 +66,7 @@
       "expected": "GET https://maps.example.com/api?api_key=<REDACTED_SECRET>"
     },
     {
-      "input": "GET https://maps.example.com/api?key=AIz\u0061SyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUv&q=x",
+      "input": "GET https://maps.example.com/api?key=AIzaSyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUv&q=x",
       "expected": "GET https://maps.example.com/api?key=<REDACTED_SECRET>&q=x"
     },
     {
@@ -76,6 +88,16 @@
     {
       "input": "bash spawned task=bgb_test cmd=PW=hunter2 curl http://127.0.0.1:4599/api/status",
       "expected": "bash spawned task=bgb_test cmd=PW=<REDACTED_SECRET> curl http://127.0.0.1:4599/api/status"
+    }
+  ],
+  "output": [
+    {
+      "input": "pass=22895 fail=0 PW='12345678'",
+      "expected": "pass=22895 fail=0 PW='12345678'"
+    },
+    {
+      "input": "ssh://git@github.com/org/repo ssh://ghp_XXXXXXXXXXXXXXXXXXXX@host/repo https://user:synthetic@host",
+      "expected": "ssh://git@github.com/org/repo ssh://<REDACTED_SECRET>@host/repo https://***@host"
     }
   ],
   "command_masked": [
@@ -125,6 +147,9 @@
     "X=Ab3dEfGhIjKlMnO"
   ],
   "untouched": [
+    "https://docs.rs\",\"author\":\"x@y",
+    "['https://example.com:443','me@host']",
+    "https://docs.rs'x@y https://docs.rs<x@y https://docs.rs>x@y https://docs.rs|x@y https://docs.rs\\x@y",
     "Documentation: cfat_ cfut_ cfk_ cfoat_ cfk_short",
     "read crates/aft/src/commands/bash.rs:120",
     "log at /tmp/aft/logs/aft-4242.log rotated",

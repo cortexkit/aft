@@ -4,7 +4,7 @@ pub(crate) mod capture;
 use crate::bash_background::persistence::BgMode;
 use crate::bash_background::registry::{BgTaskSnapshot, ExtendHardKillError};
 use crate::context::AppContext;
-use crate::protocol::{RawRequest, Response};
+use crate::protocol::{BgTaskStatus, RawRequest, Response};
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::json;
@@ -95,6 +95,21 @@ pub fn handle_with_task_scopes(
     ctx: &AppContext,
     observation_only: bool,
     scopes: &[Option<&subc_protocol::scope::ScopeStamp>],
+) -> Response {
+    handle_projected(req, ctx, observation_only, scopes, false)
+}
+
+/// Internal byte transport for the app's shell pane, not an agent reply.
+pub fn handle_shell_pane_output(req: &RawRequest, ctx: &AppContext) -> Response {
+    handle_projected(req, ctx, true, &[None], true)
+}
+
+fn handle_projected(
+    req: &RawRequest,
+    ctx: &AppContext,
+    observation_only: bool,
+    scopes: &[Option<&subc_protocol::scope::ScopeStamp>],
+    shell_pane: bool,
 ) -> Response {
     let raw_params = req
         .params
@@ -293,6 +308,18 @@ pub fn handle_with_task_scopes(
             // is added only while the task is not terminal; a terminal task's
             // reply is returned without it.
             let in_flight = !snapshot.info.status.is_terminal();
+            let running_raw = if snapshot.info.mode == BgMode::Pipes
+                && snapshot.info.status == BgTaskStatus::Running
+                && output_mode.as_deref() == Some("raw")
+                && output_offset.is_none()
+                && stderr_offset.is_none()
+                && !(inputs_captured == Some(false)
+                    && matches!(snapshot.phase, None | Some("submitting")))
+            {
+                Some(std::mem::take(&mut snapshot.output_preview))
+            } else {
+                None
+            };
             // A byte-paged read returns only its page below. Rendering the PTY
             // screen would replay the whole PTY log on every page, so the
             // screen is skipped; unless raw-only output was asked for, a note
@@ -355,6 +382,9 @@ pub fn handle_with_task_scopes(
                     STATUS_PAGE_TEXT_BYTES
                 };
                 let mut data = json!(snapshot);
+                if let Some(preview) = running_raw {
+                    data["running_output_preview"] = json!(preview);
+                }
                 let mut pages = capture::Pages::new(&task_id, task_session, disk_paths.as_ref());
                 if let Some(warning) = snapshot.timeout_cleanup_warning() {
                     data["timeout_cleanup_warning"] = json!(warning);
@@ -367,10 +397,10 @@ pub fn handle_with_task_scopes(
                     ));
                 }
                 if matches!(output_mode.as_deref(), Some("raw" | "both")) {
-                    if let Some(tail) = pty_raw {
-                        data["pty_raw"] = json!(tail.text());
-                        if tail.omitted > 0 {
-                            data["pty_raw_omitted_bytes"] = json!(tail.omitted);
+                    if let Some((text, omitted)) = pty_raw {
+                        data["pty_raw"] = json!(text);
+                        if omitted > 0 {
+                            data["pty_raw_omitted_bytes"] = json!(omitted);
                         }
                     }
                 }
@@ -386,16 +416,22 @@ pub fn handle_with_task_scopes(
                         artifact,
                         offset,
                         page_text_budget,
+                        shell_pane,
                     ) {
-                        Ok((page, text)) => {
+                        Ok((page, text, content)) => {
                             data["output_page_text"] = json!(text);
                             if mode == BgMode::Pty
                                 && matches!(output_mode.as_deref(), Some("raw" | "both"))
                             {
-                                data["pty_raw"] = json!(String::from_utf8_lossy(&page.bytes));
+                                data["pty_raw"] = json!(&content);
                             }
+                            let bytes = if shell_pane {
+                                &page.bytes
+                            } else {
+                                content.as_bytes()
+                            };
                             data["output_chunk_base64"] =
-                                json!(base64::engine::general_purpose::STANDARD.encode(page.bytes));
+                                json!(base64::engine::general_purpose::STANDARD.encode(bytes));
                             data["output_next_offset"] = json!(page.next_offset);
                             data["output_has_more"] = json!(page.has_more);
                             if page.removed_prefix > 0 {
@@ -419,12 +455,17 @@ pub fn handle_with_task_scopes(
                             crate::bash_background::persistence::TaskArtifact::Stderr,
                             offset,
                             page_text_budget,
+                            shell_pane,
                         ) {
-                            Ok((page, text)) => {
+                            Ok((page, text, content)) => {
                                 data["stderr_page_text"] = json!(text);
+                                let bytes = if shell_pane {
+                                    &page.bytes
+                                } else {
+                                    content.as_bytes()
+                                };
                                 data["stderr_chunk_base64"] =
-                                    json!(base64::engine::general_purpose::STANDARD
-                                        .encode(page.bytes));
+                                    json!(base64::engine::general_purpose::STANDARD.encode(bytes));
                                 data["stderr_next_offset"] = json!(page.next_offset);
                                 data["stderr_has_more"] = json!(page.has_more);
                                 if page.removed_prefix > 0 {
@@ -615,17 +656,17 @@ fn maybe_render_pty_screen(
     snapshot: &mut BgTaskSnapshot,
     output_mode: Option<&str>,
     disk_paths: Option<&crate::bash_background::persistence::TaskPaths>,
-) -> Option<pty_view::RawTail> {
+) -> Option<(String, u64)> {
     if snapshot.info.mode != BgMode::Pty {
         return None;
     }
     let (mut capture, key) = match disk_paths {
-        Some(paths) => match crate::bash_background::persistence::open_task_artifact(
+        Some(paths) => match crate::bash_background::capture_cut::sample_with_cut(
             paths,
             crate::bash_background::persistence::TaskArtifact::Pty,
         ) {
-            Ok(file) => (
-                pty_view::PtyCapture::Disk(file),
+            Ok((file, _, removed)) => (
+                pty_view::PtyCapture::Disk(file, removed),
                 format!("file:{}", paths.pty.display()),
             ),
             Err(error) => {
@@ -642,10 +683,32 @@ fn maybe_render_pty_screen(
             format!("task:{session_id}/{task_id}"),
         ),
     };
+    let registry = ctx.bash_background();
+    let project_raw = |tail: &pty_view::RawTail| {
+        registry
+            .masked_status_page_with_display(
+                task_id,
+                crate::bash_background::persistence::TaskArtifact::Pty,
+                tail.omitted,
+                &tail.bytes,
+                Some((session_id, disk_paths)),
+                false,
+            )
+            .0
+    };
     if !matches!(output_mode, Some("raw")) {
         let rows = snapshot.pty_rows.unwrap_or(24);
         let cols = snapshot.pty_cols.unwrap_or(80);
-        match pty_view::render_screen(&key, &mut capture, rows, cols) {
+        match pty_view::render_screen(
+            &key,
+            &mut capture,
+            rows,
+            cols,
+            |screen, rows, cols| {
+                registry.agent_pty_screen(task_id, session_id, disk_paths, screen, rows, cols)
+            },
+            project_raw,
+        ) {
             Ok(screen) => snapshot.pty_screen = Some(screen),
             Err(error) => {
                 snapshot.pty_screen = Some(pty_screen_unavailable(&error));
@@ -657,7 +720,7 @@ fn maybe_render_pty_screen(
         return None;
     }
     match pty_view::raw_tail(&mut capture) {
-        Ok(tail) => Some(tail),
+        Ok(tail) => Some((tail.text(project_raw(&tail)), tail.omitted)),
         Err(error) => {
             snapshot.pty_screen = Some(pty_screen_unavailable(&error));
             None
@@ -678,7 +741,15 @@ fn read_status_artifact_page(
     artifact: crate::bash_background::persistence::TaskArtifact,
     offset: u64,
     text_budget: usize,
-) -> Result<(crate::bash_background::registry::ArtifactPage, String), String> {
+    shell_pane: bool,
+) -> Result<
+    (
+        crate::bash_background::registry::ArtifactPage,
+        String,
+        String,
+    ),
+    String,
+> {
     let registry = ctx.bash_background();
     let read = |offset| {
         if let Some(paths) = pages.disk_paths {
@@ -707,10 +778,18 @@ fn read_status_artifact_page(
         .nth(line_budget.saturating_sub(1))
         .map_or(page.bytes.len(), |newline| newline + 1);
     let mut end = status_page_endpoint(&page.bytes, text_budget.min(line_end));
-    let (text, display) = loop {
-        let (text, display) = pages.render(ctx, artifact, start, &page.bytes[..end]);
+    let (text, display, content) = loop {
+        let (text, display, content) = if shell_pane {
+            (
+                String::from_utf8_lossy(&page.bytes[..end]).into_owned(),
+                None,
+                String::new(),
+            )
+        } else {
+            pages.render(ctx, artifact, start, &page.bytes[..end])
+        };
         if text.len() <= text_budget && crate::tool_output::line_count(&text) <= line_budget {
-            break (text, display);
+            break (text, display, content);
         }
         // Lossy UTF-8 conversion and masking can expand the preview. Retry
         // with fewer source bytes rather than cutting text past its cursor.
@@ -720,7 +799,7 @@ fn read_status_artifact_page(
     page.next_offset = start + end as u64;
     page.bytes.truncate(end);
     pages.record(artifact, start, page.next_offset, display.as_deref());
-    Ok((page, text))
+    Ok((page, text, content))
 }
 
 fn status_page_endpoint(bytes: &[u8], limit: usize) -> usize {
@@ -768,6 +847,292 @@ mod tests {
     const FAILED_TASK: &str = "bash-0000000000000005";
     const SESSION: &str = "restore-session";
     const FUTURE_VERSION: u64 = crate::bash_background::persistence::SCHEMA_VERSION as u64 + 1;
+
+    #[test]
+    fn running_raw_preview_is_opt_in_for_local_and_remote_pipes() {
+        use crate::bash_background::persistence::{read_task, write_task};
+
+        for remote in [false, true] {
+            let fixture = RestoreFixture::new(Harness::Opencode);
+            let stdout = "stdout verdict\n";
+            let stderr = "build failed: https://person:synthetic-credential@example.test\n";
+            fs::write(&fixture.running.stdout, stdout).unwrap();
+            fs::write(&fixture.running.stderr, stderr).unwrap();
+            if remote {
+                let mut metadata = read_task(&fixture.running.json).unwrap();
+                metadata.child_pid = None;
+                metadata.remote = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "explicit_runon": true,
+                        "accepted": true,
+                        "output_received": true,
+                        "job_id": "550e8400-e29b-41d4-a716-446655440000",
+                        "harness": "opencode",
+                        "session": SESSION,
+                        "stdout_len": stdout.len(),
+                        "stderr_len": stderr.len(),
+                        "cancel_requested": false,
+                    }))
+                    .unwrap(),
+                );
+                write_task(&fixture.running.json, &metadata).unwrap();
+            }
+            let (response, raw) =
+                fixture.observed_reply(serde_json::json!({ "output_mode": "raw" }));
+            assert_eq!(response.data["status"], "running", "{response:?}");
+            assert_eq!(response.data["output_preview"], "");
+            assert!(raw.contains(stdout), "{raw:?}");
+            assert!(raw.contains("build failed:"), "{raw:?}");
+            assert_eq!(
+                raw.contains("remote job 550e8400-e29b-41d4-a716-446655440000"),
+                remote
+            );
+            assert!(!response.data.to_string().contains("synthetic-credential"));
+            assert!(!raw.contains("synthetic-credential"));
+            assert!(
+                raw.ends_with("A completion reminder will be delivered automatically; don't poll.")
+            );
+            for mode in [
+                serde_json::json!({}),
+                serde_json::json!({ "output_mode": "screen" }),
+                serde_json::json!({ "output_mode": "both" }),
+            ] {
+                let (response, text) = fixture.observed_reply(mode);
+                assert!(response.data.get("running_output_preview").is_none());
+                assert!(response.data["output_preview"]
+                    .as_str()
+                    .unwrap()
+                    .contains("stdout verdict"));
+                assert!(!text.contains("stdout verdict"), "{text:?}");
+                assert!(!text.contains("build failed:"), "{text:?}");
+            }
+            for (offset, stream) in [("output_offset", "output"), ("stderr_offset", "stderr")] {
+                let mut params = serde_json::json!({ "output_mode": "raw" });
+                params[offset] = serde_json::json!(0);
+                let (page, text) = fixture.observed_reply(params);
+                assert!(page.data.get("running_output_preview").is_none());
+                assert!(text.contains(&format!("{stream} page")), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn running_raw_preview_only_withholds_saved_key_tasks_after_restart() {
+        use crate::bash_background::persistence::{read_task, write_task};
+
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let mut metadata = read_task(&fixture.running.json).unwrap();
+        metadata.completion_has_env_secrets = Some(true);
+        metadata.completion_has_non_ticket_env_secrets = Some(true);
+        write_task(&fixture.running.json, &metadata).unwrap();
+        let params = serde_json::json!({ "output_mode": "raw" });
+        let (_, text) = fixture.observed_reply(params.clone());
+        assert!(text.contains("before restart"), "{text:?}");
+
+        metadata.completion_has_secret_placeholders = Some(true);
+        write_task(&fixture.running.json, &metadata).unwrap();
+        let (response, text) = fixture.observed_reply(params.clone());
+        assert!(
+            text.contains("this task's secret values aren't available after the daemon restarted"),
+            "{text:?}"
+        );
+        assert!(!response.data.to_string().contains("before restart"));
+
+        fs::write(&fixture.running.stdout, "").unwrap();
+        fs::write(&fixture.running.stderr, "").unwrap();
+        let (response, text) = fixture.observed_reply(params);
+        let (_, ordinary) = fixture.observed_reply(serde_json::json!({}));
+        assert_eq!(response.data["running_output_preview"], "");
+        assert_eq!(text, ordinary);
+    }
+
+    #[test]
+    fn running_raw_preview_keeps_pty_raw_text() {
+        use crate::bash_background::persistence::{read_task, write_task, BgMode};
+
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let mut metadata = read_task(&fixture.running.json).unwrap();
+        metadata.mode = BgMode::Pty;
+        write_task(&fixture.running.json, &metadata).unwrap();
+        fs::write(&fixture.running.pty, "terminal bytes\r\n").unwrap();
+        let (response, text) = fixture.observed_reply(serde_json::json!({ "output_mode": "raw" }));
+        assert!(response.data.get("running_output_preview").is_none());
+        assert_eq!(response.data["pty_raw"], "terminal bytes\r\n");
+        assert!(text.contains("terminal bytes\r\n"), "{text:?}");
+        assert!(text.contains("PTY task is still running."), "{text:?}");
+    }
+
+    #[test]
+    fn agent_output_masks_wrapped_pty_screen_and_raw_capture() {
+        use crate::bash_background::persistence::{read_task, write_task, BgMode};
+        const KEY: &str = "ghp_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let mut metadata = read_task(&fixture.running.json).unwrap();
+        metadata.mode = BgMode::Pty;
+        metadata.pty_cols = Some(18);
+        metadata.pty_rows = Some(8);
+        write_task(&fixture.running.json, &metadata).unwrap();
+        fs::write(&fixture.running.pty, format!("before {KEY}\r\nafter\r\n")).unwrap();
+        let (response, text) = fixture.observed_reply(serde_json::json!({ "output_mode": "both" }));
+        assert!(response.success, "{response:?}");
+        for field in ["pty_screen", "pty_raw"] {
+            let view = response.data[field].as_str().unwrap();
+            assert!(
+                view.contains("before") && view.contains("after"),
+                "{view:?}"
+            );
+            assert!(view.contains("<REDACTED_SECRET>"), "{view:?}");
+            assert!(!view.contains("XXXX"), "{view:?}");
+        }
+        assert!(!text.contains("XXXX"));
+        assert_eq!(
+            fs::read_to_string(&fixture.running.pty).unwrap(),
+            format!("before {KEY}\r\nafter\r\n")
+        );
+    }
+
+    #[test]
+    fn agent_output_screen_masks_a_key_that_began_above_it_and_an_open_password() {
+        use crate::bash_background::persistence::{read_task, write_task, BgMode};
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let mut metadata = read_task(&fixture.running.json).unwrap();
+        metadata.mode = BgMode::Pty;
+        metadata.pty_cols = Some(80);
+        metadata.pty_rows = Some(8);
+        write_task(&fixture.running.json, &metadata).unwrap();
+        let body = "Ab1".repeat(21) + "Z";
+        let key = format!(
+            "-----BEGIN PRIVATE KEY-----\r\n{}",
+            format!("{body}\r\n").repeat(30)
+        );
+        let ending = "{\"user\":\"alice\",\"password\":\"opaque-sec";
+        fs::write(&fixture.running.pty, format!("{key}{ending}")).unwrap();
+        let (response, text) =
+            fixture.observed_reply(serde_json::json!({ "output_mode": "screen" }));
+        assert!(response.success, "{response:?}");
+        assert!(text.contains("alice"), "{text:?}");
+        assert!(text.contains("<REDACTED_SECRET>"), "{text:?}");
+        assert!(
+            !text.contains("Ab1Ab1") && !text.contains("opaque"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn agent_output_live_page_leaves_out_a_password_that_is_still_being_written() {
+        use base64::Engine as _;
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        for ending in ["{\"password\":\"opaque-sec", "GITHUB_TOKEN=ghp_opaque"] {
+            let output = format!("first line\n{ending}");
+            fs::write(&fixture.running.stdout, &output).unwrap();
+            let (response, _) = fixture.observed_reply(serde_json::json!({ "output_offset": 0 }));
+            let page = response.data["output_page_text"].as_str().unwrap();
+            assert!(page.contains("first line"), "{page:?}");
+            assert!(
+                page.contains("withheld") && !page.contains("opaque"),
+                "{page:?}"
+            );
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(response.data["output_chunk_base64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(bytes, b"first line\n");
+            assert_eq!(response.data["output_next_offset"], output.len());
+        }
+    }
+
+    #[test]
+    fn agent_live_page_waits_for_the_host_of_an_incomplete_url() {
+        use std::io::Write as _;
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        fs::write(
+            &fixture.running.stdout,
+            "ready\nhttps://user:synthetic-password",
+        )
+        .unwrap();
+        let page = || {
+            fixture
+                .observed_reply(serde_json::json!({"output_offset": 0}))
+                .0
+                .data["output_page_text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let first = page();
+        assert!(
+            first.contains("ready")
+                && first.contains("withheld")
+                && !first.contains("synthetic-password"),
+            "{first:?}"
+        );
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&fixture.running.stdout)
+            .unwrap()
+            .write_all(b"@example.invalid\n")
+            .unwrap();
+        assert_eq!(page(), "ready\nhttps://***@example.invalid\n");
+    }
+
+    #[test]
+    fn agent_raw_pty_masks_a_key_inside_a_long_line_and_across_a_chunk_edge() {
+        use crate::bash_background::persistence::{read_task, write_task, BgMode};
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let mut metadata = read_task(&fixture.running.json).unwrap();
+        metadata.mode = BgMode::Pty;
+        write_task(&fixture.running.json, &metadata).unwrap();
+        let key = format!("ghp_{}", "X".repeat(48));
+        for at in [120, 4090] {
+            let output = format!("{} {key} {}\n", ".".repeat(at), ".".repeat(20 * 1024 - at));
+            fs::write(&fixture.running.pty, &output).unwrap();
+            let expected = output.replace(&key, "<REDACTED_SECRET>");
+            for params in [
+                serde_json::json!({"output_mode":"raw"}),
+                serde_json::json!({"output_mode":"raw", "output_offset":0}),
+            ] {
+                let (response, _) = fixture.observed_reply(params);
+                let text = response.data["pty_raw"].as_str().unwrap();
+                let end = response.data["output_next_offset"]
+                    .as_u64()
+                    .map_or(output.len(), |end| end as usize);
+                assert!(end > at + key.len(), "{response:?}");
+                assert_eq!(
+                    text,
+                    &expected[..end - (key.len() - "<REDACTED_SECRET>".len())]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agent_output_page_base64_is_masked_but_offsets_count_raw_bytes() {
+        use base64::Engine as _;
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let key = format!("ghp_{}", "X".repeat(48));
+        let stderr = format!("warning: {key}\r\n");
+        let stdout = format!("{}\n{key}\r\nnext\r\n", ".".repeat(9 * 1024));
+        fs::write(&fixture.running.stdout, &stdout).unwrap();
+        fs::write(&fixture.running.stderr, &stderr).unwrap();
+        let (response, _) =
+            fixture.observed_reply(serde_json::json!({"output_offset": 0, "stderr_offset": 0}));
+        let decode = |key: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(response.data[key].as_str().unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            decode("output_chunk_base64"),
+            format!("{}\n<REDACTED_SECRET>\r\nnext\r\n", ".".repeat(9 * 1024)).as_bytes()
+        );
+        assert_eq!(
+            decode("stderr_chunk_base64"),
+            b"warning: <REDACTED_SECRET>\r\n"
+        );
+        assert_eq!(response.data["output_next_offset"], stdout.len());
+        assert_eq!(response.data["stderr_next_offset"], stderr.len());
+        assert_eq!(fs::read_to_string(&fixture.running.stdout).unwrap(), stdout);
+        assert_eq!(fs::read_to_string(&fixture.running.stderr).unwrap(), stderr);
+    }
 
     #[test]
     fn extend_timeout_validates_input_and_refuses_finished_or_read_only_calls() {
@@ -976,6 +1341,19 @@ mod tests {
             super::handle(&request, &self.ctx)
         }
 
+        fn observed_reply(&self, mut params: serde_json::Value) -> (Response, String) {
+            use crate::subc_format::{format_response_with_context, FormatContext};
+
+            params["task_id"] = serde_json::json!(RUNNING_TASK);
+            let context = FormatContext::from_tool_call("bash_status", &params, self.root.path());
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "raw-preview", "command": "bash_status", "session_id": SESSION, "params": params,
+            })).unwrap();
+            let response = super::handle_with_observation_only(&request, &self.ctx, true);
+            let text = format_response_with_context("bash_status", &response, &context);
+            (response, text)
+        }
+
         fn assert_output(&self) {
             for (task_id, status) in [(RUNNING_TASK, "running"), (COMPLETED_TASK, "completed")] {
                 let response = self.status(task_id, SESSION);
@@ -1097,7 +1475,7 @@ mod tests {
             false,
         );
         fs::write(&fixture.running.exit, "0\n").unwrap();
-        let output = b"abcdefgh".repeat(3 * 8 * 1024 + 1);
+        let output = b"abcdefg\n".repeat(3 * 8 * 1024 + 1);
         fs::write(&fixture.running.stdout, &output).unwrap();
         let page = |offset: u64| {
             let request: RawRequest = serde_json::from_value(serde_json::json!({

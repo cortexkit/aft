@@ -521,7 +521,8 @@ impl BgTaskRegistry {
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),
             remote_worker_running: AtomicBool::new(false),
-            terminal_render: Mutex::new(()),
+            terminal_render: Mutex::new(false),
+            terminal_render_ready: Default::default(),
             state: Mutex::new(BgTaskState {
                 remote_admission_progress: None,
                 temp_cleanup: None,
@@ -543,6 +544,7 @@ impl BgTaskRegistry {
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
                 display_text_cache: Default::default(),
                 terminal_output_cache: None,
+                agent_terminal_preview: None,
                 terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
                 pending_terminal_override: None,

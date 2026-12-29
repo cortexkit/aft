@@ -1215,11 +1215,11 @@ fn each_line_over_mask_limit_is_counted_unavailable_without_false_secret_text() 
     assert_eq!(batch["lines"][0]["stream"], "stdout");
     assert_eq!(first.context, "stdout byte 0: 1 matching line over 8 KiB was not shown; AFT can check lines only up to 8 KiB for secrets.");
     assert_eq!(registry.masked_status_page(&task.task_id, TaskArtifact::Stdout, 0, line.as_bytes()),
-            "1 line in this page over 8 KiB was not shown; AFT can check lines only up to 8 KiB for secrets.");
+            line);
     append_each_line_output(&task.paths.stdout, line.as_bytes());
     let both = line.repeat(2);
     assert_eq!(registry.masked_status_page(&task.task_id, TaskArtifact::Stdout, 0, both.as_bytes()),
-            "2 lines in this page over 8 KiB were not shown; AFT can check lines only up to 8 KiB for secrets.");
+            both);
 }
 
 #[test]
@@ -1239,7 +1239,7 @@ fn masked_status_page_utf8_internal_boundary_renders_character_once() {
 }
 
 #[test]
-fn masked_status_page_unavailable_line_is_counted_once_and_neighbors_survive() {
+fn masked_status_page_unavailable_line_now_shows_the_line_and_neighbors() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, task, _, _) = each_line_running_fixture(dir.path());
     let _reap = KillTasksOnDrop::new(registry.clone());
@@ -1249,7 +1249,7 @@ fn masked_status_page_unavailable_line_is_counted_once_and_neighbors_survive() {
     );
     append_each_line_output(&task.paths.stdout, input.as_bytes());
     assert_eq!(registry.masked_status_page(&task.task_id, TaskArtifact::Stdout, 0, input.as_bytes()),
-            "plain before\nplain after\n1 line in this page over 8 KiB was not shown; AFT can check lines only up to 8 KiB for secrets.");
+            input);
 }
 
 #[test]
@@ -1262,7 +1262,7 @@ fn masked_status_page_keeps_real_secret_redaction_across_chunk_edges() {
     let input = format!(
         "{{\"padding\":\"{}\",\"password\":\"{secret}\",\"tail\":\"{}\"}}\n",
         "x".repeat(4090 - fixed),
-        "y".repeat(1000)
+        "y".repeat(16 * 1024)
     );
     let start = input.find(secret).unwrap();
     assert!(start < 4096 && start + secret.len() > 4096);
@@ -1272,7 +1272,7 @@ fn masked_status_page_keeps_real_secret_redaction_across_chunk_edges() {
     assert!(!page.contains(secret));
     assert!(!page.contains("actual-secret"));
     assert!(!page.contains("internal-boundary"));
-    assert!(page.contains(crate::log_redact::SECRET_PLACEHOLDER));
+    assert_eq!(page, input.replace(secret, crate::log_redact::SECRET_PLACEHOLDER));
 }
 
 #[test]

@@ -1,5 +1,8 @@
 use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary, preserve_token_boundaries};
 
+#[cfg(test)]
+mod wrapped_output_tests;
+
 pub const FINAL_OUTPUT_CAP_BYTES: usize = 16 * 1024;
 // Reserve room for `\nshown N of M lines (cap)` in the status preview.
 pub(super) const FINAL_OUTPUT_BODY_CAP_BYTES: usize = FINAL_OUTPUT_CAP_BYTES
@@ -416,6 +419,11 @@ fn cap_test_verdict(
     let verdict = crate::compress::cargo::test_verdict(&lines);
     let last = lines.len().checked_sub(1)?;
     let completion_preview = completion_exit_ok.is_some();
+    let wrapper_failures = if completion_exit_ok.map_or(rescue_failures, |ok| !ok) {
+        crate::compress::wrapper_failures::scan(lines.iter().copied())
+    } else {
+        Vec::new()
+    };
     let successful_test = verdict
         .as_ref()
         .is_some_and(|verdict| verdict.leading_failure_end.is_none())
@@ -432,6 +440,7 @@ fn cap_test_verdict(
     let last_line_overflows = completion_preview && lines[last].len() >= body_threshold;
     if !rescue_failures
         && verdict.is_none()
+        && wrapper_failures.is_empty()
         && final_lines.is_empty()
         && (lines[last].len() <= keep_tail || last_line_overflows)
     {
@@ -526,7 +535,11 @@ fn cap_test_verdict(
     };
     let essentials_budget = threshold.saturating_sub(marker.len() + 2);
     let crowded_failure = failed_test && required_bytes - 1 > essentials_budget;
-    let chosen =
+    let mut wrapper_lines = Vec::new();
+    // Failures of the script itself move to the top, out of their order, so
+    // they get the label of the other rescued lines.
+    let label_bytes = crate::compress::PRESERVED_FAILURES_LABEL.len() + 1;
+    let chosen = if wrapper_failures.is_empty() {
         ((successful_test || failed_test) && required_bytes - 1 > essentials_budget).then(|| {
             let room = (essentials_budget + 1).saturating_sub(empty_bytes);
             let selection =
@@ -536,7 +549,25 @@ fn cap_test_verdict(
             } else {
                 select_successful_test_lines(&lines, &required, &empty, &closing_lines, selection)
             }
-        });
+        })
+    } else {
+        let room = (essentials_budget + 1).saturating_sub(empty_bytes + label_bytes);
+        let selection =
+            TestLineSelection::reserve_closings(&lines, &required, &closing_lines, room);
+        let (selection, selected_lines) = select_wrapper_failures(
+            &lines,
+            &wrapper_failures,
+            verdict.as_ref(),
+            &closing_lines,
+            selection,
+        );
+        wrapper_lines = selected_lines;
+        Some(if let Some(verdict) = &verdict {
+            select_failed_test_lines(&lines, verdict, selection)
+        } else {
+            selection
+        })
+    };
     keep_panic_messages(
         &lines,
         &mut required,
@@ -545,6 +576,8 @@ fn cap_test_verdict(
     );
     let mut context = PiecedText::default();
     let mut essentials = Vec::new();
+    let mut preferred = Vec::new();
+    let mut wrapper_lines = wrapper_lines.into_iter().peekable();
     let mut leading_count = 0;
     let mut context_lines = 0;
     let mut counted_empty = false;
@@ -559,15 +592,26 @@ fn cap_test_verdict(
                 continue;
             }
             if let Some(limit) = limit {
-                essentials.push((Some(line_range.start), *line, limit));
-                if leading_failure_end.is_some_and(|end| index <= end) {
-                    leading_count += 1;
+                let entry = (Some(line_range.start), *line, limit);
+                if wrapper_lines.next_if_eq(&index).is_some() {
+                    preferred.push(entry);
+                } else {
+                    essentials.push(entry);
+                    if leading_failure_end.is_some_and(|end| index <= end) {
+                        leading_count += 1;
+                    }
                 }
             } else {
                 essentials.push((None, empty_summary.as_str(), empty_summary.len()));
                 counted_empty = true;
             }
         } else if !required[index] && !crowded_failure {
+            // A second cut writes the label again above the same lines.
+            if *line == crate::compress::PRESERVED_FAILURES_LABEL
+                && wrapper_lines.peek() == Some(&(index + 1))
+            {
+                continue;
+            }
             if context_lines > 0 {
                 context.insert("\n");
             }
@@ -583,6 +627,14 @@ fn cap_test_verdict(
     // Keep the failure block first in the preview, but budget the closing
     // verdicts first so a long failure list cannot crowd out the totals.
     let (leading, essentials) = essentials.split_at(leading_count);
+    let line_bytes: usize = preferred.iter().map(|(_, _, limit)| limit + 1).sum();
+    let preferred_bytes = if preferred.is_empty() {
+        0
+    } else {
+        line_bytes + label_bytes
+    };
+    let budget = budget.saturating_sub(preferred_bytes);
+    let preferred = cap_leading_required_lines(input, &preferred, line_bytes);
     let leading_reserve = if failed_test {
         // The whole-line selection already budgeted these bytes. Reserving
         // an arbitrary minimum here can cut a line that fit the selection.
@@ -596,8 +648,8 @@ fn cap_test_verdict(
     let ending_bytes = essentials.text.len() + usize::from(!essentials.text.is_empty());
     let leading = cap_leading_required_lines(input, leading, budget.saturating_sub(ending_bytes));
     let leading_bytes = leading.text.len() + usize::from(!leading.text.is_empty());
-    let available =
-        threshold.saturating_sub(leading_bytes + essentials.text.len() + marker.len() + 2);
+    let available = threshold
+        .saturating_sub(leading_bytes + preferred_bytes + essentials.text.len() + marker.len() + 2);
     // Keep the familiar head plus up to twenty final context lines, bounded by
     // the compressor tail window. Mandatory verdict lines do not spend that
     // window, and the actual last command line is already in essentials.
@@ -662,14 +714,20 @@ fn cap_test_verdict(
         capped.insert("\n");
     }
     capped.append(essentials);
-    if leading.text.is_empty() {
-        Some(capped)
-    } else {
-        let mut output = leading;
+    let mut output = leading;
+    if !preferred.text.is_empty() {
+        if !output.text.is_empty() {
+            output.insert("\n");
+        }
+        output.insert(crate::compress::PRESERVED_FAILURES_LABEL);
         output.insert("\n");
-        output.append(capped);
-        Some(output)
+        output.append(preferred);
     }
+    if !output.text.is_empty() {
+        output.insert("\n");
+    }
+    output.append(capped);
+    Some(output)
 }
 
 struct TestLineSelection {
@@ -742,6 +800,66 @@ impl TestLineSelection {
             }
         }
     }
+}
+
+fn select_wrapper_failures(
+    lines: &[&str],
+    failures: &[crate::compress::wrapper_failures::WrapperFailure<'_>],
+    cargo: Option<&crate::compress::cargo::TestVerdict>,
+    closing: &[usize],
+    mut selection: TestLineSelection,
+) -> (TestLineSelection, Vec<usize>) {
+    // Leave room for an actual runner failure before spending the budget on
+    // script failures, then name the other failures before keeping reasons.
+    if let Some(first) = cargo.and_then(|verdict| verdict.failure_names.first()) {
+        selection.keep_whole(*first, lines[*first]);
+    }
+    let mut preferred = Vec::new();
+    for failure in failures {
+        let (index, line) = failure.verdict;
+        selection.keep_whole(index, line);
+        if selection.limits[index].is_some() && !closing.contains(&index) {
+            preferred.push(index);
+        }
+    }
+    for (index, line) in lines.iter().enumerate() {
+        if crate::compress::wrapper_failures::is_runner_failure(line) {
+            selection.keep_whole(index, line);
+            if selection.limits[index].is_some() && !closing.contains(&index) {
+                preferred.push(index);
+            }
+        }
+    }
+    if let Some(cargo) = cargo {
+        for &index in &cargo.failure_names {
+            selection.keep_whole(index, lines[index]);
+        }
+        for &index in &cargo.required {
+            if lines[index]
+                .trim_start()
+                .starts_with("test result: FAILED.")
+            {
+                selection.keep_whole(index, lines[index]);
+            }
+        }
+    }
+    for failure in failures {
+        if selection.limits[failure.verdict.0].is_none() {
+            continue;
+        }
+        for &(index, line) in failure.reason.iter().rev().flatten() {
+            selection.keep_whole(index, line);
+            if selection.limits[index].is_some()
+                && !closing.contains(&failure.verdict.0)
+                && !closing.contains(&index)
+            {
+                preferred.push(index);
+            }
+        }
+    }
+    preferred.sort_unstable();
+    preferred.dedup();
+    (selection, preferred)
 }
 
 fn select_failed_test_lines(
@@ -1010,6 +1128,7 @@ fn rescued_failure_lines(context: &str, capped: &PiecedText, available: usize) -
             if trimmed.is_empty()
                 || bytes + line.len() > RESCUED_FAILURE_BYTES
                 || block_size + line.len() + 2 > available
+                || crate::compress::wrapper_failures::is_passing_line(trimmed)
             {
                 continue;
             }

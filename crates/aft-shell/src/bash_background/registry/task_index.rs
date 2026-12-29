@@ -800,11 +800,7 @@ impl BgTaskRegistry {
                     .clone()
                     .map(super::super::control_rollback::PendingCapture::Recovered),
             ),
-            completion_secrets: Mutex::new(
-                metadata
-                    .has_safe_completion_redaction_after_restart()
-                    .then(Default::default),
-            ),
+            completion_secrets: Mutex::new(None),
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             shell_output: Default::default(),
             db_harness: metadata.harness.clone(),
@@ -852,7 +848,8 @@ impl BgTaskRegistry {
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),
             remote_worker_running: AtomicBool::new(false),
-            terminal_render: Mutex::new(()),
+            terminal_render: Mutex::new(false),
+            terminal_render_ready: Default::default(),
             state: Mutex::new(BgTaskState {
                 remote_admission_progress: None,
                 temp_cleanup: None,
@@ -884,6 +881,7 @@ impl BgTaskRegistry {
                 buffer: BgBuffer::registered(&paths, mode),
                 display_text_cache: Default::default(),
                 terminal_output_cache: None,
+                agent_terminal_preview: None,
                 terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
                 pending_terminal_override: None,

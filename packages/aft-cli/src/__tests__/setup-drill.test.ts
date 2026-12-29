@@ -49,6 +49,7 @@ const ENV_KEYS = [
   "AFT_CACHE_DIR",
   "AFT_STORAGE_DIR",
   "OPENCODE_CONFIG_DIR",
+  "NO_PROXY",
 ] as const;
 const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
 const originalFetch = globalThis.fetch;
@@ -74,6 +75,9 @@ beforeEach(() => {
   process.env.XDG_DATA_HOME = join(sandbox, "data");
   process.env.AFT_CACHE_DIR = join(sandbox, "aft-cache");
   process.env.AFT_STORAGE_DIR = join(sandbox, "storage");
+  // Without it, a download asks the computer for its proxy, and a busy Mac can
+  // take longer to answer than a test may last.
+  process.env.NO_PROXY = "*";
   delete process.env.OPENCODE_CONFIG_DIR;
   mkdirSync(process.env.HOME, { recursive: true });
 });

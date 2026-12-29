@@ -47,7 +47,9 @@ pub mod tree;
 pub mod trust;
 pub mod tsc;
 pub mod vitest;
+pub mod wrapper_failures;
 
+use aft_base::project_permission::ProjectLookup;
 use aft_base::{
     config::ProjectFilters, cross_volume, harness::Harness, private_storage, slog_warn,
 };
@@ -75,6 +77,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LockResult, PoisonError, RwLock, TryLockError};
+use std::time::{Duration, Instant};
 use toml_filter::{apply_filter_with_exit_code_prestripped, FilterRegistry};
 use tree::TreeCompressor;
 use tsc::TscCompressor;
@@ -90,6 +93,7 @@ pub struct FilterRegistryPaths {
     pub storage_dir: Option<PathBuf>,
     pub project_root: Option<PathBuf>,
     pub project_filters: ProjectFilters,
+    pub project_trust: Option<bool>,
 }
 
 #[derive(Default)]
@@ -99,7 +103,13 @@ struct FilterRegistrySlot {
     loaded: bool,
     registry: Arc<FilterRegistry>,
     rebuilds: u64,
+    project: Option<Arc<ProjectLookup>>,
+    trust_stamp: Option<trust::ChangeStamp>,
+    retry_lookup_at: Option<Instant>,
 }
+
+/// How long the project service gets to come back before it is asked again.
+const LOOKUP_RETRY: Duration = Duration::from_secs(30);
 
 impl SharedFilterRegistry {
     /// Return the generation if inputs need to be supplied. An eager reset
@@ -109,16 +119,103 @@ impl SharedFilterRegistry {
         (eager || (!slot.loaded && slot.pending.is_none())).then_some(slot.generation)
     }
 
+    pub fn generation_after_trust_change(&self, storage: &Path) -> Option<u64> {
+        let (generation, stamp) = {
+            let slot = self.0.read().unwrap_or_else(PoisonError::into_inner);
+            (slot.generation, slot.trust_stamp.clone()?)
+        };
+        (stamp != trust::ChangeStamp::read(storage)).then_some(generation)
+    }
+
+    /// Claim another project lookup once the last one failed long enough ago.
+    /// The filters in use stay until its answer changes them.
+    pub fn retry_failed_lookup(&self, storage: &Path) -> Option<u64> {
+        let due = |slot: &FilterRegistrySlot| {
+            slot.retry_lookup_at
+                .is_some_and(|retry| retry <= Instant::now())
+        };
+        if !due(&self.0.read().unwrap_or_else(PoisonError::into_inner)) {
+            return None;
+        }
+        let stamp = trust::ChangeStamp::read(storage);
+        let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if !due(&slot) {
+            return None;
+        }
+        slot.retry_lookup_at = None;
+        slot.trust_stamp = Some(stamp);
+        slot.generation = slot.generation.wrapping_add(1);
+        Some(slot.generation)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn make_lookup_retry_due_for_test(&self) {
+        let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if slot.retry_lookup_at.is_some() {
+            slot.retry_lookup_at = Some(Instant::now());
+        }
+    }
+
     /// Invalidate without reading files. A caller that sampled the inputs
     /// outside this lock can pass its generation to avoid reinstalling stale paths.
     pub fn reset(&self, paths: FilterRegistryPaths, expected_generation: Option<u64>) {
+        let _ = self.reset_for_project(paths, expected_generation, None);
+    }
+
+    pub fn reset_for_project(
+        &self,
+        paths: FilterRegistryPaths,
+        expected_generation: Option<u64>,
+        trust_stamp: Option<trust::ChangeStamp>,
+    ) -> Option<u64> {
         let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
         if expected_generation.is_some_and(|generation| generation != slot.generation) {
-            return;
+            return None;
         }
         slot.generation = slot.generation.wrapping_add(1);
+        slot.project = None;
+        slot.trust_stamp = trust_stamp;
+        slot.retry_lookup_at = None;
+        // A person may have edited the filter files, so read them again.
         slot.pending = Some(paths);
         slot.loaded = false;
+        Some(slot.generation)
+    }
+
+    /// Discard late answers after a newer reset or after releasing this root.
+    pub fn finish_project_lookup(
+        &self,
+        generation: u64,
+        mut paths: FilterRegistryPaths,
+        project: ProjectLookup,
+        trusted: bool,
+    ) {
+        let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if slot.generation != generation {
+            return;
+        }
+        slot.retry_lookup_at =
+            matches!(project, ProjectLookup::Unavailable).then(|| Instant::now() + LOOKUP_RETRY);
+        slot.project = Some(Arc::new(project));
+        if trusted && paths.project_trust == Some(false) {
+            paths.project_trust = Some(true);
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.pending = Some(paths);
+            slot.loaded = false;
+        }
+    }
+
+    pub fn project_lookup(&self) -> Option<Arc<ProjectLookup>> {
+        let slot = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if slot.trust_stamp.is_some() {
+            Some(
+                slot.project
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(ProjectLookup::Unavailable)),
+            )
+        } else {
+            None
+        }
     }
 
     /// Load pending inputs outside the lock. A newer reset or idle release
@@ -135,11 +232,12 @@ impl SharedFilterRegistry {
                     None => return Ok(Arc::clone(&slot.registry)),
                 }
             };
-            let registry = build_registry_for_paths(
+            let registry = build_registry_with_trust(
                 paths.harness,
                 paths.storage_dir.as_deref(),
                 paths.project_root.as_deref(),
                 paths.project_filters,
+                paths.project_trust,
             );
             self.install(generation, registry);
         }
@@ -168,6 +266,9 @@ impl SharedFilterRegistry {
         slot.generation = slot.generation.wrapping_add(1);
         slot.pending = None;
         slot.loaded = false;
+        slot.project = None;
+        slot.trust_stamp = None;
+        slot.retry_lookup_at = None;
         std::mem::take(&mut slot.registry)
     }
 
@@ -650,7 +751,12 @@ fn compress_with_registry_exit_code_inner(
                 let result = if compressor.runs_the_tool_itself(dispatch_cmd) {
                     compressor.compress_with_output_probe(dispatch_cmd, &output_probe, exit_code)
                 } else {
-                    compressor.compress_output_probe_match(&output_probe, exit_code)
+                    let mut result =
+                        compressor.compress_output_probe_match(&output_probe, exit_code);
+                    if matches!(exit_code, Some(code) if code != 0) {
+                        wrapper_failures::restore(output_probe.output(), &mut result.text);
+                    }
+                    result
                 };
                 return shape_match_result(command, &output_probe, result, exit_code);
             }
@@ -741,7 +847,8 @@ fn failure_preserving_result(
         return GenericCompressor.compress_with_exit_code(command, stripped_raw_output, exit_code);
     }
 
-    let missing = missing_raw_failure_signal_lines(stripped_raw_output, &result.text);
+    let mut missing = missing_raw_failure_signal_lines(stripped_raw_output, &result.text);
+    missing.retain(|line| !wrapper_failures::is_passing_line(line));
     if missing.is_empty() {
         result
     } else {
@@ -983,6 +1090,16 @@ pub fn build_registry_for_paths(
     project_root: Option<&Path>,
     project_filters: ProjectFilters,
 ) -> FilterRegistry {
+    build_registry_with_trust(harness, storage_dir, project_root, project_filters, None)
+}
+
+fn build_registry_with_trust(
+    harness: Harness,
+    storage_dir: Option<&Path>,
+    project_root: Option<&Path>,
+    project_filters: ProjectFilters,
+    project_trust: Option<bool>,
+) -> FilterRegistry {
     let user_dir = storage_dir.map(|dir| {
         repair_legacy_user_filter_dir(dir, harness.clone());
         user_filter_dir(dir, harness)
@@ -990,7 +1107,7 @@ pub fn build_registry_for_paths(
     let project_dir = project_root
         .filter(|root| {
             project_filters == ProjectFilters::Always
-                || trust::is_project_trusted(storage_dir, root)
+                || project_trust.unwrap_or_else(|| trust::is_project_trusted(storage_dir, root))
         })
         .map(project_filter_dir);
 
@@ -1904,6 +2021,7 @@ mod tests {
             storage_dir: None,
             project_root: None,
             project_filters: ProjectFilters::TrustedOnly,
+            project_trust: None,
         };
         shared.reset(paths.clone(), None);
         let building = shared.generation_needing_paths(true).unwrap();
@@ -1938,6 +2056,7 @@ mod tests {
                 storage_dir: None,
                 project_root: None,
                 project_filters: ProjectFilters::TrustedOnly,
+                project_trust: None,
             },
             None,
         );
@@ -1945,6 +2064,86 @@ mod tests {
             assert!(!shared.read().unwrap_err().into_inner().all().is_empty());
         }
         assert_eq!(shared.rebuild_count_for_test(), 1);
+    }
+
+    #[test]
+    fn filter_registry_uses_builtins_until_the_current_project_lookup_succeeds() {
+        let shared = SharedFilterRegistry::default();
+        let project = tempfile::tempdir().unwrap();
+        let filters = project_filter_dir(project.path());
+        fs::create_dir_all(&filters).unwrap();
+        fs::write(
+            filters.join("project.toml"),
+            "[filter]\nmatches = [\"project-fixture\"]\n",
+        )
+        .unwrap();
+        let paths = FilterRegistryPaths {
+            harness: Harness::Opencode,
+            storage_dir: None,
+            project_root: Some(project.path().to_owned()),
+            project_filters: ProjectFilters::TrustedOnly,
+            project_trust: Some(false),
+        };
+        let reset = || shared.reset_for_project(paths.clone(), None, None).unwrap();
+        let load = || shared.read().unwrap();
+        let first = reset();
+        let second = reset();
+        shared.finish_project_lookup(first, paths.clone(), ProjectLookup::Standalone, true);
+        let builtins = load();
+        assert!(builtins.lookup("project-fixture").is_none());
+        shared.finish_project_lookup(second, paths.clone(), ProjectLookup::Standalone, true);
+        let trusted = load();
+        assert!(trusted.lookup("project-fixture").is_some());
+
+        let refresh = reset();
+        assert!(load().lookup("project-fixture").is_none());
+        fs::write(
+            filters.join("project.toml"),
+            "[filter]\nmatches = [\"edited-fixture\"]\n",
+        )
+        .unwrap();
+        shared.finish_project_lookup(refresh, paths.clone(), ProjectLookup::Standalone, true);
+        let edited = load();
+        assert!(edited.lookup("project-fixture").is_none());
+        assert!(edited.lookup("edited-fixture").is_some());
+    }
+
+    #[test]
+    fn a_failed_project_lookup_is_tried_again_and_keeps_the_filters_in_use() {
+        let shared = SharedFilterRegistry::default();
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let filters = project_filter_dir(project.path());
+        fs::create_dir_all(&filters).unwrap();
+        fs::write(
+            filters.join("project.toml"),
+            "[filter]\nmatches = [\"project-fixture\"]\n",
+        )
+        .unwrap();
+        let paths = FilterRegistryPaths {
+            harness: Harness::Opencode,
+            storage_dir: None,
+            project_root: Some(project.path().to_owned()),
+            project_filters: ProjectFilters::TrustedOnly,
+            project_trust: Some(false),
+        };
+        let stamp = Some(trust::ChangeStamp::read(storage.path()));
+        let first = shared
+            .reset_for_project(paths.clone(), None, stamp)
+            .unwrap();
+        shared.finish_project_lookup(first, paths.clone(), ProjectLookup::Unavailable, false);
+        let builtins = shared.read().unwrap();
+        assert!(shared.retry_failed_lookup(storage.path()).is_none());
+
+        shared.make_lookup_retry_due_for_test();
+        let retry = shared.retry_failed_lookup(storage.path()).unwrap();
+        assert!(shared.retry_failed_lookup(storage.path()).is_none());
+        assert!(Arc::ptr_eq(&builtins, &shared.read().unwrap()));
+
+        shared.finish_project_lookup(retry, paths, ProjectLookup::Standalone, true);
+        assert!(shared.read().unwrap().lookup("project-fixture").is_some());
+        shared.make_lookup_retry_due_for_test();
+        assert!(shared.retry_failed_lookup(storage.path()).is_none());
     }
 
     #[test]

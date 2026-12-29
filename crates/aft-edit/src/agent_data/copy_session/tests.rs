@@ -149,6 +149,19 @@ impl Fixture {
         )
     }
 
+    /// Two session names whose histories share one of the lock files.
+    fn sessions_with_a_shared_gate(&self) -> (String, String) {
+        let undo = self.undo(Harness::Runner);
+        let mut seen = std::collections::HashMap::new();
+        (0..=64)
+            .find_map(|i| {
+                let session = format!("session-{i}");
+                seen.insert(undo.session_gate_path_for_tests(&session), session.clone())
+                    .map(|other| (other, session))
+            })
+            .expect("65 sessions on 64 gates")
+    }
+
     fn assert_refused_without_writes(&self, folder: &Path) {
         assert!(matches!(
             self.copy(folder),
@@ -436,7 +449,11 @@ fn agent_history_needs_no_copy_unless_another_agent_or_other_history_is_involved
                 drop(AgentHistory::enter(root, &db, &route, Access::Write).unwrap());
             }
         }
-        let done = f.copy(&f.root);
+        // The folder that an agent gets for itself isn't in a registered project.
+        let own_folder = f.root.with_file_name("own-folder");
+        fs::create_dir(&own_folder).unwrap();
+        *f.registry.project.write().unwrap() = Fixture::reply(&own_folder, json!([]));
+        let done = f.copy(&own_folder);
         if moves {
             assert!(done.unwrap().already_done, "{source:?} -> {target:?}");
         } else {
@@ -446,6 +463,35 @@ fn agent_history_needs_no_copy_unless_another_agent_or_other_history_is_involved
             );
         }
     }
+}
+
+/// The copy used to find its own lock and answer "busy" on every retry.
+#[test]
+fn copy_works_between_two_sessions_with_the_same_lock_file() {
+    let f = Fixture::new();
+    let (source, target) = f.sessions_with_a_shared_gate();
+    let path = f.root.join("file.txt");
+    fs::write(&path, b"before").unwrap();
+    let mut undo = f.undo(Harness::Runner);
+    assert!(undo.snapshot(&source, &path, "edit").unwrap().is_some());
+    fs::write(&path, b"after").unwrap();
+    undo.record_post_mutation_states();
+    drop(undo);
+
+    let done = copy(
+        &f.stores,
+        serde_json::from_value(json!({"request_key":"copy","folder":f.root,
+            "from":{"harness":"opencode2","session":source},
+            "to":{"harness":"broca","session":target}}))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(done.undo_entries, 1);
+    f.undo(Harness::Runner)
+        .restore_latest(&target, &path)
+        .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"before");
 }
 
 #[test]
@@ -520,8 +566,18 @@ fn keyless_copy_exports_keyed_siblings_but_drops_other_keyless_roots() {
 }
 
 #[test]
+fn copy_from_an_unregistered_folder_succeeds_when_there_is_nothing_to_copy() {
+    let f = Fixture::new();
+    let folder = f.root.parent().unwrap();
+    assert_eq!(f.copy(folder).unwrap(), Done::default());
+    assert!(f.copy(folder).unwrap().already_done);
+    assert!(!f.stores.storage_root.join("runner").exists());
+}
+
+#[test]
 fn copy_refuses_an_outside_folder_and_unusable_root_records() {
     let f = Fixture::new();
+    f.seed(&f.root.join("edit.txt"));
     f.assert_refused_without_writes(f.root.parent().unwrap());
 
     for (field, value) in [

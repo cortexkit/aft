@@ -187,6 +187,22 @@ impl AppContext {
             .request(storage_dir, harness);
     }
 
+    pub fn project_permission_connection(&self) -> Option<PathBuf> {
+        self.app()
+            .subc_connection_file()
+            .or_else(crate::gh_shim::configured_connection_file)
+    }
+
+    pub fn project_permission_lookup(
+        &self,
+        path: &Path,
+    ) -> aft_base::project_permission::ProjectLookup {
+        aft_edit::agent_data::permission_projects::lookup(
+            self.project_permission_connection(),
+            path,
+        )
+    }
+
     pub fn bash_background(&self) -> &BgTaskRegistry {
         &self.bash_background
     }

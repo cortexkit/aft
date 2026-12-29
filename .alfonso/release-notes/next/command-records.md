@@ -1,1 +1,0 @@
-- To limit database growth, AFT now clears eligible records of finished commands after seven days instead of 30. This does not change how long it keeps command output.

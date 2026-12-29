@@ -103,9 +103,14 @@ impl TrackedBindings {
         self.approximate_by_name.remove(name);
     }
 
-    fn mark_approximate(&mut self, name: &str) {
-        if let Some(approximate) = self.approximate_by_name.get_mut(name) {
-            *approximate = true;
+    pub(super) fn overwrite(&mut self, name: &str, may_be_skipped: bool) {
+        if may_be_skipped {
+            // The assignment may not run, so an earlier value can survive.
+            if let Some(approximate) = self.approximate_by_name.get_mut(name) {
+                *approximate = true;
+            }
+        } else {
+            self.kill(name);
         }
     }
 
@@ -169,12 +174,8 @@ impl TrackedBindings {
                 if !format_string_reads(node, source, &name) {
                     self.kill(&name);
                 }
-            } else if control_flow_uncertain {
-                // Because an assignment inside a conditional or loop may be skipped,
-                // retain the previously tracked path and mark subsequent uses as approximate.
-                self.mark_approximate(&name);
             } else {
-                self.kill(&name);
+                self.overwrite(&name, control_flow_uncertain);
             }
         }
         if let Some((binding, approximate)) = carried {
@@ -373,11 +374,23 @@ fn inner_functions<'tree>(node: Node<'tree>, found: &mut Vec<Node<'tree>>) {
     }
 }
 
-fn is_function(node: Node<'_>) -> bool {
+pub(super) fn is_function(node: Node<'_>) -> bool {
     function_container(node.kind())
         || ["parameters", "parameter"]
             .iter()
             .any(|field| node.child_by_field_name(field).is_some())
+}
+
+/// A nested function's parameter bindings, excluding type and default values.
+pub(super) fn parameter_names(function: Node<'_>, source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(parameters) = function
+        .child_by_field_name("parameters")
+        .or_else(|| function.child_by_field_name("parameter"))
+    {
+        pattern_names(parameters, source, &mut names);
+    }
+    names
 }
 
 /// Whether the assignment `node` makes its target a local of the function
@@ -582,7 +595,16 @@ fn pattern_names(pattern: Node<'_>, source: &str, names: &mut Vec<String>) {
         loop {
             // The type of a struct pattern, the key a property is read from
             // and the default of an absent one bind nothing.
-            if !matches!(cursor.field_name(), Some("type" | "key" | "right")) {
+            let parameter_default = cursor.field_name() == Some("value")
+                && matches!(
+                    pattern.kind(),
+                    "required_parameter"
+                        | "optional_parameter"
+                        | "default_parameter"
+                        | "typed_default_parameter"
+                );
+            if !parameter_default && !matches!(cursor.field_name(), Some("type" | "key" | "right"))
+            {
                 pattern_names(cursor.node(), source, names);
             }
             if !cursor.goto_next_sibling() {

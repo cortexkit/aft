@@ -1,0 +1,1 @@
+- Restoring a checkpoint refuses incompatible snapshots for files that now share a hard link.

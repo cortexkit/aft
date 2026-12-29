@@ -132,13 +132,23 @@ function redactAssignments(content: string, commandContext: boolean): string {
   return sanitized;
 }
 
+// The same rule as in AFT's log: quotes and brackets end a user name, and an
+// apostrophe may be part of a password, except where it looks like the end of
+// a quoted address (`'https://host:443','me@host'`).
+const URL_USER = `[^@\\s/?#"'<>|\\\\:]`;
+const URL_PASSWORD = `(?:[^@\\s/?#"'<>|\\\\]|'+[^@\\s/?#"'<>|\\\\,;:)\\]}])*'*`;
+const URL_USERINFO = new RegExp(
+  `\\b([a-z][a-z0-9+.-]*://)(?:${URL_USER}+(?::${URL_PASSWORD})?|:${URL_PASSWORD})@`,
+  "gi",
+);
+
 /**
  * Mask credentials only (tokens, URL userinfo, credential key/values, email
  * addresses), leaving paths alone. `sanitizeContent` adds the path and
  * username passes on top.
  */
 export function redactSecrets(content: string): string {
-  let sanitized = content;
+  let sanitized = content.replace(URL_USERINFO, `$1${URL_CREDENTIAL_PLACEHOLDER}@`);
 
   sanitized = sanitized.replace(
     /\b((?:Proxy-)?Authorization[^\S\r\n]*:[^\S\r\n]*(?:Bearer|Basic)[^\S\r\n]+)[A-Za-z0-9._~+/-]+=*/gi,
@@ -167,10 +177,6 @@ export function redactSecrets(content: string): string {
         : match,
   );
   sanitized = redactAssignments(sanitized, false);
-  sanitized = sanitized.replace(
-    /\b([a-z][a-z0-9+.-]*:\/\/)[^@\s/?#]+@/gi,
-    `$1${URL_CREDENTIAL_PLACEHOLDER}@`,
-  );
   sanitized = sanitized.replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "<EMAIL>");
 
   // Session and request IDs often look like tokens. Only the shell command

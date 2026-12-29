@@ -35,6 +35,7 @@ use crate::db::access_grants::ScopeKey;
 use crate::db::{program_grants, remote_grant_rows};
 use crate::executor::Executor;
 use crate::late_result_bus::grant_revokes::{self, Outcome};
+use aft_base::project_permission::{registered_id, ProjectIndex};
 use cortexkit_causes::{Causes, Started, Text, Value as PhraseValue};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -112,6 +113,7 @@ pub(super) fn spawn_request(
     let frame = frame.clone();
     let metrics = Arc::clone(metrics);
     let db = shared_app.db();
+    let project_connection = shared_app.subc_connection_file();
     let executor = Arc::clone(executor);
     let bash = bash.clone();
     tokio::spawn(async move {
@@ -127,7 +129,11 @@ pub(super) fn spawn_request(
                 }
             }
             on_database_worker(move || {
-                answer(db.as_deref(), &request, |grant| {
+                let projects = (request.operation() == LIST_OPERATION
+                    && request.agent_id().is_none())
+                .then(|| project_connection.and_then(crate::agent_data::permission_projects::index))
+                .flatten();
+                answer_with_projects(db.as_deref(), &request, projects.as_ref(), |grant| {
                     stop_revoked(&executor, &bash, grant)
                 })
             })
@@ -428,6 +434,26 @@ fn program_row_json(row: program_grants::Row) -> Value {
     value
 }
 
+fn current_program_row(
+    conn: &rusqlite::Connection,
+    mut row: program_grants::Row,
+    projects: Option<&ProjectIndex>,
+) -> Result<Value, ErrorBody> {
+    if let Some(projects) = projects {
+        let id = registered_id(row.project_id.as_deref());
+        let owner = id.or_else(|| projects.legacy_owner(&row.project_root));
+        if let Some(owner) = owner {
+            if id.is_none() {
+                program_grants::bind_legacy(conn, &row, owner).map_err(read_failure)?;
+            }
+            if let Some(root) = projects.current_root(owner, &row.project_root) {
+                row.project_root = root.to_path_buf();
+            }
+        }
+    }
+    Ok(program_row_json(row))
+}
+
 fn paths_value(paths: &[PathBuf]) -> (String, PhraseValue) {
     let names: Vec<_> = paths
         .iter()
@@ -518,10 +544,20 @@ fn fits_json_budget(value: &Value, bytes: usize) -> bool {
 }
 
 /// `permissions.list`: every live saved grant, or one agent's.
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn list(
     conn: &rusqlite::Connection,
     agent_id: Option<&str>,
     homes: &[PathBuf],
+) -> Result<Value, ErrorBody> {
+    list_with_projects(conn, agent_id, homes, None)
+}
+
+fn list_with_projects(
+    conn: &rusqlite::Connection,
+    agent_id: Option<&str>,
+    homes: &[PathBuf],
+    projects: Option<&ProjectIndex>,
 ) -> Result<Value, ErrorBody> {
     let rows = crate::db::access_grant_rows::live_rows(conn).map_err(read_failure)?;
     let mut grants: Vec<Value> = rows
@@ -536,12 +572,9 @@ pub fn list(
             .map(|row| remote_row_json(row, homes)),
     );
     if agent_id.is_none() {
-        grants.extend(
-            program_grants::list(conn, None)
-                .map_err(read_failure)?
-                .into_iter()
-                .map(program_row_json),
-        );
+        for row in program_grants::list(conn, None).map_err(read_failure)? {
+            grants.push(current_program_row(conn, row, projects)?);
+        }
     }
     let mut result = json!({ "grants": grants });
     if !fits_json_budget(&result, MAX_WORDED_LIST_BYTES) {
@@ -743,9 +776,19 @@ pub(super) fn start_revoke_reader(
 }
 
 /// Delete before stopping commands, so later calls cannot get the revoked grant.
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
 pub fn answer(
     db: Option<&GrantDb>,
     request: &Request,
+    stop: impl FnOnce(RevokedGrant<'_>) -> usize,
+) -> Result<Value, ErrorBody> {
+    answer_with_projects(db, request, None, stop)
+}
+
+fn answer_with_projects(
+    db: Option<&GrantDb>,
+    request: &Request,
+    projects: Option<&ProjectIndex>,
     stop: impl FnOnce(RevokedGrant<'_>) -> usize,
 ) -> Result<Value, ErrorBody> {
     let started = (request.operation() == REVOKE_OPERATION).then_some(Started::NO);
@@ -754,7 +797,7 @@ pub fn answer(
         let conn = db
             .lock()
             .map_err(|_| database_unavailable("grant database lock poisoned", started))?;
-        return list(&conn, request.agent_id(), &home_folders());
+        return list_with_projects(&conn, request.agent_id(), &home_folders(), projects);
     }
     let (outcome, stopped) = apply_revoke(db, request.grant_id(), None, stop)?;
     Ok(if outcome == Outcome::Revoked {

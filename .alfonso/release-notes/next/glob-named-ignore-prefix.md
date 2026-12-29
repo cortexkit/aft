@@ -1,0 +1,1 @@
+- Glob keeps ordinary matches alongside results from an explicitly named ignored folder.

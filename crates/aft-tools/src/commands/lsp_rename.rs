@@ -341,7 +341,7 @@ fn collect_workspace_edit_changes(
 
     if let Some(changes) = &edit.changes {
         for (uri, edits) in changes {
-            let path = path_for_uri(uri, ctx, req_id)?;
+            let path = path_for_uri(uri, sent_texts, ctx, req_id)?;
             let edits = edits.iter().map(|text_edit| PendingTextEdit {
                 range: text_edit.range,
                 new_text: text_edit.new_text.clone(),
@@ -356,7 +356,7 @@ fn collect_workspace_edit_changes(
 
     let mut add_document = |document_edit: &TextDocumentEdit| {
         let document = &document_edit.text_document;
-        let path = path_for_uri(&document.uri, ctx, req_id)?;
+        let path = path_for_uri(&document.uri, sent_texts, ctx, req_id)?;
         if !sent_texts.has_version(&path, document.version) {
             return Err(stale_file_response(ctx, req_id, &path));
         }
@@ -688,7 +688,12 @@ fn compare_ranges(left: &Range, right: &Range) -> std::cmp::Ordering {
     (left.start, left.end).cmp(&(right.start, right.end))
 }
 
-fn path_for_uri(uri: &lsp_types::Uri, ctx: &AppContext, req_id: &str) -> Result<PathBuf, Response> {
+fn path_for_uri(
+    uri: &lsp_types::Uri,
+    sent_texts: &SentTexts,
+    ctx: &AppContext,
+    req_id: &str,
+) -> Result<PathBuf, Response> {
     let path = uri_to_path(uri).ok_or_else(|| {
         Response::error(
             req_id,
@@ -699,7 +704,14 @@ fn path_for_uri(uri: &lsp_types::Uri, ctx: &AppContext, req_id: &str) -> Result<
             ),
         )
     })?;
-    validate_content_path(ctx, req_id, &path)
+    let path = validate_content_path(ctx, req_id, &path)?;
+    if !sent_texts.has_target(uri, &path) {
+        let error = AftError::FileChangedSinceRead {
+            path: path.display().to_string(),
+        };
+        return Err(Response::error(req_id, error.code(), error.to_string()));
+    }
+    Ok(path)
 }
 
 fn line_col_to_byte_lsp(source: &str, line: u32, character: u32) -> Result<usize, LspError> {
@@ -741,6 +753,106 @@ thread_local! {
 mod tests {
     use super::*;
     use lsp_types::Position;
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_refuses_a_document_whose_link_target_changed() {
+        use crate::lsp::registry::ServerKind;
+        use std::{
+            fs,
+            os::unix::fs::{symlink, PermissionsExt},
+        };
+        for (switched, versioned) in [(false, true), (true, true), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let ctx = crate::test_context(
+                Box::new(crate::parser::TreeSitterProvider::new()),
+                crate::config::Config {
+                    project_root: Some(root.clone()),
+                    storage_dir: Some(root.join("storage")),
+                    ..Default::default()
+                },
+            );
+            let link = root.join("lib.rs");
+            let original = root.join("first");
+            let different = root.join("second");
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname='example'\nversion='1.0.0'\n",
+            )
+            .unwrap();
+            fs::write(&original, "fn old() {}\n").unwrap();
+            fs::write(&different, "fn log() {}\n").unwrap();
+            symlink(&original, &link).unwrap();
+            let server = root.join("server.py");
+            // Return edits for the document that was opened, even if a build
+            // has replaced the source link during the request.
+            fs::write(
+                &server,
+                r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(__file__).parent
+stdin = sys.stdin.buffer
+while True:
+    header = stdin.readline()
+    if not header: break
+    size = int(header.split(b':')[1])
+    while stdin.readline().strip(): pass
+    msg = json.loads(stdin.read(size))
+    method = msg.get('method')
+    if method == 'exit': break
+    if method == 'textDocument/didOpen':
+        doc = msg['params']['textDocument']
+    if 'id' not in msg: continue
+    reply = None
+    if method == 'initialize':
+        reply = {'capabilities': {'renameProvider': True, 'textDocumentSync': 1}}
+    elif method == 'textDocument/rename':
+        uri = msg['params']['textDocument']['uri']
+        assert uri == doc['uri'] == (root / 'lib.rs').as_uri()
+        assert doc['text'] == 'fn old() {}\n'
+        if os.environ['SIMULATE_SWITCH'] == 'yes':
+            (root / 'tmp.rs').symlink_to(root / 'second')
+            (root / 'tmp.rs').replace(root / 'lib.rs')
+        span = {'start':{'line':0,'character':3}, 'end':{'line':0,'character':6}}
+        edit = {'range':span,'newText':'new'}
+        if os.environ['VERSIONED'] == 'yes':
+            reply = {'documentChanges':[{'textDocument':{'uri':uri,'version':doc['version']},
+                                         'edits':[edit]}]}
+        else:
+            reply = {'changes':{uri.replace('lib.rs', '%6cib.rs'):[edit]}}
+    data = json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':reply})
+    print(f'Content-Length: {len(data)}\r\n\r\n{data}',end='',flush=True)
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+            {
+                let mut manager = ctx.lsp();
+                manager.override_binary(ServerKind::Rust, server);
+                manager.set_extra_env("SIMULATE_SWITCH", if switched { "yes" } else { "no" });
+                manager.set_extra_env("VERSIONED", if versioned { "yes" } else { "no" });
+            }
+            let request = serde_json::from_value(serde_json::json!({
+                "id":"r", "command":"lsp_rename", "file":link,
+                "line":1, "character":4, "new_name":"new",
+            }))
+            .unwrap();
+            let result = handle_lsp_rename(&request, &ctx);
+            let _ = ctx.lsp().shutdown_all();
+            if !switched {
+                assert!(result.success, "{result:?}");
+                assert_eq!(fs::read_to_string(&original).unwrap(), "fn new() {}\n");
+            } else {
+                assert!(!result.success, "{result:?}");
+                assert_eq!(result.data["code"], "file_changed_since_read");
+                assert_eq!(fs::read_link(&link).unwrap(), different);
+                assert_eq!(fs::read_to_string(&original).unwrap(), "fn old() {}\n");
+            }
+            assert_eq!(fs::read_to_string(&different).unwrap(), "fn log() {}\n");
+        }
+    }
 
     /// The new text is written beside the file and then takes its place, so an
     /// interruption leaves the old text or the new one.

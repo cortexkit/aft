@@ -362,7 +362,12 @@ mod incident_tests {
         let project = tempfile::tempdir().unwrap();
         let ctx = context(project.path());
         let req = delete_request(Path::new(".."));
-        match unlink_pinned(&req, &ctx, Path::new(".."), &mut OpenFileCheck::default()) {
+        let path = Path::new("..");
+        let seen = super::super::delete_tree::EntryVersion::observed(
+            path,
+            &std::fs::symlink_metadata(path).unwrap(),
+        );
+        match unlink_pinned(&req, &ctx, path, &mut OpenFileCheck::default(), &seen) {
             Err(UnlinkError::Refused(response)) => {
                 assert_eq!(
                     response.data["code"], "invalid_request",
@@ -771,11 +776,14 @@ fn delete_one_or_dir(
         );
     }
 
+    let seen = super::delete_tree::EntryVersion::observed(&path, &metadata);
     if let Some(reason) = no_backup {
         // Nothing here would be backed up, so there is no undo whose shape a
         // symlink, hard link, or special file could break: delete the entry
         // itself (never a link's target) and report why undo is unavailable.
-        return delete_entry_without_backup(req, ctx, &path, file, op_id, reason, open_files);
+        return delete_entry_without_backup(
+            req, ctx, &path, file, op_id, reason, open_files, &seen,
+        );
     }
 
     let mut warnings = Vec::new();
@@ -836,7 +844,7 @@ fn delete_one_or_dir(
     // The entry itself is unlinked, never a symlink's target. On Unix that
     // happens relative to the directory that was authorized for it; on other
     // platforms it is removed by path after authorization.
-    if let Err(error) = unlink_pinned(req, ctx, &path, open_files) {
+    if let Err(error) = unlink_pinned(req, ctx, &path, open_files, &seen) {
         // A failed remove leaves this file unchanged. Discard its snapshot so
         // the failed request does not become a phantom undo operation.
         ctx.backup()
@@ -1040,11 +1048,13 @@ fn delete_entry_without_backup(
     op_id: &str,
     reason: crate::backup::BackupSkippedReason,
     open_files: &mut OpenFileCheck,
+    seen: &super::delete_tree::EntryVersion,
 ) -> Result<serde_json::Value, DeleteError> {
     // The entry itself is unlinked, never a symlink's target. On Unix that
     // happens relative to the directory that was authorized for it; on other
     // platforms it is removed by path after authorization.
-    unlink_pinned(req, ctx, path, open_files).map_err(|error| error.into_delete_error(req))?;
+    unlink_pinned(req, ctx, path, open_files, seen)
+        .map_err(|error| error.into_delete_error(req))?;
     ctx.backup()
         .lock()
         .record_skipped_without_snapshot(req.session(), path, op_id, reason);
@@ -1196,6 +1206,7 @@ fn unlink_pinned(
     ctx: &AppContext,
     path: &Path,
     open_files: &mut OpenFileCheck,
+    seen: &super::delete_tree::EntryVersion,
 ) -> Result<(), UnlinkError> {
     use aft_base::call_places::{held_folder, plain};
     use std::os::fd::AsRawFd;
@@ -1262,6 +1273,10 @@ fn unlink_pinned(
     crate::edit::remote_links::check_at(directory.as_raw_fd(), &name, path)
         .map_err(UnlinkError::Io)?;
     let watched = aft_base::settings_notes::watch(path);
+    let current = super::delete_tree::stat_entry(&directory, &name).map_err(UnlinkError::Io)?;
+    if !seen.matches(&current, None) {
+        return Err(entry_changed(req, path));
+    }
     // SAFETY: `directory` is an open descriptor for the whole call and `name`
     // is a NUL-terminated single path component.
     if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
@@ -1289,18 +1304,10 @@ fn unlink_pinned(
     ctx: &AppContext,
     path: &Path,
     open_files: &mut OpenFileCheck,
+    seen: &super::delete_tree::EntryVersion,
 ) -> Result<(), UnlinkError> {
     use crate::commands::delete_tree::win::{dispose, location, open_entry};
-    let changed = || {
-        UnlinkError::Refused(Response::error(
-            &req.id,
-            "path_changed",
-            format!(
-                "delete_file: '{}' changed while it was being deleted; nothing was deleted",
-                path.display()
-            ),
-        ))
-    };
+    let changed = || entry_changed(req, path);
     if path.file_name().is_none() {
         return Err(no_entry_name(req, path));
     }
@@ -1335,12 +1342,27 @@ fn unlink_pinned(
         .map_err(UnlinkError::Refused)?;
     crate::edit::remote_links::check_open(&entry, path).map_err(UnlinkError::Io)?;
     let watched = aft_base::settings_notes::watch(path);
+    if !seen.matches(&entry) {
+        return Err(changed());
+    }
     dispose(&entry).map_err(UnlinkError::Io)?;
     drop(entry);
     if let Some(watched) = watched {
         watched.removed();
     }
     Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn entry_changed(req: &RawRequest, path: &Path) -> UnlinkError {
+    UnlinkError::Refused(Response::error(
+        &req.id,
+        "path_changed",
+        format!(
+            "delete_file: '{}' changed while it was being deleted; nothing was deleted",
+            path.display()
+        ),
+    ))
 }
 
 /// Targets that are neither Unix nor Windows have no way to delete through a
@@ -1352,6 +1374,7 @@ fn unlink_pinned(
     _ctx: &AppContext,
     path: &Path,
     _open_files: &mut OpenFileCheck,
+    _seen: &super::delete_tree::EntryVersion,
 ) -> Result<(), UnlinkError> {
     Err(UnlinkError::Refused(Response::error(
         &req.id,

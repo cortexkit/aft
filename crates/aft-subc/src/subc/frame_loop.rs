@@ -984,13 +984,20 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     }
                     FrameType::Request => {
                         let route = route_key(frame.header.channel, frame.header.epoch);
+                        let corr = frame.header.corr;
+                        if step_resume.is_some() {
+                            dispatch_path_metrics.tool_waits_for_step(route, corr, false);
+                        }
                         let decoded = DecodedFrame { frame, phase_trace, parsed_body, confinement, launch_restore, codemode_policies };
                         let decoded = if step_resume.is_some() || ledger_waited || database_waited {
                             decoded
                         } else {
                             match step_order.admit(decoded, routes.get(&route)) {
                                 step_order::Admission::Ready(decoded) => decoded,
-                                step_order::Admission::Wait => continue,
+                                step_order::Admission::Wait => {
+                                    dispatch_path_metrics.tool_waits_for_step(route, corr, true);
+                                    continue;
+                                }
                                 step_order::Admission::Invalid(decoded, error) => {
                                     if let Err(error) = send_provider_error(&writer_tx, &dispatch_path_metrics, &decoded.frame, error).await {
                                         break Err(error);

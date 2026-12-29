@@ -1,0 +1,16 @@
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+==> PASS: cargo test --locked -p cerebellum-core --test it (0s)
+==> RUN: nounset scripts fail closed on EXIT
+ok: a one-line unguarded script is refused
+ok: a nonzero exit keeps its status after cleanup
+ok: empty arrays fail closed on Bash 3 and succeed on newer Bash
+fail-closed-exit: 18 checks passed
+scripts/lib/x11-ignored-fixture.sh: source fail-closed-exit.sh and trap fail_closed_exit on EXIT
+fail-closed EXIT scan: 85 shell files, 39 nounset/EXIT scripts
+==> FAIL: nounset scripts fail closed on EXIT (exit 1)
+==> RUN: fast-gate self-tests
+SELF-TEST PASSED: every scripts change selects the fail-closed EXIT source check
+SELF-TEST PASSED: a failing concurrent phase still fails the gate
+SELF-TEST PASSED: default mode collects both halves and reports a runner connection failure
+fast-gate phase tests: 29 checks, 0 failures
+==> PASS: fast-gate self-tests (24s)

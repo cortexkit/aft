@@ -30,7 +30,7 @@ pub(super) fn disclose_read_gaps(cache: &mut TerminalOutputCache, gaps: &[String
     }
 }
 
-fn render_raw_read(
+pub(super) fn render_raw_read(
     raw: BoundedRead,
     buffer: &BgBuffer,
     disk_truncation: DiskTruncation,
@@ -48,7 +48,7 @@ fn render_raw_read(
         offset_hint_eligible: false,
         offset_start_line: None,
         byte_truncated: raw.truncated,
-        disk_truncated_prefix_bytes: disk_truncation.total_prefix_bytes(),
+        disk_truncation,
         output_path: output_path.clone(),
         stderr_path: stderr_path.clone(),
         include_stderr_path,

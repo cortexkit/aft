@@ -1893,6 +1893,38 @@ fn an_open_stream_is_answered_and_its_end_forgets_it() {
 }
 
 #[test]
+fn a_call_that_waits_for_its_step_is_not_reported_as_unanswered() {
+    use std::cell::RefCell;
+    let metrics = super::DispatchPathMetrics::new();
+    let now = super::Instant::now();
+    let request = crate::subc::Frame::build_with_version(
+        crate::subc::PROTOCOL_VERSION,
+        crate::subc::FrameType::Request,
+        crate::subc::control_flags(),
+        24,
+        1,
+        1189,
+        serde_json::to_vec(&serde_json::json!({"name":"read"})).unwrap(),
+    )
+    .unwrap();
+    let route = super::super::route_key(24, 1);
+    let lines = RefCell::new(Vec::new());
+    let sink = |line: &str| lines.borrow_mut().push(line.to_string());
+
+    metrics.tool_received(&request, now);
+    metrics.tool_waits_for_step(route, 1189, true);
+    metrics.warn_unanswered_tools_with(now + super::Duration::from_secs(300), &sink);
+    assert!(lines.borrow().is_empty());
+
+    metrics.tool_waits_for_step(route, 1189, false);
+    let resumed = super::Instant::now();
+    metrics.warn_unanswered_tools_with(resumed + super::Duration::from_secs(20), &sink);
+    assert!(lines.borrow().is_empty());
+    metrics.warn_unanswered_tools_with(resumed + super::Duration::from_secs(26), &sink);
+    assert!(lines.borrow()[0].contains("name=read channel=24 epoch=1 corr=1189"));
+}
+
+#[test]
 fn bash_deadline_watchdog_logs_unanswered_calls_until_actual_write() {
     use std::cell::RefCell;
     let metrics = super::DispatchPathMetrics::new();

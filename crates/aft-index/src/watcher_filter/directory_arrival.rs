@@ -126,11 +126,16 @@ fn expand_with_limits(
             continue;
         }
         config.counters.note_directory_arrival();
+        let reconcile = matches!(
+            event.kind,
+            notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+        ) && held.holds(&path);
         let result = scan(
             config,
             matcher,
             &worktrees,
             &path,
+            reconcile,
             &mut budget,
             &mut changes,
             intake,
@@ -151,6 +156,7 @@ fn scan(
     matcher: &SharedGitignore,
     worktrees: &NestedWorktreeBoundary,
     arrival: &Path,
+    reconcile: bool,
     budget: &mut Budget,
     changes: &mut Vec<PathBuf>,
     intake: &mut intake::Intake,
@@ -190,6 +196,11 @@ fn scan(
         let mut entry = budget.next(&mut entries)?;
         if initial {
             initial = false;
+            // The current files cannot tell the index which old files departed.
+            // Keep the renamed directory too, so the index compares its subtree.
+            if reconcile {
+                changes.push(directory.clone());
+            }
             if entry.is_none() {
                 config.counters.note_empty_directory();
                 return Ok(());
@@ -274,6 +285,130 @@ mod tests {
         notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::Folder))
             .set_info(DIRECTORY_ARRIVAL_INFO)
             .add_path(path.to_path_buf())
+    }
+
+    #[test]
+    fn directory_arrival_replaces_old_callers_in_the_ready_index() {
+        check_replacement_callers(false);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a live macOS FSEvents service"]
+    fn fsevents_directory_replacement_replaces_old_callers_in_the_ready_index() {
+        check_replacement_callers(true);
+    }
+
+    fn check_replacement_callers(native: bool) {
+        use crate::data_layer::callgraph_store_adapter::callers_result;
+        use crate::data_layer::runtime::{DataCheckout, Fresh};
+
+        let (temp, _, _) = fixture();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("project");
+        let folder = root.join("src");
+        fs::create_dir_all(&folder).unwrap();
+        let target = root.join("lib.ts");
+        fs::write(&target, "export function target() {}\n").unwrap();
+        let caller = |name| {
+            format!("import {{target}} from '../lib';\nexport function {name}() {{target();}}\n")
+        };
+        fs::write(folder.join("old.ts"), caller("departed")).unwrap();
+        let checkout = DataCheckout::open(&root, &base.join("store"), None).unwrap();
+        let callers = || {
+            let Fresh::Ready(view) = checkout.fresh_view(Duration::from_secs(30)) else {
+                panic!("call graph did not reach Ready");
+            };
+            callers_result(&view.callgraph(), &target, "target", 1, true).unwrap()
+        };
+        let initial = callers();
+        assert_eq!(initial.total_callers, 1, "{initial:?}");
+        assert!(format!("{initial:?}").contains("departed"));
+
+        let (tx, rx) = watcher_dispatch_channel();
+        let (raw_tx, raw_rx) = raw_event_channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let matcher = Arc::new(RwLock::new(None));
+        let generation = Arc::new(AtomicU64::new(0));
+        let mut filter = WatcherFilterThread::new(
+            WatcherFilterConfig::new(root.clone(), None),
+            Arc::clone(&matcher),
+            Arc::clone(&generation),
+            tx,
+            Arc::clone(&shutdown),
+        );
+        let worker = thread::spawn(move || filter.run(raw_rx));
+        #[cfg(target_os = "macos")]
+        let watcher = native.then(|| {
+            crate::watcher_backend::ProjectWatcher::create(
+                root.clone(),
+                Vec::new(),
+                raw_tx.clone(),
+                matcher,
+                generation,
+            )
+            .unwrap()
+        });
+        let wait_for_cookie = |name: &str| {
+            let cookie = root.join(name);
+            fs::write(&cookie, b"").unwrap();
+            if !native {
+                raw_tx
+                    .send(Ok(notify::Event::new(notify::EventKind::Create(
+                        notify::event::CreateKind::File,
+                    ))
+                    .add_path(cookie.clone())))
+                    .unwrap();
+            }
+            let mut observed = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                {
+                    WatcherDispatchEvent::Paths(paths)
+                    | WatcherDispatchEvent::ContentOnlyPaths(paths)
+                    | WatcherDispatchEvent::PathsWithRemovals { paths, .. } => {
+                        observed.extend(paths)
+                    }
+                    WatcherDispatchEvent::CookieObserved(path) if path == cookie => {
+                        return observed
+                    }
+                    event => panic!("unexpected dispatch: {event:?}"),
+                }
+            }
+        };
+        wait_for_cookie(".aft-cookie-123-ready");
+
+        let incoming = base.join("incoming");
+        fs::create_dir(&incoming).unwrap();
+        fs::write(incoming.join("new.ts"), caller("arrived")).unwrap();
+        fs::rename(&folder, base.join("outgoing")).unwrap();
+        fs::rename(&incoming, &folder).unwrap();
+        if !native {
+            raw_tx
+                .send(Ok(notify::Event::new(notify::EventKind::Modify(
+                    notify::event::ModifyKind::Name(notify::event::RenameMode::Any),
+                ))
+                .set_info(DIRECTORY_ARRIVAL_INFO)
+                .add_path(folder.clone())))
+                .unwrap();
+        }
+        let paths = wait_for_cookie(".aft-cookie-123-replaced");
+        #[cfg(target_os = "macos")]
+        drop(watcher);
+        shutdown.store(true, Ordering::SeqCst);
+        drop(raw_tx);
+        worker.join().unwrap();
+
+        checkout.note_paths(&paths);
+        let refreshed = callers();
+        assert_eq!(refreshed.total_callers, 1, "{refreshed:?}; paths={paths:?}");
+        assert!(format!("{refreshed:?}").contains("arrived"));
+        if !native {
+            assert!(paths.contains(&folder.join("new.ts")), "{paths:?}");
+        }
     }
 
     #[test]

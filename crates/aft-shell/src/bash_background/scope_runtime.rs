@@ -690,7 +690,7 @@ impl BgTaskRegistry {
             state
                 .metadata
                 .mark_terminal(BgTaskStatus::Failed, Some(137), Some(monitor.reason()));
-            state.terminal_output_cache = None;
+            state.invalidate_terminal_preview();
             updated = true;
         }
         #[cfg(windows)]

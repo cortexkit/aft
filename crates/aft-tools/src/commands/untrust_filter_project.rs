@@ -15,7 +15,7 @@ pub fn handle_untrust_filter_project(req: &RawRequest, ctx: &AppContext) -> Resp
             );
         }
     };
-    if !project_root.exists() {
+    if !project_root.exists() && !project_root.is_absolute() {
         return Response::error(
             &req.id,
             "path_not_found",
@@ -33,7 +33,12 @@ pub fn handle_untrust_filter_project(req: &RawRequest, ctx: &AppContext) -> Resp
         }
     };
 
-    let result = crate::compress::trust::untrust_project(&storage_dir, &project_root);
+    let project = if project_root.exists() {
+        ctx.project_permission_lookup(&project_root)
+    } else {
+        aft_base::project_permission::ProjectLookup::Unavailable
+    };
+    let result = crate::compress::trust::untrust_project_for(&storage_dir, &project_root, &project);
     // The journal can already veto the grant even when saving the file failed.
     ctx.reset_filter_registry();
     match result {

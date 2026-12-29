@@ -301,9 +301,11 @@ pub(super) const RESTART_WATCH_PREVIEW_WITHHELD: &str =
 pub(super) const TRUNCATED_PREVIEW_WITHHELD: &str =
     "Output preview withheld because intact output is unavailable for credential masking; use bash_status.";
 
-const WATCH_SECRET_HALO_BYTES: usize = 1024;
-/// A watch preview is masked over whole lines (see `watch_mask_region`). When
-/// those lines exceed this many bytes, the preview is withheld instead.
+/// Prefer whole lines for masking. At a cut, this much surrounding context
+/// covers the bounded formats and exact values, including JSON secret values.
+/// Longer JSON values are not credentials for this projection; if a field
+/// seen in the window is still open at its end, withhold the intersecting
+/// range. Private-key blocks use their own marker and body-line checks.
 pub(super) const WATCH_PREVIEW_LINE_CAP_BYTES: usize =
     super::super::watch_lines::MASKING_LINE_CAP_BYTES;
 
@@ -679,6 +681,7 @@ impl BgTaskRegistry {
         bytes: &[u8],
         range: std::ops::Range<usize>,
         capture_boundaries: (bool, bool),
+        capture_offset: u64,
     ) -> Option<String> {
         if range.len() > WATCH_PREVIEW_LINE_CAP_BYTES {
             return None;
@@ -694,24 +697,90 @@ impl BgTaskRegistry {
             return None;
         }
         let task = self.task_for_session(task_id, session_id)?;
-        let ticket_digest = task
-            .lock_state()
-            .ok()?
-            .metadata
-            .completion_ticket_digest
-            .clone();
+        let (ticket_digest, restart_safe) = {
+            let state = task.lock_state().ok()?;
+            (
+                state.metadata.completion_ticket_digest.clone(),
+                state.metadata.has_safe_completion_redaction_after_restart(),
+            )
+        };
         let (starts_capture, ends_capture) = capture_boundaries;
+        if !watch_starts_after_cut_fragment(capture_offset, bytes, range.start, starts_capture) {
+            return None;
+        }
         let guard = task.completion_secrets.lock().ok()?;
+        let empty = crate::log_redact::SecretValues::default();
         Self::mask_window_with_values(
             bytes,
             range,
             starts_capture,
             ends_capture,
-            guard.as_ref()?,
+            guard.as_ref().or_else(|| restart_safe.then_some(&empty))?,
             ticket_digest.as_deref(),
         )
         .ok()
         .map(|(matched, _)| matched)
+    }
+
+    /// Project the match while its scan context is intact. Matching itself
+    /// always runs against the original capture.
+    #[doc(hidden)]
+    pub fn agent_watch_match(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        storage: &Path,
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        capture_boundaries: (bool, bool),
+        capture_offset: u64,
+    ) -> String {
+        let task = self.task_for_session(task_id, session_id);
+        let metadata = task
+            .as_ref()
+            .and_then(|task| task.lock_state().ok().map(|state| state.metadata.clone()))
+            .or_else(|| {
+                let resolved =
+                    resolve_task_layout(&session_tasks_dir(storage, session_id), task_id).ok()?;
+                let metadata = read_task_at(&resolved).ok()?;
+                (metadata.task_id == task_id
+                    && metadata.session_id == session_id
+                    && super::super::TaskIdentity::allows_current(
+                        metadata.launching_identity.as_ref(),
+                    ))
+                .then_some(metadata)
+            });
+        let incomplete = !capture_boundaries.1
+            && range.end == bytes.len()
+            && crate::log_redact::unfinished_key_word_at_end(&String::from_utf8_lossy(bytes));
+        let result = metadata
+            .ok_or_else(|| UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD))
+            .and_then(|metadata| {
+                let values = super::agent_output::agent_secret_values(&metadata, task.as_deref())?;
+                if !watch_starts_after_cut_fragment(
+                    capture_offset,
+                    bytes,
+                    range.start,
+                    capture_boundaries.0,
+                ) {
+                    return Err(UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD));
+                }
+                Self::mask_bounded_preview(
+                    bytes,
+                    range,
+                    capture_boundaries,
+                    &values,
+                    metadata.completion_ticket_digest.as_deref(),
+                    WATCH_PREVIEW_LINE_CAP_BYTES,
+                )
+            });
+        match result {
+            Ok((matched, _)) => matched,
+            Err(error) if incomplete && !error.restart => {
+                crate::log_redact::SECRET_PLACEHOLDER.into()
+            }
+            Err(error) => error.reason.into(),
+        }
     }
 
     pub(super) fn render_watch_preview_window_with_source(
@@ -723,27 +792,49 @@ impl BgTaskRegistry {
         ends_capture: bool,
     ) -> Result<((String, String), Arc<BgTask>), UnavailablePreview> {
         let task = self.task(task_id).ok_or_else(UnavailablePreview::restart)?;
-        let ticket_digest = task
+        let (ticket_digest, restart_safe) = task
             .lock_state()
             .ok()
-            .and_then(|state| state.metadata.completion_ticket_digest.clone());
-        let rendered = {
-            task.completion_secrets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .ok_or_else(UnavailablePreview::restart)
-                .and_then(|secrets| {
-                    Self::mask_window_with_values(
-                        bytes,
-                        range,
-                        starts_capture,
-                        ends_capture,
-                        secrets,
-                        ticket_digest.as_deref(),
-                    )
-                })?
+            .map(|state| {
+                (
+                    state.metadata.completion_ticket_digest.clone(),
+                    state.metadata.has_safe_completion_redaction_after_restart(),
+                )
+            })
+            .unwrap_or_default();
+        let empty = crate::log_redact::SecretValues::default();
+        let guard = task
+            .completion_secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let secrets = if let Some(secrets) = guard.as_ref() {
+            secrets
+        } else {
+            if !restart_safe {
+                return Err(UnavailablePreview::restart());
+            }
+            // Pushed notices keep the whole-line requirement after restart;
+            // an explicit watch reply can still use a bounded amount of
+            // surrounding output to check for credentials.
+            let text = String::from_utf8_lossy(bytes);
+            let shown = lossy_watch_offset(bytes, range.start, false)
+                ..lossy_watch_offset(bytes, range.end, true);
+            if whole_lines(&text, shown, starts_capture, ends_capture)
+                .is_none_or(|line| line.len() > WATCH_PREVIEW_LINE_CAP_BYTES)
+            {
+                return Err(UnavailablePreview::line_limit());
+            }
+            &empty
         };
+        let rendered = Self::mask_window_with_values(
+            bytes,
+            range,
+            starts_capture,
+            ends_capture,
+            secrets,
+            ticket_digest.as_deref(),
+        )?;
+        drop(guard);
         Ok((rendered, task))
     }
 
@@ -755,49 +846,57 @@ impl BgTaskRegistry {
         secrets: &crate::log_redact::SecretValues,
         ticket_digest: Option<&str>,
     ) -> Result<(String, String), UnavailablePreview> {
+        Self::mask_bounded_preview(
+            bytes,
+            range,
+            (starts_capture, ends_capture),
+            secrets,
+            ticket_digest,
+            WATCH_PREVIEW_LINE_CAP_BYTES,
+        )
+    }
+
+    pub(super) fn mask_bounded_preview(
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        (starts_capture, ends_capture): (bool, bool),
+        secrets: &crate::log_redact::SecretValues,
+        ticket_digest: Option<&str>,
+        line_cap: usize,
+    ) -> Result<(String, String), UnavailablePreview> {
         let text = String::from_utf8_lossy(bytes);
         // Extra masking context may end inside a character outside the
         // displayed range; decode the whole source neighborhood first.
         let mut range = lossy_watch_offset(bytes, range.start, false)
             ..lossy_watch_offset(bytes, range.end, true);
         align_watch_range(&text, &mut range);
-        if secrets.longest_value_len() > WATCH_SECRET_HALO_BYTES {
+        if secrets.longest_value_len() > WATCH_PREVIEW_LINE_CAP_BYTES {
             return Err(UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD));
         }
-        // A range can fit the byte window while its complete line exceeds the
-        // audited masking bound. Report that separately from a detected secret.
-        if whole_lines(&text, range.clone(), starts_capture, ends_capture)
-            .is_none_or(|line| line.len() > WATCH_PREVIEW_LINE_CAP_BYTES)
-        {
-            return Err(UnavailablePreview::line_limit());
-        }
-        let Some(region) = watch_mask_region(
+        let region = agent_mask_region(
             &text,
             &range,
             secrets,
-            starts_capture,
-            ends_capture,
-            WATCH_PREVIEW_LINE_CAP_BYTES,
-        ) else {
-            return Err(UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD));
-        };
+            (starts_capture, ends_capture),
+            line_cap,
+        )?;
         let mut range = range.start - region.start..range.end - region.start;
         let text = &text[region];
         // Exact environment values need their complete spelling before the
         // smaller ticket-only window is selected.
-        let masked_values = secrets.redact_range(text, Some(&mut range));
+        let masked_values = secrets.redact_output_range(text, Some(&mut range));
         let text = masked_values.as_ref();
         // Hash the displayed context plus 31 bytes on either side, enough to
         // include any 32-hex ticket crossing a display boundary.
-        let context = super::super::watches::context_range(&text, range.start, range.end);
+        let context = super::super::watches::context_range(text, range.start, range.end);
         let start = floor_char_boundary(
-            &text,
+            text,
             context
                 .start
                 .saturating_sub(crate::log_redact::TICKET_HALO_BYTES),
         );
         let end = ceil_char_boundary(
-            &text,
+            text,
             context
                 .end
                 .saturating_add(crate::log_redact::TICKET_HALO_BYTES)
@@ -807,11 +906,9 @@ impl BgTaskRegistry {
         let text = &text[start..end];
         // The scanner finds the watch on raw bytes. Only its presentation is
         // masked, before the context window can split a credential.
-        let Ok(masked) = crate::log_redact::redact_ticket_digest_range(
-            text,
-            &mut range,
-            ticket_digest.as_deref(),
-        ) else {
+        let Ok(masked) =
+            crate::log_redact::redact_ticket_digest_range(text, &mut range, ticket_digest)
+        else {
             return Err(UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD));
         };
         align_watch_range(&masked, &mut range);
@@ -822,6 +919,84 @@ impl BgTaskRegistry {
             matched.to_string(),
             super::super::watches::context_snippet(&masked, range.start, range.end),
         ))
+    }
+
+    pub(super) fn mask_agent_stream_window(
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        capture_boundaries: (bool, bool),
+        secrets: &crate::log_redact::SecretValues,
+        ticket: Option<&str>,
+    ) -> Result<String, UnavailablePreview> {
+        let text = String::from_utf8_lossy(bytes);
+        let range = lossy_watch_offset(bytes, range.start, false)
+            ..lossy_watch_offset(bytes, range.end, true);
+        let region = agent_mask_region(
+            &text,
+            &range,
+            secrets,
+            capture_boundaries,
+            WATCH_PREVIEW_LINE_CAP_BYTES,
+        )?;
+        let mut range = range.start - region.start..range.end - region.start;
+        let values = secrets.redact_stream_range(&text[region], &mut range);
+        crate::log_redact::shells_ticket_range(&values, range, ticket)
+            .map_err(|_| UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD))
+    }
+
+    /// Project a retained terminal sample before combining its pieces or
+    /// compressing them. Each input already has the credential halo at its cuts.
+    pub(super) fn mask_sample_window(
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        starts_capture: bool,
+        ends_capture: bool,
+        secrets: &crate::log_redact::SecretValues,
+        ticket: Option<&str>,
+    ) -> Option<String> {
+        let text = String::from_utf8_lossy(bytes);
+        let range = if matches!(text, Cow::Borrowed(_)) {
+            range
+        } else {
+            lossy_watch_offset(bytes, range.start, true)
+                ..lossy_watch_offset(bytes, range.end, false)
+        };
+        let start = ceil_char_boundary(&text, range.start);
+        let mut range = start..floor_char_boundary(&text, range.end).max(start);
+        let needs_format = crate::log_redact::shells_may_need_format_context(&text);
+        if needs_format && crate::log_redact::json_secret_value_open_at_end(&text, range.end) {
+            // A whole finished stream can mask through EOF. If the file was
+            // cut here, the visible part cannot be released on its own.
+            return (starts_capture && ends_capture && range == (0..text.len()))
+                .then(|| {
+                    super::agent_output::mask_text_bounded_ticket(&text, secrets, ticket)
+                        .ok()
+                        .map(Cow::into_owned)
+                })
+                .flatten();
+        }
+        if !starts_capture && !crate::log_redact::has_private_key_marker(&text[..range.start]) {
+            let first_line = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+            let last_line = text[range.end..]
+                .find('\n')
+                .map_or(text.len(), |i| range.end + i);
+            let shown_lines = &text[first_line..last_line];
+            let unmarked = shown_lines
+                .split_once("PRIVATE KEY-----")
+                .map_or(shown_lines, |(before, _)| before);
+            if unmarked
+                .lines()
+                .any(crate::log_redact::looks_like_private_key_body)
+            {
+                return None;
+            }
+        }
+        let values = if needs_format || !secrets.is_empty() {
+            secrets.redact_stream_range(&text, &mut range)
+        } else {
+            Cow::Borrowed(text.as_ref())
+        };
+        crate::log_redact::shells_ticket_range(&values, range, ticket).ok()
     }
 
     pub(super) fn shell_mask_window_with_values(
@@ -838,35 +1013,7 @@ impl BgTaskRegistry {
         let mut range = lossy_watch_offset(bytes, range.start, false)
             ..lossy_watch_offset(bytes, range.end, true);
         align_watch_range(&text, &mut range);
-        if prior_multiline.0 {
-            // Three unescaped quotes close any value or field opening that
-            // could have begun before this bounded source window.
-            let mut known = false;
-            let mut escaped = false;
-            let mut quotes = 0;
-            for byte in text.as_bytes().iter().copied().take(range.start) {
-                if !known {
-                    if byte != b'\\' {
-                        known = true;
-                    }
-                    continue;
-                }
-                if byte == b'\\' {
-                    escaped = !escaped;
-                    continue;
-                }
-                if byte == b'"' && !escaped {
-                    quotes += 1;
-                }
-                escaped = false;
-            }
-            if quotes < 3 {
-                return None;
-            }
-        }
-        if prior_multiline.1
-            && !crate::log_redact::shells_private_boundary_before(&text, range.start)
-        {
+        if !multiline_prefix_is_known(&text[..range.start], prior_multiline) {
             return None;
         }
         if crate::log_redact::json_secret_value_open_at_end(&text, range.end) {
@@ -895,17 +1042,8 @@ impl BgTaskRegistry {
         crate::log_redact::shells_ticket_range(&values, range, ticket_digest).ok()
     }
 
-    pub(super) fn completion_preview_for_notice(
-        &self,
-        metadata: &PersistedTask,
-        cache: &TerminalOutputCache,
-        paths: Option<&TaskPaths>,
-    ) -> (String, bool, Option<usize>) {
-        self.masked_terminal_preview(metadata, cache, paths, true)
-    }
-
-    /// Shell replies use the terminal render's cap, not the smaller notice cap,
-    /// but need the same intact-output masking and restart-safety checks.
+    /// Shell replies keep the terminal render's cap and can use the credentials
+    /// currently known after a restart. Notices require the launch's context.
     pub(super) fn terminal_preview_for_reply(
         &self,
         metadata: &PersistedTask,
@@ -915,25 +1053,41 @@ impl BgTaskRegistry {
         if cache.output_preview.is_empty() {
             return (String::new(), cache.output_truncated);
         }
-        let (text, truncated, _) = self.masked_terminal_preview(metadata, cache, paths, false);
-        (text, truncated)
+        if cache.kind == TerminalOutputKind::Structured && cache.output_truncated {
+            // This branch contains only the generated artifact pointer.
+            return (cache.output_preview.clone(), true);
+        }
+        let task = self.task(&metadata.task_id);
+        let withhold = |reason| {
+            let (text, truncated, _) = withheld_preview(reason, cache);
+            (text, truncated)
+        };
+        let secrets = match super::agent_output::agent_secret_values(metadata, task.as_deref()) {
+            Ok(values) => values,
+            Err(error) => return withhold(error.reason),
+        };
+        let Some(paths) = task.as_ref().map(|task| &task.paths).or(paths) else {
+            return withhold(TRUNCATED_PREVIEW_WITHHELD);
+        };
+        let buffer = BgBuffer::registered(paths, BgMode::Pipes);
+        self.project_terminal_reply(metadata, cache, paths, &buffer, &secrets)
     }
 
-    fn masked_terminal_preview(
+    pub(super) fn completion_preview_for_notice(
         &self,
         metadata: &PersistedTask,
         cache: &TerminalOutputCache,
         paths: Option<&TaskPaths>,
-        notice: bool,
     ) -> (String, bool, Option<usize>) {
         let task = self.task(&metadata.task_id);
-        let guard = task.as_ref().map(|task| {
+        let live_values = task.as_ref().and_then(|task| {
             task.completion_secrets
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
         });
         let empty_secrets = crate::log_redact::SecretValues::default();
-        let secrets = guard.as_deref().and_then(Option::as_ref).or_else(|| {
+        let secrets = live_values.as_ref().or_else(|| {
             metadata
                 .has_safe_completion_redaction_after_restart()
                 .then_some(&empty_secrets)
@@ -946,27 +1100,37 @@ impl BgTaskRegistry {
                 matches!(cache.kind, TerminalOutputKind::PlainBlob { .. }).then_some(0);
             return (String::new(), cache.output_truncated, blob_lines);
         }
-        if cache
-            .recovery
-            .as_ref()
-            .is_some_and(|recovery| recovery.disk_truncated_prefix_bytes > 0)
-        {
-            return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
-        }
         let Some(paths) = task.as_ref().map(|task| &task.paths).or(paths) else {
             return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
         };
         let buffer = BgBuffer::registered(paths, BgMode::Pipes);
+        let mut capture = capture_reads::Combined::open(&buffer);
+        let prefixes = capture.as_ref().map_or_else(
+            || super::agent_output::capture_prefixes(&buffer),
+            |capture| capture.removed,
+        );
+        let capture_lost_prefix = prefixes != [0, 0]
+            || cache
+                .recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.disk_truncated_prefix_bytes() > 0);
+        if capture_lost_prefix {
+            return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
+        }
         let plain_blob = matches!(cache.kind, TerminalOutputKind::PlainBlob { .. });
+        let partial_preview = || withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
         // Most captures hold nothing to mask. A scan of bounded windows proves
         // that without holding the whole capture in memory; only a capture
         // that may hold a credential is read whole and masked as one text.
-        let mut full = match capture_reads::capture_needs_full_mask(&buffer, secrets, plain_blob) {
-            None => return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache),
+        let needs_mask = capture.as_mut().and_then(|capture| {
+            capture_reads::sampled_capture_needs_full_mask(capture, secrets, plain_blob, None)
+        });
+        let mut full = match needs_mask {
+            None => return partial_preview(),
             Some(false) => None,
             Some(true) => match buffer.read_complete_for_notice() {
                 Some(streams) => Some(streams),
-                None => return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache),
+                None => return partial_preview(),
             },
         };
         let scanned_clean = full.is_none();
@@ -974,16 +1138,32 @@ impl BgTaskRegistry {
             .as_ref()
             .map(|(stdout, stderr)| combine_streams(stdout, stderr))
             .unwrap_or_default();
+        let mut changed_before_normalizing = false;
+        if !plain_blob && raw.contains('\r') {
+            match super::agent_output::mask_text(&raw, secrets, None) {
+                Ok(Cow::Owned(text)) => {
+                    raw = text;
+                    changed_before_normalizing = true;
+                }
+                Ok(Cow::Borrowed(_)) => {}
+                Err(_) => return partial_preview(),
+            }
+        }
         if !plain_blob {
             normalize_piped_display_output(&mut raw);
         }
-        let masked_raw = secrets.redact(&raw);
-        let secret_redaction_changed = matches!(&masked_raw, Cow::Owned(_));
+        let Ok(masked_raw) = super::agent_output::mask_text(&raw, secrets, None) else {
+            return partial_preview();
+        };
+        let secret_redaction_changed =
+            changed_before_normalizing || matches!(&masked_raw, Cow::Owned(_));
         let mut safe_cache = cache.clone();
         if let Some(recovery) = &mut safe_cache.recovery {
             for line in &mut recovery.final_lines {
-                let masked_values = secrets.redact(line);
-                *line = masked_values.into_owned();
+                *line = match super::agent_output::mask_text(line, secrets, None) {
+                    Ok(line) => line.into_owned(),
+                    Err(_) => return partial_preview(),
+                };
             }
         }
         if secret_redaction_changed {
@@ -996,11 +1176,15 @@ impl BgTaskRegistry {
                 // verdict. Each stream is masked the same way as the body, so
                 // a restored line carries placeholders, never the credential.
                 let (stdout, stderr) = full.take().unwrap_or_default();
-                let [stdout, stderr] = [stdout, stderr].map(|mut stream| {
+                let [stdout, stderr] = [stdout, stderr].map(|stream| {
+                    let mut stream =
+                        super::agent_output::mask_text(&stream, secrets, None)?.into_owned();
                     normalize_piped_display_output(&mut stream);
-                    let masked_values = secrets.redact(&stream);
-                    masked_values.into_owned()
+                    super::agent_output::mask_text(&stream, secrets, None).map(Cow::into_owned)
                 });
+                let (Ok(stdout), Ok(stderr)) = (stdout, stderr) else {
+                    return partial_preview();
+                };
                 let endings = stream_endings([&stdout, &stderr]);
                 let mut compressed =
                     self.compress_output(&metadata.command, masked, metadata.exit_code);
@@ -1042,18 +1226,12 @@ impl BgTaskRegistry {
                 task.as_ref().map(|task| &task.paths),
             );
         }
-        let masked_values = secrets.redact(&safe_cache.output_preview);
+        let masked_values = secrets.redact_output(&safe_cache.output_preview);
         safe_cache.output_preview = masked_values.into_owned();
-        let (preview, truncated) = if notice {
-            completion_preview_pieces_for_cache(&safe_cache, metadata.exit_code)
-        } else {
-            (
-                super::super::output::PiecedText::whole(&safe_cache.output_preview),
-                safe_cache.output_truncated,
-            )
-        };
+        let (preview, truncated) =
+            completion_preview_pieces_for_cache(&safe_cache, metadata.exit_code);
         let blob_lines = match safe_cache.kind {
-            TerminalOutputKind::PlainBlob { shown_lines } if notice => Some(
+            TerminalOutputKind::PlainBlob { shown_lines } => Some(
                 if safe_cache.output_preview.len()
                     > completion_preview_threshold(metadata.exit_code == Some(0))
                 {
@@ -1119,7 +1297,7 @@ impl BgTaskRegistry {
             plain_blob,
         ) {
             Ok(preview) => (preview, truncated, blob_lines),
-            Err(RenderedTicketPreviewError::UnmappedEdge(remaining)) if notice && scanned_clean => {
+            Err(RenderedTicketPreviewError::UnmappedEdge(remaining)) if scanned_clean => {
                 raw_ending_notice(
                     &buffer,
                     paths,
@@ -1198,6 +1376,51 @@ impl BgTaskRegistry {
     }
 }
 
+pub(super) fn multiline_prefix_is_known(prefix: &str, prior: (bool, bool)) -> bool {
+    if prior.0 {
+        // Three unescaped quotes close any value or field opening that could
+        // have begun before this source window.
+        let mut known = false;
+        let mut escaped = false;
+        let mut quotes = 0;
+        for byte in prefix.bytes() {
+            if !known {
+                known = byte != b'\\';
+                continue;
+            }
+            if byte == b'\\' {
+                escaped = !escaped;
+                continue;
+            }
+            if byte == b'"' && !escaped {
+                quotes += 1;
+            }
+            escaped = false;
+        }
+        if quotes < 3 {
+            return false;
+        }
+    }
+    !prior.1 || crate::log_redact::shells_private_boundary_before(prefix, prefix.len())
+}
+
+fn watch_starts_after_cut_fragment(
+    from: u64,
+    bytes: &[u8],
+    match_start: usize,
+    starts_capture: bool,
+) -> bool {
+    if starts_capture || from != 0 {
+        return true;
+    }
+    let limit = WATCH_PREVIEW_LINE_CAP_BYTES.min(bytes.len());
+    let skipped = bytes[..limit]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(limit, |i| i + 1);
+    match_start >= skipped
+}
+
 /// The window of the capture to read for rendering a watch match at `range`:
 /// enough to find the whole lines of the largest maskable region around it
 /// plus a halo for credentials that cross a line break. `None` when the match
@@ -1215,8 +1438,66 @@ pub(super) fn watch_preview_source_range(
     // end - cap and start + cap.
     let reach = WATCH_PREVIEW_LINE_CAP_BYTES + WATCH_CROSS_LINE_HALO_BYTES;
     let window = end.saturating_sub(reach)..start.saturating_add(reach).min(len);
-    debug_assert!(window.len() <= WATCH_PREVIEW_SOURCE_BYTES);
     Some(window)
+}
+
+fn agent_mask_region(
+    text: &str,
+    range: &std::ops::Range<usize>,
+    secrets: &crate::log_redact::SecretValues,
+    (starts_capture, ends_capture): (bool, bool),
+    line_cap: usize,
+) -> Result<std::ops::Range<usize>, UnavailablePreview> {
+    let unavailable = || UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD);
+    if secrets.longest_value_len() > WATCH_PREVIEW_LINE_CAP_BYTES {
+        return Err(unavailable());
+    }
+    if whole_lines(text, range.clone(), starts_capture, ends_capture)
+        .is_some_and(|lines| lines.len() <= line_cap)
+    {
+        return watch_mask_region(text, range, secrets, starts_capture, ends_capture, line_cap)
+            .ok_or_else(unavailable);
+    }
+    let shown = text[range.clone()]
+        .strip_suffix('\n')
+        .unwrap_or(&text[range.clone()]);
+    if shown.contains('\n') {
+        return Err(UnavailablePreview::line_limit());
+    }
+    let halo = WATCH_PREVIEW_LINE_CAP_BYTES;
+    let start = floor_char_boundary(text, range.start.saturating_sub(halo));
+    let end = ceil_char_boundary(text, (range.end + halo).min(text.len()));
+    if (!starts_capture && range.start - start < halo && !text[start..range.start].contains('\n'))
+        || (!ends_capture
+            && end - range.end < halo
+            && !text[range.end..end].contains('\n')
+            && !text[range.clone()].ends_with('\n'))
+        || crate::log_redact::json_secret_value_open_at_end(&text[start..end], end - start)
+        || !multiline_prefix_is_known(
+            &text[start..range.start],
+            (
+                false,
+                crate::log_redact::has_private_key_marker(&text[..start]),
+            ),
+        )
+    {
+        return Err(unavailable());
+    }
+    // Key bodies occupy lines of their own. Retain the whole-line check if
+    // the fallback was only needed for a neighbouring long line.
+    let line_start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[range.end..]
+        .find('\n')
+        .map_or(text.len(), |i| range.end + i);
+    if !starts_capture
+        && !crate::log_redact::has_private_key_marker(&text[..line_start])
+        && text
+            .get(line_start..line_end)
+            .is_some_and(crate::log_redact::looks_like_private_key_body)
+    {
+        return Err(unavailable());
+    }
+    Ok(start..end)
 }
 
 /// The part of `text` (a capture window) to mask for a watch preview of

@@ -13,6 +13,7 @@ mod tests {
             };
         }
         let registry_sources = registry_sources!(
+            "agent_output.rs",
             "artifact_access.rs",
             "cancelled_notices.rs",
             "census.rs",
@@ -36,6 +37,7 @@ mod tests {
             "live_process_count.rs",
             "mod.rs",
             "persisted_exit_recovery.rs",
+            "pipe_tail.rs",
             "promotion.rs",
             "pty_capture.rs",
             "recovered_output.rs",
@@ -55,6 +57,7 @@ mod tests {
             "task_row_mirror.rs",
             "terminal_output.rs",
             "terminal_preview.rs",
+            "terminal_reply.rs",
             "terminal_watch_ack.rs",
             "wake_sessions.rs",
             "watch_delivery.rs",

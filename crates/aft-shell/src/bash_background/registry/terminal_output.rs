@@ -219,7 +219,7 @@ pub(super) fn render_compressed_with_recovery(
         offset_hint_eligible: compressed.offset_hint_eligible,
         offset_start_line: compressed.offset_start_line,
         byte_truncated: input_truncated,
-        disk_truncated_prefix_bytes: disk_truncation.total_prefix_bytes(),
+        disk_truncation,
         output_path: output_path.clone(),
         stderr_path: stderr_path.clone(),
         include_stderr_path,
@@ -649,12 +649,13 @@ impl BgTaskRegistry {
         task: &Arc<BgTask>,
         preview_bytes: usize,
     ) -> BgTaskSnapshot {
-        self.snapshot_with_terminal_cache_using(task, || task.snapshot(preview_bytes))
+        self.snapshot_with_terminal_cache_using(task, Some(preview_bytes), || task.snapshot(0))
     }
 
     pub(super) fn snapshot_with_terminal_cache_using(
         &self,
         task: &Arc<BgTask>,
+        agent_preview_bytes: Option<usize>,
         snapshot: impl FnOnce() -> BgTaskSnapshot,
     ) -> BgTaskSnapshot {
         #[cfg(target_os = "linux")]
@@ -662,7 +663,11 @@ impl BgTaskRegistry {
         #[cfg(any(test, feature = "test-support"))]
         self.inner.snapshots_built.fetch_add(1, Ordering::Relaxed);
         let mut snapshot = snapshot();
-        self.maybe_compress_snapshot(task, &mut snapshot);
+        if let Some(preview_bytes) = agent_preview_bytes {
+            self.agent_snapshot_output(task, &mut snapshot, preview_bytes);
+        } else {
+            self.maybe_compress_snapshot(task, &mut snapshot, false);
+        }
         if snapshot.info.status.is_terminal() {
             snapshot.changed_files = self.changed_files_report(&task.task_id);
         }

@@ -83,6 +83,32 @@ fn searched_folder(temp: &tempfile::TempDir) -> (PathBuf, Arc<AppContext>) {
 }
 
 #[test]
+fn a_finished_parent_grep_replay_replaces_rows_from_the_first_search() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, parent) = searched_folder(&temp);
+    // A low byte limit for waiting answers makes the child replay its search.
+    held_answers::set_byte_limit(&root, 3072);
+    held_answers::take(&root);
+    let file = root.join("child-1/skewed.txt");
+    let replacement = temp.path().join("incoming");
+    std::fs::write(
+        &replacement,
+        format!("{}{SKEWED}\n", "other\n".repeat(DENSE_ROWS)),
+    )
+    .unwrap();
+    held_answers::before_second_searches(&root, move || {
+        std::fs::rename(replacement, file).unwrap();
+    });
+    let reply = grep_with(CHILDREN, &parent, SKEWED);
+    assert_eq!(held_answers::take(&root).searches, CHILDREN + 1);
+    assert_eq!(reply["complete"], true, "{reply}");
+    assert_eq!(reply["total_matches"], 1, "{reply}");
+    let matches = reply["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1, "{reply}");
+    assert_eq!(matches[0]["line"], DENSE_ROWS + 1);
+}
+
+#[test]
 fn a_parent_grep_holds_few_rows_of_the_repositories_that_wait_their_turn() {
     let temp = tempfile::tempdir().unwrap();
     let (root, parent) = searched_folder(&temp);

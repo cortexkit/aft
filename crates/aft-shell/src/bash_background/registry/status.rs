@@ -1,5 +1,6 @@
 //! Task status, observations, and snapshots used by background task queries.
 
+use super::completion_preview::{RESTART_PREVIEW_WITHHELD, TRUNCATED_PREVIEW_WITHHELD};
 use super::task_types::CachedTaskDisplayText;
 use super::*;
 
@@ -494,29 +495,16 @@ impl BgTaskRegistry {
         };
         let metadata = state.metadata.clone();
         drop(state);
-        let has_placeholders = metadata
-            .completion_has_secret_placeholders
-            .unwrap_or_else(|| {
-                !crate::bash_background::secrets::labels(&metadata.command).is_empty()
-            });
-        if metadata.completion_has_env_secrets.is_none()
-            && metadata.completion_has_non_ticket_env_secrets.is_none()
-            && metadata.completion_ticket_digest.is_none()
-            && !has_placeholders
-            && task
-                .completion_secrets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_none()
-        {
-            // Without a recorded environment, the notice withholds the capture.
-            // Keep the preview this session is already authorized to read via status.
-            return;
-        }
         let mut preview = self.saved_completion_preview(&metadata).unwrap_or_else(|| {
             let cache = self.ensure_terminal_output_cache(&task);
             self.completion_output(&metadata, cache.as_ref(), Some(&task.paths))
         });
+        if [RESTART_PREVIEW_WITHHELD, TRUNCATED_PREVIEW_WITHHELD]
+            .iter()
+            .any(|reason| preview.output_preview.lines().any(|line| line == *reason))
+        {
+            return;
+        }
         if snapshot.info.status == BgTaskStatus::Failed {
             self.deduplicate_remote_refusal(
                 &metadata,
@@ -544,11 +532,15 @@ impl BgTaskRegistry {
     ) -> Option<(BgTaskSnapshot, TaskPaths)> {
         validate_task_id(task_id).ok()?;
         if let Some(task) = self.task_for_session(task_id, session_id) {
-            let state = task.lock_state().ok()?;
-            let mut snapshot = task.snapshot_locked(&state, preview_bytes);
-            if snapshot.output_preview.is_empty() && state.metadata.mode == BgMode::Pipes {
-                (snapshot.output_preview, snapshot.output_truncated) =
-                    state.buffer.read_tail(preview_bytes);
+            let mut snapshot = task.snapshot(0);
+            if snapshot.info.mode == BgMode::Pipes && preview_bytes > 0 {
+                (snapshot.output_preview, snapshot.output_truncated) = self.agent_pipe_preview(
+                    task_id,
+                    session_id,
+                    Some(&task.paths),
+                    !snapshot.info.status.is_terminal(),
+                    preview_bytes,
+                );
             }
             return Some((snapshot, task.paths.clone()));
         }
@@ -575,11 +567,16 @@ impl BgTaskRegistry {
         }
         let elapsed_ms =
             (!metadata.is_terminal()).then(|| unix_millis().saturating_sub(metadata.started_at));
-        let buffer = BgBuffer::registered(&resolved.paths, metadata.mode.clone());
         let row = metadata.to_bash_task_row("", &resolved.paths).ok()?;
         let mut snapshot = terminal_db_row_snapshot(row, metadata);
-        if snapshot.info.mode == BgMode::Pipes {
-            (snapshot.output_preview, snapshot.output_truncated) = buffer.read_tail(preview_bytes);
+        if snapshot.info.mode == BgMode::Pipes && preview_bytes > 0 {
+            (snapshot.output_preview, snapshot.output_truncated) = self.agent_pipe_preview(
+                task_id,
+                session_id,
+                Some(&resolved.paths),
+                !snapshot.info.status.is_terminal(),
+                preview_bytes,
+            );
         }
         snapshot.elapsed_ms = elapsed_ms;
         Some((snapshot, resolved.paths))
@@ -732,8 +729,8 @@ impl BgTaskRegistry {
             DiskTruncation::default(),
             Some(&resolved.paths),
         );
-        snapshot.output_preview = cache.output_preview;
-        snapshot.output_truncated = cache.output_truncated;
+        (snapshot.output_preview, snapshot.output_truncated) =
+            self.terminal_preview_for_reply(&metadata, &cache, Some(&resolved.paths));
         if snapshot.remote_oom_kill.is_some() {
             if let Some(note) = rendered_execution_note(&metadata) {
                 snapshot.output_preview = format!("{note}\n{}", snapshot.output_preview);
@@ -1268,15 +1265,13 @@ impl BgTaskRegistry {
         Ok((ids, skipped_missing_owner.len()))
     }
 
-    /// Replace terminal pipe snapshots with the task's cached rendered output.
-    /// Running tasks stay raw (tail-only) so agents debugging a live process see
-    /// exactly what it emitted. PTY tasks are explicitly excluded: their raw
-    /// terminal bytes are rendered by the plugin's PTY path, not the line
-    /// compressor.
+    /// Replace terminal pipe snapshots with the task's rendered preview. PTY
+    /// screen and raw projections use the terminal parser instead.
     pub(super) fn maybe_compress_snapshot(
         &self,
         task: &Arc<BgTask>,
         snapshot: &mut BgTaskSnapshot,
+        agent: bool,
     ) {
         if !snapshot.info.status.is_terminal() {
             return;
@@ -1291,13 +1286,17 @@ impl BgTaskRegistry {
             return;
         }
         if let Some(cache) = self.ensure_terminal_output_cache(task) {
-            let mut output_preview = cache.output_preview.clone();
+            let (mut output_preview, truncated) = if agent {
+                self.cached_agent_terminal_preview(task, &cache)
+            } else {
+                (cache.output_preview.clone(), cache.output_truncated)
+            };
             self.append_db_hint(&task.task_id, &mut output_preview);
             push_read_only_note(&mut output_preview, cache.read_only_note.as_deref());
             let envelope = append_bash_output_envelope(&cache, &mut output_preview, None);
             snapshot.output_preview = output_preview;
             snapshot.bash_output_list_envelope = envelope;
-            snapshot.output_truncated = cache.output_truncated;
+            snapshot.output_truncated = truncated;
         }
     }
 }

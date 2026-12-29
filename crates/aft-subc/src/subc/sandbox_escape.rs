@@ -1133,6 +1133,8 @@ fn prepare_locked(
     );
     presence::mark_everyday(&mut request, everyday);
     let mut stored = stored_request(&request, Some(identity));
+    #[cfg(unix)]
+    program_offer::retain_project_id(&mut stored, ctx, permission);
     let head_request = (!existing_person_ask
         && ctx.is_some_and(|ctx| head_route::eligible(identity, ctx, permission)))
     .then(|| {

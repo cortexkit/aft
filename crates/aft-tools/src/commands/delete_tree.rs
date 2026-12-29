@@ -139,6 +139,8 @@ pub(crate) struct TreeEntry {
     /// no portable identity here and binds children through handles instead.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) identity: Option<(u64, u64)>,
+    #[cfg(any(unix, windows))]
+    version: Option<EntryVersion>,
     /// A link can hide a database even when its own name and inode don't.
     #[cfg(target_os = "linux")]
     pub(crate) possible_db_alias: bool,
@@ -151,6 +153,10 @@ impl TreeEntry {
         metadata: Option<&std::fs::Metadata>,
     ) -> Self {
         Self {
+            #[cfg(any(unix, windows))]
+            version: metadata
+                .filter(|metadata| !metadata.is_dir())
+                .map(|metadata| EntryVersion::observed(&path, metadata)),
             path,
             kind,
             identity: metadata.and_then(recorded_identity),
@@ -162,6 +168,15 @@ impl TreeEntry {
         }
     }
 }
+
+/// A leaf's version at the start of delete, before its backup is read. An
+/// entry that changed during or after backup must not be unlinked using that
+/// backup. The final check uses the held parent or entry, not a new path walk.
+#[path = "delete_version.rs"]
+mod version;
+#[cfg(unix)]
+pub(crate) use platform::stat_entry;
+pub(crate) use version::EntryVersion;
 
 /// The identity a recursive delete records for an entry, from metadata read
 /// without following a final symlink.
@@ -485,6 +500,15 @@ struct DeleteProgress {
     checkpoints: usize,
     files: usize,
     directories: usize,
+    #[cfg(unix)]
+    links: HashMap<(u64, u64), LinkProgress>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct LinkProgress {
+    remaining: usize,
+    after_unlink: Option<(u64, (i64, i64))>,
 }
 
 impl DeleteProgress {
@@ -552,6 +576,16 @@ pub(crate) fn delete_recorded_tree(
     let mut children: HashMap<&Path, Vec<&TreeEntry>> = HashMap::new();
     for entry in &manifest.entries[1..] {
         progress.checkpoint(&entry.path)?;
+        #[cfg(unix)]
+        if entry
+            .version
+            .as_ref()
+            .is_some_and(EntryVersion::has_other_links)
+        {
+            if let Some(identity) = entry.identity {
+                progress.links.entry(identity).or_default().remaining += 1;
+            }
+        }
         if let Some(parent) = entry.path.parent() {
             children.entry(parent).or_default().push(entry);
         }
@@ -636,7 +670,10 @@ mod platform {
     }
 
     /// The entry's current type and identity, without following a symlink.
-    fn stat_entry(parent: &OwnedFd, name: &CString) -> io::Result<libc::stat> {
+    pub(crate) fn stat_entry(
+        parent: &impl AsRawFd,
+        name: &std::ffi::CStr,
+    ) -> io::Result<libc::stat> {
         // SAFETY: zeroed stat is a valid out-parameter for fstatat.
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: valid descriptor, NUL-terminated name, writable stat.
@@ -683,6 +720,31 @@ mod platform {
             return Err(io::Error::last_os_error());
         }
         Ok(stat)
+    }
+
+    /// Keep a metadata handle across unlink, to learn the ctime it leaves on
+    /// the inode without trusting a later scan of the remaining names.
+    fn hold_link(parent: &OwnedFd, name: &CString, _stat: &libc::stat) -> io::Result<OwnedFd> {
+        #[cfg(target_os = "linux")]
+        let flags = libc::O_PATH | libc::O_NOFOLLOW;
+        #[cfg(target_os = "macos")]
+        let flags = libc::O_EVTONLY
+            | if _stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                libc::O_SYMLINK
+            } else {
+                libc::O_NOFOLLOW
+            };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW;
+        // SAFETY: parent is held and name is NUL-terminated. On success we own the returned fd.
+        let fd =
+            unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: a successful openat returns a new descriptor.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
     }
 
     pub(super) fn delete_tree(
@@ -841,12 +903,57 @@ mod platform {
                 crate::edit::remote_links::check_at(dir_fd.as_raw_fd(), &name, &entry.path)
                     .map_err(|e| stopped(&entry.path, e))?;
                 let watched = aft_base::settings_notes::watch(&entry.path);
+                let identity = (stat.st_dev as u64, stat.st_ino as u64);
+                let links = progress.links.get_mut(&identity);
+                let hold = if links.as_ref().is_some_and(|links| links.remaining > 1) {
+                    let fd =
+                        hold_link(dir_fd, &name, &stat).map_err(|e| stopped(&entry.path, e))?;
+                    if !same_identity(&fstat(&fd).map_err(|e| stopped(&entry.path, e))?, entry) {
+                        return Err(super::replaced(&entry.path));
+                    }
+                    Some(fd)
+                } else {
+                    None
+                };
+                let current = match stat_entry(dir_fd, &name) {
+                    Ok(stat) => stat,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(stopped(&entry.path, e)),
+                };
+                let unlinked = links.as_ref().and_then(|links| links.after_unlink);
+                if !matches_record(&current, entry)
+                    || entry
+                        .version
+                        .as_ref()
+                        .is_some_and(|seen| !seen.matches(&current, unlinked))
+                {
+                    return Err(super::replaced(&entry.path));
+                }
                 match unlink(dir_fd, &name, false) {
                     Ok(()) => {
+                        let after_unlink = if let Some(fd) = hold {
+                            fstat(&fd)
+                                .map(|stat| {
+                                    (
+                                        unlinked.map_or(1, |(count, _)| count + 1),
+                                        super::EntryVersion::change_time(&stat),
+                                    )
+                                })
+                                .map(Some)
+                        } else {
+                            Ok(None)
+                        };
+                        if let Some(links) = links {
+                            links.remaining -= 1;
+                            if let Ok(after_unlink) = &after_unlink {
+                                links.after_unlink = *after_unlink;
+                            }
+                        }
                         if let Some(watched) = watched {
                             watched.removed();
                         }
                         progress.removed(false);
+                        after_unlink.map_err(|e| stopped(&entry.path, e))?;
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(stopped(&entry.path, e)),
@@ -1071,6 +1178,13 @@ mod platform {
                     #[cfg(test)]
                     crate::commands::delete_file::count_unlink_for_test();
                     let watched = aft_base::settings_notes::watch(&entry.path);
+                    if entry
+                        .version
+                        .as_ref()
+                        .is_some_and(|seen| !seen.matches(&handle))
+                    {
+                        return Err(replaced(&entry.path));
+                    }
                     dispose(&handle).map_err(|e| stopped(&entry.path, e))?;
                     if let Some(watched) = watched {
                         watched.removed();

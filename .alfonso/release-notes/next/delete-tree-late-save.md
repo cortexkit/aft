@@ -1,0 +1,1 @@
+- Deleting a folder stops before deleting a file saved after the delete started.

@@ -1,0 +1,13 @@
+failures:
+
+---- registration::tests::channel_routes_never_name_consumer_identity_source_check stdout ----
+
+thread 'registration::tests::channel_routes_never_name_consumer_identity_source_check' (35846) panicked at crates/cerebellum/src/registration/tests.rs:228:9:
+assertion failed: source.contains("crate::channel_route::open(")
+
+failures:
+    registration::tests::channel_routes_never_name_consumer_identity_source_check
+
+test result: FAILED. 5768 passed; 1 failed; 187 ignored; 0 measured; 0 filtered out; finished in 191.07s
+
+error: test failed, to rerun pass `-p cerebellum --lib`

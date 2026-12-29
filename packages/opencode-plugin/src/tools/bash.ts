@@ -916,8 +916,13 @@ async function formatBashStatusText(
     // through the piped-output compression/line renderer.
     text += await formatPtyStatus(runtime, taskId, data, requestedOutputMode);
   } else {
-    const preview = data.output_preview as string | undefined;
-    if (preview && status !== "running") {
+    const preview =
+      status !== "running"
+        ? data.output_preview
+        : requestedOutputMode === "raw"
+          ? data.running_output_preview
+          : undefined;
+    if (typeof preview === "string" && preview.length > 0) {
       text += `\n${preview}`;
     }
     // A remote job counts as running before the build server accepts it, and

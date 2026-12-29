@@ -3252,42 +3252,70 @@ fn restore_paths_atomically(
     before_write: impl FnOnce(&HashMap<PathBuf, Option<CheckpointFile>>) -> Result<(), AftError>,
 ) -> Result<Vec<PathBuf>, AftError> {
     let mut pre_restore_snapshot: HashMap<PathBuf, Option<CheckpointFile>> = HashMap::new();
+    let mut versions = HashMap::new();
+    let mut linked = HashMap::<_, Vec<&Path>>::new();
     let mut unchanged = Vec::new();
     for path in paths {
+        let stored = checkpoint
+            .file_contents
+            .get(path)
+            .ok_or_else(|| AftError::FileNotFound {
+                path: path.display().to_string(),
+            })?;
+        let version = restore_version(path)?;
         let current = read_pre_restore_file(path)?;
-        if let (Some(current), Some(stored)) =
-            (current.as_ref(), checkpoint.file_contents.get(path))
+        check_restore_version(path, &version)?;
+        if current
+            .as_ref()
+            .is_some_and(|file| matches!(file.kind, CheckpointFileKind::Regular { .. }))
         {
-            if current.matches(stored) {
-                unchanged.push(path.clone());
-                crate::tool_progress::report();
-                continue;
+            if let Some((_, identity)) = &version {
+                if *identity != aft_base::file_identity::FileIdentity::Unavailable {
+                    linked.entry(*identity).or_default().push(path.as_path());
+                }
             }
+        }
+        versions.insert(path.as_path(), version);
+        if current
+            .as_ref()
+            .is_some_and(|current| current.matches(stored))
+        {
+            unchanged.push(path.clone());
+            crate::tool_progress::report();
+            continue;
         }
         pre_restore_snapshot.insert(path.clone(), current);
         crate::tool_progress::report();
     }
 
+    let (link_checks, linked_duplicates) = plan_linked_restores(checkpoint, linked)?;
+    for (primary, others) in &link_checks {
+        for path in std::iter::once(primary).chain(others) {
+            check_restore_version(path, &versions[path])?;
+        }
+    }
     before_write(&pre_restore_snapshot)?;
 
     let mut restored_paths: Vec<PathBuf> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
-    for path in paths
-        .iter()
-        .filter(|path| pre_restore_snapshot.contains_key(*path))
-    {
-        let snapshot =
-            checkpoint
-                .file_contents
-                .get(path)
-                .ok_or_else(|| AftError::FileNotFound {
-                    path: path.display().to_string(),
-                })?;
-        if let Err(e) = write_restored_file(path, snapshot, &mut created_dirs, None) {
+    for path in paths.iter().filter(|path| {
+        pre_restore_snapshot.contains_key(*path) && !linked_duplicates.contains(path.as_path())
+    }) {
+        let snapshot = &checkpoint.file_contents[path];
+        let look = || {
+            check_restore_version(path, &versions[path.as_path()])?;
+            for other in link_checks.get(path.as_path()).into_iter().flatten() {
+                check_restore_version(other, &versions[other])?;
+            }
+            Ok(())
+        };
+        let mut write = RestoreWrite::Untouched;
+        if let Err(e) = write_restored_file(path, snapshot, &mut created_dirs, &look, &mut write) {
             let mut rollback_errors = Vec::new();
-            if let Some(before) = pre_restore_snapshot.get(path) {
+            if write != RestoreWrite::Untouched {
+                let before = &pre_restore_snapshot[path];
                 if let Err(rollback_error) =
-                    roll_back_restored_file(path, before.as_ref(), snapshot)
+                    roll_back_restored_file(path, before.as_ref(), snapshot, write)
                 {
                     rollback_errors.push(format!("{}: {}", path.display(), rollback_error));
                 }
@@ -3297,9 +3325,12 @@ fn restore_paths_atomically(
                     pre_restore_snapshot.get(restored_path),
                     checkpoint.file_contents.get(restored_path),
                 ) {
-                    if let Err(rollback_error) =
-                        roll_back_restored_file(restored_path, before.as_ref(), restored)
-                    {
+                    if let Err(rollback_error) = roll_back_restored_file(
+                        restored_path,
+                        before.as_ref(),
+                        restored,
+                        RestoreWrite::Installed,
+                    ) {
                         rollback_errors.push(format!(
                             "{}: {}",
                             restored_path.display(),
@@ -3334,6 +3365,90 @@ fn restore_paths_atomically(
     Ok(unchanged)
 }
 
+type RestoreVersion = Option<(fs::Metadata, aft_base::file_identity::FileIdentity)>;
+
+fn restore_version(path: &Path) -> Result<RestoreVersion, AftError> {
+    match aft_base::file_identity::symlink_metadata(path) {
+        Ok(version) => Ok(Some(version)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(AftError::IoError {
+            path: path.display().to_string(),
+            message: format!("failed to snapshot pre-restore file metadata: {error}"),
+        }),
+    }
+}
+
+fn check_restore_version(path: &Path, seen: &RestoreVersion) -> Result<(), AftError> {
+    let same = match (seen, restore_version(path)) {
+        (None, Ok(None)) => true,
+        (Some((seen, identity)), Ok(Some((now, current)))) => {
+            *identity == current
+                && seen.file_type() == now.file_type()
+                && seen.len() == now.len()
+                && seen.modified().ok() == now.modified().ok()
+                && same_restore_metadata(seen, &now)
+        }
+        _ => false,
+    };
+    if same {
+        Ok(())
+    } else {
+        Err(AftError::FileChangedSinceRead {
+            path: path.display().to_string(),
+        })
+    }
+}
+
+fn same_restore_metadata(seen: &fs::Metadata, now: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (seen.mode(), seen.ctime(), seen.ctime_nsec())
+            == (now.mode(), now.ctime(), now.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        seen.permissions().readonly() == now.permissions().readonly()
+    }
+}
+
+type LinkedRestores<'a> = (HashMap<&'a Path, Vec<&'a Path>>, HashSet<&'a Path>);
+
+fn plan_linked_restores<'a>(
+    checkpoint: &Checkpoint,
+    linked: HashMap<aft_base::file_identity::FileIdentity, Vec<&'a Path>>,
+) -> Result<LinkedRestores<'a>, AftError> {
+    let mut checks = HashMap::new();
+    let mut duplicates = HashSet::new();
+    for mut group in linked.into_values().filter(|group| group.len() > 1) {
+        // Write compatible snapshots just once. A second write through another
+        // name would see the version installed by the first, not its preimage.
+        group.sort_unstable();
+        let primary = group
+            .iter()
+            .position(|path| checkpoint.file_contents[*path].mode.is_some())
+            .unwrap_or(0);
+        let first = &checkpoint.file_contents[group[primary]];
+        if !matches!(first.kind, CheckpointFileKind::Regular { .. })
+            || group
+                .iter()
+                .any(|path| !first.matches(&checkpoint.file_contents[*path]))
+        {
+            return Err(AftError::FileChangedSinceRead {
+                path: group
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
+        let primary = group.remove(primary);
+        duplicates.extend(group.iter().copied());
+        checks.insert(primary, group);
+    }
+    Ok((checks, duplicates))
+}
+
 fn read_pre_restore_file(path: &Path) -> Result<Option<CheckpointFile>, AftError> {
     CheckpointFile::read_optional(path).map_err(|error| AftError::IoError {
         path: path.display().to_string(),
@@ -3348,6 +3463,7 @@ fn roll_back_restored_file(
     path: &Path,
     before: Option<&CheckpointFile>,
     restored: &CheckpointFile,
+    write: RestoreWrite,
 ) -> Result<(), AftError> {
     let error = |message: String| AftError::IoError {
         path: path.display().to_string(),
@@ -3355,35 +3471,39 @@ fn roll_back_restored_file(
     };
     let changed = || checkpoint_rollback_conflict(path);
     crate::edit::mutation::before_check(path);
-    let version = crate::edit::mutation::Version::without_content(path);
+    let version = restore_version(path)?;
     let now = CheckpointFile::read_optional(path)
         .map_err(|read| error(format!("failed to read file during rollback: {read}")))?;
-    if let Some(now) = &now {
-        if before.is_some_and(|before| now.matches(before)) {
-            return Ok(());
-        }
-        // The restore can have failed before it set the mode.
-        let restored = CheckpointFile {
-            mode: None,
-            ..restored.clone()
-        };
-        if !now.matches(&restored) {
-            return Err(changed());
-        }
+    if now
+        .as_ref()
+        .zip(before)
+        .is_some_and(|(now, before)| now.matches(before))
+    {
+        return Ok(());
     }
-    let still_ours = || match now.as_ref().map(|file| &file.kind) {
-        Some(CheckpointFileKind::Regular { .. }) => {
-            version.check_without_reading(path).map_err(|_| changed())
+    match (write, &now) {
+        (RestoreWrite::Removed, None) => {}
+        (RestoreWrite::Installed, Some(now)) => {
+            // The restore can have failed before it set the mode.
+            let restored = CheckpointFile {
+                mode: None,
+                ..restored.clone()
+            };
+            if !now.matches(&restored) {
+                return Err(changed());
+            }
         }
-        Some(CheckpointFileKind::Symlink { target, .. }) => fs::read_link(path)
-            .ok()
-            .filter(|actual| actual == target)
-            .map(|_| ())
-            .ok_or_else(changed),
-        None => still_missing_for_rollback(path),
-    };
+        _ => return Err(changed()),
+    }
+    let still_ours = || check_restore_version(path, &version).map_err(|_| changed());
     if let Some(snapshot) = before {
-        return write_restored_file(path, snapshot, &mut Vec::new(), Some(&still_ours));
+        return write_restored_file(
+            path,
+            snapshot,
+            &mut Vec::new(),
+            &still_ours,
+            &mut RestoreWrite::Untouched,
+        );
     }
     let entry = match HeldEntry::of(path) {
         Ok(entry) => entry,
@@ -3395,7 +3515,7 @@ fn roll_back_restored_file(
         }
     };
     crate::edit::guarded::last_look(path, still_ours)?;
-    remove_entry_if_exists(&entry).map_err(|err| {
+    remove_entry_if_exists(&entry).map(|_| ()).map_err(|err| {
         error(format!(
             "failed to remove file during checkpoint restore rollback: {err}"
         ))
@@ -3409,35 +3529,37 @@ fn checkpoint_rollback_conflict(path: &Path) -> AftError {
     }
 }
 
-fn still_missing_for_rollback(path: &Path) -> Result<(), AftError> {
-    crate::edit::mutation::Version::missing(path)
-        .check_without_reading(path)
-        .map_err(|_| checkpoint_rollback_conflict(path))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestoreWrite {
+    Untouched,
+    Removed,
+    Installed,
 }
 
 fn write_restored_file(
     path: &Path,
     snapshot: &CheckpointFile,
     created_dirs: &mut Vec<PathBuf>,
-    look: Option<&dyn Fn() -> Result<(), AftError>>,
+    look: &dyn Fn() -> Result<(), AftError>,
+    write: &mut RestoreWrite,
 ) -> Result<(), AftError> {
     let entry = HeldEntry::with_folders(path, created_dirs).map_err(|error| AftError::IoError {
         path: path.parent().unwrap_or(path).display().to_string(),
         message: format!("failed to create checkpoint restore parent directories: {error}"),
     })?;
 
-    let missing = || still_missing_for_rollback(path);
+    let missing = || check_restore_version(path, &None);
     match &snapshot.kind {
         CheckpointFileKind::Regular { bytes } => {
             let look = if matches!(entry.kind(), Ok(Some(EntryKind::Link))) {
-                if let Some(check) = look {
-                    crate::edit::guarded::last_look(path, check)?;
-                }
-                remove_entry_if_exists(&entry).map_err(|error| AftError::IoError {
+                crate::edit::guarded::last_look(path, look)?;
+                if remove_entry_if_exists(&entry).map_err(|error| AftError::IoError {
                     path: path.display().to_string(),
                     message: format!("failed to replace symlink with regular file: {error}"),
-                })?;
-                look.map(|_| &missing as &dyn Fn() -> Result<(), AftError>)
+                })? {
+                    *write = RestoreWrite::Removed;
+                }
+                &missing as &dyn Fn() -> Result<(), AftError>
             } else {
                 look
             };
@@ -3447,20 +3569,16 @@ fn write_restored_file(
                 .and_then(checkpoint_mode)
                 .or(snapshot.mode);
             use crate::edit::guarded::{self, ReplaceError};
-            let write = if let Some(check) = look {
-                guarded::restore_if(path, bytes, mode, check)
-            } else {
-                crate::edit::atomic_write_source_with_mode(path, bytes, mode)
-                    .map_err(ReplaceError::Failed)
-            }
-            .map_err(|error| match error {
-                ReplaceError::Changed(error) => error,
-                ReplaceError::Failed(error) => AftError::IoError {
-                    path: path.display().to_string(),
-                    message: format!("failed to restore checkpoint file: {error}"),
-                },
-            })?;
-            for warning in write.warnings {
+            let outcome =
+                guarded::restore_if(path, bytes, mode, look).map_err(|error| match error {
+                    ReplaceError::Changed(error) => error,
+                    ReplaceError::Failed(error) => AftError::IoError {
+                        path: path.display().to_string(),
+                        message: format!("failed to restore checkpoint file: {error}"),
+                    },
+                })?;
+            *write = RestoreWrite::Installed;
+            for warning in outcome.warnings {
                 crate::slog_warn!("checkpoint restore {}: {warning}", path.display());
             }
             #[cfg(not(unix))]
@@ -3478,27 +3596,29 @@ fn write_restored_file(
             target,
             target_is_dir,
         } => {
-            if let Some(check) = look {
-                crate::edit::guarded::last_look(path, check)?;
-            }
-            remove_entry_if_exists(&entry).map_err(|error| AftError::IoError {
+            crate::edit::guarded::last_look(path, look)?;
+            if remove_entry_if_exists(&entry).map_err(|error| AftError::IoError {
                 path: path.display().to_string(),
                 message: format!("failed to replace file with checkpoint symlink: {error}"),
-            })?;
+            })? {
+                *write = RestoreWrite::Removed;
+            }
             entry
                 .create_link(target, *target_is_dir)
                 .map_err(|error| AftError::IoError {
                     path: path.display().to_string(),
                     message: format!("failed to restore checkpoint symlink: {error}"),
-                })
+                })?;
+            *write = RestoreWrite::Installed;
+            Ok(())
         }
     }
 }
 
-fn remove_entry_if_exists(entry: &HeldEntry) -> io::Result<()> {
+fn remove_entry_if_exists(entry: &HeldEntry) -> io::Result<bool> {
     match entry.remove_file() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        result => result.map(|()| true),
     }
 }
 
@@ -5240,15 +5360,18 @@ mod tests {
     /// person has saved two of those by then.
     #[test]
     fn a_failed_restore_keeps_files_that_were_saved_after_it_wrote_them() {
-        checkpoint_rollback_with_save(crate::edit::mutation::set_before_check);
+        checkpoint_rollback_with_save(crate::edit::mutation::set_before_check, false);
     }
 
     #[test]
     fn last_moment_save_survives_checkpoint_rollback() {
-        checkpoint_rollback_with_save(crate::edit::mutation::set_before_last_look);
+        checkpoint_rollback_with_save(crate::edit::mutation::set_before_last_look, true);
     }
 
-    fn checkpoint_rollback_with_save(set_hook: fn(&Path, Option<Arc<dyn Fn() + Send + Sync>>)) {
+    fn checkpoint_rollback_with_save(
+        set_hook: fn(&Path, Option<Arc<dyn Fn() + Send + Sync>>),
+        skip_forward_look: bool,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let [existed, created, untouched] =
             ["a.txt", "b.txt", "c.txt"].map(|name| dir.path().join(name));
@@ -5276,10 +5399,15 @@ mod tests {
         };
         for path in [&existed, &created] {
             let saved = path.clone();
+            // The final-look hook also runs on the forward write. Simulate
+            // the editor save only when the restore tries to roll it back.
+            let skip = std::sync::atomic::AtomicBool::new(skip_forward_look);
             set_hook(
                 path,
                 Some(Arc::new(move || {
-                    fs::write(&saved, "saved meanwhile").unwrap()
+                    if !skip.swap(false, Ordering::SeqCst) {
+                        fs::write(&saved, "saved meanwhile").unwrap()
+                    }
                 })),
             );
         }

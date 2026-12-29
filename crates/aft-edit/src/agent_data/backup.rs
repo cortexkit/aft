@@ -563,13 +563,20 @@ impl BackupStore {
             _sessions: Vec::new(),
             _namespace: namespace,
         };
+        let mut gates = BTreeSet::new();
         for dir in BTreeSet::from([source, target]) {
             create_private_durable_dir(dir.parent().ok_or("invalid backup store")?)
                 .map_err(|error| error.to_string())?;
-            let Some(gate) = session_gc_gate(&dir, false).map_err(|error| error.to_string())?
-            else {
-                return Ok(None);
-            };
+            // Sessions share a small number of gates. When both sessions have
+            // the same one, asking for it twice would find our own lock and
+            // report the copy as busy for ever.
+            if gates.insert(session_gc_lock_path(&dir)) {
+                let Some(gate) = session_gc_gate(&dir, false).map_err(|error| error.to_string())?
+                else {
+                    return Ok(None);
+                };
+                fence._sessions.push(gate);
+            }
             // Ordinary operations release the gate after admission but hold
             // their stack lease until they finish. Check those leases too.
             let Some(leases) =
@@ -577,7 +584,6 @@ impl BackupStore {
             else {
                 return Ok(None);
             };
-            fence._sessions.push(gate);
             fence._leases.extend(leases);
         }
         Ok(Some(fence))
