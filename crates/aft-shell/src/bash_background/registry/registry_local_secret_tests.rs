@@ -800,7 +800,10 @@ fn windows_confinement_terminal_revokes_existing_pipe_and_tcp_callers() {
         }
     };
     let pipe_caller = session.verify_pipe(&pipe, Program::Ssh).unwrap();
-    let tcp_caller = session.verify_tcp(&stream, Program::Git).unwrap();
+    let (client, server) = (stream.peer_addr().ok(), stream.local_addr().ok());
+    let tcp_caller = session
+        .verify_tcp(client, server, Program::Git)
+        .unwrap();
     assert_eq!(pipe_caller.identity().pid, peer.0.id());
     assert_eq!(tcp_caller.identity().pid, peer.0.id());
     pipe_caller.recheck(&session, Program::Ssh).unwrap();
@@ -814,7 +817,9 @@ fn windows_confinement_terminal_revokes_existing_pipe_and_tcp_callers() {
     assert!(!job.is_active());
     assert!(registry.local_secret_job(&task_id).is_none());
     assert!(session.verify_pipe(&pipe, Program::Ssh).is_err());
-    assert!(session.verify_tcp(&stream, Program::Git).is_err());
+    assert!(session
+        .verify_tcp(client, server, Program::Git)
+        .is_err());
     assert!(session.verify_session(peer.0.id(), Program::Ssh).is_err());
     assert!(pipe_caller.recheck(&session, Program::Ssh).is_err());
     assert!(tcp_caller.recheck(&session, Program::Git).is_err());

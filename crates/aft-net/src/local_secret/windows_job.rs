@@ -499,7 +499,11 @@ mod windows_confinement {
                     Err(error) => panic!("TCP client did not connect: {error}"),
                 }
             };
-            let caller = session.verify_tcp(&stream, Program::Git);
+            let caller = session.verify_tcp(
+                stream.peer_addr().ok(),
+                stream.local_addr().ok(),
+                Program::Git,
+            );
             assert_eq!(caller.is_ok(), inside);
             if let Ok(caller) = caller {
                 caller.recheck(&session, Program::Git).unwrap();
