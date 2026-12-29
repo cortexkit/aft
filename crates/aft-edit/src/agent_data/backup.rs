@@ -219,7 +219,8 @@ impl BackupStore {
         keys: Vec<PathBuf>,
         planned: &BTreeSet<String>,
     ) -> Result<bool, String> {
-        self.history_admission()
+        let generation = self
+            .history_admission()
             .require_generation()
             .map_err(|error| error.to_string())?;
         let mut seen = BTreeSet::new();
@@ -235,6 +236,9 @@ impl BackupStore {
                 .into_iter()
                 .flatten()
             {
+                if entry.history_generation != generation {
+                    return Ok(false);
+                }
                 let Some(guard) = &entry.imported_guard else {
                     return Ok(false);
                 };

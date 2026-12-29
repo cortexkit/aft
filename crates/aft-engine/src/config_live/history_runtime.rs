@@ -3,7 +3,7 @@ use crate::backup::boundary::{
     current_history_admission, BoundarySetting, HistoryAdmission, HistoryBoundary,
 };
 use crate::config_resolve::{strict_tier_error, ConfigMode, SwitchValue};
-use crate::context::AppContext;
+use crate::context::{App, AppContext};
 use crate::harness::Harness;
 use crate::subc_config::{ApprovedUser, ApprovedUserSnapshot};
 use parking_lot::Mutex;
@@ -160,6 +160,29 @@ impl HistoryRoots {
 }
 
 impl StorageHistory {
+    fn admit_transfer(&self, from: &Harness, to: Option<&Harness>) -> HistoryAdmission {
+        let policy = self.policy.lock();
+        let enabled = |harness: &Harness| {
+            let Some(source) = &policy.source else {
+                return policy.hosts.get(harness).copied().unwrap_or(true);
+            };
+            // A rejected user settings update can carry an explicit opt-out even
+            // though none of its other settings became effective.
+            if let Some(enabled) = policy.hosts.get(harness) {
+                return *enabled;
+            }
+            let switch = source
+                .user
+                .local_history_switch(Some(harness), source.mode());
+            !switch.host_rejected
+                && !matches!(
+                    switch.host,
+                    SwitchValue::Value(false) | SwitchValue::Unusable
+                )
+        };
+        self.boundary.admit(enabled(from) && to.is_none_or(enabled))
+    }
+
     pub(super) fn commit(&self, mut source: Option<Observation>, bind: bool) -> io::Result<()> {
         let mut policy = self.policy.lock();
         if bind
@@ -255,6 +278,24 @@ impl StorageHistory {
             }
         }
         self.boundary.admit(enabled)
+    }
+}
+
+impl App {
+    /// Boundary shared by standalone stores opened by detached management operations.
+    pub fn history_boundary_for_transfer(&self, storage: &Path) -> Arc<HistoryBoundary> {
+        self.history_roots().at(storage).boundary.clone()
+    }
+
+    /// Management copies can be detached from a project. Sample both hosts
+    /// from the same user observation and boundary publication for this root.
+    pub fn admit_history_transfer(
+        &self,
+        storage: &Path,
+        from: &Harness,
+        to: Option<&Harness>,
+    ) -> HistoryAdmission {
+        self.history_roots().at(storage).admit_transfer(from, to)
     }
 }
 

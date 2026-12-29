@@ -5,6 +5,20 @@ use cortexkit_project_identity::{EnumerateReply, ResolveReply};
 use serde_json::{json, Value};
 
 use super::*;
+
+mod history_policy;
+
+thread_local! {
+    static AFTER_PENDING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+pub(super) fn after_pending_receipt() {
+    if let Some(run) = AFTER_PENDING.with(|hook| hook.borrow_mut().take()) {
+        run();
+    }
+}
 use crate::agent_data::ProjectRegistry;
 use crate::backup::BackupEntryKind;
 use crate::checkpoint::CheckpointStore;
@@ -69,11 +83,7 @@ impl Fixture {
             project: RwLock::new(Self::reply(&root, json!([root_record(&root)]))),
             nested: RwLock::new(None),
         });
-        let stores = NativeStores {
-            storage_root: base.join("storage"),
-            registry: registry.clone(),
-            database: None,
-        };
+        let stores = NativeStores::with_history_on(base.join("storage"), registry.clone(), None);
         Self {
             _temp: temp,
             root,
@@ -322,6 +332,7 @@ fn copy_session_timing() {
             checkpoints: CHECKPOINTS,
             dropped: DropCounts([("unsupported_kind".into(), DIRECTORIES as u64)].into()),
             already_done: false,
+            omitted: None,
         }
     );
     let target = f.undo(Harness::Runner);
@@ -416,13 +427,16 @@ fn copy_restores_a_checkpoint_from_the_automatic_checkpoint_folder() {
 fn agent_history_needs_no_copy_unless_another_agent_or_other_history_is_involved() {
     use crate::backup::namespace::{Access, AgentHistory, HeadRoute, Namespace};
 
-    for (source, target, source_has_history, moves) in [
+    for (source, target, source_has_history, moves, enabled) in [
         // The new session of a switch is registered at its first edit.
-        (Some("a"), None, false, true),
-        (None, Some("a"), false, true),
-        (None, Some("a"), true, false),
-        (Some("a"), Some("b"), false, false),
-        (Some("a"), Some("a"), false, true),
+        (Some("a"), None, false, true, true),
+        (None, Some("a"), false, true, true),
+        (None, Some("a"), true, false, true),
+        (Some("a"), Some("b"), false, false, true),
+        (Some("a"), Some("a"), false, true, true),
+        (Some("a"), None, false, true, false),
+        (Some("a"), Some("b"), false, false, false),
+        (Some("a"), Some("a"), false, true, false),
     ] {
         let mut f = Fixture::new();
         if source_has_history {
@@ -433,7 +447,6 @@ fn agent_history_needs_no_copy_unless_another_agent_or_other_history_is_involved
         let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&root.join("aft.db")).unwrap(),
         ));
-        f.stores.database = Some(db.clone());
         for (agent, harness, session, epoch) in [
             (source, Harness::Pi, "source", 1),
             (target, Harness::Runner, "target", 2),
@@ -449,6 +462,13 @@ fn agent_history_needs_no_copy_unless_another_agent_or_other_history_is_involved
                 drop(AgentHistory::enter(root, &db, &route, Access::Write).unwrap());
             }
         }
+        f.stores = NativeStores::new(
+            root.clone(),
+            f.registry.clone(),
+            Some(db),
+            Arc::default(),
+            move |_, _| crate::backup::boundary::HistoryAdmission::legacy(enabled),
+        );
         // The folder that an agent gets for itself isn't in a registered project.
         let own_folder = f.root.with_file_name("own-folder");
         fs::create_dir(&own_folder).unwrap();

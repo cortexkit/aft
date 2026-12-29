@@ -12395,13 +12395,13 @@ mod grant_path_tests {
         let assert_bucket = |bucket: &str| {
             let store = ctx.backup().lock();
             assert_eq!(
-                store.history(DEADLINE_SESSION, &path).len(),
+                store.try_history(DEADLINE_SESSION, &path).unwrap().len(),
                 usize::from(bucket != "runner"),
                 "append history in {bucket}"
             );
             for (expected, path) in &deletions {
                 assert_eq!(
-                    store.history(DEADLINE_SESSION, path).len(),
+                    store.try_history(DEADLINE_SESSION, path).unwrap().len(),
                     usize::from(bucket == *expected),
                     "delete history in {bucket} for {path:?}"
                 );

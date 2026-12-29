@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::super::snapshot::ProjectedGroups;
 use super::super::{DropCounts, ExpectedState, FileRecord, SnapshotGroup};
 use super::paths::{CopyPath, CopyPaths};
+use crate::backup::boundary::HistoryGeneration;
 use crate::backup::BackupStore;
 
 pub(in crate::agent_data) type Projection = ProjectedGroups<CopyPath>;
@@ -21,6 +22,8 @@ pub(crate) struct Plan {
     // Older pending receipts contain portable paths only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local: bool,
+    #[serde(default, skip_serializing_if = "HistoryGeneration::is_initial")]
+    pub history_generation: HistoryGeneration,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -111,12 +114,14 @@ impl Plan {
         projection: &Projection,
         dropped: DropCounts,
         local: bool,
+        history_generation: HistoryGeneration,
     ) -> Result<Self, String> {
         let mut plan = Self {
             undo: BTreeSet::new(),
             checkpoints: BTreeMap::new(),
             dropped,
             local,
+            history_generation,
         };
         for (group, paths) in projection {
             match group {

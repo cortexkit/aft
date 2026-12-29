@@ -185,11 +185,11 @@ impl Computer {
             session: "session".into(),
             storage_harness: Harness::Pi,
         };
-        let stores = Arc::new(NativeStores {
-            storage_root: storage.clone(),
-            registry: registry.clone(),
-            database: None,
-        });
+        let stores = Arc::new(NativeStores::with_history_on(
+            storage.clone(),
+            registry.clone(),
+            None,
+        ));
         let ledger = Ledger::default();
         let participant = Participant::new(
             storage.join("agent-data"),
