@@ -371,7 +371,9 @@ fn fingerprint_with_reason(
     let mut hashed = 0;
     let mut source_inputs =
         SourceInputs::new(previous.map_or_else(BTreeSet::new, |p| p.macro_names.clone()));
-    let mut pending = workspace_packages(root, deadline)?;
+    let packages = workspace_packages(root, deadline)?;
+    let mut pending = packages.clone();
+    let mut skipped = Vec::new();
     let mut inputs = vec![root.join("Cargo.toml")];
     let extra_inputs = previous.map_or_else(Vec::new, |p| p.extra_inputs.clone());
     let extra_env_keys = previous.map_or_else(Vec::new, |p| p.extra_env_keys.clone());
@@ -403,6 +405,7 @@ fn fingerprint_with_reason(
             report.examined += 1;
             let name = entry.file_name();
             if matches!(name.to_str(), Some(".git" | "target" | "node_modules")) {
+                skipped.push(entry.path());
                 continue;
             }
             let kind = entry.file_type().ok()?;
@@ -457,10 +460,24 @@ fn fingerprint_with_reason(
             }
         }
     }
+    // Both possible directories for an ordinary child module stay under
+    // the parent's directory. Reuse the walk only if it covered that subtree
+    // without pruning any branch where a child could have been placed.
+    let covered_by_walk = |source: &Path| {
+        source.extension().is_some_and(|ext| ext == "rs")
+            && source.parent().is_some_and(|directory| {
+                packages
+                    .iter()
+                    .any(|package| directory.starts_with(package))
+                    && !skipped
+                        .iter()
+                        .any(|path| directory.starts_with(path) || path.starts_with(directory))
+            })
+    };
     loop {
         if inputs.is_empty() {
             source_inputs.scan_pending(root, &files, deadline, unresolved)?;
-            for path in source_inputs.resolve(root, deadline, unresolved)? {
+            for path in source_inputs.resolve(root, covered_by_walk, deadline, unresolved)? {
                 expired(deadline)?;
                 if !files.contains_key(&path)
                     || source_inputs.needs_module_scan(&path)
@@ -3273,6 +3290,39 @@ mod tests {
                 "missing {path}"
             );
         }
+    }
+
+    #[test]
+    fn shared_rust_module_fingerprint_follows_literal_path_in_a_function() {
+        let (_temp, cache) = fixture();
+        write(
+            &cache.root,
+            "member/src/lib.rs",
+            "fn f() { #[path = \"../../shared.rs\"] mod shared; }",
+        );
+        write(&cache.root, "shared.rs", "pub const N: u32 = 1;");
+        let capture = capture_inputs(&cache).unwrap();
+        assert!(capture.files.contains_key(&cache.root.join("shared.rs")));
+    }
+
+    #[test]
+    fn shared_rust_module_fingerprint_does_not_skip_children_in_pruned_directories() {
+        let (_temp, cache) = fixture();
+        write(
+            &cache.root,
+            "member/src/lib.rs",
+            "#[path = \"shared.rs\"] mod shared;",
+        );
+        write(&cache.root, "member/src/shared.rs", "mod target;");
+        write(
+            &cache.root,
+            "member/src/target/mod.rs",
+            "pub const N: u32 = 1;",
+        );
+        let capture = capture_inputs(&cache).unwrap();
+        assert!(capture
+            .files
+            .contains_key(&cache.root.join("member/src/target/mod.rs")));
     }
 
     #[test]

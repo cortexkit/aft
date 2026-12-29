@@ -238,6 +238,7 @@ pub(super) struct SourceInputs {
     pub(super) facts: BTreeMap<PathBuf, CachedFacts>,
     rust_sources: BTreeSet<PathBuf>,
     module_sources: BTreeSet<PathBuf>,
+    module_rescans: BTreeSet<PathBuf>,
     module_includes: BTreeSet<PathBuf>,
     scanned_modules: BTreeSet<PathBuf>,
     parsed: BTreeSet<PathBuf>,
@@ -278,7 +279,7 @@ impl SourceInputs {
     }
 
     pub(super) fn needs_module_scan(&self, path: &Path) -> bool {
-        (self.module_sources.contains(path) || self.module_includes.contains(path))
+        (self.module_rescans.contains(path) || self.module_includes.contains(path))
             && !self.scanned_modules.contains(path)
     }
 }
@@ -588,7 +589,7 @@ impl SourceInputs {
         deadline: Instant,
         unresolved: &mut Option<UnresolvedInput>,
     ) -> Option<(Vec<PathBuf>, Vec<String>)> {
-        let module = self.module_sources.contains(path) || self.module_includes.contains(path);
+        let module = self.needs_module_scan(path);
         if module {
             self.scanned_modules.insert(path.into());
         }
@@ -736,10 +737,11 @@ impl SourceInputs {
     pub(super) fn resolve(
         &mut self,
         root: &Path,
+        covered_by_walk: impl Fn(&Path) -> bool,
         deadline: Instant,
         unresolved: &mut Option<UnresolvedInput>,
     ) -> Option<Vec<PathBuf>> {
-        let mut included = self.resolve_modules(root, deadline, unresolved)?;
+        let mut included = self.resolve_modules(root, covered_by_walk, deadline, unresolved)?;
         for definition in self.facts.values().flat_map(|facts| &facts.0.definitions) {
             expired(deadline)?;
             if definition.includes.is_empty() {
@@ -834,6 +836,7 @@ impl SourceInputs {
     fn resolve_modules(
         &mut self,
         root: &Path,
+        covered_by_walk: impl Fn(&Path) -> bool,
         deadline: Instant,
         unresolved: &mut Option<UnresolvedInput>,
     ) -> Option<Vec<PathBuf>> {
@@ -902,7 +905,9 @@ impl SourceInputs {
                             visit(&path)?;
                         }
                     }
-                    Module::Default(relative) if self.module_sources.contains(source) => {
+                    Module::Default(relative)
+                        if self.module_rescans.contains(source) && !covered_by_walk(source) =>
+                    {
                         for path in modules::default_paths(source, relative) {
                             visit(&path)?;
                         }
@@ -911,7 +916,19 @@ impl SourceInputs {
                 }
             }
         }
-        self.module_sources.extend(targets.iter().cloned());
+        for target in &targets {
+            expired(deadline)?;
+            self.module_sources.insert(target.clone());
+            // The package walk already covered ordinary children here. A
+            // Rust include can still pull source from outside that subtree.
+            let has_rust_include = self
+                .facts
+                .get(target)
+                .is_some_and(|facts| facts.0.direct.iter().any(|(_, rust)| *rust));
+            if !covered_by_walk(target) || has_rust_include {
+                self.module_rescans.insert(target.clone());
+            }
+        }
         Some(targets.into_iter().collect())
     }
 }

@@ -124,8 +124,6 @@ pub(super) fn declaration(
         expired(deadline)?;
         if node.kind() == "mod_item" {
             parts.push(name(node, bytes)?);
-        } else if node.kind() == "block" && !paths.is_empty() {
-            return None;
         }
         parent = node.parent();
     }
