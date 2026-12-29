@@ -41,6 +41,7 @@ pub(super) fn read(
         if display
             .as_ref()
             .is_some_and(|bytes| bytes.len() >= LINE_CONTEXT_BYTES)
+            && !gaps.has_pending_run()
         {
             return Ok((consumed, false));
         }
