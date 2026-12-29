@@ -97,6 +97,11 @@ pub struct Gate {
     clock: Option<Box<dyn Fn() -> ProbeTime + Send + Sync>>,
 }
 
+#[cfg(unix)]
+pub(crate) struct ProgramHandoff<'a> {
+    _state: parking_lot::MutexGuard<'a, State>,
+}
+
 impl Gate {
     fn begin(self: &Arc<Self>) -> Option<Running> {
         let mut state = self.state.lock();
@@ -123,12 +128,30 @@ impl Gate {
 
     pub fn programs_ready(&self) -> bool {
         let state = self.state.lock();
+        self.ready(&state)
+    }
+
+    fn ready(&self, state: &State) -> bool {
         state.running
             && state.session_drained_at.is_some()
             && state.consecutive_pending < 2
             && state
                 .probed_at
                 .is_some_and(|probed| probed.fresh_at(self.probe_time()).unwrap_or(false))
+    }
+
+    /// Keep a reader disconnect from overtaking a saved door handoff. The
+    /// caller takes the database lock first and never waits for a drain here.
+    #[cfg(unix)]
+    pub(crate) fn hold_programs(&self) -> Option<ProgramHandoff<'_>> {
+        let state = self.state.lock();
+        self.ready(&state)
+            .then_some(ProgramHandoff { _state: state })
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn program_handoff_holds_gate_for_test(&self) -> bool {
+        self.state.try_lock().is_none()
     }
 
     fn probe_time(&self) -> ProbeTime {
@@ -204,19 +227,19 @@ impl Gate {
         self.changed.notify_all();
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn start_for_test(self: &Arc<Self>) -> impl Drop {
         self.begin().expect("only one test reader per app")
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn drain_for_test(&self) {
         self.drained(self.probe_time());
     }
 
     /// End the drained bus session, as a lost connection does. A later drain
     /// starts the next one.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn end_session_for_test(&self) {
         drop(self.session());
     }

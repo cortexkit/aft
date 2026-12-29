@@ -134,6 +134,48 @@ fn restored_database_does_not_restore_revoked_grants_or_used_once_answers_or_rer
 }
 
 #[test]
+fn door_grants_revoke_survives_restoring_the_database() {
+    use crate::db::door_grants;
+
+    provider(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let backup = dir.path().join("before-revoke.db");
+    let program = dir.path().join("vercel");
+    let id = door_grants::insert(
+        &open(&path),
+        &door_grants::NewGrant {
+            project_root: dir.path(),
+            project_id: None,
+            worktrees: &[],
+            found_path: &program,
+            pin: &door_grants::Pin {
+                name: "vercel".into(),
+                resolved_path: program.as_os_str().to_owned(),
+                sha256: [7; 32],
+                file: door_grants::FileIdentity {
+                    device: 1,
+                    inode: 2,
+                    size: 3,
+                    modified: (4, 5),
+                    changed: (6, 7),
+                },
+            },
+            card_ref: "el_door",
+        },
+    )
+    .unwrap();
+    fs::copy(&path, &backup).unwrap();
+    let (result, journal) = door_grants::revoke_committed(&open(&path), &id).unwrap();
+    assert!(matches!(result, db::access_grant_rows::Revoke::Revoked(())));
+    append(journal);
+
+    fs::copy(&backup, &path).unwrap();
+    assert!(door_grants::exists(&open(&path), &id).unwrap());
+    assert!(!door_grants::exists(&reopen(&path), &id).unwrap());
+}
+
+#[test]
 fn standalone_neither_repairs_nor_adds_journal_records() {
     provider(true);
     let dir = tempfile::tempdir().unwrap();

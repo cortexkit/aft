@@ -261,7 +261,12 @@ fn repair(
                         "DELETE FROM remote_folder_grants WHERE id=?1"
                     }
                     GrantTable::Remote => continue,
-                    GrantTable::Program => "DELETE FROM program_grants WHERE id=?1",
+                    GrantTable::Program => {
+                        if super::door_grants::present(&tx)? {
+                            tx.execute("DELETE FROM door_grants WHERE id=?1", [&id])?;
+                        }
+                        "DELETE FROM program_grants WHERE id=?1"
+                    }
                 };
                 tx.execute(delete, [id])?;
             }

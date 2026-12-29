@@ -1,4 +1,5 @@
 use super::Stop;
+pub use aft_db::db::door_grants::FileIdentity;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
@@ -43,24 +44,13 @@ fn same_file(first: &Metadata, second: &Metadata) -> bool {
     first.dev() == second.dev() && first.ino() == second.ino()
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct FileIdentity {
-    pub device: u64,
-    pub inode: u64,
-    pub size: u64,
-    pub modified: (i64, i64),
-    pub changed: (i64, i64),
-}
-
-impl From<&Metadata> for FileIdentity {
-    fn from(file: &Metadata) -> Self {
-        Self {
-            device: file.dev(),
-            inode: file.ino(),
-            size: file.size(),
-            modified: (file.mtime(), file.mtime_nsec()),
-            changed: (file.ctime(), file.ctime_nsec()),
-        }
+fn file_identity(file: &Metadata) -> FileIdentity {
+    FileIdentity {
+        device: file.dev(),
+        inode: file.ino(),
+        size: file.size(),
+        modified: (file.mtime(), file.mtime_nsec()),
+        changed: (file.ctime(), file.ctime_nsec()),
     }
 }
 
@@ -78,8 +68,7 @@ impl ProgramIdentity {
     pub fn inspect(found: &Path) -> io::Result<Self> {
         let (mut file, identity, resolved_path) = open_executable(found)?;
         let sha256 = hash_unchanged(&mut file, &identity)?;
-        if same_aft_image(&identity, &sha256)? || FileIdentity::from(&found.metadata()?) != identity
-        {
+        if same_aft_image(&identity, &sha256)? || file_identity(&found.metadata()?) != identity {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(Self {
@@ -104,7 +93,7 @@ impl ProgramIdentity {
         };
         Ok(hash == self.sha256
             && !same_aft_image(&identity, &hash)?
-            && FileIdentity::from(&found.metadata()?) == identity)
+            && file_identity(&found.metadata()?) == identity)
     }
 }
 
@@ -124,17 +113,13 @@ fn open_executable(found: &Path) -> io::Result<(File, FileIdentity, OsString)> {
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok((
-        file,
-        FileIdentity::from(&metadata),
-        resolved.into_os_string(),
-    ))
+    Ok((file, file_identity(&metadata), resolved.into_os_string()))
 }
 
 fn hash_unchanged(file: &mut File, identity: &FileIdentity) -> io::Result<[u8; 32]> {
     let mut sha = Sha256::new();
     io::copy(file, &mut sha)?;
-    if &FileIdentity::from(&file.metadata()?) != identity {
+    if &file_identity(&file.metadata()?) != identity {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(sha.finalize().into())
@@ -148,7 +133,7 @@ fn same_aft_image(file: &FileIdentity, digest: &[u8; 32]) -> io::Result<bool> {
     #[cfg(not(target_os = "linux"))]
     let own = std::env::current_exe()?;
     let mut own = File::open(own)?;
-    let image = FileIdentity::from(&own.metadata()?);
+    let image = file_identity(&own.metadata()?);
     if (image.device, image.inode) == (file.device, file.inode) {
         return Ok(true);
     }

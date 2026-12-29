@@ -143,6 +143,90 @@ fn revoke(db: &crate::db::DbMutex, id: &str, stopped: usize) -> Value {
 }
 
 #[test]
+fn permissions_list_and_revoke_door_grants_without_touching_whole_command_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let root = dir.path().join("project");
+    let moved = dir.path().join("moved");
+    let tree = dir.path().join("linked");
+    let found = dir.path().join("vercel");
+    let (door, whole) = {
+        let conn = db.lock().unwrap();
+        let door = door_grants::insert(
+            &conn,
+            &door_grants::NewGrant {
+                project_root: &root,
+                project_id: Some("pj-first"),
+                worktrees: &[tree],
+                found_path: &found,
+                card_ref: "el_door",
+                pin: &door_grants::Pin {
+                    name: "vercel".into(),
+                    resolved_path: dir.path().join("launcher").into_os_string(),
+                    sha256: [7; 32],
+                    file: door_grants::FileIdentity {
+                        device: 1,
+                        inode: 2,
+                        size: 3,
+                        modified: (4, 5),
+                        changed: (6, 7),
+                    },
+                },
+            },
+        )
+        .unwrap();
+        let whole = program_grants::insert(
+            &conn,
+            &program_grants::NewGrant {
+                project_root: &root,
+                project_id: Some("pj-first"),
+                worktrees: &[],
+                programs: std::slice::from_ref(&found),
+                card_ref: "el_whole",
+                scope: &head(),
+                holder: &GrantHolder::Agent { agent_id: None },
+            },
+        )
+        .unwrap();
+        (door, whole)
+    };
+    let mut projects = ProjectIndex::default();
+    projects.add_root("pj-first", moved.clone(), vec![root]);
+    let listed = list_with_projects(&db.lock().unwrap(), None, &[], Some(&projects)).unwrap();
+    let rows = listed["grants"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let row = rows.iter().find(|row| row["id"] == door).unwrap();
+    assert_eq!(row["scope"], PROGRAM_SCOPE);
+    assert_eq!(
+        row["holder"],
+        json!({"kind": "project", "project_root": moved})
+    );
+    assert_eq!(row["card_ref"], "el_door");
+    let label = row["scope_label"].as_str().unwrap();
+    assert!(label.contains("vercel") && label.contains("linked"));
+    assert!(!label.contains("launcher"));
+    assert!(
+        list(&db.lock().unwrap(), Some("agent-alf"), &[]).unwrap()["grants"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        confirmation_summary(Some(&db), &door).unwrap_err().code,
+        "permissions_confirm_unavailable"
+    );
+
+    // Both the app route and bus use the same delete path for project approvals.
+    let no_stop = |_: RevokedGrant<'_>| panic!("program revocation does not stop running tasks");
+    assert_eq!(revoke(&db, &door, 1), json!({"outcome": "revoked"}));
+    assert_eq!(
+        apply_revoke(&db, &door, Some(0), no_stop).unwrap(),
+        (Outcome::NotFound, 0)
+    );
+    assert_eq!(list_all(&db)[0]["id"], whole);
+}
+
+#[test]
 fn grant_revoke_bus_obeys_timestamps_and_replays_for_every_store() {
     let dir = tempfile::tempdir().unwrap();
     let db = database(dir.path());
