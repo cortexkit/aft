@@ -41,6 +41,16 @@ pub(super) fn schema(generator: &mut schemars::SchemaGenerator) -> schemars::Sch
     use schemars::JsonSchema;
 
     let mut schema = Programs::json_schema(generator);
+    schema.insert(
+        "additionalProperties".into(),
+        json!({
+            "type": "string",
+            "oneOf": [
+                {"const": SandboxProgramPolicy::Ask, "title": "Ask me"},
+                {"const": SandboxProgramPolicy::Inside, "title": "Run inside the sandbox"}
+            ]
+        }),
+    );
     schema.insert("maxProperties".into(), json!(MAX_PROGRAMS));
     schema.insert(
         "propertyNames".into(),
