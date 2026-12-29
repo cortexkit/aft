@@ -817,6 +817,34 @@
         "why": "SSH can hand its stdin to a remote command."
       },
       {
+        "name": "multicall coreutils executable",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/coreutils",
+          "resolved": "/usr/bin/coreutils",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "runs_programs",
+        "why": "The multicall binary can dispatch to any of its utilities, including those that forward stdin."
+      },
+      {
+        "name": "pipe viewer",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/pv",
+          "resolved": "/usr/bin/pv",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "passes_input_on",
+        "why": "Pipe Viewer copies the input to stdout while reporting progress."
+      },
+      {
         "name": "bzip2 is an exact name",
         "facts": {
           "platform": "linux",
