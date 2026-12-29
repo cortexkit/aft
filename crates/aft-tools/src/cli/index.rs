@@ -144,7 +144,11 @@ pub fn run(args: Vec<OsString>) -> Result<IndexExit, IndexError> {
         user_config_path: aft::subc_config::cortexkit_user_config_path(),
         storage_dir: aft::bash_background::storage_dir(None),
     };
-    run_with_paths(args, paths, &mut io::stdout().lock())
+    run_with_paths(
+        args,
+        paths,
+        &mut cortexkit_cli_output::Report::new(io::stdout().lock()),
+    )
 }
 
 fn run_with_paths(

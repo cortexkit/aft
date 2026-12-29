@@ -17,6 +17,7 @@ test-support = ["aft-base/test-support", "aft-db/test-support"]
 test-hooks = []
 
 [dependencies]
+cortexkit-cli-output = "=0.1.0"
 aft-base = { path = "../aft-base", version = "0.78.0" }
 aft-db = { path = "../aft-db", version = "0.78.0" }
 aft-edit = { path = "../aft-edit", version = "0.78.0" }

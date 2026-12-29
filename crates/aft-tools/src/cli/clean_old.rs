@@ -35,7 +35,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         !args.is_empty(),
         io::stdin().is_terminal(),
         &mut io::stdin().lock(),
-        &mut io::stdout().lock(),
+        &mut cortexkit_cli_output::Report::new(io::stdout().lock()),
     )
 }
 

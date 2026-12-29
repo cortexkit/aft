@@ -665,13 +665,9 @@ fn linux_support_status(
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn print_json(value: serde_json::Value) -> Result<(), SandboxLaunchError> {
-    println!(
-        "{}",
-        serde_json::to_string(&value).map_err(|error| {
-            SandboxLaunchError::runtime(format!("failed to serialize support information: {error}"))
-        })?
-    );
-    Ok(())
+    cortexkit_cli_output::write_all(format!("{value}\n").as_bytes()).map_err(|error| {
+        SandboxLaunchError::runtime(format!("failed to write support information: {error}"))
+    })
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

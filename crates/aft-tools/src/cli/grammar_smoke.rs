@@ -117,8 +117,8 @@ pub fn run(args: Vec<OsString>) -> Result<(), Error> {
     }
     #[cfg(not(all(feature = "test-hooks", feature = "wasm-grammars")))]
     let _ = &mut result;
-    println!("{result}");
-    Ok(())
+    cortexkit_cli_output::write_all(format!("{result}\n").as_bytes())
+        .map_err(|error| format!("could not write the result: {error}").into())
 }
 
 fn parse_file(file: &std::path::Path) -> Result<tree_sitter::Tree, Error> {

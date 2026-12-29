@@ -1,0 +1,1 @@
+- `ck-aft --help | head -1` and similar no longer end with a crash message when the reader stops early.

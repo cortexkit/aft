@@ -592,3 +592,37 @@ fn offline_manifest_matches_the_base_registration_manifest() {
     assert_eq!(actual, expected);
     assert_no_startup_files(&invocation);
 }
+
+/// The reader of `aft … | head -1` can be gone before AFT prints anything.
+#[test]
+fn a_reader_that_is_gone_ends_help_quietly_but_not_a_document() {
+    let run = |args: &[&str]| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(aft_binary::aft_binary())
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    for args in [
+        &["--help"][..],
+        &["--version"],
+        &["profile", "--help"],
+        &["backups", "--help"],
+    ] {
+        assert_eq!(run(args), (Some(0), String::new()), "{args:?}");
+    }
+    for args in ["--manifest", "--causes", "--formats"] {
+        let (code, error) = run(&[args]);
+        assert_eq!(code, Some(1), "{args}: {error}");
+        assert!(
+            error.starts_with("aft: could not write the output: "),
+            "{args}: {error}"
+        );
+    }
+}

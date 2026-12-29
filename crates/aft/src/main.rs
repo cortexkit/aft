@@ -441,11 +441,11 @@ fn run_entry() -> std::process::ExitCode {
             std::process::exit(code);
         }
         if invocation.version_requested() {
-            println!("aft {}", env!("CARGO_PKG_VERSION"));
+            cortexkit_cli_output::outln!("aft {}", env!("CARGO_PKG_VERSION"));
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--causes" {
-            print!("{}", doctor::cause_list().to_json());
+            print_document(&doctor::cause_list().to_json());
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--manifest" {
@@ -453,10 +453,8 @@ fn run_entry() -> std::process::ExitCode {
                 option_env!("AFT_BUILD_GIT_SHA"),
                 option_env!("AFT_BUILD_GIT_SHA_ABSENCE_REASON"),
             );
-            println!(
-                "{}",
-                serde_json::to_string(&manifest).expect("serialize AFT manifest")
-            );
+            let manifest = serde_json::to_string(&manifest).expect("serialize AFT manifest");
+            print_document(&format!("{manifest}\n"));
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.is_doctor() {
@@ -481,6 +479,15 @@ fn run_cache_command(path: &str, argv: Vec<std::ffi::OsString>) -> i32 {
             cli::help::print_usage("cache");
             0
         }
+    }
+}
+
+/// Print a document that another program reads. It exits with an error if the
+/// document can't be handed over.
+fn print_document(document: &str) {
+    if let Err(error) = cortexkit_cli_output::write_all(document.as_bytes()) {
+        cortexkit_cli_output::errln!("aft: could not write the output: {error}");
+        std::process::exit(1);
     }
 }
 
@@ -598,7 +605,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // floor, so it must stay side-effect free: no storage, no logging, no
     // PATH probe.
     if invocation.path() == "--formats" {
-        println!("{}", aft::persisted_format::formats_json());
+        print_document(&format!("{}\n", aft::persisted_format::formats_json()));
         return;
     }
 
