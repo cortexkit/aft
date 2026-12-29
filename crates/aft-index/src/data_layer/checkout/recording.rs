@@ -232,7 +232,7 @@ impl Checkout {
             return Ok(());
         };
         if !equivalent_graph(&current, &next)
-            || (self.planes.text && next.membership.missing() != current.membership.missing())
+            || (self.planes.text && next.membership.missing() > current.membership.missing())
         {
             return Ok(());
         }

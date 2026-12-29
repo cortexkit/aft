@@ -99,13 +99,14 @@ impl Fixture {
                     .unwrap()
             })
             .collect();
-        writer
+        let publication = writer
             .publish(&Publication {
                 states,
                 retire_checkouts: vec![checkout_id(&original)],
                 ..Publication::default()
             })
             .unwrap();
+        assert_eq!(publication.sync, aft_store::family::PublishSync::Synced);
         drop(snapshot);
         writer.reclaim().unwrap();
         Self {
@@ -349,12 +350,13 @@ fn cleaning_skips_small_young_and_vector_bearing_segments() {
         .unwrap();
     vectors.write(pending.writer()).unwrap();
     let id = writer.finish_segment(pending).unwrap();
-    writer
+    let publication = writer
         .publish(&Publication {
             add_segments: vec![id],
             ..Publication::default()
         })
         .unwrap();
+    assert_eq!(publication.sync, aft_store::family::PublishSync::Synced);
     drop(writer);
     let snapshot = family.snapshot().unwrap();
     assert!(snapshot.manifest().segment(id).unwrap().len > real_limits.min_freed);
