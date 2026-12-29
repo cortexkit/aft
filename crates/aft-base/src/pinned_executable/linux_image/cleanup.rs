@@ -41,8 +41,7 @@ fn sweep(
 ) -> io::Result<usize> {
     let run = storage.join("run");
     let images = run.join(IMAGES);
-    let mut removed = 0;
-    let mut legacy = Vec::new();
+    let mut candidates = Vec::new();
     if !images.symlink_metadata()?.is_dir() {
         return Err(io::Error::other("Linux image storage is not a directory"));
     }
@@ -56,28 +55,22 @@ fn sweep(
         if image == current_image || !is_pin(&dir, &image) {
             continue;
         }
-        match task_lease(&dir) {
-            TaskLease::None => {
-                if let Some(lock) = lock_unused(&image, true) {
-                    legacy.push((image, lock));
-                }
-            }
-            TaskLease::Free => {
-                if let Some(lock) = lock_unused(&image, false) {
-                    removed += remove_image(&image, lock);
-                }
-            }
-            TaskLease::InUse => {}
+        if let Some((lock, legacy)) = lock_unused(&image) {
+            candidates.push((image, lock, legacy));
         }
     }
     // Keep candidates locked from the owner check through the process scan.
     // An older daemon starting after the check must wait, then republish
     // before it can start a task using a removed image.
-    if legacy.is_empty() || has_legacy_owner(&run, current_owner)? {
-        return Ok(removed);
+    if candidates.iter().any(|(_, _, legacy)| *legacy) && has_legacy_owner(&run, current_owner)? {
+        candidates.retain(|(_, _, legacy)| !legacy);
     }
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let mut removed = 0;
     if let References::Images(referenced) = references()? {
-        for (image, lock) in legacy {
+        for (image, lock, _) in candidates {
             if image
                 .symlink_metadata()
                 .is_ok_and(|meta| !referenced.contains(&PinIdentity::from_metadata(&meta)))
@@ -109,15 +102,16 @@ fn is_pin(dir: &Path, image: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o7777 == 0o500 && meta.len() == size)
 }
 
-fn lock_unused(image: &Path, legacy: bool) -> Option<File> {
+fn lock_unused(image: &Path) -> Option<(File, bool)> {
     let dir = image.parent().expect("executable in image directory");
     let lock = open_image_lock(dir, false).ok()?;
     lock.try_lock().ok()?;
-    let unused = matches!(
-        (task_lease(dir), legacy),
-        (TaskLease::Free, false) | (TaskLease::None, true)
-    );
-    (unused && is_pin(dir, image)).then_some(lock)
+    let legacy = match task_lease(dir) {
+        TaskLease::Free => false,
+        TaskLease::None => true,
+        TaskLease::InUse => return None,
+    };
+    is_pin(dir, image).then_some((lock, legacy))
 }
 
 fn remove_image(image: &Path, _lock: File) -> usize {

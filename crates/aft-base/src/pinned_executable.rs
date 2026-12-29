@@ -683,18 +683,26 @@ impl PinnedExecutable {
         if !matches!(task_lease(pin), TaskLease::None) {
             // Link from the daemon's reference so a completed shutdown cannot
             // hand out a lease while another daemon is clearing the image.
-            link_task_lease(&self.directory, task, |from, to| {
+            match link_task_lease(&self.directory, task, |from, to| {
                 std::fs::hard_link(from, to)
-            })?;
-            if !check_linked_image(
-                task,
-                executable
-                    .symlink_metadata()
-                    .is_ok_and(|meta| meta.is_file()),
-            )? {
-                return Err(io::Error::other(
-                    "the pinned executable disappeared while taking a lease",
-                ));
+            }) {
+                Ok(()) => {
+                    if !check_linked_image(
+                        task,
+                        executable
+                            .symlink_metadata()
+                            .is_ok_and(|meta| meta.is_file()),
+                    )? {
+                        return Err(io::Error::other(
+                            "the pinned executable disappeared while taking a lease",
+                        ));
+                    }
+                }
+                // Task storage can be on another filesystem. Keep the symlink;
+                // cleanup checks whether a running command's gh path uses it.
+                Err(error) => {
+                    log::debug!("retaining Linux task startup image without a lease: {error}")
+                }
             }
         }
         std::os::unix::fs::symlink(executable, link)

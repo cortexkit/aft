@@ -119,6 +119,28 @@ fn pinned_executable_cleanup_retains_legacy_referenced_in_process_environments()
 }
 
 #[test]
+fn pinned_executable_cleanup_keeps_leased_image_used_by_task_without_lease() {
+    let f = Fixture::new();
+    let image = f.image("leased", false, None);
+    let task = f.task("task/io");
+    symlink(&image, task.join(PROGRAM)).unwrap();
+    assert_eq!(
+        image.with_file_name(TASK_LEASE).metadata().unwrap().nlink(),
+        1
+    );
+    let env = format!("PATH=/bin:{}\0", task.join("shims").display());
+    let count = sweep(f.path(), Path::new(""), Path::new(""), || {
+        let mut images = HashSet::new();
+        collect_references(env.as_bytes(), &mut images)?;
+        Ok(References::Images(images))
+    })
+    .unwrap();
+    assert_eq!(count, 0);
+    assert!(image.is_file());
+    assert_eq!(f.sweep(), 1);
+}
+
+#[test]
 fn pinned_executable_cleanup_retains_legacy_on_unresolvable_task_shims() {
     let f = Fixture::new();
     let legacy = f.image("legacy", true, None);
@@ -182,7 +204,7 @@ fn pinned_executable_cleanup_publisher_waiting_on_removal_republishes() {
             contended.send(()).unwrap();
             publish(storage, &source, &key, None)
         });
-        let Some(lock) = lock_unused(&image, true) else {
+        let Some((lock, true)) = lock_unused(&image) else {
             drop(locked);
             panic!("expected a reclaimable legacy image");
         };
