@@ -1401,12 +1401,12 @@ impl CheckpointStore {
 
     /// Every file this session's checkpoints hold, as `(checkpoint name,
     /// absolute path)` pairs sorted by name then path, without changing any
-    /// checkpoint.
+    /// checkpoint. Purge selects from it, so it also answers while local
+    /// history is off: turning it off keeps the earlier copies.
     pub fn session_file_paths(
         &mut self,
         session: &str,
     ) -> Result<Vec<(String, PathBuf)>, AftError> {
-        self.history_admission().require_named()?;
         let session = &*crate::backup::namespace::request_session(session)?;
         let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
         self.hydrate_for_read(session)?;
