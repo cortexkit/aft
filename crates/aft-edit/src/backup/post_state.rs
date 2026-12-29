@@ -216,6 +216,12 @@ impl BackupStore {
                 path: path.display().to_string(),
             })?;
 
+        // Ask the checkpoint saver even if undo couldn't read the file. Undo
+        // still needs its own copy of what to put back if a later step fails.
+        let before = match super::Capture::read(path) {
+            unreadable @ Err(AftError::IoError { .. }) => unreadable,
+            other => Ok(other?),
+        };
         if let Some(guard) = &top.imported_guard {
             guard.check(path, self.portable_registry.as_deref())?;
         }
@@ -227,8 +233,8 @@ impl BackupStore {
             None
         };
 
-        let (entry, _) = self
-            .do_restore_locked(session, key, path)
+        let (entry, _) = before
+            .and_then(|before| self.do_restore_locked(session, key, path, &before))
             .map_err(|error| match (&checkpoint, error) {
                 (Some(name), AftError::IoError { path, message }) => AftError::IoError {
                     path,

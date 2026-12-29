@@ -22,10 +22,18 @@ pub fn is_case_only_alias(source: &Path, destination: &Path) -> bool {
 /// Force the directory to record the requested spelling, even if a direct
 /// case-only rename would be a no-op on this filesystem.
 pub fn rename(source: &Path, destination: &Path) -> io::Result<()> {
+    rename_if(source, destination, || Ok(()))
+}
+
+pub(crate) fn rename_if(
+    source: &Path,
+    destination: &Path,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     aft_base::settings_approval::before_write(destination)?;
     let moving = aft_base::settings_notes::watch_move(source, destination);
     let undo_step = crate::backup::installed::open_key(source);
-    rename_through_folder(source, destination)?;
+    rename_through_folder(source, destination, check)?;
     if let Some(key) = undo_step {
         crate::backup::installed::follow_rename(&key, destination);
     }
@@ -35,7 +43,11 @@ pub fn rename(source: &Path, destination: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn rename_through_folder(source: &Path, destination: &Path) -> io::Result<()> {
+fn rename_through_folder(
+    source: &Path,
+    destination: &Path,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let (source, destination) = (HeldEntry::of(source)?, HeldEntry::of(destination)?);
     super::remote_links::check_entry(&source)?;
     let temporary = source.sibling(format!(".aft-case-rename-{}", crate::backup::new_op_id()));
@@ -43,6 +55,7 @@ fn rename_through_folder(source: &Path, destination: &Path) -> io::Result<()> {
     // The folder is open only inside this step: Windows does not remove an
     // open folder.
     let renamed = temporary.child("file").and_then(|intermediate| {
+        check()?;
         // On a file system without a rename that refuses to replace, this
         // gives the file its new name first. If the old one then can't be
         // removed, the source is still where it was.
@@ -72,27 +85,11 @@ fn rename_through_folder(source: &Path, destination: &Path) -> io::Result<()> {
     renamed
 }
 
-pub(crate) fn restore_source(
-    path: &Path,
-    bytes: &[u8],
-    mode: Option<u32>,
-) -> io::Result<super::SourceWriteOutcome> {
-    // A case-only move records one backup under the original spelling. Undo
-    // must restore that spelling too, including on an in-place content write.
-    let renamed_from = fs::canonicalize(path)
+pub(crate) fn previous_spelling(path: &Path) -> Option<std::path::PathBuf> {
+    fs::canonicalize(path)
         .ok()
         .and_then(|actual| Some(path.with_file_name(actual.file_name()?)))
-        .filter(|actual| is_case_only_alias(actual, path));
-    if let Some(actual) = &renamed_from {
-        rename(actual, path)?;
-    }
-    let result = super::atomic_write_source_with_mode(path, bytes, mode);
-    if let (Err(error), Some(actual)) = (&result, &renamed_from) {
-        rename(path, actual).map_err(|rename| {
-            io::Error::other(format!("{error}; could not restore filename: {rename}"))
-        })?;
-    }
-    result
+        .filter(|actual| is_case_only_alias(actual, path))
 }
 
 /// Rename `source` to `destination`, in the folders that were checked for
