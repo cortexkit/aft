@@ -4,6 +4,7 @@ use crate::bash_background::{BashHintNames, TaskIdentityAuth};
 
 mod admission;
 pub use admission::submit_deferred_bash;
+mod harness_display;
 
 #[cfg(all(test, unix))]
 #[path = "bash_keepalive_tests.rs"]
@@ -2218,6 +2219,13 @@ fn submit_admitted_bash(
     let scope_stamp = cancel.scope.clone();
     let speech_seed = cancel.speech_seed.clone();
     let secret_identity = super::secret_consent::current_identity();
+    let display_tx = harness_display::forward(
+        secret_identity.as_ref(),
+        &spawn_ctx,
+        completion_tx,
+        &arguments,
+    );
+    let completion_tx = display_tx.as_ref().unwrap_or(completion_tx);
     let log_issuer = secret_identity
         .as_ref()
         .map(|identity| identity.harness.clone())

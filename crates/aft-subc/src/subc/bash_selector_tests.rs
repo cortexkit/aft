@@ -284,6 +284,7 @@ async fn next_bash_reply(
         model_only: false,
         codemode: false,
         output_scope: None,
+        harness_display: None,
     });
     reply.project_tool_result().unwrap();
     let mut written = Vec::new();

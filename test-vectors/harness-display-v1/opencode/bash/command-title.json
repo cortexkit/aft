@@ -1,0 +1,25 @@
+{
+  "tool": "bash",
+  "name": "command-title",
+  "args": {
+    "command": "printf   Grüße\tabcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "status": "completed",
+    "output": "Grüße 🌱\n",
+    "exit_code": 0,
+    "duration_ms": 3
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "output": "Grüße 🌱\n",
+      "exit": 0,
+      "title": "printf Grüße abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱abcdef🌱..."
+    }
+  }
+}

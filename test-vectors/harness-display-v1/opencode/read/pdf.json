@@ -1,0 +1,33 @@
+{
+  "tool": "read",
+  "name": "pdf",
+  "args": {
+    "path": "note.pdf"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "attachments": [
+      {
+        "kind": "pdf",
+        "mime": "application/pdf",
+        "data": "AQID",
+        "bytes": 3,
+        "width": 1,
+        "height": 1
+      }
+    ]
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "preview": "Fixture reply",
+      "filepath": "/harness-fixture/note.pdf",
+      "title": "note.pdf",
+      "isImage": false,
+      "isPdf": true
+    }
+  }
+}

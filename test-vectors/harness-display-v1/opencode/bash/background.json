@@ -1,0 +1,26 @@
+{
+  "tool": "bash",
+  "name": "background",
+  "args": {
+    "command": "sleep 3",
+    "background": true
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "status": "running",
+    "task_id": "bash-fixture",
+    "output": "Started."
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "output": "Started.",
+      "status": "running",
+      "taskId": "bash-fixture",
+      "title": "sleep 3"
+    }
+  }
+}

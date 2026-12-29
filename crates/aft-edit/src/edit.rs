@@ -60,6 +60,8 @@ use ports::{BackupSnapshots, SnapshotRequest};
 
 mod c_preprocessor;
 mod checker_rewrites;
+#[doc(hidden)]
+pub mod display_diff;
 
 #[doc(hidden)]
 pub mod ports;
@@ -5264,6 +5266,7 @@ pub fn render_edit_diff(
     before: &str,
     after: &str,
 ) {
+    display_diff::record(file, before, after);
     if wants_diff(params) {
         let mut budget = DiffBudget::new(1);
         let (patch, info) = response_diff(params, file, before, after, &mut budget);

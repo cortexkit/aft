@@ -1,0 +1,19 @@
+{
+  "tool": "inspect",
+  "name": "diagnostic",
+  "args": {},
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "diagnostics": [
+      {
+        "severity": "warn",
+        "message": "Fixture warning"
+      }
+    ]
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": null
+}
