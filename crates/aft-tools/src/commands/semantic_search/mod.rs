@@ -7455,8 +7455,8 @@ fn collect_degraded_grep_files(
     let permission_root = project_root.to_path_buf();
     let filters = folder_scope::filters();
     let fence = crate::context::confinement::capture();
-    let mut builder = ignore::WalkBuilder::new(project_root);
-    builder.same_file_system(true).hidden(false);
+    let mut builder = crate::project_walk::GuardedWalkBuilder::new(project_root);
+    builder.as_mut().same_file_system(true).hidden(false);
     let walker = crate::context::apply_project_ignore_rules(
         &mut builder,
         project_root,

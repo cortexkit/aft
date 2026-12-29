@@ -270,6 +270,41 @@ fn configure(aft: &mut AftProcess, root: &Path) {
     assert_eq!(resp["success"], true, "configure should succeed: {resp:?}");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn guarded_search_native_grep_and_glob_disclose_omissions() {
+    let home = setup_project(&[
+        ("public.txt", "guarded_search_needle"),
+        ("Documents/private.txt", "guarded_search_needle"),
+    ]);
+    let home = home.path().canonicalize().unwrap();
+    let mut aft = AftProcess::spawn_with_env(&[("HOME", home.as_os_str())]);
+    configure(&mut aft, &home);
+    for mut request in [
+        json!({"id":"guard-grep", "command":"grep", "pattern":"guarded_search_needle"}),
+        json!({"id":"guard-glob", "command":"glob", "pattern":"**/*.txt"}),
+    ] {
+        let public = send(&mut aft, request.clone());
+        assert_eq!(public["success"], true, "{public}");
+        assert_eq!(public["complete"], false, "{public}");
+        let text = public["text"].as_str().unwrap();
+        assert!(
+            text.contains("public.txt") && text.contains("Documents"),
+            "{public}"
+        );
+        assert!(!text.contains("private.txt"), "{public}");
+
+        request["path"] = json!("Documents");
+        let private = send(&mut aft, request);
+        assert_eq!(private["success"], true, "{private}");
+        assert!(
+            private["text"].as_str().unwrap().contains("private.txt"),
+            "{private}"
+        );
+        assert_ne!(private["complete"], false, "{private}");
+    }
+}
+
 fn configure_with_index(aft: &mut AftProcess, root: &Path) {
     let resp = send(
         aft,

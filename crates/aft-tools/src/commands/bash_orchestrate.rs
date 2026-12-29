@@ -628,6 +628,13 @@ pub fn build_bash_outcome_with_wake(
             {
                 keys.get_or_insert_with(Vec::new).push(failure);
             }
+            #[cfg(target_os = "macos")]
+            if let Some(notice) = data
+                .remove("_bash_search_notice")
+                .and_then(|value| value.as_str().map(str::to_owned))
+            {
+                keys.get_or_insert_with(Vec::new).push(notice);
+            }
             (warning, keys)
         })
         .unwrap_or_default();

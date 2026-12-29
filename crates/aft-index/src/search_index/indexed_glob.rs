@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ignore::WalkBuilder;
+use aft_base::project_walk::{GuardedWalkBuilder, WalkGuard};
 
 use super::{
     canonicalize_for_search_membership, is_within_search_root, project_walk_builder_pruned,
@@ -14,6 +14,7 @@ pub struct IndexedGlobMatcher {
     raw_root: PathBuf,
     canonical_root: PathBuf,
     file_scope: bool,
+    guard: WalkGuard,
 }
 
 impl IndexedGlobMatcher {
@@ -27,6 +28,7 @@ impl IndexedGlobMatcher {
             raw_root: search_root.to_path_buf(),
             canonical_root: canonicalize_for_search_membership(search_root),
             file_scope: search_root.is_file(),
+            guard: WalkGuard::for_root(search_root),
         })
     }
 
@@ -50,7 +52,7 @@ impl IndexedGlobMatcher {
         } else {
             root
         };
-        self.filters.matches(base, path)
+        !self.guard.prunes(path) && self.filters.matches(base, path)
     }
 }
 
@@ -59,7 +61,7 @@ pub fn checked_project_walk_builder(
     root: &Path,
     coverage: crate::grep_executor::WalkCoverage,
     filters: PathFilters,
-) -> WalkBuilder {
+) -> GuardedWalkBuilder {
     crate::io_accounting::WORK
         .full_walks
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

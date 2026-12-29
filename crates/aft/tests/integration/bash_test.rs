@@ -18,6 +18,192 @@ fn aft_binary() -> std::path::PathBuf {
     crate::test_helpers::aft_binary::source_binary()
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn guarded_search_shell_only_visits_named_protected_folders() {
+    use serde_json::json;
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Höme 'with spaces'");
+    let project = home.join("project");
+    let documents = home.join("Documents");
+    for folder in [&project, &documents] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(
+        project.join("public.txt"),
+        "needle\nline 'two'\nDocuments\n",
+    )
+    .unwrap();
+    std::fs::write(documents.join("private.txt"), "needle\nDocuments\n").unwrap();
+    let path = std::ffi::OsStr::new("/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    let rg_installed = std::env::split_paths(path).any(|dir| dir.join("rg").is_file());
+    let mut aft = AftProcess::spawn_with_env(&[("HOME", home.as_os_str()), ("PATH", path)]);
+
+    for profile in ["off", "standard"] {
+        let configured = aft.send(
+            &json!({
+                "id": "guarded-configure", "command": "configure", "harness": "opencode",
+                "project_root": home,
+                "bash_permissions": false,
+                "config": user_config(json!({
+                    "bash": {"background": true, "rewrite": false, "shell": "/bin/bash"},
+                    "sandbox": { "profile": {"head": profile }},
+                    "indexes": {"trigram": false},
+                })),
+            })
+            .to_string(),
+        );
+        assert_eq!(configured["success"], true, "{configured}");
+        let mut run = |command: &str| {
+            // Return the shell program's actual status; grep and find report
+            // inaccessible children with a nonzero exit even with matches.
+            let response = aft.send(
+                &json!({
+                    "id": "guarded-bash", "method": "bash", "params": {
+                        "command": command, "foreground_orchestrate": true, "wait": true,
+                        "compressed": false,
+                    },
+                })
+                .to_string(),
+            );
+            assert_eq!(response["success"], true, "{command}: {response}");
+            response
+        };
+
+        for command in [
+            "grep -rn needle .",
+            "grep -rn Documents .",
+            "command grep -r needle .",
+            "find . -name '*.txt'",
+            "printf '.\\n' | xargs grep -rn needle",
+            "cd $EMPTY; find . -name '*.txt'",
+            "for start in .; do command grep -rn needle \"$start\"; done",
+            "if command -v timeout >/dev/null; then timeout 5 grep -rn needle .; else grep -rn needle .; fi",
+        ].into_iter().chain(rg_installed.then_some("rg -n needle .")) {
+            let response = run(command);
+            let text = response["output"].as_str().unwrap_or_default();
+            assert!(text.contains("public.txt"), "{command}: {response}");
+            assert!(!text.contains("private.txt"), "{command}: {response}");
+            assert!(text.contains("AFT: this search skips Desktop, Documents, Downloads"), "{command}: {response}");
+        }
+
+        let named = run("find ./Documents -name '*.txt'");
+        assert!(
+            named["output"].as_str().unwrap().contains("private.txt"),
+            "{named}"
+        );
+        for command in ["printf 'only this text'", "cd project && grep -rn needle ."] {
+            let ordinary = run(command);
+            assert_eq!(ordinary["exit_code"], 0, "{ordinary}");
+            assert!(
+                !ordinary["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("this search skips"),
+                "{ordinary}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn guarded_search_launcher_preserves_argv_stdin_exit_and_signal() {
+    use std::ffi::OsString;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path().canonicalize().unwrap();
+    let search_bin = home.join("shim");
+    let real_bin = home.join("real");
+    for path in [&search_bin, &real_bin, &home.join("Documents")] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let program = real_bin.join("grep");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+if [ "$2" = wait ]; then printf 'ready\n'; exec /bin/sleep 15; fi
+printf '%s\n' "$2"
+/bin/cat
+exit 19
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let make = |program: &str| {
+        let mut command = Command::new(aft_binary());
+        command
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env(
+                "PATH",
+                std::env::join_paths([&search_bin, &real_bin]).unwrap(),
+            )
+            .arg("--guarded-search")
+            .arg(&search_bin)
+            .arg(&home)
+            .arg(program);
+        command
+    };
+
+    let word = OsString::from_vec(b"line\n'quoted'\xff".to_vec());
+    let mut child = make("grep")
+        .args([OsString::from("-r"), word])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"stdin bytes\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(19), "{output:?}");
+    assert_eq!(output.stdout, b"line\n'quoted'\xff\nstdin bytes\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("AFT: this search skips"));
+
+    let missing = make("rg").output().unwrap();
+    assert_eq!(missing.status.code(), Some(127));
+    assert_eq!(missing.stderr, b"rg: command not found\n");
+
+    let mut child = make("grep")
+        .args(["-r", "wait"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    if ready != "ready\n" {
+        let mut error = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut error)
+            .unwrap();
+        child.wait().unwrap();
+        panic!("guarded program did not start: {ready:?}, {error}");
+    }
+    // The launcher and the shell script both exec, so this is sleep's PID.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGINT));
+}
+
 #[cfg(unix)]
 struct TestPty {
     master: std::fs::File,

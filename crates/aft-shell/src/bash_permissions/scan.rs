@@ -18,6 +18,9 @@ use super::command_ask::{push_bash_ask, stable_always};
 use super::git_subcommand::GitCommand;
 use super::{Directories, PermissionAsk, PermissionKind};
 
+#[cfg(any(target_os = "macos", test))]
+pub mod guarded_search;
+
 type OmittedTargets = Vec<AccessGrant>;
 
 /// What the scan before a sandbox escape found beside its asks.

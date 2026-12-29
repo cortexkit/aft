@@ -425,6 +425,10 @@ fn run_entry() -> std::process::ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
+    #[cfg(target_os = "macos")]
+    if args.first().is_some_and(|arg| arg == "--guarded-search") {
+        return cli::sandbox_launch::guarded_search::run(&args[1..]);
+    }
     // sudo askpass receives only the prompt as an argument, so it selects the
     // helper by executable name instead of the explicit helper-mode token.
     // Check before argument parsing, which would reject the prompt as a command.

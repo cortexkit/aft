@@ -1,0 +1,1 @@
+- On macOS, broad searches skip protected folders you didn't ask to search, so they don't trigger a string of permission prompts. AFT tells you which folders it skipped.

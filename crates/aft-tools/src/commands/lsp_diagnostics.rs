@@ -841,8 +841,11 @@ fn compute_unchecked_files(ctx: &AppContext, dir: &Path) -> (Vec<String>, bool) 
     let config = ctx.config();
 
     // Prevent a disappearing child mount from making ReadDir::drop abort on ENXIO.
-    let mut builder = ignore::WalkBuilder::new(dir);
-    builder.same_file_system(true).standard_filters(true); // hidden-file rules
+    let mut builder = crate::project_walk::GuardedWalkBuilder::new(dir);
+    builder
+        .as_mut()
+        .same_file_system(true)
+        .standard_filters(true); // hidden-file rules
     let walker = crate::context::apply_project_ignore_rules(
         &mut builder,
         dir,
