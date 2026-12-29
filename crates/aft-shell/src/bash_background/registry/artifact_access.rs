@@ -443,6 +443,7 @@ impl BgTaskRegistry {
         }
         let values = super::agent_output::agent_secret_values(&metadata, live)?;
         let mut opened;
+        let sampled = source.is_some();
         let (file, len, removed) = if let Some(source) = source {
             (&mut source.file, source.len, source.removed_prefix)
         } else {
@@ -485,7 +486,11 @@ impl BgTaskRegistry {
             // whole one matches. A finished command may do so only in a JSON
             // value; a running one can still complete any of them.
             let text = String::from_utf8_lossy(&bytes);
-            let cut = if metadata.status.is_terminal() {
+            // The task can finish after sampling the page. A sampled end that
+            // grew meanwhile is not a terminal boundary for checking secrets.
+            let terminal_end = metadata.status.is_terminal()
+                && (!sampled || file.len().is_ok_and(|current| current == len as u64));
+            let cut = if terminal_end {
                 crate::log_redact::open_json_secret_value_start(&text, text.len())
                     .map(|_| super::pipe_tail::ready_end(&bytes, &values))
             } else {

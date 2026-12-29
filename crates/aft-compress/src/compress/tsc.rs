@@ -129,11 +129,36 @@ fn is_tsc_top_level_error_line(line: &str) -> bool {
 }
 
 fn output_is_likely_success(output: &str) -> bool {
-    output.lines().map(str::trim).all(|line| {
-        line.is_empty()
-            || line == "Found 0 errors."
-            || line == "Found 0 errors. Watching for file changes."
-    })
+    output
+        .lines()
+        .map(str::trim)
+        .map(without_watch_timestamp)
+        .all(|line| {
+            line.is_empty()
+                || line == "Found 0 errors."
+                || line == "Found 0 errors. Watching for file changes."
+        })
+}
+
+fn without_watch_timestamp(line: &str) -> &str {
+    let Some((timestamp, message)) = line.split_once(" - ") else {
+        return line;
+    };
+    let clock = timestamp
+        .strip_suffix(" AM")
+        .or_else(|| timestamp.strip_suffix(" PM"))
+        .unwrap_or(timestamp);
+    let mut fields = clock.split(':');
+    if (0..3).all(|_| {
+        fields.next().is_some_and(|field| {
+            (1..=2).contains(&field.len()) && field.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    }) && fields.next().is_none()
+    {
+        message
+    } else {
+        line
+    }
 }
 
 fn error_file(line: &str) -> Option<&str> {
@@ -172,6 +197,10 @@ mod tests {
             "Found 0 errors. Watching for file changes.\nproject.d.ts:7: types out of date\n";
         assert!(compress_tsc(output).contains("types out of date"));
         assert_eq!(compress_tsc("Found 0 errors.\n"), "No errors. [cmpaft]");
+        assert_eq!(
+            compress_tsc("12:00:00 PM - Found 0 errors. Watching for file changes.\n"),
+            "No errors. [cmpaft]"
+        );
     }
 
     #[test]

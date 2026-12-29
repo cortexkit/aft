@@ -730,7 +730,7 @@ impl BgTaskRegistry {
                             Ok(removed) => deleted += removed,
                             Err(error) => {
                                 tracing::warn!(session_dir = %session_dir.display(), %error,
-                                "failed to delete persisted background task bundle")
+                                "failed to delete background task bundle")
                             }
                         }
                     }
