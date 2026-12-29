@@ -410,6 +410,23 @@ for (const transport of ["standalone", "subc"] as const) {
     }
   });
 
+  // AFT signals a finished task until it is acknowledged, and a held result is
+  // acknowledged only when a tool result carries it.
+  test(`${transport}: repeated signals hold one copy of each result`, async () => {
+    const r = await rig({ transport });
+    try {
+      await r.event("started");
+      for (let signal = 0; signal < 5; signal += 1) {
+        await r.finish("bash-a");
+        await r.finish("bash-b");
+      }
+      const text = JSON.stringify(await r.toolResult());
+      for (const task of ["bash-a", "bash-b"]) expect(text.split(task)).toHaveLength(2);
+    } finally {
+      await r.close();
+    }
+  });
+
   test(`${transport}: a result that no tool call picked up wakes the subagent when its turn ends`, async () => {
     const r = await rig({ transport });
     try {

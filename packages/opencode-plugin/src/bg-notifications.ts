@@ -523,6 +523,11 @@ export function holdBgCompletion(
   state.heldWorkerCompletions = true;
   state.explicitControlTasks.delete(completion.task_id);
   state.outstandingTaskIds.delete(completion.task_id);
+  queuePendingCompletion(state, completion);
+}
+
+/** Queue a completion once, however often it was signalled or put back. */
+function queuePendingCompletion(state: SessionBgState, completion: BgCompletion): void {
   if (!state.pendingCompletions.some((pending) => pending.task_id === completion.task_id)) {
     state.pendingCompletions.push(completion);
   }
@@ -915,7 +920,7 @@ async function deliverDrainedNotifications(
         : await delivery.completion(item, bridge);
       if (!admitted) {
         if (isMatch) queuePendingPatternMatch(state, item);
-        else if (!state.consumedTaskIds.has(item.task_id)) state.pendingCompletions.push(item);
+        else if (!state.consumedTaskIds.has(item.task_id)) queuePendingCompletion(state, item);
         continue;
       }
       if (!isMatch) consumeBgCompletion(drainContext.sessionID, item.task_id);
@@ -924,10 +929,10 @@ async function deliverDrainedNotifications(
       if (acked) confirmAcked(state, keys);
     } catch (error) {
       if (isMatch) queuePendingPatternMatch(state, item);
-      else state.pendingCompletions.push(item);
+      else queuePendingCompletion(state, item);
       for (const remaining of items.slice(index + 1)) {
         if (isPatternMatchEntry(remaining)) queuePendingPatternMatch(state, remaining);
-        else state.pendingCompletions.push(remaining);
+        else queuePendingCompletion(state, remaining);
       }
       clearDelivering(state, taskIds);
       throw error;
