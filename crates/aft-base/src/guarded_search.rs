@@ -115,6 +115,11 @@ pub fn notice(folders: &[Folder]) -> Option<String> {
             "folders",
             "one",
         ),
+        [a, b, c, d] => (
+            format!("{}, {}, {} and {}", a.name, b.name, c.name, d.name),
+            "folders",
+            "one",
+        ),
         [a, b, c, more @ ..] => (
             format!("{}, {}, {} and {} more", a.name, b.name, c.name, more.len()),
             "folders",
@@ -179,8 +184,8 @@ mod tests {
     }
 
     #[test]
-    fn guarded_search_notice_lists_at_most_three_folders() {
-        let folders: Vec<_> = ["Desktop", "Documents", "Downloads", "Pictures"]
+    fn guarded_search_notice_counts_the_folders_it_does_not_name() {
+        let folders: Vec<_> = ["Desktop", "Documents", "Downloads", "Pictures", "Music"]
             .into_iter()
             .map(|name| Folder {
                 name,
@@ -190,7 +195,11 @@ mod tests {
         assert_eq!(notice(&[]), None);
         assert_eq!(
             notice(&folders).as_deref(),
-            Some("AFT: this search skips Desktop, Documents, Downloads and 1 more folders that macOS guards. To search one, name it.")
+            Some("AFT: this search skips Desktop, Documents, Downloads and 2 more folders that macOS guards. To search one, name it.")
+        );
+        assert_eq!(
+            notice(&folders[..4]).as_deref(),
+            Some("AFT: this search skips Desktop, Documents, Downloads and Pictures folders that macOS guards. To search one, name it.")
         );
     }
 }
