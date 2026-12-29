@@ -1,1 +1,1 @@
-- `rm -rf $DIR/*` no longer starts at the top of your computer when the name is empty: AFT refuses to delete top folders and your home folder in such a command.
+- An agent's `rm -rf $DIR/*` can no longer delete your programs or your home folder when the name turns out empty: AFT stops such a command.
