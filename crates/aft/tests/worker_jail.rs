@@ -2830,7 +2830,7 @@ async fn worker_jail_private_hook_chain_executes_read_only() {
         .map(|entry| entry.unwrap().path())
         .find(|path| path.is_dir() && path.file_name().unwrap().len() == 32)
         .unwrap();
-    assert!(selected.contains(managed.to_str().unwrap()), "{selected}");
+    assert!(selected.contains(hook_root.to_str().unwrap()), "{selected}");
     let original = hook_root.join("0123456789abcdef0123456789abcdef");
     std::fs::create_dir_all(&original).unwrap();
     for entry in std::fs::read_dir(&managed).unwrap() {
