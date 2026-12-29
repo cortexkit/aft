@@ -6,10 +6,22 @@
     "crates/aft/tests/integration/tool_call_parity_test.rs"
   ],
   "fenced_files": [
+    "crates/aft-base/src/lib.rs",
+    "crates/aft-index/src/lib.rs",
+    "crates/aft-index/src/ort_pin.rs",
     "crates/aft-index/src/search_index.rs",
+    "crates/aft-index/src/search_state/rerank/onnx.rs",
+    "crates/aft-index/src/search_state/rerank/slot.rs",
+    "crates/aft-index/src/search_state/rerank/test_build_inputs.rs",
     "crates/aft-index/src/semantic_index.rs",
-    "crates/aft-parse/src/callgraph_store/dispatch.rs",
-    "crates/aft-tools/src/commands/semantic_search/meaning_off_tests.rs"
+    "crates/aft-shell/src/lib.rs",
+    "crates/aft-tools/src/commands/semantic_search/entry.rs",
+    "crates/aft-tools/src/commands/semantic_search/entry/outside_folder_tests.rs",
+    "crates/aft-tools/src/commands/semantic_search/external_pattern.rs",
+    "crates/aft-tools/src/commands/semantic_search/lane_gap.rs",
+    "crates/aft-tools/src/commands/semantic_search/meaning_off_tests.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs",
+    "crates/aft-tools/src/lib.rs"
   ],
-  "note": "Sandbox, doctor, step order, plugin and shell repairs, AFT's own ONNX Runtime installer, and grep in logs with a gap of zero bytes. The search files change how bytes are checked for being text and who installs the runtime, not candidates, scoring or order. Ranked rows must stay byte-identical to the committed reference."
+  "note": "Sandbox, doctor, step order, plugin and shell repairs, AFT's own ONNX Runtime installer, grep in logs with a gap of zero bytes, and patterns with a forgotten backslash. The search files change how bytes are checked for being text, who installs the runtime, and how a pattern that isn't a valid expression is repaired before the search; valid patterns, candidates, scoring and order stay. Ranked rows must stay byte-identical to the committed reference."
 }
