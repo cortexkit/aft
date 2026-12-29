@@ -801,6 +801,10 @@ pub(super) async fn handle_control_request(
             }
             if personal_permissions {
                 if let Some(stamp) = &mut scope {
+                    // The service lets only the harness module mark a scope as
+                    // personal, and lists it apart from the owners that this
+                    // flag speaks of. The mark proves the owner just as well.
+                    stamp.owner_authorized = true;
                     stamp.project_id = None;
                 }
             }

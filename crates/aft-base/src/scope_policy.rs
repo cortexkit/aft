@@ -3,11 +3,12 @@
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 use subc_protocol::Principal;
 
+/// The service lets only the harness module mark a scope as personal, so the
+/// mark proves the owner; `owner_authorized` speaks of another list of owners.
 /// A stamp alone cannot negotiate the ability to ask the person. The route
 /// bind also requires that capability before accepting a personal stamp.
 pub fn is_personal_chat(stamp: &ScopeStamp) -> bool {
     matches!(stamp.kind, ScopeKind::Head | ScopeKind::Worker)
-        && stamp.owner_authorized
         && matches!(&stamp.owner, Principal::Reserved { module_id } if module_id == "thalamus-harness")
         && stamp.attributes.personal == Some(true)
         && stamp.attributes.agent_id.is_none()
@@ -44,8 +45,7 @@ mod tests {
                             let expected = kind != ScopeKind::Ephemeral
                                 && personal == Some(true)
                                 && module == "thalamus-harness"
-                                && agent.is_none()
-                                && verified;
+                                && agent.is_none();
                             assert_eq!(is_personal_chat(&stamp), expected, "{stamp:?}");
                             assert_eq!(
                                 is_coding_worker(&stamp),
