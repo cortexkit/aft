@@ -1,6 +1,6 @@
-//! Connection-local config.gate delivery. Only the legacy, non-negotiated
-//! path may read the user settings file. In gated mode, its path is sent to
-//! the daemon in `config.declare`; only `config.get` supplies user settings.
+//! Connection-local config.gate delivery. In gated mode, AFT declares the
+//! selected user file to the service; a refusal can fall back to a local
+//! read only when settings approval is known to be off.
 
 use super::{readiness, *};
 use crate::{

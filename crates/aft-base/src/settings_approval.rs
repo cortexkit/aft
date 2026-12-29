@@ -195,7 +195,9 @@ fn settings_file_name(path: &Path, folder: &Path) -> Option<String> {
     let real = path.canonicalize();
     let name = real.as_deref().unwrap_or(path).file_name()?.to_str()?;
     // On Windows a colon names a stream inside another file.
-    let stem = name.strip_suffix(".jsonc")?;
+    let stem = name
+        .strip_suffix(".jsonc")
+        .filter(|stem| !stem.is_empty())?;
     let module = stem
         .rsplit_once('.')
         .filter(|(_, suffix)| suffix.eq_ignore_ascii_case("module"))
