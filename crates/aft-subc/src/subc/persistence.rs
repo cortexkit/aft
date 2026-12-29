@@ -470,13 +470,28 @@ impl DatabaseWaits {
             return Err(decoded);
         }
         let name = body.get("name").and_then(Value::as_str).unwrap_or("");
-        if body.get("preset").and_then(Value::as_str) != Some("worker")
-            || body
-                .get("op")
-                .and_then(Value::as_str)
-                .is_some_and(|op| op != "tool.call")
+        if body
+            .get("op")
+            .and_then(Value::as_str)
+            .is_some_and(|op| op != "tool.call")
             || tool_provider::recognized_operation(name)
-            || name == "bg_events"
+            || matches!(name, "" | "bg_events" | "bash_ack_completions")
+        {
+            return Err(decoded);
+        }
+        let preset = match body.get("preset") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(preset)) => Some(preset.as_str()),
+            Some(_) => return Err(decoded),
+        };
+        if !matches!(
+            tool_provider::resolve_caller_role(
+                preset,
+                identity.scope.as_ref().map(|stamp| stamp.kind),
+                false
+            ),
+            Ok(tool_provider::CallerRole::Worker)
+        ) || tool_provider::admit_host_catalog(&identity.harness, preset, name).is_err()
         {
             return Err(decoded);
         }
@@ -649,10 +664,20 @@ impl DatabaseWaits {
             >(body.clone()) else {
                 return Err(decoded);
             };
-            tool_provider::route_head_call_name(&mut call, identity.scope.is_some());
+            if tool_provider::admit_host_catalog(
+                &identity.harness,
+                call.preset.as_deref(),
+                &call.name,
+            )
+            .is_err()
+            {
+                return Err(decoded);
+            }
+            let route_scope = identity.scope.as_ref().map(|stamp| stamp.kind);
+            tool_provider::route_head_call_name(&mut call, route_scope);
             if tool_provider::admit_for_session(
                 &call,
-                identity.scope.is_some(),
+                route_scope,
                 &identity.disabled_tools,
                 crate::bash_background::powershell_available(),
                 &identity.session,
@@ -691,7 +716,7 @@ impl DatabaseWaits {
             && matches!(
                 tool_provider::resolve_caller_role(
                     body.get("preset").and_then(Value::as_str),
-                    identity.scope.is_some(),
+                    identity.scope.as_ref().map(|stamp| stamp.kind),
                     false,
                 ),
                 Ok(tool_provider::CallerRole::Head)
