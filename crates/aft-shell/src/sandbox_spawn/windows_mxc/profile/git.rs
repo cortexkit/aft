@@ -2,6 +2,7 @@ use crate::access_policy::project_controls::{git_controls, GIT_ENTRY, GIT_INFO};
 use crate::process_spawn::CommandExt as _;
 use crate::sandbox_profile::SandboxProfile;
 use aft_base::policy_path::contains_resolved;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -52,8 +53,23 @@ pub(super) fn add(
     let own = next_dir()?;
     let common = next_dir()?;
     let worktree = next_dir()?;
+    let settings = Settings::read(&|args| command(root, args).ok());
+    profile
+        .data_policy
+        .read_allow
+        .extend(settings.files.into_iter().filter(|path| path.is_file()));
+    let own_config = own.join("config.worktree");
+    if settings.per_worktree {
+        // Git now reads this file. Closing an absent name makes Windows answer
+        // "access denied" instead of "not found", which ends every Git command.
+        // An empty file means the same to Git and can be made read-only.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&own_config);
+    }
     let mut immutable = vec![
-        own.join("config.worktree"),
+        own_config,
         common.join("config"),
         common.join("hooks"),
         common.join("info"),
@@ -81,6 +97,13 @@ pub(super) fn add(
         ]);
     }
     if linked && grant_linked_git {
+        // Git looks these up in the shared store for a linked checkout, too.
+        profile.data_policy.read_allow.extend(
+            ["HEAD", "shallow"]
+                .map(|name| common.join(name))
+                .into_iter()
+                .filter(|path| path.is_file()),
+        );
         let writes = [
             own,
             common.join("objects"),
@@ -136,6 +159,79 @@ pub(super) fn add(
     Ok(())
 }
 
+/// What Git's settings say about files that a command has to be able to read.
+#[derive(Default)]
+struct Settings {
+    /// Settings, ignore and attributes files outside the checkout, such as
+    /// `~/.gitconfig` and what it includes. Nothing in the home folder can be
+    /// read without a grant, and Git ends with an error when a settings file is
+    /// there but closed. Single files, because the folder of `~/.config/git`
+    /// can also hold saved passwords.
+    files: BTreeSet<PathBuf>,
+    /// `extensions.worktreeConfig`: Git also reads `config.worktree`.
+    per_worktree: bool,
+}
+
+impl Settings {
+    fn read(git: &dyn Fn(&[&str]) -> Option<Output>) -> Self {
+        let text = |args: &[&str]| {
+            git(args)
+                .filter(|output| output.status.success())
+                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                .unwrap_or_default()
+        };
+        let mut settings = Self::default();
+        let mut add = |path: &str| {
+            let path = PathBuf::from(path);
+            // A relative name lies in the checkout, which has rules of its own.
+            if path.is_absolute() {
+                settings.files.insert(path);
+            }
+        };
+        // The usual places. The listing below leaves out a file without settings.
+        for path in text(&["var", "GIT_CONFIG_GLOBAL"]).lines() {
+            add(path);
+            if let Some(folder) = path.strip_suffix("/git/config") {
+                add(&format!("{folder}/git/ignore"));
+                add(&format!("{folder}/git/attributes"));
+            }
+        }
+        let listing = text(&["config", "--includes", "--show-origin", "--null", "--list"]);
+        let mut fields = listing.split('\0');
+        let mut other_files = Vec::new();
+        while let (Some(origin), Some(setting)) = (fields.next(), fields.next()) {
+            if let Some(path) = origin.strip_prefix("file:") {
+                add(path);
+            }
+            // A setting without a value, which means "true", has no line break.
+            let (key, value) = setting.split_once('\n').unwrap_or((setting, "true"));
+            match key {
+                "extensions.worktreeconfig" => {
+                    settings.per_worktree =
+                        ["true", "yes", "on", "1"].contains(&value.to_ascii_lowercase().as_str());
+                }
+                "core.excludesfile" | "core.attributesfile" => other_files.push(key.to_owned()),
+                _ => {}
+            }
+        }
+        for key in other_files {
+            // Git resolves `~` itself.
+            add(text(&["config", "--path", "--get", &key]).trim_end_matches(['\r', '\n']));
+        }
+        // Every sandboxed program may read here, and only an administrator could
+        // change that.
+        for folder in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+        {
+            settings
+                .files
+                .retain(|path| !contains_resolved(path, Path::new(&folder)));
+        }
+        settings
+    }
+}
+
 fn query(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = command(root, args)?;
     if !output.status.success() {
@@ -162,3 +258,7 @@ fn command(root: &Path, args: &[&str]) -> Result<Output, String> {
         .output_locked()
         .map_err(|error| error.to_string())
 }
+
+#[cfg(test)]
+#[path = "git_settings_tests.rs"]
+mod tests;

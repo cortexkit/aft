@@ -1,0 +1,152 @@
+use super::{add, Settings};
+use crate::sandbox_profile::SandboxProfile;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// Git with a home folder of its own, as a person's computer has it.
+fn git(home: &Path, root: &Path, args: &[&str]) -> Output {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .output()
+        .unwrap()
+}
+
+fn repository(home: &Path, root: &Path) {
+    fs::create_dir_all(root).unwrap();
+    assert!(git(home, root, &["init", "-q"]).status.success());
+}
+
+/// Git spells the paths with `/` also on Windows.
+fn slashes(path: &Path) -> String {
+    path.to_str().unwrap().replace('\\', "/")
+}
+
+fn profile(temp: &Path) -> SandboxProfile {
+    let none = Vec::new;
+    SandboxProfile::build(
+        none(),
+        none(),
+        none(),
+        none(),
+        none(),
+        none(),
+        none(),
+        temp.to_path_buf(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn mxc_profile_git_settings_name_every_file_that_git_reads_in_the_home_folder() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let base = aft_base::windows_path::normalize_windows_path(&base);
+    let (home, root) = (base.join("Jörg Müller"), base.join("Projekt Äpfel & Öl"));
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    repository(&home, &root);
+    let work = base.join("work.gitconfig");
+    fs::write(&work, "[user]\n\temail = work@example.invalid\n").unwrap();
+    fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[include]\n\tpath = {}\n[core]\n\texcludesFile = ~/my-ignore\n",
+            slashes(&work)
+        ),
+    )
+    .unwrap();
+
+    let read = Settings::read(&|args| Some(git(&home, &root, args)));
+
+    for expected in [
+        home.join(".gitconfig"),
+        home.join("my-ignore"),
+        home.join(".config/git/config"),
+        home.join(".config/git/ignore"),
+        home.join(".config/git/attributes"),
+        work,
+    ] {
+        let expected = slashes(&expected);
+        assert!(
+            read.files.iter().any(|path| slashes(path) == expected),
+            "{expected} is missing in {:?}",
+            read.files
+        );
+    }
+    assert!(!read.per_worktree);
+    // Git's own password file lies beside its settings.
+    assert!(read
+        .files
+        .iter()
+        .all(|path| !slashes(path).ends_with("credentials") && !path.is_dir()));
+}
+
+#[test]
+fn mxc_profile_git_settings_survive_a_git_that_answers_nothing() {
+    let read = Settings::read(&|_| None);
+    assert!(read.files.is_empty() && !read.per_worktree);
+}
+
+#[test]
+fn mxc_profile_makes_the_worktree_settings_readable_once_git_asks_for_them() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("project");
+    repository(&base, &root);
+    let own = root.join(".git/config.worktree");
+    let build = || {
+        let mut profile = profile(&base);
+        add(&mut profile, &root, std::slice::from_ref(&root), true).unwrap();
+        profile
+    };
+
+    let before = build();
+    assert!(before.write_deny.contains(&own));
+    assert!(!own.exists(), "Git doesn't read the file yet");
+
+    let set = ["config", "extensions.worktreeConfig", "true"];
+    assert!(git(&base, &root, &set).status.success());
+    let after = build();
+    assert_eq!(fs::read(&own).unwrap(), b"");
+    assert!(after.write_deny.contains(&own));
+    assert!(after.data_policy.read_allow.contains(&own));
+
+    fs::write(&own, "[core]\n\tsparseCheckout = true\n").unwrap();
+    build();
+    assert_ne!(fs::read(&own).unwrap(), b"", "a person's file stays");
+}
+
+#[test]
+fn mxc_profile_lets_a_linked_checkout_look_up_the_shared_head() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let (main, linked) = (base.join("main"), base.join("linked"));
+    repository(&base, &main);
+    for args in [
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "first",
+            "--allow-empty",
+        ][..],
+        &["worktree", "add", "-qb", "task", "../linked"],
+    ] {
+        assert!(git(&base, &main, args).status.success());
+    }
+    let mut profile = profile(&base);
+    let roots: Vec<PathBuf> = vec![linked.clone()];
+    add(&mut profile, &linked, &roots, true).unwrap();
+    let head = main.join(".git/HEAD");
+    assert!(profile.data_policy.read_allow.contains(&head));
+    assert!(!profile.data_policy.write_allow.contains(&head));
+    assert!(profile.data_policy.deny.contains(&main));
+}

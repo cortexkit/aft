@@ -16,6 +16,8 @@ struct Fixture {
     project: PathBuf,
     storage: PathBuf,
     binary: PathBuf,
+    /// The person's home folder, where a test needs files in it.
+    home: Option<PathBuf>,
 }
 
 impl Fixture {
@@ -44,6 +46,7 @@ impl Fixture {
             project,
             storage,
             binary,
+            home: None,
         })
     }
 
@@ -63,6 +66,12 @@ impl Fixture {
         env_provider: Option<Value>,
     ) -> AftProcess {
         let mut env = vec![("SHELL", shell)];
+        if let Some(home) = &self.home {
+            env.extend([
+                ("HOME", home.as_os_str()),
+                ("USERPROFILE", home.as_os_str()),
+            ]);
+        }
         if deny_egress {
             env.push(("AFT_TEST_MXC_EGRESS_DENY", OsStr::new("1")));
         }
@@ -722,6 +731,130 @@ fn windows_mxc_runs_the_ssh_client_in_windows() {
     let command =
         r#"cmd.exe /c "$env:SystemRoot\System32\OpenSSH\ssh.exe -V 2>&1"; exit $LASTEXITCODE"#;
     expect(&mut aft, command, "OpenSSH_for_Windows_", 0);
+}
+
+/// A repository as a person has it: names with umlauts, spaces and `&`, a
+/// `.gitconfig` that includes another file, and per-worktree settings, which
+/// CortexKit turns on with the first coding worker of a project.
+fn person_with_a_repository(mut fixture: Fixture) -> Fixture {
+    let base = fixture.project.parent().unwrap().to_path_buf();
+    let home = base.join("Jörg Müller");
+    fixture.project = home.join("Documents").join("Projekt Äpfel & Öl");
+    std::fs::create_dir_all(&fixture.project).unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[include]\n\tpath = work.gitconfig\n[init]\n\tdefaultBranch = main\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("work.gitconfig"),
+        "[user]\n\tname = Jörg Müller\n\temail = joerg@example.invalid\n",
+    )
+    .unwrap();
+    fixture.home = Some(home);
+    std::fs::write(fixture.project.join("secret-plan.txt"), "main folder only").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "secret-plan.txt"],
+        &["commit", "-qm", "outer"],
+        &["config", "extensions.worktreeConfig", "true"],
+    ] {
+        person_git(&fixture, &fixture.project, args);
+    }
+    fixture
+}
+
+fn person_git(fixture: &Fixture, folder: &Path, args: &[&str]) -> String {
+    let home = fixture.home.as_ref().unwrap();
+    let output = Command::new("git.exe")
+        .arg("-C")
+        .arg(folder)
+        .args(args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// What an agent does all day. Each step ends the command when Git fails.
+const COMMIT: &str = r"foreach ($step in 'status --short', 'log --oneline', 'add basket.txt', 'commit -qm inner', 'rev-parse HEAD') { git $step.Split(' '); if ($LASTEXITCODE -ne 0) { exit 1 } }; 'GIT_WORKED'";
+
+#[test]
+fn windows_mxc_git_works_with_a_gitconfig_and_per_worktree_settings() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let fixture = person_with_a_repository(fixture);
+    let project = fixture.project.clone();
+    std::fs::write(project.join("basket.txt"), "Korb").unwrap();
+    let mut aft = fixture.daemon(false, 0);
+    expect(&mut aft, COMMIT, "GIT_WORKED", 0);
+    assert_eq!(
+        person_git(&fixture, &project, &["log", "-1", "--format=%an %s"]).trim(),
+        "Jörg Müller inner"
+    );
+
+    // Both settings files stay closed for writing.
+    let own = project.join(".git/config.worktree");
+    expect(
+        &mut aft,
+        "Set-Content -LiteralPath .git/config.worktree -Value '[core]' -ErrorAction Stop",
+        "",
+        1,
+    );
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "");
+    let gitconfig = fixture.home.as_ref().unwrap().join(".gitconfig");
+    let before = std::fs::read_to_string(&gitconfig).unwrap();
+    expect(&mut aft, "git config --global user.name x", "", 255);
+    assert_eq!(std::fs::read_to_string(&gitconfig).unwrap(), before);
+}
+
+#[test]
+fn windows_mxc_git_works_in_a_workers_own_checkout() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut fixture = person_with_a_repository(fixture);
+    let main = fixture.project.clone();
+    // Workers get their checkouts in the data folder, far from the project.
+    let checkout = fixture.storage.join("worktrees").join("task");
+    std::fs::create_dir(checkout.parent().unwrap()).unwrap();
+    person_git(
+        &fixture,
+        &main,
+        &["worktree", "add", "-qb", "task", checkout.to_str().unwrap()],
+    );
+    std::fs::write(checkout.join("basket.txt"), "Korb").unwrap();
+    fixture.project = checkout;
+    let mut aft = fixture.daemon(false, 0);
+    expect(&mut aft, COMMIT, "GIT_WORKED", 0);
+    assert_eq!(
+        person_git(&fixture, &main, &["log", "-1", "--format=%an %s", "task"]).trim(),
+        "Jörg Müller inner"
+    );
+
+    // The main folder's own files stay closed although the way to its Git
+    // store is open now.
+    let plan = main.join("secret-plan.txt");
+    let quoted = |path: &Path| path.to_str().unwrap().replace('\'', "''");
+    for command in [
+        format!(
+            "Get-Content -LiteralPath '{}' -ErrorAction Stop",
+            quoted(&plan)
+        ),
+        format!(
+            "Set-Content -LiteralPath '{}' -Value x -ErrorAction Stop",
+            quoted(&main.join("new.txt"))
+        ),
+    ] {
+        let response = run(&mut aft, &command, false);
+        let output = response["output"].as_str().unwrap_or_default();
+        assert!(!output.contains("main folder only"), "{response:#}");
+        assert_ne!(response["exit_code"].as_i64(), Some(0), "{response:#}");
+    }
+    assert!(!main.join("new.txt").exists());
 }
 
 #[test]
