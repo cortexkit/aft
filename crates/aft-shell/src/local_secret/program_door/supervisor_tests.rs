@@ -3,6 +3,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::mpsc;
 
+#[cfg(target_os = "linux")]
+#[path = "supervisor_linux_tests.rs"]
+mod linux;
+
 #[test]
 #[ignore = "entry for a separately spawned test process"]
 fn supervisor_test_entry() {

@@ -329,10 +329,22 @@ mod tests {
 
     #[test]
     fn program_door_stop_checks_the_recorded_process_birth() {
+        use super::super::super::persistence::{
+            allocate_task_layout, write_task_at, PersistedTask,
+        };
         let storage = tempfile::tempdir().unwrap();
-        let task =
-            super::super::super::persistence::allocate_task_layout(storage.path(), "session")
-                .unwrap();
+        let task = allocate_task_layout(storage.path(), "session").unwrap();
+        let metadata = PersistedTask::starting(
+            task.paths.task_id.clone(),
+            "session".into(),
+            "sleep 30".into(),
+            storage.path().to_owned(),
+            None,
+            None,
+            false,
+            false,
+        );
+        write_task_at(&task, &metadata).unwrap();
         let record_name = std::ffi::OsStr::new("door-start-0000000000000001");
         let mut command = Command::new("/bin/sleep");
         command.arg("30");

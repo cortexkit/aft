@@ -167,6 +167,32 @@ fn directory_check_refuses_another_directory_at_the_same_path() {
 }
 
 #[test]
+fn executable_pin_accepts_identical_content_but_keeps_the_found_name() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let parent = tempfile::tempdir().unwrap();
+    let first = parent.path().join("launcher-first");
+    let second = parent.path().join("launcher-second");
+    let name = parent.path().join("vercel");
+    for path in [&first, &second] {
+        std::fs::write(path, "#!/bin/sh\nexit 42\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    symlink(&first, &name).unwrap();
+    let pin = ProgramIdentity::inspect(&name).unwrap();
+    assert_eq!(&pin.found_path, name.as_os_str());
+    assert_eq!(
+        pin.resolved_path,
+        first.canonicalize().unwrap().into_os_string()
+    );
+    std::fs::remove_file(&name).unwrap();
+    symlink(&second, &name).unwrap();
+    assert!(pin.matches_current());
+    std::fs::write(&second, "#!/bin/sh\nexit 43\n").unwrap();
+    assert!(!pin.matches_current());
+    assert!(ProgramIdentity::inspect(&std::env::current_exe().unwrap()).is_err());
+}
+
+#[test]
 fn shown_form_keeps_original_arguments_and_refuses_unreadable_bytes() {
     let argument = "one\ntwo\t'\\three";
     let readable = request(argument.into(), "/project".into());

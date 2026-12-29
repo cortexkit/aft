@@ -1,8 +1,8 @@
 use super::super::helper::Connection;
 use super::client::FORWARDED;
 use super::{
-    check_directory, shown_call, Descriptors, End, Environment, OutsideEnvironment,
-    ProgramIdentity, Reply, Start, Stop,
+    check_directory, shown_call, Descriptors, End, OutsideEnvironment, ProgramIdentity, Reply,
+    Start, Stop,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -25,7 +25,7 @@ struct Call {
     arguments: Vec<OsString>,
     cwd: OsString,
     executable: ProgramIdentity,
-    environment: Environment,
+    environment: Vec<(OsString, OsString)>,
     shown: String,
 }
 
@@ -58,7 +58,7 @@ impl PreparedStart {
                 arguments: start.request.arguments().map(OsString::from).collect(),
                 cwd: start.request.working_directory().as_os_str().to_owned(),
                 executable,
-                environment: environment.values,
+                environment: environment.values.into_iter().collect(),
                 shown,
             },
             descriptors: start.descriptors,
@@ -360,9 +360,28 @@ fn supervise(
 }
 
 fn use_directory_and_signals(program: &mut Command, cwd: File) {
+    #[cfg(target_os = "linux")]
+    let supervisor = std::process::id() as libc::pid_t;
     // SAFETY: the child performs only async-signal-safe operations before exec.
     unsafe {
         program.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                // The supervisor may have exited after fork but before prctl installed the signal.
+                if libc::getppid() != supervisor {
+                    return Err(io::Error::from_raw_os_error(libc::ECHILD));
+                }
+            }
             for signal in FORWARDED {
                 libc::signal(signal, libc::SIG_DFL);
             }
