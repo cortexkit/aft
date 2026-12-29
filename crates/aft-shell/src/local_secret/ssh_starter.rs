@@ -707,7 +707,7 @@ mod tests {
         let args = ["-F", "/dev/null", "-G", "-i", missing, "server.test"];
         let warning = format!("Warning: Identity file {missing} not accessible");
         assert!(run(Path::new("/usr/bin/ssh"), &args).1.contains(&warning));
-        let (config, stderr) = run(&starter.executable(), &args);
+        let (config, stderr) = run(&platform::executable(&starter.folder, "ssh"), &args);
         assert!(!stderr.contains("Warning: Identity file"), "{stderr}");
         let copy = &starter.keys[0].argument;
         assert!(
