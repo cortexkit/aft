@@ -110,7 +110,7 @@ pub(super) fn begin(
         external_root.as_deref().unwrap_or(project_root),
         requested_path.map(Path::new).unwrap_or(project_root),
     );
-    let restore = enter(scope.clone(), requested_path.is_some());
+    let restore = enter(scope, requested_path.is_some());
     if let Some(root) = external_root.as_deref() {
         // A held checkout that did not pass the read check must not get
         // another chance through the published-only lookup of that folder.
@@ -140,13 +140,6 @@ pub(super) fn begin(
             if external.same_text_view(&checked_view) {
                 return ControlFlow::Break(response);
             }
-        }
-        if matches!(scope, Some(Scope::File(_))) {
-            return ControlFlow::Break(Response::error(
-                &req.id,
-                "file_scope_unavailable",
-                "Search cannot scope to this file outside the project. Use grep with the same path.",
-            ));
         }
     }
     ControlFlow::Continue((external_root, restore))
@@ -367,6 +360,13 @@ pub(super) fn folder() -> Option<Arc<Path>> {
         scope.as_ref().map(|scope| match scope {
             Scope::Folder(path) | Scope::File(path) => Arc::clone(path),
         })
+    })
+}
+
+pub(super) fn file() -> Option<Arc<Path>> {
+    SCOPE.with_borrow(|scope| match scope.as_ref() {
+        Some(Scope::File(path)) => Some(Arc::clone(path)),
+        _ => None,
     })
 }
 
