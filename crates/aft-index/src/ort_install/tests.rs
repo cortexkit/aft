@@ -34,6 +34,7 @@ enum Reply {
     Full,
     Cut,
     Redirect,
+    Stall,
 }
 
 struct Server {
@@ -129,6 +130,10 @@ fn serve(mut socket: TcpStream, zip: &[u8], reply: Reply) -> io::Result<()> {
     };
     let data = &zip[start..=end];
     write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", zip.len(), data.len())?;
+    if matches!(reply, Reply::Stall) {
+        thread::sleep(Duration::from_secs(2));
+        return Ok(());
+    }
     socket.write_all(if matches!(reply, Reply::Cut) {
         &data[..data.len() / 2]
     } else {
@@ -276,11 +281,23 @@ fn old(path: &Path) {
         .unwrap();
 }
 
+fn dead_pid() -> u32 {
+    let mut child = if cfg!(windows) {
+        Command::new("cmd").args(["/C", "exit"]).spawn()
+    } else {
+        Command::new("true").spawn()
+    }
+    .unwrap();
+    let pid = child.id();
+    assert!(child.wait().unwrap().success());
+    pid
+}
+
 #[test]
 fn dead_lock_and_old_malformed_lock_are_reclaimed_but_live_owner_is_never_reclaimed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(LOCK_NAME);
-    let dead = i32::MAX as u32;
+    let dead = dead_pid();
     assert!(!crate::fs_lock::process_alive(dead));
     fs::write(&path, format!("{dead}\r\n2026-01-01T00:00:00.000Z\r\n")).unwrap();
     let own = lock::InstallLock::try_claim(&path).unwrap().unwrap();
@@ -295,6 +312,50 @@ fn dead_lock_and_old_malformed_lock_are_reclaimed_but_live_owner_is_never_reclai
     old(&path);
     assert!(lock::InstallLock::try_claim(&path).unwrap().is_some());
     assert!(!path.exists());
+}
+
+#[test]
+fn dropping_a_previous_lock_owner_leaves_the_new_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOCK_NAME);
+    let own = lock::InstallLock::try_claim(&path).unwrap().unwrap();
+    fs::rename(&path, dir.path().join("previous")).unwrap();
+    fs::write(&path, "replacement").unwrap();
+    drop(own);
+    assert_eq!(fs::read_to_string(path).unwrap(), "replacement");
+}
+
+#[tokio::test]
+async fn drain_cancels_stalled_transfer_and_the_next_installer_sweeps_staging() {
+    let pin = fixture_pin();
+    let server = Server::new(fixture::zip(pin.entry, LIBRARY), Reply::Stall);
+    let dir = tempfile::tempdir().unwrap();
+    let result = publish::install(
+        dir.path(),
+        pin,
+        &test_client(),
+        server.url.clone(),
+        || false,
+        || server.requests() > 0,
+    )
+    .await;
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert!(!dir.path().join(pin.version).exists());
+    assert!(!dir.path().join(LOCK_NAME).exists());
+    let staging = fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let abandoned = dir
+        .path()
+        .join(format!("{}.tmp.{}.fixture", pin.version, dead_pid()));
+    fs::rename(&staging, &abandoned).unwrap();
+    let server = Server::new(fixture::zip(pin.entry, LIBRARY), Reply::Full);
+    install(dir.path(), pin, server.url.clone()).await.unwrap();
+    assert!(!abandoned.exists());
+    assert!(usable(dir.path(), pin));
 }
 
 #[tokio::test]

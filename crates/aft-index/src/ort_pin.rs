@@ -1065,23 +1065,40 @@ pub mod tests {
             eprintln!("skipping: {} not present", installer.display());
             return;
         };
-        let mut installer_pins: Vec<&str> = source
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("librarySha256: \""))
-            .filter_map(|rest| rest.split('"').next())
+        let mut installer_pins: Vec<_> = source
+            .split("rid: \"")
+            .skip(1)
+            .map(|record| {
+                let rid = record.split('"').next().unwrap();
+                let (_, filename) = record.split_once("libName: \"").unwrap();
+                let filename = filename.split('"').next().unwrap();
+                let (_, digest) = record.split_once("librarySha256: \"").unwrap();
+                (
+                    format!("runtimes/{rid}/native/{filename}"),
+                    digest.split('"').next().unwrap(),
+                )
+            })
             .collect();
         let legacy_pin = source
             .split_once("const LEGACY_MACOS_LIBRARY_SHA256")
             .and_then(|(_, source)| source.split('"').nth(1))
             .expect("doctor must accept the legacy macOS library hash");
-        installer_pins.push(legacy_pin);
-        let mut rust_pins: Vec<&str> = PINNED_ORT_LIBRARIES
+        let mut rust_pins: Vec<_> = PINNED_ORT_LIBRARIES
             .iter()
-            .map(|library| library.sha256)
+            .filter(|library| library.asset.ends_with(".nupkg"))
+            .map(|library| (library.library.to_owned(), library.sha256))
             .collect();
         rust_pins.sort_unstable();
         installer_pins.sort_unstable();
         assert_eq!(installer_pins, rust_pins);
+        assert_eq!(
+            PINNED_ORT_LIBRARIES
+                .iter()
+                .filter(|pin| !pin.asset.ends_with(".nupkg"))
+                .map(|pin| pin.sha256)
+                .collect::<Vec<_>>(),
+            [legacy_pin]
+        );
         let version = source
             .split_once("const ORT_VERSION = \"")
             .and_then(|(_, value)| value.split('"').next())
