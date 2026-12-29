@@ -161,7 +161,9 @@ for index in "${!green_ids[@]}"; do
   id="${green_ids[$index]}"
   desc="${green_descs[$index]}"
   # A job without a conclusion is unfinished; report its status instead.
-  if ! jobs="$(gh run view "$id" -R "$repo" --json jobs \
+  # `gh run view` asks for 100 jobs at once. For a run with repeated jobs GitHub
+  # can need longer than its own limit for that, and then answers 502 every time.
+  if ! jobs="$(gh api --paginate "repos/$repo/actions/runs/$id/jobs?per_page=40" \
     --jq '.jobs[] | [.name, (if (.conclusion // "") == "" then (.status // "unknown") else .conclusion end)] | @tsv')"; then
     problems+=("$desc: could not list its jobs")
     continue
