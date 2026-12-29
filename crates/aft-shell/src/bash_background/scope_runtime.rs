@@ -30,8 +30,8 @@ pub(super) fn replay_terminal_metadata(
     memory_reason: Option<String>,
 ) -> PersistedTask {
     if let Some(reason) = memory_reason {
-        let mut metadata =
-            terminal_metadata_from_marker(metadata, ExitMarker::Code(137), Some(reason));
+        let mut metadata = metadata;
+        metadata.mark_terminal(BgTaskStatus::Failed, Some(137), Some(reason));
         super::super::persistence::persist_terminal_exit(paths, &mut metadata);
         metadata
     } else {
