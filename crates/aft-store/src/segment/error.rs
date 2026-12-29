@@ -79,6 +79,8 @@ pub enum ErrorKind {
     OutOfRange { id: SectionId, end: u64, len: u64 },
     #[error("segment would exceed {limit} bytes")]
     TooLarge { limit: u64 },
+    #[error("segment write was stopped")]
+    WriteStopped,
     #[error("section {0} was written twice")]
     DuplicateSection(SectionId),
     #[error("section {0} was left unfinished")]

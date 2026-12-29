@@ -2844,7 +2844,7 @@ struct Published {
     unparsed: BTreeSet<Vec<u8>>,
     /// The dead-code snapshot of the published call graph, built on first
     /// use.
-    dead_code: DeadCodeMemo,
+    dead_code: Arc<DeadCodeMemo>,
     /// Each published path's text standing as the lexical score reads it,
     /// by position, read from its segment on first use (see
     /// [`CheckoutView::published_path_text`]).

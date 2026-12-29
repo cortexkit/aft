@@ -120,6 +120,16 @@ impl Published {
     }
 }
 
+/// A state reference pins the fragment keys. Each parsed path must also
+/// still have its record, and neither graph may have a failed stored read.
+fn equivalent_graph(before: &Published, after: &Published) -> bool {
+    before.graph_built == after.graph_built
+        && before.graph_version == after.graph_version
+        && before.graph.failures().is_empty()
+        && after.graph.failures().is_empty()
+        && before.graph.parsed_files().eq(after.graph.parsed_files())
+}
+
 impl Checkout {
     /// Gets the state to scan against, or queues the paths for the first publication.
     pub(super) fn recording_base(&self, paths: &[Vec<u8>]) -> Option<(Arc<CheckoutState>, u64)> {
@@ -221,8 +231,8 @@ impl Checkout {
         let Some(next) = self.open_published(snapshot)? else {
             return Ok(());
         };
-        if next.graph_built != current.graph_built
-            || (self.planes.text && next.membership.missing() != 0)
+        if !equivalent_graph(&current, &next)
+            || (self.planes.text && next.membership.missing() > current.membership.missing())
         {
             return Ok(());
         }
@@ -243,20 +253,38 @@ impl Checkout {
         {
             return Ok(());
         }
+        self.install_equivalent(&current, next, &mut live, &mut slot);
+        Ok(())
+    }
+
+    fn install_equivalent(
+        &self,
+        current: &Arc<Published>,
+        mut next: Published,
+        live: &mut Live,
+        slot: &mut Option<GraphEngine>,
+    ) {
+        next.dead_code = Arc::clone(&current.dead_code);
+        let next = Arc::new(next);
         if let Some(graph) = &live.graph {
             live.graph = Some(Arc::new(
                 graph.over_equivalent_base(Arc::clone(&next.graph)),
             ));
         }
-        live.published = Some(Arc::new(next));
+        if let Some(engine) = slot
+            .as_mut()
+            .filter(|engine| Arc::ptr_eq(&engine.published, current))
+        {
+            engine.live.move_stored_base(&current.graph, &next.graph);
+            engine.overlay = engine.overlay.over_equivalent_base(Arc::clone(&next.graph));
+            engine.published = Arc::clone(&next);
+        }
+        live.published = Some(next);
         live.generation += 1;
-        // Text membership and the incremental engine refer to the old
-        // segments. They can be rebuilt on demand from the new publication;
-        // the overlays served to readers are independent of those caches.
+        // The text cache stores segment ordinals. Recorded changes and
+        // call-graph results are keyed by file and stay as they were.
         live.text_members = Arc::default();
-        self.clear_engine_slot(&mut slot);
         self.touch_memory();
-        Ok(())
     }
 
     fn same_state_in(&self, current: &Published, next: &Snapshot) -> bool {
@@ -301,9 +329,28 @@ impl Checkout {
         if let Some(current) = same_state {
             // The new segments do not publish any of our changes. Keep the
             // overlay, including forced rereads that a stat scan cannot find.
-            drop(recording);
-            self.serve_folded(snapshot, &current)?;
-            self.notify_readiness_change();
+            let Some(snapshot) = current.move_lease(snapshot, self.planes.text) else {
+                self.touch_memory();
+                return Ok(false);
+            };
+            let next = self
+                .open_published(snapshot)?
+                .ok_or_else(|| DataError::Store("the published state is missing".to_string()))?;
+            if equivalent_graph(&current, &next) {
+                let mut slot = self.engine.lock().expect("no panics while holding it");
+                let mut live = self.write_live();
+                if live
+                    .published
+                    .as_ref()
+                    .is_some_and(|served| Arc::ptr_eq(served, &current))
+                {
+                    self.install_equivalent(&current, next, &mut live, &mut slot);
+                }
+            } else {
+                drop(recording);
+                self.serve_reopened_fold(next, &current)?;
+                self.notify_readiness_change();
+            }
             return Ok(false);
         }
         match self.meet_publication(&snapshot)? {

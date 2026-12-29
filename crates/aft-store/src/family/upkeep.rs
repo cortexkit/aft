@@ -137,8 +137,8 @@ impl Family {
     }
 
     /// Whether the folder holds a manifest or a segment besides `newest`,
-    /// the family's newest generation, and what it names: a reclamation
-    /// removes them unless a reader still needs them. A publication reclaims
+    /// the family's newest generation, or files from an unfinished write.
+    /// A reclamation removes them unless a reader still needs them. A publication reclaims
     /// before the readers of the generation it replaced have moved on, so
     /// what they needed stays until something reclaims again.
     ///
@@ -147,6 +147,9 @@ impl Family {
     /// When the family's folders cannot be listed.
     pub fn holds_older_generations(&self, newest: &Manifest) -> Result<bool, FamilyError> {
         if numbered_desc(&self.layout.dir, MANIFEST_PREFIX)?.len() > 1 {
+            return Ok(true);
+        }
+        if !super::names_with_suffix(&self.layout.tmp_dir(), ".seg")?.is_empty() {
             return Ok(true);
         }
         let segments = self.layout.segments_dir();

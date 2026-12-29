@@ -1,0 +1,1 @@
+- AFT's index store takes much less disk space. Old index files that are almost unread are now emptied out and deleted; in two real projects that freed 7.1 of 8.8 GB and 3.1 of 4.9 GB.
