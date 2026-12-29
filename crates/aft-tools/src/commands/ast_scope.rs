@@ -406,7 +406,7 @@ fn walk_root(
     });
 
     if let Some(overrides) = overrides {
-        builder.overrides(overrides);
+        builder.as_mut().overrides(overrides);
     }
 
     let mut files = Vec::new();

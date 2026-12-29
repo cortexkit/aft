@@ -151,11 +151,11 @@ mod tests {
             &home.join("project/.."),
             &home.join("Library/.."),
         ] {
-            assert_eq!(result(&[start.clone()]), FOLDERS);
+            assert_eq!(result(std::slice::from_ref(start)), FOLDERS);
         }
         assert_eq!(result(&[home.join("Library")]), &FOLDERS[6..]);
         for start in [&docs, &docs.join("project"), &home.join("project")] {
-            assert!(result(&[start.clone()]).is_empty());
+            assert!(result(std::slice::from_ref(start)).is_empty());
         }
         assert!(!docs.exists());
         for named in [docs, home.join("Documents/project")] {

@@ -263,7 +263,7 @@ mod tests {
         fs::create_dir(&documents).unwrap();
         fs::write(documents.join("private.txt"), "not searched").unwrap();
         fs::write(home.join("public.txt"), "searched").unwrap();
-        fs::set_permissions(&documents, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&documents, fs::Permissions::from_mode(0o000)).unwrap();
         let control_read = fs::read_dir(&documents);
         if unsafe { libc::geteuid() } != 0 {
             assert_eq!(
