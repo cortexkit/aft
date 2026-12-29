@@ -47,7 +47,7 @@ runs:
   steps:
     - name: Make or check the app
       id: app
-      uses: cortexkit/commons/.github/actions/macos-module-app@2a49da2d650073a1203fb91aca8564516220c415
+      uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b
       with:
         mode: ${{ inputs.mode }}
         module-id: aft
