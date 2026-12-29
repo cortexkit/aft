@@ -170,6 +170,6 @@ pub(super) fn default_paths<'a>(
     relative: &'a Path,
 ) -> impl Iterator<Item = PathBuf> + 'a {
     module_dirs(source)
-        .map(|dir| dir.join(relative))
+        .map(move |dir| dir.join(relative))
         .flat_map(|stem| [stem.with_extension("rs"), stem.join("mod.rs")])
 }
