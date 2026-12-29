@@ -1518,6 +1518,24 @@ pub fn spawn_with_secrets(
         SandboxTaskKind::BashForeground
     };
     let principal = current_authenticated_principal();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let door = ctx.program_door_decision().and_then(|decision| {
+        if worker_session || host_escalation.is_some() || crate::local_secret::sudo::pending() {
+            return None;
+        }
+        let level = crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal);
+        let eligible = crate::local_secret::program_door::EligibleDoor::for_call(
+            level,
+            remote.is_some(),
+            pty,
+            secret_launch.is_some(),
+        )?;
+        Some(crate::local_secret::program_door::DoorLaunch {
+            eligible,
+            decision,
+            policies: config.sandbox.programs.clone(),
+        })
+    });
     let sandbox_requirement = crate::sandbox_spawn::SandboxRequirement::for_command(command);
     let requested_tier = if host_escalation.is_some() {
         RequestedSandboxTier::Host
@@ -1848,7 +1866,7 @@ pub fn spawn_with_secrets(
         )
     } else {
         #[cfg(not(windows))]
-        let spawn = BgTaskRegistry::spawn_with_shell_in_slot_typed;
+        let spawn = BgTaskRegistry::spawn_with_shell_and_door;
         #[cfg(windows)]
         let spawn = BgTaskRegistry::spawn_with_shell_and_layout;
         #[cfg(windows)]
@@ -1870,6 +1888,8 @@ pub fn spawn_with_secrets(
             compressed,
             project_root,
             config.bash.linux_scope,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            door,
             #[cfg(windows)]
             provider_task,
         )

@@ -4,6 +4,11 @@
 mod client;
 mod display;
 mod environment;
+mod launch;
+mod search_path;
+mod shim_policy;
+mod shim_script;
+mod shims;
 mod supervisor;
 mod target;
 mod wire;
@@ -12,14 +17,24 @@ use super::helper::{Connection, Handler, HandlerFuture, Listener, Result};
 use super::refusal::{Program, Refusal};
 use crate::config::SandboxMode;
 use crate::secret::{CallScopes, EligibilityForm};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub use client::{run_client, ClientLaunch};
 pub use display::{shown_call, too_long_line, ShowError};
 pub use environment::{EnvironmentSources, OmittedNames, OutsideEnvironment};
+#[cfg(feature = "test-support")]
+pub(crate) use launch::test_decision;
+#[cfg(feature = "test-support")]
+pub use launch::with_decision_for_test;
+pub(crate) use launch::DoorLaunch;
+pub use shim_policy::should_ask;
+pub use shims::dispatch_shim;
 pub use supervisor::{run_supervisor, PreparedStart, SUPERVISOR_ARG};
 pub use target::{check_directory, FileIdentity, ProgramIdentity};
 pub use wire::{
@@ -63,20 +78,34 @@ impl EligibleDoor {
     /// `start_environment` is the environment AFT prepared for this command,
     /// not an environment snapshot supplied by the requesting process.
     pub fn bind(self, start_environment: Environment, decision: Decision) -> io::Result<Listener> {
+        self.bind_with_launch(start_environment, decision, None)
+    }
+
+    fn bind_with_launch(
+        self,
+        start_environment: Environment,
+        decision: Decision,
+        launch: Option<LaunchInventory>,
+    ) -> io::Result<Listener> {
         Listener::bind_local(
             Program::Door,
             Arc::new(|_, _| Ok(())),
-            self.handler(start_environment, decision),
+            self.handler_with_launch(start_environment, decision, launch),
         )
     }
 
-    fn handler(self, start_environment: Environment, decision: Decision) -> Handler {
-        let owned = Arc::new((self, start_environment, decision));
+    fn handler_with_launch(
+        self,
+        start_environment: Environment,
+        decision: Decision,
+        launch: Option<LaunchInventory>,
+    ) -> Handler {
+        let owned = Arc::new((self, start_environment, decision, launch));
         Arc::new(move |connection| {
             let owned = owned.clone();
             Box::pin(async move {
-                let (eligibility, start, decision) = &*owned;
-                receive(connection, eligibility, start, decision).await
+                let (eligibility, start, decision, launch) = &*owned;
+                receive(connection, eligibility, start, decision, launch.as_ref()).await
             })
         })
     }
@@ -94,6 +123,24 @@ pub struct Start {
     /// Final presence and permissible values, rebuilt against AFT's own snapshot.
     pub environment: EnvironmentNames,
     pub descriptors: Descriptors,
+    /// The executable selected for this launch, never a path supplied by the shim.
+    pub target: Option<LaunchTarget>,
+}
+
+#[derive(Clone)]
+pub struct LaunchTarget {
+    pub executable: PathBuf,
+    pub task_id: Arc<str>,
+    pub scopes: Arc<CallScopes>,
+    pub command_names: Arc<BTreeSet<OsString>>,
+}
+
+struct LaunchInventory {
+    programs: BTreeMap<String, PathBuf>,
+    policies: BTreeMap<String, aft_base::config::SandboxProgramPolicy>,
+    task_id: Arc<str>,
+    scopes: Arc<CallScopes>,
+    command_names: Arc<BTreeSet<OsString>>,
 }
 
 pub type Decision = Arc<dyn Fn(Start, Connection) -> HandlerFuture + Send + Sync>;
@@ -103,6 +150,7 @@ async fn receive(
     eligibility: &EligibleDoor,
     start: &Environment,
     decision: &Decision,
+    launch: Option<&LaunchInventory>,
 ) -> Result<()> {
     let read = tokio::time::timeout(REQUEST_TIMEOUT, wire::read_request(&mut connection)).await;
     let (mut request, descriptors) = match read {
@@ -147,12 +195,36 @@ async fn receive(
         )
         .await;
     }
+    let target = if let Some(launch) = launch {
+        let Some(executable) = launch.programs.get(request.program()) else {
+            return send_reply(
+                &mut connection,
+                &Reply::Refused {
+                    reason: Stop::Protocol,
+                },
+            )
+            .await;
+        };
+        let arguments: Vec<_> = request.arguments().map(OsStr::to_string_lossy).collect();
+        if !should_ask(request.program(), &arguments, &launch.policies) {
+            return send_reply(&mut connection, &Reply::RunInside).await;
+        }
+        Some(LaunchTarget {
+            executable: executable.clone(),
+            task_id: launch.task_id.clone(),
+            scopes: launch.scopes.clone(),
+            command_names: launch.command_names.clone(),
+        })
+    } else {
+        None
+    };
     let environment = request.refilter(start);
     decision(
         Start {
             request,
             environment,
             descriptors,
+            target,
         },
         connection,
     )

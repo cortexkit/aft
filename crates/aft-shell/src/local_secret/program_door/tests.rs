@@ -116,6 +116,7 @@ fn outside_environment_only_picks_up_permitted_command_changes() {
             stderr: fd(),
             working_directory: fd(),
         },
+        target: None,
     };
     let outside = sources.outside(&start, true);
     assert_eq!(

@@ -295,6 +295,36 @@ impl SpawnPlan {
         }
     }
 
+    /// Let the shell read and execute only the task image files made for the door.
+    /// The shim reads the executable paths from a manifest; the daemon uses
+    /// the paths it kept in memory instead.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn grant_program_door_image(
+        &mut self,
+        image_dir: &Path,
+        files: &[PathBuf],
+    ) -> std::io::Result<()> {
+        let policy = match self {
+            Self::Prepared { plan, .. } => plan.as_mut(),
+            policy => policy,
+        };
+        let Self::Launcher { profile, .. } = policy else {
+            return Ok(());
+        };
+        let image_dir = image_dir.canonicalize()?;
+        if !profile.write_deny.contains(&image_dir) {
+            profile.write_deny.push(image_dir);
+        }
+        #[cfg(target_os = "linux")]
+        if profile.mode == SandboxMode::Strict {
+            return add_linux_payload_read_grants(profile, files).map_err(std::io::Error::other);
+        }
+        for file in files {
+            profile.data_policy.read_files.push(file.canonicalize()?);
+        }
+        Ok(())
+    }
+
     /// Register the AFT-owned listener, after any SSH helper and before building
     /// launcher arguments. The caller still owns and arms the door listener.
     /// This does not change `SSH_AUTH_SOCK` or add any credential denies.

@@ -469,3 +469,86 @@ os.close(folder)
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[cfg(target_os = "linux")]
+pub(super) fn measure_inside_round_trip_and_waiting_memory() {
+    fn anonymous_kib() -> i64 {
+        let report = fs::read_to_string("/proc/self/smaps_rollup").unwrap();
+        report
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Anonymous:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .unwrap()
+    }
+    let decision: Decision = Arc::new(|start, mut connection| {
+        Box::pin(async move {
+            if start.request.arguments().next() == Some(OsStr::new("hold")) {
+                // Confirm the handler itself is resident before the memory sample.
+                connection.send(b"w").await?;
+                let mut release = [0];
+                connection.read_exact(&mut release).await?;
+            }
+            door_protocol::send_reply(&mut connection, &Reply::RunInside).await
+        })
+    });
+    let door = door(SandboxMode::Standard, "network-measurement", decision);
+    let script = r#"
+import statistics, time
+assert input() == 'armed'
+folder = os.open('.', os.O_RDONLY)
+fds = [0, 1, 2, folder]
+
+def begin(args):
+    conn = connect(sys.argv[1])
+    reader = conn.makefile('rb')
+    send(conn, request('vercel', args), fds)
+    assert reply(reader)['type'] == 'received'
+    return conn, reader
+
+times = []
+for _ in range(120):
+    since = time.perf_counter_ns()
+    conn, reader = begin([])
+    with conn, reader:
+        assert reply(reader)['type'] == 'run_inside'
+    times.append(time.perf_counter_ns() - since)
+print(f'RunInside round trip (100 warm requests): {statistics.median(times[20:]) / 1000:.1f} µs median', flush=True)
+assert input() == 'hold'
+waiting = []
+for _ in range(16):
+    conn, reader = begin([b'hold'])
+    assert reader.read(1) == b'w'
+    waiting.append((conn, reader))
+print('waiting', flush=True)
+assert input() == 'release'
+for conn, reader in waiting:
+    with conn, reader:
+        conn.sendall(b'!')
+        assert reply(reader)['type'] == 'run_inside'
+os.close(folder)
+"#;
+    let mut child = client(script).arg(door.endpoint()).spawn().unwrap();
+    arm(&door, &child);
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    input.write_all(b"armed\n").unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert!(line.starts_with("RunInside round trip"), "{line:?}");
+    eprint!("{line}");
+    let baseline = anonymous_kib();
+    input.write_all(b"hold\n").unwrap();
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "waiting");
+    let delta = anonymous_kib() - baseline;
+    eprintln!("16 waiting handlers: {delta} KiB daemon anonymous RSS delta ({:.1} KiB per waiting request; includes allocator overhead)", delta as f64 / 16.0);
+    input.write_all(b"release\n").unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+}

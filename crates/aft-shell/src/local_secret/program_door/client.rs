@@ -31,17 +31,38 @@ pub struct ClientLaunch {
 /// Run as the shim process, not in the agent daemon. On an inside answer this
 /// replaces the shim; otherwise it returns the child's code or dies by its signal.
 pub fn run_client(launch: &ClientLaunch, arguments: Vec<OsString>) -> i32 {
+    run(
+        launch,
+        arguments,
+        launch.initial.keys(),
+        |name, value| launch.initial.get(name).is_some_and(|v| v == value),
+        None,
+    )
+}
+
+pub(super) fn run<'a>(
+    launch: &ClientLaunch,
+    arguments: Vec<OsString>,
+    initial_names: impl Iterator<Item = &'a OsString>,
+    same_value: impl Fn(&OsStr, &OsStr) -> bool,
+    suppressed: Option<&str>,
+) -> i32 {
     let rule = asked_programs::lookup(&launch.program);
     let words: Vec<_> = arguments.iter().map(|arg| arg.to_string_lossy()).collect();
     if !rule.map_or_else(
-        || asked_programs::harmless_call(&words, false),
-        |rule| rule.asks_for_call(&words),
+        || !asked_programs::harmless_call(&words, false),
+        |rule| {
+            suppressed.map_or_else(
+                || rule.asks_for_call(&words),
+                |word| super::shim_policy::asks(rule, &words, word),
+            )
+        },
     ) {
         return exec_inside(launch, &arguments);
     }
     let current: Environment = std::env::vars_os().collect();
     let fallback = || {
-        if may_fall_back(launch, rule, &words, &current) {
+        if may_fall_back_with(launch, rule, &words, &current, &same_value) {
             exec_inside(launch, &arguments)
         } else {
             notice(&format!("`{}` didn't start, because this command can't ask the person any more. Start it in a new command.", launch.program));
@@ -62,12 +83,13 @@ pub fn run_client(launch: &ClientLaunch, arguments: Vec<OsString>) -> i32 {
             return REFUSED;
         }
     };
-    let request = Request::new(
+    let request = Request::from_comparison(
         launch.program.clone(),
         arguments.clone(),
         cwd.into_os_string(),
-        &launch.initial,
+        initial_names,
         &current,
+        &same_value,
     );
     if let Err(error) = shown_call(&request, []) {
         return refuse(&request, error.reason(&request));
@@ -112,11 +134,24 @@ pub fn run_client(launch: &ClientLaunch, arguments: Vec<OsString>) -> i32 {
     }
 }
 
+#[cfg(test)]
 fn may_fall_back(
     launch: &ClientLaunch,
     rule: Option<ProgramEntry>,
     words: &[impl AsRef<str>],
     current: &Environment,
+) -> bool {
+    may_fall_back_with(launch, rule, words, current, |name, value| {
+        launch.initial.get(name).is_some_and(|v| v == value)
+    })
+}
+
+fn may_fall_back_with(
+    launch: &ClientLaunch,
+    rule: Option<ProgramEntry>,
+    words: &[impl AsRef<str>],
+    current: &Environment,
+    same_value: impl Fn(&OsStr, &OsStr) -> bool,
 ) -> bool {
     if matches!(launch.program.as_str(), "sudo" | "su" | "doas" | "pkexec") {
         return false;
@@ -127,7 +162,7 @@ fn may_fall_back(
     let Some(rule) = rule else { return false };
     let set = || {
         current.iter().filter_map(|(name, value)| {
-            (launch.command_names.contains(name) || launch.initial.get(name) != Some(value))
+            (launch.command_names.contains(name) || !same_value(name, value))
                 .then(|| name.to_str())
                 .flatten()
         })

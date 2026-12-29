@@ -371,6 +371,10 @@ mod local_secret_helper_dispatch_tests {
 const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> std::process::ExitCode {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(code) = aft::local_secret::program_door::dispatch_shim(std::env::args_os()) {
+        std::process::exit(code);
+    }
     #[cfg(unix)]
     {
         let mut args = std::env::args_os().skip(1);

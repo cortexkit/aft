@@ -210,6 +210,8 @@ impl BgTaskRegistry {
                 } else {
                     LocalIdentityGate::CommittedFallback
                 },
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                None,
             )
         };
         let child_result = spawn_child(
