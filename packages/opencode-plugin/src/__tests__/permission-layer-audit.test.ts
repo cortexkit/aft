@@ -1433,6 +1433,28 @@ describe("permission audit regressions", () => {
     expect(calls.map((call) => call.command)).toEqual(["undo_preview", "safety"]);
   });
 
+  test("aft_safety stops at an off refusal from undo and restore previews", async () => {
+    const { project, external } = await makeProjectAndExternalDirs();
+    const askCalls: AskCall[] = [];
+    const sdkCtx = createSdkContext(project, recordingAsk(askCalls));
+    const message = "Local history is off on this computer.";
+    const { calls, tools } = createHarness(safetyTools, () => ({
+      success: false,
+      code: "backups_disabled",
+      message,
+    }));
+    const filePath = path.join(external, "a.ts");
+
+    await expect(tools.aft_safety.execute({ op: "undo", filePath }, sdkCtx)).rejects.toThrow(
+      message,
+    );
+    await expect(
+      tools.aft_safety.execute({ op: "restore", name: "saved", filePath }, sdkCtx),
+    ).rejects.toThrow(message);
+    expect(askCalls).toEqual([]);
+    expect(calls.map((call) => call.command)).toEqual(["undo_preview", "checkpoint_paths"]);
+  });
+
   test("aft_safety undo without filePath previews, asks edit, then calls bridge without file param", async () => {
     const { project } = await makeProjectAndExternalDirs();
     const canonicalProject = await realpath(project);

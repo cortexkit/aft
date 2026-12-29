@@ -6,6 +6,8 @@
 
 import { describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
+import { registerFsTools } from "../tools/fs.js";
+import { registerHoistedTools } from "../tools/hoisted.js";
 import { registerSafetyTool } from "../tools/safety.js";
 import {
   executeTool,
@@ -16,6 +18,49 @@ import {
 } from "./tool-test-utils.js";
 
 describe("aft_safety adapter", () => {
+  test("local history does not change write, delete, move, or safety descriptions", () => {
+    function descriptions(enabled: boolean) {
+      const { api, tools } = makeMockApi();
+      const { bridge } = makeMockBridge();
+      const ctx = makePluginContext(bridge, { config: { backup: { enabled } } });
+      registerHoistedTools(api, ctx, {
+        hoistRead: false,
+        hoistWrite: true,
+        hoistEdit: false,
+        hoistGrep: false,
+        restrictToProjectRoot: false,
+      });
+      registerFsTools(api, ctx, { delete: true, move: true });
+      registerSafetyTool(api, ctx);
+      return Object.fromEntries([...tools].map(([name, tool]) => [name, tool.description]));
+    }
+
+    const on = descriptions(true);
+    expect(descriptions(false)).toEqual(on);
+    for (const name of ["write", "aft_delete", "aft_move", "aft_safety"]) {
+      expect(on[name]).toMatch(/local history (?:is )?off/);
+      expect(on[name]).not.toContain("backup.enabled");
+    }
+  });
+
+  test("only the native refusal, not an empty enabled history, stops a safety call", async () => {
+    const { api, tools } = makeMockApi();
+    const message = "Local history is off on this computer.";
+    const { bridge, calls } = makeMockBridge((command) =>
+      command === "undo_preview"
+        ? { success: false, code: "backups_disabled", message }
+        : { success: true, entries: [], text: "No history entries." },
+    );
+    registerSafetyTool(api, makePluginContext(bridge));
+
+    const safety = tools.get("aft_safety")!;
+    await expect(executeTool(safety, { op: "undo" })).rejects.toThrow(message);
+    expect(calls.map((call) => call.command)).toEqual(["undo_preview"]);
+    const empty = await executeTool(safety, { op: "history", filePath: "a.ts" });
+    expect(empty).toMatchObject({ content: [{ type: "text", text: "No history entries." }] });
+    expect(calls.map((call) => call.command)).toEqual(["undo_preview", "tool_call"]);
+  });
+
   test("checkpoint forwards agent-facing filePath so server translation promotes it", async () => {
     const { api, tools } = makeMockApi();
     const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));

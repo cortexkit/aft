@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { type DescriptionParts, renderDescription } from "../description-parts.js";
+import {
+  type DescriptionParts,
+  deleteBackupParts,
+  renderDescription,
+  writeBackupParts,
+} from "../description-parts.js";
 
 const vectors = JSON.parse(
   readFileSync(
@@ -18,3 +23,21 @@ for (const { served, parts, expected } of vectors) {
     expect(actual).toBe(expected);
   });
 }
+
+test("write and delete mention local history without naming an unoffered recovery tool", () => {
+  const omitSafety = () => undefined;
+  const nameSafety = (tool: string) => (tool === "safety" ? "safety" : undefined);
+
+  expect(renderDescription(writeBackupParts(), nameSafety)).toBe(
+    "Existing files are backed up before overwriting (undo via safety), unless local history is off.",
+  );
+  expect(renderDescription(writeBackupParts(), omitSafety)).toBe(
+    "Existing files are backed up before overwriting, unless local history is off.",
+  );
+  expect(renderDescription(deleteBackupParts(false), nameSafety)).toStartWith(
+    "Each file is backed up before deletion (use safety undo to recover any of them). If local history is off, a deletion is final. ",
+  );
+  expect(renderDescription(deleteBackupParts(false), omitSafety)).toStartWith(
+    "Each file is backed up before deletion. If local history is off, a deletion is final. ",
+  );
+});

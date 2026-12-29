@@ -57,7 +57,8 @@ export function safetyTools(ctx: PluginContext): Record<string, ToolDefinition> 
   return prepareToolMap({
     aft_safety: {
       description:
-        "File safety and recovery operations.\n\n" +
+        "File safety and recovery operations.\n" +
+        "If the person turned local history off, nothing is saved, and only 'purge' works.\n\n" +
         "Per-file undo stack is capped at 20 entries (oldest evicted).\n\n" +
         "Ops:\n" +
         "- 'undo': Undo the entire last tool call when 'path' is omitted (typical), or undo the last edit to one file when 'path' is provided. Note: pops from the undo stack (irreversible, no redo). Use 'history' to inspect per-file history before undoing.\n" +

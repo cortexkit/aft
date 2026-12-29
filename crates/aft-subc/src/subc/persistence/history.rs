@@ -438,6 +438,9 @@ mod tests {
             Access::Write,
         )
         .unwrap();
+        let off = json!({
+            "code":"backups_disabled", "message":"Local history is off on this computer."
+        });
         for route in [&new, &returned] {
             for command in [
                 "undo",
@@ -448,12 +451,47 @@ mod tests {
                 "restore_checkpoint",
                 "list_checkpoints",
             ] {
-                assert_eq!(
-                    invoke_route(route, command).data,
-                    json!({
-                        "code":"backups_disabled", "message":"Local history is off on this computer."
-                    })
+                let request = serde_json::from_value(json!({
+                    "id":"call", "command":command, "session_id":route.session,
+                    "file":"../outside.txt", "files":["../outside.txt"], "name":"saved",
+                }))
+                .unwrap();
+                let refusal = run_dispatch(route, &ctx, request, &|_, _| {
+                    panic!("off {command} reached the command handler")
+                });
+                assert!(!refusal.success, "{command}");
+                assert_eq!(refusal.data, off, "{command}");
+            }
+            for op in ["undo", "history", "checkpoint", "list", "restore"] {
+                let arguments = json!({"op":op, "path":"../outside.txt", "name":"saved"});
+                let preflight = crate::commands::history_access::off_refusal(
+                    &ctx,
+                    &route.harness,
+                    "safety",
+                    &arguments,
+                    "catalog",
+                )
+                .expect("an off catalog operation is refused before queueing");
+                assert_eq!(preflight.data, off, "{op}");
+                let request = serde_json::from_value(json!({
+                    "id":"catalog", "command":"tool_call", "session_id":route.session,
+                    "name":"safety", "arguments":arguments,
+                }))
+                .unwrap();
+                // The daemon selects history policy before the catalog tool translates its arguments.
+                let refusal = crate::backup::boundary::with_history_admission(
+                    admit(&ctx, &route.harness),
+                    || {
+                        run_dispatch(route, &ctx, request, &|_, _| {
+                            panic!("off catalog safety:{op} reached the command handler")
+                        })
+                    },
                 );
+                assert!(!refusal.success, "{op}");
+                assert_eq!(refusal.data["code"], off["code"], "{op}: {refusal:?}");
+                assert_eq!(refusal.data["message"], off["message"], "{op}");
+                assert_eq!(refusal.data["text"], off["message"], "{op}");
+                assert!(refusal.data.get("asks").is_none(), "{op}");
             }
             assert!(invoke_route(route, "status").success);
         }
