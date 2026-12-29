@@ -38,6 +38,149 @@ mod tests {
     }
 
     #[test]
+    fn restore_preserves_late_save_and_rolls_back_earlier_writes() {
+        use crate::commands::restore_checkpoint::handle_restore_checkpoint;
+        use aft_base::call_places::{
+            project_work,
+            test_hook::{self, Step},
+        };
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let ctx = test_context(root.path());
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        let files = [&a, &b];
+        for path in files {
+            fs::write(path, "original").unwrap();
+        }
+        let create = serde_json::from_value(serde_json::json!({
+            "id":"c", "command":"checkpoint", "name":"start", "files": files,
+        }))
+        .unwrap();
+        assert!(handle_checkpoint(&create, &ctx).success);
+        for path in files {
+            fs::write(path, "intermediate").unwrap();
+        }
+        let restore = serde_json::from_value(serde_json::json!({
+            "id":"r", "command":"restore_checkpoint", "name":"start", "files": files,
+        }))
+        .unwrap();
+        // Save B at the start of the write of A, not in the final rename syscall.
+        let other = b.clone();
+        test_hook::before(Step::Write, &a, move || {
+            fs::write(other, "last save").unwrap()
+        });
+        let _call = project_work(root.path()).enter();
+        let response = handle_restore_checkpoint(&restore, &ctx);
+        assert!(!test_hook::is_waiting(Step::Write, &a));
+        assert!(!response.success, "{response:?}");
+        assert_eq!(response.data["code"], "file_changed_since_read");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "intermediate");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "last save");
+    }
+
+    #[test]
+    fn restore_refuses_incompatible_snapshots_for_shared_hard_links() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let ctx = test_context(root.path());
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        let earlier = root.path().join("0.txt");
+        fs::write(&earlier, "earlier").unwrap();
+        fs::write(&a, "alpha").unwrap();
+        fs::write(&b, "bravo").unwrap();
+        let create = serde_json::from_value(serde_json::json!({
+            "id":"c", "command":"checkpoint", "name":"start", "files":[earlier,a,b],
+        }))
+        .unwrap();
+        assert!(handle_checkpoint(&create, &ctx).success);
+        fs::remove_file(&b).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        fs::write(&earlier, "keep this").unwrap();
+        let restore = serde_json::from_value(serde_json::json!({
+            "id":"r", "command":"restore_checkpoint", "name":"start",
+        }))
+        .unwrap();
+        let result = crate::commands::restore_checkpoint::handle_restore_checkpoint(&restore, &ctx);
+        assert!(!result.success, "{result:?}");
+        assert_eq!(result.data["code"], "file_changed_since_read");
+        let reply = result.data.to_string();
+        assert!(
+            reply.contains("a.txt") && reply.contains("b.txt"),
+            "{reply}"
+        );
+        assert_eq!(fs::read_to_string(&a).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(&earlier).unwrap(), "keep this");
+    }
+
+    #[test]
+    fn restore_keeps_hard_links_with_compatible_snapshots() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let ctx = test_context(root.path());
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        fs::write(&a, "checkpoint").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        let create = serde_json::from_value(serde_json::json!({
+            "id":"c", "command":"checkpoint", "name":"start", "files":[a,b],
+        }))
+        .unwrap();
+        assert!(handle_checkpoint(&create, &ctx).success);
+        fs::write(&a, "intermediate").unwrap();
+        let restore = serde_json::from_value(serde_json::json!({
+            "id":"r", "command":"restore_checkpoint", "name":"start",
+        }))
+        .unwrap();
+        let result = crate::commands::restore_checkpoint::handle_restore_checkpoint(&restore, &ctx);
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.data["changed_count"], 2);
+        assert_eq!(fs::read_to_string(&b).unwrap(), "checkpoint");
+        fs::write(&a, "still linked").unwrap();
+        assert_eq!(fs::read_to_string(&b).unwrap(), "still linked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_preserves_save_after_removing_a_symlink() {
+        use aft_base::call_places::{
+            project_work,
+            test_hook::{self, Step},
+        };
+        use std::{fs, os::unix::fs::symlink};
+        let root = tempfile::tempdir().unwrap();
+        let ctx = test_context(root.path());
+        let path = root.path().join("file.txt");
+        let target = root.path().join("target.txt");
+        fs::write(&path, "checkpoint").unwrap();
+        fs::write(&target, "target").unwrap();
+        let create = serde_json::from_value(serde_json::json!({
+            "id":"c", "command":"checkpoint", "name":"start", "files":[path],
+        }))
+        .unwrap();
+        assert!(handle_checkpoint(&create, &ctx).success);
+        fs::remove_file(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        let restore = serde_json::from_value(serde_json::json!({
+            "id":"r", "command":"restore_checkpoint", "name":"start",
+        }))
+        .unwrap();
+        let saved = path.clone();
+        test_hook::before(Step::Write, &path, move || {
+            assert!(!saved.is_symlink());
+            fs::write(saved, "last save").unwrap();
+        });
+        let _call = project_work(root.path()).enter();
+        let result = crate::commands::restore_checkpoint::handle_restore_checkpoint(&restore, &ctx);
+        assert!(!result.success, "{result:?}");
+        assert!(!test_hook::is_waiting(Step::Write, &path));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "last save");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "target");
+    }
+
+    #[test]
     fn edit_review_gpt_5_checkpoint_does_not_rewrite_matching_file() {
         use std::{
             fs,

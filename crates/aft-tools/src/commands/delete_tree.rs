@@ -139,6 +139,8 @@ pub(crate) struct TreeEntry {
     /// no portable identity here and binds children through handles instead.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) identity: Option<(u64, u64)>,
+    #[cfg(any(unix, windows))]
+    version: Option<EntryVersion>,
     /// A link can hide a database even when its own name and inode don't.
     #[cfg(target_os = "linux")]
     pub(crate) possible_db_alias: bool,
@@ -151,6 +153,10 @@ impl TreeEntry {
         metadata: Option<&std::fs::Metadata>,
     ) -> Self {
         Self {
+            #[cfg(any(unix, windows))]
+            version: metadata
+                .filter(|metadata| !metadata.is_dir())
+                .map(|metadata| EntryVersion::observed(&path, metadata)),
             path,
             kind,
             identity: metadata.and_then(recorded_identity),
@@ -162,6 +168,15 @@ impl TreeEntry {
         }
     }
 }
+
+/// A leaf's version at the start of delete, before its backup is read. An
+/// entry that changed during or after backup must not be unlinked using that
+/// backup. The final check uses the held parent or entry, not a new path walk.
+#[path = "delete_version.rs"]
+mod version;
+#[cfg(unix)]
+pub(crate) use platform::stat_entry;
+pub(crate) use version::EntryVersion;
 
 /// The identity a recursive delete records for an entry, from metadata read
 /// without following a final symlink.
@@ -485,6 +500,8 @@ struct DeleteProgress {
     checkpoints: usize,
     files: usize,
     directories: usize,
+    #[cfg(unix)]
+    unlinked: HashMap<(u64, u64), u64>,
 }
 
 impl DeleteProgress {
@@ -636,7 +653,10 @@ mod platform {
     }
 
     /// The entry's current type and identity, without following a symlink.
-    fn stat_entry(parent: &OwnedFd, name: &CString) -> io::Result<libc::stat> {
+    pub(crate) fn stat_entry(
+        parent: &impl AsRawFd,
+        name: &std::ffi::CStr,
+    ) -> io::Result<libc::stat> {
         // SAFETY: zeroed stat is a valid out-parameter for fstatat.
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: valid descriptor, NUL-terminated name, writable stat.
@@ -841,8 +861,26 @@ mod platform {
                 crate::edit::remote_links::check_at(dir_fd.as_raw_fd(), &name, &entry.path)
                     .map_err(|e| stopped(&entry.path, e))?;
                 let watched = aft_base::settings_notes::watch(&entry.path);
+                let current = match stat_entry(dir_fd, &name) {
+                    Ok(stat) => stat,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(stopped(&entry.path, e)),
+                };
+                let identity = (current.st_dev as u64, current.st_ino as u64);
+                let unlinked = progress.unlinked.get(&identity).copied().unwrap_or(0);
+                if !matches_record(&current, entry)
+                    || entry
+                        .version
+                        .as_ref()
+                        .is_some_and(|seen| !seen.matches(&current, unlinked))
+                {
+                    return Err(super::replaced(&entry.path));
+                }
                 match unlink(dir_fd, &name, false) {
                     Ok(()) => {
+                        if current.st_nlink > 1 {
+                            *progress.unlinked.entry(identity).or_default() += 1;
+                        }
                         if let Some(watched) = watched {
                             watched.removed();
                         }
@@ -1071,6 +1109,13 @@ mod platform {
                     #[cfg(test)]
                     crate::commands::delete_file::count_unlink_for_test();
                     let watched = aft_base::settings_notes::watch(&entry.path);
+                    if entry
+                        .version
+                        .as_ref()
+                        .is_some_and(|seen| !seen.matches(&handle))
+                    {
+                        return Err(replaced(&entry.path));
+                    }
                     dispose(&handle).map_err(|e| stopped(&entry.path, e))?;
                     if let Some(watched) = watched {
                         watched.removed();
