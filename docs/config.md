@@ -1,7 +1,7 @@
 # Configuration
 
 AFT uses a two-level config system: user-level defaults plus project-level overrides.
-Both files are JSONC (comments allowed). One location serves every harness:
+Both files are JSONC (comments allowed). These are the default locations:
 
 | Scope | Path |
 |---|---|
@@ -11,13 +11,19 @@ Both files are JSONC (comments allowed). One location serves every harness:
 Where this page names `~/.config/cortexkit`, Windows uses `%APPDATA%\cortexkit`. On every
 system, a set `XDG_CONFIG_HOME` moves the folder to `$XDG_CONFIG_HOME/cortexkit`.
 
+AFT under the CortexKit service uses `aft.module.jsonc` from the same folder if
+that file exists when AFT starts. It replaces `aft.jsonc` for the whole run;
+the two files are never merged. Standalone AFT and the OpenCode and Pi plugins
+continue to use `aft.jsonc` and never read `aft.module.jsonc`.
+
 Agents may read and edit files in the CortexKit settings folder after you allow it, or without a
 question if `file_access.outside_project` is `allow`. That includes any key or token files still there:
 secrets belong in the vault, never in the settings folder. When Subconscious's settings
 protection is on, an edit of a module's file that waits for approval becomes a proposal
 for you, and an agent's file tools edit that file without asking for access first.
 They still ask for `aft.jsonc` and `magic-context.jsonc`, which the OpenCode and Pi plugins
-also read without Subconscious, and for files that count as soon as they are saved. CortexKit's state
+also read without Subconscious, for their module-only counterparts, and for files whose changes
+take effect as soon as they are saved. CortexKit's state
 folder (`~/.local/state/cortexkit` or its `XDG_STATE_HOME` equivalent), AFT's storage
 directory, and the daemon connection file remain blocked. In CortexKit's data folder
 (`~/.local/share/cortexkit` or its `XDG_DATA_HOME` equivalent), file tools never open
@@ -28,16 +34,17 @@ message-bus data. Other files there follow the normal rules for paths outside th
 
 When Subconscious advertises `config.gate`, AFT declares its settings schema
 so the desktop app can display and edit them. AFT uses the user settings that
-Subconscious returns, not a separate read of `aft.jsonc`. On an unstamped install,
+Subconscious returns, not a separate read of the selected file. With settings protection off,
 Subconscious reads that file and supplies the effective values at generation 0.
 It notifies AFT when those values change, even though the generation stays at 0.
 Settings that require a restart still need one.
 
 On a stamped install, AFT uses the last approved view while a new declaration
 awaits approval. If there is no approved view, AFT does not become ready and
-does not fall back to the file. A refusal from the daemon never permits file
-fallback. Standalone AFT and older daemons that do not advertise `config.gate`
-keep the existing file-based settings behavior.
+does not fall back to the file. If an older service refuses the module file's
+name, AFT can read that same file itself when settings protection is off. Standalone
+AFT and older daemons that do not advertise `config.gate` keep the existing
+file-based settings behavior.
 
 `dev.text_overrides` is a hidden, user-only setting for benchmarks. **Do not use
 it outside a dedicated benchmark stack.** Map override names to absolute JSON file paths, for

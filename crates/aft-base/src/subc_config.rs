@@ -1,7 +1,7 @@
 //! Subc-mode local config read (subc edge only).
 //!
-//! Config is read directly from the CortexKit user and project files: user
-//! `~/.config/cortexkit/aft.jsonc` and project `<root>/.cortexkit/aft.jsonc`.
+//! Config is read from the selected CortexKit user file and the project file
+//! `<root>/.cortexkit/aft.jsonc`.
 //! When the shared project file is absent, legacy per-harness project files
 //! are read in place, never moved or rewritten.
 //! There is NO wire-relayed config path, so a front (runner, `mcp:*`, or `fed:*`)
@@ -28,6 +28,9 @@ pub use prepared::{
     ConfigObservationError, PreparedBindConfig,
 };
 
+pub const USER_CONFIG_NAME: &str = "aft.jsonc";
+pub const MODULE_USER_CONFIG_NAME: &str = "aft.module.jsonc";
+
 /// Legacy AFT config lookup, kept to find files written before AFT used the
 /// daemon's shared config-home resolver.
 pub fn user_config_path_from(
@@ -40,13 +43,13 @@ pub fn user_config_path_from(
         // to `~/.config`, per the XDG Base Directory spec.
         .filter(|p| p.is_absolute())
         .or_else(|| home.map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("cortexkit").join("aft.jsonc"))
+    Some(base.join("cortexkit").join(USER_CONFIG_NAME))
 }
 
 fn user_config_paths() -> (PathBuf, Option<PathBuf>) {
     let canonical = PathBuf::from(cortexkit_store_types::resolve_config_home())
         .join("cortexkit")
-        .join("aft.jsonc");
+        .join(USER_CONFIG_NAME);
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
     let home = crate::environment::non_empty_os_var("HOME")
         .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"));
@@ -85,6 +88,29 @@ pub fn startup_cortexkit_user_config_path() -> Option<PathBuf> {
         legacy.as_deref(),
         |path| std::fs::remove_file(path),
     ))
+}
+
+/// Select the user file once before starting the module or checking its settings.
+/// The legacy lookup (and any relocation it performs) is only needed when the
+/// module-specific file cannot be used.
+pub fn module_user_config_path(canonical: &Path, fallback: impl FnOnce() -> PathBuf) -> PathBuf {
+    let module = canonical.with_file_name(MODULE_USER_CONFIG_NAME);
+    match std::fs::metadata(&module) {
+        Ok(metadata) if metadata.is_file() => return module,
+        Ok(_) => crate::slog_warn!("config user {}: not a regular file", module.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && missing(&module) => {}
+        Err(error) => crate::slog_warn!("config user {}: {error}", module.display()),
+    }
+    fallback()
+}
+
+pub fn startup_module_user_config_path() -> Option<PathBuf> {
+    let (canonical, legacy) = user_config_paths();
+    Some(module_user_config_path(&canonical, || {
+        relocate_user_config(&canonical, legacy.as_deref(), |path| {
+            std::fs::remove_file(path)
+        })
+    }))
 }
 
 fn relocate_user_config(
@@ -311,6 +337,78 @@ mod tests {
     }
 
     // ---- path resolution (pure, no env mutation) ----
+
+    #[test]
+    fn module_user_config_path_is_selected_once_without_merging() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join(USER_CONFIG_NAME);
+        let module = dir.path().join(MODULE_USER_CONFIG_NAME);
+        let select = || module_user_config_path(&shared, || shared.clone());
+
+        std::fs::write(&shared, r#"{"format_on_edit":true}"#).unwrap();
+        let selected = select();
+        assert_eq!(selected, shared);
+        std::fs::write(&module, "{}").unwrap();
+        assert!(catalog_user_config(Some(&selected)).unwrap().format_on_edit);
+
+        let selected = select();
+        assert_eq!(selected, module);
+        assert!(!catalog_user_config(Some(&selected)).unwrap().format_on_edit);
+        std::fs::remove_file(&shared).unwrap();
+        assert_eq!(select(), module);
+
+        std::fs::remove_file(&module).unwrap();
+        std::fs::create_dir(&module).unwrap();
+        assert_eq!(select(), shared);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn module_user_config_path_accepts_a_symlink_to_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join(USER_CONFIG_NAME);
+        let module = dir.path().join(MODULE_USER_CONFIG_NAME);
+        let target = dir.path().join("target.jsonc");
+        std::os::unix::fs::symlink(&target, &module).unwrap();
+        let select = || module_user_config_path(&shared, || shared.clone());
+        assert_eq!(select(), shared);
+        std::fs::write(&target, "{}").unwrap();
+        assert_eq!(select(), module);
+    }
+
+    #[test]
+    fn module_user_config_path_is_ignored_by_standalone_startup() {
+        const CHILD: &str = "AFT_TEST_MODULE_USER_FILE_STANDALONE_CHILD";
+        if let Some(home) = std::env::var_os(CHILD) {
+            let folder = PathBuf::from(home).join("cortexkit");
+            assert_eq!(
+                startup_cortexkit_user_config_path(),
+                Some(folder.join(USER_CONFIG_NAME))
+            );
+            assert_eq!(
+                startup_module_user_config_path(),
+                Some(folder.join(MODULE_USER_CONFIG_NAME))
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("cortexkit");
+        std::fs::create_dir(&folder).unwrap();
+        for name in [USER_CONFIG_NAME, MODULE_USER_CONFIG_NAME] {
+            std::fs::write(folder.join(name), "{}").unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "subc_config::tests::module_user_config_path_is_ignored_by_standalone_startup",
+            ])
+            .env(CHILD, dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
 
     #[test]
     fn user_path_prefers_absolute_xdg_config_home() {

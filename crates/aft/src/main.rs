@@ -834,9 +834,9 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         // Nothing is known yet about settings approval, so leave the user's
         // settings file as it is until the service has said that it is off.
         aft_base::settings_approval::expect_service();
-        // Pass the user file path to Subconscious in the settings declaration.
-        // Only a daemon that does not advertise config.gate uses the legacy file read.
-        let user_config_path = aft::subc_config::startup_cortexkit_user_config_path();
+        // Keep the selected user file for the lifetime of the module, including
+        // local reads when a service cannot supply its settings.
+        let user_config_path = aft::subc_config::startup_module_user_config_path();
         // AFT_TEST_HOLD_ORT_SECTION holds an ORT section open during shutdown,
         // without loading ORT or relying on inference speed. Release builds
         // ignore the environment variable.
@@ -5467,7 +5467,8 @@ mod policy_environment_startup_tests {
         for (call, expected_count) in [
             ("aft::subc::AdoptedRegistration::adopt(", 1),
             ("cli::fix_config::run(", 1),
-            ("aft::subc_config::startup_cortexkit_user_config_path(", 2),
+            ("aft::subc_config::startup_cortexkit_user_config_path(", 1),
+            ("aft::subc_config::startup_module_user_config_path(", 1),
             ("AppContext::from_app(", 2),
             ("Config::default(", 2),
         ] {
