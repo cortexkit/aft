@@ -52,6 +52,7 @@ pub(super) fn spawn_detached_child(
     masks: Option<&crate::local_secret::scrub::Sessions>,
     session_id: &str,
     capture_pipeline_status: bool,
+    #[cfg(unix)] guard_empty_cd: bool,
     #[cfg(unix)] memory_gated: bool,
     #[cfg(windows)] suspend: bool,
     #[cfg(windows)] memory_capped: bool,
@@ -116,16 +117,22 @@ pub(super) fn spawn_detached_child(
             OsString::new()
         };
         let base_executable = PathBuf::from("/bin/sh");
+        let payload_command = payload
+            .command_text
+            .to_str()
+            .expect("prepared command is UTF-8");
+        let payload_command = if guard_empty_cd && !shell.is_powershell() {
+            crate::bash_permissions::empty_cd::guard(payload_command)
+        } else {
+            std::borrow::Cow::Borrowed(payload_command)
+        };
         // The wrapper text itself travels in the environment (set below), so
         // the command line stays short in process listings.
         let base_args = super::super::process::payload_wrapper_args(vec![
             shell_path.as_os_str().to_os_string(),
             OsString::from(super::super::process::shell_command_text(
                 shell,
-                payload
-                    .command_text
-                    .to_str()
-                    .expect("prepared command is UTF-8"),
+                &payload_command,
             )),
             OsString::from(crate::sandbox_spawn::CHILD_EXIT_FD.to_string()),
             pipeline_status_path,
@@ -534,12 +541,17 @@ fn detached_shell_command_for(
         }
     }
 
+    let command = if matches!(shell, WindowsShell::Posix(_)) {
+        crate::bash_permissions::empty_cd::guard(command)
+    } else {
+        std::borrow::Cow::Borrowed(command)
+    };
     let write = if matches!(shell, WindowsShell::Pwsh | WindowsShell::Powershell)
         && waiter_environment.is_none()
     {
-        shell.write_direct_wrapper(command, &paths.exit, &wrapper_path, false)
+        shell.write_direct_wrapper(&command, &paths.exit, &wrapper_path, false)
     } else {
-        shell.write_wrapper(command, &paths.exit, &wrapper_path)
+        shell.write_wrapper(&command, &paths.exit, &wrapper_path)
     };
     write.map_err(|e| format!("failed to write background bash wrapper script: {e}"))?;
     Ok((cmd, waiter_environment))

@@ -28,6 +28,7 @@ mod copied_links;
 mod copy_options;
 mod created_links;
 mod descriptor_aliases;
+pub(crate) mod empty_cd;
 mod executable_case;
 mod folder_options;
 mod function_scope;
