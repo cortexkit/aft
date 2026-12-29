@@ -216,6 +216,7 @@ impl BackupStore {
                 path: path.display().to_string(),
             })?;
 
+        let before = super::Capture::read(path)?;
         if let Some(guard) = &top.imported_guard {
             guard.check(path, self.portable_registry.as_deref())?;
         }
@@ -228,7 +229,7 @@ impl BackupStore {
         };
 
         let (entry, _) = self
-            .do_restore_locked(session, key, path)
+            .do_restore_locked(session, key, path, &before)
             .map_err(|error| match (&checkpoint, error) {
                 (Some(name), AftError::IoError { path, message }) => AftError::IoError {
                     path,

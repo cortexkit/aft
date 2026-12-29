@@ -10,8 +10,6 @@ use self::entry_meta::*;
 use crate::db::TrackedConnection;
 use crate::db::{DbGuard, DbMutex};
 use aft_base::call_places;
-use aft_base::held_entry::HeldEntry;
-use aft_base::settings_approval::{before_link, before_remove};
 use rusqlite::Connection;
 
 use crate::db::backups::BackupRow;
@@ -52,6 +50,11 @@ mod session_order;
 mod session_record;
 mod skipped_undo;
 mod stack_discovery;
+#[cfg(test)]
+mod undo_save_tests;
+mod undo_transaction;
+mod undo_versions;
+mod undo_write;
 
 use capture_reads::read_captured_content;
 #[cfg(any(test, feature = "test-support"))]
@@ -63,6 +66,8 @@ use post_state::{missing_undo_path_warning, PendingPostState, PostStateDurabilit
 use restore_files::*;
 #[cfg(test)]
 use tests::{rollback_cleanup_now, AFTER_BACKUP_NAMESPACE_ADMISSION, BEFORE_BACKUP_STACK_LEASE};
+use undo_transaction::{check_linked_contents, UndoTransaction};
+use undo_versions::Capture;
 
 pub use crate::config::{DEFAULT_MAX_BACKUP_FILE_SIZE, DEFAULT_MAX_UNDO_DEPTH};
 /// Most files one recursive delete may copy into the undo store.
@@ -1948,6 +1953,7 @@ impl BackupStore {
                 .ok_or_else(|| AftError::NoUndoHistory {
                     path: key.display().to_string(),
                 })?;
+            let existing_state = Capture::read(key)?;
             if let Some(guard) = &entry.imported_guard {
                 guard.check(key, self.portable_registry.as_deref())?;
             }
@@ -1956,9 +1962,10 @@ impl BackupStore {
                 capture_targets.push(key.clone());
             }
             match entry.kind {
-                BackupEntryKind::Directory => directory_targets.push((key.clone(), entry)),
+                BackupEntryKind::Directory => {
+                    directory_targets.push((key.clone(), entry, existing_state))
+                }
                 BackupEntryKind::Content | BackupEntryKind::Symlink => {
-                    let existing_state = capture_path_state(key)?;
                     let target = (key.clone(), entry, existing_state);
                     if target.1.kind == BackupEntryKind::Content {
                         content_targets.push(target);
@@ -1967,11 +1974,9 @@ impl BackupStore {
                     }
                 }
                 BackupEntryKind::HardLink => {
-                    let existing_state = capture_path_state(key)?;
                     link_targets.push((key.clone(), entry, existing_state));
                 }
                 BackupEntryKind::Tombstone => {
-                    let existing_state = capture_path_state(key)?;
                     tombstone_targets.push((key.clone(), entry, existing_state));
                 }
             }
@@ -1980,16 +1985,16 @@ impl BackupStore {
         // A recorded directory now occupied by a file or symlink is refused
         // before anything is preserved or written: undo will not replace it,
         // and must never create entries through a symlink.
-        for (key, _) in &directory_targets {
-            if let Ok(metadata) = std::fs::symlink_metadata(key) {
-                if !metadata.is_dir() {
-                    return Err(AftError::IoError {
+        for (key, _, before) in &directory_targets {
+            if before.version.is_some() && !matches!(before.state, undo_versions::State::Directory)
+            {
+                return Err(AftError::IoError {
                         path: key.display().to_string(),
                         message: "undo refused: this path is no longer a real directory (a file or symlink now stands in its place); nothing was restored".to_string(),
                     });
-                }
             }
         }
+        check_linked_contents(&content_targets)?;
 
         // Preserve content changed outside AFT before anything is
         // overwritten: one checkpoint covers every such path of the
@@ -2004,104 +2009,19 @@ impl BackupStore {
             Some(save_external(&capture_targets)?)
         };
 
-        let mut rollback = OperationRollback::default();
-        let operation_dirs: HashSet<PathBuf> = directory_targets
+        let mut undo = UndoTransaction::default();
+        directory_targets.sort_by_key(|(key, ..)| key.components().count());
+        for (key, entry, before) in directory_targets
             .iter()
-            .map(|(key, _)| key.clone())
-            .collect();
-
-        // Directories are created one at a time with `create_dir`, never
-        // through a path that could pass a symlink: each one's parent is either
-        // a directory this operation just created or verified, or lies above
-        // the restored tree.
-        directory_targets.sort_by_key(|(key, _)| key.components().count());
-        let mut modes_to_apply = Vec::new();
-        for (key, entry) in &directory_targets {
-            match std::fs::symlink_metadata(key) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => {
-                    return Err(rollback.abort(
-                        key,
-                        "undo refused: this path is no longer a real directory (a file or symlink now stands in its place)"
-                            .to_string(),
-                    ));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(parent) = key.parent() {
-                        if !parent.as_os_str().is_empty() && !operation_dirs.contains(parent) {
-                            if let Err(error) =
-                                create_folders_above(key, &mut rollback.created_dirs)
-                            {
-                                return Err(rollback.abort(parent, error.to_string()));
-                            }
-                        }
-                    }
-                    if let Err(error) =
-                        HeldEntry::of(key).and_then(|entry| entry.create_folder(None))
-                    {
-                        return Err(rollback.abort(key, error.to_string()));
-                    }
-                    rollback.created_dirs.push(key.clone());
-                    modes_to_apply.push((key.clone(), entry.mode));
-                }
-                Err(error) => return Err(rollback.abort(key, error.to_string())),
+            .chain(&content_targets)
+            .chain(&link_targets)
+            .chain(&symlink_targets)
+            .chain(&tombstone_targets)
+        {
+            if let Err(error) = undo.restore(key, entry, before) {
+                return Err(undo.abort(key, error, true));
             }
         }
-
-        let non_directory_keys = content_targets
-            .iter()
-            .map(|(key, ..)| key)
-            .chain(link_targets.iter().map(|(key, ..)| key))
-            .chain(symlink_targets.iter().map(|(key, ..)| key))
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in &non_directory_keys {
-            let Some(parent) = key.parent() else {
-                continue;
-            };
-            if parent.as_os_str().is_empty() || operation_dirs.contains(parent) {
-                continue;
-            }
-            if let Err(error) = create_folders_above(key, &mut rollback.created_dirs) {
-                return Err(rollback.abort(parent, error.to_string()));
-            }
-        }
-
-        for (key, entry, existing_state) in &content_targets {
-            rollback.attempt(key, existing_state, false);
-            if let Err(error) = restore_entry_to_path(key, entry) {
-                return Err(rollback.abort(key, error.to_string()));
-            }
-        }
-        for (key, entry, existing_state) in &link_targets {
-            // Replacing an existing file with a link must unlink it first on
-            // rollback too, or writing the old content back would write
-            // through the new link into the file it shares data with.
-            rollback.attempt(key, existing_state, true);
-            if let Err(error) = restore_entry_to_path(key, entry) {
-                return Err(rollback.abort(key, error.to_string()));
-            }
-        }
-        for (key, entry, existing_state) in &symlink_targets {
-            rollback.attempt(key, existing_state, false);
-            if let Err(error) = restore_entry_to_path(key, entry) {
-                return Err(rollback.abort(key, error.to_string()));
-            }
-        }
-        for (key, _, existing_state) in &tombstone_targets {
-            if let Err(error) = remove_tombstone_path(key) {
-                return Err(rollback.abort(key, error.to_string()));
-            }
-            rollback
-                .deleted_tombstones
-                .push((key.clone(), existing_state.clone()));
-        }
-        let tombstone_created_dirs = tombstone_targets
-            .iter()
-            .flat_map(|(_, entry, _)| entry.created_dirs.iter().cloned())
-            .collect::<Vec<_>>();
-        let _ = rollback_created_dirs(&tombstone_created_dirs);
-
         let mut warnings = self
             .skips(session)
             .into_iter()
@@ -2130,9 +2050,11 @@ impl BackupStore {
         // Everything is in place; a mode that cannot be applied leaves a
         // restored directory with default permissions, which is reported
         // instead of undoing the whole restore.
-        modes_to_apply.sort_by_key(|(key, _)| std::cmp::Reverse(key.components().count()));
-        for (key, mode) in &modes_to_apply {
-            if let Err(error) = set_file_mode(key, *mode) {
+        for (key, entry, _) in directory_targets.iter().rev() {
+            if let Err(error) = undo.set_directory_mode(key, entry.mode) {
+                if matches!(error, AftError::FileChangedSinceRead { .. }) {
+                    return Err(undo.abort(key, error, true));
+                }
                 warnings.push(format!(
                     "{}: restored, but its permissions could not be restored: {}",
                     key.display(),
@@ -2140,9 +2062,15 @@ impl BackupStore {
                 ));
             }
         }
+        drop(undo);
+        let tombstone_created_dirs = tombstone_targets
+            .iter()
+            .flat_map(|(_, entry, _)| entry.created_dirs.iter().cloned())
+            .collect::<Vec<_>>();
+        let _ = rollback_created_dirs(&tombstone_created_dirs);
 
         let mut committed = Vec::new();
-        for (key, entry) in directory_targets {
+        for (key, entry, _) in directory_targets {
             committed.push((key, entry));
         }
         for (key, entry, _) in content_targets.into_iter().chain(symlink_targets) {
@@ -3371,6 +3299,7 @@ impl BackupStore {
         session: &str,
         key: &Path,
         path: &Path,
+        before: &Capture,
     ) -> Result<(BackupEntry, Option<String>), AftError> {
         let generation = self.history_admission().require_generation()?;
         let registry = self.portable_registry.clone();
@@ -3403,23 +3332,18 @@ impl BackupStore {
             message: error.to_string(),
         })?;
 
-        match entry.kind {
-            BackupEntryKind::Content
-            | BackupEntryKind::Symlink
-            | BackupEntryKind::Directory
-            | BackupEntryKind::HardLink => {
-                restore_entry_to_path(path, &entry).map_err(|e| AftError::IoError {
-                    path: path.display().to_string(),
-                    message: e.to_string(),
-                })?;
+        let mut undo = UndoTransaction::default();
+        let restored = undo.restore(path, &entry, before).and_then(|()| {
+            if entry.kind == BackupEntryKind::Directory {
+                undo.set_directory_mode(path, entry.mode)?;
             }
-            BackupEntryKind::Tombstone => {
-                remove_tombstone_path(path).map_err(|e| AftError::IoError {
-                    path: path.display().to_string(),
-                    message: e.to_string(),
-                })?;
-                let _ = rollback_created_dirs(&entry.created_dirs);
-            }
+            Ok(())
+        });
+        if let Err(error) = restored {
+            return Err(undo.abort(path, error, false));
+        }
+        if entry.kind == BackupEntryKind::Tombstone {
+            let _ = rollback_created_dirs(&entry.created_dirs);
         }
 
         stack.remove(index);
@@ -5183,19 +5107,6 @@ pub fn new_op_id() -> String {
     format!("op-{}-{:08x}", current_timestamp() * 1000, rand)
 }
 
-#[derive(Debug, Clone)]
-enum RestorePathState {
-    Missing,
-    Regular {
-        content_bytes: Vec<u8>,
-        mode: Option<u32>,
-    },
-    Symlink {
-        target: PathBuf,
-    },
-    Directory,
-}
-
 // Snapshot and undo are also called without an AppContext. Check before any
 // content read, including the read that preserves an external edit during undo.
 fn refuse_storage_path(path: &Path) -> Result<(), AftError> {
@@ -5363,42 +5274,6 @@ fn file_mode(metadata: &std::fs::Metadata) -> Option<u32> {
     }
 }
 
-fn capture_path_state(path: &Path) -> Result<RestorePathState, AftError> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RestorePathState::Missing);
-        }
-        Err(error) => {
-            return Err(AftError::IoError {
-                path: path.display().to_string(),
-                message: error.to_string(),
-            });
-        }
-    };
-
-    refuse_storage_path_with_metadata(path, Some(&metadata))?;
-
-    if metadata.file_type().is_symlink() {
-        let target = std::fs::read_link(path).map_err(|error| AftError::IoError {
-            path: path.display().to_string(),
-            message: error.to_string(),
-        })?;
-        Ok(RestorePathState::Symlink { target })
-    } else if metadata.is_file() {
-        let content_bytes = call_places::read(path).map_err(|error| AftError::IoError {
-            path: path.display().to_string(),
-            message: error.to_string(),
-        })?;
-        Ok(RestorePathState::Regular {
-            content_bytes,
-            mode: file_mode(&metadata),
-        })
-    } else {
-        Ok(RestorePathState::Directory)
-    }
-}
-
 fn read_entry_disk_metadata(
     backup_path: &Path,
     backup_id: &str,
@@ -5415,55 +5290,6 @@ fn read_entry_disk_metadata(
         .iter()
         .find(|entry| entry.get("backup_id").and_then(|value| value.as_str()) == Some(backup_id))?;
     Some(restore_metadata_fields(entry))
-}
-
-/// What an operation restore has changed so far, so a failure can put every
-/// path back the way it was before the restore started.
-#[derive(Default)]
-struct OperationRollback {
-    /// Paths written, with their state before the write, and whether the path
-    /// must be unlinked before that state is put back (it may now be a hard
-    /// link, and writing through it would change the file it shares data with).
-    written: Vec<(PathBuf, RestorePathState, bool)>,
-    deleted_tombstones: Vec<(PathBuf, RestorePathState)>,
-    created_dirs: Vec<PathBuf>,
-}
-
-impl OperationRollback {
-    /// Record a path's prior state just before writing it, so a failed write
-    /// is rolled back along with everything before it.
-    fn attempt(&mut self, key: &Path, state: &RestorePathState, unlink_first: bool) {
-        self.written
-            .push((key.to_path_buf(), state.clone(), unlink_first));
-    }
-
-    /// Roll everything back and describe the failure at `path`.
-    fn abort(&self, path: &Path, message: String) -> AftError {
-        let mut ok = true;
-        for (written, state, unlink_first) in self.written.iter().rev() {
-            if *unlink_first {
-                ok &= remove_file_or_symlink_if_present(written).is_ok();
-            }
-            ok &= restore_path_state(written, state);
-        }
-        ok &= rollback_deleted_tombstones(&self.deleted_tombstones);
-        ok &= rollback_created_dirs(&self.created_dirs);
-        AftError::IoError {
-            path: path.display().to_string(),
-            message: format!(
-                "{}; restore_last_operation aborted; partial_rollback: {}; rollback_succeeded: {}",
-                message, !ok, ok
-            ),
-        }
-    }
-}
-
-fn rollback_deleted_tombstones(deleted: &[(PathBuf, RestorePathState)]) -> bool {
-    let mut ok = true;
-    for (path, state) in deleted.iter().rev() {
-        ok &= restore_path_state(path, state);
-    }
-    ok
 }
 
 fn dir_has_entries(path: &Path) -> bool {

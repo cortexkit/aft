@@ -194,6 +194,11 @@ enum SourceWriteTarget<'a> {
     /// Replace the file only if this check passes. It runs as the last thing
     /// before the new content takes effect.
     ReplaceIf(&'a dyn Fn() -> std::io::Result<()>),
+    RestoreIf {
+        entry: &'a aft_base::held_entry::HeldEntry,
+        create_only: bool,
+        check: &'a dyn Fn() -> std::io::Result<()>,
+    },
     CreateNew {
         moved_from: &'a Path,
     },
@@ -229,22 +234,33 @@ fn replace_or_rewrite(
     use std::fs;
     use std::io;
     let still_expected: &dyn Fn() -> io::Result<()> = match target {
-        SourceWriteTarget::ReplaceIf(still_expected) => still_expected,
+        SourceWriteTarget::ReplaceIf(still_expected)
+        | SourceWriteTarget::RestoreIf {
+            check: still_expected,
+            ..
+        } => still_expected,
         _ => &expects_nothing,
     };
     let moved_from = match target {
         SourceWriteTarget::CreateNew { moved_from } => Some(moved_from),
         _ => None,
     };
-    let create_only = moved_from.is_some();
+    let create_only = moved_from.is_some()
+        || matches!(
+            target,
+            SourceWriteTarget::RestoreIf {
+                create_only: true,
+                ..
+            }
+        );
     // The folder stays open from here on, and every step below works in it, so
     // the write lands in the place that was checked or fails. A link that the
     // check followed is written through, as an in-place write would, rather
     // than replaced with a regular file.
-    let destination = if create_only {
-        HeldEntry::of(path)?
-    } else {
-        HeldEntry::for_content(path)?
+    let destination = match target {
+        SourceWriteTarget::RestoreIf { entry, .. } => entry.clone(),
+        _ if create_only => HeldEntry::of(path)?,
+        _ => HeldEntry::for_content(path)?,
     };
     // Preserve the existing file's write-access checks even when its parent
     // directory would permit replacing a read-only file by rename.
