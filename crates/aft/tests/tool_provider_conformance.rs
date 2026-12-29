@@ -118,7 +118,9 @@ fn legacy_row_for_probe<'a>(
     arguments: &Value,
 ) -> &'a Value {
     let archived_name = if tool == "patch" { "apply_patch" } else { tool };
-    rows.iter().copied().find(|row| row["tool"] == archived_name && &row["arguments"] == arguments)
+    let archived_arguments = legacy_text::archived_regex_arguments(tool, arguments);
+    let expected = archived_arguments.as_ref().unwrap_or(arguments);
+    rows.iter().copied().find(|row| row["tool"] == archived_name && &row["arguments"] == expected)
         .unwrap_or_else(|| panic!("live {preset} catalog advertises {tool}, but no pre-flip legacy baseline matches arguments {arguments}"))
 }
 
@@ -421,12 +423,15 @@ fn result_probes() -> Vec<CallSpec> {
         ),
         ("edit".into(), json!({"path":".cortexkit"})),
         ("patch".into(), json!({"patchText":"not a patch"})),
-        ("grep".into(), json!({"pattern":"["})),
+        ("grep".into(), json!({"pattern":legacy_text::INVALID_REGEX})),
         (
             "glob".into(),
             json!({"pattern":"*", "path":".tool-result-missing-directory"}),
         ),
-        ("search".into(), json!({"pattern":"["})),
+        (
+            "search".into(),
+            json!({"pattern":legacy_text::INVALID_REGEX}),
+        ),
         ("outline".into(), json!({"target":".cortexkit/no-such.rs"})),
         (
             "zoom".into(),

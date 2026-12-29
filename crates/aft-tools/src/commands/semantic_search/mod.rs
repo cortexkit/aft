@@ -16327,15 +16327,15 @@ mod split_request_tests {
 
     /// An uncompilable pattern is refused with grep's `invalid_pattern` code and
     /// grep's error text, whether or not `query` is also given. Benchmark
-    /// harnesses send `pattern: "["` and rely on this code to detect that the
-    /// engine supports `pattern`.
+    /// harnesses send an invalid escape and rely on this code to detect that
+    /// the engine supports `pattern`.
     #[test]
     fn invalid_pattern_is_refused_with_the_invalid_pattern_code() {
         let (_dir, root) = project();
         let ctx = context(&root);
         for params in [
-            serde_json::json!({ "pattern": "[" }),
-            serde_json::json!({ "query": "how is config loaded", "pattern": "[" }),
+            serde_json::json!({ "pattern": r"\q" }),
+            serde_json::json!({ "query": "how is config loaded", "pattern": r"\q" }),
         ] {
             let response = search(&ctx, params);
             assert_eq!(response["success"], false, "{response}");

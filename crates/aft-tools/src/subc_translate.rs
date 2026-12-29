@@ -4813,10 +4813,10 @@ mod tests {
 
         // An invalid regex is not judged here: it reaches the engine, which
         // refuses it with grep's `invalid_pattern` code and text.
-        let invalid = translate(json!({"pattern": "["})).expect("forwarded");
+        let invalid = translate(json!({"pattern": r"\q"})).expect("forwarded");
         assert_eq!(
             invalid.args.get("pattern").and_then(Value::as_str),
-            Some("[")
+            Some(r"\q")
         );
 
         for args in [

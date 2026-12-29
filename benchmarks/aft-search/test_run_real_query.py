@@ -264,7 +264,7 @@ class SplitQueryRunnerTests(unittest.TestCase):
         for response, expected in (({"success": False, "code": "invalid_pattern"}, True), ({"success": True}, False)):
             client = Probe(response)
             self.assertEqual(probe_pattern_capability(client)["pattern_declared"], expected)
-            self.assertEqual(client.request["arguments"]["pattern"], "[")
+            self.assertEqual(client.request["arguments"]["pattern"], r"\q")
         with self.assertRaisesRegex(InputFault, "pattern_capability_probe_failed"):
             probe_pattern_capability(Probe({"success": False, "code": "unrelated"}))
 

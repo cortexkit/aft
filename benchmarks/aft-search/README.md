@@ -328,10 +328,10 @@ The unchanged binary runs **joined form**: `query + " " + pattern` when the
 pattern has non-whitespace content; otherwise it sends exactly `query`, with no
 trailing space. A split-capable binary sends `query` and `pattern` separately,
 including an empty pattern. Capability is probed on the actual binary with
-`pattern: "["`: `success: false, code: invalid_pattern` means supported,
-success means the legacy engine ignored the parameter, and any other error is a
-hard fault. The score records `pattern_probe`, `pattern_declared`, and each split
-row's `input_form`. Joined references are measurement of the old engine, never
+`pattern: "\\q"` (an invalid escape): `success: false, code: invalid_pattern`
+means supported, success means the legacy engine ignored the parameter, and any
+other error is a hard fault. The score records `pattern_probe`, `pattern_declared`,
+and each split row's `input_form`. Joined references are measurement of the old engine, never
 split measurements, so the split predicates (the joined-candidate refusal, the
 paired rule and the R1-R6 requirements below) do not judge a joined row. When
 the probe reports `ignored_pattern`, the engine cannot run split form at all:
