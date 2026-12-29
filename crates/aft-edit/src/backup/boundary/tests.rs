@@ -129,9 +129,12 @@ fn reboot_while_off_keeps_checkpoint_and_fences_old_steps_after_reenable() {
         .create(SESSION, "implicit", vec![], &f.backup)
         .unwrap();
     assert_eq!(implicit.file_count, 1);
+    let saved = f.checkpoints.file_paths(SESSION, "implicit").unwrap();
+    assert_eq!(saved.len(), 1);
+    // Windows can spell the temporary folder in several ways.
     assert_eq!(
-        f.checkpoints.file_paths(SESSION, "implicit").unwrap(),
-        vec![c]
+        fs::canonicalize(&saved[0]).unwrap(),
+        fs::canonicalize(&c).unwrap()
     );
 
     let id = f.edit(&a, "new sequence").unwrap();
