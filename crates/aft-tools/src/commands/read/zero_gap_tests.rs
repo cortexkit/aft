@@ -85,7 +85,7 @@ fn zero_gap_reads_mark_runs_beyond_the_sniff_and_across_buffers() {
     );
     let req = request(json!({"start_line":start,"limit":2}));
     let selected = handle_text_or_binary_read(&req, &path, bytes.len() as u64, false, &mut None);
-    assert_eq!(selected.data["binary"], true);
+    assert_eq!(selected.data["content"], format!("{expected}1640: a\0b\n"));
 }
 
 #[test]

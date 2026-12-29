@@ -50,20 +50,20 @@ pub(super) fn read_with_capture(
     };
     let mut window = Window::new(selection.first(), selection.last_requested());
     let mut raw = raw_text::LineSelector::for_request(req);
-    let mut gaps = Check::default();
+    let mut gaps = Check::new(&buffer[..filled]);
     let mut byte_size = 0;
     while filled > 0 {
         byte_size += filled;
         gaps.push(&buffer[..filled], |part| push(&mut window, part));
-        if gaps.saw_zeros()
+        if gaps.saw_gaps()
             || raw
                 .as_mut()
                 .is_some_and(|raw| raw.push(&buffer[..filled]).is_err())
         {
             raw = None;
         }
-        if let Some(size) =
-            file_size.filter(|_| gaps.pending_at_least(MAX_FILE_READ_BYTES as usize))
+        if let Some(size) = file_size
+            .filter(|_| !gaps.legacy_text() && gaps.pending_at_least(MAX_FILE_READ_BYTES as usize))
         {
             crate::run_tool_call::read_trace::note_file(size);
             return Ok(ranged_line::binary(req, size.max(byte_size as u64)));
@@ -99,7 +99,7 @@ pub(super) fn read_with_capture(
             }),
         ));
     }
-    if gaps.saw_zeros() {
+    if gaps.saw_gaps() {
         *captured_source = Some(CapturedRead::ZeroGaps);
     }
     window.end_of_file();

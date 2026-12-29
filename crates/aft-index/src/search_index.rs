@@ -2402,14 +2402,17 @@ impl SearchMatcher {
         let visit = |start, end| !matches!(visit(lines, start, end), MatchVisit::Stop);
         match self {
             SearchMatcher::Literal(literal) => {
-                if !literal.needle.contains(&0) {
-                    literal.for_each_line_match(content, stop, visit);
-                }
+                literal.for_each_text_match(
+                    content,
+                    crate::zero_gaps::match_gap_min(content),
+                    stop,
+                    visit,
+                );
             }
             SearchMatcher::Regex(regex) => {
                 regex.for_each_text_match(
                     content,
-                    memchr::memchr(0, content).is_some(),
+                    crate::zero_gaps::match_gap_min(content),
                     stop,
                     visit,
                 );
@@ -2701,7 +2704,7 @@ fn search_candidate_file_streamed(
     let size = large.reader.size_at_open();
     let mut state = CandidateScan::new(file, kept_text);
     let mut read = 0u64;
-    let mut gaps = crate::zero_gaps::Check::default();
+    let mut gaps = crate::zero_gaps::Check::new(&large.head);
     let scan = crate::large_read::scan_lines(
         crate::large_read::Site::GrepIndexed,
         &file.path,
@@ -2793,7 +2796,7 @@ fn search_candidate_file_streamed(
         Err(error) if crate::large_read::is_ceiling_error(&error) => {
             // Earlier complete lines participated, but the unread tail is not
             // byte-verified and is disclosed separately as a coverage gap.
-            if !gaps.saw_zeros() {
+            if gaps.legacy_text() || !gaps.saw_gaps() {
                 files_searched.fetch_add(1, Ordering::Relaxed);
                 return Ok(state.finish(files_with_matches));
             }

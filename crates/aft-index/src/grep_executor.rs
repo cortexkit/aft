@@ -3731,14 +3731,17 @@ fn fallback_search_file(
     };
     match pattern {
         CompiledPattern::Literal(literal) => {
-            if !literal.needle.contains(&0) {
-                literal.for_each_line_match(&content, stop, visit);
-            }
+            literal.for_each_text_match(
+                &content,
+                crate::zero_gaps::match_gap_min(&content),
+                stop,
+                visit,
+            );
         }
         CompiledPattern::Regex { compiled, .. } => {
             compiled.for_each_text_match(
                 &content,
-                memchr::memchr(0, &content).is_some(),
+                crate::zero_gaps::match_gap_min(&content),
                 stop,
                 visit,
             );
@@ -3932,7 +3935,7 @@ fn fallback_search_file_streamed(
     };
     let size = large.reader.size_at_open();
     let mut read = 0u64;
-    let mut gaps = crate::zero_gaps::Check::default();
+    let mut gaps = crate::zero_gaps::Check::new(&large.head);
     let mut held: Vec<HeldMatch> = Vec::new();
     let mut same_line = 0usize;
     let mut reported_line_end = 0usize;
@@ -5972,6 +5975,59 @@ mod streamed_fallback_tests {
     use super::*;
 
     const STEPS: [usize; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 13, 300];
+
+    #[test]
+    fn legacy_nul_compatibility_streamed() {
+        legacy_nul_streamed(false);
+    }
+
+    #[test]
+    fn legacy_nul_compatibility_streamed_with_a_later_gap() {
+        legacy_nul_streamed(true);
+    }
+
+    fn legacy_nul_streamed(with_gap: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("output.log");
+        let mut bytes = vec![b'x'; 1_995];
+        bytes.extend_from_slice(b"\nleft\0right\n");
+        if with_gap {
+            bytes.extend_from_slice(b"lost");
+            bytes.extend([0; 1_500]);
+            bytes.extend_from_slice(b"resume\n");
+        }
+        std::fs::write(&path, bytes).unwrap();
+        for needle in ["left.right", "left\0right"] {
+            let crate::pattern_compile::CompileResult::Ok(pattern) =
+                crate::pattern_compile::compile(needle, Default::default())
+            else {
+                panic!("pattern compiles");
+            };
+            assert!(fallback_line_matcher(&pattern).is_some());
+            let (rows, counts, _) =
+                crate::large_read::with_test_steps(4, 0, || scan(&path, &pattern, 100));
+            assert_eq!(counts, [1, 1, 1]);
+            assert_eq!((rows[0].line, rows[0].column), (2, 1));
+            assert_eq!(rows[0].line_text, "left\0right");
+            assert_eq!(rows[0].match_text, "left\0right");
+        }
+        if with_gap {
+            for (needle, count) in [("resume", 1), ("lost.*resume", 0)] {
+                let crate::pattern_compile::CompileResult::Ok(pattern) =
+                    crate::pattern_compile::compile(needle, Default::default())
+                else {
+                    panic!("pattern compiles");
+                };
+                let (rows, counts, _) =
+                    crate::large_read::with_test_steps(4, 0, || scan(&path, &pattern, 100));
+                assert_eq!(counts, [count, 1, count]);
+                if count == 1 {
+                    assert_eq!((rows[0].line, rows[0].column), (3, 1_505));
+                    assert_eq!(rows[0].line_text, "lost[1,500 zero bytes]resume");
+                }
+            }
+        }
+    }
 
     fn patterns() -> Vec<CompiledPattern> {
         let mut patterns = Vec::new();

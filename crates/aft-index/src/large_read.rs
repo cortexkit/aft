@@ -816,28 +816,36 @@ pub(crate) fn bounded_grep_line_text(line: &str) -> String {
 #[doc(hidden)]
 pub fn bounded_grep_line_text_bytes(line: &[u8]) -> String {
     use crate::search_index::GREP_MAX_LINE_CHARS;
-    use crate::zero_gaps::{marker, Check, Part};
+    use crate::zero_gaps::{has_gaps, marker, MIN_GAP};
+    use aft_base::pattern_compile::zero_gap_text_spans;
 
     const PREFIX_BYTES: usize = GREP_MAX_LINE_CHARS * 5 + 4;
-    if memchr::memchr(0, line).is_none() {
+    if !has_gaps(line) {
         let prefix = &line[..line.len().min(PREFIX_BYTES)];
         return bounded_grep_line_text(&String::from_utf8_lossy(prefix));
     }
     let mut prefix = Vec::new();
-    let mut gaps = Check::default();
-    let mut push = |part: Part<'_>| {
-        if prefix.len() >= PREFIX_BYTES {
-            return;
-        }
-        match part {
-            Part::Text(text) => {
-                prefix.extend_from_slice(&text[..text.len().min(PREFIX_BYTES - prefix.len())])
+    let mut end = 0;
+    for span in zero_gap_text_spans(line, MIN_GAP) {
+        let mut text = &line[span.clone()];
+        if span.start > end {
+            prefix.extend_from_slice(marker(span.start - end).as_bytes());
+            let continuation = text.iter().take_while(|&&byte| byte & 0xc0 == 0x80).count();
+            if (1..=3).contains(&continuation) {
+                prefix.extend_from_slice("�".as_bytes());
+                text = &text[continuation..];
             }
-            Part::Gap(len) => prefix.extend_from_slice(marker(len).as_bytes()),
         }
-    };
-    gaps.push(line, &mut push);
-    gaps.finish(push);
+        prefix
+            .extend_from_slice(&text[..text.len().min(PREFIX_BYTES.saturating_sub(prefix.len()))]);
+        end = span.end;
+        if prefix.len() >= PREFIX_BYTES {
+            break;
+        }
+    }
+    if prefix.len() < PREFIX_BYTES && end < line.len() {
+        prefix.extend_from_slice(marker(line.len() - end).as_bytes());
+    }
     bounded_grep_line_text(&String::from_utf8_lossy(&prefix))
 }
 
@@ -977,6 +985,31 @@ fn scan_region(
 ) -> bool {
     let region = lines.bytes;
     let base = lines.base;
+    aft_base::pattern_compile::zero_gap_text_spans(region, crate::zero_gaps::MIN_GAP).all(|span| {
+        scan_region_piece(
+            lines,
+            &region[span.clone()],
+            base + span.start,
+            last || span.end < region.len(),
+            matcher,
+            finder,
+            lowered,
+            visit,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_region_piece(
+    lines: &mut RegionLines<'_>,
+    region: &[u8],
+    base: usize,
+    last: bool,
+    matcher: &LineMatcher<'_>,
+    finder: Option<&memchr::memmem::Finder<'_>>,
+    lowered: &mut Vec<u8>,
+    visit: &mut impl FnMut(&mut RegionLines<'_>, usize, usize) -> MatchVisit,
+) -> bool {
     match (matcher, finder) {
         (
             LineMatcher::Literal {
@@ -985,9 +1018,6 @@ fn scan_region(
             },
             Some(finder),
         ) => {
-            if needle.contains(&0) {
-                return true;
-            }
             let haystack: &[u8] = if *case_insensitive_ascii {
                 lowered.clear();
                 lowered.extend(region.iter().map(u8::to_ascii_lowercase));
@@ -1014,24 +1044,6 @@ fn scan_region(
             }
         }
         (LineMatcher::Regex(regex), _) => {
-            if memchr::memchr(0, region).is_some() {
-                use crate::zero_gaps::{parts, Part};
-
-                return parts(region).all(|(at, part)| match part {
-                    Part::Text(text) => regex.find_iter(text).all(|matched| {
-                        (at + matched.start() == region.len() && !last)
-                            || !matches!(
-                                visit(
-                                    lines,
-                                    base + at + matched.start(),
-                                    base + at + matched.end()
-                                ),
-                                MatchVisit::Stop
-                            )
-                    }),
-                    Part::Gap(_) => true,
-                });
-            }
             for matched in regex.find_iter(region) {
                 if !last && matched.start() == region.len() {
                     continue;
