@@ -66,6 +66,20 @@ fn trace_data_follows_a_parameter_that_only_a_callback_has() {
 }
 
 #[test]
+fn trace_data_keeps_two_callbacks_with_the_same_parameter_apart() {
+    let declarations =
+        "function first_sink(first: number) {}\nfunction second_sink(second: number) {}\n";
+    for body in [
+        "run((x) => { first_sink(x); run((x) => second_sink(x)); });",
+        "run((x) => { run((x) => second_sink(x)); first_sink(x); });",
+        "run((x) => { first_sink(x); }); run((x) => { second_sink(x); });",
+    ] {
+        let ts = format!("{declarations}function entry() {{ {body} }}");
+        assert_eq!(sink_hops("lib.ts", &ts), ["first"], "{body}");
+    }
+}
+
+#[test]
 fn trace_data_keeps_an_outer_name_apart_from_a_later_callback_parameter() {
     let ts = "let x = 1;\nfunction captured_sink(captured: number) {}\nfunction other_sink(other: number) {}\nfunction entry() { run(() => captured_sink(x)); run((x) => other_sink(x)); }";
     assert_eq!(sink_hops("lib.ts", ts), ["captured"]);

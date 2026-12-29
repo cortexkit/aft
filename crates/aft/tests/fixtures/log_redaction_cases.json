@@ -272,6 +272,22 @@
       "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker login -p<REDACTED_SECRET>"
     },
     {
+      "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker --context prod login -u me -p 'plain value 123'",
+      "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker --context prod login -u me -p <REDACTED_SECRET>"
+    },
+    {
+      "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker --config=/tmp/c -D login -p 'plain value 123'",
+      "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker --config=/tmp/c -D login -p <REDACTED_SECRET>"
+    },
+    {
+      "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=gh -R me/project api -H 'Private-Token: opaque value' /user",
+      "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=gh -R me/project api -H 'Private-Token: <REDACTED_SECRET>' /user"
+    },
+    {
+      "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker --context prod run -p 8000:80 image",
+      "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=docker --context prod run -p 8000:80 image"
+    },
+    {
       "input": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=curl -H 'Content-Type: application/json' https://example.invalid",
       "expected": "bash spawned task=bgb_0123456789 pid=1 session=ses_abcDEF0123456789 root=/project cmd=curl -H 'Content-Type: application/json' https://example.invalid"
     },

@@ -22,5 +22,17 @@
     "pre_flip_source": "tool_provider_legacy_replies.json, a209fc15f4ac5866ad3afe5ea111d7ca44ae74e9, not_found",
     "before": "read: file not found: {PROJECT}/.cortexkit/no-such-file.txt",
     "after": "read: file not found: {PROJECT}/.cortexkit/no-such-file.txt. The nearest folder that exists is `{PROJECT}/.cortexkit`. If a different call or agent writes this file, wait for its result."
+  },
+  {
+    "tool": "move",
+    "arguments": {
+      "path": ".cortexkit",
+      "destination": "tool-result-moved"
+    },
+    "code": "invalid_request",
+    "approved_row": "Moving a folder says how to rename it (crates/aft-tools/src/commands/move_file.rs)",
+    "pre_flip_source": "tool_provider_legacy_replies.json, a209fc15f4ac5866ad3afe5ea111d7ca44ae74e9, invalid_request",
+    "before": "move_file: '{PROJECT}/.cortexkit' is a directory, not a file",
+    "after": "'{PROJECT}/.cortexkit' is a folder, and this tool moves single files only. Rename a folder with `mv` in the shell. AFT can't undo that."
   }
 ]

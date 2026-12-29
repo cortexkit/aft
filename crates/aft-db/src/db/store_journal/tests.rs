@@ -151,16 +151,7 @@ fn standalone_neither_repairs_nor_adds_journal_records() {
     provider(false);
     let db = reopen(&path);
     assert!(ledger::get(&db, &key("provider")).unwrap().is_none());
-    let file = fs::read_dir(dir.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .contains(".hour-")
-        })
-        .unwrap();
+    let file = dir.path().join(FILE_NAMES[0]);
     let journal = fs::read(&file).unwrap();
     launch(&db, &key("standalone"), || {});
     assert_eq!(sequence(&db).unwrap(), 0);
@@ -499,6 +490,17 @@ fn a_full_journal_drops_used_answers_before_withdrawn_permissions() {
     assert_eq!(kept[1].seq, 2_503);
 }
 
+/// Records `line` as if it were `at` now: the hour of a file without one in
+/// its name is that of its last write.
+fn append_call_then(dir: &Path, line: &Line, at: i64, limit: u64) {
+    files::append_call_at(dir, line, at, limit).unwrap();
+    let written = std::time::UNIX_EPOCH + std::time::Duration::from_millis(at as u64);
+    let file = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join(FILE_NAMES[0]));
+    file.unwrap().set_modified(written).unwrap();
+}
+
 #[cfg(windows)]
 #[test]
 fn rotation_keeps_recording_while_a_windows_reader_holds_the_file() {
@@ -509,23 +511,79 @@ fn rotation_keeps_recording_while_a_windows_reader_holds_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aft.db");
     let now = ledger::now_ms();
+    let hold = |path: &Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)
+            .unwrap()
+    };
     let expired = now - ledger::RETENTION_MS - files::HOUR_MS;
     let old = files::call_hour_path(dir.path(), expired.div_euclid(files::HOUR_MS));
-    let mut line = fixture_line(1, "first");
-    line.at = expired;
-    files::append_call_at(dir.path(), &line, expired, u64::MAX).unwrap();
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(&old)
-        .unwrap();
+    fs::write(&old, "").unwrap();
+    let last_hour = now - files::HOUR_MS;
+    append_call_then(dir.path(), &fixture_line(1, "first"), last_hour, u64::MAX);
+    let held = (hold(&old), hold(&dir.path().join(FILE_NAMES[0])));
     files::append_call_at(dir.path(), &fixture_line(2, "second"), now, u64::MAX).unwrap();
     assert!(old.exists());
     let db = reopen(&path);
     assert!(ledger::get(&db, &key("second")).unwrap().is_some());
-    drop(lock);
-    files::append_call_at(dir.path(), &fixture_line(3, "third"), now, u64::MAX).unwrap();
+    drop(held);
+    let next_hour = now + files::HOUR_MS;
+    files::append_call_at(dir.path(), &fixture_line(3, "third"), next_hour, u64::MAX).unwrap();
     assert!(!old.exists());
+    assert!(dir.path().join(FILE_NAMES[1]).exists());
+}
+
+#[test]
+fn an_older_version_finds_the_calls_of_the_last_two_busy_hours() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = ledger::now_ms();
+    for (seq, hours_ago) in [(1, 9), (2, 9), (3, 5), (4, 1), (5, 0), (6, 0)] {
+        let at = now - hours_ago * files::HOUR_MS;
+        append_call_then(dir.path(), &fixture_line(seq, "call"), at, u64::MAX);
+    }
+    // The names that AFT up to 0.77.4 reads after an undone update.
+    let seqs = |name: &str| -> Vec<i64> {
+        let text = fs::read_to_string(dir.path().join(name)).unwrap();
+        let lines = text.lines().filter(|line| !line.is_empty());
+        lines
+            .map(|line| serde_json::from_str::<Line>(line).unwrap().seq)
+            .collect()
+    };
+    assert_eq!(seqs("aft.db-journal-calls.previous"), [4]);
+    assert_eq!(seqs("aft.db-journal-calls"), [5, 6]);
+    let kept = files::read_at_start(dir.path());
+    assert_eq!(
+        kept.iter().map(|line| line.seq).collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6]
+    );
+}
+
+#[test]
+fn two_files_of_the_same_hour_are_both_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let hour = ledger::now_ms().div_euclid(files::HOUR_MS);
+    let write = |path: PathBuf, seq| {
+        let mut text = vec![b'\n'];
+        serde_json::to_writer(&mut text, &fixture_line(seq, "call")).unwrap();
+        fs::write(&path, text).unwrap();
+        let written = (hour - 3) * files::HOUR_MS;
+        let written = std::time::UNIX_EPOCH + std::time::Duration::from_millis(written as u64);
+        let file = fs::OpenOptions::new().append(true).open(path);
+        file.unwrap().set_modified(written).unwrap();
+    };
+    // An older version starts a new file by size, so both can end in one hour.
+    write(files::call_hour_path(dir.path(), hour - 3), 1);
+    write(dir.path().join(FILE_NAMES[1]), 2);
+    write(dir.path().join(FILE_NAMES[0]), 3);
+    let at = hour * files::HOUR_MS;
+    append_call_then(dir.path(), &fixture_line(4, "call"), at, u64::MAX);
+    let kept = files::read_at_start(dir.path());
+    assert_eq!(
+        kept.iter().map(|line| line.seq).collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
 }
 
 #[test]
@@ -545,7 +603,7 @@ fn restored_database_retains_calls_across_hours_and_expires_old_segments() {
         let at = hours_ago(hours);
         let mut line = fixture_line(seq, call);
         line.at = at;
-        files::append_call_at(dir.path(), &line, at, u64::MAX).unwrap();
+        append_call_then(dir.path(), &line, at, u64::MAX);
     }
     assert!(!files::call_hour_path(dir.path(), hours_ago(25).div_euclid(files::HOUR_MS)).exists());
     fs::copy(&backup, &path).unwrap();
@@ -568,9 +626,8 @@ fn call_journal_size_limit_evicts_oldest_segment_then_rolls_active_hour() {
     let first = fixture_line(1, "first");
     let bytes = |line| serde_json::to_vec(line).unwrap().len() as u64 + 1;
     let limit = bytes(&first) * 2;
-    let append = |line: &Line, hour| {
-        files::append_call_at(dir.path(), line, hour * files::HOUR_MS, limit).unwrap()
-    };
+    let append =
+        |line: &Line, hour| append_call_then(dir.path(), line, hour * files::HOUR_MS, limit);
     let kept = || {
         files::read_at_start(dir.path())
             .into_iter()

@@ -31,8 +31,8 @@ pub type StoreAdapterResult<T> = Result<T, CallGraphStoreError>;
 
 mod tracked_bindings;
 use tracked_bindings::{
-    declaration_scope, is_callback_parameter, is_function, local_definition, luau_declared_names,
-    parameter_names, TrackedBindings,
+    callback_with_parameter, declaration_scope, is_function, local_definition, luau_declared_names,
+    TrackedBindings,
 };
 
 pub use crate::list_surfaces::callgraph as callgraph_surface;
@@ -2121,13 +2121,13 @@ fn trace_data_inner(
     let definition = (current_depth == 0)
         .then(|| local_definition(body_node, source, tracking_name))
         .flatten();
-    let callback_parameter = current_depth == 0
-        && definition.is_none()
-        && is_callback_parameter(body_node, source, tracking_name);
+    let callback = (current_depth == 0 && definition.is_none())
+        .then(|| callback_with_parameter(body_node, source, tracking_name))
+        .flatten();
     let mut tracked =
         TrackedBindings::with_origin(tracking_name, tracking_approximate || stale, definition);
-    if callback_parameter {
-        tracked.follow_callback_parameter(tracking_name);
+    if let Some(callback) = callback {
+        tracked.follow_callback_parameter(callback, tracking_name);
     }
     walk_for_data_flow(
         store,
@@ -2300,7 +2300,7 @@ fn walk_for_data_flow(
                                 | crate::parser::LangId::Tsx
                         )))
             {
-                tracked.shadow_parameters(&parameter_names(node, source));
+                tracked.shadow_parameters(node, source);
                 parameters_shadowed = true;
             }
             walk_for_data_flow(
