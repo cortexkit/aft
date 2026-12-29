@@ -161,7 +161,7 @@ fn scope_end_stops_three_commands_in_one_grace_window() {
 
 #[test]
 fn personal_subagent_scope_end_leaves_the_main_chat_command_running() {
-    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
+    use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
     let registry = registry();
     let dir = tempfile::tempdir().unwrap();
     let stamp = |scope_ref, kind| {
@@ -177,7 +177,13 @@ fn personal_subagent_scope_end_leaves_the_main_chat_command_running() {
         .with_attributes(ScopeAttributes::new().with_personal(true))
     };
     let main = stamp("personal-main", ScopeKind::Head);
-    let child = stamp("personal-child", ScopeKind::Worker);
+    let child = stamp("personal-child", ScopeKind::Worker)
+        .with_parent(Some(ScopeParent::new(
+            main.owner.clone(),
+            &main.scope_ref,
+            main.scope_epoch,
+        )))
+        .with_parent_state(Some(ParentState::Linked));
     let spawn = |stamp, command| {
         let task = with_scope_spawn(Some(stamp), || {
             spawn_for_kill(&registry, dir.path(), command)

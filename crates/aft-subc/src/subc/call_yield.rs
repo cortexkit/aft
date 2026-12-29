@@ -140,10 +140,7 @@ pub(super) fn route_refusal(identity: &super::RouteIdentity) -> Option<NotYielda
     if !identity.trust.allows_bash_observation() {
         return Some(NotYieldable::NoNotices);
     }
-    let head = identity
-        .scope
-        .as_ref()
-        .is_some_and(|scope| scope.kind == subc_protocol::scope::ScopeKind::Head);
+    let head = identity.tool_scope_kind() == Some(subc_protocol::scope::ScopeKind::Head);
     if !head || identity.run_owner.is_some() || identity.run_scope.get().is_some() {
         return Some(NotYieldable::Scope);
     }

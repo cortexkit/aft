@@ -30,6 +30,15 @@ async fn bind_chat(
     let host = Principal::Reserved {
         module_id: "thalamus-harness".into(),
     };
+    let mut stamp = json!({
+        "kind":kind, "ref":session, "scope_epoch":1,
+        "owner":host, "owner_authorized":true, "project_id":"ignored-personal-project",
+        "attributes":{"personal":true},
+    });
+    if kind == "worker" {
+        stamp["parent"] = json!({"owner":host,"ref":"personal-test","scope_epoch":1});
+        stamp["parent_state"] = json!("linked");
+    }
     let mut body = serde_json::to_value(ModuleControlRequest::RouteBind {
         route_channel: channel,
         epoch: 1,
@@ -40,14 +49,7 @@ async fn bind_chat(
         principal: Some(host.clone()),
         consumer_capabilities: Some(vec!["asks_person/v1".into()]),
         admission_facts: Default::default(),
-        scope: Some(
-            serde_json::from_value(json!({
-                "kind":kind, "ref":session, "scope_epoch":1,
-                "owner": host, "owner_authorized":true, "project_id":"ignored-personal-project",
-                "attributes": {"personal": true},
-            }))
-            .unwrap(),
-        ),
+        scope: Some(serde_json::from_value(stamp).unwrap()),
         role_versions: Some(std::collections::BTreeMap::from([(
             "tool-provider".into(),
             "v1".into(),

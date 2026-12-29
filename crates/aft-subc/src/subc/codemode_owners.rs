@@ -300,7 +300,7 @@ pub(super) fn admit_frame(
                         && !identity
                             .scope
                             .as_ref()
-                            .is_some_and(|scope| scope.kind == ScopeKind::Worker))
+                            .is_some_and(aft_base::scope_policy::is_coding_worker))
                 {
                     return Some(Ok(codemode::EffectiveSavedPolicy::default()));
                 }

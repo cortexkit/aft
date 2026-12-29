@@ -1030,8 +1030,8 @@ fn worker_write_refused(
         .as_ref()
         .filter(|launch| launch.validate().is_ok())
         .and_then(|launch| launch.run.as_ref());
-    // A parented ephemeral is a worker unless it is the exact program admitted
-    // with a validated Head launch. Coding workers cannot write as a GitHub bot.
+    // Treat a parented run as a worker unless a validated launch admitted
+    // that exact run. Coding workers cannot write as a GitHub bot.
     [
         stamp,
         redeemed.lifecycle_scope.as_ref(),

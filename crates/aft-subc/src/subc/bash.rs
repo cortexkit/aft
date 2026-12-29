@@ -879,6 +879,7 @@ mod default_kill_tests {
             (ScopeKind::Worker, false, Some("worker"), true),
         ] {
             let route = chat_route(&root, "wait-chat", kind, personal);
+            assert_eq!(runner_head_route(&route), personal);
             let role = tool_provider::resolve_caller_role(
                 route.tool_preset(preset),
                 route.tool_scope_kind(),
@@ -1068,10 +1069,7 @@ fn runner_head_route(identity: &RouteIdentity) -> bool {
     identity.role == super::tool_provider::RouteRole::ToolProviderV1
         && matches!(identity.trust, BindTrust::FirstParty)
         && identity.run_owner.is_none()
-        && identity
-            .scope
-            .as_ref()
-            .is_some_and(|scope| scope.kind == subc_protocol::scope::ScopeKind::Head)
+        && identity.tool_scope_kind() == Some(subc_protocol::scope::ScopeKind::Head)
         && BACKGROUND_HANDBACK_CARRIERS.contains(&principal.as_str())
 }
 
