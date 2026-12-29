@@ -57,6 +57,7 @@ pub(super) fn spawn_detached_child(
     #[cfg(windows)] mxc_memory_limit: Option<u64>,
     scope: Option<&super::super::task_scope::ScopeLaunch>,
     #[cfg(unix)] identity_gate: LocalIdentityGate,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] door_path: Option<&std::ffi::OsStr>,
     #[cfg(windows)] local_secret_job: Option<&crate::local_secret::windows_job::WindowsJob>,
     #[cfg(windows)] local_proxy: Option<&super::super::secrets::SharedRuntime>,
 ) -> Result<Child, String> {
@@ -165,6 +166,10 @@ pub(super) fn spawn_detached_child(
                 None => child_command.env_remove(name),
             };
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(path) = door_path {
+            child_command.env("PATH", path);
+        }
         // After the plan's environment, which may clear everything set before.
         child_command.env(
             super::super::process::PAYLOAD_WRAPPER_ENV,
@@ -196,8 +201,6 @@ pub(super) fn spawn_detached_child(
                 error,
             )
         });
-        #[cfg(target_os = "linux")]
-        spawn_plan.finish_helper_launch();
         drop((payload, exit, failure));
         child
     }

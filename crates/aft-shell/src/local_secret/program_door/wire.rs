@@ -73,9 +73,27 @@ impl Request {
         initial: &Environment,
         current: &Environment,
     ) -> Self {
+        Self::from_comparison(
+            program,
+            arguments,
+            working_directory,
+            initial.keys(),
+            current,
+            |name, value| initial.get(name) == Some(value),
+        )
+    }
+
+    pub(super) fn from_comparison<'a>(
+        program: String,
+        arguments: Vec<OsString>,
+        working_directory: OsString,
+        initial_names: impl Iterator<Item = &'a OsString>,
+        current: &Environment,
+        same_value: impl Fn(&OsStr, &OsStr) -> bool,
+    ) -> Self {
         let mut environment = Vec::new();
         for (name, value) in current {
-            if initial.get(name) == Some(value) {
+            if same_value(name, value) {
                 continue;
             }
             let packed_name = Bytes(name.clone());
@@ -89,8 +107,7 @@ impl Request {
             });
         }
         environment.extend(
-            initial
-                .keys()
+            initial_names
                 .filter(|name| !current.contains_key(*name))
                 .map(|name| Change::Removed {
                     name: Bytes(name.clone()),

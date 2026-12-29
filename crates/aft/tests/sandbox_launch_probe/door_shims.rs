@@ -1,0 +1,271 @@
+use super::*;
+use aft::bash_background::{self, BashShell, HardKill};
+use aft::config::{Config, SandboxMode, SandboxProgramPolicy};
+use aft::context::AppContext;
+use aft::local_secret::program_door::{self as door, Decision, Reply, Stop};
+use aft::secret::call_context::SecretScopeGuard;
+use aft::secret::{CallScopes, EligibilityForm, SecretScope};
+use aft_engine::test_bridge::bash_remote::sandbox_spawn::install_sandbox_launcher_for_test;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::{Arc, Mutex};
+
+const SESSION: &str = "native-program-door-shims";
+
+struct Fixture {
+    ctx: AppContext,
+    project: PathBuf,
+    storage: PathBuf,
+    path: PathBuf,
+    _root: TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        // Keep the task artifacts and the test binary on the same filesystem
+        // when possible, so startup retention can use a link instead of a copy.
+        let binary = aft_binary();
+        let root = tempfile::tempdir_in(binary.parent().unwrap()).unwrap();
+        let project = root.path().join("project");
+        let storage = root.path().join("storage");
+        let path = project.join("bin");
+        fs::create_dir_all(&path).unwrap();
+        fs::create_dir_all(&storage).unwrap();
+        let ctx = AppContext::new(
+            Box::new(aft::parser::TreeSitterProvider::new()),
+            Config {
+                project_root: Some(project.clone()),
+                storage_dir: Some(storage.clone()),
+                ..Config::default()
+            },
+        );
+        ctx.update_config(|config| {
+            config.github.shim = true;
+            config.gh_shim.binary_path = Some(binary.clone());
+            config.git.co_author = "off".into();
+            config.bash.linux_scope = false;
+            config.sandbox.profile.head = SandboxMode::Standard;
+            config
+                .sandbox
+                .programs
+                .insert("added-cli".into(), SandboxProgramPolicy::Ask);
+        });
+        Self {
+            ctx,
+            project,
+            storage,
+            path,
+            _root: root,
+        }
+    }
+
+    fn executable(&self, name: &str, body: &str) {
+        let path = self.path.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn launch(&self, script: &str, decision: Option<Decision>) -> (String, Duration) {
+        let stamp = serde_json::from_value(serde_json::json!({
+            "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+            "ref": SESSION, "scope_epoch": 1, "kind": "head", "owner_authorized": true
+        }))
+        .unwrap();
+        let scope = SecretScope::from_stamp(&stamp);
+        let _scope = SecretScopeGuard::install(Some(Ok((
+            CallScopes {
+                authorization: scope.clone(),
+                lifetime: scope,
+            },
+            EligibilityForm::DirectHead,
+        ))));
+        let _launcher = install_sandbox_launcher_for_test(&self.project, aft_binary());
+        let now = Instant::now();
+        let result = door::with_decision_for_test(decision, || {
+            bash_background::spawn(
+                "shim-probe",
+                SESSION,
+                script,
+                BashShell::Bash,
+                "/bin/bash".into(),
+                Some(self.project.clone()),
+                Some([("PATH".into(), self.path.to_string_lossy().into_owned())].into()),
+                HardKill::After(Duration::from_secs(8)),
+                &self.ctx,
+                false,
+                false,
+                false,
+                false,
+                24,
+                80,
+                vec![],
+                false,
+                None,
+                None,
+            )
+        });
+        let elapsed = now.elapsed();
+        assert!(result.success, "{result:?}");
+        (result.data["task_id"].as_str().unwrap().into(), elapsed)
+    }
+
+    fn finish(&self, id: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = self
+                .ctx
+                .bash_background()
+                .status(id, SESSION, Some(&self.project), Some(&self.storage), 16384)
+                .unwrap();
+            if status.info.status.is_terminal() {
+                assert_eq!(status.exit_code, Some(0), "{}", status.output_preview);
+                return status.output_preview;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "task did not finish: {}",
+                status.output_preview
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn native_program_door_shims_dispatch_only_the_installed_names_and_calls() {
+    skip_if_landlock_absent!();
+    let fixture = Fixture::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let decision: Decision = {
+        let calls = calls.clone();
+        Arc::new(move |start, mut connection| {
+            let calls = calls.clone();
+            Box::pin(async move {
+                let target = start.target.unwrap();
+                assert_eq!(
+                    target.executable.file_name(),
+                    Some(std::ffi::OsStr::new(start.request.program()))
+                );
+                calls
+                    .lock()
+                    .unwrap()
+                    .push(start.request.program().to_owned());
+                if start.request.program() == "added-cli" {
+                    door::send_reply(
+                        &mut connection,
+                        &Reply::Refused {
+                            reason: Stop::Protocol,
+                        },
+                    )
+                    .await
+                } else {
+                    door::send_reply(&mut connection, &Reply::RunInside).await
+                }
+            })
+        })
+    };
+    for (name, body) in [
+        ("npm", "printf 'real npm %s\\n' \"$*\""),
+        ("cargo", "printf 'real cargo %s\\n' \"$*\""),
+        ("xcrun", "printf 'real xcrun %s\\n' \"$*\""),
+        ("added-cli", "printf 'real added %s\\n' \"$*\""),
+    ] {
+        fixture.executable(name, body);
+    }
+    let (id, _) = fixture.launch("command -v npm; npm publish; command -v vercel || :", None);
+    let out = fixture.finish(&id);
+    assert!(
+        out.contains(&fixture.path.join("npm").to_string_lossy().into_owned()),
+        "{out}"
+    );
+    assert!(!out.contains("startup-image/shims"), "{out}");
+    let run = |script: &str| {
+        let (id, _) = fixture.launch(script, Some(decision.clone()));
+        fixture.finish(&id)
+    };
+    let out = run("command -v npm; command -v xcrun; command -v vercel || :; \
+        npm install; cargo build; npm --prefix web publish; cargo +nightly publish; \
+        xcrun notarytool submit; added-cli --help; added-cli deploy; \
+        printf 'refused=%s\\n' \"$?\"; bin/added-cli absolute-bypass; \
+        PATH=bin added-cli path-bypass");
+    for text in [
+        "startup-image/shims/npm",
+        "startup-image/shims/xcrun",
+        "real npm install",
+        "real cargo build",
+        "real npm --prefix web publish",
+        "real cargo +nightly publish",
+        "real xcrun notarytool submit",
+        "real added --help",
+        "refused=126",
+        "real added absolute-bypass",
+        "real added path-bypass",
+    ] {
+        assert!(out.contains(text), "missing {text:?} in {out}");
+    }
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["npm", "cargo", "xcrun", "added-cli"]
+    );
+    fixture.executable("vercel", "exit 0");
+    assert!(run("command -v vercel").contains("startup-image/shims/vercel"));
+    fs::remove_file(fixture.path.join("vercel")).unwrap();
+    assert!(run("command -v vercel || printf absent").contains("absent"));
+}
+
+#[test]
+#[ignore = "launch timing is measured in isolation"]
+fn native_program_door_shims_warm_launch_cost() {
+    skip_if_landlock_absent!();
+    let fixture = Fixture::new();
+    assert!(
+        Path::new("/usr/bin/sudo").is_file(),
+        "measurement needs the trusted sudo shim"
+    );
+    let decision: Decision = Arc::new(|_, mut connection| {
+        Box::pin(async move { door::send_reply(&mut connection, &Reply::RunInside).await })
+    });
+    let go = |decision| {
+        let (id, elapsed) = fixture.launch("command -v gh >/dev/null", decision);
+        fixture.finish(&id);
+        elapsed
+    };
+    fn median(mut observations: Vec<Duration>) -> f64 {
+        observations.sort_unstable();
+        let mid = observations.len() / 2;
+        (observations[mid - 1].as_secs_f64() + observations[mid].as_secs_f64()) * 500.0
+    }
+    for count in [0, 20] {
+        for i in 0..count {
+            let name = format!("fixture-cli-{i:02}");
+            fixture.executable(&name, "exit 0");
+            fixture.ctx.update_config(|config| {
+                config
+                    .sandbox
+                    .programs
+                    .insert(name, SandboxProgramPolicy::Ask);
+            });
+        }
+        for _ in 0..5 {
+            go(None);
+            go(Some(decision.clone()));
+        }
+        let (plain, enabled): (Vec<_>, Vec<_>) = (0..100)
+            .map(|i| {
+                if i % 2 == 0 {
+                    (go(None), go(Some(decision.clone())))
+                } else {
+                    let enabled = go(Some(decision.clone()));
+                    (go(None), enabled)
+                }
+            })
+            .unzip();
+        let plain = median(plain);
+        let enabled = median(enabled);
+        let overhead = enabled - plain;
+        eprintln!("{count} installed names plus sudo, 100 warm launches per arm: baseline {plain:.3} ms, door {enabled:.3} ms, delta {overhead:.3} ms");
+        assert!(
+            overhead < 2.0,
+            "{count} installed programs: warm launch added {overhead:.3} ms"
+        );
+    }
+}
