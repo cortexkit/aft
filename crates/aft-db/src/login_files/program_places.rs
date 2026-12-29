@@ -9,7 +9,7 @@ fn paths(
     roots: &[PathBuf],
     getenv: &impl Fn(&str) -> Option<OsString>,
 ) -> Vec<PathBuf> {
-    let paths = match location.base {
+    let paths: Vec<_> = match location.base {
         LocationBase::Home => homes.iter().map(|home| home.join(location.path)).collect(),
         _ => roots
             .iter()
