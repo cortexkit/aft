@@ -55,8 +55,10 @@ pub(super) struct Question {
 }
 
 impl Question {
-    pub(super) fn body(&self, tool_corr: u64) -> Value {
-        json!({
+    /// `call_key` is what the caller sent with its `tool.call`: its client
+    /// doesn't tell it the corr, so two calls on one route differ only by this.
+    pub(super) fn body(&self, tool_corr: u64, call_key: Option<&str>) -> Value {
+        let mut body = json!({
             "method": BASH_ELICITATION_CREATE_METHOD,
             "params": {
                 "mode": "form",
@@ -77,7 +79,11 @@ impl Question {
                     "exception": self.exception,
                 }},
             },
-        })
+        });
+        if let Some(key) = call_key {
+            body["params"]["_meta"][META]["call_key"] = key.into();
+        }
+        body
     }
 }
 

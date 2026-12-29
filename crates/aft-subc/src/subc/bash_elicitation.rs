@@ -541,7 +541,7 @@ pub(super) async fn handle_bash_elicitation_reply(
                     pending.route,
                     corr,
                     pending.tool_flags,
-                    &question.body(pending.tool_corr),
+                    &question.body(pending.tool_corr, pending.call_key.as_deref()),
                 )?;
                 pending_bash_asks.insert(
                     ReverseCorrKey {

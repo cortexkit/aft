@@ -118,6 +118,10 @@ fn personal_trial_two_writes_from_one_step_can_ask_before_either_is_allowed() {
                 .await
                 .expect("the second question cannot wait for the first answer");
             assert_ne!(first_ask.1["in_reply_to"], second_ask.1["in_reply_to"]);
+            for ask in [&first_ask.1, &second_ask.1] {
+                let step = ask["in_reply_to"].as_u64().unwrap() - 480;
+                assert_eq!(ask["call_key"], format!("step-{step}"));
+            }
             assert!(!first.exists() && !second.exists());
             for (reverse, ask) in [second_ask, first_ask] {
                 allow(&mut stream, reverse).await;
@@ -194,6 +198,7 @@ fn personal_trial_routes_read_outside_read_and_guarded_write() {
             let (first, ordinary) = question(&mut stream).await;
             assert_eq!(ordinary["patterns"], json!(["inside.txt"]));
             assert_eq!(ordinary["in_reply_to"], 411);
+            assert_eq!(ordinary["call_key"], "personal-411");
             send(&mut stream, 412, "read", json!({"path":outside}), None).await;
             let (second, external) = question(&mut stream).await;
             assert_ne!(first, second);

@@ -1517,7 +1517,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                         route_id,
                         reverse_corr,
                         frame.header.flags,
-                        &question.body(frame.header.corr),
+                        &question.body(frame.header.corr, call_key.as_deref()),
                     )?,
                     Some(PersonalBashAsk {
                         command: plan.command.clone(),
@@ -2307,6 +2307,10 @@ pub(super) async fn handle_tool_call_with_capabilities(
             personal_permissions::file::Call {
                 route: route_id,
                 corr: frame.header.corr,
+                call_key: plain_run
+                    .ledger_key
+                    .as_ref()
+                    .map(|key| key.call_key.clone()),
                 request: request_meta,
                 identity,
                 executor: Arc::clone(executor),

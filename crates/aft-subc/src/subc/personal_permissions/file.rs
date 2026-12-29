@@ -8,6 +8,7 @@ use crate::subc::tool_dispatch::PlainToolRun;
 pub(in crate::subc) struct Call {
     pub route: RouteChannel,
     pub corr: u64,
+    pub call_key: Option<String>,
     pub request: RequestFrameMeta,
     pub identity: RouteIdentity,
     pub executor: Arc<Executor>,
@@ -56,7 +57,7 @@ impl Call {
             self.route,
             key.corr,
             self.request.flags,
-            &question.body(self.corr),
+            &question.body(self.corr, self.call_key.as_deref()),
         ) else {
             return false;
         };

@@ -89,9 +89,9 @@ fn personal_trial_permission_resources_match_host_shapes() {
         ),
     ] {
         assert_eq!(
-            file_question(root, path, diff).body(41)["params"]["_meta"][META],
+            file_question(root, path, diff).body(41, Some("call-1"))["params"]["_meta"][META],
             json!({
-                "version":1, "in_reply_to":41, "permission":permission, "patterns":[pattern],
+                "version":1, "in_reply_to":41, "call_key":"call-1", "permission":permission, "patterns":[pattern],
                 "always":["*"], "metadata":metadata, "exception":false,
             })
         );
@@ -101,7 +101,7 @@ fn personal_trial_permission_resources_match_host_shapes() {
         operation: AccessOperation::Read,
         kind: GrantKind::File,
     };
-    let body = outside_question(&grant).body(41);
+    let body = outside_question(&grant).body(41, None);
     assert_eq!(
         body["params"]["_meta"][META],
         json!({
@@ -185,7 +185,7 @@ fn personal_trial_bash_questions_keep_opencode_permission_resources() {
         let questions = bash_questions(&plan)
             .into_iter()
             .map(|question| {
-                let mut host = question.body(41)["params"]["_meta"][META].clone();
+                let mut host = question.body(41, None)["params"]["_meta"][META].clone();
                 let shape = host.as_object_mut().unwrap();
                 shape.remove("in_reply_to");
                 shape.remove("version");
