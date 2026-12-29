@@ -215,7 +215,12 @@ pub fn floor(root: &Path, path: &Path, write: bool) -> Option<Floor> {
         return None;
     }
     if let Some(folder) = ["run", "signing"].into_iter().find(|folder| same(folder)) {
-        return Some(Floor::Closed(folder));
+        // The service writes its own log and every module's error output into
+        // `run/logs`, beside its private files. An agent that looks for a fault
+        // may read these; the checks for names below still apply.
+        if write || folder != "run" || !is_service_log(root, path) {
+            return Some(Floor::Closed(folder));
+        }
     }
 
     let name = path.file_name()?.to_string_lossy();
@@ -249,6 +254,37 @@ pub fn floor(root: &Path, path: &Path, write: bool) -> Option<Floor> {
             .map(Floor::ReadOnly);
     }
     None
+}
+
+/// `run/logs` itself, or a text log directly in it: `<name>.log` or a rotated
+/// `<name>.log.<number>`.
+fn is_service_log(root: &Path, path: &Path) -> bool {
+    let mut inside = path.components().skip(root.components().count() + 1);
+    let is = |part: Option<Component<'_>>, name: &str| {
+        part.is_some_and(|part| {
+            part.as_os_str().eq_ignore_ascii_case(name)
+                && (cfg!(any(windows, target_os = "macos")) || part.as_os_str() == name)
+        })
+    };
+    if !is(inside.next(), "logs") {
+        return false;
+    }
+    match (inside.next(), inside.next()) {
+        (None, _) => true,
+        (Some(Component::Normal(name)), None) => {
+            let name = name.to_string_lossy();
+            let name = match name.rsplit_once('.') {
+                Some((log, number))
+                    if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    log
+                }
+                _ => name.as_ref(),
+            };
+            name.ends_with(".log")
+        }
+        _ => false,
+    }
 }
 
 /// Whether a basename matches the names AFT protects in its own data directory.
