@@ -41,6 +41,9 @@ pub mod secret_proxy;
 pub mod shell_env_provider;
 #[cfg(any(test, windows))]
 mod store_shell;
+#[cfg(any(test, windows))]
+#[path = "sandbox_spawn/windows_mxc/git_safe_directory.rs"]
+mod windows_git_safe_directory;
 pub mod windows_shell;
 
 #[cfg(feature = "test-support")]

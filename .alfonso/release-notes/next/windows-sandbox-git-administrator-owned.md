@@ -1,0 +1,1 @@
+- Git now works in the Windows sandbox for projects owned by the Administrators group when Git would already trust them outside the sandbox.
