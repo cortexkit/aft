@@ -60,12 +60,20 @@ fn mxc_profile_git_settings_name_every_file_that_git_reads_in_the_home_folder() 
     let work = base.join("work.gitconfig");
     fs::write(&work, "[user]\n\temail = work@example.invalid\n").unwrap();
     // Git opens an included file without settings, and doesn't list it.
-    fs::write(home.join("empty.gitconfig"), "").unwrap();
+    fs::write(home.join("empty.gitconfig"), "# nothing yet\n").unwrap();
+    for name in ["here.gitconfig", "elsewhere.gitconfig"] {
+        fs::write(home.join(name), "[user]\n\tname = t\n").unwrap();
+    }
     fs::write(
         home.join(".gitconfig"),
         format!(
-            "[include]\n\tpath = {}\n\tpath = empty.gitconfig\n[core]\n\texcludesFile = ~/my-ignore\n",
-            slashes(&work)
+            "[include]\n\tpath = {}\n\tpath = ~/empty.gitconfig\n\
+             [includeIf \"gitdir:{}/**\"]\n\tpath = here.gitconfig\n\
+             [includeIf \"gitdir:{}/**\"]\n\tpath = elsewhere.gitconfig\n\
+             [core]\n\texcludesFile = ~/my-ignore\n",
+            slashes(&work),
+            slashes(&root),
+            slashes(&base.join("other project")),
         ),
     )
     .unwrap();
@@ -76,6 +84,7 @@ fn mxc_profile_git_settings_name_every_file_that_git_reads_in_the_home_folder() 
         home.join(".gitconfig"),
         home.join("my-ignore"),
         home.join("empty.gitconfig"),
+        home.join("here.gitconfig"),
         home.join(".config/git/config"),
         home.join(".config/git/ignore"),
         home.join(".config/git/attributes"),
@@ -88,6 +97,11 @@ fn mxc_profile_git_settings_name_every_file_that_git_reads_in_the_home_folder() 
             files
         );
     }
+    let elsewhere = slashes(&home.join("elsewhere.gitconfig"));
+    assert!(
+        files.iter().all(|path| slashes(path) != elsewhere),
+        "its condition doesn't hold here"
+    );
     // Git's own password file lies beside its settings.
     assert!(files
         .iter()
@@ -97,6 +111,32 @@ fn mxc_profile_git_settings_name_every_file_that_git_reads_in_the_home_folder() 
 #[test]
 fn mxc_profile_git_settings_survive_a_git_that_answers_nothing() {
     assert!(settings_files(&|_| None).is_empty());
+}
+
+#[test]
+fn mxc_profile_git_settings_can_lie_in_a_file_of_the_persons_choice() {
+    let fixture = tempfile::tempdir().unwrap();
+    let home = plain(fixture.path());
+    let global = home.join("dotfiles/settings");
+    fs::create_dir(home.join("dotfiles")).unwrap();
+    fs::write(&global, "[core]\n\tattributesFile = ~/my-attributes\n").unwrap();
+    let files = settings_files(&|args| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&home)
+            .args(args)
+            .env("HOME", &home)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .output()
+            .ok()
+    });
+    for expected in [global.clone(), home.join("my-attributes")] {
+        let expected = slashes(&expected);
+        assert!(
+            files.iter().any(|path| slashes(path) == expected),
+            "{expected} is missing in {files:?}"
+        );
+    }
 }
 
 #[test]

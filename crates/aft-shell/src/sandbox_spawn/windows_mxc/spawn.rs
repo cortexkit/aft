@@ -170,9 +170,7 @@ fn launch(
     let capture_pipes = matches!(shell, WindowsShell::Posix(_));
     let bash_start_marker = capture_pipes.then(bash_start_marker).transpose()?;
     if capture_pipes {
-        environment.entry("HOME".into()).or_insert_with(|| {
-            crate::windows_path::normalize_windows_path(&profile.temp_dir).into_os_string()
-        });
+        set_bash_home(&mut environment, &profile.temp_dir);
     }
     let script = match shell {
         WindowsShell::Cmd => {
@@ -301,6 +299,20 @@ pub(super) fn prepare_temp_in(profile: &mut SandboxProfile, parent: &Path) -> io
         return Err(io::Error::other("invalid MXC scratch directory"));
     }
     Ok(())
+}
+
+/// Windows sets no `HOME`, and Git Bash looks there for `~/.gitconfig`, which
+/// has the name for commits. Take the same folder as Windows' own programs.
+fn set_bash_home(environment: &mut BTreeMap<OsString, OsString>, temp: &Path) {
+    if environment.contains_key(OsStr::new("HOME")) {
+        return;
+    }
+    let home = environment
+        .iter()
+        .find(|(name, value)| name.eq_ignore_ascii_case("USERPROFILE") && !value.is_empty())
+        .map(|(_, home)| home.clone())
+        .unwrap_or_else(|| crate::windows_path::normalize_windows_path(temp).into_os_string());
+    environment.insert("HOME".into(), home);
 }
 
 pub(super) fn environment(
@@ -573,4 +585,25 @@ fn windows_mxc_git_bash_marks_before_sourcing_the_script() {
         run(Some("/c/Windows/System32/OpenSSH")),
         format!("/c/Windows/System32/OpenSSH:{ordinary}")
     );
+}
+
+#[cfg(test)]
+#[test]
+fn mxc_git_bash_gets_the_persons_home_folder() {
+    let temp = Path::new(r"C:\task\temp");
+    let home = |set: &[(&str, &str)]| {
+        let mut environment = set
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect();
+        set_bash_home(&mut environment, temp);
+        environment[OsStr::new("HOME")].clone()
+    };
+    let person = r"C:\Users\Jörg Müller";
+    assert_eq!(home(&[("UserProfile", person)]), person);
+    assert_eq!(
+        home(&[("USERPROFILE", person), ("HOME", r"D:\home")]),
+        r"D:\home"
+    );
+    assert_eq!(home(&[]), temp.as_os_str());
 }

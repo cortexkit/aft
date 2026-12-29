@@ -816,6 +816,16 @@ fn windows_mxc_git_works_with_a_gitconfig_and_per_worktree_settings() {
         "Jörg Müller inner"
     );
 
+    // The same through Git Bash, which has its own idea of a home folder.
+    let bash =
+        std::env::var_os("AFT_TEST_WINDOWS_MXC_BASH").expect("pinned Git Bash from CI setup");
+    std::fs::write(project.join("second.txt"), "Apfel").unwrap();
+    let mut through_bash = fixture.daemon_with_shell(false, 0, &bash);
+    let command = "git add second.txt && git commit -qm bash && git log -1 --format='%an %s'";
+    let response = run_with_shell(&mut through_bash, command, false, "bash");
+    expect_response(&response, command, "Jörg Müller bash", 0);
+    drop(through_bash);
+
     // A folder without a repository needs the person's settings as well.
     expect(
         &mut aft,

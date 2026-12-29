@@ -22,11 +22,7 @@ pub(super) fn add(
         // here or the writable folder sits inside another checkout.
         profile.write_deny.extend(git_controls(&local_git));
         profile.write_deny.push(local_git.join(GIT_INFO));
-        if !root
-            .ancestors()
-            .skip(1)
-            .any(|parent| parent.join(GIT_ENTRY).exists())
-        {
+        if !in_repository(root) {
             return Ok(());
         }
     }
@@ -186,50 +182,82 @@ pub(super) fn add_settings(profile: &mut SandboxProfile, root: &Path) {
         .extend(files.into_iter().filter(|path| path.is_file()));
 }
 
+pub(super) fn in_repository(root: &Path) -> bool {
+    root.ancestors()
+        .any(|folder| folder.join(GIT_ENTRY).exists())
+}
+
 fn settings_files(git: &dyn Fn(&[&str]) -> Option<Output>) -> BTreeSet<PathBuf> {
     let text = |args: &[&str]| {
         git(args)
             .filter(|output| output.status.success())
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-            .unwrap_or_default()
     };
     let mut files = BTreeSet::new();
-    let mut home = None;
     // The usual places, also without a setting in them.
-    for path in text(&["var", "GIT_CONFIG_GLOBAL"]).lines() {
+    for path in text(&["var", "GIT_CONFIG_GLOBAL"])
+        .unwrap_or_default()
+        .lines()
+    {
         files.insert(PathBuf::from(path));
-        if let Some(folder) = path.strip_suffix("/.gitconfig") {
-            home = Some(PathBuf::from(folder));
-        }
         if let Some(folder) = path.strip_suffix("/git/config") {
-            files.extend(
-                ["ignore", "attributes"].map(|name| Path::new(folder).join("git").join(name)),
-            );
+            let folder = Path::new(folder).join("git");
+            files.extend(["ignore", "attributes"].map(|name| folder.join(name)));
         }
     }
-    let listing = text(&["config", "--includes", "--show-origin", "--null", "--list"]);
-    let mut fields = listing.split('\0');
+    // Every file with a setting that counts here.
+    let origins = text(&[
+        "config",
+        "--includes",
+        "--show-origin",
+        "--name-only",
+        "--null",
+        "--list",
+    ])
+    .unwrap_or_default();
+    files.extend(
+        origins
+            .split('\0')
+            .step_by(2)
+            .filter_map(|origin| origin.strip_prefix("file:"))
+            .map(PathBuf::from),
+    );
+    // The files that settings name. With `--path`, Git resolves `~` itself.
+    let named = text(&[
+        "config",
+        "--includes",
+        "--show-origin",
+        "--path",
+        "--null",
+        "--get-regexp",
+        r"^(include\.path|includeif\..*\.path|core\.(excludesfile|attributesfile))$",
+    ])
+    .unwrap_or_default();
+    let mut fields = named.split('\0');
     while let (Some(origin), Some(setting)) = (fields.next(), fields.next()) {
-        let origin = origin.strip_prefix("file:").map(Path::new);
-        files.extend(origin.map(Path::to_path_buf));
         let Some((key, value)) = setting.split_once('\n') else {
             continue;
         };
-        // The listing doesn't name an included file without settings, but Git
-        // opens it, too.
-        let includes =
-            key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path"));
-        if !includes && !["core.excludesfile", "core.attributesfile"].contains(&key) {
+        let mut path = PathBuf::from(value);
+        if key.starts_with("include") {
+            let folder = origin
+                .strip_prefix("file:")
+                .and_then(|origin| Path::new(origin).parent());
+            if let Some(folder) = folder {
+                path = folder.join(path);
+            }
+        }
+        // Git names a conditional include also where its condition doesn't hold.
+        // One that counts and has settings is an origin above. One without any
+        // may count or not, and tells a command nothing.
+        if key.starts_with("includeif.")
+            && !path.to_str().is_some_and(|path| {
+                text(&["config", "--file", path, "--list"]).is_some_and(|list| list.is_empty())
+            })
+        {
             continue;
         }
-        let path = match (value.strip_prefix("~/"), &home) {
-            (Some(rest), Some(home)) => home.join(rest),
-            _ => PathBuf::from(value),
-        };
-        files.extend(match origin.and_then(Path::parent) {
-            Some(folder) if includes => Some(folder.join(path)),
-            _ => Some(path),
-        });
+        files.insert(path);
     }
     let machine_wide = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
         .into_iter()
