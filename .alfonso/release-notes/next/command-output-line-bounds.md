@@ -1,0 +1,1 @@
+- Reading command output rejects oversized line numbers and limits instead of returning the wrong lines.

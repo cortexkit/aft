@@ -6,7 +6,7 @@ use crate::memory::MemoryEstimate;
 /// them. Adding one to the attributed total would count it twice. What waits
 /// in the detached drop queue has already left its root's row, so it is not
 /// one of these.
-const COUNTED_ON_ROOTS: [&str; 3] = [
+pub(crate) const COUNTED_ON_ROOTS: [&str; 3] = [
     "live_checkouts",
     "live_checkout_engines",
     "live_generations",

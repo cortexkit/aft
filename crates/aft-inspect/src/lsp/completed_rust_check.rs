@@ -46,13 +46,15 @@ const CHECK_BEGIN_TIMESTAMP_MARGIN: Duration = Duration::from_secs(2);
 // Worktree churn must not turn completed compiler checks into an unbounded disk cache.
 const MAX_RECORDS: usize = 64;
 const RECORD_SCAN_LIMIT: usize = 1024;
+// Schema 7 also tracks Rust modules loaded through path attributes, so
+// older facts cannot prove that a shared module has not changed.
 // Schema 6 records are written only for a check that settled after
 // rust-analyzer answered the status request AFT sends after the check's END.
 // Older AFT settled 300 ms after END alone and could save a check before its
 // last compiler publish arrived; nothing in such a record tells the two apart,
 // so older records are a cache miss and the next completed check replaces them.
 // Schema 5 added macro parameter fragment kinds to the cached source facts.
-const RECORD_SCHEMA: u32 = 6;
+const RECORD_SCHEMA: u32 = 7;
 
 fn canonical(path: &Path) -> Option<PathBuf> {
     look::canonicalize(path)
@@ -461,6 +463,7 @@ fn fingerprint_with_reason(
             for path in source_inputs.resolve(root, deadline, unresolved)? {
                 expired(deadline)?;
                 if !files.contains_key(&path)
+                    || source_inputs.needs_module_scan(&path)
                     || (!path.extension().is_some_and(|ext| ext == "rs")
                         && source_inputs.needs_parse(&path))
                 {
@@ -474,6 +477,7 @@ fn fingerprint_with_reason(
         report.last = path.clone();
         expired(deadline)?;
         if files.contains_key(&path)
+            && !source_inputs.needs_module_scan(&path)
             && (path.extension().is_some_and(|ext| ext == "rs")
                 || !source_inputs.needs_parse(&path))
         {
@@ -549,6 +553,15 @@ fn fingerprint_with_reason(
                 .filter(|_| old.is_some_and(|old| old.hash == current.hash))
                 .and_then(|previous| previous.source_facts.get(&path))
                 .cloned();
+            if source_inputs.needs_module_scan(&path) && cached.is_none() && source_bytes.is_none()
+            {
+                let bytes = read_bounded(&path, deadline)?;
+                if blake3::hash(&bytes).to_hex().as_str() != current.hash {
+                    return None;
+                }
+                source_bytes = Some(bytes);
+                hashed += 1;
+            }
             let (included, env_keys) =
                 source_inputs.add(root, &path, source_bytes, cached, deadline, unresolved)?;
             current.included = included;
@@ -3116,6 +3129,150 @@ mod tests {
         );
         assert!(valid(&cache).is_none());
     }
+    #[test]
+    #[cfg(unix)]
+    fn shared_rust_module_edit_refreshes_compiler_diagnostics() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("checkout");
+        write(
+            &root,
+            "Cargo.toml",
+            "[workspace]\nmembers=['member']\nresolver='2'\n",
+        );
+        write(
+            &root,
+            "member/Cargo.toml",
+            "[package]\nname='workspace-member'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            &root,
+            "member/src/lib.rs",
+            "#[path=\"../../shared.rs\"] pub mod shared;\npub const N: u32 = shared::VALUE;\n",
+        );
+        write(&root, "shared.rs", "pub const VALUE: u32 = 12;\n");
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        assert!(Command::new(&cargo)
+            .current_dir(&root)
+            .args(["generate-lockfile", "--offline"])
+            .status()
+            .unwrap()
+            .success());
+        let runtime = Runtime {
+            binary: crate::fake_lsp_test_helper::fake_server_binary(),
+            args: vec![],
+            env: HashMap::new(),
+            options: Some(serde_json::json!({"checkOnSave":false, "cargo":{"targetDir":true}})),
+            launch_env: None,
+            sandbox: None,
+            validation_gate: None,
+        };
+        let mut check =
+            CompletedRustCheck::new(&root, &root, &temp.path().join("storage"), runtime).unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(30);
+        let source = root.join("member/src/lib.rs");
+        let first = check.run_for_inspect(deadline(), || false).unwrap();
+        assert!(first.covers(&source));
+        assert!(first.diagnostics.is_empty());
+
+        write(&root, "shared.rs", "pub const VALUE: bool = true;\n");
+        let next = check.run_for_inspect(deadline(), || false).unwrap();
+        assert!(next.covers(&source));
+        assert_ne!(next.fingerprint.digest, first.fingerprint.digest);
+        assert!(next.diagnostics[&source]
+            .iter()
+            .any(|row| row.severity == DiagnosticSeverity::Error
+                && row.message.contains("mismatched types")));
+    }
+
+    #[test]
+    fn shared_rust_module_fingerprint_follows_children_and_includes() {
+        let (_temp, cache) = fixture();
+        let root = &cache.root;
+        write(
+            root,
+            "member/src/lib.rs",
+            "#[path = \"../../shared/custom.txt\"] mod shared;",
+        );
+        write(root, "shared/custom.txt", "mod inner { mod child; }");
+        write(
+            root,
+            "shared/inner/child.rs",
+            "pub const DATA: &str = include_str!(\"data.txt\");",
+        );
+        write(root, "shared/inner/data.txt", "before");
+        let before = capture_inputs(&cache).unwrap();
+        for path in [
+            "shared/custom.txt",
+            "shared/inner/child.rs",
+            "shared/inner/data.txt",
+        ] {
+            assert!(
+                before.files.contains_key(&root.join(path)),
+                "missing {path}"
+            );
+        }
+        write(root, "shared/inner/data.txt", "after");
+        let after = fingerprint(
+            root,
+            "v1".into(),
+            Some(&before),
+            Instant::now() + BUDGET,
+            None,
+        )
+        .unwrap();
+        assert_ne!(before.digest, after.digest);
+    }
+
+    #[test]
+    fn shared_rust_module_fingerprint_covers_conditional_inline_path_candidates() {
+        let (_temp, cache) = fixture();
+        let root = &cache.root;
+        write(root, "member/src/lib.rs", "mod outer;");
+        write(
+            root,
+            "member/src/outer.rs",
+            r##"
+            mod inline {
+                #[cfg_attr(unix, path = r#"../../../shared.rs"#)]
+                mod selected;
+            }
+        "##,
+        );
+        write(
+            root,
+            "member/src/outer/inline/selected.rs",
+            "pub const N: u32 = 0;",
+        );
+        write(root, "member/shared.rs", "pub const N: u32 = 1;");
+        write(root, "shared.rs", "pub const N: u32 = 2;");
+        fs::create_dir_all(root.join("member/src/inline")).unwrap();
+        let capture = capture_inputs(&cache).unwrap();
+        for path in [
+            "member/src/outer/inline/selected.rs",
+            "member/shared.rs",
+            "shared.rs",
+        ] {
+            assert!(
+                capture.files.contains_key(&root.join(path)),
+                "missing {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_rust_module_with_generated_path_stays_provisional() {
+        let (_temp, cache) = fixture();
+        write(
+            &cache.root,
+            "member/src/lib.rs",
+            r#"
+            macro_rules! shared { () => { #[path = "../../shared.rs"] mod shared; }; }
+            shared!();
+        "#,
+        );
+        assert!(unresolved_input(&cache).contains("includes a file whose path can't be resolved"));
+    }
+
     #[test]
     #[cfg(unix)]
     fn inspect_refuses_build_inputs_changed_before_their_discovery() {

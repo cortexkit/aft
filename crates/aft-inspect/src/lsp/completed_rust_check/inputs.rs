@@ -9,6 +9,9 @@ use std::time::Instant;
 use super::{canonical, expired};
 use serde::{Deserialize, Serialize};
 
+mod modules;
+use modules::Module;
+
 const INCLUDE_PROVISIONAL: &str = "cargo check completed, but {file} includes a file whose path can't be resolved; diagnostics are provisional";
 const ENV_PROVISIONAL: &str = "cargo check completed, but {file} reads an environment variable whose name can't be resolved; diagnostics are provisional";
 
@@ -195,6 +198,8 @@ struct FileFacts {
     env_keys: Vec<String>,
     #[serde(default)]
     scanned_names: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    modules: Vec<Module>,
 }
 
 #[derive(Clone, Debug)]
@@ -232,6 +237,9 @@ impl CachedFacts {
 pub(super) struct SourceInputs {
     pub(super) facts: BTreeMap<PathBuf, CachedFacts>,
     rust_sources: BTreeSet<PathBuf>,
+    module_sources: BTreeSet<PathBuf>,
+    module_includes: BTreeSet<PathBuf>,
+    scanned_modules: BTreeSet<PathBuf>,
     parsed: BTreeSet<PathBuf>,
     pending: BTreeMap<PathBuf, Option<Vec<u8>>>,
     searched_names: BTreeSet<String>,
@@ -265,6 +273,12 @@ impl SourceInputs {
     pub(super) fn needs_parse(&self, path: &Path) -> bool {
         path.extension().is_some_and(|extension| extension == "rs")
             || (!self.parsed.contains(path) && self.rust_sources.contains(path))
+            || self.needs_module_scan(path)
+    }
+
+    pub(super) fn needs_module_scan(&self, path: &Path) -> bool {
+        (self.module_sources.contains(path) || self.module_includes.contains(path))
+            && !self.scanned_modules.contains(path)
     }
 }
 
@@ -311,6 +325,23 @@ impl FileFacts {
         let mut calls = Vec::new();
         while let Some(node) = nodes.pop() {
             expired(deadline)?;
+            if node.kind() == "mod_item" {
+                match modules::declaration(node, bytes, deadline) {
+                    Some(Some(module)) => self.modules.push(module),
+                    Some(None) => {}
+                    None => {
+                        expired(deadline)?;
+                        return Self::refuse(path, false, unresolved);
+                    }
+                }
+            }
+            if node.kind() == "inner_attribute_item" {
+                let attr = tokens(node.named_child(0)?, bytes, deadline)?;
+                if modules::has_path_attribute(&attr, deadline) {
+                    expired(deadline)?;
+                    return Self::refuse(path, false, unresolved);
+                }
+            }
             if node.kind() == "macro_definition" {
                 let name = node
                     .child_by_field_name("name")?
@@ -391,7 +422,9 @@ impl FileFacts {
         for call in calls {
             expired(deadline)?;
             let text = call.utf8_text(bytes).ok()?;
-            let mut relevant = text.contains("include") || text.contains("env");
+            let mut relevant = text.contains("include")
+                || text.contains("env")
+                || modules::might_have_path_attribute(text);
             if !relevant {
                 for name in &self.scanned_names {
                     expired(deadline)?;
@@ -452,6 +485,20 @@ impl FileFacts {
         let mut index = 0;
         while index < tokens.len() {
             expired(deadline)?;
+            if tokens[index].text("#") {
+                let rest = &tokens[index + 1..];
+                let rest = if rest.first().is_some_and(|token| token.text("!")) {
+                    &rest[1..]
+                } else {
+                    rest
+                };
+                if let [Token::Group(attr), ..] = rest {
+                    if modules::has_path_attribute(attr, deadline) {
+                        expired(deadline)?;
+                        return Self::refuse(path, false, unresolved);
+                    }
+                }
+            }
             if tokens[index].text("macro_rules") {
                 if let Some(definition) = definition {
                     // A generated macro has its own bindings and expansion
@@ -540,6 +587,10 @@ impl SourceInputs {
         deadline: Instant,
         unresolved: &mut Option<UnresolvedInput>,
     ) -> Option<(Vec<PathBuf>, Vec<String>)> {
+        let module = self.module_sources.contains(path) || self.module_includes.contains(path);
+        if module {
+            self.scanned_modules.insert(path.into());
+        }
         if !path.extension().is_some_and(|extension| extension == "rs") {
             self.parsed.insert(path.into());
         }
@@ -548,7 +599,11 @@ impl SourceInputs {
         }
         if let Some(bytes) = bytes {
             let text = std::str::from_utf8(&bytes).ok()?;
-            if text.contains("include") || text.contains("env") {
+            if text.contains("include")
+                || text.contains("env")
+                || modules::might_have_path_attribute(text)
+                || (module && text.contains("mod"))
+            {
                 let mut facts = FileFacts::default();
                 let mut names = self.macro_names();
                 names.extend(self.searched_names.iter().cloned());
@@ -560,6 +615,10 @@ impl SourceInputs {
                     deadline,
                     unresolved,
                 );
+            }
+            if module {
+                self.facts
+                    .insert(path.into(), CachedFacts(Arc::new(FileFacts::default())));
             }
             self.pending.insert(path.into(), Some(bytes));
         }
@@ -593,6 +652,9 @@ impl SourceInputs {
             };
             if *rust {
                 self.rust_sources.insert(target.clone());
+                if self.module_sources.contains(path) || self.module_includes.contains(path) {
+                    self.module_includes.insert(target.clone());
+                }
             }
             included.push(target);
         }
@@ -614,7 +676,8 @@ impl SourceInputs {
             for path in files.keys() {
                 expired(deadline)?;
                 if (path.extension().is_some_and(|ext| ext == "rs")
-                    || self.rust_sources.contains(path))
+                    || self.rust_sources.contains(path)
+                    || self.module_sources.contains(path))
                     && self
                         .facts
                         .get(path)
@@ -675,7 +738,7 @@ impl SourceInputs {
         deadline: Instant,
         unresolved: &mut Option<UnresolvedInput>,
     ) -> Option<Vec<PathBuf>> {
-        let mut included = Vec::new();
+        let mut included = self.resolve_modules(root, deadline, unresolved)?;
         for definition in self.facts.values().flat_map(|facts| &facts.0.definitions) {
             expired(deadline)?;
             if definition.includes.is_empty() {
@@ -748,6 +811,11 @@ impl SourceInputs {
                         Some(target) => {
                             if *rust_source {
                                 self.rust_sources.insert(target.clone());
+                                if self.module_sources.contains(&invocation.path)
+                                    || self.module_includes.contains(&invocation.path)
+                                {
+                                    self.module_includes.insert(target.clone());
+                                }
                             }
                             included.push(target);
                         }
@@ -760,6 +828,80 @@ impl SourceInputs {
             }
         }
         Some(included)
+    }
+
+    fn resolve_modules(
+        &mut self,
+        root: &Path,
+        deadline: Instant,
+        unresolved: &mut Option<UnresolvedInput>,
+    ) -> Option<Vec<PathBuf>> {
+        let mut targets = BTreeSet::new();
+        for (source, facts) in &self.facts {
+            expired(deadline)?;
+            for module in &facts.0.modules {
+                expired(deadline)?;
+                if self.module_includes.contains(source)
+                    || (self.rust_sources.contains(source) && !matches!(module, Module::Default(_)))
+                {
+                    // An include! can place a declaration in a different
+                    // module from the one implied by the included file.
+                    return FileFacts::refuse(source, false, unresolved);
+                }
+                let mut visit = |candidate: &Path| {
+                    expired(deadline)?;
+                    if fs::symlink_metadata(candidate)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        return Some(false);
+                    }
+                    let Some(target) = include_path(
+                        root,
+                        source,
+                        candidate.to_str()?,
+                        deadline,
+                        &mut self.checked_components,
+                        &mut self.resolved_paths,
+                    ) else {
+                        expired(deadline)?;
+                        return FileFacts::refuse(source, false, unresolved);
+                    };
+                    targets.insert(target);
+                    Some(true)
+                };
+                match module {
+                    Module::Path { scope, path } => {
+                        let mut found = false;
+                        for candidate in modules::explicit_paths(source, scope, path) {
+                            found |= visit(&candidate)?;
+                        }
+                        if !found {
+                            return FileFacts::refuse(source, false, unresolved);
+                        }
+                    }
+                    Module::Conditional { default, paths } => {
+                        for path in paths {
+                            for candidate in
+                                modules::explicit_paths(source, default.parent()?, path)
+                            {
+                                visit(&candidate)?;
+                            }
+                        }
+                        for path in modules::default_paths(source, default) {
+                            visit(&path)?;
+                        }
+                    }
+                    Module::Default(relative) if self.module_sources.contains(source) => {
+                        for path in modules::default_paths(source, relative) {
+                            visit(&path)?;
+                        }
+                    }
+                    Module::Default(_) => {}
+                }
+            }
+        }
+        self.module_sources.extend(targets.iter().cloned());
+        Some(targets.into_iter().collect())
     }
 }
 

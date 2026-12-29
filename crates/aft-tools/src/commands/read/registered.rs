@@ -7,13 +7,11 @@
 
 use std::io::{self, Read};
 
-use serde_json::Value;
-
 use super::{
     append_clipped_line_notice, capture, handle_image_media, handle_pdf_media, has_requested_range,
-    inverted_range_error, is_binary, media_file_too_large_response, raw_text, sniff_media,
-    start_past_end_error, RawRequest, Response, SniffedMedia, DEFAULT_LIMIT, LINE_CONTEXT_BYTES,
-    MAX_BYTES, MAX_FILE_READ_BYTES, MAX_LINE_LENGTH, MEDIA_MAGIC_BYTES,
+    inverted_range_error, is_binary, media_file_too_large_response, raw_text, read_window,
+    sniff_media, start_past_end_error, RawRequest, ReadWindow, Response, SniffedMedia,
+    LINE_CONTEXT_BYTES, MAX_BYTES, MAX_FILE_READ_BYTES, MAX_LINE_LENGTH, MEDIA_MAGIC_BYTES,
 };
 
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -34,7 +32,10 @@ pub(super) fn read(req: &RawRequest, mut file: impl Read) -> io::Result<Response
         return read_media(req, media, file, buffer, filled);
     }
     let binary = is_binary(&buffer[..filled]);
-    let selection = LineSelection::of(req);
+    let selection = match read_window(req) {
+        Ok(selection) => selection,
+        Err(response) => return Ok(response),
+    };
     let mut window = Window::new(selection.first(), selection.last_requested());
     let mut raw = raw_text::LineSelector::for_request(req);
     let mut invalid_utf8 = false;
@@ -142,34 +143,15 @@ fn read_media(
     })
 }
 
-/// The lines a request asks for, before the file's length is known.
-struct LineSelection {
-    start_line: u32,
-    explicit_end_line: Option<u64>,
-    limit: u32,
-}
-
-impl LineSelection {
-    fn of(req: &RawRequest) -> Self {
-        let number = |field: &str| req.params.get(field).and_then(Value::as_u64);
-        Self {
-            start_line: number("start_line").map_or(1, |value| value.max(1) as u32),
-            explicit_end_line: number("end_line").filter(|value| *value > 0),
-            limit: number("limit")
-                .filter(|value| *value > 0)
-                .map_or(DEFAULT_LIMIT, |value| value as u32),
-        }
-    }
-
+impl ReadWindow {
     /// Lines before the selection.
     fn first(&self) -> usize {
-        self.start_line.saturating_sub(1) as usize
+        self.start.saturating_sub(1) as usize
     }
 
     fn last_requested(&self) -> usize {
-        self.explicit_end_line
-            .map(|value| value as u32)
-            .unwrap_or_else(|| self.start_line.saturating_add(self.limit).saturating_sub(1))
+        self.end
+            .unwrap_or_else(|| u64::from(self.start.saturating_add(self.limit - 1)))
             as usize
     }
 }
@@ -301,16 +283,11 @@ impl Window {
 }
 
 /// The reply for a text file that `window` has read to its end.
-fn render(
-    req: &RawRequest,
-    selection: &LineSelection,
-    window: &Window,
-    byte_size: usize,
-) -> Response {
+fn render(req: &RawRequest, selection: &ReadWindow, window: &Window, byte_size: usize) -> Response {
     let total = window.finished_lines;
     let total_lines = total as u32;
-    let start_line = selection.start_line;
-    if let Some(end_line) = selection.explicit_end_line {
+    let start_line = selection.start;
+    if let Some(end_line) = selection.end {
         if u64::from(start_line) > end_line {
             return inverted_range_error(&req.id, u64::from(start_line), end_line);
         }
@@ -393,6 +370,7 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn request(params: Value) -> RawRequest {
         // On the wire the parameters stand beside "command", so a request built
