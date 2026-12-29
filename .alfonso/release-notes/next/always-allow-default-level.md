@@ -1,0 +1,1 @@
+- "Always allow these programs" is no longer offered for a program that a main agent could change, when the settings name a level only for workers. AFT now counts the level that is in force.

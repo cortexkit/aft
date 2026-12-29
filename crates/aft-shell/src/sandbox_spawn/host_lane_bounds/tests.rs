@@ -126,6 +126,18 @@ fn checks_other_harnesses_and_forced_strict_with_off_roles() {
 }
 
 #[test]
+fn host_lane_counts_the_main_agents_level_that_nobody_wrote_down() {
+    let f = Fixture::new();
+    let broad = |profile| {
+        let configs = [tier(json!({"profile": profile}), json!({}))];
+        f.bounds(&configs).unwrap().broad
+    };
+    assert!(broad(json!({"worker": "strict"})));
+    assert!(!broad(json!({"worker": "strict", "head": "strict"})));
+    assert!(!broad(json!({"worker": "strict", "head": "off"})));
+}
+
+#[test]
 fn host_lane_project_strict_modes_keep_the_user_broad_write_bound() {
     let f = Fixture::new();
     let configs = [
