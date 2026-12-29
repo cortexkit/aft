@@ -545,7 +545,7 @@ fn client_alive(client: &UnixStream) -> bool {
         && status.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0
 }
 
-fn reply(client: &mut UnixStream, reply: Reply) -> io::Result<()> {
+pub(super) fn reply(client: &mut UnixStream, reply: Reply) -> io::Result<()> {
     let frame = super::wire::reply_frame(&reply).map_err(|_| io::ErrorKind::InvalidData)?;
     client.write_all(&frame)
 }

@@ -22,6 +22,10 @@ impl ApprovalWaits {
             ..Self::default()
         }
     }
+
+    pub fn holds_sudo_queue(&self) -> bool {
+        self.on_sudo_filed.is_some()
+    }
     pub fn observing_ssh_filings(on_ssh_filed: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
             on_ssh_filed: Some(Arc::new(on_ssh_filed)),

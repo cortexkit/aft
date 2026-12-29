@@ -77,7 +77,7 @@ pub(super) async fn adjudicate(
     else {
         return protocol(&mut connection).await;
     };
-    let open = inputs.level == SandboxMode::Off;
+    let open = target.level == SandboxMode::Off;
     let pwd_check = start.request.open_sudo();
     let outside = inputs.environment.outside(&start, false);
     let checked = {
@@ -85,7 +85,9 @@ pub(super) async fn adjudicate(
         let target = target.clone();
         tokio::task::spawn_blocking(move || {
             let request = &start.request;
-            let executable = trusted_sudo(&target.session_id).ok_or(Stop::Protocol)?;
+            let executable = trusted_sudo(&target.session_id)
+                .filter(|executable| executable == &target.executable)
+                .ok_or(Stop::Protocol)?;
             let identity = ProgramIdentity::inspect(&executable).map_err(|_| Stop::Protocol)?;
             let raw: Vec<_> = request.arguments().map(OsString::from).collect();
             let key = CallKey::checked(
@@ -136,10 +138,16 @@ pub(super) async fn adjudicate(
     if let Err(error) = sudo::validate_account(&command) {
         return refuse(&mut connection, error.render_for(Program::Sudo)).await;
     }
-    if matches!(next, Next::Password)
-        && !password_start_has_no_input(start.descriptors.stdin.as_fd())
-    {
-        return protocol(&mut connection).await;
+    if matches!(next, Next::Password) {
+        let Ok(input) = start.descriptors.stdin.as_fd().try_clone_to_owned() else {
+            return protocol(&mut connection).await;
+        };
+        if !tokio::task::spawn_blocking(move || password_start_has_no_input(input.as_fd()))
+            .await
+            .unwrap_or(false)
+        {
+            return protocol(&mut connection).await;
+        }
     }
     let Some(turn) = target.queue.enter().await else {
         return refuse(&mut connection, QUEUE_FULL.to_owned()).await;
@@ -163,7 +171,7 @@ pub(super) async fn adjudicate(
                 command: shown.clone(),
                 cwd: start.request.working_directory().to_owned(),
                 shell: inputs.shell.clone(),
-                level: inputs.level,
+                level: target.level,
                 background: inputs.background,
                 reason: inputs
                     .description
@@ -335,9 +343,15 @@ fn password_start_has_no_input(input: BorrowedFd<'_>) -> bool {
         revents: 0,
     };
     // SAFETY: poll points to one initialized descriptor, and the wait is zero.
-    meta.file_type().is_fifo()
-        && unsafe { libc::poll(&mut poll, 1, 0) } > 0
-        && poll.revents == libc::POLLHUP
+    if !meta.file_type().is_fifo()
+        || unsafe { libc::poll(&mut poll, 1, 0) } <= 0
+        || poll.revents & libc::POLLHUP == 0
+    {
+        return false;
+    }
+    let mut available: libc::c_int = 0;
+    // SAFETY: FIONREAD writes the byte count to one initialized integer.
+    unsafe { libc::ioctl(fd, libc::FIONREAD, &mut available) == 0 && available == 0 }
 }
 
 async fn ask_password(
@@ -360,7 +374,8 @@ async fn ask_password(
     let description = inputs
         .description
         .as_deref()
-        .map(|text| one_line(text, MAX_SUDO_TEXT_BYTES));
+        .map(|text| one_line(text, MAX_SUDO_TEXT_BYTES))
+        .filter(|text| !text.trim().is_empty());
     let purpose = description
         .clone()
         .unwrap_or_else(|| "No reason given.".into());
@@ -424,19 +439,11 @@ async fn run_password(
     notices: Vec<String>,
     open: bool,
     received_at: Instant,
-    mut connection: Connection,
+    connection: Connection,
 ) -> super::super::Result<()> {
     let cwd = start.request.working_directory().to_owned();
-    let directory = match check_directory("sudo", &cwd, start.descriptors.working_directory.as_fd())
-    {
-        Ok(directory) => directory,
-        Err(reason) => return send_reply(&mut connection, &Reply::Refused { reason }).await,
-    };
-    if trusted_sudo(&target.session_id).is_none() || !identity.matches_current() {
-        return refuse(&mut connection, "`sudo` changed after the person was asked, so it didn't start. Start it again to ask again.".into()).await;
-    }
     registry.set_local_secret_scrubbing(true);
-    let stream = connection.duplicate_door_stream()?;
+    let mut stream = connection.duplicate_door_stream()?;
     let handoff = sudo::Handoff {
         argv,
         approved,
@@ -449,16 +456,11 @@ async fn run_password(
         received_at,
         report: None,
     };
-    send_reply(
-        &mut connection,
-        &Reply::Started {
-            shown_call: Some(shown.clone()),
-            notices,
-        },
-    )
-    .await?;
-    let (mut connection, end) = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
+        use super::super::supervisor::reply;
+        let mut started = false;
         let mut failure = None;
+        let mut stop = Stop::Protocol;
         let result = registry.start_door_sudo(
             &task,
             &connection,
@@ -470,14 +472,22 @@ async fn run_password(
                 Visibility::OutsideSandbox
             },
             || {
-                if trusted_sudo(&target.session_id).is_none()
-                    || !identity.matches_current()
-                    || check_directory("sudo", &cwd, start.descriptors.working_directory.as_fd())
-                        .is_err()
-                {
+                if trusted_sudo(&target.session_id).is_none_or(|path| path != target.executable)
+                    || !identity.matches_current() {
+                    stop = Stop::Line { line: "`sudo` changed after the person was asked, so it didn't start. Start it again to ask again.".into() };
                     sudo::discard(handoff);
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
+                let directory = match check_directory("sudo", &cwd, start.descriptors.working_directory.as_fd()) {
+                    Ok(directory) => directory,
+                    Err(reason) => {
+                        stop = reason;
+                        sudo::discard(handoff);
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                };
+                reply(&mut stream, Reply::Started { shown_call: Some(shown.clone()), notices })?;
+                started = true;
                 sudo::start_at_door(
                     handoff,
                     sudo::StartIo {
@@ -494,6 +504,9 @@ async fn run_password(
                 })
             },
         );
+        // The socket stays with the start even if the command's shell exits
+        // before collecting its background job.
+        drop(connection);
         let end = match result {
             Ok((mut child, finish)) => {
                 let pid = child.id();
@@ -520,17 +533,17 @@ async fn run_password(
             }
             Err(_) => {
                 audit.settle("sudo", StartOutcome::ApprovedNotExecuted);
+                if !started {
+                    return reply(&mut stream, Reply::Refused { reason: stop });
+                }
                 End::Exit { code: 126 }
             }
         };
-        (
-            connection,
-            failure.map_or(end, |line| End::SudoRefused { line }),
-        )
+        reply(&mut stream, Reply::Ended { result: failure.map_or(end, |line| End::SudoRefused { line }) })
     })
     .await
-    .map_err(|_| Refusal::SecretNotDelivered)?;
-    send_reply(&mut connection, &Reply::Ended { result: end }).await
+    .map_err(|_| Refusal::SecretNotDelivered)?
+    .map_err(|_| Refusal::SecretNotDelivered)
 }
 
 fn wait_for_sudo(

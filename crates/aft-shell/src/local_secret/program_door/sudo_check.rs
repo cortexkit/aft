@@ -268,10 +268,13 @@ fn pam_tid_active(text: &str) -> bool {
             .unwrap_or_default()
             .split_whitespace();
         fields.next() == Some("auth")
-            && fields
-                .next()
-                .is_some_and(|control| control != "include" && control != "substack")
-            && fields.next() == Some("pam_tid.so")
+            && matches!(
+                fields.next(),
+                Some("required" | "requisite" | "sufficient" | "optional" | "binding")
+            )
+            && fields.next().is_some_and(|module| {
+                Path::new(module).file_name() == Some(OsStr::new("pam_tid.so"))
+            })
     })
 }
 

@@ -142,6 +142,7 @@ pub struct Start {
 #[derive(Clone)]
 pub struct LaunchTarget {
     pub executable: PathBuf,
+    pub(crate) level: SandboxMode,
     pub(crate) result_storage: Arc<PathBuf>,
     pub task_id: Arc<str>,
     pub session_id: Arc<str>,
@@ -223,6 +224,7 @@ async fn receive(
         }
         Some(LaunchTarget {
             executable: executable.clone(),
+            level: eligibility.level,
             result_storage: launch.result_storage.clone(),
             task_id: launch.task_id.clone(),
             session_id: launch.session_id.clone(),

@@ -1,39 +1,16 @@
 use super::*;
 use aft::config::SandboxEscape;
-use aft::local_secret::approval::{ApprovalFuture, Consent};
 use aft::local_secret::program_door::decision::{Card, CardAnswer, NegativeAnswer};
 use aft::local_secret::program_door::queue;
 use aft::local_secret::sudo_approval::test_support::{self, FakeSudo};
-use aft::local_secret::{cards, sealed_text::SealedText};
-use aft_net::secret::vault::SecretUseTransport;
-use serde_json::Value;
 
 const RECORDED: &str = include_str!("../../../aft-shell/tests/fixtures/sudo-listings/macos-26.txt");
 
-struct NoPasswordCard;
-
-impl Consent for NoPasswordCard {
-    fn request<'a>(&'a self, _: Value, _: Option<&'a SealedText>) -> ApprovalFuture<'a, String> {
-        panic!("a no-password invocation must not request a password card")
-    }
-    fn read<'a>(&'a self, _: &'a str, _: bool) -> ApprovalFuture<'a, Value> {
-        panic!("no password card was filed")
-    }
-    fn withdraw<'a>(
-        &'a self,
-        _: &'a cards::PendingCard,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = cards::Withdrawal> + Send + 'a>> {
-        panic!("no password card was filed")
-    }
-}
-
-impl SecretUseTransport for NoPasswordCard {
-    fn secret_use(&self, _: Value) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
-        panic!("a no-password invocation must not call the vault")
-    }
-}
-
-fn install_stand_in(f: &Fixture, session: &str, plain_proof: bool) -> impl Drop {
+fn install_stand_in(
+    f: &Fixture,
+    session: &str,
+    plain_proof: bool,
+) -> (tokio::sync::watch::Sender<bool>, test_support::Installed) {
     let exact = RECORDED
         .split_once("### case no_password\n")
         .unwrap()
@@ -81,18 +58,8 @@ fn install_stand_in(f: &Fixture, session: &str, plain_proof: bool) -> impl Drop 
             shell_path(&f.project.join("starts"))
         ),
     );
-    let (keep, lost) = tokio::sync::watch::channel(false);
-    let installed = test_support::install(
-        session,
-        FakeSudo {
-            executable: f.path.join("sudo-stand-in"),
-            trusted: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            consent: Arc::new(NoPasswordCard),
-            vault: Arc::new(NoPasswordCard),
-            lost,
-        },
-    );
-    (keep, installed)
+    let (fake, keep) = FakeSudo::without_approval_sources(f.path.join("sudo-stand-in"));
+    (keep, test_support::install(session, fake))
 }
 
 fn decision(f: &Fixture, level: SandboxMode, ask: queue::Ask) -> Decision {
@@ -296,6 +263,11 @@ fn native_program_door_sudo_password_starts_directly_with_empty_input_and_keeps_
     use std::sync::atomic::{AtomicUsize, Ordering};
     const PASSWORD: &str = "invented-sudo-door-test-password";
     static REQUESTED: AtomicUsize = AtomicUsize::new(0);
+    type HeldAnswer = (
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
+    static HELD_ANSWER: Mutex<Option<HeldAnswer>> = Mutex::new(None);
     fn now_ms() -> i64 {
         vault::now_ms().min(i64::MAX as u64) as i64
     }
@@ -313,6 +285,11 @@ fn native_program_door_sudo_password_starts_directly_with_empty_input_and_keeps_
                     ["/usr/bin/sudo", "-S", "-k", "--"]
                 );
                 REQUESTED.fetch_add(1, Ordering::Relaxed);
+                if display.command.ends_with("vanished") {
+                    let (filed, yes) = HELD_ANSWER.lock().unwrap().take().unwrap();
+                    filed.send(()).unwrap();
+                    yes.await.unwrap();
+                }
                 Ok(Approved::new(
                     vault::Material::new(PASSWORD.as_bytes().to_vec()),
                     Some(now_ms() + 60_000),
@@ -351,17 +328,8 @@ fn native_program_door_sudo_password_starts_directly_with_empty_input_and_keeps_
             shell_path(&f.project.join("starts"))
         ),
     );
-    let (_keep, lost) = tokio::sync::watch::channel(false);
-    let _installed = test_support::install(
-        session,
-        FakeSudo {
-            executable: f.path.join("sudo-password"),
-            trusted: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            consent: Arc::new(NoPasswordCard),
-            vault: Arc::new(NoPasswordCard),
-            lost,
-        },
-    );
+    let (fake, _keep) = FakeSudo::without_approval_sources(f.path.join("sudo-password"));
+    let _installed = test_support::install(session, fake);
     let db = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&f.storage.join("password-card.db")).unwrap(),
     ));
@@ -380,7 +348,7 @@ fn native_program_door_sudo_password_starts_directly_with_empty_input_and_keeps_
         sudo /bin/echo background </dev/null & wait $!; echo background:$?
         printf never | sudo /bin/echo piped; echo piped:$?
     "#,
-        handler,
+        handler.clone(),
     );
     for text in ["foreground:43", "background:43", "piped:126"] {
         assert!(output.contains(text), "{output}");
@@ -389,6 +357,42 @@ fn native_program_door_sudo_password_starts_directly_with_empty_input_and_keeps_
     assert_eq!(output.matches("child stdout").count(), 2, "{output}");
     assert_eq!(output.matches("child stderr").count(), 2, "{output}");
     assert!(!output.contains(PASSWORD));
+    assert_eq!(
+        fs::read_to_string(f.project.join("starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+
+    let (filed, waiting) = std::sync::mpsc::channel();
+    let (yes, held) = tokio::sync::oneshot::channel();
+    *HELD_ANSWER.lock().unwrap() = Some((filed, held));
+    let pid_path = f.project.join("waiting-shim-pid");
+    let task = f.spawn_for_session(
+        session,
+        &format!(
+            "sudo /bin/echo vanished </dev/null & shim=$!; echo $shim > {}; wait $shim; true",
+            shell_path(&pid_path),
+        ),
+        Some(handler),
+        Default::default(),
+    );
+    assert!(task.success, "{task:?}");
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let pid: libc::pid_t = fs::read_to_string(pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    // This is the shim launched and still waited on by the test shell.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    f.finish_for_session(task.data["task_id"].as_str().unwrap(), session);
+    assert!(
+        yes.send(()).is_err(),
+        "the ended start was still waiting for a yes"
+    );
     assert_eq!(
         fs::read_to_string(f.project.join("starts"))
             .unwrap()

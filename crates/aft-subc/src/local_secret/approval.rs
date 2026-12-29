@@ -59,6 +59,7 @@ struct HeldCard {
     pending: PendingCard,
     /// Set if the card shows the vault's statement.
     vault: Option<VaultCard>,
+    sudo_queue: Option<aft_net::local_secret::approval_wait::ApprovalWaits>,
 }
 
 /// What a card with the vault's statement needs beyond AFT's own cards. It stays
@@ -123,7 +124,19 @@ impl Drop for PendingCleanup {
         // Cancellation must retract an approved but undelivered operation too.
         // If the runtime has ended, startup recovery still owns the durable row.
         spawn_detached(&*self.consent, async move {
-            if card.withdraw(&*consent).await == Withdrawal::Replied {
+            let settled = loop {
+                if card.withdraw(&*consent).await == Withdrawal::Replied {
+                    break true;
+                }
+                if card.sudo_queue.is_none() {
+                    break false;
+                }
+                if now_ms() >= card.expires_at_ms {
+                    break true;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            };
+            if settled {
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = db
                         .lock()
@@ -884,6 +897,12 @@ impl Broker {
                     card: Some(HeldCard {
                         pending: pending.clone(),
                         vault,
+                        // The vault reuses its signed request; withdrawing that
+                        // card would block the same call. Keep the queue only
+                        // for ordinary cards that AFT really withdraws.
+                        sudo_queue: approval_waits.filter(|waits| {
+                            recorded && program == Program::Sudo && waits.holds_sudo_queue()
+                        }),
                     }),
                     consent,
                     db: db.clone(),
@@ -920,7 +939,7 @@ impl Broker {
             cleanup: mut cancellation,
             waiting,
         } = receive.await.map_err(|_| unavailable())??;
-        let held = cancellation.card.clone().ok_or_else(unavailable)?;
+        let mut held = cancellation.card.clone().ok_or_else(unavailable)?;
         let pending = open.pending().clone();
         let id = pending.elicitation_id.clone();
         let result = self
@@ -937,6 +956,16 @@ impl Broker {
         let choice = match result {
             Ok(choice) => choice,
             Err(error) => {
+                if held.sudo_queue.is_some()
+                    && !matches!(
+                        error,
+                        Refusal::SecretDeclined { .. } | Refusal::SecretApprovalExpired { .. }
+                    )
+                {
+                    // Dropping the owner starts withdrawal without releasing
+                    // the next card while the previous one can still be open.
+                    return Err(error);
+                }
                 cancellation.card.take();
                 if held.vault.is_some() {
                     held.withdraw(&*self.consent).await;
@@ -1022,6 +1051,7 @@ impl Broker {
                 .map_err(stored)?;
         }
         cancellation.card.take();
+        held.sudo_queue = None;
         Ok((value, held, log))
     }
 
@@ -2931,6 +2961,7 @@ mod tests {
                     Probe(dropped.clone()),
                     Program::Sudo,
                     Some(HeldCard {
+                        sudo_queue: None,
                         pending: card,
                         vault: None,
                     }),
