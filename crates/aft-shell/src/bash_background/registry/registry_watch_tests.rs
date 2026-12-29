@@ -1238,6 +1238,54 @@ fn masked_status_page_utf8_internal_boundary_renders_character_once() {
     assert_eq!(page, line);
 }
 
+/// A caller may ask for any byte offset, for example "the last 4,000 bytes", so
+/// a page can start or end inside a character.
+#[test]
+fn masked_status_pages_cut_at_any_byte_join_to_the_whole_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task, _, _) = each_line_running_fixture(dir.path());
+    let _reap = KillTasksOnDrop::new(registry.clone());
+    let text = "┌── büro 🙂\n│ ok ─ é\nplain\n└──🙂🙂──┘\n";
+    append_each_line_output(&task.paths.stdout, text.as_bytes());
+    let page = |from: usize, to: usize| {
+        registry.masked_status_page(
+            &task.task_id,
+            TaskArtifact::Stdout,
+            from as u64,
+            &text.as_bytes()[from..to],
+        )
+    };
+    for cut in 0..=text.len() {
+        assert_eq!(
+            page(0, cut) + &page(cut, text.len()),
+            text,
+            "pages split at byte {cut}"
+        );
+        for to in cut..=text.len() {
+            page(cut, to);
+        }
+    }
+}
+
+#[test]
+fn masked_status_pages_of_invalid_text_start_at_any_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task, _, _) = each_line_running_fixture(dir.path());
+    let _reap = KillTasksOnDrop::new(registry.clone());
+    let bytes = b"\xe2\x94 cut \xff\xfe ok \xf0\x9f\x99\nsecond \xe2\x94\x80\xe2\x94\n";
+    append_each_line_output(&task.paths.stdout, bytes);
+    for from in 0..bytes.len() {
+        for to in from..=bytes.len() {
+            registry.masked_status_page(
+                &task.task_id,
+                TaskArtifact::Stdout,
+                from as u64,
+                &bytes[from..to],
+            );
+        }
+    }
+}
+
 #[test]
 fn masked_status_page_unavailable_line_now_shows_the_line_and_neighbors() {
     let dir = tempfile::tempdir().unwrap();
