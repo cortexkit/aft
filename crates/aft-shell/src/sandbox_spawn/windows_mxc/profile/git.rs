@@ -175,7 +175,18 @@ pub(super) fn add(
 /// when a settings file is there but closed, also for `git init` or `git clone`.
 /// Single files, because `~/.config/git` can also hold saved passwords.
 pub(super) fn add_settings(profile: &mut SandboxProfile, root: &Path) {
-    let files = settings_files(&|args| command(root, args).ok());
+    // Ask as the command itself will: a `GIT_CONFIG_GLOBAL` of AFT's own doesn't
+    // reach it, and would name another file than the one it opens.
+    let environment = std::env::vars_os()
+        .filter(|(key, _)| crate::sandbox_spawn::sandbox_base_environment_key(key))
+        .collect::<Vec<_>>();
+    let files = settings_files(&|args| {
+        let mut git = git_command(root, args).ok()?;
+        git.env_clear()
+            .envs(environment.iter().map(|(key, value)| (key, value)))
+            .env("PATH", crate::effective_path::effective_path());
+        git.output_locked().ok()
+    });
     profile
         .data_policy
         .read_allow
@@ -223,16 +234,22 @@ fn settings_files(git: &dyn Fn(&[&str]) -> Option<Output>) -> BTreeSet<PathBuf> 
             .map(PathBuf::from),
     );
     // The files that settings name. With `--path`, Git resolves `~` itself.
-    let named = text(&[
-        "config",
-        "--includes",
-        "--show-origin",
-        "--path",
-        "--null",
-        "--get-regexp",
-        r"^(include\.path|includeif\..*\.path|core\.(excludesfile|attributesfile))$",
-    ])
-    .unwrap_or_default();
+    let named = |keys: &str| {
+        text(&[
+            "config",
+            "--includes",
+            "--show-origin",
+            "--path",
+            "--null",
+            "--get-regexp",
+            keys,
+        ])
+    };
+    // Git gives up on the whole query when one path names the home folder of an
+    // account that doesn't exist, also for a conditional include it never opens.
+    let named = named(r"^(include\.path|includeif\..*\.path|core\.(excludesfile|attributesfile))$")
+        .or_else(|| named(r"^(include\.path|core\.(excludesfile|attributesfile))$"))
+        .unwrap_or_default();
     let mut fields = named.split('\0');
     while let (Some(origin), Some(setting)) = (fields.next(), fields.next()) {
         let Some((key, value)) = setting.split_once('\n') else {
@@ -285,6 +302,12 @@ fn query(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn command(root: &Path, args: &[&str]) -> Result<Output, String> {
+    git_command(root, args)?
+        .output_locked()
+        .map_err(|error| error.to_string())
+}
+
+fn git_command(root: &Path, args: &[&str]) -> Result<Command, String> {
     let name = if cfg!(windows) { "git.exe" } else { "git" };
     let git = crate::effective_path::which(name).map_err(|error| error.to_string())?;
     let mut git = Command::new(git);
@@ -298,9 +321,8 @@ fn command(root: &Path, args: &[&str]) -> Result<Output, String> {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output_locked()
-        .map_err(|error| error.to_string())
+        .stderr(Stdio::piped());
+    Ok(git)
 }
 
 #[cfg(test)]

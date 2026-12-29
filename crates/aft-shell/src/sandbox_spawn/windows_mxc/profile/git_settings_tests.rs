@@ -114,6 +114,25 @@ fn mxc_profile_git_settings_survive_a_git_that_answers_nothing() {
 }
 
 #[test]
+fn mxc_profile_git_settings_survive_an_include_of_an_unknown_account() {
+    let fixture = tempfile::tempdir().unwrap();
+    let home = plain(fixture.path());
+    fs::write(home.join("empty.gitconfig"), "").unwrap();
+    fs::write(
+        home.join(".gitconfig"),
+        "[include]\n\tpath = empty.gitconfig\n\
+         [includeIf \"gitdir:/nowhere/**\"]\n\tpath = ~no-such-account/settings\n",
+    )
+    .unwrap();
+    let files = settings_files(&|args| Some(git(&home, &home, args)));
+    let expected = slashes(&home.join("empty.gitconfig"));
+    assert!(
+        files.iter().any(|path| slashes(path) == expected),
+        "{files:?}"
+    );
+}
+
+#[test]
 fn mxc_profile_git_settings_can_lie_in_a_file_of_the_persons_choice() {
     let fixture = tempfile::tempdir().unwrap();
     let home = plain(fixture.path());

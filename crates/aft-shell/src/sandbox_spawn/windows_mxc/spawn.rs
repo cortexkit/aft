@@ -302,15 +302,25 @@ pub(super) fn prepare_temp_in(profile: &mut SandboxProfile, parent: &Path) -> io
 }
 
 /// Windows sets no `HOME`, and Git Bash looks there for `~/.gitconfig`, which
-/// has the name for commits. Take the same folder as Windows' own programs.
+/// has the name for commits. Take the folder that `git.exe` takes without it.
 fn set_bash_home(environment: &mut BTreeMap<OsString, OsString>, temp: &Path) {
     if environment.contains_key(OsStr::new("HOME")) {
         return;
     }
-    let home = environment
-        .iter()
-        .find(|(name, value)| name.eq_ignore_ascii_case("USERPROFILE") && !value.is_empty())
-        .map(|(_, home)| home.clone())
+    let value = |wanted: &str| {
+        environment
+            .iter()
+            .find(|(name, value)| name.eq_ignore_ascii_case(wanted) && !value.is_empty())
+            .map(|(_, value)| value.clone())
+    };
+    let home = value("HOMEDRIVE")
+        .zip(value("HOMEPATH"))
+        .map(|(mut drive, path)| {
+            drive.push(path);
+            drive
+        })
+        .filter(|home| Path::new(home).is_dir())
+        .or_else(|| value("USERPROFILE"))
         .unwrap_or_else(|| crate::windows_path::normalize_windows_path(temp).into_os_string());
     environment.insert("HOME".into(), home);
 }
