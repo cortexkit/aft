@@ -601,11 +601,17 @@ async fn refused_env_key_uses_standard_settings_when_approval_is_on() {
         "{health:#}"
     );
     module.bind(&fixture).await;
-    let status = module.tool("status", json!({})).await;
-    assert_eq!(
-        status["structuredContent"]["features"]["semantic_search"], true,
-        "{status:#}"
-    );
+    // A database that is busy at the bind keeps every index off until AFT
+    // retries. With the refused file in use they would stay off for good.
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        let status = module.tool("status", json!({})).await;
+        if status["structuredContent"]["features"]["semantic_search"] == true {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{status:#}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let read = module.tool("read", json!({"path":"token.rs"})).await;
     assert_ne!(read["isError"], true, "{read:#}");
     assert!(agent_text(&read).contains(SOURCE.trim()), "{read:#}");
