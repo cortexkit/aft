@@ -160,14 +160,7 @@ fn saved_door_results(
         return Some(allowed);
     }
 
-    let mut storage = super::super::persistence::task_store_root(&paths.session_dir)?;
-    if metadata
-        .harness
-        .as_deref()
-        .is_some_and(|harness| storage.file_name().is_some_and(|name| name == harness))
-    {
-        storage = storage.parent().unwrap_or(storage);
-    }
+    let storage = super::super::persistence::door_result_storage(metadata, &paths.session_dir)?;
     let mut evidence: BTreeMap<_, _> = read_results(storage, &paths.task_id)
         .into_iter()
         .map(|record| (record.start_id.clone(), record))
@@ -219,7 +212,13 @@ pub(super) fn rendered_door_results(
     let results = results
         .as_deref()
         .or(metadata.program_door_results.as_deref())?;
-    let lines: Vec<_> = results.iter().filter_map(StartResult::reply_line).collect();
+    // A loop can start the same call many times. Saying it once is enough.
+    let mut lines = Vec::new();
+    for line in results.iter().filter_map(StartResult::reply_line) {
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -640,6 +639,33 @@ mod tests {
         for (record, label) in records[1..].iter().zip(["missing", "corrupt"]) {
             assert_eq!(record.reply_line().unwrap(), format!("AFT lost contact with `added-cli {label}`. Its result isn't known, and it may still run."));
         }
+
+        let mut looped = read_task_at(&task).unwrap();
+        let again = StartResult {
+            start_id: "0000000000000005".into(),
+            ..records[0].clone()
+        };
+        looped.program_door_results = Some(vec![records[0].clone(), again]);
+        assert_eq!(
+            rendered_door_results(&looped, None).as_deref(),
+            Some("Ran outside the sandbox: `added-cli deploy`."),
+            "equal calls of a loop are named once"
+        );
+
+        let kept = ResultSlot::new(
+            root,
+            "bash-ffffffffffffffff",
+            "0000000000000001",
+            Visibility::Open,
+        );
+        kept.unwrap()
+            .write("other", StartOutcome::Executed)
+            .unwrap();
+        super::super::super::persistence::delete_resolved_task(&task).unwrap();
+        assert!(!results.exists(), "the results go with their task");
+        assert!(root
+            .join("door-results/bash-ffffffffffffffff/0000000000000001")
+            .exists());
     }
 
     #[test]

@@ -297,7 +297,8 @@ fn native_program_door_queue_always_starts_eight_clients_with_one_card() {
             .unwrap()
             .matches("Ran outside the sandbox: `added-cli deploy`.")
             .count(),
-        8
+        1,
+        "eight equal calls are named once"
     );
 }
 

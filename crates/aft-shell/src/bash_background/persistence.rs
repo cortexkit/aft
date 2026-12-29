@@ -1277,6 +1277,21 @@ pub(crate) fn task_store_root(session_dir: &Path) -> Option<&Path> {
     tasks.parent()
 }
 
+/// The storage folder that holds the results of this task's program starts.
+/// It has no level for the harness, unlike the folder of some tasks.
+#[cfg(unix)]
+pub(super) fn door_result_storage<'a>(
+    metadata: &PersistedTask,
+    session_dir: &'a Path,
+) -> Option<&'a Path> {
+    let storage = task_store_root(session_dir)?;
+    let harness = metadata.harness.as_deref();
+    if harness.is_some_and(|harness| storage.file_name().is_some_and(|name| name == harness)) {
+        return storage.parent();
+    }
+    Some(storage)
+}
+
 pub fn session_tasks_dir(storage_dir: &Path, session_id: &str) -> PathBuf {
     let session_hash = hash_session(session_id);
     let direct = storage_dir.join("bash-tasks").join(&session_hash);
@@ -2554,6 +2569,24 @@ pub fn delete_resolved_task(task: &ResolvedTask) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
+fn remove_door_results(metadata: &PersistedTask, paths: &TaskPaths) -> io::Result<()> {
+    use crate::local_secret::program_door::results::ROOT;
+
+    let Some(storage) = door_result_storage(metadata, &paths.session_dir) else {
+        return Ok(());
+    };
+    let remove = || {
+        let root = PinnedDir::open(&storage.canonicalize()?)?.open_dir_at(OsStr::new(ROOT))?;
+        remove_tree_contents(&root.open_dir_at(OsStr::new(&paths.task_id))?)?;
+        remove_dir_entry(&root, &paths.task_id)
+    };
+    match remove() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 fn remove_directory_task(task: &ResolvedTask) -> io::Result<()> {
     remove_directory_task_with_io_cleanup(task, remove_tree_contents)
 }
@@ -2594,6 +2627,13 @@ fn remove_directory_task_with_io_cleanup(
                     ));
                 }
                 crate::sandbox_spawn::cleanup_task_temp_dir(temp_dir)?;
+            }
+            if metadata.program_door_results.is_some() {
+                // These stand outside the bundle, too, where its command can't
+                // write. A leftover is small; it mustn't keep the task alive.
+                if let Err(error) = remove_door_results(&metadata, &task.paths) {
+                    crate::slog_warn!("program door: could not remove start results: {error}");
+                }
             }
         }
         let tombstone = rename_task_to_tombstone(task)?;
