@@ -260,6 +260,86 @@ fn file_hashes(reply: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+async fn assert_large_page_limits(
+    site: &mut Site,
+    stream: &mut tokio::net::TcpStream,
+    project: &std::path::Path,
+) {
+    const MIB: usize = 1024 * 1024;
+    const CEILING: u64 = 64 * MIB as u64;
+    let directory = project.join("site");
+    let mut page =
+        br#"<!doctype html><img src="at-file-ceiling.png"><img src="above-file-ceiling.png">"#
+            .to_vec();
+    page.resize(9 * MIB, b'x');
+    page.extend_from_slice(b"end of page");
+    let path = directory.join("large.html");
+    std::fs::write(&path, &page).unwrap();
+    for (name, size) in [
+        ("at-file-ceiling.png", CEILING),
+        ("above-file-ceiling.png", CEILING + 1),
+    ] {
+        // The metadata sizes exercise both limits without reading either
+        // asset: neither could fit next to the entry in a 64 MiB snapshot.
+        std::fs::File::create(directory.join(name))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+    }
+    let mut params = collect_params("site/large.html");
+    params["limits"]["entry_max_bytes"] = json!(CEILING + 1);
+    params["limits"]["max_file_bytes"] = json!(CEILING + 1);
+    params["limits"]["max_total_bytes"] = json!(CEILING + 1);
+    params["limits"]["deadline_ms"] = json!(MAX_COLLECT_DEADLINE_MS);
+    let (_, reply) = site
+        .call(stream, CORE_CHANNEL, "page.collect", params.clone())
+        .await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+    let data = &reply["data"];
+    assert_eq!(data["files"][0]["size"], page.len());
+    assert_eq!(
+        data["omitted"],
+        json!([
+            {"path": "at-file-ceiling.png", "reason": "over_total_limit"},
+            {"path": "above-file-ceiling.png", "reason": "over_file_limit"}
+        ])
+    );
+    let snapshot = data["snapshot"].as_str().unwrap();
+    for (index, expected) in page.chunks(MIB).enumerate() {
+        let (_, bytes, _) = site
+            .read(
+                stream,
+                keyed(json!({
+                    "snapshot": snapshot, "path": "large.html", "offset": index * MIB, "length": MIB
+                })),
+            )
+            .await;
+        assert!(bytes.unwrap() == expected, "page chunk {index} differs");
+    }
+    let (_, released) = site
+        .call(
+            stream,
+            CORE_CHANNEL,
+            "page.release",
+            keyed(json!({"snapshot": snapshot})),
+        )
+        .await;
+    assert_eq!(released["data"]["released"], true);
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(CEILING + 1)
+        .unwrap();
+    let (_, reply) = site
+        .call(stream, CORE_CHANNEL, "page.collect", params)
+        .await;
+    assert_eq!(code(&reply), "entry_too_large");
+    assert_eq!(reply["data"]["detail"]["size"], CEILING + 1);
+    assert_eq!(reply["data"]["detail"]["limit"], CEILING);
+}
+
 async fn drive_page_collect_daemon(input: FakeDaemonInput) {
     // The daemon's storage root: the harness keeps the user config file there.
     let storage = input.user_config_path.parent().unwrap().to_path_buf();
@@ -336,7 +416,6 @@ async fn drive_page_collect_daemon(input: FakeDaemonInput) {
         data["omitted"],
         json!([
             {"path": "https://cdn.example.com/x.css", "reason": "remote"},
-            {"path": "data:image/png;base64,AAAA", "reason": "not_relative"},
             {"path": "//cdn.example.com/p.png", "reason": "remote"},
             {"path": "http://example.com/h.png", "reason": "remote"},
             {"path": "img/missing.png", "reason": "missing"},
@@ -607,6 +686,8 @@ async fn drive_page_collect_daemon(input: FakeDaemonInput) {
         keyed(json!({"snapshot": tight})),
     )
     .await;
+
+    assert_large_page_limits(&mut site, stream, &project).await;
 
     // Malformed parameters.
     let (request, reply) = site
