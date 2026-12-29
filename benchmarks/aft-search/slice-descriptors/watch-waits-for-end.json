@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "On OpenCode and Pi, bash_watch without a pattern sleeps until the plugin hears of the end of the task. Search routing, candidates, scoring, and rendering do not change."
+}

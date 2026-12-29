@@ -1,6 +1,6 @@
 /// <reference path="../bun-test.d.ts" />
 
-import type { BinaryBridge } from "@cortexkit/aft-bridge";
+import { type BinaryBridge, watchClock } from "@cortexkit/aft-bridge";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { PluginContext } from "../types.js";
 
@@ -125,4 +125,38 @@ export async function executeTool(
   signal?: AbortSignal,
 ): Promise<unknown> {
   return tool.execute("call-id", params, signal, undefined, extCtx);
+}
+
+/**
+ * Replaces the bash_watch clock with simulated time: each sleep advances the
+ * clock by its duration and returns at once, so minutes of waiting run in
+ * milliseconds. `event` runs once, at its time, also in the middle of a sleep.
+ * A sleep that the event aborts ends at that time. Call `restore` when done.
+ */
+export function useFakeWatchClock(event?: { ms: number; run: () => void }): {
+  now: () => number;
+  restore: () => void;
+} {
+  const real = { now: watchClock.now, sleep: watchClock.sleep };
+  let nowMs = 0;
+  watchClock.now = () => nowMs;
+  let pending = event;
+  watchClock.sleep = async (ms: number, signal?: AbortSignal) => {
+    const end = nowMs + ms;
+    if (pending && end >= pending.ms) {
+      const { ms: eventMs, run } = pending;
+      pending = undefined;
+      nowMs = Math.max(nowMs, eventMs);
+      run();
+      if (signal?.aborted) return;
+    }
+    nowMs = end;
+  };
+  return {
+    now: () => nowMs,
+    restore: () => {
+      watchClock.now = real.now;
+      watchClock.sleep = real.sleep;
+    },
+  };
 }
