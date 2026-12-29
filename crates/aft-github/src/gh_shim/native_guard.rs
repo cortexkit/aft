@@ -2,10 +2,35 @@
 
 use super::*;
 use std::process::Stdio;
+use std::sync::OnceLock;
 
 pub(super) mod gh_config;
 #[cfg(windows)]
 mod windows_child;
+
+type ProgramDoor = fn(&[OsString]) -> Option<i32>;
+static PROGRAM_DOOR: OnceLock<ProgramDoor> = OnceLock::new();
+
+/// Install the program-door client in the managed shim process. A client returning
+/// `None` leaves native delegation and its environment unchanged.
+#[doc(hidden)]
+pub fn install_program_door(client: ProgramDoor) {
+    let _ = PROGRAM_DOOR.set(client);
+}
+
+/// Find the upstream program at task launch, leaving the managed entry in place.
+#[doc(hidden)]
+pub fn door_target(managed: &Path, path: &OsStr, cwd: &Path) -> Option<PathBuf> {
+    let image = managed.join("gh");
+    if !image.is_file() {
+        return None;
+    }
+    let directories = std::env::split_paths(path)
+        .map(|dir| cwd.join(dir))
+        .filter(|dir| !aft_base::pinned_executable::is_image_shims_dir(dir));
+    let path = std::env::join_paths(directories).ok()?;
+    super::real_gh::resolve_real_gh_in_path(&image, &path, Some(managed))
+}
 
 pub(super) fn check_host() -> Result<(), &'static str> {
     if std::env::var_os("GH_HOST").is_some_and(|host| !host.to_str().is_some_and(bare_hostname)) {
@@ -216,9 +241,16 @@ fn delegate_allowed(guard: Option<&manifest_guard::ManifestGuard<'_>>, args: &[O
 }
 
 fn execute_gh(real_gh: PathBuf, args: &[OsString], isolate_config: bool) -> i32 {
+    let quiet = environment_admin::targets_secret(args);
+    // The operator bypass needs an alias-free config, and secret input must
+    // keep the existing stream suppression. Neither uses the generic door.
+    if !isolate_config && !quiet {
+        if let Some(status) = PROGRAM_DOOR.get().and_then(|client| client(args)) {
+            return status;
+        }
+    }
     let mut command = Command::new(real_gh);
     command.args(args);
-    let quiet = environment_admin::targets_secret(args);
     if quiet {
         // stdin goes straight to gh. An upstream diagnostic or debug dump
         // could include the input, so suppress both output streams.

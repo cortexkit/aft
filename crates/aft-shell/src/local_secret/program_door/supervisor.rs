@@ -4,6 +4,7 @@ use super::{
     check_directory, shown_call, Descriptors, End, OutsideEnvironment, ProgramIdentity, Reply,
     Start, Stop,
 };
+use aft_github::gh_shim::live_owners::{DoorOwners, DOOR_OWNERS_CHANGED};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::File;
@@ -27,6 +28,7 @@ struct Call {
     executable: ProgramIdentity,
     environment: Vec<(OsString, OsString)>,
     shown: String,
+    gh_owners: Option<DoorOwners>,
 }
 
 /// Keep the text shown for approval, the authorized executable's identity and
@@ -60,6 +62,7 @@ impl PreparedStart {
                 executable,
                 environment: environment.values.into_iter().collect(),
                 shown,
+                gh_owners: start.gh_owners,
             },
             descriptors: start.descriptors,
             omitted,
@@ -83,7 +86,7 @@ impl PreparedStart {
         self.stage_stream(client, command)
     }
 
-    fn stage_stream(self, client: UnixStream, mut command: Command) -> io::Result<Staged> {
+    fn stage_stream(mut self, client: UnixStream, mut command: Command) -> io::Result<Staged> {
         let (owner, supervisor) = UnixStream::pair()?;
         owner.set_read_timeout(Some(BOOTSTRAP_TIMEOUT))?;
         owner.set_write_timeout(Some(BOOTSTRAP_TIMEOUT))?;
@@ -119,6 +122,9 @@ impl PreparedStart {
                 working_directory.as_fd(),
             ],
         )?;
+        if let Some(owners) = &mut self.call.gh_owners {
+            owners.check_for_unpublished_update();
+        }
         let payload = serde_json::to_vec(&self.call)?;
         let length = u32::try_from(payload.len()).map_err(|_| io::ErrorKind::FileTooLarge)?;
         staged.control.write_all(&length.to_be_bytes())?;
@@ -287,6 +293,16 @@ fn supervise(
     }
     if !client_alive(&client) {
         return Ok(());
+    }
+    if call.gh_owners.is_some_and(|owners| !owners.is_current()) {
+        return reply(
+            &mut client,
+            Reply::Refused {
+                reason: Stop::Line {
+                    line: DOOR_OWNERS_CHANGED.into(),
+                },
+            },
+        );
     }
     let mut child = match program.spawn() {
         Ok(child) => child,

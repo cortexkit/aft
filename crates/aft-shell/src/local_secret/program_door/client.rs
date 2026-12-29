@@ -37,7 +37,9 @@ pub fn run_client(launch: &ClientLaunch, arguments: Vec<OsString>) -> i32 {
         launch.initial.keys(),
         |name, value| launch.initial.get(name).is_some_and(|v| v == value),
         None,
+        |launch, args| Some(exec_inside(launch, args)),
     )
+    .unwrap_or(REFUSED)
 }
 
 pub(super) fn run<'a>(
@@ -46,7 +48,8 @@ pub(super) fn run<'a>(
     initial_names: impl Iterator<Item = &'a OsString>,
     same_value: impl Fn(&OsStr, &OsStr) -> bool,
     suppressed: Option<&str>,
-) -> i32 {
+    inside: impl Fn(&ClientLaunch, &[OsString]) -> Option<i32>,
+) -> Option<i32> {
     let rule = asked_programs::lookup(&launch.program);
     let words: Vec<_> = arguments.iter().map(|arg| arg.to_string_lossy()).collect();
     if !rule.map_or_else(
@@ -58,29 +61,29 @@ pub(super) fn run<'a>(
             )
         },
     ) {
-        return exec_inside(launch, &arguments);
+        return inside(launch, &arguments);
     }
     let current: Environment = std::env::vars_os().collect();
     let fallback = || {
         if may_fall_back_with(launch, rule, &words, &current, &same_value) {
-            exec_inside(launch, &arguments)
+            inside(launch, &arguments)
         } else {
             notice(&format!("`{}` didn't start, because this command can't ask the person any more. Start it in a new command.", launch.program));
-            REFUSED
+            Some(REFUSED)
         }
     };
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(_) => {
             notice(&super::target::directory_line(&launch.program));
-            return REFUSED;
+            return Some(REFUSED);
         }
     };
     let directory = match super::target::open_directory(OsStr::new(".")) {
         Ok(directory) => directory,
         Err(_) => {
             notice(&super::target::directory_line(&launch.program));
-            return REFUSED;
+            return Some(REFUSED);
         }
     };
     let request = Request::from_comparison(
@@ -92,7 +95,7 @@ pub(super) fn run<'a>(
         &same_value,
     );
     if let Err(error) = shown_call(&request, []) {
-        return refuse(&request, error.reason(&request));
+        return Some(refuse(&request, error.reason(&request)));
     }
     let Ok(stream) = UnixStream::connect(&launch.endpoint) else {
         return fallback();
@@ -111,11 +114,11 @@ pub(super) fn run<'a>(
         ],
     ) {
         Ok(()) => {}
-        Err(WriteError::Refused(stop)) => return refuse(&request, stop),
+        Err(WriteError::Refused(stop)) => return Some(refuse(&request, stop)),
         Err(WriteError::Transport(_)) => return fallback(),
     }
     let Ok(signals) = Relay::install(&stream) else {
-        return REFUSED;
+        return Some(REFUSED);
     };
     match follow_replies(&stream, &request) {
         Outcome::Unavailable => {
@@ -124,12 +127,12 @@ pub(super) fn run<'a>(
         }
         Outcome::Inside => {
             drop(signals);
-            exec_inside(launch, &arguments)
+            inside(launch, &arguments)
         }
-        Outcome::Exit(code) => code,
+        Outcome::Exit(code) => Some(code),
         Outcome::Signal(signal) => {
             drop(signals);
-            exit_by_signal(signal)
+            Some(exit_by_signal(signal))
         }
     }
 }
@@ -176,7 +179,7 @@ fn may_fall_back_with(
                 .any(|name| rule.program.pointing_kind(name).is_some()))
 }
 
-fn exec_inside(launch: &ClientLaunch, arguments: &[OsString]) -> i32 {
+pub(super) fn exec_inside(launch: &ClientLaunch, arguments: &[OsString]) -> i32 {
     if launch.executable.is_absolute() {
         let _ = Command::new(&launch.executable).args(arguments).exec();
     }
