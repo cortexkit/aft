@@ -99,6 +99,27 @@ pub(super) struct PlainToolRun {
 }
 
 impl PlainToolRun {
+    pub(super) fn repeat(&self, refused: bool) -> Option<crate::run_tool_call::RepeatObservation> {
+        use crate::run_tool_call::RepeatObservation;
+        if self.identity.run_owner.is_some() {
+            return None;
+        }
+        let capture = if refused {
+            RepeatObservation::for_refused_call
+        } else {
+            RepeatObservation::for_agent_call
+        };
+        let worker = self.tool_call_context.worker_session;
+        capture(
+            &self.identity.session,
+            &self.bare_name,
+            &self.arguments,
+            self.tool_call_context.preview,
+            worker,
+            self.format_context.bash_watch_available.unwrap_or(worker),
+        )
+    }
+
     /// The executor job for one run under `ask_route`. The formatted text and
     /// phase trace go to `done`; the job returns the native response.
     pub(super) fn job(
@@ -236,7 +257,13 @@ impl PlainToolRun {
                     });
                 let display_args =
                     display.map(|_| harness_display::arguments(&bare_name, &arguments));
+                let observe_in_host = identity_for_run.personal_permissions()
+                    && personal_permissions::is_file_tool(&bare_name);
+                let repeat_text = std::cell::RefCell::new(None);
                 let finalizer = |response: &mut Response, text: &mut String, agent_visible| {
+                    if observe_in_host {
+                        repeat_text.replace(Some(text.clone()));
+                    }
                     // A UI copy must leave completions and cancellation notices
                     // available to the session that actually owns the command.
                     if observation_only {
@@ -310,6 +337,7 @@ impl PlainToolRun {
                                         Some(&finalizer),
                                         trace.as_mut(),
                                         run_id.is_some(),
+                                        !observe_in_host,
                                     )
                                 },
                             )
@@ -402,6 +430,7 @@ impl PlainToolRun {
                             rich_ui::display::handler_ready(ledger_key.as_ref(), &response);
                             let _ = done.send(ToolCallCompletion {
                                 text: result.text,
+                                repeat_text: repeat_text.take(),
                                 phase_trace: phase_trace
                                     .borrow_mut()
                                     .take()
@@ -561,14 +590,23 @@ async fn hold_for_consent(
         consent::run_with_consent(held, (response, text), rerun).await
     };
     match result {
-        Some((response, text)) => {
-            let text = text.unwrap_or_else(|| {
+        Some((mut response, text)) => {
+            let was_refused = text.is_none();
+            let mut text = text.unwrap_or_else(|| {
                 crate::subc_format::format_response_with_context(
                     &plain_run.bare_name,
                     &response,
                     &plain_run.format_context,
                 )
             });
+            if was_refused && active_tool_call_is_registered(active_tool_calls, route, corr) {
+                if let (Some(repeat), Some(ctx)) = (
+                    plain_run.repeat(true),
+                    executor.actor_context(&plain_run.identity.root),
+                ) {
+                    repeat.observe(&ctx, &mut response, &mut text);
+                }
+            }
             Some((response, text))
         }
         None => {
@@ -674,6 +712,14 @@ pub(super) fn dispatch_delete_with_history(
         },
         DispatchOutcome::Immediate,
     )
+}
+
+pub(super) fn needs_first_index_wait(ctx: &AppContext, arguments: &Value) -> bool {
+    arguments
+        .get("pattern")
+        .and_then(Value::as_str)
+        .is_none_or(|pattern| pattern.trim().is_empty())
+        && crate::commands::semantic_search::first_text_index_wait_needed(ctx)
 }
 
 /// Route-channel tool call: `{name, arguments}` → executor lane → dispatch to
@@ -1563,11 +1609,14 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let reverse_corr =
                 allocate_reverse_corr(pending_bash_asks, route_id, next_bash_ask_corr);
             let (ask_frame, personal_ask) = if personal {
-                let outside = executor
-                    .actor_context(&identity.root)
-                    .map_or(crate::access_policy::OutsideRoots::Deny, |ctx| {
+                let outside = executor.actor_context(&identity.root).map_or(
+                    crate::access_policy::OutsideRoots::Deny,
+                    |ctx| {
+                        let _pi = (identity.harness == "pi")
+                            .then(|| crate::access_policy::personal_pi_ask_route(Vec::new()));
                         ctx.request_outside_roots(&request_id)
-                    });
+                    },
+                );
                 let mut questions = personal_permissions::shell_questions(
                     &plan,
                     &identity.harness,
@@ -1704,7 +1753,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     format_context,
                     cancel,
                     grants: plan.grants,
-                    repeat,
+                    repeat: repeat.and_then(|repeat| {
+                        executor
+                            .actor_context(&identity.root)
+                            .map(|ctx| (Arc::downgrade(&ctx), repeat))
+                    }),
                     worker_session: role.is_worker(),
                     worker_preset,
                     reply_budget,
@@ -1833,13 +1886,10 @@ pub(super) async fn handle_tool_call_with_capabilities(
         || bare_name == "bash_watch"
         || bare_name == "delete"
         || (bare_name == "search"
-            && arguments
-                .get("pattern")
-                .and_then(Value::as_str)
-                .is_none_or(|pattern| pattern.trim().is_empty())
-            && executor.actor_context(&identity.root).is_some_and(|ctx| {
-                crate::commands::semantic_search::first_text_index_wait_needed(&ctx)
-            }))
+            && !personal
+            && executor
+                .actor_context(&identity.root)
+                .is_some_and(|ctx| needs_first_index_wait(&ctx, &arguments)))
         || crate::commands::lsp_navigation::is_lsp_navigation_command(&bare_name);
     if uses_deferred_response_seam && (!personal || bare_name == "bash_watch") {
         let Some(deferred_ctx) = executor.actor_context(&identity.root) else {
@@ -2419,17 +2469,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         approved_io_window: None,
         reply_deadline: reply_budget.deadline,
     };
-    if personal
-        && matches!(
-            personal_permissions::tool(&plain_run.bare_name),
-            Some(
-                personal_permissions::Tool::Read
-                    | personal_permissions::Tool::Edit
-                    | personal_permissions::Tool::Arguments
-                    | personal_permissions::Tool::Observe
-            )
-        )
-    {
+    if personal && personal_permissions::is_file_tool(&plain_run.bare_name) {
         personal_permissions::file::dispatch(
             personal_permissions::file::Call {
                 route: route_id,
@@ -2448,6 +2488,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 drain: module_drain.clone(),
                 reply_limit: tool_response_body_limit,
                 shutdown: Arc::clone(shutdown),
+                rust_analyzer_session,
             },
             plain_run,
             lane,

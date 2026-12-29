@@ -7,6 +7,9 @@ const CH: u16 = 21;
 #[path = "personal/vectors.rs"]
 mod vectors;
 
+#[path = "personal/approval.rs"]
+mod approval;
+
 async fn bind(stream: &mut tokio::net::TcpStream, root: &std::path::Path) {
     bind_at(stream, root, CH, 410).await;
 }
@@ -410,12 +413,16 @@ async fn send(
 }
 
 async fn send_envelope(stream: &mut tokio::net::TcpStream, corr: u64, body: Value) {
+    send_at(stream, CH, corr, body).await;
+}
+
+async fn send_at(stream: &mut tokio::net::TcpStream, channel: u16, corr: u64, body: Value) {
     send_frame(
         stream,
         Frame::build(
             FrameType::Request,
             Flags::new(false, Priority::Interactive, false),
-            CH,
+            channel,
             1,
             corr,
             serde_json::to_vec(&body).unwrap(),
@@ -484,6 +491,10 @@ fn personal_trial_two_writes_from_one_step_can_ask_before_either_is_allowed() {
 }
 
 async fn question(stream: &mut tokio::net::TcpStream) -> (u64, Value) {
+    question_at(stream, CH).await
+}
+
+async fn question_at(stream: &mut tokio::net::TcpStream, channel: u16) -> (u64, Value) {
     let frame = read_frame_timeout(stream, "personal permission question").await;
     assert_eq!(
         frame.header.ty,
@@ -491,7 +502,7 @@ async fn question(stream: &mut tokio::net::TcpStream) -> (u64, Value) {
         "{:?}",
         String::from_utf8_lossy(&frame.body)
     );
-    assert_eq!(frame.header.channel, CH);
+    assert_eq!(frame.header.channel, channel);
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["method"], "elicitation/create");
     assert_eq!(body["params"]["mode"], "form");

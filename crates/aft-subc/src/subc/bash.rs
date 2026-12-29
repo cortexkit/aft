@@ -1540,7 +1540,14 @@ pub(super) fn finalized_bash_result(
         crate::subc_format::format_response_with_context("bash", &response, format_context);
     // Observe before finalizing: the status bar the finalizer appends carries
     // moving counts that would make identical results hash differently.
-    if let Some(repeat) = repeat {
+    let question = matches!(
+        response.data["code"].as_str(),
+        Some(
+            crate::protocol::ERROR_PERMISSION_REQUIRED
+                | aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
+        )
+    );
+    if let Some(repeat) = repeat.filter(|_| !question) {
         repeat.observe(ctx, &mut response, &mut text);
     }
     crate::response_finalize::finalize_redisplayed_bash_response(

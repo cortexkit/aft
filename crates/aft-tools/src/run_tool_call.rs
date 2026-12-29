@@ -1059,6 +1059,38 @@ impl RepeatObservation {
         })
     }
 
+    /// A refusal is an answer, but it does not change anything the agent read.
+    pub fn for_refused_call(
+        session_id: &str,
+        tool: &str,
+        args: &Value,
+        preview: bool,
+        worker_session: bool,
+        bash_watch_available: bool,
+    ) -> Option<Self> {
+        if crate::host_tool_names::is_native_plumbing_call(tool, args) || preview {
+            return None;
+        }
+        Some(Self {
+            session_id: session_id.to_string(),
+            call: crate::response_finalize::repeat_breaker::RepeatCall::refused(tool, args),
+            worker_session,
+            bash_watch_available,
+        })
+    }
+
+    /// A shell question holds the original observation. The shell's key is
+    /// unchanged by a refusal, but it must no longer reset workspace reads.
+    pub fn observe_shell_refusal(
+        mut self,
+        app_ctx: &AppContext,
+        response: &mut Response,
+        text: &mut String,
+    ) {
+        self.call.mark_shell_refused();
+        self.observe(app_ctx, response, text);
+    }
+
     /// Records the call and delivers a reminder when the call is a repeat
     /// worth steering. Only standalone callers append it to the result text.
     ///
@@ -1070,10 +1102,33 @@ impl RepeatObservation {
         self.observe_at(app_ctx, response, text, Instant::now());
     }
 
+    /// Compare the stable text captured before the status bar and trailers,
+    /// then deliver a reminder in the reply that will actually reach the agent.
+    pub fn observe_final_reply(
+        self,
+        app_ctx: &AppContext,
+        response: &mut Response,
+        stable_text: &str,
+        text: &mut String,
+    ) {
+        self.observe_output(app_ctx, response, Some(stable_text), text, Instant::now());
+    }
+
     pub(crate) fn observe_at(
         self,
         app_ctx: &AppContext,
         response: &mut Response,
+        text: &mut String,
+        now: Instant,
+    ) {
+        self.observe_output(app_ctx, response, None, text, now);
+    }
+
+    fn observe_output(
+        self,
+        app_ctx: &AppContext,
+        response: &mut Response,
+        stable_text: Option<&str>,
         text: &mut String,
         now: Instant,
     ) {
@@ -1084,7 +1139,10 @@ impl RepeatObservation {
         let output = if self.call.is_reset_only() {
             Default::default()
         } else {
-            crate::response_finalize::repeat_breaker::output_fingerprint(text, &response.data)
+            crate::response_finalize::repeat_breaker::output_fingerprint(
+                stable_text.unwrap_or(text),
+                &response.data,
+            )
         };
         if let Some(intervention) =
             app_ctx
@@ -1151,6 +1209,7 @@ pub fn run_tool_call(
         finalizer.map(|_| &finalize as &AgentFinalizeFn<'_>),
         phase_trace,
         false,
+        true,
     )
 }
 
@@ -1165,6 +1224,7 @@ pub fn run_tool_call_with_reply_visibility(
     finalizer: Option<&AgentFinalizeFn<'_>>,
     phase_trace: Option<&mut PhaseTrace>,
     from_program: bool,
+    observe_repeat: bool,
 ) -> ToolCallOutcome {
     run_tool_call_with_origin(
         bare_name,
@@ -1177,6 +1237,8 @@ pub fn run_tool_call_with_reply_visibility(
         phase_trace,
         if from_program {
             CallOrigin::Program
+        } else if !observe_repeat {
+            CallOrigin::HeldAgent
         } else {
             CallOrigin::Agent
         },
@@ -1207,6 +1269,8 @@ pub fn run_carrier_tool_call(
 
 enum CallOrigin {
     Agent,
+    // The host checks the result before it becomes visible to the agent.
+    HeldAgent,
     // The host sees the model call the program. Its internal calls are not
     // model decisions and must not affect the calling agent's repeat history.
     Program,
@@ -1380,7 +1444,18 @@ fn run_tool_call_with_origin(
         }
     };
 
-    if let Some(repeat) = repeat {
+    // A permission question handled through the service isn't an answer.
+    // A delete that already removed files has a partial result instead.
+    let service_question = matches!(
+        crate::access_policy::current_ask_route(),
+        crate::access_policy::AskRoute::Consent { .. }
+            | crate::access_policy::AskRoute::Elicitation { .. }
+    ) && result.response.data["code"]
+        == crate::access_policy::ACCESS_ASK_REQUIRED
+        && result.response.data["deleted"]
+            .as_array()
+            .is_none_or(Vec::is_empty);
+    if let Some(repeat) = repeat.filter(|_| !service_question) {
         repeat.observe(app_ctx, &mut result.response, &mut result.text);
     }
     // Finalize after hashing: the status bar the finalizer may append carries moving counts.

@@ -1227,6 +1227,8 @@ pub struct Config {
     /// Values: "tsc", "tsgo", "biome", "pyright", "ruff", "cargo", "go", "staticcheck", "none".
     pub checker: HashMap<String, String>,
     pub file_access: FileAccessConfig,
+    /// Whether a personal Pi session asks before accessing paths outside its project.
+    pub pi_external_access_ask: bool,
     /// Background index switches (all default on).
     pub indexes: IndexesConfig,
     /// User-tier standing roots. Empty by default, so normal session indexing is unchanged.
@@ -1375,6 +1377,7 @@ impl Default for Config {
             formatter: HashMap::new(),
             checker: HashMap::new(),
             file_access: FileAccessConfig::default(),
+            pi_external_access_ask: true,
             indexes: IndexesConfig::default(),
             index: IndexConfig::default(),
             aft_search_registered: true,

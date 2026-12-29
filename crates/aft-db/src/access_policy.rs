@@ -630,6 +630,11 @@ impl OutsideRoots {
         match config.file_access.outside_project {
             OutsideProject::Allow if route.0 == PersonalOutside::OpenCode => Self::Ask,
             OutsideProject::Allow => Self::Allow,
+            OutsideProject::Ask
+                if route.0 == PersonalOutside::Pi && !config.pi_external_access_ask =>
+            {
+                Self::Allow
+            }
             OutsideProject::Ask => Self::Ask,
             OutsideProject::Refuse => Self::Deny,
         }

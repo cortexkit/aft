@@ -37,7 +37,10 @@ pub struct PendingBashAsk {
     pub(super) grants: Vec<String>,
     /// The call as the repeat breaker counts it, observed once the ask is
     /// allowed and the command answers.
-    pub(super) repeat: Option<crate::run_tool_call::RepeatObservation>,
+    pub(super) repeat: Option<(
+        std::sync::Weak<AppContext>,
+        crate::run_tool_call::RepeatObservation,
+    )>,
     /// The caller is a delegated worker session (the call body's flag).
     pub(super) worker_session: bool,
     /// The call selected the catalog's worker preset rather than a plugin flag.
@@ -284,7 +287,7 @@ async fn settle_pending_bash_ask_denied(
         }
         personal_permissions::declined(&pending.request_id, "run", &personal.command)
     });
-    let completion = bash::bash_permission_denied_completion(
+    let mut completion = bash::bash_permission_denied_completion(
         pending.route,
         pending.tool_corr,
         pending.tool_flags,
@@ -294,6 +297,13 @@ async fn settle_pending_bash_ask_denied(
         pending.format_context,
         response,
     );
+    if routes.contains_key(&pending.route) || pending.custody_identity.is_some() {
+        if let Some(((ctx, repeat), result)) = pending.repeat.zip(completion.result.as_mut()) {
+            if let Some(ctx) = ctx.upgrade() {
+                repeat.observe_shell_refusal(&ctx, &mut result.response, &mut result.text);
+            }
+        }
+    }
     bash::handle_bash_deferred_completion(
         tx,
         completion,
@@ -626,7 +636,7 @@ pub(super) async fn handle_bash_elicitation_reply(
                 // pending ask; only the direct production caller passes one.
                 None,
                 Some(pending.grants),
-                pending.repeat,
+                pending.repeat.map(|(_, repeat)| repeat),
                 pending.worker_session,
                 pending.worker_preset,
                 access_grants::alfonso_worker(identity),
