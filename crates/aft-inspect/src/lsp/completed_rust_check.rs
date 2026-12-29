@@ -521,7 +521,8 @@ fn fingerprint_with_reason(
                 return None;
             }
         }
-        let old = previous.and_then(|p| p.files.get(&path));
+        let already_read = files.get(&path);
+        let old = already_read.or_else(|| previous.and_then(|p| p.files.get(&path)));
         let mut source_bytes = None;
         // Manifests are always read, because their path dependencies also need
         // validating. Index hashes with no inode-change proof cannot be reused.
@@ -549,9 +550,15 @@ fn fingerprint_with_reason(
         if source_inputs.needs_parse(&path) {
             // Facts are keyed by the same content hash as the file stamp.
             // Unchanged sources need neither a read nor a tree-sitter parse.
-            let cached = previous
-                .filter(|_| old.is_some_and(|old| old.hash == current.hash))
-                .and_then(|previous| previous.source_facts.get(&path))
+            let cached = old
+                .filter(|old| old.hash == current.hash)
+                .and_then(|_| {
+                    if already_read.is_some() {
+                        source_inputs.facts.get(&path)
+                    } else {
+                        previous.and_then(|previous| previous.source_facts.get(&path))
+                    }
+                })
                 .cloned();
             if source_inputs.needs_module_scan(&path) && cached.is_none() && source_bytes.is_none()
             {
@@ -3112,6 +3119,15 @@ mod tests {
     }
 
     #[test]
+    fn schema_six_record_without_module_inputs_is_a_cache_miss() {
+        let (_temp, cache) = fixture();
+        let mut old = (**cache.saved.as_ref().unwrap()).clone();
+        old.schema = 6;
+        write_record(&cache.path, &old).unwrap();
+        assert!(reload(&cache).saved.is_none());
+    }
+
+    #[test]
     fn fingerprint_deadline_exceeded_refuses_saved_check() {
         let (_temp, cache) = fixture();
         assert!(cache
@@ -3233,7 +3249,7 @@ mod tests {
             "member/src/outer.rs",
             r##"
             mod inline {
-                #[cfg_attr(unix, path = r#"../../../shared.rs"#)]
+                #[/* a comment can precede the attribute */ cfg_attr(unix, path = r#"../../../shared.rs"#)]
                 mod selected;
             }
         "##,

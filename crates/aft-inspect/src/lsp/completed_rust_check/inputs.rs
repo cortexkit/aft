@@ -247,6 +247,7 @@ pub(super) struct SourceInputs {
     // fingerprints where a parent directory could have become a symlink.
     checked_components: HashSet<PathBuf>,
     resolved_paths: HashMap<PathBuf, PathBuf>,
+    missing_module_candidates: HashSet<PathBuf>,
 }
 
 impl FileFacts {
@@ -336,7 +337,7 @@ impl FileFacts {
                 }
             }
             if node.kind() == "inner_attribute_item" {
-                let attr = tokens(node.named_child(0)?, bytes, deadline)?;
+                let attr = modules::attribute_tokens(node, bytes, deadline)?;
                 if modules::has_path_attribute(&attr, deadline) {
                     expired(deadline)?;
                     return Self::refuse(path, false, unresolved);
@@ -850,9 +851,17 @@ impl SourceInputs {
                 }
                 let mut visit = |candidate: &Path| {
                     expired(deadline)?;
+                    if let Some(target) = self.resolved_paths.get(candidate) {
+                        targets.insert(target.clone());
+                        return Some(true);
+                    }
+                    if self.missing_module_candidates.contains(candidate) {
+                        return Some(false);
+                    }
                     if fs::symlink_metadata(candidate)
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                     {
+                        self.missing_module_candidates.insert(candidate.into());
                         return Some(false);
                     }
                     let Some(target) = include_path(
@@ -870,10 +879,12 @@ impl SourceInputs {
                     Some(true)
                 };
                 match module {
-                    Module::Path { scope, path } => {
+                    Module::Path { scope, paths } => {
                         let mut found = false;
-                        for candidate in modules::explicit_paths(source, scope, path) {
-                            found |= visit(&candidate)?;
+                        for path in paths {
+                            for candidate in modules::explicit_paths(source, scope, path) {
+                                found |= visit(&candidate)?;
+                            }
                         }
                         if !found {
                             return FileFacts::refuse(source, false, unresolved);

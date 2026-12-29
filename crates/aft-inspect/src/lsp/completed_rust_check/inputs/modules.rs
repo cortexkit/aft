@@ -9,7 +9,7 @@ pub(super) enum Module {
     Default(PathBuf),
     Path {
         scope: PathBuf,
-        path: String,
+        paths: Vec<String>,
     },
     Conditional {
         default: PathBuf,
@@ -70,6 +70,21 @@ pub(super) fn has_path_attribute(attr: &[Token], deadline: Instant) -> bool {
     attribute_paths(attr, &mut paths, deadline).is_none() || !paths.is_empty()
 }
 
+pub(super) fn attribute_tokens(
+    node: Node<'_>,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Option<Vec<Token>> {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        expired(deadline)?;
+        if child.kind() == "attribute" {
+            return tokens(child, bytes, deadline);
+        }
+    }
+    None
+}
+
 fn name<'a>(node: Node<'_>, bytes: &'a [u8]) -> Option<&'a str> {
     let name = node.child_by_field_name("name")?.utf8_text(bytes).ok()?;
     Some(name.strip_prefix("r#").unwrap_or(name))
@@ -87,7 +102,7 @@ pub(super) fn declaration(
         expired(deadline)?;
         match attr.kind() {
             "attribute_item" => {
-                let attr = tokens(attr.named_child(0)?, bytes, deadline)?;
+                let attr = attribute_tokens(attr, bytes, deadline)?;
                 required |= attribute_paths(&attr, &mut paths, deadline)?;
             }
             "line_comment" | "block_comment" => {}
@@ -116,12 +131,9 @@ pub(super) fn declaration(
     }
     let default: PathBuf = parts.into_iter().rev().collect();
     Some(Some(if required {
-        if paths.len() != 1 {
-            return None;
-        }
         Module::Path {
             scope: default.parent()?.into(),
-            path: paths.remove(0),
+            paths,
         }
     } else if paths.is_empty() {
         Module::Default(default)
