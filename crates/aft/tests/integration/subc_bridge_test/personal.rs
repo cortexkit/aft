@@ -473,7 +473,10 @@ fn personal_trial_route_lost_after_yes_keeps_the_keyed_result() {
         Duration::from_secs(60),
         |input| async move {
             let FakeDaemonSession {
-                mut stream, root1, ..
+                mut stream,
+                root1,
+                executor,
+                ..
             } = open_fake_daemon_session(input).await;
             bind(&mut stream, &root1).await;
             send(
@@ -485,8 +488,33 @@ fn personal_trial_route_lost_after_yes_keeps_the_keyed_result() {
             )
             .await;
             let (corr, _) = question(&mut stream).await;
+            let (entered, waiting_for_release) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let _held = executor.submit_async(
+                ProjectRootId::from_path(&root1).unwrap(),
+                Lane::Mutating,
+                "hold personal write".into(),
+                Box::new(move |_| {
+                    let _ = entered.send(());
+                    let _ = released.recv_timeout(Duration::from_secs(10));
+                    Response::success("hold personal write", json!({}))
+                }),
+            );
+            waiting_for_release.await.unwrap();
             allow(&mut stream, corr).await;
             send_route_goodbye(&mut stream, CH, 461).await;
+            send_frame(
+                &mut stream,
+                Frame::build(FrameType::Ping, control_flags(), 0, 0, 463, Vec::new()).unwrap(),
+            )
+            .await;
+            let closed = read_frame_timeout(&mut stream, "route close barrier").await;
+            assert_eq!(
+                (closed.header.ty, closed.header.corr),
+                (FrameType::Pong, 463)
+            );
+            assert!(!root1.join("approved.txt").exists());
+            release.send(()).unwrap();
             bind_at(&mut stream, &root1, CH + 1, 462).await;
             let entry = tokio::time::timeout(Duration::from_secs(8), async {
                 for corr in 470.. {
@@ -515,7 +543,11 @@ fn personal_trial_route_lost_after_yes_keeps_the_keyed_result() {
             })
             .await
             .expect("approved call must remain retrievable by its original key");
-            assert_eq!(entry["call_key"], "personal-460");
+            assert_eq!(entry["kind"], "result");
+            assert!(
+                entry["result"].is_object() && entry["result"]["isError"] != true,
+                "{entry}"
+            );
             assert_eq!(
                 std::fs::read_to_string(root1.join("approved.txt")).unwrap(),
                 "approved\n"
