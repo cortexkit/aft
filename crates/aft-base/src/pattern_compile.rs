@@ -44,6 +44,18 @@ impl CompiledRegex {
         &self,
         content: &[u8],
         stop: impl FnMut() -> bool,
+        visit: impl FnMut(usize, usize) -> bool,
+    ) {
+        self.for_each_text_match(content, false, stop, visit);
+    }
+
+    /// Search only the text between zero runs when requested. The bounded
+    /// regex search still sees the physical line for anchors and boundaries.
+    pub fn for_each_text_match(
+        &self,
+        content: &[u8],
+        zero_gaps: bool,
+        stop: impl FnMut() -> bool,
         mut visit: impl FnMut(usize, usize) -> bool,
     ) {
         let regex = self.line_search.get_or_init(|| {
@@ -65,7 +77,7 @@ impl CompiledRegex {
                 .build(self.bytes.as_str())
                 .expect("the byte regex accepted this pattern with these settings")
         });
-        for_each_grep_line(content, stop, |start, end, stop| {
+        for_each_grep_line(content, zero_gaps, stop, |start, end, stop| {
             regex
                 .find_iter(Input::new(content).span(start..end))
                 .all(|matched| !stop() && visit(matched.start(), matched.end()))
@@ -97,7 +109,7 @@ impl LiteralSearch {
             content
         };
         let finder = memchr::memmem::Finder::new(&self.needle);
-        for_each_grep_line(haystack, stop, |start, end, _stop| {
+        for_each_grep_line(haystack, false, stop, |start, end, _stop| {
             finder.find(&haystack[start..end]).is_none_or(|position| {
                 let offset = start + position;
                 visit(offset, offset + self.needle.len())
@@ -183,13 +195,27 @@ impl CompiledPattern {
 /// searching even lines with no matches.
 fn for_each_grep_line<S: FnMut() -> bool>(
     content: &[u8],
+    zero_gaps: bool,
     mut stop: S,
     mut visit: impl FnMut(usize, usize, &mut S) -> bool,
 ) {
     let mut start = 0;
-    while !stop() {
+    'lines: while !stop() {
         let end = memchr::memchr(b'\n', &content[start..]).map_or(content.len(), |lf| start + lf);
-        if !visit(start, end, &mut stop) {
+        if zero_gaps && memchr::memchr(0, &content[start..end]).is_some() {
+            let mut cursor = start;
+            while cursor < end {
+                let gap = memchr::memchr(0, &content[cursor..end]).map_or(end, |at| cursor + at);
+                if cursor < gap && (stop() || !visit(cursor, gap, &mut stop)) {
+                    break 'lines;
+                }
+                cursor = gap
+                    + content[gap..end]
+                        .iter()
+                        .take_while(|&&byte| byte == 0)
+                        .count();
+            }
+        } else if !visit(start, end, &mut stop) {
             break;
         }
         if end == content.len() {

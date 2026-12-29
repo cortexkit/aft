@@ -266,6 +266,11 @@ impl LineSelector {
                 ));
             }
             if self.line >= self.start {
+                if memchr::memchr(0, part).is_some() {
+                    // This projection may read past the clipped display line.
+                    // Don't return zero bytes or claim a display mark is raw text.
+                    return Err(std::io::Error::other("raw text contains zero bytes"));
+                }
                 self.line_bytes.extend_from_slice(part);
                 // A line longer than the whole budget cannot fit; decide now
                 // rather than read the rest of it.
