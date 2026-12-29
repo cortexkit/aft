@@ -16,6 +16,7 @@ use aft_edit::imports;
 use aft_edit::{edit, format};
 use aft_parse::{callgraph, callgraph_extractor, parser};
 
+pub mod agent_pattern;
 pub mod callgraph_store;
 pub mod calls;
 pub mod data_layer;

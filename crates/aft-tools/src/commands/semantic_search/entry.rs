@@ -1,4 +1,5 @@
 use super::*;
+use aft_index::agent_pattern::{compile_agent_pattern, AgentPattern, PatternRefusal};
 
 #[path = "entry/capture.rs"]
 pub(crate) mod capture;
@@ -125,7 +126,7 @@ fn disclose_skipped_folders_with(
 
 pub(crate) struct SearchInput<'a> {
     pub(crate) query: &'a str,
-    pub(crate) pattern: Option<(&'a str, pattern_compile::CompiledPattern)>,
+    pub(crate) pattern: Option<(&'a str, AgentPattern)>,
 }
 
 impl<'a> SearchInput<'a> {
@@ -148,9 +149,7 @@ impl<'a> SearchInput<'a> {
 }
 
 // Compile with grep's case-sensitive default and share its refusals.
-fn pattern_param(
-    req: &RawRequest,
-) -> Result<Option<(&str, pattern_compile::CompiledPattern)>, Response> {
+fn pattern_param(req: &RawRequest) -> Result<Option<(&str, AgentPattern)>, Response> {
     let pattern = match req.params.get("pattern") {
         None | Some(serde_json::Value::Null) => return Ok(None),
         Some(serde_json::Value::String(pattern)) => pattern,
@@ -165,15 +164,15 @@ fn pattern_param(
     if pattern.trim().is_empty() {
         return Ok(None);
     }
-    match pattern_compile::compile(pattern, CompileOpts::default()) {
-        CompileResult::Ok(compiled) => Ok(Some((pattern, compiled))),
-        CompileResult::InvalidPattern { message, .. } => Err(Response::error_with_data(
+    match compile_agent_pattern(pattern, CompileOpts::default()) {
+        Ok(compiled) => Ok(Some((pattern, compiled))),
+        Err(PatternRefusal::Invalid(message)) => Err(Response::error_with_data(
             &req.id,
             "invalid_pattern",
             message,
             serde_json::json!({ "pattern": pattern }),
         )),
-        CompileResult::UnsupportedSyntax { feature, .. } => Err(Response::error_with_data(
+        Err(PatternRefusal::Unsupported(feature)) => Err(Response::error_with_data(
             &req.id,
             "unsupported_pattern",
             format!(
@@ -182,6 +181,35 @@ fn pattern_param(
             serde_json::json!({ "pattern": pattern, "feature": feature }),
         )),
     }
+}
+
+pub(super) fn disclose_pattern(
+    mut response: Response,
+    original: &str,
+    pattern: &AgentPattern,
+) -> Response {
+    if response.success && pattern.repair.is_some() {
+        response.data["pattern"] = serde_json::json!(original);
+        crate::commands::grep::disclose_pattern_repair(&mut response.data, pattern.repair.as_ref());
+    }
+    response
+}
+
+pub(super) fn grep_search_pattern(
+    query: &str,
+    mode: SearchMode,
+    explicit: Option<&pattern_compile::CompiledPattern>,
+) -> CompileResult {
+    if let Some(compiled) = explicit {
+        return CompileResult::Ok(compiled.clone());
+    }
+    pattern_compile::compile(
+        query,
+        CompileOpts {
+            literal: mode == SearchMode::Literal,
+            ..CompileOpts::default()
+        },
+    )
 }
 
 #[cfg(test)]
