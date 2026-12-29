@@ -327,8 +327,8 @@ fn mutate(workload: &Workload, dir: &Path) -> Result<()> {
             edit_match::handle_edit_match,
         )?;
         ensure(
-            edited["edits_applied"] == 1 && (!workload.enabled || edited["backup_id"].is_string()),
-            "edit did not replace its target or save its undo step",
+            edited["replacements"] == 1 && (!workload.enabled || edited["backup_id"].is_string()),
+            format!("edit did not replace its target or save its undo step: {edited}"),
         )?;
     }
     let mut patch = "*** Begin Patch\n".to_owned();
@@ -352,20 +352,23 @@ fn mutate(workload: &Workload, dir: &Path) -> Result<()> {
     )?;
     ensure(
         moved["moved"] == true && (!workload.enabled || moved["backup_id"].is_string()),
-        "rename did not move its file or save its undo step",
+        format!("rename did not move its file or save its undo step: {moved}"),
     )?;
     let deleted = workload.call(
         "delete_file",
         json!({"file": dir.join("tree"), "recursive": true}),
         delete_file::handle_delete_file,
     )?;
+    // The folder itself has an undo step, too.
     ensure(
         deleted["files_deleted"] == TREE_FILES
             && (!workload.enabled
                 || deleted["backup_ids"]
                     .as_array()
-                    .is_some_and(|ids| ids.len() == TREE_FILES)),
-        "recursive delete did not remove all files or save all of their undo steps",
+                    .is_some_and(|ids| ids.len() == TREE_FILES + 1)),
+        format!(
+            "recursive delete did not remove all files or save all of their undo steps: {deleted}"
+        ),
     )
 }
 
