@@ -169,18 +169,49 @@ impl CallSession {
         self.verify_session(pid, program)
     }
 
-    /// Attribute a loopback IPv4 proxy connection using the kernel TCP table.
+    /// Attribute a loopback IPv4 proxy connection using the kernel TCP table,
+    /// by the addresses of its client and of the proxy's end.
     /// Unsupported address families fail closed, never falling back to the user.
     #[cfg(windows)]
     pub fn verify_tcp(
         &self,
-        stream: &std::net::TcpStream,
+        client: Option<std::net::SocketAddr>,
+        server: Option<std::net::SocketAddr>,
         program: Program,
     ) -> Result<VerifiedCaller, Refusal<'static>> {
         self.verify_session(
-            tcp_peer_pid(stream).ok_or_else(|| unverified(program))?,
+            tcp_peer_pid(client, server).ok_or_else(|| unverified(program))?,
             program,
         )
+    }
+
+    /// For the log after [`Self::verify_tcp`] refused: the first step that fails
+    /// now, with Windows' own error where there is one.
+    #[cfg(windows)]
+    pub fn refused_tcp_step(
+        &self,
+        client: Option<std::net::SocketAddr>,
+        server: Option<std::net::SocketAddr>,
+    ) -> String {
+        let last_error = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let Some(pid) = tcp_peer_pid(client, server) else {
+            return format!("connection_table:{}", last_error());
+        };
+        let process = match super::windows_job::ProcessHandle::open(pid) {
+            Ok(process) => process,
+            Err(error) => return format!("open:{}", error.raw_os_error().unwrap_or(0)),
+        };
+        if process.identity().is_err() {
+            return format!("identity:{}", last_error());
+        }
+        if !self.job.is_active() {
+            return "job_ended".to_owned();
+        }
+        match self.job.contains(&process.0) {
+            Ok(true) => "none_on_second_look".to_owned(),
+            Ok(false) => "outside_job".to_owned(),
+            Err(error) => format!("job_query:{}", error.raw_os_error().unwrap_or(0)),
+        }
     }
 
     #[cfg(unix)]
@@ -941,7 +972,10 @@ pub(super) fn copy_fixture_image(
 }
 
 #[cfg(windows)]
-fn tcp_peer_pid(stream: &std::net::TcpStream) -> Option<u32> {
+fn tcp_peer_pid(
+    client: Option<std::net::SocketAddr>,
+    server: Option<std::net::SocketAddr>,
+) -> Option<u32> {
     use windows_sys::Win32::{
         Foundation::ERROR_INSUFFICIENT_BUFFER,
         NetworkManagement::IpHelper::{
@@ -949,8 +983,7 @@ fn tcp_peer_pid(stream: &std::net::TcpStream) -> Option<u32> {
         },
         Networking::WinSock::AF_INET,
     };
-    let (std::net::SocketAddr::V4(server), std::net::SocketAddr::V4(client)) =
-        (stream.local_addr().ok()?, stream.peer_addr().ok()?)
+    let (std::net::SocketAddr::V4(server), std::net::SocketAddr::V4(client)) = (server?, client?)
     else {
         return None;
     };
