@@ -1,0 +1,1 @@
+- The Windows sandbox now explains why older Git for Windows versions can't start Git hooks or Git Bash.
