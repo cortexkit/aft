@@ -131,7 +131,7 @@ async fn managed_chat_scope_reaches_foreground_background_and_pty_commands() {
                 project_root: root.as_path().into(),
                 harness: "opencode".into(),
                 session_id: "same-harness-session".into(),
-                principal_id: None,
+                principal_id: Some("direct".into()),
             },
             None,
             None,
@@ -150,7 +150,13 @@ async fn managed_chat_scope_reaches_foreground_background_and_pty_commands() {
             .unwrap()
             .unwrap();
         let response = done.response_for_test();
-        assert!(response.success, "{label}: {response:?}");
+        assert!(
+            response.success
+                && response.data["exit_code"]
+                    .as_i64()
+                    .is_none_or(|code| code == 0),
+            "{label}: {response:?}"
+        );
         let mark = root.as_path().join("mark");
         let value = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
