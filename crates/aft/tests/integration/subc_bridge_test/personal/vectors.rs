@@ -219,6 +219,17 @@ fn replay(app: &'static str, test_name: &'static str) {
                 bind_personal(&mut stream, &root, channel, corr, app).await;
                 if name == "hashline" {
                     request_head_catalog(&mut stream, channel, corr + 3).await;
+                    let (_, read) = replay_call(
+                        &mut stream,
+                        channel,
+                        corr + 4,
+                        "read",
+                        json!({"path":"hello.ts"}),
+                        pi,
+                        None,
+                    )
+                    .await;
+                    assert!(!tool_result_is_error(&read), "{}", tool_result_text(&read));
                 }
                 let setup = match vector["setup"].as_str() {
                     Some("undo" | "purge") => Some((
@@ -265,6 +276,12 @@ fn replay(app: &'static str, test_name: &'static str) {
                 let reject = vector["reject"].as_u64();
                 let (asks, result) =
                     replay_call(&mut stream, channel, corr + 2, tool, args, pi, reject).await;
+                if name == "hashline" && tool_result_is_error(&result) {
+                    differences.push(format!(
+                        "{app}/{name}: the guarded edit failed: {}",
+                        tool_result_text(&result)
+                    ));
+                }
                 let mut actual = json!(asks);
                 substitute(&mut actual, root.to_str().unwrap(), FIXTURE_ROOT);
                 substitute(&mut actual, outside.to_str().unwrap(), FIXTURE_OUTSIDE);

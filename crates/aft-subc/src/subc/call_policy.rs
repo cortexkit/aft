@@ -45,6 +45,11 @@ pub fn with_tool_call_policy<T, R>(
         {
             crate::access_policy::personal_opencode_ask_route(once)
         }
+        crate::access_policy::AskRoute::Elicitation { once }
+            if identity.personal_permissions() && identity.harness == "pi" =>
+        {
+            crate::access_policy::personal_pi_ask_route(once)
+        }
         route => crate::access_policy::ask_route_guard(Some(route)),
     };
     let _read_deny = ctx.read_deny_guard();

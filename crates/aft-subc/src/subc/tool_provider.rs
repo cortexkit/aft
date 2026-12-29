@@ -1182,9 +1182,10 @@ fn render_catalog_answer(
             .tools
             .retain(|tool| model_keeps(&tool.name, uses_patch));
     }
-    // Only model-aware heads follow OpenCode's shell and edit settings.
-    let runner_head = model.filter(|_| preset == CatalogPreset::Head);
-    if runner_head.is_some() || (options.head.program && preset == CatalogPreset::Head) {
+    // Managed heads need a model to opt into these settings. A personal
+    // catalog replaces the legacy AFT tools even before model selection.
+    let runner_head = preset == CatalogPreset::Head && (model.is_some() || options.personal);
+    if runner_head || (options.head.program && preset == CatalogPreset::Head) {
         // As in the worker preset, `bash_watch` waits on the task ids `bash`
         // hands back, so it sits beside `bash_status` and is served only where
         // its own disable key and `bash` both leave it reachable.
@@ -1240,7 +1241,7 @@ fn render_catalog_answer(
     // A runner head's edit mode follows the same rule as a plugin session's:
     // hashline edits need the configured mode, an `edit` to take the patch
     // and a tagged `read` to mint the tags it addresses.
-    let registration = runner_head.map(|_| RegistrationRequest {
+    let registration = runner_head.then(|| RegistrationRequest {
         configured_enabled: options.head.hashline,
         edit_slot_survives: answer.tools.iter().any(|tool| tool.name == "edit"),
         read_slot_survives: answer.tools.iter().any(|tool| tool.name == "read"),
@@ -1305,7 +1306,7 @@ fn render_catalog_answer(
         Ok(narrowed)
     };
     let legacy_name = |name: &str| {
-        if runner_head.is_some() || options.rich_ui || options.confined {
+        if runner_head || options.rich_ui || options.confined {
             legacy_head_tool_alias(name)
         } else {
             None
