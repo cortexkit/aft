@@ -51,6 +51,20 @@ async fn bind_chat(
     kind: &str,
     session: &str,
 ) {
+    bind_chat_mode(stream, root, channel, corr, harness, kind, session, None).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bind_chat_mode(
+    stream: &mut tokio::net::TcpStream,
+    root: &std::path::Path,
+    channel: u16,
+    corr: u64,
+    harness: &str,
+    kind: &str,
+    session: &str,
+    call_mode: Option<subc_protocol::call_mode::CallMode>,
+) {
     write_bind_project_config(root, &minimal_bind_doc());
     let host = Principal::Reserved {
         module_id: "thalamus-harness".into(),
@@ -79,7 +93,7 @@ async fn bind_chat(
             "tool-provider".into(),
             "v1".into(),
         )])),
-        call_mode: None,
+        call_mode,
     })
     .unwrap();
     body["identity"]["project_root"] = json!(root);

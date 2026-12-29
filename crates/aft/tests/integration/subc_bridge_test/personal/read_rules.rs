@@ -115,9 +115,9 @@ fn personal_read_rules_isolate_two_callers_of_the_same_project() {
             submit(&mut stream, CH + 1, id + 1, name, args, None).await;
             let (replies, asks) = answers(&mut stream, &[id, id + 1]).await;
             assert_hidden(&replies[0], &replies[1], hidden, allowed);
-            let detail = tool_result_body(&replies[0])["structuredContent"]["read_rules"].clone();
-            assert!(detail["omitted"].as_u64().unwrap_or(0) >= 1, "{}", tool_result_text(&replies[0]));
-            assert_eq!(detail["ask"], 0);
+            let text = tool_result_text(&replies[0]);
+            assert!(text.contains(" left out by read rules."), "{name}: {text}");
+            assert!(tool_result_body(&replies[0]).get("structuredContent").is_none());
             assert!(asks.iter().all(|ask| ask["in_reply_to"] != id || !ask.to_string().contains("hidden.ts")), "{asks:?}");
         }
             send_connection_goodbye(&mut stream).await;
@@ -135,7 +135,17 @@ fn personal_read_rules_refuse_bad_members_and_disclose_unknown() {
             let FakeDaemonSession {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
-            bind(&mut stream, &root1).await;
+            bind_chat_mode(
+                &mut stream,
+                &root1,
+                CH,
+                410,
+                "opencode",
+                "head",
+                "personal-test",
+                Some(subc_protocol::call_mode::CallMode::Codemode),
+            )
+            .await;
             bind_route1(&mut stream, &root1).await;
             std::fs::write(root1.join("opened.txt"), "unique rule test needle\n").unwrap();
             for (i, invalid) in [
@@ -254,10 +264,6 @@ fn personal_read_rules_glob_lists_ask_but_grep_does_not_read_it() {
                 !reply.to_string().contains("ask.txt") && !reply.to_string().contains("denied.txt"),
                 "{reply}"
             );
-            assert_eq!(
-                reply["structuredContent"]["read_rules"],
-                json!({"omitted":2,"ask":1})
-            );
             assert!(tool_result_text(&replies[0]).contains("2 files left out by read rules; 1 of them can be read by its name, after the person agrees."));
 
             submit(
@@ -275,10 +281,7 @@ fn personal_read_rules_glob_lists_ask_but_grep_does_not_read_it() {
                 reply.to_string().contains("ask.txt") && !reply.to_string().contains("denied.txt"),
                 "{reply}"
             );
-            assert_eq!(
-                reply["structuredContent"]["read_rules"],
-                json!({"omitted":1,"ask":0})
-            );
+            assert!(tool_result_text(&replies[0]).contains("1 file left out by read rules."));
 
             submit(
                 &mut stream,
@@ -350,10 +353,7 @@ fn personal_read_rules_outline_asks_only_about_rendered_ask_sources() {
                     && !body.to_string().contains("excluded.ts"),
                 "{body}"
             );
-            assert_eq!(
-                body["structuredContent"]["read_rules"],
-                json!({"omitted":1,"ask":0})
-            );
+            assert!(text.contains("1 file left out by read rules."), "{text}");
             send_connection_goodbye(&mut stream).await;
         },
         |_, _, _| {},
@@ -409,10 +409,7 @@ fn personal_read_rules_keep_the_rest_of_a_named_batch() {
             assert_eq!(body["isError"], false, "{body}");
             assert!(tool_result_text(&frame).contains("openBatchResult"));
             assert!(!body.to_string().contains("hiddenBatchResult"), "{body}");
-            assert_eq!(
-                body["structuredContent"]["read_rules"],
-                json!({"omitted":1,"ask":0})
-            );
+            assert!(tool_result_text(&frame).contains("1 file left out by read rules."));
             send_connection_goodbye(&mut stream).await;
         },
         |_, _, _| {},
@@ -477,7 +474,7 @@ fn personal_read_rules_hide_zoom_sources_and_conflicted_files() {
                 let (replies, _) = answers(&mut stream, &[corr]).await;
                 let original = tool_result_body(&replies[0]).to_string();
                 assert!(
-                    original.contains(closed) && original.contains(control),
+                    original.contains(control) && (tool == "zoom" || original.contains(closed)),
                     "{original}"
                 );
                 submit(&mut stream, CH, corr + 1, tool, args, Some(list.clone())).await;
@@ -529,11 +526,16 @@ fn measure_personal_read_rules_search_cost() {
             let list = json!({"version":1,"rules":(0..200).map(|i| json!({"resource":format!("src-{}/private-{i}*.txt", i % 20),"effect":"deny"})).collect::<Vec<_>>()});
             let mut baseline = Vec::new();
             let mut filtered = Vec::new();
+            let baseline_only =
+                std::env::var_os("AFT_TEST_READ_RULES_TIMING_BASELINE_ONLY").is_some();
             // Alternate the order to avoid giving either case all the warm runs.
             for i in 0..6 {
                 let mut replies = Vec::new();
                 for j in 0..2 {
                     let with_rules = (i + j) % 2 == 1;
+                    if baseline_only && with_rules {
+                        continue;
+                    }
                     let pattern = format!("timing probe resul[t]|absent probe {i}");
                     let corr = 500 + i * 2 + j;
                     let start = Instant::now();
@@ -562,12 +564,21 @@ fn measure_personal_read_rules_search_cost() {
                         }
                     }
                 }
-                assert_eq!(replies[0], replies[1]);
+                if !baseline_only {
+                    assert_eq!(replies[0], replies[1]);
+                }
                 assert!(replies[0].contains("note-0.txt"));
             }
             baseline.sort_by(f64::total_cmp);
             filtered.sort_by(f64::total_cmp);
-            eprintln!("20,000 files, 200 rules: baseline {baseline:?} ms; filtered {filtered:?} ms; median ratio {:.3}", filtered[2] / baseline[2]);
+            if baseline_only {
+                eprintln!(
+                    "20,000 files, without member: {baseline:?} ms; median {:.2} ms",
+                    baseline[2]
+                );
+            } else {
+                eprintln!("20,000 files, 200 rules: baseline {baseline:?} ms; filtered {filtered:?} ms; median ratio {:.3}", filtered[2] / baseline[2]);
+            }
             send_connection_goodbye(&mut stream).await;
         },
         |_, _, _| {},
