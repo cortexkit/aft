@@ -3,6 +3,11 @@ use std::path::{Path, PathBuf};
 use crate::sandbox_profile::SandboxProfile;
 use aft_db::login_files::{cargo_credential_denies, credential_floor_paths};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod program_floor;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use program_floor::apply as apply_program_floor;
+
 /// Credential clients may use HOME, the password database, or explicit config
 /// overrides. Include read/write denies for every location at every non-Off level,
 /// without private-store exceptions. Backends enforce them or report their limits.

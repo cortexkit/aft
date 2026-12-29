@@ -664,6 +664,25 @@ fn native_program_door_queue_discards_a_late_yes_after_client_disappears() {
 }
 
 #[test]
+fn native_program_closing_docker_ps_asks_without_a_login_file() {
+    skip_if_landlock_absent!();
+    let f = Fixture::new();
+    let home = f._root.path().join("empty-home");
+    fs::create_dir(&home).unwrap();
+    f.executable("docker", "printf 'approved docker %s\\n' \"$*\"");
+    let state = State::new(&f);
+    let env = HashMap::from([("HOME".to_owned(), home.display().to_string())]);
+    let handler = decision(&f, state.clone(), SandboxEscape::Ask, env.clone(), once);
+    let output = run(&f, handler, "docker ps", env);
+    assert!(
+        output.lines().any(|line| line == "approved docker ps"),
+        "{output}"
+    );
+    assert_eq!(state.take_seen(), ["docker ps"]);
+    assert!(!home.join(".docker/config.json").exists());
+}
+
+#[test]
 fn native_program_door_decision_hands_only_the_approved_call_to_the_supervisor() {
     skip_if_landlock_absent!();
     let f = fixture();

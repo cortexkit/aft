@@ -91,6 +91,10 @@ pub fn can_ask_scope(offered: bool) -> CanAskScope {
     CanAskScope(CAN_ASK.with(|slot| slot.replace(offered)))
 }
 
+pub(crate) fn can_ask() -> bool {
+    CAN_ASK.with(std::cell::Cell::get)
+}
+
 /// Keep what [`find`] needs to know about the launch.
 /// `git_cards` says whether Git's approval cards for logins are switched on.
 pub(super) fn note_launch(
@@ -101,7 +105,7 @@ pub(super) fn note_launch(
     powershell: bool,
 ) {
     metadata.closed_logins = plan.enforced_level().map(|_| ClosedLogins {
-        can_ask: CAN_ASK.with(std::cell::Cell::get),
+        can_ask: can_ask(),
         gh_broker: env.contains_key(crate::gh_shim_worker_broker::SOCKET_ENV),
         git_cards,
         places: Some(places::AtLaunch::scan(metadata, plan, powershell)),
