@@ -296,6 +296,71 @@ fn local_proxy_client_fixture() {
     let _ = std::io::stdin().read_line(&mut line);
 }
 
+/// What CortexKit's service does to AFT before it starts: other programs of the
+/// same user can query, wait for and end this process, and nothing else. An
+/// administrator's debug privilege would pass over that, so it goes as well.
+#[cfg(windows)]
+fn close_this_process_to_its_own_user() {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, LocalFree},
+        Security::{
+            AdjustTokenPrivileges,
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            SetKernelObjectSecurity, DACL_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_ADJUST_PRIVILEGES,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    // PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE.
+    let rules: Vec<u16> = "D:P(A;;0x101001;;;OW)(A;;0x101001;;;WD)\0"
+        .encode_utf16()
+        .collect();
+    let mut descriptor = std::ptr::null_mut();
+    let mut token = std::ptr::null_mut();
+    unsafe {
+        assert_ne!(
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                rules.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            ),
+            0
+        );
+        assert_ne!(
+            SetKernelObjectSecurity(
+                GetCurrentProcess(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor,
+            ),
+            0
+        );
+        LocalFree(descriptor);
+        assert_ne!(
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token),
+            0
+        );
+        assert_ne!(
+            AdjustTokenPrivileges(
+                token,
+                1,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            0
+        );
+        CloseHandle(token);
+    }
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener
+        .try_clone()
+        .expect_err("a process closed like AFT's can't copy a socket");
+}
+
 #[test]
 fn local_proxy_public_forwarding_and_peer_fences() {
     const TEST: &str = "secret_proxy::local_tests::local_proxy_public_forwarding_and_peer_fences";
@@ -312,6 +377,8 @@ fn local_proxy_public_forwarding_and_peer_fences() {
         );
         return;
     }
+    #[cfg(windows)]
+    close_this_process_to_its_own_user();
     aft_base::platform_tls::install_default_provider();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

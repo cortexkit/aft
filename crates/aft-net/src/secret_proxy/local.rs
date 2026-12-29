@@ -1,5 +1,6 @@
 //! Local git delivery admits only the call's verified remote-helper image.
 
+use super::shared_socket::SharedSocket;
 use super::ProxyError;
 use crate::local_secret::caller::{CallSession, ProcessIdentity, VerifiedCaller};
 use crate::local_secret::refusal::Program;
@@ -23,12 +24,12 @@ pub struct LocalDelivery {
 #[derive(Clone)]
 pub(super) struct AcceptedPeer {
     caller: VerifiedCaller,
-    socket: std::sync::Arc<std::net::TcpStream>,
+    socket: SharedSocket,
 }
 
 impl AcceptedPeer {
     pub(super) fn close(&self) {
-        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        self.socket.close();
     }
 }
 
@@ -39,7 +40,7 @@ pub struct GitPeer {
     pub(crate) caller: VerifiedCaller,
     pub(crate) argv: Vec<String>,
     pub(crate) workdir: PathBuf,
-    socket: std::sync::Arc<std::net::TcpStream>,
+    socket: SharedSocket,
 }
 
 impl GitPeer {
@@ -52,7 +53,7 @@ impl GitPeer {
     }
 
     pub(crate) fn close(&self) {
-        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        self.socket.close();
     }
 }
 
@@ -138,7 +139,7 @@ impl LocalDelivery {
     pub(super) fn accept(
         &self,
         socket: tokio::net::TcpStream,
-    ) -> Option<(tokio::net::TcpStream, AcceptedPeer)> {
+    ) -> Option<(SharedSocket, AcceptedPeer)> {
         let slot = self.session.lock();
         let Some(session) = slot.as_ref() else {
             tracing::warn!(
@@ -153,28 +154,27 @@ impl LocalDelivery {
                 Program::Git,
             )
             .ok()?;
-        let socket = socket.into_std().ok()?;
+        let socket = SharedSocket::new(socket);
+        #[cfg(windows)]
+        let (client, server) = socket.ends();
         #[cfg(windows)]
         let caller = session
-            .verify_tcp(&socket, Program::Git)
+            .verify_tcp(client, server, Program::Git)
             .and_then(|caller| caller.recheck(session, Program::Git).map(|()| caller))
             .inspect_err(|_| {
                 tracing::warn!(
-                    code = %session.refused_tcp_step(&socket),
+                    code = %session.refused_tcp_step(client, server),
                     "a program connected to a command's sign-in proxy and could not be verified"
                 );
             })
             .ok()?;
         #[cfg(not(windows))]
         caller.recheck(session, Program::Git).ok()?;
-        let retained = std::sync::Arc::new(socket.try_clone().ok()?);
-        Some((
-            tokio::net::TcpStream::from_std(socket).ok()?,
-            AcceptedPeer {
-                caller,
-                socket: retained,
-            },
-        ))
+        let peer = AcceptedPeer {
+            caller,
+            socket: socket.clone(),
+        };
+        Some((socket, peer))
     }
 
     pub(super) fn git_peer(&self, accepted: &AcceptedPeer) -> Option<GitPeer> {
@@ -208,24 +208,22 @@ impl LocalDelivery {
         self.custody(&peer.caller, &peer.socket)
     }
 
-    fn custody(&self, caller: &VerifiedCaller, socket: &std::net::TcpStream) -> bool {
+    fn custody(&self, caller: &VerifiedCaller, socket: &SharedSocket) -> bool {
         let slot = self.session.lock();
         let Some(session) = slot.as_ref() else {
             return false;
         };
         caller.recheck(session, Program::Git).is_ok() && {
+            let (client, server) = socket.ends();
             #[cfg(unix)]
             {
-                super::peer::owner_pid_for(
-                    socket.peer_addr().ok(),
-                    socket.local_addr().ok(),
-                    session.leader().pid as i32,
-                ) == Some(caller.identity().pid)
+                super::peer::owner_pid_for(client, server, session.leader().pid as i32)
+                    == Some(caller.identity().pid)
             }
             #[cfg(windows)]
             {
                 session
-                    .verify_tcp(socket, Program::Git)
+                    .verify_tcp(client, server, Program::Git)
                     .is_ok_and(|current| current.identity() == caller.identity())
             }
         }
