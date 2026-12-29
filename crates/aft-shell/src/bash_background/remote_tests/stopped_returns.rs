@@ -158,6 +158,17 @@ async fn runon_disk_full_returns_use_the_saved_terminal_after_restart() {
     };
     let mut sink = TaskSink::new(&original, task.clone()).unwrap();
     let mut consumer = exec::StreamConsumer::resume(point);
+    // The vector starts at the first return chunk, after the job's output.
+    consumer
+        .consume(
+            StreamRecord::Output(Output::new(
+                0,
+                OutputStream::Stdout,
+                BytePayload(Vec::new()),
+            )),
+            &mut sink,
+        )
+        .unwrap();
     let detail = "rule=disk_full; output_incomplete=true; extra";
     // The full-disk terminal arrived, but a missing chunk stopped settlement.
     // The daemon's replay sends the normal terminal from the vector; only the
@@ -180,10 +191,10 @@ async fn runon_disk_full_returns_use_the_saved_terminal_after_restart() {
     }
     let saved = read_task(&paths.json).unwrap().remote.unwrap();
     assert!(saved.returned_files.is_none());
-    assert_eq!(
-        saved.gap_recovery.unwrap().terminal.refusal_detail(),
-        Some(detail)
-    );
+    assert_eq!(saved.return_first_seq, Some(1));
+    let gap = saved.gap_recovery.unwrap();
+    assert_eq!(gap.from_seq, 3);
+    assert_eq!(gap.terminal.refusal_detail(), Some(detail));
     std::mem::forget(sink.returns.take());
     drop(sink);
     drop(task);
@@ -194,6 +205,9 @@ async fn runon_disk_full_returns_use_the_saved_terminal_after_restart() {
     restarted.replay_session(&root, "session").unwrap();
     let done = terminal(&restarted, &task_id).await;
     assert_eq!(done.exit_code, Some(0), "{}", done.output_preview);
+    assert!(done.output_preview.contains(
+        "dist/app.bin: kept your file, because the build server's disk was full and this one may be incomplete. The returned copy is dist/app.bin.returned-00000001"
+    ), "{}", done.output_preview);
     assert_eq!(
         fs::read(root.join("dist/app.bin")).unwrap(),
         b"good local file"
@@ -202,9 +216,6 @@ async fn runon_disk_full_returns_use_the_saved_terminal_after_restart() {
         fs::read(root.join("dist/app.bin.returned-00000001")).unwrap(),
         b"0123456789"
     );
-    assert!(done.output_preview.contains(
-        "dist/app.bin: kept your file, because the build server's disk was full and this one may be incomplete. The returned copy is dist/app.bin.returned-00000001"
-    ), "{}", done.output_preview);
 }
 
 #[test]
