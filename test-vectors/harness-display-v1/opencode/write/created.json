@@ -1,0 +1,45 @@
+{
+  "tool": "write",
+  "name": "created",
+  "args": {
+    "path": "fresh.txt",
+    "content": "🌱"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "created": true,
+    "diff": {
+      "before": "",
+      "after": "🌱",
+      "additions": 1,
+      "deletions": 0
+    },
+    "formatted": false
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "diff": "Index: /harness-fixture/fresh.txt\n===================================================================\n--- /harness-fixture/fresh.txt\n+++ /harness-fixture/fresh.txt\n@@ -1,1 +1,1 @@\n+🌱\n-\n",
+      "filediff": {
+        "file": "/harness-fixture/fresh.txt",
+        "patch": "Index: /harness-fixture/fresh.txt\n===================================================================\n--- /harness-fixture/fresh.txt\n+++ /harness-fixture/fresh.txt\n@@ -1,1 +1,1 @@\n+🌱\n-\n",
+        "additions": 1,
+        "deletions": 0
+      },
+      "files": [
+        {
+          "file": "/harness-fixture/fresh.txt",
+          "patch": "Index: /harness-fixture/fresh.txt\n===================================================================\n--- /harness-fixture/fresh.txt\n+++ /harness-fixture/fresh.txt\n@@ -1,1 +1,1 @@\n+🌱\n-\n",
+          "additions": 1,
+          "deletions": 0,
+          "status": "added"
+        }
+      ],
+      "diagnostics": {},
+      "title": "fresh.txt"
+    }
+  }
+}

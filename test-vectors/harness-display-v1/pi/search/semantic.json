@@ -1,0 +1,35 @@
+{
+  "tool": "search",
+  "name": "semantic",
+  "args": {
+    "query": "say hello"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "results": [
+      {
+        "file": "note.txt",
+        "start_line": 1
+      }
+    ],
+    "semantic_status": "ready"
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "details": {
+      "id": "fixture",
+      "success": true,
+      "text": "Fixture reply",
+      "results": [
+        {
+          "file": "note.txt",
+          "start_line": 1
+        }
+      ],
+      "semantic_status": "ready"
+    }
+  }
+}

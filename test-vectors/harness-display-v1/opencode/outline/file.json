@@ -1,0 +1,21 @@
+{
+  "tool": "outline",
+  "name": "file",
+  "args": {
+    "target": "note.rs"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "content_files": [],
+    "outline": [
+      {
+        "name": "hello"
+      }
+    ]
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": null
+}

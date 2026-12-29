@@ -1,0 +1,29 @@
+{
+  "tool": "edit",
+  "name": "diff-preview-omitted",
+  "args": {
+    "path": "note.txt",
+    "oldString": "ältere",
+    "newString": "neuere"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "diff": {
+      "additions": 16000,
+      "deletions": 16000,
+      "truncated": true
+    },
+    "diff_preview_omitted": true
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "diff": "",
+      "diagnostics": {},
+      "title": "note.txt"
+    }
+  }
+}

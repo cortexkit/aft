@@ -4,6 +4,28 @@ pub mod catalog_presence;
 pub mod module_list;
 
 pub const RESULT_FORMAT: &str = "tool-result/v1";
+/// Optional tool-result metadata used only for drawing a harness tool card.
+pub const HARNESS_DISPLAY_META_KEY: &str = "cortexkit/harness-display";
+
+/// Remove the optional card without touching other metadata or result fields.
+pub fn remove_harness_display(result: &mut serde_json::Value) -> bool {
+    let Some(result) = result.as_object_mut() else {
+        return false;
+    };
+    let Some(meta) = result
+        .get_mut("_meta")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    if meta.remove(HARNESS_DISPLAY_META_KEY).is_none() {
+        return false;
+    }
+    if meta.is_empty() {
+        result.remove("_meta");
+    }
+    true
+}
 
 use crate::list_envelope::ListEnvelope;
 

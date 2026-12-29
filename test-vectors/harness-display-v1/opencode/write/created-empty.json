@@ -1,0 +1,44 @@
+{
+  "tool": "write",
+  "name": "created-empty",
+  "args": {
+    "path": "empty.txt",
+    "content": ""
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "created": true,
+    "diff": {
+      "before": "",
+      "after": "",
+      "additions": 0,
+      "deletions": 0
+    }
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "diff": "Index: /harness-fixture/empty.txt\n===================================================================\n--- /harness-fixture/empty.txt\n+++ /harness-fixture/empty.txt\n",
+      "filediff": {
+        "file": "/harness-fixture/empty.txt",
+        "patch": "Index: /harness-fixture/empty.txt\n===================================================================\n--- /harness-fixture/empty.txt\n+++ /harness-fixture/empty.txt\n",
+        "additions": 0,
+        "deletions": 0
+      },
+      "files": [
+        {
+          "file": "/harness-fixture/empty.txt",
+          "patch": "Index: /harness-fixture/empty.txt\n===================================================================\n--- /harness-fixture/empty.txt\n+++ /harness-fixture/empty.txt\n",
+          "additions": 0,
+          "deletions": 0,
+          "status": "added"
+        }
+      ],
+      "diagnostics": {},
+      "title": "empty.txt"
+    }
+  }
+}

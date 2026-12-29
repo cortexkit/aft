@@ -1,0 +1,81 @@
+{
+  "tool": "apply_patch",
+  "name": "rename-delete-add",
+  "args": {
+    "patchText": "*** Begin Patch\n*** Update File: old.txt\n*** Move to: new.txt\n@@\n-older\n+newer\n*** Delete File: gone.txt\n*** Add File: added.txt\n+new\n*** End Patch"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "title": "Patch applied",
+    "metadata": {
+      "diff": "--- old.txt\n+++ new.txt\n@@ -1,2 +1,2 @@\n shared\n-older\n+newer\n\n--- gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
+      "files": [
+        {
+          "relativePath": "new.txt",
+          "sourcePath": "old.txt",
+          "type": "update",
+          "patch": "--- old.txt\n+++ new.txt\n@@ -1,2 +1,2 @@\n shared\n-older\n+newer\n",
+          "additions": 1,
+          "deletions": 1
+        },
+        {
+          "filePath": "/harness-fixture/gone.txt",
+          "relativePath": "gone.txt",
+          "type": "delete",
+          "patch": "--- gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
+          "additions": 0,
+          "deletions": 1
+        },
+        {
+          "file": "/harness-fixture/added.txt",
+          "relativePath": "added.txt",
+          "type": "add",
+          "patch": "@@ -0,0 +1 @@\n+new\n",
+          "additions": 1,
+          "deletions": 0
+        }
+      ]
+    }
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "diff": "--- old.txt\n+++ new.txt\n@@ -1,2 +1,2 @@\n shared\n-older\n+newer\n\n--- gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
+      "files": [
+        {
+          "relativePath": "new.txt",
+          "sourcePath": "old.txt",
+          "type": "update",
+          "patch": "--- old.txt\n+++ new.txt\n@@ -1,2 +1,2 @@\n shared\n-older\n+newer\n",
+          "additions": 1,
+          "deletions": 1,
+          "file": "new.txt",
+          "status": "modified"
+        },
+        {
+          "filePath": "/harness-fixture/gone.txt",
+          "relativePath": "gone.txt",
+          "type": "delete",
+          "patch": "--- gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
+          "additions": 0,
+          "deletions": 1,
+          "file": "/harness-fixture/gone.txt",
+          "status": "deleted"
+        },
+        {
+          "file": "/harness-fixture/added.txt",
+          "relativePath": "added.txt",
+          "type": "add",
+          "patch": "@@ -0,0 +1 @@\n+new\n",
+          "additions": 1,
+          "deletions": 0,
+          "status": "added"
+        }
+      ],
+      "title": "Patch applied"
+    }
+  }
+}
