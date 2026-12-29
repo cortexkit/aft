@@ -159,5 +159,5 @@ fn forwarded_signal_and_disconnect_end_the_program() {
     drop(client);
     assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap());
     assert!(started.elapsed() >= DISCONNECT_GRACE);
-    assert!(crate::process::group_exited(supervisor_pid as i32));
+    assert!(aft_base::process::group_exited(supervisor_pid as i32));
 }

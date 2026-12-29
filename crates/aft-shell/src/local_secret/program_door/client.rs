@@ -148,6 +148,7 @@ fn exec_inside(launch: &ClientLaunch, arguments: &[OsString]) -> i32 {
     REFUSED
 }
 
+#[derive(Debug, Eq, PartialEq)]
 enum Outcome {
     Unavailable,
     Inside,
@@ -306,4 +307,110 @@ fn exit_by_signal(signal: i32) -> i32 {
         libc::raise(signal);
     }
     REFUSED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(program: &str) -> ClientLaunch {
+        ClientLaunch {
+            program: program.into(),
+            executable: "/bin/false".into(),
+            endpoint: "/does-not-exist".into(),
+            initial: Environment::new(),
+            command_names: BTreeSet::new(),
+            inside: false,
+            no_login: false,
+        }
+    }
+
+    #[test]
+    fn absent_door_only_allows_the_documented_inside_cases() {
+        let mut launch = client("vercel");
+        let vercel = asked_programs::lookup("vercel");
+        let empty = Environment::new();
+        let current = [("VERCEL_TOKEN".into(), "unchanged from AFT".into())].into();
+        assert!(!may_fall_back(&launch, vercel, &["deploy"], &empty));
+        assert!(may_fall_back(&launch, vercel, &["deploy"], &current));
+        launch.initial = current.clone();
+        assert!(!may_fall_back(&launch, vercel, &["deploy"], &current));
+        launch.command_names.insert("VERCEL_TOKEN".into());
+        assert!(may_fall_back(&launch, vercel, &["deploy"], &current));
+        assert!(!may_fall_back(&launch, vercel, &["deploy"], &empty));
+        launch.no_login = true;
+        assert!(may_fall_back(&launch, vercel, &["deploy"], &empty));
+        assert!(!may_fall_back(&launch, vercel, &["login"], &empty));
+
+        let mut launch = client("kubectl");
+        let kubectl = asked_programs::lookup("kubectl");
+        launch.no_login = true;
+        let pointer = [("KUBECONFIG".into(), "".into())].into();
+        assert!(!may_fall_back(&launch, kubectl, &["get"], &pointer));
+        launch.inside = true;
+        assert!(may_fall_back(&launch, kubectl, &["get"], &pointer));
+        launch.program = "sudo".into();
+        assert!(!may_fall_back(
+            &launch,
+            asked_programs::lookup("sudo"),
+            &["whoami"],
+            &empty
+        ));
+    }
+
+    #[test]
+    fn only_a_pre_receipt_disconnect_can_fall_back() {
+        let request = Request::new(
+            "vercel".into(),
+            vec!["deploy".into()],
+            "/project".into(),
+            &Environment::new(),
+            &Environment::new(),
+        );
+        let started = || Reply::Started {
+            shown_call: Some("vercel deploy".into()),
+            notices: vec![],
+        };
+        for (replies, expected) in [
+            (vec![], Outcome::Unavailable),
+            (vec![Reply::Received], Outcome::Exit(126)),
+            (vec![Reply::Received, started()], Outcome::Exit(126)),
+            (vec![Reply::Received, Reply::RunInside], Outcome::Inside),
+            (
+                vec![Reply::Received, started(), Reply::RunInside],
+                Outcome::Exit(126),
+            ),
+            (
+                vec![
+                    Reply::Received,
+                    started(),
+                    Reply::Ended {
+                        result: End::Exit { code: 43 },
+                    },
+                ],
+                Outcome::Exit(43),
+            ),
+            (
+                vec![
+                    Reply::Received,
+                    started(),
+                    Reply::Ended {
+                        result: End::Signal {
+                            signal: libc::SIGINT,
+                        },
+                    },
+                ],
+                Outcome::Signal(libc::SIGINT),
+            ),
+        ] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            for reply in replies {
+                server
+                    .write_all(&super::super::wire::reply_frame(&reply).unwrap())
+                    .unwrap();
+            }
+            drop(server);
+            assert_eq!(follow_replies(&client, &request), expected);
+        }
+    }
 }

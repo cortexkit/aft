@@ -7,7 +7,6 @@ use crate::local_secret::refusal::SudoRefusal;
 use aft_base::pinned_dir::PinnedDir;
 use aft_base::process_identity::ProcessIdentity;
 use serde::{Deserialize, Serialize};
-use std::ffi::OsStr;
 use std::io::{self, Write};
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
@@ -300,11 +299,84 @@ impl BgTaskRegistry {
             }
             #[cfg(target_os = "macos")]
             ancestry.stop_escaped(record.pgid);
-            if let Some(note) = crate::local_secret::sudo::root_left_running(record.process.pid) {
-                result.root = Some(note);
+            if let Some(SudoRefusal::RootLeftRunning { mut pids }) =
+                crate::local_secret::sudo::root_left_running(record.process.pid)
+            {
+                pids.retain(|pid| {
+                    // SAFETY: signal zero checks permission without delivering a signal.
+                    (unsafe { libc::kill(*pid as i32, 0) }) == -1
+                        && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+                });
+                if !pids.is_empty() {
+                    if let Some(SudoRefusal::RootLeftRunning { pids: previous }) = &mut result.root
+                    {
+                        previous.extend(pids);
+                        previous.sort_unstable();
+                        previous.dedup();
+                    } else {
+                        result.root = Some(SudoRefusal::RootLeftRunning { pids });
+                    }
+                }
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_door_stop_checks_the_recorded_process_birth() {
+        let storage = tempfile::tempdir().unwrap();
+        let task =
+            super::super::super::persistence::allocate_task_layout(storage.path(), "session")
+                .unwrap();
+        let record_name = std::ffi::OsStr::new("door-start-0000000000000001");
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        aft_base::process::start_new_session(&mut command);
+        let mut child = command.spawn().unwrap();
+        let birth = ProcessIdentity::of(child.id()).unwrap();
+        let pgid = child.id() as i32;
+        let wrong = Record {
+            process: ProcessIdentity::from_epoch(
+                birth.pid,
+                birth.started_at_ms.saturating_sub(100_000),
+            ),
+            pgid,
+            #[cfg(target_os = "linux")]
+            scope: None,
+        };
+        let write = |record| {
+            super::super::super::persistence::randomized_atomic_replace(
+                &task.dirs.control,
+                record_name,
+                &serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        };
+        write(wrong);
+        let registry = BgTaskRegistry::default();
+        assert!(
+            !registry
+                .terminate_door_starts(&task.paths, "test")
+                .signalled
+        );
+        assert!(child.try_wait().unwrap().is_none());
+        write(Record {
+            process: birth,
+            pgid,
+            #[cfg(target_os = "linux")]
+            scope: None,
+        });
+        assert!(
+            registry
+                .terminate_door_starts(&task.paths, "test")
+                .signalled
+        );
+        assert!(!child.wait().unwrap().success());
     }
 }
 

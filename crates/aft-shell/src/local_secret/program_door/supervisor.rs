@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -84,7 +84,7 @@ impl PreparedStart {
     }
 
     fn stage_stream(self, client: UnixStream, mut command: Command) -> io::Result<Staged> {
-        let (mut owner, supervisor) = UnixStream::pair()?;
+        let (owner, supervisor) = UnixStream::pair()?;
         owner.set_read_timeout(Some(BOOTSTRAP_TIMEOUT))?;
         owner.set_write_timeout(Some(BOOTSTRAP_TIMEOUT))?;
         command
@@ -185,7 +185,16 @@ fn supervise_from_stdin() -> io::Result<()> {
     let mut control = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     control.write_all(&std::process::id().to_be_bytes())?;
     let mut marker = [0];
-    let received = super::super::ancillary::receive(control.as_raw_fd(), &mut marker)?;
+    let received = loop {
+        match super::super::ancillary::receive(control.as_raw_fd(), &mut marker) {
+            Ok(received) => break received,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                wait_for_bootstrap(&control)?
+            }
+            Err(error) => return Err(error),
+        }
+    };
     if received.truncated || received.bytes != 1 || marker != [1] {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -219,6 +228,23 @@ fn supervise_from_stdin() -> io::Result<()> {
             working_directory: cwd,
         },
     )
+}
+
+fn wait_for_bootstrap(control: &UnixStream) -> io::Result<()> {
+    let mut event = libc::pollfd {
+        fd: control.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: event is one writable pollfd; closing the parent's socket also
+    // wakes the wait, so a failed handoff cannot leave a waiting supervisor.
+    if unsafe { libc::poll(&mut event, 1, -1) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn supervise(
@@ -378,7 +404,7 @@ fn terminate_disconnected(child: &mut Child) {
     let deadline = Instant::now() + DISCONNECT_GRACE;
     while Instant::now() < deadline {
         if child.try_wait().is_ok_and(|status| status.is_some())
-            && crate::process::process_group_identities(own as i32)
+            && aft_base::process::process_group_identities(own as i32)
                 .is_ok_and(|members| members.iter().all(|member| member.pid == own))
         {
             return;
