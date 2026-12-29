@@ -185,7 +185,7 @@ fn audit2_temp_delete_unreadable_reason_names_first_failing_entry() {
         }
     }
     let restore = RestorePermissions(blocked.clone());
-    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
     assert!(
         std::fs::read_dir(&blocked).is_err(),
         "requires an unprivileged test user"

@@ -79,7 +79,10 @@ pub fn project(
     );
     let bounded = bound(display, has_truncated);
     if bounded.is_none() {
-        log::debug!("harness display omitted for {tool}: exceeds the serialized display budget");
+        tracing::debug!(
+            tool,
+            "a tool call's display data is left out: it is too large"
+        );
     }
     bounded
 }

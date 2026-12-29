@@ -761,7 +761,7 @@ fn parent_glob_names_a_ready_childs_unreadable_folder_beside_a_walked_child() {
         |root| {
             let locked = root.join("alpha/locked");
             write(&locked, "hidden.rs", "pub fn hidden() {}\n");
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
             let restore_on_panic = Restore(locked.clone());
             assert_eq!(
                 std::fs::read_dir(&locked)
