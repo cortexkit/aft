@@ -191,6 +191,7 @@ fn root_reclaim_identity_is_resolved_before_spawn_admission() {
                     super::super::HardKill::After(Duration::from_secs(30)),
                     None,
                     storage.path().into(),
+                    storage.path(),
                     super::super::TaskSlot::Background { max: 0 },
                     false,
                     false,

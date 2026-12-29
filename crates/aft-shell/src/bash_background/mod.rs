@@ -1850,6 +1850,7 @@ pub fn spawn_with_secrets(
             hard_kill,
             config.bash.memory_limit_mib,
             storage_dir.clone(),
+            &child_storage_root,
             slot,
             notify_on_completion,
             compressed,

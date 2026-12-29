@@ -1,0 +1,1 @@
+- Git commands of your Fonsos are much faster in small repositories: AFT no longer stands between Git and every hook. Needs Git 2.54 or newer.

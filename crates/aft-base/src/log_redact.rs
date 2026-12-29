@@ -1560,7 +1560,7 @@ pub fn is_secret_environment_key(key: &str) -> bool {
         return false;
     }
     // Git's numbered config variables carry a setting NAME in GIT_CONFIG_KEY_<n>
-    // (AFT itself injects core.hooksPath this way). The name is not a secret,
+    // (AFT itself injects its Git hook configuration this way). The name is not a secret,
     // and dropping it alone while GIT_CONFIG_COUNT and GIT_CONFIG_VALUE_<n>
     // stay makes every git child exit with "missing config key".
     if key

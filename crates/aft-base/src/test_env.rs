@@ -222,7 +222,7 @@ pub fn hermetic_git_env_guard() -> HermeticGitEnvGuard {
         _global: ScopedEnvVar::set(global_key, global_value),
         _system: ScopedEnvVar::set(system_key, system_value),
         // Agent children on hosts with git.co_author enabled carry
-        // GIT_CONFIG_COUNT/KEY_0/VALUE_0 (core.hooksPath injection), and git's
+        // GIT_CONFIG_COUNT/KEY_n/VALUE_n (managed hook injection), and git's
         // env scope outranks a test repo's local config - zeroing the count
         // neutralizes the whole injected block for in-process git spawns.
         _config_count: ScopedEnvVar::set("GIT_CONFIG_COUNT", OsStr::new("0")),
