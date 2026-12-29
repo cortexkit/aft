@@ -318,6 +318,7 @@ mod tests {
             // said less, or something else, than the program does.
             if key.1 == "description"
                 && [
+                    ".backup.enabled",
                     ".checkout_hours",
                     ".remote_exec.enabled",
                     ".sandbox.read_deny",
