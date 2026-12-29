@@ -79,10 +79,24 @@ fn entries(directory: &Path) -> impl Iterator<Item = fs::DirEntry> {
         .filter_map(Result::ok)
 }
 
+/// These folders hold a handful of entries. The limit only keeps a command's
+/// start short if somebody stores something else there; the sockets that the
+/// services are known by are listed by name and don't depend on this walk.
+const MAX_WALKED_ENTRIES: usize = 2_000;
+
 fn collect_sockets(directory: &Path, sockets: &mut BTreeSet<PathBuf>) {
     let mut directories = vec![directory.to_path_buf()];
+    let mut walked = 0;
     while let Some(dir) = directories.pop() {
         for entry in entries(&dir) {
+            walked += 1;
+            if walked > MAX_WALKED_ENTRIES {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    log::warn!("sandbox: a service folder has too many entries to look for all of its sockets");
+                });
+                return;
+            }
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
