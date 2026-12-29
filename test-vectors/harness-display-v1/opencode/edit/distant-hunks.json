@@ -1,0 +1,46 @@
+{
+  "tool": "edit",
+  "name": "distant-hunks",
+  "args": {
+    "path": "note.txt",
+    "oldString": "ältere",
+    "newString": "neuere"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "created": false,
+    "diff": {
+      "before": "Line 1 🌱\nLine 2 🌱\nLine 3 🌱\nLine 4 🌱\nLine 5 🌱\nLine 6 🌱\nLine 7 🌱\nLine 8 🌱\nLine 9 🌱\nLine 10 🌱\nLine 11 🌱\nLine 12 🌱\nLine 13 🌱\nLine 14 🌱\nLine 15 🌱\nLine 16 🌱\nLine 17 🌱\nLine 18 🌱\nLine 19 🌱\nLine 20 🌱\nLine 21 🌱\nLine 22 🌱\nLine 23 🌱\nLine 24 🌱\nLine 25 🌱\nLine 26 🌱\nLine 27 🌱\nLine 28 🌱\n",
+      "after": "Line 1 🌱\nLine 2 🌱\nLine 3 🌱\nLine 4 🌱\nLine 5 🌱\nLine 6 🌱\nChanged 7\nLine 8 🌱\nLine 9 🌱\nLine 10 🌱\nLine 11 🌱\nLine 12 🌱\nLine 13 🌱\nLine 14 🌱\nLine 15 🌱\nLine 16 🌱\nLine 17 🌱\nLine 18 🌱\nLine 19 🌱\nLine 20 🌱\nChanged 21\nLine 22 🌱\nLine 23 🌱\nLine 24 🌱\nLine 25 🌱\nLine 26 🌱\nLine 27 🌱\nLine 28 🌱\n",
+      "additions": 1,
+      "deletions": 1
+    },
+    "formatted": false
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "diff": "Index: /harness-fixture/note.txt\n===================================================================\n--- /harness-fixture/note.txt\n+++ /harness-fixture/note.txt\n@@ -4,7 +4,7 @@\n Line 4 🌱\n Line 5 🌱\n Line 6 🌱\n+Changed 7\n-Line 7 🌱\n Line 8 🌱\n Line 9 🌱\n Line 10 🌱\n@@ -18,7 +18,7 @@\n Line 18 🌱\n Line 19 🌱\n Line 20 🌱\n+Changed 21\n-Line 21 🌱\n Line 22 🌱\n Line 23 🌱\n Line 24 🌱\n",
+      "filediff": {
+        "file": "/harness-fixture/note.txt",
+        "patch": "Index: /harness-fixture/note.txt\n===================================================================\n--- /harness-fixture/note.txt\n+++ /harness-fixture/note.txt\n@@ -4,7 +4,7 @@\n Line 4 🌱\n Line 5 🌱\n Line 6 🌱\n+Changed 7\n-Line 7 🌱\n Line 8 🌱\n Line 9 🌱\n Line 10 🌱\n@@ -18,7 +18,7 @@\n Line 18 🌱\n Line 19 🌱\n Line 20 🌱\n+Changed 21\n-Line 21 🌱\n Line 22 🌱\n Line 23 🌱\n Line 24 🌱\n",
+        "additions": 1,
+        "deletions": 1
+      },
+      "files": [
+        {
+          "file": "/harness-fixture/note.txt",
+          "patch": "Index: /harness-fixture/note.txt\n===================================================================\n--- /harness-fixture/note.txt\n+++ /harness-fixture/note.txt\n@@ -4,7 +4,7 @@\n Line 4 🌱\n Line 5 🌱\n Line 6 🌱\n+Changed 7\n-Line 7 🌱\n Line 8 🌱\n Line 9 🌱\n Line 10 🌱\n@@ -18,7 +18,7 @@\n Line 18 🌱\n Line 19 🌱\n Line 20 🌱\n+Changed 21\n-Line 21 🌱\n Line 22 🌱\n Line 23 🌱\n Line 24 🌱\n",
+          "additions": 1,
+          "deletions": 1,
+          "status": "modified"
+        }
+      ],
+      "diagnostics": {},
+      "title": "note.txt"
+    }
+  }
+}

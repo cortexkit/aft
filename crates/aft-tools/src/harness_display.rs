@@ -93,7 +93,8 @@ fn select(source: &Value, fields: &[(&str, &str)], target: &mut Map<String, Valu
 }
 
 fn hashline(args: &Value, reply: &Value) -> bool {
-    args["patch"].is_string() || reply.get("diff_preview_omitted").is_some()
+    args["patch"].is_string()
+        || (reply.get("diff").is_none() && reply.get("classifications").is_some())
 }
 
 fn live_task(reply: &Value) -> bool {

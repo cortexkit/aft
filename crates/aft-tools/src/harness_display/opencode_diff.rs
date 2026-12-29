@@ -131,16 +131,7 @@ fn lcs(a: &[&str], b: &[&str], prefix: usize, suffix: usize) -> Vec<u8> {
     result
 }
 
-pub(super) fn myers(a: &[&str], b: &[&str]) -> Option<Vec<u8>> {
-    let prefix = a.iter().zip(b).take_while(|(a, b)| a == b).count();
-    if prefix == a.len().min(b.len()) {
-        let mut steps = vec![EQUAL; prefix];
-        steps.resize(
-            a.len().max(b.len()),
-            if a.len() > b.len() { DELETE } else { INSERT },
-        );
-        return Some(steps);
-    }
+fn myers(a: &[&str], b: &[&str]) -> Option<Vec<u8>> {
     let n = a.len() as isize;
     let m = b.len() as isize;
     let max_depth = (n + m).min(1_731);

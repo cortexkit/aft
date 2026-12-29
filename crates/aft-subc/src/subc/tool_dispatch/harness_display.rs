@@ -44,6 +44,18 @@ pub(in crate::subc) fn enabled(ctx: &AppContext, identity: &RouteIdentity) -> Op
     Some(harness)
 }
 
+pub(in crate::subc) fn replay_policy(
+    executor: &Executor,
+    identity: &RouteIdentity,
+) -> wire::ToolResponsePolicy {
+    let mut policy = identity.reply_policy();
+    policy.harness_display = policy.harness_display.and_then(|_| {
+        let ctx = executor.actor_context(&identity.root)?;
+        enabled(&ctx, identity)
+    });
+    policy
+}
+
 pub(in crate::subc) fn attach(
     harness: Option<Harness>,
     tool: &str,
@@ -79,7 +91,9 @@ pub(in crate::subc) fn attach(
         }
     }
     if let Some(input) = input {
-        reply["diff"] = input.diff;
+        if let Some(diff) = input.diff {
+            reply["diff"] = diff;
+        }
         if let Some(preview) = input.preview {
             reply["preview_diff"] = json!(preview);
         }

@@ -1,7 +1,10 @@
-use super::opencode_diff::{myers, DELETE, EQUAL, INSERT};
+use super::opencode_diff::{DELETE, EQUAL, INSERT};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 const CONTEXT: usize = 4;
+const MAX_PATHS: usize = 1_500_000;
+const MAX_WORK: usize = 25_000_000;
 
 // Pi compares line tokens including their terminators. Its displayed rows
 // strip CR only after the comparison, so a change of newline still appears.
@@ -15,7 +18,7 @@ pub(super) fn from_contents(before: &str, after: &str) -> Option<(String, Option
         .max(after.bytes().filter(|&b| b == b'\n').count()))
     .to_string()
     .len();
-    let steps = myers(&a, &b)?;
+    let steps = diff_lines(&a, &b)?;
     let mut out = String::new();
     let (mut old, mut new, mut cursor) = (0, 0, 0);
     let mut first = None;
@@ -61,7 +64,7 @@ pub(super) fn from_contents(before: &str, after: &str) -> Option<(String, Option
                             line.strip_suffix('\n').unwrap_or(line),
                         );
                     }
-                    if left + right < len {
+                    if left + right < len && right != 0 {
                         let _ = writeln!(out, " {:width$} ...", "");
                     }
                     for i in len - right..len {
@@ -74,6 +77,9 @@ pub(super) fn from_contents(before: &str, after: &str) -> Option<(String, Option
                             line.strip_suffix('\n').unwrap_or(line),
                         );
                     }
+                    if left + right < len && right == 0 {
+                        let _ = writeln!(out, " {:width$} ...", "");
+                    }
                 }
                 old += len;
                 new += len;
@@ -83,6 +89,98 @@ pub(super) fn from_contents(before: &str, after: &str) -> Option<(String, Option
     }
     out.pop();
     Some((out, first))
+}
+
+fn diff_lines(old: &[&str], new: &[&str]) -> Option<Vec<u8>> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if prefix == old.len().min(new.len()) {
+        let mut steps = vec![EQUAL; prefix];
+        steps.resize(
+            old.len().max(new.len()),
+            if old.len() > new.len() {
+                DELETE
+            } else {
+                INSERT
+            },
+        );
+        return Some(steps);
+    }
+
+    // Pi's diffLines is Myers with graph-edge pruning. Following the same
+    // diagonals preserves the chosen occurrence of repeated lines.
+    struct Path {
+        previous: u32,
+        equal: u32,
+        step: u8,
+    }
+    let mut paths = Vec::<Path>::new();
+    let mut frontier = HashMap::from([(0, (prefix as isize, u32::MAX))]);
+    let (n, m) = (old.len() as isize, new.len() as isize);
+    let (mut lower, mut upper) = (isize::MIN, isize::MAX);
+    let mut work = 0;
+    for depth in 1..=n + m {
+        let mut diagonal = (-depth).max(lower);
+        while diagonal <= depth.min(upper) {
+            work += 1;
+            if work > MAX_WORK || paths.len() >= MAX_PATHS {
+                return None;
+            }
+            let remove = frontier.remove(&(diagonal - 1)).filter(|(x, _)| *x < n);
+            let add = frontier
+                .get(&(diagonal + 1))
+                .copied()
+                .filter(|(x, _)| (1..=m).contains(&(*x - diagonal)));
+            let branch = match (remove, add) {
+                (Some((removed, _)), Some((added, previous))) if removed < added => {
+                    Some((added, previous, INSERT))
+                }
+                (Some((removed, previous)), _) => Some((removed + 1, previous, DELETE)),
+                (None, Some((added, previous))) => Some((added, previous, INSERT)),
+                (None, None) => None,
+            };
+            if let Some((origin, previous, step)) = branch {
+                let mut x = origin;
+                let mut y = x - diagonal;
+                while x < n && y < m && old[x as usize] == new[y as usize] {
+                    x += 1;
+                    y += 1;
+                    work += 1;
+                    if work > MAX_WORK {
+                        return None;
+                    }
+                }
+                let last = paths.len() as u32;
+                paths.push(Path {
+                    previous,
+                    equal: (x - origin) as u32,
+                    step,
+                });
+                if x == n && y == m {
+                    let mut steps = Vec::new();
+                    let mut id = last;
+                    while let Some(path) = paths.get(id as usize) {
+                        steps.resize(steps.len() + path.equal as usize, EQUAL);
+                        steps.push(path.step);
+                        id = path.previous;
+                    }
+                    steps.resize(steps.len() + prefix, EQUAL);
+                    steps.reverse();
+                    return Some(steps);
+                }
+                frontier.insert(diagonal, (x, last));
+                if x == n {
+                    upper = upper.min(diagonal - 1);
+                }
+                if y == m {
+                    lower = lower.max(diagonal + 1);
+                }
+            } else {
+                frontier.remove(&diagonal);
+            }
+            diagonal += 2;
+        }
+    }
+    None
 }
 
 fn row(out: &mut String, marker: char, line: usize, width: usize, text: &str) {
