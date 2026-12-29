@@ -12,6 +12,11 @@ pub(super) fn add(profile: &mut SandboxProfile, access: &AccessPolicy) -> Result
     let roots = profile.writable_roots.clone();
     let write_grants = access.shell_grants(AccessOperation::Write);
     for root in &roots {
+        // The first folder is the checkout. A command may create a repository
+        // there, so it needs the person's settings without one as well.
+        if root == &roots[0] || git::in_repository(root) {
+            git::add_settings(profile, root);
+        }
         // Scanning a configured folder must not grant writes outside it to a
         // linked repository's shared Git store.
         let grant_linked_git = access

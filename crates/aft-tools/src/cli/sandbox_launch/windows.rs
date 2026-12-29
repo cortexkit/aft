@@ -132,7 +132,7 @@ impl Launch {
         let cwd = std::fs::canonicalize(&self.cwd)
             .map(|path| aft_base::windows_path::normalize_windows_path(&path))
             .unwrap_or_else(|_| self.cwd.clone());
-        mxc_policy::open_denied_cwd_ancestors(
+        mxc_policy::open_denied_ancestors(
             &mut request["filesystem"],
             &cwd,
             &profile.writable_roots,

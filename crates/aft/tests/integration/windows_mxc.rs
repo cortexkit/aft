@@ -16,6 +16,8 @@ struct Fixture {
     project: PathBuf,
     storage: PathBuf,
     binary: PathBuf,
+    /// The person's home folder, where a test needs files in it.
+    home: Option<PathBuf>,
 }
 
 impl Fixture {
@@ -44,6 +46,7 @@ impl Fixture {
             project,
             storage,
             binary,
+            home: None,
         })
     }
 
@@ -63,6 +66,12 @@ impl Fixture {
         env_provider: Option<Value>,
     ) -> AftProcess {
         let mut env = vec![("SHELL", shell)];
+        if let Some(home) = &self.home {
+            env.extend([
+                ("HOME", home.as_os_str()),
+                ("USERPROFILE", home.as_os_str()),
+            ]);
+        }
         if deny_egress {
             env.push(("AFT_TEST_MXC_EGRESS_DENY", OsStr::new("1")));
         }
@@ -309,8 +318,14 @@ fn windows_mxc_bootstrap_child_cannot_write_outside_grants() {
     assert_eq!(std::fs::read_to_string(protected).unwrap(), "unchanged");
 }
 
-#[test]
-fn windows_mxc_worker_checkout_keeps_project_controls_readonly() {
+/// Run a PowerShell command as a coding worker does, with its jail, and expect
+/// it to end with 0. A worker checkout can sit under a private store.
+fn run_as_worker(
+    fixture: &Fixture,
+    checkout: &Path,
+    mode: aft::config::SandboxMode,
+    command: &str,
+) {
     use aft::bash_background::{BashShell, BgTaskRegistry, HardKill};
     use aft::config::{Config, SandboxMode, SandboxRoles};
     use aft::context::AppContext;
@@ -319,6 +334,90 @@ fn windows_mxc_worker_checkout_keeps_project_controls_readonly() {
         resolve_sandbox_spawn, windows_mxc, with_worker_jail, AuthenticatedPrincipal,
         RequestedSandboxTier, SandboxTaskKind, SpawnPlan,
     };
+
+    let storage = &fixture.storage;
+    let ctx = AppContext::new(
+        Box::new(TreeSitterProvider::new()),
+        Config {
+            project_root: Some(checkout.to_path_buf()),
+            storage_dir: Some(storage.clone()),
+            ..Config::default()
+        },
+    );
+    ctx.update_config(|config| {
+        config.sandbox.profile = SandboxRoles {
+            head: SandboxMode::Off,
+            worker: mode,
+        };
+    });
+    with_worker_jail(true, || {
+        // Fixture::new checked support using the real AFT binary. The test
+        // process isn't a launcher, so point the plan at that binary too.
+        let mut plan = windows_mxc::with_test_support(windows_mxc::Support::Available, || {
+            resolve_sandbox_spawn(
+                &ctx,
+                &AuthenticatedPrincipal::FirstParty,
+                RequestedSandboxTier::Native,
+                SandboxTaskKind::BashForeground,
+                storage,
+                None,
+            )
+        });
+        let SpawnPlan::Launcher {
+            ref profile,
+            ref mut launcher_path,
+            ..
+        } = plan
+        else {
+            panic!("expected a native worker plan: {plan:?}");
+        };
+        assert!(profile.worker_jail);
+        assert_eq!(profile.mode, mode);
+        *launcher_path = fixture.binary.clone();
+
+        let registry = BgTaskRegistry::new(Default::default());
+        let task = registry
+            .spawn_with_shell(
+                plan,
+                command,
+                BashShell::Powershell,
+                PathBuf::from("pwsh.exe"),
+                SESSION.into(),
+                checkout.to_path_buf(),
+                Default::default(),
+                HardKill::After(Duration::from_secs(30)),
+                None,
+                storage.clone(),
+                1,
+                false,
+                false,
+                Some(checkout.to_path_buf()),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            let state = registry
+                .status(&task, SESSION, Some(checkout), Some(storage), 4096)
+                .unwrap();
+            if state.info.status.is_terminal() {
+                assert_eq!(
+                    state.exit_code,
+                    Some(0),
+                    "{mode}: expected checkout {}. Launcher and guest output:\n{}\nStatus: {state:?}",
+                    checkout.display(),
+                    state.output_preview
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "{mode}: {state:?}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
+}
+
+#[test]
+fn windows_mxc_worker_checkout_keeps_project_controls_readonly() {
+    use aft::config::SandboxMode;
 
     let Some(fixture) = Fixture::new() else {
         return;
@@ -336,93 +435,22 @@ fn windows_mxc_worker_checkout_keeps_project_controls_readonly() {
     std::fs::write(storage.join("private.txt"), "private").unwrap();
     std::fs::create_dir(storage.join("peer")).unwrap();
     std::fs::write(storage.join("peer/private.txt"), "private").unwrap();
-    let ctx = AppContext::new(
-        Box::new(TreeSitterProvider::new()),
-        Config {
-            project_root: Some(project.clone()),
-            storage_dir: Some(storage.clone()),
-            ..Config::default()
-        },
-    );
     for mode in [SandboxMode::Standard, SandboxMode::Strict] {
-        ctx.update_config(|config| {
-            config.sandbox.profile = SandboxRoles {
-                head: SandboxMode::Off,
-                worker: mode,
-            };
-        });
-        with_worker_jail(true, || {
-            // Fixture::new checked support using the real AFT binary. The test
-            // process isn't a launcher, so point the plan at that binary too.
-            let mut plan = windows_mxc::with_test_support(windows_mxc::Support::Available, || {
-                resolve_sandbox_spawn(
-                    &ctx,
-                    &AuthenticatedPrincipal::FirstParty,
-                    RequestedSandboxTier::Native,
-                    SandboxTaskKind::BashForeground,
-                    storage,
-                    None,
-                )
-            });
-            let SpawnPlan::Launcher {
-                ref profile,
-                ref mut launcher_path,
-                ..
-            } = plan
-            else {
-                panic!("expected a native worker plan: {plan:?}");
-            };
-            assert!(profile.worker_jail);
-            assert_eq!(profile.mode, mode);
-            *launcher_path = fixture.binary.clone();
-
-            let registry = BgTaskRegistry::new(Default::default());
-            let task = registry
-                .spawn_with_shell(
-                    plan,
-                    concat!(
-                        "Write-Output (\"MXC guest cwd: {0}\" -f $PWD.Path)\n",
-                        ".\\guest.exe write allowed.txt\nif ($LASTEXITCODE -ne 0) { exit 1 }\n",
-                        ".\\guest.exe read .mcp.json\nif ($LASTEXITCODE -ne 0) { exit 2 }\n",
-                        ".\\guest.exe write .mcp.json\nif ($LASTEXITCODE -ne 31) { exit 3 }\n",
-                        ".\\guest.exe write .envrc\nif ($LASTEXITCODE -ne 31) { exit 4 }\n",
-                        ".\\guest.exe read ..\\private.txt\nif ($LASTEXITCODE -ne 31) { exit 5 }\n",
-                        ".\\guest.exe read ..\\peer\\private.txt\nif ($LASTEXITCODE -ne 31) { exit 6 }\n",
-                        "exit 0",
-                    ),
-                    BashShell::Powershell,
-                    PathBuf::from("pwsh.exe"),
-                    SESSION.into(),
-                    project.clone(),
-                    Default::default(),
-                    HardKill::After(Duration::from_secs(30)),
-                    None,
-                    storage.clone(),
-                    1,
-                    false,
-                    false,
-                    Some(project.clone()),
-                )
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(45);
-            loop {
-                let state = registry
-                    .status(&task, SESSION, Some(project), Some(storage), 4096)
-                    .unwrap();
-                if state.info.status.is_terminal() {
-                    assert_eq!(
-                        state.exit_code,
-                        Some(0),
-                        "{mode}: expected checkout {}. Launcher and guest output:\n{}\nStatus: {state:?}",
-                        project.display(),
-                        state.output_preview
-                    );
-                    break;
-                }
-                assert!(Instant::now() < deadline, "{mode}: {state:?}");
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        });
+        run_as_worker(
+            &fixture,
+            project,
+            mode,
+            concat!(
+                "Write-Output (\"MXC guest cwd: {0}\" -f $PWD.Path)\n",
+                ".\\guest.exe write allowed.txt\nif ($LASTEXITCODE -ne 0) { exit 1 }\n",
+                ".\\guest.exe read .mcp.json\nif ($LASTEXITCODE -ne 0) { exit 2 }\n",
+                ".\\guest.exe write .mcp.json\nif ($LASTEXITCODE -ne 31) { exit 3 }\n",
+                ".\\guest.exe write .envrc\nif ($LASTEXITCODE -ne 31) { exit 4 }\n",
+                ".\\guest.exe read ..\\private.txt\nif ($LASTEXITCODE -ne 31) { exit 5 }\n",
+                ".\\guest.exe read ..\\peer\\private.txt\nif ($LASTEXITCODE -ne 31) { exit 6 }\n",
+                "exit 0",
+            ),
+        );
         assert_eq!(std::fs::read_to_string(&control).unwrap(), "{}");
         assert!(!missing.exists());
         assert_eq!(
@@ -722,6 +750,163 @@ fn windows_mxc_runs_the_ssh_client_in_windows() {
     let command =
         r#"cmd.exe /c "$env:SystemRoot\System32\OpenSSH\ssh.exe -V 2>&1"; exit $LASTEXITCODE"#;
     expect(&mut aft, command, "OpenSSH_for_Windows_", 0);
+}
+
+/// A repository as a person has it: names with umlauts, spaces and `&`, a
+/// `.gitconfig` that includes another file, and per-worktree settings, which
+/// CortexKit turns on with the first coding worker of a project.
+fn person_with_a_repository(mut fixture: Fixture) -> Fixture {
+    let base = fixture.project.parent().unwrap().to_path_buf();
+    let home = base.join("Jörg Müller");
+    fixture.project = home.join("Documents").join("Projekt Äpfel & Öl");
+    std::fs::create_dir_all(&fixture.project).unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[include]\n\tpath = work.gitconfig\n\tpath = empty.gitconfig\n[init]\n\tdefaultBranch = main\n",
+    )
+    .unwrap();
+    std::fs::write(home.join("empty.gitconfig"), "").unwrap();
+    std::fs::write(
+        home.join("work.gitconfig"),
+        "[user]\n\tname = Jörg Müller\n\temail = joerg@example.invalid\n",
+    )
+    .unwrap();
+    fixture.home = Some(home);
+    std::fs::write(fixture.project.join("secret-plan.txt"), "main folder only").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "secret-plan.txt"],
+        &["commit", "-qm", "outer"],
+        &["config", "extensions.worktreeConfig", "true"],
+    ] {
+        person_git(&fixture, &fixture.project, args);
+    }
+    fixture
+}
+
+fn person_git(fixture: &Fixture, folder: &Path, args: &[&str]) -> String {
+    let home = fixture.home.as_ref().unwrap();
+    let output = Command::new("git.exe")
+        .arg("-C")
+        .arg(folder)
+        .args(args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// What an agent does all day. Each step ends the command when Git fails.
+const COMMIT: &str = r"foreach ($step in 'status --short', 'log --oneline', 'add basket.txt', 'commit -qm inner', 'rev-parse HEAD') { git $step.Split(' '); if ($LASTEXITCODE -ne 0) { exit 1 } }; 'GIT_WORKED'";
+
+#[test]
+fn windows_mxc_git_works_with_a_gitconfig_and_per_worktree_settings() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let fixture = person_with_a_repository(fixture);
+    let project = fixture.project.clone();
+    std::fs::write(project.join("basket.txt"), "Korb").unwrap();
+    let mut aft = fixture.daemon(false, 0);
+    expect(&mut aft, COMMIT, "GIT_WORKED", 0);
+    assert_eq!(
+        person_git(&fixture, &project, &["log", "-1", "--format=%an %s"]).trim(),
+        "Jörg Müller inner"
+    );
+
+    // The same through Git Bash, which has its own idea of a home folder.
+    let bash =
+        std::env::var_os("AFT_TEST_WINDOWS_MXC_BASH").expect("pinned Git Bash from CI setup");
+    std::fs::write(project.join("second.txt"), "Apfel").unwrap();
+    let mut through_bash = fixture.daemon_with_shell(false, 0, &bash);
+    for (command, marker) in [
+        ("git add second.txt", ""),
+        ("git commit -qm bash", ""),
+        ("git log -1 --format=%an-%s", "Jörg Müller-bash"),
+    ] {
+        let response = run_with_shell(&mut through_bash, command, false, "bash");
+        expect_response(&response, command, marker, 0);
+    }
+    drop(through_bash);
+
+    // A folder without a repository needs the person's settings as well.
+    expect(
+        &mut aft,
+        "git init -q nested; if ($LASTEXITCODE -ne 0) { exit 1 }; 'INIT_WORKED'",
+        "INIT_WORKED",
+        0,
+    );
+
+    // Both settings files stay closed for writing.
+    let own = project.join(".git/config.worktree");
+    expect(
+        &mut aft,
+        "Set-Content -LiteralPath .git/config.worktree -Value '[core]' -ErrorAction Stop",
+        "",
+        1,
+    );
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "");
+    let gitconfig = fixture.home.as_ref().unwrap().join(".gitconfig");
+    let before = std::fs::read_to_string(&gitconfig).unwrap();
+    expect(&mut aft, "git config --global user.name x", "", 255);
+    assert_eq!(std::fs::read_to_string(&gitconfig).unwrap(), before);
+}
+
+#[test]
+fn windows_mxc_git_works_in_a_workers_own_checkout() {
+    use aft::config::SandboxMode;
+
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let fixture = person_with_a_repository(fixture);
+    let main = fixture.project.clone();
+    // This test starts the command from its own process, whose home folder is
+    // not the fixture's. The name for the commits comes from the repository.
+    for (key, value) in [
+        ("user.name", "Jörg Müller"),
+        ("user.email", "joerg@example.invalid"),
+    ] {
+        person_git(&fixture, &main, &["config", key, value]);
+    }
+    let guest = std::env::var_os("AFT_TEST_WINDOWS_MXC_GUEST").unwrap();
+    // Workers get their checkouts in the data folder, far from the project.
+    let worktrees = fixture.storage.join("worktrees");
+    std::fs::create_dir(&worktrees).unwrap();
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let branch = format!("task-{mode}");
+        let checkout = worktrees.join(&branch);
+        person_git(
+            &fixture,
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-qb",
+                &branch,
+                checkout.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(checkout.join("basket.txt"), "Korb").unwrap();
+        std::fs::copy(&guest, checkout.join("guest.exe")).unwrap();
+        let quoted = |path: &Path| path.to_str().unwrap().replace('\'', "''");
+        // The main folder's own files stay closed although the way to its Git
+        // store is open now.
+        let command = format!(
+            "{COMMIT}\n.\\guest.exe read '{}'\nif ($LASTEXITCODE -ne 31) {{ exit 2 }}\n\
+             .\\guest.exe write '{}'\nif ($LASTEXITCODE -ne 31) {{ exit 3 }}\nexit 0",
+            quoted(&main.join("secret-plan.txt")),
+            quoted(&main.join("new.txt")),
+        );
+        run_as_worker(&fixture, &checkout, mode, &command);
+        assert_eq!(
+            person_git(&fixture, &main, &["log", "-1", "--format=%an %s", &branch]).trim(),
+            "Jörg Müller inner"
+        );
+        assert!(!main.join("new.txt").exists());
+    }
 }
 
 #[test]
