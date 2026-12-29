@@ -51,13 +51,8 @@ pub(super) fn schema(generator: &mut schemars::SchemaGenerator) -> schemars::Sch
         }),
     );
     schema.insert(
-        "properties".into(),
-        Value::Object(
-            PRIVILEGED_PROGRAMS
-                .into_iter()
-                .map(|name| (name.into(), json!({"const": "ask"})))
-                .collect(),
-        ),
+        "patternProperties".into(),
+        json!({(format!("^({})$", PRIVILEGED_PROGRAMS.join("|"))): {"const": "ask"}}),
     );
     schema
 }

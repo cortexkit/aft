@@ -1135,13 +1135,15 @@ fn sandbox_programs_declaration_is_live_user_only_and_guarded() {
     assert_eq!(programs["x-ck-kind"], "json");
     assert_eq!(programs["x-ck-apply"], "live");
     assert_eq!(programs["x-ck-layers"], json!(["user"]));
-    // Without an opt-out, a change to this JSON setting requires presence.
-    assert!(programs.get("x-ck-guards").is_none());
+    assert!(!schema.is_ordinary("/sandbox/programs"));
 
     let context = ValidationContext::default();
     let value =
         json!({"sandbox": {"programs": {"acme-tool_2.0+build": "ask", "docker": "inside"}}});
     assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+    let before = json!({"sandbox": {"programs": {"docker": "ask"}}});
+    assert_eq!(schema.without_ordinary_changes(&before, &value), value);
+    assert_eq!(schema.without_ordinary_changes(&value, &before), before);
     for layer in [Layer::Workspace, Layer::Project] {
         assert!(schema.validate_layer(layer, &value, &context).is_err());
     }
