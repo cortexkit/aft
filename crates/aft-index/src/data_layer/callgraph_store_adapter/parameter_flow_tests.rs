@@ -61,14 +61,14 @@ fn trace_data_follows_a_parameter_that_only_a_callback_has() {
         ("lib.go", "package p\nfunc sink(input int) {}\nfunc entry() { run(func(x int) { sink(x) }) }\n"),
         ("lib.py", "def sink(input): pass\ndef entry():\n    def inner(x):\n        sink(x)\n    run(inner)\n"),
     ] {
-        assert_eq!(sink_hops(file, source), ["input~"], "{source}");
+        assert_eq!(sink_hops(file, source), ["input"], "{source}");
     }
 }
 
 #[test]
 fn trace_data_keeps_an_outer_name_apart_from_a_later_callback_parameter() {
     let ts = "let x = 1;\nfunction captured_sink(captured: number) {}\nfunction other_sink(other: number) {}\nfunction entry() { run(() => captured_sink(x)); run((x) => other_sink(x)); }";
-    assert_eq!(sink_hops("lib.ts", ts), ["captured~"]);
+    assert_eq!(sink_hops("lib.ts", ts), ["captured"]);
 }
 
 #[test]
