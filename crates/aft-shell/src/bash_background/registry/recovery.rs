@@ -1326,6 +1326,13 @@ impl BgTaskRegistry {
         wait_on_kill_signal_gate_for_test(&format!("{}:before-exit-probe", metadata.task_id));
         let (marker, process_alive, memory_reason) =
             self.replay_exit_observation(&mut metadata, &paths, process_is_alive);
+        #[cfg(unix)]
+        if metadata.is_terminal() || marker.is_some() || !process_alive {
+            let door_stop = self.terminate_door_starts(&paths, "replayed_task_door_cleanup");
+            if let Some(root) = door_stop.root {
+                metadata.sudo_refusal = Some(root);
+            }
+        }
         match metadata.status {
             BgTaskStatus::Starting => {
                 let completion_was_delivered = metadata.completion_delivered;

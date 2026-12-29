@@ -1,0 +1,389 @@
+use super::super::helper::Connection;
+use super::client::FORWARDED;
+use super::{
+    check_directory, shown_call, Descriptors, End, Environment, OutsideEnvironment,
+    ProgramIdentity, Reply, Start, Stop,
+};
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const SUPERVISOR_ARG: &str = "__program-door-supervisor";
+const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Serialize, Deserialize)]
+struct Call {
+    program: String,
+    arguments: Vec<OsString>,
+    cwd: OsString,
+    executable: ProgramIdentity,
+    environment: Environment,
+    shown: String,
+}
+
+/// Keep the text shown for approval, the authorized executable's identity and
+/// the working directory together. Replacing the executable while approval is
+/// pending must not authorize the replacement.
+pub struct PreparedStart {
+    call: Call,
+    descriptors: Descriptors,
+    omitted: Vec<OsString>,
+}
+
+impl PreparedStart {
+    pub fn new(
+        start: Start,
+        executable: ProgramIdentity,
+        environment: OutsideEnvironment,
+    ) -> Result<Self, Stop> {
+        check_directory(
+            start.request.program(),
+            start.request.working_directory(),
+            start.descriptors.working_directory.as_fd(),
+        )?;
+        let shown = shown_call(&start.request, environment.assignments())
+            .map_err(|error| error.reason(&start.request))?;
+        let omitted = environment.omitted().to_vec();
+        Ok(Self {
+            call: Call {
+                program: start.request.program().to_owned(),
+                arguments: start.request.arguments().map(OsString::from).collect(),
+                cwd: start.request.working_directory().as_os_str().to_owned(),
+                executable,
+                environment: environment.values,
+                shown,
+            },
+            descriptors: start.descriptors,
+            omitted,
+        })
+    }
+
+    pub fn shown_call(&self) -> &str {
+        &self.call.shown
+    }
+    pub fn program(&self) -> &str {
+        &self.call.program
+    }
+    pub fn omitted(&self) -> &[OsString] {
+        &self.omitted
+    }
+
+    pub(crate) fn stage(self, connection: &Connection, command: Command) -> io::Result<Staged> {
+        let client = connection
+            .duplicate_door_stream()
+            .map_err(|_| io::ErrorKind::PermissionDenied)?;
+        self.stage_stream(client, command)
+    }
+
+    fn stage_stream(self, client: UnixStream, mut command: Command) -> io::Result<Staged> {
+        let (mut owner, supervisor) = UnixStream::pair()?;
+        owner.set_read_timeout(Some(BOOTSTRAP_TIMEOUT))?;
+        owner.set_write_timeout(Some(BOOTSTRAP_TIMEOUT))?;
+        command
+            .stdin(Stdio::from(OwnedFd::from(supervisor)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut staged = Staged {
+            child: Some(command.spawn()?),
+            control: owner,
+            pid: 0,
+        };
+        let mut pid = [0; 4];
+        staged.control.read_exact(&mut pid)?;
+        staged.pid = u32::from_be_bytes(pid);
+        if staged.pid != staged.child.as_ref().unwrap().id() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let Descriptors {
+            stdin,
+            stdout,
+            stderr,
+            working_directory,
+        } = self.descriptors;
+        super::wire::send_first(
+            &staged.control,
+            1,
+            &[
+                client.as_fd(),
+                stdin.as_fd(),
+                stdout.as_fd(),
+                stderr.as_fd(),
+                working_directory.as_fd(),
+            ],
+        )?;
+        let payload = serde_json::to_vec(&self.call)?;
+        let length = u32::try_from(payload.len()).map_err(|_| io::ErrorKind::FileTooLarge)?;
+        staged.control.write_all(&length.to_be_bytes())?;
+        staged.control.write_all(&payload)?;
+        Ok(staged)
+    }
+}
+
+#[cfg(test)]
+#[path = "supervisor_tests.rs"]
+mod tests;
+
+pub(crate) struct Staged {
+    child: Option<Child>,
+    control: UnixStream,
+    pub(crate) pid: u32,
+}
+
+impl Staged {
+    pub(crate) fn release(&mut self, notices: Vec<String>) -> io::Result<()> {
+        // A complete, nonempty reply releases the gate. EOF or any partial
+        // write leaves the supervisor unable to start the program.
+        let reply = super::wire::reply_frame(&Reply::Started {
+            shown_call: None,
+            notices,
+        })
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+        self.control.write_all(&reply)
+    }
+
+    pub(crate) fn reap(mut self, ended: impl FnOnce(bool) + Send + 'static) {
+        let mut child = self.child.take().unwrap();
+        std::thread::spawn(move || {
+            ended(child.wait().is_ok_and(|status| status.success()));
+        });
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = self.control.shutdown(std::net::Shutdown::Both);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Invoked before application startup. The anonymous bootstrap socket is the
+/// only input; neither a file path for the payload nor an env override selects it.
+pub fn run_supervisor() -> i32 {
+    match supervise_from_stdin() {
+        Ok(()) => 0,
+        Err(_) => 126,
+    }
+}
+
+fn supervise_from_stdin() -> io::Result<()> {
+    // SAFETY: this entry point runs in the supervisor process before launching
+    // any child. A fresh session detaches it from the caller's terminal/PGID.
+    if unsafe { libc::setsid() } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut control = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    control.write_all(&std::process::id().to_be_bytes())?;
+    let mut marker = [0];
+    let received = super::super::ancillary::receive(control.as_raw_fd(), &mut marker)?;
+    if received.truncated || received.bytes != 1 || marker != [1] {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let [client, stdin, stdout, stderr, cwd]: [OwnedFd; 5] = received
+        .descriptors
+        .try_into()
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    let mut size = [0; 4];
+    control.read_exact(&mut size)?;
+    let length = u32::from_be_bytes(size);
+    let mut data = Vec::new();
+    (&mut control)
+        .take(u64::from(length))
+        .read_to_end(&mut data)?;
+    if data.len() != length as usize {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let call: Call = serde_json::from_slice(&data)?;
+    let Reply::Started { notices, .. } = super::read_reply(&control)? else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    drop(control);
+    supervise(
+        UnixStream::from(client),
+        call,
+        notices,
+        Descriptors {
+            stdin,
+            stdout,
+            stderr,
+            working_directory: cwd,
+        },
+    )
+}
+
+fn supervise(
+    mut client: UnixStream,
+    call: Call,
+    notices: Vec<String>,
+    descriptors: Descriptors,
+) -> io::Result<()> {
+    client.set_nonblocking(true)?;
+    if !client_alive(&client) {
+        return Ok(());
+    }
+    let cwd = match check_directory(
+        &call.program,
+        Path::new(&call.cwd),
+        descriptors.working_directory.as_fd(),
+    ) {
+        Ok(cwd) => cwd,
+        Err(reason) => return reply(&mut client, Reply::Refused { reason }),
+    };
+    for signal in FORWARDED {
+        // SAFETY: the supervisor stays alive to wait when it signals its group.
+        unsafe {
+            libc::signal(signal, libc::SIG_IGN);
+        }
+    }
+    let mut program = Command::new(&call.executable.found_path);
+    program
+        .args(&call.arguments)
+        .env_clear()
+        .envs(call.environment)
+        .stdin(Stdio::from(descriptors.stdin))
+        .stdout(Stdio::from(descriptors.stdout))
+        .stderr(Stdio::from(descriptors.stderr));
+    use_directory_and_signals(&mut program, cwd);
+    if !call.executable.matches_current() {
+        return reply(&mut client, Reply::Refused { reason: Stop::Line {
+            line: format!("`{}` changed after the person was asked, so it didn't start. Start it again to ask again.", call.program),
+        }});
+    }
+    if !client_alive(&client) {
+        return Ok(());
+    }
+    let mut child = match program.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            return reply(
+                &mut client,
+                Reply::Refused {
+                    reason: Stop::Protocol,
+                },
+            )
+        }
+    };
+    if reply(
+        &mut client,
+        Reply::Started {
+            shown_call: Some(call.shown),
+            notices,
+        },
+    )
+    .is_err()
+    {
+        terminate_disconnected(&mut child);
+        return Ok(());
+    }
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let result = if let Some(signal) = status.signal() {
+                End::Signal { signal }
+            } else {
+                End::Exit {
+                    code: status.code().unwrap_or(126),
+                }
+            };
+            return reply(&mut client, Reply::Ended { result });
+        }
+        let mut event = libc::pollfd {
+            fd: client.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: event is one writable pollfd; the wait also bounds exit latency.
+        if unsafe { libc::poll(&mut event, 1, 25) } <= 0 {
+            continue;
+        }
+        let mut signals = [0_u8; 64];
+        match client.read(&mut signals) {
+            Ok(0) => break,
+            Ok(length) => {
+                for &signal in &signals[..length] {
+                    if FORWARDED.contains(&i32::from(signal)) {
+                        signal_group(i32::from(signal));
+                    }
+                }
+                if event.revents & libc::POLLHUP != 0 {
+                    break;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue
+            }
+            Err(_) => break,
+        }
+    }
+    terminate_disconnected(&mut child);
+    Ok(())
+}
+
+fn use_directory_and_signals(program: &mut Command, cwd: File) {
+    // SAFETY: the child performs only async-signal-safe operations before exec.
+    unsafe {
+        program.pre_exec(move || {
+            for signal in FORWARDED {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            if libc::fchdir(cwd.as_raw_fd()) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+fn client_alive(client: &UnixStream) -> bool {
+    let mut status = libc::pollfd {
+        fd: client.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // Ignore any signals already queued by the client, but not a hangup/error.
+    // SAFETY: status describes exactly one pollfd.
+    (unsafe { libc::poll(&mut status, 1, 0) }) >= 0
+        && status.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0
+}
+
+fn reply(client: &mut UnixStream, reply: Reply) -> io::Result<()> {
+    let frame = super::wire::reply_frame(&reply).map_err(|_| io::ErrorKind::InvalidData)?;
+    client.write_all(&frame)
+}
+
+fn signal_group(signal: i32) {
+    // SAFETY: the supervisor created and still leads this process group.
+    unsafe {
+        libc::killpg(std::process::id() as i32, signal);
+    }
+}
+
+fn terminate_disconnected(child: &mut Child) {
+    signal_group(libc::SIGTERM);
+    let own = std::process::id();
+    let deadline = Instant::now() + DISCONNECT_GRACE;
+    while Instant::now() < deadline {
+        if child.try_wait().is_ok_and(|status| status.is_some())
+            && crate::process::process_group_identities(own as i32)
+                .is_ok_and(|members| members.iter().all(|member| member.pid == own))
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    signal_group(libc::SIGKILL);
+}

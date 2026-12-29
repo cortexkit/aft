@@ -734,6 +734,8 @@ impl BgTaskRegistry {
             if state.metadata.status.is_terminal() {
                 if person_stop_label(reason.as_deref()).is_some() {
                     drop(state);
+                    #[cfg(unix)]
+                    self.finish_door_stop(&task, kill_reason);
                     return Ok(
                         self.snapshot_with_terminal_cache(&task, RUNNING_OUTPUT_PREVIEW_BYTES)
                     );
@@ -972,6 +974,8 @@ impl BgTaskRegistry {
         // A second stop answers with the outcome of the one it waited for.
         let reports_command_stop =
             owns_command_stop || matches!(&plan, KillSignalPlan::AwaitOtherKill);
+        #[cfg(unix)]
+        let run_door_stop = !matches!(&plan, KillSignalPlan::AwaitOtherKill);
         match plan {
             KillSignalPlan::Nothing => {}
             KillSignalPlan::DrainPipes(marker) => {
@@ -1344,6 +1348,12 @@ impl BgTaskRegistry {
                 #[cfg(unix)]
                 verified_kill::poll_as_kill(self, &task);
             }
+        }
+        #[cfg(unix)]
+        if run_door_stop {
+            let door_stop = self.finish_door_stop(&task, kill_reason);
+            kill_signaled |= door_stop.signalled;
+            coverage_note = verified_kill::join_kill_warnings(coverage_note, door_stop.warning);
         }
         in_flight.finish();
 

@@ -1,6 +1,7 @@
 use super::*;
 use crate::secret::{call_context::SecretScopeGuard, Ineligibility, SecretScope};
 use std::ffi::{OsStr, OsString};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStringExt;
 
 #[test]
@@ -61,6 +62,108 @@ fn request(arg: OsString, folder: OsString) -> Request {
         &Environment::new(),
         &Environment::new(),
     )
+}
+
+#[test]
+fn outside_environment_only_picks_up_permitted_command_changes() {
+    let initial: Environment = [
+        ("PATH".into(), "/project/shims:/project/bin".into()),
+        ("AWS_ACCESS_KEY_ID".into(), "secret".into()),
+        ("AWS_PROFILE".into(), "call".into()),
+        ("AWS_CONFIG_FILE".into(), "/closed/aws".into()),
+        ("HTTPS_PROXY".into(), "call-proxy".into()),
+    ]
+    .into();
+    let current: Environment = [
+        ("PATH".into(), "/script".into()),
+        ("LD_PRELOAD".into(), "/script/hook".into()),
+        ("AWS_CONFIG_FILE".into(), "/closed/aws".into()),
+        ("HTTPS_PROXY".into(), "call-proxy".into()),
+        ("LC_TIME".into(), "".into()),
+    ]
+    .into();
+    let sources = EnvironmentSources {
+        base: [("PATH".into(), "/managed-gh:/usr/bin".into())].into(),
+        user: [
+            ("HTTPS_PROXY".into(), Some("user-proxy".into())),
+            ("AWS_ACCESS_KEY_ID".into(), Some("user-secret".into())),
+            ("AWS_REGION".into(), Some("user-region".into())),
+        ]
+        .into(),
+        call: [
+            ("PATH".into(), Some("/project/bin".into())),
+            ("AWS_PROFILE".into(), Some("call".into())),
+            ("AWS_CONFIG_FILE".into(), Some("/closed/aws".into())),
+            ("HTTPS_PROXY".into(), Some("call-proxy".into())),
+        ]
+        .into(),
+    };
+    let mut request = Request::new(
+        "aws".into(),
+        vec!["s3".into()],
+        "/project".into(),
+        &initial,
+        &current,
+    );
+    let environment = request.refilter(&initial);
+    let fd = || std::fs::File::open(".").unwrap().into();
+    let start = Start {
+        request,
+        environment,
+        descriptors: Descriptors {
+            stdin: fd(),
+            stdout: fd(),
+            stderr: fd(),
+            working_directory: fd(),
+        },
+    };
+    let outside = sources.outside(&start, true);
+    assert_eq!(
+        outside.values,
+        [
+            ("AWS_CONFIG_FILE".into(), "/closed/aws".into()),
+            ("AWS_REGION".into(), "user-region".into()),
+            ("HTTPS_PROXY".into(), "user-proxy".into()),
+            ("LC_TIME".into(), "".into()),
+            ("PATH".into(), "/managed-gh:/usr/bin".into()),
+        ]
+        .into()
+    );
+    assert_eq!(
+        outside.assignments().collect::<Vec<_>>(),
+        [
+            ("AWS_CONFIG_FILE", OsStr::new("/closed/aws")),
+            ("AWS_REGION", OsStr::new("user-region"))
+        ]
+    );
+    let quota = OmittedNames::default();
+    assert_eq!(
+        quota.notices("aws", outside.omitted()),
+        [
+            "`LD_PRELOAD` wasn't passed to `aws`, because it runs outside the sandbox.",
+            "`PATH` wasn't passed to `aws`, because it runs outside the sandbox.",
+            "`HTTPS_PROXY` wasn't passed to `aws`, because it runs outside the sandbox.",
+        ]
+    );
+    assert!(quota.notices("aws", &["NEW".into()]).is_empty());
+    assert!(!sources
+        .outside(&start, false)
+        .values
+        .contains_key(OsStr::new("AWS_CONFIG_FILE")));
+}
+
+#[test]
+fn directory_check_refuses_another_directory_at_the_same_path() {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("project");
+    std::fs::create_dir(&path).unwrap();
+    let initial = std::fs::File::open(&path).unwrap();
+    assert!(check_directory("vercel", &path, initial.as_fd()).is_ok());
+    std::fs::rename(&path, parent.path().join("moved")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(check_directory("vercel", &path, initial.as_fd()).unwrap_err(), Stop::Line {
+        line: "`vercel` can't run outside the sandbox from this folder, because the folder exists only inside. Change to a folder of the project.".into()
+    });
 }
 
 #[test]

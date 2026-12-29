@@ -1,7 +1,11 @@
 //! A task-owned entry to ask about one program start. The launch owner keeps
 //! the returned listener and uses the same session identity as the SSH helper.
 
+mod client;
 mod display;
+mod environment;
+mod supervisor;
+mod target;
 mod wire;
 
 use super::helper::{Connection, Handler, HandlerFuture, Listener, Result};
@@ -13,7 +17,11 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use client::{run_client, ClientLaunch};
 pub use display::{shown_call, too_long_line, ShowError};
+pub use environment::{EnvironmentSources, OmittedNames, OutsideEnvironment};
+pub use supervisor::{run_supervisor, PreparedStart, SUPERVISOR_ARG};
+pub use target::{check_directory, FileIdentity, ProgramIdentity};
 pub use wire::{
     read_reply, write_request, End, Environment, EnvironmentNames, Reply, Request, Stop, WriteError,
 };

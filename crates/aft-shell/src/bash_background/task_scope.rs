@@ -505,7 +505,15 @@ mod linux {
     }
 
     pub(crate) fn scope_unit(task_id: &str) -> io::Result<String> {
-        super::super::persistence::validate_task_id(task_id)?;
+        let task = if let Some((task, start)) = task_id.split_once("-door-") {
+            if start.len() != 16 || !start.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            task
+        } else {
+            task_id
+        };
+        super::super::persistence::validate_task_id(task)?;
         Ok(format!("{TASK_UNIT_PREFIX}{task_id}.scope"))
     }
 
@@ -1846,14 +1854,25 @@ mod linux {
 #[cfg(not(target_os = "linux"))]
 mod unsupported {
     #[derive(Default)]
-    pub(crate) struct TaskScopes;
+    pub(crate) struct TaskScopes {
+        #[cfg(unix)]
+        daemon: std::sync::atomic::AtomicBool,
+    }
     pub(crate) enum ScopeLaunch {}
     #[cfg(target_os = "macos")]
     pub(crate) enum ScopePolicy {}
     #[cfg(target_os = "macos")]
     pub(crate) enum ScopeHandle {}
     impl TaskScopes {
-        pub(crate) fn configure_runtime(&self, _daemon_mode: bool, _max: std::time::Duration) {}
+        pub(crate) fn configure_runtime(&self, _daemon_mode: bool, _max: std::time::Duration) {
+            #[cfg(unix)]
+            self.daemon
+                .store(_daemon_mode, std::sync::atomic::Ordering::Release);
+        }
+        #[cfg(unix)]
+        pub(crate) fn is_daemon(&self) -> bool {
+            self.daemon.load(std::sync::atomic::Ordering::Acquire)
+        }
         #[cfg(target_os = "macos")]
         pub(crate) fn max_runtime(&self) -> std::time::Duration {
             std::time::Duration::from_secs(crate::config::DEFAULT_LINUX_SCOPE_MAX_RUNTIME_SECS)

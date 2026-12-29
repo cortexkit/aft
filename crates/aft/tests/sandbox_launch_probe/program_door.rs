@@ -51,6 +51,42 @@ fn arm(door: &Listener, child: &std::process::Child) {
         .unwrap();
 }
 
+#[test]
+fn native_program_door_control_record_cannot_be_overwritten() {
+    skip_if_landlock_absent!();
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let storage = root.path().join("storage");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&storage).unwrap();
+    let task =
+        aft::bash_background::persistence::allocate_task_layout(&storage, "session").unwrap();
+    let record = task.paths.control_dir.join("door-start-0000000000000001");
+    fs::write(&record, "supervisor record").unwrap();
+    let profile = report_test_profile(&project, SandboxMode::Standard);
+    let (output, report) = launch_with_report(
+        &project,
+        &profile,
+        &[
+            "/bin/sh",
+            "-c",
+            r#"printf working > "$2/writable" || exit 3
+           printf replacement > "$2/replacement" || exit 4
+           if (printf modified > "$1") 2>/dev/null; then exit 5; fi
+           if /bin/mv -f "$2/replacement" "$1" 2>/dev/null; then exit 6; fi"#,
+            "check-control",
+            record.to_str().unwrap(),
+            project.to_str().unwrap(),
+        ],
+    );
+    assert!(output.status.success(), "{output:?}; {report}");
+    assert_eq!(fs::read_to_string(record).unwrap(), "supervisor record");
+    assert_eq!(
+        fs::read_to_string(project.join("writable")).unwrap(),
+        "working"
+    );
+}
+
 const CLIENT: &str = r#"
 import array, base64, json, os, socket, struct, sys
 

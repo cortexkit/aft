@@ -860,6 +860,31 @@ pub struct Connection {
 }
 
 impl Connection {
+    #[cfg(unix)]
+    pub(super) fn duplicate_door_stream(&self) -> Result<std::os::unix::net::UnixStream> {
+        use std::os::fd::AsFd;
+        self.while_door_live(|| self.stream.as_fd().try_clone_to_owned().map(Into::into))
+            .map_err(|_| Refusal::SecretNotDelivered)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn while_door_live<T>(
+        &self,
+        action: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let gate = self
+            .shared
+            .gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.shared.program != Program::Door {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.check(&gate)
+            .map_err(|_| io::ErrorKind::PermissionDenied)?;
+        action()
+    }
+
     pub fn caller(&self) -> &VerifiedCaller {
         &self.caller
     }

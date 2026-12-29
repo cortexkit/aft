@@ -178,6 +178,13 @@ fn shows_value(program: &str, name: &OsStr) -> bool {
     if entry.is_some_and(|entry| entry.program.env.is_carrying(name)) {
         return false;
     }
+    inert_name(name)
+        || entry.is_some_and(|entry| {
+            entry.program.env.is_choosing(name) || entry.program.pointing_kind(name).is_some()
+        })
+}
+
+pub(super) fn inert_name(name: &str) -> bool {
     aft_base::bash_env::is_inert_shell_env_name(name, true)
         || matches!(
             name,
@@ -196,9 +203,6 @@ fn shows_value(program: &str, name: &OsStr) -> bool {
                 | "LC_TELEPHONE"
                 | "LC_TIME"
         )
-        || entry.is_some_and(|entry| {
-            entry.program.env.is_choosing(name) || entry.program.pointing_kind(name).is_some()
-        })
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -206,10 +210,21 @@ fn shows_value(program: &str, name: &OsStr) -> bool {
 pub enum Reply {
     Received,
     RunInside,
-    Declined { line: String },
-    Refused { reason: Stop },
-    Started,
-    Ended { result: End },
+    Declined {
+        line: String,
+    },
+    Refused {
+        reason: Stop,
+    },
+    Started {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown_call: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notices: Vec<String>,
+    },
+    Ended {
+        result: End,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -360,7 +375,11 @@ pub enum WriteError {
     Transport(io::Error),
 }
 
-fn send_first(stream: &UnixStream, first: u8, descriptors: &[BorrowedFd<'_>]) -> io::Result<()> {
+pub(super) fn send_first(
+    stream: &UnixStream,
+    first: u8,
+    descriptors: &[BorrowedFd<'_>],
+) -> io::Result<()> {
     let numbers: Vec<RawFd> = descriptors.iter().map(AsRawFd::as_raw_fd).collect();
     let bytes = size_of_val(numbers.as_slice()) as u32;
     let mut first = first;

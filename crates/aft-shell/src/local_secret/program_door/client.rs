@@ -1,0 +1,309 @@
+use super::{
+    read_reply, shown_call, write_request, End, Environment, Reply, Request, Stop, WriteError,
+};
+use aft_db::asked_programs::{self, ProgramEntry};
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Write};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+const REFUSED: i32 = 126;
+pub(super) const FORWARDED: [libc::c_int; 4] =
+    [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+/// Prepared by the task launcher. Environment overrides can describe the call
+/// but cannot choose the program, its real executable or which door it uses.
+pub struct ClientLaunch {
+    pub program: String,
+    pub executable: PathBuf,
+    pub endpoint: PathBuf,
+    pub initial: Environment,
+    pub command_names: BTreeSet<OsString>,
+    pub inside: bool,
+    pub no_login: bool,
+}
+
+/// Run as the shim process, not in the agent daemon. On an inside answer this
+/// replaces the shim; otherwise it returns the child's code or dies by its signal.
+pub fn run_client(launch: &ClientLaunch, arguments: Vec<OsString>) -> i32 {
+    let rule = asked_programs::lookup(&launch.program);
+    let words: Vec<_> = arguments.iter().map(|arg| arg.to_string_lossy()).collect();
+    if !rule.map_or_else(
+        || asked_programs::harmless_call(&words, false),
+        |rule| rule.asks_for_call(&words),
+    ) {
+        return exec_inside(launch, &arguments);
+    }
+    let current: Environment = std::env::vars_os().collect();
+    let fallback = || {
+        if may_fall_back(launch, rule, &words, &current) {
+            exec_inside(launch, &arguments)
+        } else {
+            notice(&format!("`{}` didn't start, because this command can't ask the person any more. Start it in a new command.", launch.program));
+            REFUSED
+        }
+    };
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(_) => {
+            notice(&super::target::directory_line(&launch.program));
+            return REFUSED;
+        }
+    };
+    let directory = match super::target::open_directory(OsStr::new(".")) {
+        Ok(directory) => directory,
+        Err(_) => {
+            notice(&super::target::directory_line(&launch.program));
+            return REFUSED;
+        }
+    };
+    let request = Request::new(
+        launch.program.clone(),
+        arguments.clone(),
+        cwd.into_os_string(),
+        &launch.initial,
+        &current,
+    );
+    if let Err(error) = shown_call(&request, []) {
+        return refuse(&request, error.reason(&request));
+    }
+    let Ok(stream) = UnixStream::connect(&launch.endpoint) else {
+        return fallback();
+    };
+    let input = io::stdin();
+    let output = io::stdout();
+    let error = io::stderr();
+    match write_request(
+        &stream,
+        &request,
+        [
+            input.as_fd(),
+            output.as_fd(),
+            error.as_fd(),
+            directory.as_fd(),
+        ],
+    ) {
+        Ok(()) => {}
+        Err(WriteError::Refused(stop)) => return refuse(&request, stop),
+        Err(WriteError::Transport(_)) => return fallback(),
+    }
+    let Ok(signals) = Relay::install(&stream) else {
+        return REFUSED;
+    };
+    match follow_replies(&stream, &request) {
+        Outcome::Unavailable => {
+            drop(signals);
+            fallback()
+        }
+        Outcome::Inside => {
+            drop(signals);
+            exec_inside(launch, &arguments)
+        }
+        Outcome::Exit(code) => code,
+        Outcome::Signal(signal) => {
+            drop(signals);
+            exit_by_signal(signal)
+        }
+    }
+}
+
+fn may_fall_back(
+    launch: &ClientLaunch,
+    rule: Option<ProgramEntry>,
+    words: &[impl AsRef<str>],
+    current: &Environment,
+) -> bool {
+    if matches!(launch.program.as_str(), "sudo" | "su" | "doas" | "pkexec") {
+        return false;
+    }
+    if launch.inside {
+        return true;
+    }
+    let Some(rule) = rule else { return false };
+    let set = || {
+        current.iter().filter_map(|(name, value)| {
+            (launch.command_names.contains(name) || launch.initial.get(name) != Some(value))
+                .then(|| name.to_str())
+                .flatten()
+        })
+    };
+    set().any(|name| rule.program.env.is_carrying(name))
+        || (launch.no_login
+            && !rule.is_sign_in(words)
+            && !current
+                .keys()
+                .filter_map(|name| name.to_str())
+                .any(|name| rule.program.pointing_kind(name).is_some()))
+}
+
+fn exec_inside(launch: &ClientLaunch, arguments: &[OsString]) -> i32 {
+    if launch.executable.is_absolute() {
+        let _ = Command::new(&launch.executable).args(arguments).exec();
+    }
+    REFUSED
+}
+
+enum Outcome {
+    Unavailable,
+    Inside,
+    Exit(i32),
+    Signal(i32),
+}
+
+fn follow_replies(stream: &UnixStream, request: &Request) -> Outcome {
+    match read_reply(stream) {
+        Ok(Reply::Received) => {}
+        Ok(Reply::Refused { reason }) => return Outcome::Exit(refuse(request, reason)),
+        _ => return Outcome::Unavailable,
+    }
+    match read_reply(stream) {
+        Ok(Reply::RunInside) => Outcome::Inside,
+        Ok(Reply::Refused { reason }) => Outcome::Exit(refuse(request, reason)),
+        Ok(Reply::Declined { line }) => {
+            notice(&line);
+            Outcome::Exit(REFUSED)
+        }
+        Ok(Reply::Started {
+            shown_call,
+            notices,
+        }) => {
+            for line in notices {
+                notice(&line);
+            }
+            match read_reply(stream) {
+                Ok(Reply::Ended {
+                    result: End::Exit { code },
+                }) => Outcome::Exit(code),
+                Ok(Reply::Ended {
+                    result: End::Signal { signal },
+                }) => Outcome::Signal(signal),
+                Ok(Reply::Ended {
+                    result: End::SudoInputNotPassed { line },
+                }) => {
+                    notice(&line);
+                    Outcome::Exit(REFUSED)
+                }
+                _ => {
+                    let call = shown_call.as_deref().unwrap_or_else(|| request.program());
+                    notice(&format!("AFT lost contact with `{call}`. Its result isn't known, and it may still run."));
+                    Outcome::Exit(REFUSED)
+                }
+            }
+        }
+        _ => {
+            notice(&format!(
+                "AFT restarted while `{}` waited for the person. It didn't start.",
+                request.program()
+            ));
+            Outcome::Exit(REFUSED)
+        }
+    }
+}
+
+fn refuse(request: &Request, reason: Stop) -> i32 {
+    match reason {
+        Stop::Protocol => {}
+        Stop::TooLong => notice(&super::too_long_line(request)),
+        Stop::Line { line } => notice(&line),
+    }
+    REFUSED
+}
+
+fn notice(line: &str) {
+    let line = line.replace(
+        |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'),
+        " ",
+    );
+    let _ = writeln!(io::stderr().lock(), "aft: {line}");
+}
+
+static RELAY_FD: AtomicI32 = AtomicI32::new(-1);
+
+struct Relay(Vec<(i32, libc::sigaction)>);
+
+impl Relay {
+    fn install(stream: &UnixStream) -> io::Result<Self> {
+        RELAY_FD
+            .compare_exchange(-1, stream.as_raw_fd(), Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| io::ErrorKind::AlreadyExists)?;
+        let mut relay = Self(Vec::new());
+        for signal in FORWARDED {
+            // SAFETY: sigaction initializes old; the handler only uses an atomic
+            // and async-signal-safe send, and the stream outlives the handlers.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                let mut old = std::mem::zeroed();
+                action.sa_sigaction = relay_signal as *const () as usize;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                if libc::sigaction(signal, &action, &mut old) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                relay.0.push((signal, old));
+            }
+        }
+        Ok(relay)
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        for (signal, action) in &self.0 {
+            // SAFETY: action is the disposition returned by sigaction above.
+            unsafe {
+                libc::sigaction(*signal, action, std::ptr::null_mut());
+            }
+        }
+        RELAY_FD.store(-1, Ordering::SeqCst);
+    }
+}
+
+extern "C" fn relay_signal(signal: libc::c_int) {
+    let fd = RELAY_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = signal as u8;
+        // SAFETY: send does not retain the pointer to this byte or block the shim.
+        unsafe {
+            #[cfg(target_os = "linux")]
+            let errno = libc::__errno_location();
+            #[cfg(target_os = "macos")]
+            let errno = libc::__error();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let previous = *errno;
+            libc::send(
+                fd,
+                (&raw const byte).cast(),
+                1,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            );
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                *errno = previous;
+            }
+        }
+    }
+}
+
+fn exit_by_signal(signal: i32) -> i32 {
+    if !(1..128).contains(&signal) {
+        return REFUSED;
+    }
+    // SAFETY: Restore the normal disposition and unblock this signal in the
+    // current thread, so waitpid sees the signal itself instead of an exit code.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        if libc::sigaddset(&mut set, signal) != 0 {
+            return REFUSED;
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(signal);
+    }
+    REFUSED
+}

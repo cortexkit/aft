@@ -1,6 +1,6 @@
 #[path = "scope_records.rs"]
 mod scope_records;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) use scope_records::{
     discover_storage_task_records, reread_storage_task_record, StorageTaskRecordCursor,
     TaskRecordRef,

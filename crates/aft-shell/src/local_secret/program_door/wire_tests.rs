@@ -126,7 +126,10 @@ fn replies_round_trip_for_each_later_outcome() {
         Reply::Refused {
             reason: Stop::TooLong,
         },
-        Reply::Started,
+        Reply::Started {
+            shown_call: None,
+            notices: vec![],
+        },
         Reply::Ended {
             result: End::Exit { code: 11 },
         },

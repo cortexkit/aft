@@ -425,6 +425,10 @@ fn run_entry() -> std::process::ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
+    #[cfg(unix)]
+    if args.len() == 1 && args[0] == aft::local_secret::program_door::SUPERVISOR_ARG {
+        std::process::exit(aft::local_secret::program_door::run_supervisor());
+    }
     // sudo askpass receives only the prompt as an argument, so it selects the
     // helper by executable name instead of the explicit helper-mode token.
     // Check before argument parsing, which would reject the prompt as a command.
