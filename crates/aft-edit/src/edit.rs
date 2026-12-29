@@ -140,6 +140,31 @@ pub fn atomic_write_source(path: &Path, bytes: &[u8]) -> std::io::Result<SourceW
     atomic_write_source_with_mode(path, bytes, None)
 }
 
+/// Like [`atomic_write_source`], for a file that was just renamed to `path`.
+/// The call's check looked `path` up before that. When only the case of the
+/// name changes, Windows found the old name then, and a write to the place that
+/// the check noted would bring it back.
+pub(crate) fn atomic_write_renamed(
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<SourceWriteOutcome> {
+    let entry = aft_base::held_entry::HeldEntry::of(path)?;
+    atomic_write_source_to(
+        path,
+        bytes,
+        None,
+        SourceWriteTarget::RestoreIf {
+            entry: &entry,
+            create_only: false,
+            check: &|| Ok(()),
+        },
+        |file, bytes| {
+            use std::io::Write;
+            file.write_all(bytes)
+        },
+    )
+}
+
 /// Create `path` for a file being moved from `moved_from`, keeping its mode,
 /// extended attributes and ACL (see [`moved_access`]). Fails when something
 /// already exists at `path`. The caller deletes `moved_from`.

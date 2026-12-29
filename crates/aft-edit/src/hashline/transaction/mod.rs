@@ -1304,12 +1304,11 @@ fn ensure_parent_dirs(path: &Path) -> io::Result<()> {
     aft_base::held_entry::HeldEntry::create_folders_above(path)
 }
 
-/// Use the shared source writer's replacement-or-in-place decision so hashline
-/// writes have the same access checks, temporary-file protection and recovery
-/// handling as ordinary edits. Return its per-file warnings.
+/// Write the content of a file that a change of case just renamed to `path`,
+/// with the access checks, temporary file and recovery of an ordinary edit.
+/// Returns the write's warnings.
 fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<Vec<String>> {
-    ensure_parent_dirs(path)?;
-    crate::edit::atomic_write_source(path, bytes).map(|outcome| outcome.warnings)
+    crate::edit::atomic_write_renamed(path, bytes).map(|outcome| outcome.warnings)
 }
 
 // ── Outcome helpers ──────────────────────────────────────────────────────────

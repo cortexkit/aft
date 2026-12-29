@@ -211,10 +211,15 @@ fn history_off_mutations_leave_seeded_disk_and_db_history_untouched() {
         "hashed\n"
     );
     if root.join("lower.txt").exists() {
-        check(hashline(&ctx, "Lower.txt", "MV lower.txt"));
-        assert!(fs::read_dir(&root)
+        let moved = check(hashline(&ctx, "Lower.txt", "MV lower.txt"));
+        let names: Vec<_> = fs::read_dir(&root)
             .unwrap()
-            .any(|entry| entry.unwrap().file_name() == "lower.txt"));
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "lower.txt"),
+            "{names:?} after {moved:?}"
+        );
     }
     assert_eq!(
         fs::read_to_string(root.join("seed.txt")).unwrap(),
@@ -286,4 +291,48 @@ fn history_off_preserves_mutation_storage_refusals() {
     fs::write(&user, r#"{"backup":{"enabled":false}}"#).unwrap();
     aft::config_live::reload_file_history(&ctx, Some(user));
     assert_eq!(run(), on);
+}
+
+/// The permission check of a whole call looks the new name up before the
+/// rename, and on Windows it finds the file under its old one.
+#[test]
+fn a_hashline_change_of_case_keeps_the_new_name_until_undo() {
+    let (root, ctx) = fixture();
+    let root = root.path().canonicalize().unwrap();
+    fs::write(root.join("Lower.txt"), "case\n").unwrap();
+    if !root.join("lower.txt").exists() {
+        return;
+    }
+    let binding = ctx.hashline_bindings().register(
+        &root,
+        SESSION.to_string(),
+        aft::hashline::integration::RegistrationRequest {
+            configured_enabled: true,
+            edit_slot_survives: true,
+            read_slot_survives: true,
+        },
+    );
+    assert!(binding.effective);
+    let names = || -> Vec<_> {
+        fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.eq_ignore_ascii_case("lower.txt"))
+            .collect()
+    };
+    let edit = hashline(&ctx, "Lower.txt", "PUT 1:\n+changed\nMV lower.txt");
+    let moved = dispatch(edit, &ctx);
+    assert!(moved.success, "{moved:?}");
+    assert_eq!(names(), ["lower.txt"], "{moved:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("lower.txt")).unwrap(),
+        "changed\n"
+    );
+    let undone = dispatch(request("undo", json!({})), &ctx);
+    assert!(undone.success, "{undone:?}");
+    assert_eq!(names(), ["Lower.txt"], "{undone:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("Lower.txt")).unwrap(),
+        "case\n"
+    );
 }
