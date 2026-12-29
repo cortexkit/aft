@@ -131,7 +131,7 @@ fn metadata_catalog(
         false,
         (false, false),
         crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-        (false, false),
+        (false, false, ""),
         head,
         selected.as_ref(),
     )

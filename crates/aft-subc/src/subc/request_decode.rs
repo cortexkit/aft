@@ -150,9 +150,8 @@ pub struct ToolCallRequest {
 
 impl ToolCallRequest {
     /// The role this call runs under: the v1 role resolved at admission, or
-    /// on a legacy route the role its preset (or, without one, the plugins'
-    /// `worker_session` flag) resolves to. Every worker-specific behaviour
-    /// downstream reads the resolved role's `is_worker()`.
+    /// on a legacy route the role resolved from its preset, scope, or the
+    /// legacy plugin's `worker_session` flag on an unscoped route.
     pub(super) fn caller_role(
         &self,
         route_scope: Option<subc_protocol::scope::ScopeKind>,

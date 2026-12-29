@@ -11,7 +11,9 @@ use crate::subc::{
     RouteIdentity,
 };
 
-use super::super::{admission_trusted, admit_on_route, head_catalog_key, route_head_call_name};
+use super::super::{
+    admission_trusted, admit_host_catalog, admit_on_route, head_catalog_key, route_head_call_name,
+};
 use super::{rename_pin, shipped_major, CallerRole};
 
 pub(in crate::subc) fn route_call(
@@ -56,6 +58,7 @@ pub(in crate::subc) fn admit_routed_call(
     channel: u16,
     sent_pin: Option<&str>,
 ) -> Result<CallerRole, ErrorBody> {
+    admit_host_catalog(&identity.harness, call.preset.as_deref(), &call.name)?;
     admit_on_route(
         call,
         identity.scope.as_ref().map(|stamp| stamp.kind),
