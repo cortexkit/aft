@@ -1310,6 +1310,23 @@ fn search_status_parent_session_accepts_pattern_only_and_split_requests() {
          2 files match (2 matching lines); one result per file, definitions first.\n[interpreted_as: regex]"
     )), "{}", pattern.data["text"]);
 
+    let repaired = wait_for_search_text_indexes(&parent, json!({"pattern":"cross_parent("}));
+    assert!(repaired.success, "{repaired:?}");
+    assert_eq!(files(&repaired.data), [definition, mention]);
+    let grep_repaired = grep(&parent, "cross_parent(");
+    assert_eq!(grep_repaired["total_matches"], 2, "{grep_repaired}");
+    for data in [&repaired.data, &grep_repaired] {
+        assert_eq!(data["pattern_used"], r"cross_parent\(");
+        assert_eq!(
+            data["text"]
+                .as_str()
+                .unwrap()
+                .matches("Read `(` as a plain character")
+                .count(),
+            1
+        );
+    }
+
     let page = search(json!({"pattern":"cross_parent", "offset":1, "topK":1}));
     assert!(page.success, "{page:?}");
     assert_eq!(files(&page.data), [mention]);
