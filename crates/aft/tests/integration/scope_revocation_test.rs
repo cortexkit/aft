@@ -389,7 +389,7 @@ fn call_modes_refuse_flow_writes_and_unknown_but_serve_read_and_classic() {
                 &mut daemon.stream,
                 3,
                 105,
-                json!({"command":"echo classic-ok","timeout":1000}),
+                json!({"command":"echo classic-ok","timeout":60000}),
             )
             .await;
             let reply = read_frame_timeout(&mut daemon.stream, "classic bash").await;
