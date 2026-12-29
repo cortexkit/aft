@@ -1,0 +1,1 @@
+- OpenCode 2: newly loaded AFT plugins start the updated AFT program. Open projects keep their old program until OpenCode closes or reloads them.

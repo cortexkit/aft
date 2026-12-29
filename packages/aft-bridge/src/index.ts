@@ -351,6 +351,7 @@ export {
   acquireBridge,
   captureEditRegistration,
   getBridgeLifecycleTopology,
+  getStandaloneBridgeOwner,
   releaseBridge,
   sampleBridgeLifecycleCensus,
 } from "./location-lifecycle.js";

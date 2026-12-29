@@ -4,6 +4,7 @@ import { Effect } from "effect";
 import { projectV2Tool } from "../tools/definitions/v2.js";
 import { __resetV2WakeRoutesForTests, createV2RuntimeConsumer } from "../wakes/runtime-consumer.js";
 import { V2SessionDelivery } from "../wakes/session-delivery.js";
+import { recoverV2StandaloneSessions } from "../wakes/standalone-recovery.js";
 import { drainEntry } from "./helpers/drain-wire.js";
 
 afterEach(__resetV2WakeRoutesForTests);
@@ -53,6 +54,96 @@ const completion = {
   output_preview: "done",
 };
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function standaloneLocation(owner?: object) {
+  const notices: unknown[] = [];
+  const acks: unknown[] = [];
+  let pending = true;
+  const host = {
+    location: { directory: "/work" },
+    session: {
+      get: () => Effect.succeed({ location: { directory: "/work" } }),
+      prompt: () => Effect.void,
+      synthetic: (notice: unknown) => Effect.sync(() => notices.push(notice)),
+    },
+  };
+  const bridge = {
+    getCwd: () => "/work",
+    send: async (command: string, params: Record<string, unknown> = {}) => {
+      if (command === "bash_wake_sessions") return { success: true, session_ids: ["s"] };
+      if (command === "bash_drain_completions") {
+        return { success: true, bg_completions: pending ? [drainEntry(completion)] : [] };
+      }
+      if (command === "bash_ack_completions") {
+        acks.push(params.task_ids);
+        pending = false;
+        return { success: true, acked_task_ids: params.task_ids };
+      }
+      return { success: true };
+    },
+  };
+  const consumer = createV2RuntimeConsumer(host, undefined, undefined, {
+    getStandaloneOwner: () => owner,
+  });
+  return {
+    notices,
+    acks,
+    dispose: consumer.dispose,
+    push: () => consumer.bridgeOptions.onBashCompletion?.(completion, bridge as never),
+    recover: () =>
+      Effect.runPromise(
+        recoverV2StandaloneSessions(host, { getBridge: () => bridge } as never, (id, transport) =>
+          consumer.registerSession?.(id, transport),
+        ),
+      ),
+  };
+}
+
+test.each([
+  "legacy",
+  "updated",
+])("same-folder replay does not claim the %s owner's session or report its task twice", async (kind) => {
+  const old = standaloneLocation(kind === "legacy" ? undefined : {});
+  const current = standaloneLocation({});
+  try {
+    await old.recover();
+    await current.recover();
+    await current.push();
+    await old.push();
+    await old.push();
+    expect(old.notices).toHaveLength(1);
+    expect(old.acks).toEqual([["task"]]);
+    expect(current.notices).toEqual([]);
+    expect(current.acks).toEqual([]);
+  } finally {
+    old.dispose();
+    current.dispose();
+  }
+});
+
+test("a held completion is not moved between owners, but the new program can replay its saved record", async () => {
+  const old = standaloneLocation({});
+  const current = standaloneLocation({});
+  try {
+    await old.push();
+    // The old owner shuts down before the session registers. Its in-memory
+    // push must not be delivered or acknowledged through the new bridge.
+    old.dispose();
+    await current.recover();
+    await settle();
+    expect(current.notices).toEqual([]);
+    expect(current.acks).toEqual([]);
+    // The started program replays the still-unacknowledged disk record itself.
+    await current.push();
+    await current.push();
+    expect(current.notices).toHaveLength(1);
+    expect(current.acks).toEqual([["task"]]);
+    expect(old.acks).toEqual([]);
+  } finally {
+    old.dispose();
+    current.dispose();
+  }
+});
 
 test("V2 routing catches a failed synthetic admission and holds it for the next session registration", async () => {
   const host = flakyHost();

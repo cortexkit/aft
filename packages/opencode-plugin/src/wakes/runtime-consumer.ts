@@ -77,6 +77,7 @@ export interface V2WakeHostContext {
  * shape must stay backward compatible for as long as the state key is unchanged.
  */
 interface WakeRoute {
+  readonly standaloneOwner?: object;
   /** Deliver one completion to its session and acknowledge it on `bridge` once admitted. */
   completion(
     completion: BashCompletedPayload,
@@ -86,12 +87,21 @@ interface WakeRoute {
   standaloneCompletion?(
     completion: BashCompletedPayload,
     bridge: AftProjectTransport,
+    owner?: object,
   ): Promise<void>;
   patternMatch?(match: PatternMatchEntry, bridge: AftProjectTransport): Promise<boolean>;
   /** Record a status-only long-running reminder in its session. */
-  longRunning(reminder: BashLongRunningPayload, bridge: AftProjectTransport): Promise<void>;
+  longRunning(
+    reminder: BashLongRunningPayload,
+    bridge: AftProjectTransport,
+    owner?: object,
+  ): Promise<void>;
   /** Optional for route registrations created before pattern-match delivery was added. */
-  standalonePatternMatch?(match: PatternMatchEntry, bridge: AftProjectTransport): Promise<void>;
+  standalonePatternMatch?(
+    match: PatternMatchEntry,
+    bridge: AftProjectTransport,
+    owner?: object,
+  ): Promise<void>;
   drainPatterns?(sessionID: string, root?: string): Promise<void>;
 }
 
@@ -107,20 +117,18 @@ interface WakeRouteState {
   readonly routes: Map<string, WakeRoute>;
   /** Session id -> task id -> completion waiting for its session to register. */
   readonly unrouted: Map<string, Map<string, UnroutedCompletion>>;
+  /** Each owner keeps its own pending pushes; a new program replays from disk instead. */
+  standaloneUnrouted?: WeakMap<object, Map<string, Map<string, UnroutedCompletion>>>;
   /** Sessions already warned about since they were last routed, to log once per session. */
   readonly warnedUnrouted: Set<string>;
 }
 
 /**
- * The standalone bridge pool is one per process (see `location-lifecycle.ts`
- * in aft-bridge) and keeps the notification callbacks of the first Location
- * that created it. OpenCode 2 builds a runtime per Location and can load a
- * separate copy of this module for each (seen with a local-source plugin; an
- * npm plugin gets a second copy when a newly installed version is loaded from
- * its own directory while the old one still runs). A module-level table would then hold only the
- * sessions of the first Location, and completions for every other Location's
- * sessions would be dropped. Keeping the table on `globalThis` under a
- * `Symbol.for` key makes every copy share it.
+ * A pool keeps the callbacks of the Location that created it. Other Locations
+ * can share that pool even if OpenCode loads their modules separately, so the
+ * session table must be shared between copies. When an update starts another
+ * pool for the same folder, the owner identity keeps its pushes and replay
+ * from taking over the sessions still served by the first pool.
  */
 const WAKE_ROUTE_STATE: unique symbol = Symbol.for(
   "@cortexkit/aft-opencode/wake-routes/v1",
@@ -132,11 +140,12 @@ type WakeRouteGlobal = typeof globalThis & {
 
 function wakeRouteState(): WakeRouteState {
   const host = globalThis as WakeRouteGlobal;
-  return (host[WAKE_ROUTE_STATE] ??= {
+  host[WAKE_ROUTE_STATE] ??= {
     routes: new Map(),
     unrouted: new Map(),
     warnedUnrouted: new Set(),
-  });
+  };
+  return host[WAKE_ROUTE_STATE];
 }
 
 /**
@@ -160,6 +169,8 @@ const STANDALONE_RETRY_DELAYS_MS: readonly number[] = [
 ];
 
 export interface V2RuntimeConsumerOptions {
+  /** Stable identity of the standalone pool after acquisition; absent for Subc. */
+  readonly getStandaloneOwner?: () => object | undefined;
   /** Delays before each automatic retry of a failed standalone wake; tests shorten them. */
   readonly standaloneRetryDelaysMs?: readonly number[];
   /**
@@ -185,8 +196,25 @@ function scheduleUnrefTimer(run: () => void, delayMs: number): () => void {
   return () => clearTimeout(timer);
 }
 
-function holdUnrouted(completion: BashCompletedPayload, bridge: AftProjectTransport): void {
-  const { unrouted } = wakeRouteState();
+function unroutedFor(owner?: object): Map<string, Map<string, UnroutedCompletion>> {
+  const state = wakeRouteState();
+  if (!owner) return state.unrouted;
+  state.standaloneUnrouted ??= new WeakMap();
+  const byOwner = state.standaloneUnrouted;
+  let unrouted = byOwner.get(owner);
+  if (!unrouted) {
+    unrouted = new Map();
+    byOwner.set(owner, unrouted);
+  }
+  return unrouted;
+}
+
+function holdUnrouted(
+  completion: BashCompletedPayload,
+  bridge: AftProjectTransport,
+  owner?: object,
+): void {
+  const unrouted = unroutedFor(owner);
   let held = 0;
   for (const tasks of unrouted.values()) held += tasks.size;
   const sessionTasks = unrouted.get(completion.session_id);
@@ -201,13 +229,14 @@ function holdUnrouted(completion: BashCompletedPayload, bridge: AftProjectTransp
   unrouted.set(completion.session_id, tasks);
 }
 
-function forgetUnroutedCompletion(sessionID: string, taskID: string): void {
+function forgetUnroutedCompletion(sessionID: string, taskID: string, owner?: object): void {
   const state = wakeRouteState();
-  const held = state.unrouted.get(sessionID);
+  const unrouted = unroutedFor(owner);
+  const held = unrouted.get(sessionID);
   if (!held) return;
   held.delete(taskID);
   if (held.size === 0) {
-    state.unrouted.delete(sessionID);
+    unrouted.delete(sessionID);
     state.warnedUnrouted.delete(sessionID);
   }
 }
@@ -223,27 +252,31 @@ async function routeCompletion(
   completion: BashCompletedPayload,
   bridge: AftProjectTransport,
   acknowledge = true,
+  owner?: object,
 ): Promise<boolean> {
   const route = wakeRouteState().routes.get(completion.session_id);
   if (route) {
+    // A replay can see another running pool's unacknowledged disk record. It
+    // must not wake that session or keep a second copy for later delivery.
+    if (acknowledge && route.standaloneOwner !== owner) return false;
     try {
       if (acknowledge && route.standaloneCompletion) {
-        await route.standaloneCompletion(completion, bridge);
-        forgetUnroutedCompletion(completion.session_id, completion.task_id);
+        await route.standaloneCompletion(completion, bridge, owner);
+        forgetUnroutedCompletion(completion.session_id, completion.task_id, owner);
         return true;
       }
       const admitted = (await route.completion(completion, bridge, acknowledge)) === true;
       // The held copy is an admission retry, not a second durable notification.
       // bg-notifications.ts tracks subc acknowledgement retries separately in
       // deliveredAwaitingAckTaskIds after the host accepts the completion.
-      if (admitted) forgetUnroutedCompletion(completion.session_id, completion.task_id);
+      if (admitted) forgetUnroutedCompletion(completion.session_id, completion.task_id, owner);
       return admitted;
     } catch (error) {
       // Subc drains retain failed admissions in their shared retry queue. An
       // unrouted copy could also wake the session after an async watch converts
       // the queued completion to a task-exit notice, duplicating its wake/ack.
       // Only pushed completions need a separate session-registration retry.
-      if (acknowledge) holdUnrouted(completion, bridge);
+      if (acknowledge) holdUnrouted(completion, bridge, owner);
       warn(
         `[bash_completion] delivery of task ${completion.task_id} to session ${completion.session_id} failed: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -253,7 +286,7 @@ async function routeCompletion(
 
   // Drained completions stay in the shared retry queue until a Location
   // registers. Only pushed completions need a local copy for registration.
-  if (acknowledge) holdUnrouted(completion, bridge);
+  if (acknowledge) holdUnrouted(completion, bridge, owner);
   warnUnroutedOnce(
     completion.session_id,
     `[bash_completion] no OpenCode Location has session ${completion.session_id} registered; completion of task ${completion.task_id} is held unacknowledged until the session registers`,
@@ -264,9 +297,13 @@ async function routeCompletion(
 async function routeLongRunning(
   reminder: BashLongRunningPayload,
   bridge: AftProjectTransport,
+  owner?: object,
 ): Promise<void> {
   const route = wakeRouteState().routes.get(reminder.session_id);
-  if (route) return route.longRunning(reminder, bridge);
+  if (route) {
+    if (route.standaloneOwner === owner) return route.longRunning(reminder, bridge, owner);
+    return;
+  }
 
   // A long-running reminder only says a task is still running; holding it for
   // later delivery could report a task that has finished since, so it is not held.
@@ -282,15 +319,20 @@ async function routeLongRunning(
  * completion that arrived while its Location was not registered (for example
  * during a Location reload) would stay pending and never wake the session.
  */
-function deliverUnrouted(sessionID: string, replacementBridge?: AftProjectTransport): void {
+function deliverUnrouted(
+  sessionID: string,
+  replacementBridge?: AftProjectTransport,
+  owner?: object,
+): void {
   const state = wakeRouteState();
+  const unrouted = unroutedFor(owner);
   state.warnedUnrouted.delete(sessionID);
-  const held = state.unrouted.get(sessionID);
+  const held = unrouted.get(sessionID);
   if (!held) return;
-  state.unrouted.delete(sessionID);
+  unrouted.delete(sessionID);
   for (const { completion, bridge } of held.values()) {
     if (replacementBridge && bridge.getCwd() !== replacementBridge.getCwd()) continue;
-    void routeCompletion(completion, replacementBridge ?? bridge);
+    void routeCompletion(completion, replacementBridge ?? bridge, true, owner);
   }
 }
 
@@ -299,28 +341,34 @@ export function __resetV2WakeRoutesForTests(): void {
   const state = wakeRouteState();
   state.routes.clear();
   state.unrouted.clear();
+  state.standaloneUnrouted = undefined;
   state.warnedUnrouted.clear();
 }
 
 async function routePatternMatch(
   match: PatternMatchEntry,
   bridge: AftProjectTransport,
+  owner?: object,
 ): Promise<void> {
   // A bridge can push frames for sessions owned by another host. Never admit
   // or acknowledge those frames on behalf of a registered local session.
-  await wakeRouteState().routes.get(match.session_id)?.standalonePatternMatch?.(match, bridge);
+  const route = wakeRouteState().routes.get(match.session_id);
+  if (route && route.standaloneOwner === owner) {
+    await route.standalonePatternMatch?.(match, bridge, owner);
+  }
 }
 
-const sharedBridgeOptions: Pick<
-  BridgeOptions,
-  "onBashCompletion" | "onBashLongRunning" | "onBashPatternMatch"
-> = {
-  onBashCompletion: async (completion, bridge) => {
-    await routeCompletion(completion, bridge);
-  },
-  onBashLongRunning: routeLongRunning,
-  onBashPatternMatch: routePatternMatch,
-};
+function standaloneBridgeOptions(
+  getOwner: () => object | undefined,
+): Pick<BridgeOptions, "onBashCompletion" | "onBashLongRunning" | "onBashPatternMatch"> {
+  return {
+    onBashCompletion: async (completion, bridge) => {
+      await routeCompletion(completion, bridge, true, getOwner());
+    },
+    onBashLongRunning: (reminder, bridge) => routeLongRunning(reminder, bridge, getOwner()),
+    onBashPatternMatch: (match, bridge) => routePatternMatch(match, bridge, getOwner()),
+  };
+}
 
 const sharedTransportOptions: Pick<AftTransportFactoryOptions, "onBgEventsNudge"> = {
   onBgEventsNudge: (root, sessionID) => {
@@ -357,7 +405,7 @@ function drainedCompletion(value: unknown, sessionID: string): BashCompletedPayl
 }
 
 export interface V2RuntimeConsumer extends V2ToolConsumers {
-  readonly bridgeOptions: typeof sharedBridgeOptions;
+  readonly bridgeOptions: ReturnType<typeof standaloneBridgeOptions>;
   readonly transportOptions: typeof sharedTransportOptions;
   /** Decide again about results held while a subagent's turn was running. */
   onTurnEnd(sessionID: string, releasedRevert?: boolean): Promise<void>;
@@ -425,6 +473,7 @@ export function createV2RuntimeConsumer(
   getBridge?: (root?: string) => AftProjectTransport,
   options: V2RuntimeConsumerOptions = {},
 ): V2RuntimeConsumer {
+  const getStandaloneOwner = options.getStandaloneOwner ?? (() => undefined);
   const wakeBlocked = (wake: CompletionWake) =>
     wake.taskIDs.some((taskID) => v2SubagentWakeBlocked(context, wake.sessionID, taskID));
   const delivery = new V2SessionDelivery(context.session, undefined, wakeBlocked);
@@ -769,8 +818,13 @@ export function createV2RuntimeConsumer(
           // something else delivered or retired it first.
           scheduleRetry(key, match.session_id, `watch ${match.watch_id} match`, () => {
             const current = pendingMatches.get(key);
-            if (current) void route.standalonePatternMatch?.(current.match, current.bridge);
-            else clearRetry(key);
+            if (current) {
+              void route.standalonePatternMatch?.(
+                current.match,
+                current.bridge,
+                getStandaloneOwner(),
+              );
+            } else clearRetry(key);
           });
         },
       )
@@ -779,7 +833,11 @@ export function createV2RuntimeConsumer(
     return attempt;
   };
   const route: WakeRoute = {
-    standalonePatternMatch: async (match, bridge) => {
+    get standaloneOwner() {
+      return getStandaloneOwner();
+    },
+    standalonePatternMatch: async (match, bridge, owner) => {
+      if (owner !== getStandaloneOwner()) return;
       if (match.reason === "task_exit" || match.batch?.terminal_summary) {
         rememberReminderTerminal(match.session_id, match.task_id);
       }
@@ -838,14 +896,14 @@ export function createV2RuntimeConsumer(
           // A drain is scoped to its requesting session, even if a malformed
           // response includes a frame for another registered session.
           if (match.session_id === sessionID) {
-            await routePatternMatch(match, bridge);
+            await routePatternMatch(match, bridge, getStandaloneOwner());
             if (disposed) return;
           }
         }
         for (const entry of Array.isArray(response.bg_completions) ? response.bg_completions : []) {
           const completion = drainedCompletion(entry, sessionID);
           if (completion) {
-            await routeCompletion(completion, bridge);
+            await routeCompletion(completion, bridge, true, getStandaloneOwner());
             if (disposed) return;
           }
         }
@@ -1033,7 +1091,8 @@ export function createV2RuntimeConsumer(
       }
       return true;
     },
-    standaloneCompletion: async (completion, bridge) => {
+    standaloneCompletion: async (completion, bridge, owner) => {
+      if (owner !== getStandaloneOwner()) return;
       if (subcPool) {
         await route.completion(completion, bridge);
         return;
@@ -1167,7 +1226,7 @@ export function createV2RuntimeConsumer(
               completion.session_id,
               `completion of task ${completion.task_id}`,
               () => {
-                void routeCompletion(completion, bridge);
+                void routeCompletion(completion, bridge, true, owner);
               },
             );
             throw error;
@@ -1177,7 +1236,8 @@ export function createV2RuntimeConsumer(
       completing.set(key, attempt);
       return attempt;
     },
-    longRunning: async (reminder, bridge) => {
+    longRunning: async (reminder, bridge, owner) => {
+      if (owner !== getStandaloneOwner()) return;
       const { session_id: sessionID, task_id: taskID } = reminder;
       const canDeliver = () =>
         !disposed &&
@@ -1204,18 +1264,24 @@ export function createV2RuntimeConsumer(
 
   const registerSession = (sessionID: string | undefined, bridge?: AftProjectTransport): void => {
     if (!sessionID || disposed) return;
-    sessions.add(sessionID);
     const { routes } = wakeRouteState();
+    const owner = getStandaloneOwner();
+    const existing = routes.get(sessionID);
+    // A replay looks up sessions by directory and workspace, which can match
+    // both pools after an update. Leave registrations from the running owner
+    // (including older modules that don't carry an identity) in place.
+    if (owner && existing && existing.standaloneOwner !== owner) return;
+    sessions.add(sessionID);
     routes.set(sessionID, route);
-    deliverUnrouted(sessionID, bridge);
+    deliverUnrouted(sessionID, bridge, owner);
     for (const { match, bridge } of pendingMatches.values()) {
-      if (match.session_id === sessionID) void route.standalonePatternMatch?.(match, bridge);
+      if (match.session_id === sessionID) void route.standalonePatternMatch?.(match, bridge, owner);
     }
     void route.drainPatterns?.(sessionID);
   };
 
   return {
-    bridgeOptions: sharedBridgeOptions,
+    bridgeOptions: standaloneBridgeOptions(getStandaloneOwner),
     transportOptions: sharedTransportOptions,
     registerSession,
     subcWakes: (getPool, directory) => {
