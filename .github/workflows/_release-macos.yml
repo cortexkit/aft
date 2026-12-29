@@ -86,6 +86,12 @@ jobs:
         with:
           phase: release
 
+      # The next checkout deletes the build folder anyway, and until then it
+      # would take several GB of a small disk that other projects share.
+      - name: Free the Mac mini's disk
+        if: always()
+        run: rm -rf target release-dsym "$RUNNER_TEMP/release.tar"
+
   build-darwin-x64:
     name: Build macOS x64
     if: >-
@@ -126,3 +132,9 @@ jobs:
         uses: ./.github/actions/macos-hold
         with:
           phase: release
+
+      # The next checkout deletes the build folder anyway, and until then it
+      # would take several GB of a small disk that other projects share.
+      - name: Free the Mac mini's disk
+        if: always()
+        run: rm -rf target release-dsym "$RUNNER_TEMP/release.tar"
