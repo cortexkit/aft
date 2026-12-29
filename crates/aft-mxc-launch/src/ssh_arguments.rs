@@ -43,9 +43,11 @@ pub(crate) fn options<'a>(kind: Kind, args: impl Iterator<Item = Option<&'a str>
     let mut args = args.enumerate();
     let mut host_seen = false;
     'options: while let Some((at, Some(arg))) = args.next() {
-        let flags = match arg.strip_prefix('-') {
-            Some(flags) if !flags.is_empty() && flags != "-" => flags,
-            Some(_) => break,
+        if arg == "--" {
+            break;
+        }
+        let flags = match arg.strip_prefix('-').filter(|flags| !flags.is_empty()) {
+            Some(flags) => flags,
             None if kind == Kind::Ssh && !host_seen => {
                 host_seen = true;
                 continue;
@@ -71,7 +73,7 @@ pub(crate) fn options<'a>(kind: Kind, args: impl Iterator<Item = Option<&'a str>
                 ('F', _) => options.use_known_hosts = false,
                 ('J', _) => options.jump = true,
                 ('S', _) if kind != Kind::Ssh => options.own_ssh = true,
-                ('i', Some(value)) if !host_seen => options.identities.push(Identity {
+                ('i', Some(value)) => options.identities.push(Identity {
                     value,
                     argument: Some(argument),
                 }),
@@ -85,7 +87,7 @@ pub(crate) fn options<'a>(kind: Kind, args: impl Iterator<Item = Option<&'a str>
                         options.use_known_hosts = false;
                     } else if name.eq_ignore_ascii_case("ProxyJump") {
                         options.jump = true;
-                    } else if !host_seen && name.eq_ignore_ascii_case("IdentityFile") {
+                    } else if name.eq_ignore_ascii_case("IdentityFile") {
                         options.identities.push(Identity {
                             value: value
                                 .trim_start_matches(|c: char| c == '=' || c.is_whitespace())
@@ -369,6 +371,31 @@ mod tests {
                 Kind::Ssh,
                 vec!["-E", "-i", absolute, "host", "-i", absolute],
                 vec!["-E", "-i", absolute, "host", "-i", absolute],
+            ),
+            (
+                Kind::Ssh,
+                vec!["host", "-i", absolute],
+                vec!["host", "-i", &work.copy],
+            ),
+            (
+                Kind::Ssh,
+                vec!["host", "-v", "-i", absolute, "cmd", "-i", absolute],
+                vec!["host", "-v", "-i", &work.copy, "cmd", "-i", absolute],
+            ),
+            (
+                Kind::Ssh,
+                vec!["-p", "22", "host", "-vi", absolute],
+                vec!["-p", "22", "host", "-vi", &work.copy],
+            ),
+            (
+                Kind::Ssh,
+                vec!["--", "host", "-i", absolute],
+                vec!["--", "host", "-i", absolute],
+            ),
+            (
+                Kind::Ssh,
+                vec!["host", "-i", absolute, "--", "-i", absolute],
+                vec!["host", "-i", &work.copy, "--", "-i", absolute],
             ),
             (
                 Kind::Ssh,

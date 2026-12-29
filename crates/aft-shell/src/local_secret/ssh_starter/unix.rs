@@ -97,6 +97,8 @@ fn identity_rewrite(name: &str, keys: &[KeyCopy]) -> Option<String> {
         "sftp" => ("1246AafhNpqrvC", "cDilosSbBFJPRX"),
         _ => return None,
     };
+    // Only ssh starts a second option pass after the first operand (its host).
+    let host_seen = if name == "ssh" { "" } else { "1" };
     let mut script = (0..keys.len())
         .map(|n| format!("_aft_key{n}=\n"))
         .collect::<String>();
@@ -105,6 +107,7 @@ fn identity_rewrite(name: &str, keys: &[KeyCopy]) -> Option<String> {
     script.push_str(&format!(
         "_aft_pending=\n\
          _aft_done=\n\
+         _aft_host_seen={host_seen}\n\
          for _aft_argument do\n\
          shift\n\
          _aft_option=$_aft_pending\n\
@@ -113,7 +116,10 @@ fn identity_rewrite(name: &str, keys: &[KeyCopy]) -> Option<String> {
          _aft_prefix=\n\
          if [ -z \"$_aft_done\" ] && [ -z \"$_aft_option\" ]; then\n\
          case $_aft_argument in\n\
-         -|--|[!-]*|'') _aft_done=1 ;;\n\
+         --) _aft_done=1 ;;\n\
+         -|[!-]*|'')\n\
+         if [ -n \"$_aft_host_seen\" ]; then _aft_done=1; fi\n\
+         _aft_host_seen=1 ;;\n\
          -*)\n\
          _aft_flags=${{_aft_argument#-}}\n\
          while [ -n \"$_aft_flags\" ]; do\n\

@@ -1,8 +1,9 @@
 pub(super) const SSH_FLAGS: &str = "46AaCfGgKkMNnqsTtVvXxYy";
 pub(super) const SSH_WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
 
-/// Visit the identities before the destination, respecting options that consume
-/// a value. Config probes use `-o` because `-i` drops closed files from `ssh -G`.
+/// Visit SSH options on either side of the destination, stopping at `--` or the
+/// remote command. Use `-o IdentityFile` in the probe so `ssh -G` lists the
+/// original key even when the sandbox prevents ssh from reading it.
 pub(super) fn rewrite(
     argv: &mut Vec<String>,
     for_config: bool,
@@ -10,9 +11,18 @@ pub(super) fn rewrite(
 ) -> bool {
     let mut changed = false;
     let mut at = 1;
+    let mut host_seen = false;
     'options: while let Some(word) = argv.get(at) {
-        let Some(flags) = word.strip_prefix('-').filter(|flags| !flags.is_empty()) else {
+        if word == "--" {
             break;
+        }
+        let Some(flags) = word.strip_prefix('-').filter(|flags| !flags.is_empty()) else {
+            if host_seen {
+                break;
+            }
+            host_seen = true;
+            at += 1;
+            continue;
         };
         for (offset, flag) in flags.char_indices() {
             if SSH_FLAGS.contains(flag) {

@@ -476,6 +476,19 @@ mod tests {
         let option = ["-o", "OPTION=\"a b\""];
         for (args, expected) in [
             (&["-i", absolute, "host"][..], &["-i", x, "host"][..]),
+            (&["host", "-i", absolute], &["host", "-i", x]),
+            (
+                &["host", "-v", "-i", absolute, "cmd", "-i", absolute],
+                &["host", "-v", "-i", x, "cmd", "-i", absolute],
+            ),
+            (
+                &["-p", "22", "host", "-vi", absolute],
+                &["-p", "22", "host", "-vi", x],
+            ),
+            (
+                &["host", "-i", absolute, "--", "-i", absolute],
+                &["host", "-i", x, "--", "-i", absolute],
+            ),
             (
                 &["-vi~/.ssh/id_x.pub", "host"],
                 &[&args_with_joined, "host"],
@@ -534,9 +547,9 @@ mod tests {
         }
         for args in [
             // The rest doesn't tell this ssh to use the key.
-            &["host", "-i", absolute][..],
-            &["host", "ssh", "-i", absolute, "next"],
+            &["host", "ssh", "-i", absolute, "next"][..],
             &["--", "host", "-i", absolute],
+            &["host", "--", "-i", absolute],
             &["-E", "-i", absolute, "host"],
             &["-vE-i~/.ssh/id_x", "host"],
             &["-l", "i", "/h/.ssh/id_x"],
@@ -656,12 +669,28 @@ mod tests {
             ]
         );
         assert_eq!(
-            starter.typed_command(argv(&[program, "-vi", x, "host", "-i", "~/.ssh/b"])),
-            ["ssh", "-vi", "~/.ssh/id_x", "host", "-i", "~/.ssh/b"]
+            starter.typed_command(argv(&[
+                program,
+                "host",
+                "-vi",
+                x,
+                "cmd",
+                "-i",
+                "/remote/key"
+            ])),
+            [
+                "ssh",
+                "host",
+                "-vi",
+                "~/.ssh/id_x",
+                "cmd",
+                "-i",
+                "/remote/key"
+            ]
         );
         assert_eq!(
             starter.with_key_files(argv(&[
-                program, "-i", b_extra, "-x", "-i", x, &joined, "host", "-i", x
+                program, "-i", b_extra, "-x", "-i", x, "host", &joined, "--", "-i", x
             ])),
             [
                 program,
@@ -670,9 +699,10 @@ mod tests {
                 "-x",
                 "-o",
                 &starter.keys[0].real,
+                "host",
                 "-vo",
                 &starter.keys[1].real,
-                "host",
+                "--",
                 "-i",
                 x
             ]
@@ -704,7 +734,7 @@ mod tests {
             assert!(output.status.success(), "{stderr}");
             (String::from_utf8(output.stdout).unwrap(), stderr)
         };
-        let args = ["-F", "/dev/null", "-G", "-i", missing, "server.test"];
+        let args = ["-F", "/dev/null", "-G", "server.test", "-i", missing, "cmd"];
         let warning = format!("Warning: Identity file {missing} not accessible");
         assert!(run(Path::new("/usr/bin/ssh"), &args).1.contains(&warning));
         let (config, stderr) = run(&platform::executable(&starter.folder, "ssh"), &args);
@@ -723,9 +753,10 @@ mod tests {
                 "-F",
                 "/dev/null",
                 "-G",
+                "server.test",
                 "-i",
                 copy,
-                "server.test",
+                "cmd",
             ]
             .map(str::to_owned)
             .to_vec(),
