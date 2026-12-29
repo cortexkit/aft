@@ -1377,6 +1377,38 @@
           ],
           "x-ck-level": "advanced"
         },
+        "programs": {
+          "description": "These programs use your logins or work outside the sandbox. When a Fonso's command starts one, you're asked. Add your own programs, or let one run inside the sandbox without a question.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "enum": [
+              "ask",
+              "inside"
+            ]
+          },
+          "maxProperties": 200,
+          "propertyNames": {
+            "minLength": 1,
+            "maxLength": 64,
+            "not": {
+              "pattern": "[^A-Za-z0-9._+-]"
+            }
+          },
+          "patternProperties": {
+            "^(sudo|su|doas|pkexec)$": {
+              "const": "ask"
+            }
+          },
+          "title": "Programs that ask before they start",
+          "x-ck-kind": "json",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": {},
+          "x-ck-level": "advanced"
+        },
         "worker_escape_route": {
           "description": "Who first sees a worker's request to run one command outside its sandbox. \"Ask the worker's Fonso\" sends it to the Fonso that started the worker when that Fonso's sandbox is looser than the worker's. The Fonso can run the command itself, decline, or pass the request to you, but it can never approve it. Otherwise the request comes to you. A project can choose \"Ask you\" but not \"Ask the worker's Fonso\".",
           "type": "string",
