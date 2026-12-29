@@ -6123,6 +6123,14 @@ mod streamed_fallback_tests {
         files.push([valid.as_slice(), &[0xFF]].concat());
         files.push([&[0xFF], valid.as_slice()].concat());
         files.push(valid);
+        // The first gap spans the header sniff and the second splits a line.
+        // A short zero run in the tail invalidates even matches before it.
+        let mut gapped = [vec![0; 1_503], b"foo one\nfoo ".to_vec()].concat();
+        gapped.extend([0; 16]);
+        gapped.extend_from_slice(b"two\nfoo three\n");
+        files.push(gapped.clone());
+        gapped.extend_from_slice(b"short\0run\n");
+        files.push(gapped);
         for (index, bytes) in files.into_iter().enumerate() {
             let path = directory.path().join(format!("file{index}.txt"));
             std::fs::write(&path, &bytes).unwrap();
