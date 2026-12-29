@@ -1,0 +1,1058 @@
+### version
+Sudo version 1.9.17p2
+Sudoers policy plugin version 1.9.17p2
+Sudoers file grammar version 50
+
+### case none
+--- sudoers
+# nothing
+--- $ sudo -k -n -ll /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+sudo: a password is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+### case password
+--- sudoers
+reader ALL=(ALL) /usr/sbin/id
+--- $ sudo -k -n -ll /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+sudo: a password is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+### case no_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: /usr/sbin/id
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: !authenticate
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: !authenticate
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: /usr/sbin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/sbin/id -u
+1001
+--- stderr
+--- exit 0
+### case password_then_no_password
+--- sudoers
+reader ALL=(ALL) /usr/sbin/id
+reader ALL=(ALL) NOPASSWD: /usr/sbin/id
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: !authenticate
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: !authenticate
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) /usr/sbin/id
+    (ALL) NOPASSWD: /usr/sbin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/sbin/id -u
+1001
+--- stderr
+--- exit 0
+### case no_password_then_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: /usr/sbin/id
+reader ALL=(ALL) /usr/sbin/id
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: /usr/sbin/id
+    (ALL) /usr/sbin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+### case no_password_then_explicit_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: /usr/sbin/id
+reader ALL=(ALL) PASSWD: /usr/sbin/id
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: authenticate
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: authenticate
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: /usr/sbin/id
+    (ALL) PASSWD: /usr/sbin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+### case all_password
+--- sudoers
+reader ALL=(ALL) ALL
+--- $ sudo -k -n -ll /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+sudo: a password is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+### case all_no_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: ALL
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: !authenticate
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: !authenticate
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/sbin/id -u
+1001
+--- stderr
+--- exit 0
+### case all_password_then_command_no_password
+--- sudoers
+reader ALL=(ALL) ALL
+reader ALL=(ALL) NOPASSWD: /usr/sbin/id
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: !authenticate
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: !authenticate
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) ALL
+    (ALL) NOPASSWD: /usr/sbin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/sbin/id -u
+1001
+--- stderr
+--- exit 0
+### case command_no_password_then_all_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: /usr/sbin/id
+reader ALL=(ALL) ALL
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: /usr/sbin/id
+    (ALL) ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+### case all_no_password_then_command_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: ALL
+reader ALL=(ALL) PASSWD: /usr/sbin/id
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: authenticate
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: authenticate
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: ALL
+    (ALL) PASSWD: /usr/sbin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+### case only_another_command_no_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: true
+--- refused by visudo
+/etc/sudoers.d/zz-listing:1:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true
+                           ^~~~
+--- $ sudo -k -n -ll /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true
+                           ^~~~
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true
+                           ^~~~
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true
+                           ^~~~
+sudo: a password is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true
+                           ^~~~
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true
+                           ^~~~
+sudo: a password is required
+--- exit 1
+### case another_command_no_password_and_all_password
+--- sudoers
+reader ALL=(ALL) ALL
+reader ALL=(ALL) NOPASSWD: true
+--- refused by visudo
+/etc/sudoers.d/zz-listing:2:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true
+                           ^~~~
+--- $ sudo -k -n -ll /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:2:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true
+                           ^~~~
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:2:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true
+                           ^~~~
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+/etc/sudoers.d/zz-listing:2:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true
+                           ^~~~
+sudo: a password is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:2:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true
+                           ^~~~
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:2:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true
+                           ^~~~
+sudo: a password is required
+--- exit 1
+### case one_line_two_tags
+--- sudoers
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/sbin/id
+--- refused by visudo
+/etc/sudoers.d/zz-listing:1:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/sbin/id
+                           ^~~~
+--- $ sudo -k -n -ll /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/sbin/id
+                           ^~~~
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/sbin/id
+                           ^~~~
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/sbin/id
+                           ^~~~
+sudo: a password is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/sbin/id
+                           ^~~~
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected a fully-qualified path name
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/sbin/id
+                           ^~~~
+sudo: a password is required
+--- exit 1
+### case one_line_two_tags_reversed
+--- sudoers
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/sbin/id
+--- refused by visudo
+/etc/sudoers.d/zz-listing:1:26: expected a fully-qualified path name
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/sbin/id
+                         ^~~~
+--- $ sudo -k -n -ll /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:26: expected a fully-qualified path name
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/sbin/id
+                         ^~~~
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:26: expected a fully-qualified path name
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/sbin/id
+                         ^~~~
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+/etc/sudoers.d/zz-listing:1:26: expected a fully-qualified path name
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/sbin/id
+                         ^~~~
+sudo: a password is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:26: expected a fully-qualified path name
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/sbin/id
+                         ^~~~
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:26: expected a fully-qualified path name
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/sbin/id
+                         ^~~~
+sudo: a password is required
+--- exit 1
+### case group_no_password
+--- sudoers
+%helpers ALL=(ALL) NOPASSWD: ALL
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: !authenticate
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: !authenticate
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/sbin/id -u
+1001
+--- stderr
+--- exit 0
+### case group_no_password_then_user_password
+--- sudoers
+%helpers ALL=(ALL) NOPASSWD: ALL
+reader ALL=(ALL) ALL
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: ALL
+    (ALL) ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+### case other_person_no_password
+--- sudoers
+other ALL=(ALL) NOPASSWD: ALL
+--- $ sudo -k -n -ll /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+sudo: a password is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+### case other_target_account_no_password
+--- sudoers
+reader ALL=(other) NOPASSWD: /usr/sbin/id
+--- $ sudo -k -n -ll /usr/sbin/id -u
+--- stderr
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: other
+    Options: !authenticate
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (other) NOPASSWD: /usr/sbin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+1001
+--- stderr
+--- exit 0
+### case other_target_account_no_password_root_password
+--- sudoers
+reader ALL=(root) /usr/sbin/id
+reader ALL=(other) NOPASSWD: /usr/sbin/id
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: root
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: other
+    Options: !authenticate
+    Commands:
+	/usr/sbin/id
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (root) /usr/sbin/id
+    (other) NOPASSWD: /usr/sbin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+1001
+--- stderr
+--- exit 0
+### case with_group_target
+--- sudoers
+reader ALL=(ALL:ALL) NOPASSWD: ALL
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    RunAsGroups: ALL
+    Options: !authenticate
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    RunAsGroups: ALL
+    Options: !authenticate
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL : ALL) NOPASSWD: ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/sbin/id -u
+1001
+--- stderr
+--- exit 0
+### case defaults_no_authenticate
+--- sudoers
+Defaults:reader !authenticate
+reader ALL=(ALL) ALL
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin, !authenticate
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/sbin/id -u
+1001
+--- stderr
+--- exit 0
+### case defaults_no_authenticate_explicit_password
+--- sudoers
+Defaults:reader !authenticate
+reader ALL=(ALL) PASSWD: ALL
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: authenticate
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: authenticate
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin, !authenticate
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) PASSWD: ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+### case exact_arguments_no_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: /usr/sbin/id -u
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: !authenticate
+    Commands:
+	/usr/sbin/id -u
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: !authenticate
+    Commands:
+	/usr/sbin/id -u
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/sbin/id -u
+1001
+--- stderr
+--- exit 0
+### case other_arguments_no_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: /usr/sbin/id -g
+--- $ sudo -k -n -ll /usr/sbin/id -u
+--- stderr
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+--- stderr
+--- exit 1
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: /usr/sbin/id -g
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+### case negated
+--- sudoers
+reader ALL=(ALL) NOPASSWD: ALL, !/usr/sbin/id
+--- $ sudo -k -n -ll /usr/sbin/id -u
+--- stderr
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+--- stderr
+--- exit 1
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: ALL, !/usr/sbin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+Sorry, user reader is not allowed to execute '/usr/sbin/id -u' as root on box.
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+Sorry, user reader is not allowed to execute '/usr/sbin/id -u' as other on box.
+--- exit 1
+### case set_env
+--- sudoers
+reader ALL=(ALL) NOPASSWD:SETENV: ALL
+--- $ sudo -k -n -ll /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: setenv, !authenticate
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+Sudoers entry: /etc/sudoers.d/zz-listing
+    RunAsUsers: ALL
+    Options: setenv, !authenticate
+    Commands:
+	ALL
+    Matched: /usr/sbin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+Matching Defaults entries for reader on box:
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin
+
+Runas and Command-specific defaults for reader:
+    Defaults!/usr/bin/visudo env_keep+="SUDO_EDITOR EDITOR VISUAL"
+
+User reader may run the following commands on box:
+    (ALL) SETENV: NOPASSWD: ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/sbin/id -u
+1001
+--- stderr
+--- exit 0
+### case other_host
+--- sudoers
+reader elsewhere=(ALL) NOPASSWD: ALL
+--- $ sudo -k -n -ll /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+sudo: a password is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/sbin/id -u
+--- stderr
+sudo: a password is required
+--- exit 1

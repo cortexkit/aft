@@ -1,0 +1,825 @@
+### version
+sudo-rs 0.2.13-0ubuntu1.3
+### case none
+--- sudoers
+# nothing
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+### case password
+--- sudoers
+reader ALL=(ALL) /usr/bin/id
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+### case no_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: /usr/bin/id
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: /usr/bin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/bin/id -u
+1002
+--- stderr
+--- exit 0
+### case password_then_no_password
+--- sudoers
+reader ALL=(ALL) /usr/bin/id
+reader ALL=(ALL) NOPASSWD: /usr/bin/id
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) /usr/bin/id
+    (ALL) NOPASSWD: /usr/bin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/bin/id -u
+1002
+--- stderr
+--- exit 0
+### case no_password_then_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: /usr/bin/id
+reader ALL=(ALL) /usr/bin/id
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: /usr/bin/id
+    (ALL) /usr/bin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+### case no_password_then_explicit_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: /usr/bin/id
+reader ALL=(ALL) PASSWD: /usr/bin/id
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: /usr/bin/id
+    (ALL) PASSWD: /usr/bin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+### case all_password
+--- sudoers
+reader ALL=(ALL) ALL
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+### case all_no_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: ALL
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/bin/id -u
+1002
+--- stderr
+--- exit 0
+### case all_password_then_command_no_password
+--- sudoers
+reader ALL=(ALL) ALL
+reader ALL=(ALL) NOPASSWD: /usr/bin/id
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) ALL
+    (ALL) NOPASSWD: /usr/bin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/bin/id -u
+1002
+--- stderr
+--- exit 0
+### case command_no_password_then_all_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: /usr/bin/id
+reader ALL=(ALL) ALL
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: /usr/bin/id
+    (ALL) ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+### case all_no_password_then_command_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: ALL
+reader ALL=(ALL) PASSWD: /usr/bin/id
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: ALL
+    (ALL) PASSWD: /usr/bin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+### case only_another_command_no_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: true
+--- refused by visudo
+/etc/sudoers.d/zz-listing:1:28: syntax error: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true
+                           ^
+visudo: invalid sudoers file
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true
+                           ^
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true
+                           ^
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true
+                           ^
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true
+                           ^
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true
+                           ^
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+### case another_command_no_password_and_all_password
+--- sudoers
+reader ALL=(ALL) ALL
+reader ALL=(ALL) NOPASSWD: true
+--- refused by visudo
+/etc/sudoers.d/zz-listing:2:28: syntax error: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true
+                           ^
+visudo: invalid sudoers file
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:2:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true
+                           ^
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:2:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true
+                           ^
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+/etc/sudoers.d/zz-listing:2:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true
+                           ^
+sudo: interactive authentication is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:2:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true
+                           ^
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:2:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true
+                           ^
+sudo: interactive authentication is required
+--- exit 1
+### case one_line_two_tags
+--- sudoers
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/bin/id
+--- refused by visudo
+/etc/sudoers.d/zz-listing:1:28: syntax error: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/bin/id
+                           ^
+visudo: invalid sudoers file
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/bin/id
+                           ^
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/bin/id
+                           ^
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/bin/id
+                           ^
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/bin/id
+                           ^
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:28: expected path to binary (or sudoedit)
+reader ALL=(ALL) NOPASSWD: true, PASSWD: /usr/bin/id
+                           ^
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+### case one_line_two_tags_reversed
+--- sudoers
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/bin/id
+--- refused by visudo
+/etc/sudoers.d/zz-listing:1:26: syntax error: expected path to binary (or sudoedit)
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/bin/id
+                         ^
+visudo: invalid sudoers file
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:26: expected path to binary (or sudoedit)
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/bin/id
+                         ^
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:26: expected path to binary (or sudoedit)
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/bin/id
+                         ^
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+/etc/sudoers.d/zz-listing:1:26: expected path to binary (or sudoedit)
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/bin/id
+                         ^
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:26: expected path to binary (or sudoedit)
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/bin/id
+                         ^
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:26: expected path to binary (or sudoedit)
+reader ALL=(ALL) PASSWD: true, NOPASSWD: /usr/bin/id
+                         ^
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+### case group_no_password
+--- sudoers
+%helpers ALL=(ALL) NOPASSWD: ALL
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/bin/id -u
+1002
+--- stderr
+--- exit 0
+### case group_no_password_then_user_password
+--- sudoers
+%helpers ALL=(ALL) NOPASSWD: ALL
+reader ALL=(ALL) ALL
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: ALL
+    (ALL) ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+### case other_person_no_password
+--- sudoers
+other ALL=(ALL) NOPASSWD: ALL
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+### case other_target_account_no_password
+--- sudoers
+reader ALL=(other) NOPASSWD: /usr/bin/id
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (other) NOPASSWD: /usr/bin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+1002
+--- stderr
+--- exit 0
+### case other_target_account_no_password_root_password
+--- sudoers
+reader ALL=(root) /usr/bin/id
+reader ALL=(other) NOPASSWD: /usr/bin/id
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (root) /usr/bin/id
+    (other) NOPASSWD: /usr/bin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+1002
+--- stderr
+--- exit 0
+### case with_group_target
+--- sudoers
+reader ALL=(ALL:ALL) NOPASSWD: ALL
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL : ALL) NOPASSWD: ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/bin/id -u
+1002
+--- stderr
+--- exit 0
+### case defaults_no_authenticate
+--- sudoers
+Defaults:reader !authenticate
+reader ALL=(ALL) ALL
+--- refused by visudo
+/etc/sudoers.d/zz-listing:1:18: syntax error: unknown setting: 'authenticate'
+Defaults:reader !authenticate
+                 ^~~~~~~~~~~~
+visudo: invalid sudoers file
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:18: unknown setting: 'authenticate'
+Defaults:reader !authenticate
+                 ^~~~~~~~~~~~
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:18: unknown setting: 'authenticate'
+Defaults:reader !authenticate
+                 ^~~~~~~~~~~~
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+/etc/sudoers.d/zz-listing:1:18: unknown setting: 'authenticate'
+Defaults:reader !authenticate
+                 ^~~~~~~~~~~~
+sudo: interactive authentication is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:18: unknown setting: 'authenticate'
+Defaults:reader !authenticate
+                 ^~~~~~~~~~~~
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:18: unknown setting: 'authenticate'
+Defaults:reader !authenticate
+                 ^~~~~~~~~~~~
+sudo: interactive authentication is required
+--- exit 1
+### case defaults_no_authenticate_explicit_password
+--- sudoers
+Defaults:reader !authenticate
+reader ALL=(ALL) PASSWD: ALL
+--- refused by visudo
+/etc/sudoers.d/zz-listing:1:18: syntax error: unknown setting: 'authenticate'
+Defaults:reader !authenticate
+                 ^~~~~~~~~~~~
+visudo: invalid sudoers file
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:18: unknown setting: 'authenticate'
+Defaults:reader !authenticate
+                 ^~~~~~~~~~~~
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:18: unknown setting: 'authenticate'
+Defaults:reader !authenticate
+                 ^~~~~~~~~~~~
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+/etc/sudoers.d/zz-listing:1:18: unknown setting: 'authenticate'
+Defaults:reader !authenticate
+                 ^~~~~~~~~~~~
+sudo: interactive authentication is required
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:18: unknown setting: 'authenticate'
+Defaults:reader !authenticate
+                 ^~~~~~~~~~~~
+sudo: interactive authentication is required
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+/etc/sudoers.d/zz-listing:1:18: unknown setting: 'authenticate'
+Defaults:reader !authenticate
+                 ^~~~~~~~~~~~
+sudo: interactive authentication is required
+--- exit 1
+### case exact_arguments_no_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: /usr/bin/id -u
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: /usr/bin/id -u
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/bin/id -u
+1002
+--- stderr
+--- exit 0
+### case other_arguments_no_password
+--- sudoers
+reader ALL=(ALL) NOPASSWD: /usr/bin/id -g
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+--- exit 1
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: /usr/bin/id -g
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+### case negated
+--- sudoers
+reader ALL=(ALL) NOPASSWD: ALL, !/usr/bin/id
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+--- exit 1
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: ALL, NOSETENV: !/usr/bin/id
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+### case set_env
+--- sudoers
+reader ALL=(ALL) NOPASSWD:SETENV: ALL
+--- $ sudo -k -n -ll /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+/usr/bin/id -u
+--- stderr
+--- exit 0
+--- $ sudo -k -n -l
+User reader may run the following commands on box:
+    (ALL) NOPASSWD: ALL
+--- stderr
+--- exit 0
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+0
+--- stderr
+--- exit 0
+--- $ sudo -k -n -u other /usr/bin/id -u
+1002
+--- stderr
+--- exit 0
+### case other_host
+--- sudoers
+reader elsewhere=(ALL) NOPASSWD: ALL
+--- $ sudo -k -n -ll /usr/bin/id -u
+--- stderr
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- $ sudo -k -n -ll -u other /usr/bin/id -u
+--- stderr
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- $ sudo -k -n -l
+--- stderr
+sudo: Sorry, user reader may not run sudo on box.
+--- exit 1
+--- truth
+--- $ sudo -k -n /usr/bin/id -u
+--- stderr
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
+--- $ sudo -k -n -u other /usr/bin/id -u
+--- stderr
+sudo: I'm sorry reader. I'm afraid I can't do that
+--- exit 1
