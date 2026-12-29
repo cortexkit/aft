@@ -196,6 +196,29 @@ pub fn neighboring_paths(command: &str, cwd: &Path, home: &Path) -> Vec<PathBuf>
     paths
 }
 
+/// Whether `command` spells `folder` somewhere, also behind `$HOME` or in an
+/// assignment that a later search uses. The scan can't tell where such a
+/// search starts, so without this the sandbox would close a folder that the
+/// command means.
+#[cfg(any(target_os = "macos", test))]
+pub fn mentions(command: &str, home: &Path, folder: &Path) -> bool {
+    let plain = |text: &str| text.replace(['"', '\'', '\\'], "").to_lowercase();
+    let command = plain(command);
+    let folder_text = folder.to_string_lossy();
+    let mut spellings = vec![plain(&folder_text)];
+    if let Ok(tail) = folder.strip_prefix(home) {
+        let tail = plain(&tail.to_string_lossy());
+        spellings.extend(["~/", "$home/", "${home}/"].map(|start| format!("{start}{tail}")));
+    }
+    spellings.iter().any(|spelling| {
+        command.match_indices(spelling.as_str()).any(|(at, _)| {
+            // `~/Documents2` is another folder.
+            !command[at + spelling.len()..]
+                .starts_with(|next: char| next.is_alphanumeric() || "_-.".contains(next))
+        })
+    })
+}
+
 fn inspect(
     command: &str,
     cwd: Option<&Path>,
@@ -423,6 +446,37 @@ mod tests {
         ] {
             assert!(!scan(line, &cwd, &home).needs_guard, "{line}");
         }
+    }
+
+    #[test]
+    fn guarded_search_knows_a_folder_named_through_home_or_a_variable() {
+        let home = Path::new("/Users/ana");
+        let documents = home.join("Documents");
+        for command in [
+            "find \"$HOME/Documents\" -name '*.txt'",
+            "find \"$HOME\"/Documents/work",
+            "grep -rn needle ${HOME}/documents",
+            "DIR=\"$HOME/Documents\"; find \"$DIR\"",
+            "D=~/Documents && cd $D && rg needle",
+            "rg needle '/Users/ana/Documents'",
+        ] {
+            assert!(mentions(command, home, &documents), "{command}");
+        }
+        for command in [
+            "cd $EMPTY; find . -name Documents",
+            "find $HOME -name '*.txt'",
+            "grep -rn needle $HOME/Documents2",
+            "find ~/Downloads",
+        ] {
+            assert!(!mentions(command, home, &documents), "{command}");
+        }
+        let cloud = home.join("Library/Mobile Documents");
+        assert!(mentions(
+            "find \"$HOME/Library/Mobile\\ Documents\"",
+            home,
+            &cloud
+        ));
+        assert!(!mentions("find $HOME/Library", home, &cloud));
     }
 
     #[test]

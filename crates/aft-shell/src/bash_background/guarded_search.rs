@@ -37,7 +37,14 @@ pub(super) fn prepare(
             starts.extend(project.map(Path::to_path_buf));
             starts.push(cwd.to_path_buf());
             starts.extend(ctx.registered_search_folders(session));
-            let denied = omitted(&home, &starts);
+            let mut denied = omitted(&home, &starts);
+            denied.retain(|folder| {
+                !crate::bash_permissions::scan::guarded_search::mentions(
+                    command,
+                    &home,
+                    &folder.path,
+                )
+            });
             let message = notice(&denied);
             profile
                 .read_deny
