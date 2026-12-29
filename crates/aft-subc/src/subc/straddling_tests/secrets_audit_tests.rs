@@ -1008,13 +1008,19 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
                     _: SecretConsentRequest,
                     cancel: Cancellation,
                 ) -> Pin<Box<dyn Future<Output = ConsentOutcome> + Send>> {
+                    // All commands with this key share one card and one wait,
+                    // so the expiry has to end a wait that already runs.
                     Box::pin(async move {
-                        if self.expire.load(Ordering::SeqCst) {
-                            ConsentOutcome::Expired
-                        } else {
-                            cancel.cancelled().await;
-                            ConsentOutcome::Cancelled
+                        while !self.expire.load(Ordering::SeqCst) {
+                            let pause = Duration::from_millis(20);
+                            if tokio::time::timeout(pause, cancel.cancelled())
+                                .await
+                                .is_ok()
+                            {
+                                return ConsentOutcome::Cancelled;
+                            }
                         }
+                        ConsentOutcome::Expired
                     })
                 }
                 fn detach(

@@ -1442,9 +1442,10 @@ impl BgTaskRegistry {
                         // Keep the first adoption time even if AFT restarts
                         // again before the command writes its exit marker.
                         if let Err(error) = self.persist_task(&paths, &metadata) {
-                            crate::slog_warn!(
-                                "could not save sign-in helper loss for {}: {error}",
-                                metadata.task_id
+                            tracing::warn!(
+                                task_id = %metadata.task_id,
+                                error = %error,
+                                "could not save that a command lost its sign-ins"
                             );
                         }
                     }
