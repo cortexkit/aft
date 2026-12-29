@@ -662,7 +662,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           if (reason) {
             // The managed install failed. Say so in the UI, not only the log.
             warn(`ONNX Runtime unavailable: ${reason}. Semantic search will be disabled.`);
-            deliverConfigMigrationWarnings([
+            deliverStartupNotices([
               `Semantic search is unavailable: ONNX Runtime could not be installed (${reason}).\nRetry with: npx @cortexkit/aft doctor --fix`,
             ]);
           } else {
