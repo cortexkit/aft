@@ -41,6 +41,8 @@ enum Change {
         key: String,
         digest: String,
         scope: Option<ledger::ScopeIdentity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_event: Option<String>,
     },
 }
 
@@ -154,11 +156,35 @@ pub(super) fn call(
     digest: &str,
     scope: Option<&ledger::ScopeIdentity>,
 ) -> rusqlite::Result<Option<CommittedLine>> {
+    record_call(conn, key, digest, scope, None)
+}
+
+pub(super) fn approved(
+    conn: &Connection,
+    row: &ledger::Row,
+) -> rusqlite::Result<Option<CommittedLine>> {
+    record_call(
+        conn,
+        &row.key,
+        &row.digest,
+        row.scope.as_ref(),
+        Some(&row.event_id),
+    )
+}
+
+fn record_call(
+    conn: &Connection,
+    key: &ledger::Key,
+    digest: &str,
+    scope: Option<&ledger::ScopeIdentity>,
+    approved_event: Option<&str>,
+) -> rusqlite::Result<Option<CommittedLine>> {
     record(conn, || Change::Call {
         carrier: key.carrier.clone(),
         key: key.call_key.clone(),
         digest: digest.to_owned(),
         scope: scope.cloned(),
+        approved_event: approved_event.map(str::to_owned),
     })
 }
 
@@ -178,6 +204,7 @@ pub struct LostCall {
     pub admitted_at_ms: i64,
     pub scope: Option<ledger::ScopeIdentity>,
     digest: String,
+    approved_event: Option<String>,
 }
 
 /// Repair the provider connection before callers can use it. Only scan task folders when a
@@ -228,6 +255,7 @@ fn repair(
                 key,
                 digest,
                 scope,
+                approved_event,
             } if line.at >= recent => {
                 calls.insert(
                     ledger::Key {
@@ -238,6 +266,7 @@ fn repair(
                         admitted_at_ms: line.at,
                         scope,
                         digest,
+                        approved_event,
                     },
                 );
             }
@@ -288,6 +317,7 @@ fn repair(
             &call.digest,
             call.scope.as_ref(),
             task.as_ref().map(|task| task.task_id.as_str()),
+            call.approved_event.as_deref(),
         )?;
     }
     super::state::set_host_state(&tx, SEQ_KEY, &highest.to_string(), ledger::now_ms())?;

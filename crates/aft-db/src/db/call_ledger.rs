@@ -690,7 +690,22 @@ pub(super) fn restore_admission(
     digest: &str,
     scope: Option<&ScopeIdentity>,
     task: Option<&str>,
+    approved_event: Option<&str>,
 ) -> rusqlite::Result<()> {
+    if let Some(event) = approved_event {
+        // Keep the first held reply and its event id if this is the same call.
+        // Normal recovery uses that reply to settle a held call as unknown.
+        let matched = conn.execute(
+            "UPDATE call_ledger SET
+                state=CASE WHEN state IN ('Prepared','Authorized') THEN 'DispatchStarted' ELSE state END,
+                task_id=CASE WHEN state IN ('Prepared','Authorized') THEN COALESCE(?4,task_id) ELSE task_id END
+             WHERE carrier=?1 AND call_key=?2 AND event_id=?3",
+            params![key.carrier, key.call_key, event, task],
+        )?;
+        if matched != 0 {
+            return Ok(());
+        }
+    }
     // The restored database can hold an earlier incarnation of a reused key.
     // Only the admission after the restored sequence can describe this call.
     conn.execute("INSERT OR REPLACE INTO call_ledger (carrier,call_key,digest,state,owner,scope_ref,scope_epoch,custodian,event_id,task_id)
@@ -732,9 +747,20 @@ pub fn hold_permission(
 /// its handler. Scope cleanup still kills shell tasks belonging to that scope.
 /// The transaction ends here; no authorization lock spans native dispatch.
 pub fn begin_approved(conn: &Connection, key: &Key) -> rusqlite::Result<bool> {
+    let (changed, journal) = begin_approved_committed(conn, key)?;
+    super::store_journal::append(journal);
+    Ok(changed)
+}
+
+/// Keep the recovery sequence in the dispatch transaction, then append before
+/// dispatch and after releasing the shared connection and scope guards.
+pub fn begin_approved_committed(
+    conn: &Connection,
+    key: &Key,
+) -> rusqlite::Result<(bool, Option<super::store_journal::CommittedLine>)> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let Some(row) = get(&tx, key)?.filter(|row| row.state == State::Prepared) else {
-        return Ok(false);
+        return Ok((false, None));
     };
     if let Some(scope) = &row.scope {
         let owner = match scope.owner.as_str() {
@@ -753,13 +779,18 @@ pub fn begin_approved(conn: &Connection, key: &Key) -> rusqlite::Result<bool> {
             epoch: scope.scope_epoch,
         };
         if super::access_grants::scope_ended(&tx, &origin)? {
-            return Ok(false);
+            return Ok((false, None));
         }
     }
     let changed = transition(&tx, key, State::Prepared, State::Authorized)?
         && transition(&tx, key, State::Authorized, State::DispatchStarted)?;
+    let journal = if changed {
+        super::store_journal::approved(&tx, &row)?
+    } else {
+        None
+    };
     tx.commit()?;
-    Ok(changed)
+    Ok((changed, journal))
 }
 
 /// Retain a task-backed hold before replying. Keep a prior consent hold marker:

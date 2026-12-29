@@ -228,8 +228,109 @@ fn fixture_line(seq: i64, key: &str) -> Line {
             key: key.into(),
             digest: "digest".into(),
             scope: None,
+            approved_event: None,
         },
     }
+}
+
+#[test]
+fn restored_permission_wait_reports_unknown_only_for_the_approved_call() {
+    provider(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let backup = dir.path().join("before.db");
+    let effect = dir.path().join("edited");
+    let approved = key("approved-change");
+    let waiting = key("waiting-change");
+    let db = open(&path);
+    let scope = ledger::ScopeIdentity {
+        owner: "reserved:prefrontal".into(),
+        scope_ref: "run-1".into(),
+        scope_epoch: 1,
+    };
+    let admit = |db: &Connection, key| {
+        ledger::admit(
+            db,
+            key,
+            "digest",
+            Some(&scope),
+            ledger::State::DispatchStarted,
+        )
+        .unwrap()
+    };
+    for key in [&approved, &waiting] {
+        assert!(matches!(admit(&db, key), ledger::Admission::New));
+        assert!(
+            ledger::hold_permission(&db, key, br#"{"held":{"reason":"consent"}}"#, true).unwrap()
+        );
+    }
+    let event = ledger::get(&db, &approved).unwrap().unwrap().event_id;
+    db.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+        .unwrap();
+    assert!(ledger::begin_approved(&db, &approved).unwrap());
+    fs::write(&effect, "done").unwrap();
+    let ok = ledger::RecordedFrame {
+        ty: subc_protocol::FrameType::Response,
+        body: br#"{"content":[],"isError":false}"#.to_vec(),
+    };
+    assert!(ledger::settle(&db, &approved, &ok, "ok", None, ledger::now_ms()).unwrap());
+    drop(db);
+
+    fs::copy(&backup, &path).unwrap();
+    let db = reopen(&path);
+    ledger::recover(&db).unwrap();
+    let ledger::Admission::Repeat(row) = admit(&db, &approved) else {
+        panic!("lost the approved call")
+    };
+    assert_eq!(fs::read_to_string(effect).unwrap(), "done");
+    assert_eq!(row.event_id, event);
+    assert_eq!(row.outcome.as_deref(), Some("outcome_unknown"));
+    assert_eq!(row.frame.unwrap().body, ledger::unknown_held_result().body);
+    let row = ledger::get(&db, &waiting).unwrap().unwrap();
+    assert_eq!(row.outcome.as_deref(), Some("not_started"));
+}
+
+#[test]
+fn legacy_call_reader_accepts_an_approval_record() {
+    #[derive(Deserialize)]
+    struct LegacyLine {
+        seq: i64,
+        at: i64,
+        #[serde(flatten)]
+        change: LegacyChange,
+    }
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum LegacyChange {
+        Call {
+            carrier: String,
+            key: String,
+            digest: String,
+            scope: Option<ledger::ScopeIdentity>,
+        },
+    }
+
+    let mut line = fixture_line(1, "approved");
+    let Change::Call { approved_event, .. } = &mut line.change else {
+        unreachable!()
+    };
+    *approved_event = Some("event".into());
+    let encoded = serde_json::to_string(&line).unwrap();
+    assert!(encoded.contains(r#""approved_event":"event""#));
+    let decoded: LegacyLine = serde_json::from_str(&encoded).unwrap();
+    let LegacyChange::Call {
+        carrier,
+        key,
+        digest,
+        scope,
+    } = decoded.change;
+    assert_eq!(decoded.seq, line.seq);
+    assert_eq!(decoded.at, line.at);
+    assert_eq!(
+        (carrier.as_str(), key.as_str(), digest.as_str()),
+        ("direct", "approved", "digest")
+    );
+    assert!(scope.is_none());
 }
 
 #[test]

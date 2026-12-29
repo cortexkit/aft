@@ -1,0 +1,1 @@
+- After a database restore, an approved call that may have run is no longer reported as not started.
