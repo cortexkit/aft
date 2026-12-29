@@ -910,7 +910,7 @@ fn finalize_zoom_read_paths(
 fn excluded_read_paths(req: &RawRequest) -> impl Iterator<Item = PathBuf> + '_ {
     req.params
         .get("_exclude_read_paths")
-        .filter(|_| crate::access_policy::called_by_plugin())
+        .filter(|_| super::read_manifest::accepts_host_exclusions())
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()

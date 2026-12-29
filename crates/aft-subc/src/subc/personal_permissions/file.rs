@@ -703,6 +703,13 @@ async fn run_file(
         );
         let baseline = preview.baseline.clone();
         let job = with_observed_approval(job, baseline);
+        let job = if excluded.is_empty() {
+            job
+        } else {
+            Box::new(move |ctx: &AppContext| {
+                crate::commands::with_host_read_exclusions(|| job(ctx))
+            })
+        };
         let response =
             await_executor_response(call.resubmit(run, lane, job), run.request_id.clone()).await;
         if consent::requested_ask(&response).is_none() {

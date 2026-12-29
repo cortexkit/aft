@@ -38,20 +38,22 @@ fn seed(project: &Path, outside: &Path) {
     std::fs::write(project.join("hello.ts"), source).unwrap();
     std::fs::write(project.join("src/hello.ts"), source).unwrap();
     std::fs::write(project.join("other.txt"), "other\n").unwrap();
-    std::fs::create_dir_all(outside.join(".git")).unwrap();
-    std::fs::write(outside.join("note.txt"), "hello outside\n").unwrap();
     std::fs::create_dir_all(outside.join("closed")).unwrap();
+    std::fs::write(outside.join("note.txt"), "hello outside\n").unwrap();
     std::fs::write(outside.join("closed/note.txt"), "closed fixture\n").unwrap();
-    let status = std::process::Command::new("git")
-        .args(["init", "--quiet", "--template="])
-        .arg(project)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    for path in [project, outside] {
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet", "--template="])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 }
 
 fn dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     match request.command.as_str() {
+        "configure" => aft::commands::configure::handle_configure(&request, ctx),
         "bash_write" => aft::commands::bash_write::handle(&request, ctx),
         "powershell" => aft::commands::bash::handle(&request, ctx),
         "undo_preview" => aft::commands::undo::handle_undo_preview(&request, ctx),
@@ -128,7 +130,7 @@ async fn replay_call(
         assert_eq!(wire["in_reply_to"], corr);
         let shows = !pi || wire["exception"] == true;
         if pi && shows {
-            asks.push(json!({"title":p["title"], "message":p["message"]}));
+            asks.push(json!({"title":wire["title"], "message":p["message"]}));
         } else if shows {
             let mut projected = json!({"permission":wire["permission"], "patterns":wire["patterns"], "always":wire["always"], "metadata":wire["metadata"]});
             if wire["terminal_text"] == true {
@@ -148,6 +150,24 @@ async fn replay_call(
     }
 }
 
+async fn request_head_catalog(stream: &mut tokio::net::TcpStream, channel: u16, corr: u64) {
+    let body = json!({"name":"tool.catalog", "arguments":{"preset":"head"}});
+    let frame = Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Interactive, false),
+        channel,
+        1,
+        corr,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    send_frame(stream, frame).await;
+    let reply = read_frame_timeout(stream, "personal head catalog").await;
+    let catalog = tool_result_body(&reply);
+    assert_eq!(reply.header.corr, corr);
+    assert!(catalog["tools"].is_array(), "{catalog}");
+}
+
 fn replay(app: &'static str, test_name: &'static str) {
     run_subc_bridge_production_test_with_dispatch(
         test_name,
@@ -158,13 +178,18 @@ fn replay(app: &'static str, test_name: &'static str) {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
             let _fakes = install_fakes(&root1);
+            let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/scratch");
+            std::fs::create_dir_all(&scratch).unwrap();
+            // Temporary paths have no undo snapshots. Put the replay projects
+            // under the workspace so history uses the normal persistence path.
+            let projects = tempfile::tempdir_in(scratch.canonicalize().unwrap()).unwrap();
             let pi = app == "pi";
             let mut differences = Vec::new();
             for (index, vector) in fixtures(app).into_iter().enumerate() {
                 let name = vector["name"].as_str().unwrap();
                 let channel = 100 + index as u16;
                 let corr = 1000 + index as u64 * 8;
-                let fixture = root1.join(name);
+                let fixture = projects.path().join(name);
                 let root = fixture.join("project");
                 let outside = fixture.join("outside");
                 seed(&root, &outside);
@@ -188,9 +213,13 @@ fn replay(app: &'static str, test_name: &'static str) {
                     "sandbox":{"read_deny":[outside.join("closed")]},
                     "github":{"read":true,"write":true,"shim":false},
                     "edit_mode":vector["settings"]["edit_mode"],
+                    "disabled_tools":[],
                 });
                 std::fs::write(&user_config, serde_json::to_vec(&settings).unwrap()).unwrap();
                 bind_personal(&mut stream, &root, channel, corr, app).await;
+                if name == "hashline" {
+                    request_head_catalog(&mut stream, channel, corr + 3).await;
+                }
                 let setup = match vector["setup"].as_str() {
                     Some("undo" | "purge") => Some((
                         "write",
@@ -221,28 +250,14 @@ fn replay(app: &'static str, test_name: &'static str) {
                     name => name.strip_prefix("aft_").unwrap_or(name),
                 };
                 let mut args = vector["args"].clone();
+                if tool == "bash_write" {
+                    // The installed-plugin fixture supplies both `taskId` and
+                    // `task_id`. The personal `bash_write` schema takes `taskId`.
+                    args.as_object_mut().unwrap().remove("task_id");
+                }
                 if name == "hashline" {
-                    let (_, result) = replay_call(
-                        &mut stream,
-                        channel,
-                        corr + 3,
-                        "read",
-                        json!({"path":"hello.ts"}),
-                        pi,
-                        None,
-                    )
-                    .await;
-                    let read = tool_result_body(&result);
-                    let text = tool_result_text(&result);
-                    let printed_tag = text
-                        .lines()
-                        .next()
-                        .and_then(|line| line.strip_prefix('[')?.split_once('#'))
-                        .map(|(_, hash)| hash.trim_end_matches(']'));
-                    let tag = read["structuredContent"]["hashline_tag"]
-                        .as_str()
-                        .or(printed_tag)
-                        .expect("hashline read includes its tag");
+                    let bytes = std::fs::read(root.join("hello.ts")).unwrap();
+                    let tag = aft::hashline::scan::whole_file_tag(&bytes);
                     args["patch"] = json!(format!("*** Begin Patch\n[hello.ts#{tag}]\nPUT 1:\n+export const greeting = 'world';\n*** End Patch"));
                 }
                 substitute(&mut args, FIXTURE_OUTSIDE, outside.to_str().unwrap());

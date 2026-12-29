@@ -210,7 +210,7 @@ fn shell_rule_denial_for_harness(name: &'static str, harness: &'static str) {
                 request["permission"], "shell",
                 "the existing shell rule would not match an action named bash"
             );
-            assert_eq!(request["patterns"], json!([command]));
+            assert_eq!(request["patterns"], json!([command, "printf denied"]));
             send_bash_elicitation_reply(
                 &mut stream,
                 CH,
@@ -292,7 +292,11 @@ fn personal_trial_outline_omits_a_source_denied_by_read_rules() {
             }
             let result = terminal(&mut stream, 411).await;
             assert!(denied);
-            assert!(!tool_result_is_error(&result));
+            assert!(
+                !tool_result_is_error(&result),
+                "{}",
+                tool_result_text(&result)
+            );
             let text = tool_result_text(&result);
             assert!(text.contains("allowedOutlineSymbol"));
             assert!(!text.contains("deniedOutlineSymbol"));

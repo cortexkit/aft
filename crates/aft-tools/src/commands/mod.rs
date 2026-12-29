@@ -136,6 +136,7 @@ mod outline_storage_tests;
 pub mod outside_grant_covers;
 pub mod read;
 pub(crate) mod read_manifest;
+pub use read_manifest::with_host_read_exclusions;
 pub mod restore_checkpoint;
 #[cfg(test)]
 pub(crate) mod rewrite_tests;
