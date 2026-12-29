@@ -39,7 +39,7 @@ fn scan(
 ) -> std::io::Result<Response> {
     let mut reader = crate::bounded_io::reader(path, None)?;
     let mut buffer = reader.chunk(Vec::new(), CHUNK_BYTES)?;
-    let mut gaps = Check::default();
+    let mut gaps = Check::new(&buffer);
     let mut byte_size = 0;
     let mut newlines = 0;
     let mut final_byte = None;
@@ -87,7 +87,7 @@ fn scan(
             }),
         ));
     }
-    if gaps.saw_zeros() {
+    if gaps.saw_gaps() {
         *capture = Some(CapturedRead::ZeroGaps);
     }
     let total = newlines + u32::from(final_byte.is_some_and(|last| last != b'\n'));

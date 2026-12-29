@@ -2404,9 +2404,7 @@ fn handle_text_or_binary_read(
     let read_source = capture_source
         .then(|| crate::hashline::snapshot::read_source(path).ok())
         .flatten()
-        .filter(|source| {
-            source.has_complete_bytes() && memchr::memchr(0, source.bytes()).is_none()
-        });
+        .filter(|source| source.has_complete_bytes() && !zero_gaps::has_gaps(source.bytes()));
     let Some(source) = read_source else {
         return unranged::read(req, path, file_byte_size, limit, captured_source);
     };
@@ -2642,8 +2640,9 @@ fn handle_streaming_range_read(
         }
     };
 
-    let mut sniff = zero_gaps::Check::default();
-    sniff.push(&sample[..sample_len], |_| {});
+    let sample = &sample[..sample_len];
+    let mut sniff = zero_gaps::Check::new(sample);
+    sniff.push(sample, |_| {});
     if sniff.binary(sample_len as u64 == byte_size) {
         return ranged_line::binary(req, byte_size);
     }
@@ -2666,7 +2665,7 @@ fn handle_streaming_range_read(
     let mut observed_lines = 0u32;
     let mut has_more_after_range = false;
     let mut reader = std::io::BufReader::new(file);
-    let mut gaps = zero_gaps::Check::default();
+    let mut gaps = zero_gaps::Check::new(sample);
     let mut scanned_bytes = 0usize;
     let mut retained_bytes = 0usize;
     let mut scan_gap = false;
@@ -2771,10 +2770,12 @@ fn handle_streaming_range_read(
         }
     }
 
-    if gaps.binary(scanned_bytes as u64 == byte_size) || gaps.has_pending_run() {
+    if gaps.binary(scanned_bytes as u64 == byte_size)
+        || (!gaps.legacy_text() && gaps.has_pending_run())
+    {
         return ranged_line::binary(req, byte_size);
     }
-    if gaps.saw_zeros() || sniff.saw_zeros() {
+    if gaps.saw_gaps() || sniff.saw_gaps() {
         *captured_source = Some(CapturedRead::ZeroGaps);
     }
     if !gaps.valid_utf8(scanned_bytes as u64 == byte_size) {

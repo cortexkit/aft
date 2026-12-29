@@ -46,7 +46,7 @@ impl CompiledRegex {
         stop: impl FnMut() -> bool,
         visit: impl FnMut(usize, usize) -> bool,
     ) {
-        self.for_each_text_match(content, false, stop, visit);
+        self.for_each_text_match(content, None, stop, visit);
     }
 
     /// Search only the text between zero runs when requested. The bounded
@@ -54,7 +54,7 @@ impl CompiledRegex {
     pub fn for_each_text_match(
         &self,
         content: &[u8],
-        zero_gaps: bool,
+        gap_min: Option<usize>,
         stop: impl FnMut() -> bool,
         mut visit: impl FnMut(usize, usize) -> bool,
     ) {
@@ -77,7 +77,7 @@ impl CompiledRegex {
                 .build(self.bytes.as_str())
                 .expect("the byte regex accepted this pattern with these settings")
         });
-        for_each_grep_line(content, zero_gaps, stop, |start, end, stop| {
+        for_each_grep_line(content, gap_min, stop, |start, end, stop| {
             regex
                 .find_iter(Input::new(content).span(start..end))
                 .all(|matched| !stop() && visit(matched.start(), matched.end()))
@@ -96,6 +96,16 @@ impl LiteralSearch {
         &self,
         content: &[u8],
         stop: impl FnMut() -> bool,
+        visit: impl FnMut(usize, usize) -> bool,
+    ) {
+        self.for_each_text_match(content, None, stop, visit);
+    }
+
+    pub fn for_each_text_match(
+        &self,
+        content: &[u8],
+        gap_min: Option<usize>,
+        stop: impl FnMut() -> bool,
         mut visit: impl FnMut(usize, usize) -> bool,
     ) {
         if self.needle.contains(&b'\n') {
@@ -109,7 +119,7 @@ impl LiteralSearch {
             content
         };
         let finder = memchr::memmem::Finder::new(&self.needle);
-        for_each_grep_line(haystack, false, stop, |start, end, _stop| {
+        for_each_grep_line(haystack, gap_min, stop, |start, end, _stop| {
             finder.find(&haystack[start..end]).is_none_or(|position| {
                 let offset = start + position;
                 visit(offset, offset + self.needle.len())
@@ -191,29 +201,54 @@ impl CompiledPattern {
     }
 }
 
+/// Byte spans separated by runs of at least `minimum` zeros. Short runs
+/// stay in their span so callers can match those bytes as part of the text.
+pub fn zero_gap_text_spans(
+    bytes: &[u8],
+    minimum: usize,
+) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut next = Some(0);
+    std::iter::from_fn(move || loop {
+        let start = next.take()?;
+        let mut cursor = start;
+        let gap = loop {
+            let Some(gap) = memchr::memchr(0, &bytes[cursor..]).map(|offset| cursor + offset)
+            else {
+                break None;
+            };
+            cursor = gap + bytes[gap..].iter().take_while(|&&byte| byte == 0).count();
+            if cursor - gap >= minimum {
+                break Some(gap);
+            }
+        };
+        match gap {
+            Some(gap) => {
+                next = (cursor < bytes.len()).then_some(cursor);
+                if start != gap {
+                    return Some(start..gap);
+                }
+            }
+            None => return Some(start..bytes.len()),
+        }
+    })
+}
+
 /// Visit each physical line without its LF, checking for interruption before
 /// searching even lines with no matches.
 fn for_each_grep_line<S: FnMut() -> bool>(
     content: &[u8],
-    zero_gaps: bool,
+    gap_min: Option<usize>,
     mut stop: S,
     mut visit: impl FnMut(usize, usize, &mut S) -> bool,
 ) {
     let mut start = 0;
     'lines: while !stop() {
         let end = memchr::memchr(b'\n', &content[start..]).map_or(content.len(), |lf| start + lf);
-        if zero_gaps && memchr::memchr(0, &content[start..end]).is_some() {
-            let mut cursor = start;
-            while cursor < end {
-                let gap = memchr::memchr(0, &content[cursor..end]).map_or(end, |at| cursor + at);
-                if cursor < gap && (stop() || !visit(cursor, gap, &mut stop)) {
+        if let Some(minimum) = gap_min {
+            for span in zero_gap_text_spans(&content[start..end], minimum) {
+                if stop() || !visit(start + span.start, start + span.end, &mut stop) {
                     break 'lines;
                 }
-                cursor = gap
-                    + content[gap..end]
-                        .iter()
-                        .take_while(|&&byte| byte == 0)
-                        .count();
             }
         } else if !visit(start, end, &mut stop) {
             break;

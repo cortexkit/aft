@@ -3,7 +3,7 @@
 
 use crate::large_read::Utf8Check;
 
-const MIN_GAP: usize = 16;
+pub(crate) const MIN_GAP: usize = 16;
 // Match the amount of text content_inspector checks for binary data.
 const SNIFF_BYTES: usize = 1024;
 const REPLACEMENT: Part<'static> = Part::Text("\u{fffd}".as_bytes());
@@ -45,38 +45,39 @@ pub fn parts(mut bytes: &[u8]) -> impl Iterator<Item = (usize, Part<'_>)> {
 /// Classify the original bytes while sending their text and gap lengths to a
 /// caller. A run can straddle read buffers; only its length is carried over.
 pub struct Check {
+    legacy_text: bool,
     sniff: [u8; SNIFF_BYTES],
     sniff_len: usize,
     utf8: Utf8Check,
     bad_utf8: bool,
     short_run: bool,
     pending: usize,
-    saw_zeros: bool,
+    saw_gaps: bool,
     // At a gap's right edge a code point may have lost its leading bytes.
     after_gap: Option<usize>,
 }
 
-impl Default for Check {
-    fn default() -> Self {
+impl Check {
+    /// Keep a file's original text classification. The second look only
+    /// admits files that would previously have been rejected as binary.
+    pub fn new(prefix: &[u8]) -> Self {
         Self {
+            legacy_text: !is_binary_bytes(prefix),
             sniff: [0; SNIFF_BYTES],
             sniff_len: 0,
             utf8: Utf8Check::default(),
             bad_utf8: false,
             short_run: false,
             pending: 0,
-            saw_zeros: false,
+            saw_gaps: false,
             after_gap: None,
         }
     }
-}
 
-impl Check {
     pub fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(Part<'_>)) {
         for (_, part) in parts(bytes) {
             match part {
                 Part::Gap(len) => {
-                    self.saw_zeros = true;
                     self.pending += len;
                 }
                 Part::Text(text) => {
@@ -114,8 +115,11 @@ impl Check {
 
     fn finish_run(&mut self, emit: &mut impl FnMut(Part<'_>)) {
         let len = std::mem::take(&mut self.pending);
-        if len != 0 {
-            self.short_run |= len < MIN_GAP;
+        if (1..MIN_GAP).contains(&len) {
+            self.short_run = true;
+            self.push_text(&[0; MIN_GAP - 1][..len], emit);
+        } else if len != 0 {
+            self.saw_gaps = true;
             // A disk block can end in the middle of a character. Show the
             // surviving fragment without joining it to bytes across the gap.
             if !self.utf8.finish() || self.after_gap.is_some_and(|count| count > 0) {
@@ -140,27 +144,39 @@ impl Check {
         self.pending != 0
     }
 
+    pub fn legacy_text(&self) -> bool {
+        self.legacy_text
+    }
+
     pub fn pending_at_least(&self, len: usize) -> bool {
         self.pending >= len
     }
 
-    pub fn saw_zeros(&self) -> bool {
-        self.saw_zeros
+    pub fn saw_gaps(&self) -> bool {
+        self.saw_gaps || self.pending >= MIN_GAP
     }
 
     pub fn valid_utf8(&self, eof: bool) -> bool {
-        !self.bad_utf8 && (!eof || self.pending != 0 || self.utf8.finish())
+        !self.bad_utf8 && (!eof || self.pending >= MIN_GAP || self.utf8.finish())
     }
 
     // Ranged read checks only its sniff and the bytes it scans for the window.
     // Whole and registered reads and grep validate their bounded full input.
     pub fn binary(&self, eof: bool) -> bool {
-        self.short_run
-            || is_binary_bytes(&self.sniff[..self.sniff_len])
-            || (self.saw_zeros
-                && (!self.valid_utf8(eof)
-                    || (eof && (self.sniff_len == 0 || (1..MIN_GAP).contains(&self.pending)))))
+        !self.legacy_text
+            && (self.short_run
+                || is_binary_bytes(&self.sniff[..self.sniff_len])
+                || !self.valid_utf8(eof)
+                || (eof && (self.sniff_len == 0 || (1..MIN_GAP).contains(&self.pending))))
     }
+}
+
+pub fn has_gaps(bytes: &[u8]) -> bool {
+    parts(bytes).any(|(_, part)| matches!(part, Part::Gap(len) if len >= MIN_GAP))
+}
+
+pub(crate) fn match_gap_min(bytes: &[u8]) -> Option<usize> {
+    has_gaps(bytes).then_some(MIN_GAP)
 }
 
 pub fn binary(bytes: &[u8]) -> bool {
@@ -168,10 +184,10 @@ pub fn binary(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn binary_prefix(bytes: &[u8], eof: bool) -> bool {
-    if memchr::memchr(0, bytes).is_none() {
-        return is_binary_bytes(bytes);
+    if !is_binary_bytes(bytes) {
+        return false;
     }
-    let mut check = Check::default();
+    let mut check = Check::new(bytes);
     check.push(bytes, |_| {});
     check.binary(eof)
 }
@@ -206,6 +222,12 @@ mod tests {
         assert!(!binary(b""));
         assert!(binary(&[0; 31]));
         assert!(binary(b"a\0b"));
+        let mut formerly_text = vec![b'x'; 2_000];
+        formerly_text.extend_from_slice(b"\0text");
+        formerly_text.extend([0; 1_500]);
+        formerly_text.extend_from_slice(b"more");
+        assert!(!binary(&formerly_text));
+        assert!(has_gaps(&formerly_text));
         for suffix in [&b"\xff\xfeh\0i\0"[..], b"h\0i\0", b"bad\xff"] {
             let mut bytes = vec![0; 16];
             bytes.extend_from_slice(suffix);
