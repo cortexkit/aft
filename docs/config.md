@@ -1011,6 +1011,8 @@ On macOS, Linux and Windows, a trusted local session with a command sandbox can 
 
 When the card offers **Always allow these programs for this project**, that choice saves the resolved executable paths for the project and any registered worktrees selected on the card. A later escape in one of those sessions runs without a card only when AFT can verify every program in the command and all are still covered. Newly added or detached worktrees are not covered. The list is shared by the project's heads and workers; there is no setting for adding programs. Untrusted sessions, remote runs (`runon`), and sessions without a sandbox do not use the list.
 
+The card leaves this choice out when agents could change one of the programs, or a folder on your `PATH`, such as `~/.local/bin` or Homebrew's folder. A program could then start something that an agent put there. For `ssh` and Git, sign-in cards (`secrets.local.enabled`) avoid the question: the command stays in the sandbox and only the use of your key is asked for.
+
 A command authorized by the list starts its output with `sandbox escape: ran outside the sandbox (programs allowed for this project)`. It keeps AFT's prepared environment, task limits, and output capture, but the approved programs and anything they start run without the OS sandbox. Saved program approvals appear in the Permissions page. Revoking one stops future matches that relied on it; it does not kill a running command or remove other approvals.
 
 ### Standard deny list (macOS)
