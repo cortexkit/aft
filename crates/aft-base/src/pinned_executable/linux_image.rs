@@ -124,6 +124,7 @@ fn image_directory(run: &Path, name: &str) -> io::Result<PathBuf> {
     // even if its executable is missing and a daemon is about to repair it.
     let staging = tempfile::Builder::new()
         .prefix(".image-")
+        .permissions(Permissions::from_mode(0o700))
         .tempdir_in(&images)?;
     create_task_lease(staging.path())?;
     let parent = crate::pinned_dir::PinnedDir::open(&images)?;
