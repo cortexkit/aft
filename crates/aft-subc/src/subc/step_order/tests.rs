@@ -105,6 +105,7 @@ fn owner_census_step_order_counts_active_maps_and_custody_payload() {
             limits: Limits {
                 other: now,
                 writers: now,
+                reader: None,
             },
             since: now,
             keepalive_at: now,
