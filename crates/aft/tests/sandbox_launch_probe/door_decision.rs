@@ -206,7 +206,7 @@ pub(super) fn queued_decision(
         home: f._root.path().join("fake-home"),
         closed_to_escapes: Vec::new(),
         sandbox_closes: Arc::new(move |path| path.canonicalize().is_ok_and(|path| path == closed)),
-        grants: Some(queue::GrantContext {
+        grants: Some(Arc::new(queue::GrantContext {
             db: Arc::new(DbMutex::new(
                 db::open(&f.storage.join("queue-grants.db")).unwrap(),
             )),
@@ -217,7 +217,7 @@ pub(super) fn queued_decision(
                 worktree_of: None,
                 index: Default::default(),
             },
-        }),
+        })),
         escape: SandboxEscape::Ask,
         shell: "/bin/bash".into(),
         level: SandboxMode::Strict,

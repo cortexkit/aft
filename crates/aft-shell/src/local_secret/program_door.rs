@@ -1,6 +1,7 @@
 //! A task-owned entry to ask about one program start. The launch owner keeps
 //! the returned listener and uses the same session identity as the SSH helper.
 
+mod call;
 mod client;
 pub mod decision;
 mod display;
@@ -30,13 +31,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "test-support")]
+pub use call::with_decision_for_test;
+pub use call::{note_environment, scope, CallApproval};
+pub(crate) use call::{CallDoor, EnvironmentOrigin};
 pub use client::{run_client, ClientLaunch};
 pub use display::{shown_call, too_long_line, ShowError};
 pub use environment::{EnvironmentSources, OmittedNames, OutsideEnvironment};
-#[cfg(feature = "test-support")]
-pub(crate) use launch::test_decision;
-#[cfg(feature = "test-support")]
-pub use launch::with_decision_for_test;
 
 /// A test can drop the server side without stopping the command's shell, as
 /// happens when AFT exits while a shim is still waiting for its answer.
@@ -64,6 +65,17 @@ pub struct EligibleDoor {
 }
 
 impl EligibleDoor {
+    /// Both sudo routing and the shell launch consult the same admitted call.
+    pub fn for_scoped_call(
+        level: SandboxMode,
+        remote: bool,
+        pty: bool,
+        has_secret_placeholder: bool,
+    ) -> Option<Self> {
+        CallDoor::current()?;
+        Self::for_call(level, remote, pty, has_secret_placeholder)
+    }
+
     pub fn for_call(
         level: SandboxMode,
         remote: bool,

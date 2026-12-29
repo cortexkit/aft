@@ -1479,6 +1479,10 @@ pub fn spawn_with_secrets(
     let prepare_environment = |plan: &mut crate::sandbox_spawn::SpawnPlan,
                                env: &mut HashMap<String, String>|
      -> Result<_, String> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let before = (local_provider
+            && crate::local_secret::program_door::CallDoor::current().is_some())
+        .then(|| env.clone());
         let failure = crate::shell_env_provider::apply(
             config
                 .shell
@@ -1490,6 +1494,10 @@ pub fn spawn_with_secrets(
             env,
             remote.is_some(),
         );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(before) = before.as_ref() {
+            crate::local_secret::program_door::EnvironmentOrigin::note_provider(before, env);
+        }
         Ok((inject_environment(env)?, failure))
     };
     // With no provider, preserve the original preparation order: profile builders
@@ -1525,7 +1533,7 @@ pub fn spawn_with_secrets(
     };
     let principal = current_authenticated_principal();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let door = ctx.program_door_decision().and_then(|decision| {
+    let door = crate::local_secret::program_door::CallDoor::current().and_then(|call| {
         if worker_session || host_escalation.is_some() || crate::local_secret::sudo::pending() {
             return None;
         }
@@ -1538,9 +1546,12 @@ pub fn spawn_with_secrets(
         )?;
         Some(crate::local_secret::program_door::DoorLaunch {
             eligible,
-            decision,
+            call,
             policies: config.sandbox.programs.clone(),
             result_storage: child_storage_root.clone(),
+            escape: config.sandbox.escape,
+            background: require_background_flag,
+            description: shell_metadata::current().and_then(|call| call.description),
             #[cfg(feature = "test-support")]
             test_image: crate::sandbox_spawn::native_launcher_path(ctx).ok(),
         })

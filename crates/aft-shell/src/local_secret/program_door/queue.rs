@@ -152,7 +152,7 @@ pub struct Inputs {
     pub home: PathBuf,
     pub closed_to_escapes: Vec<PathBuf>,
     pub sandbox_closes: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
-    pub grants: Option<GrantContext>,
+    pub grants: Option<Arc<GrantContext>>,
     pub escape: SandboxEscape,
     pub shell: PathBuf,
     pub level: SandboxMode,

@@ -8,14 +8,15 @@ use super::consent::sandbox_escape::{
 use super::consent::{malformed, path_field, UNARY_TIMEOUT};
 use super::{ConsentCall, ConsentError, ConsentTransport};
 use aft_db::asked_programs::Broad;
-use aft_db::local_secret::cards::{self, AuthorizationStamp, CardDb, PendingCard, Withdrawal};
+use aft_db::db::DbMutex;
+use aft_db::local_secret::cards::{self, AuthorizationStamp, PendingCard, Withdrawal};
 use aft_engine::local_secret::program_door::decision::{Card, CardAnswer, NegativeAnswer};
 use aft_engine::local_secret::program_door::queue::{Ask, CardSlot};
 use aft_engine::local_secret::program_door::results::{OnceReport, StartOutcome};
 use aft_engine::sandbox_spawn::sandbox_escape::EXPIRES_IN_MS;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 #[path = "program_door_sudo_consent.rs"]
@@ -149,7 +150,7 @@ impl DoorCards<'_> {
 
 #[derive(Clone)]
 struct Journal {
-    db: CardDb,
+    db: Weak<DbMutex>,
     scope: AuthorizationStamp,
     known: Arc<Mutex<Option<PendingCard>>>,
     expires_in_ms: u64,
@@ -174,7 +175,9 @@ pub struct QueuedDoorCards {
     pub scope: AuthorizationStamp,
     pub project_root: PathBuf,
     pub session: String,
-    pub db: CardDb,
+    /// Cleanup may outlive the command. Do not retain the database across a
+    /// card wait or withdrawal retry when the daemon has released it.
+    pub db: Weak<DbMutex>,
     pub runtime: tokio::runtime::Handle,
 }
 
@@ -279,17 +282,17 @@ impl QueuedDoorCards {
             // Hold the queue through withdrawal, including retries, so a failed
             // transport cannot leave this card open next to the following one.
             loop {
-                let mut withdraw = |pending: PendingCard| {
-                    let cards = &cards;
-                    async move { cards.withdraw(&pending.elicitation_id).await }
-                };
-                match cards::withdraw_one(&self.db, record.clone(), now_ms(), &mut withdraw).await {
-                    Ok(true) => break,
-                    Ok(false) if now_ms() < record.expires_at_ms => {
-                        tokio::time::sleep(Duration::from_secs(1)).await
-                    }
-                    _ => break,
+                let outcome = cards.withdraw(&record.elicitation_id).await;
+                if outcome == Withdrawal::Replied || now_ms() >= record.expires_at_ms {
+                    let id = record.elicitation_id.clone();
+                    let _ = on_db(self.db.clone(), move |conn| cards::settle(conn, &id)).await;
+                    break;
                 }
+                if self.db.strong_count() == 0 {
+                    // The next daemon can recover the durable journal row.
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
         slot.settled();
@@ -376,10 +379,13 @@ async fn wait_for_answer(
 }
 
 async fn on_db(
-    db: CardDb,
+    db: Weak<DbMutex>,
     run: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<()> + Send + 'static,
 ) -> Result<(), ConsentError> {
     tokio::task::spawn_blocking(move || {
+        let db = db
+            .upgrade()
+            .ok_or_else(|| malformed("door card database unavailable"))?;
         let conn = db
             .lock()
             .map_err(|_| malformed("door card database unavailable"))?;

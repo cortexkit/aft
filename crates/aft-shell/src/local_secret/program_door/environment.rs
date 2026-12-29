@@ -13,6 +13,53 @@ pub struct EnvironmentSources {
 }
 
 impl EnvironmentSources {
+    pub(crate) fn for_launch(initial: &Environment, origin: super::EnvironmentOrigin) -> Self {
+        let mut base = crate::sandbox_spawn::approved_payload_environment(
+            &HashMap::new(),
+            &std::env::temp_dir(),
+        );
+        let mut user =
+            crate::sandbox_spawn::approved_payload_environment(&origin.user, &std::env::temp_dir());
+        user.retain(|name, _| {
+            name.to_str()
+                .is_some_and(|name| origin.user.contains_key(name))
+        });
+        // A request or provider can change discovery inside the sandbox, not
+        // the search path programs use once approved to run outside it.
+        let path_name = OsStr::new("PATH");
+        let path = if origin.call.contains(path_name) {
+            let trusted = user.get(path_name).or_else(|| base.get(path_name));
+            let gh = initial.get(OsStr::new(crate::gh_shim_paths::GH_SHIMS_DIR_ENV));
+            std::env::join_paths(
+                gh.into_iter()
+                    .map(std::path::PathBuf::from)
+                    .chain(trusted.into_iter().flat_map(std::env::split_paths)),
+            )
+            .ok()
+        } else {
+            initial.get(path_name).cloned()
+        };
+        if let Some(path) = path {
+            base.insert(path_name.into(), path);
+            user.remove(path_name);
+        }
+        Self {
+            base,
+            user: user
+                .into_iter()
+                .map(|(name, value)| (name, Some(value)))
+                .collect(),
+            call: origin
+                .call
+                .into_iter()
+                .map(|name| {
+                    let value = initial.get(&name).cloned();
+                    (name, value)
+                })
+                .collect(),
+        }
+    }
+
     /// `path` is AFT's own effective PATH with the managed gh entry, not the
     /// shell's search path with the asking shims.
     pub fn from_settings(
