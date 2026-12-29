@@ -323,25 +323,12 @@ fn sweep_readable_tracked_files(
         if deny.leaves_out_target(&file) {
             continue;
         }
-        match crate::bounded_io::symlink_metadata(&file) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                incomplete = true;
-                continue;
-            }
-        }
-        match crate::bounded_io::read(&file) {
-            Ok(content)
-                if content
-                    .split(|byte| *byte == b'\n')
-                    .any(has_possible_marker) =>
-            {
+        match crate::bounded_io::run(&file, None, has_possible_marker) {
+            Ok(true) => {
                 seen.insert(path.clone());
                 files.push(path);
             }
-            Ok(_) => {}
+            Ok(false) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => incomplete = true,
         }
@@ -349,12 +336,24 @@ fn sweep_readable_tracked_files(
     incomplete
 }
 
-fn has_possible_marker(line: &[u8]) -> bool {
-    let Some(marker @ (b'<' | b'>')) = line.first() else {
-        return false;
-    };
-    let width = line.iter().take_while(|byte| *byte == marker).count();
-    width >= 7 && line.get(width) == Some(&b' ')
+fn has_possible_marker(path: PathBuf) -> std::io::Result<bool> {
+    use std::io::BufRead;
+
+    if !std::fs::symlink_metadata(&path)?.is_file() {
+        return Ok(false);
+    }
+    let mut reader = std::io::BufReader::new(std::fs::File::open(&path)?);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        if let Some(marker @ (b'<' | b'>')) = line.first() {
+            let width = line.iter().take_while(|byte| *byte == marker).count();
+            if width >= 7 && line.get(width) == Some(&b' ') {
+                return Ok(true);
+            }
+        }
+        line.clear();
+    }
+    Ok(false)
 }
 
 /// Parse a file's content and find all conflict regions and their side boundaries.
