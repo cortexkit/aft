@@ -100,7 +100,17 @@ pub(super) fn outside_question(grant: &AccessGrant) -> Question {
     } else {
         path.parent().unwrap_or(path)
     };
-    let pattern = consent::pattern(grant);
+    let offered = crate::access_policy::directory_scope(grant);
+    let pattern = match offered.kind {
+        GrantKind::File => offered.path,
+        GrantKind::Subtree => offered.path.join("*"),
+    }
+    .to_string_lossy()
+    .into_owned();
+    let always = (!aft_base::path_resolution::resolved_differs_per_process(path))
+        .then(|| pattern.clone())
+        .into_iter()
+        .collect();
     let operation = match grant.operation {
         AccessOperation::Read => "Read",
         AccessOperation::Write => "Write",
@@ -108,7 +118,7 @@ pub(super) fn outside_question(grant: &AccessGrant) -> Question {
     Question {
         permission: "external_directory",
         patterns: vec![pattern.clone()],
-        always: vec![pattern],
+        always,
         metadata: json!({"filepath": path, "parentDir": parent}),
         message: format!("{operation} a file outside the project: {}", path.display()),
         exception: true,

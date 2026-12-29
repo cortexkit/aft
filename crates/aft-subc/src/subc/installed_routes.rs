@@ -228,6 +228,10 @@ impl RouteIdentity {
         self.3
             .as_ref()
             .is_some_and(|closed| closed.load(Ordering::Acquire))
+            || self
+                .5
+                .as_ref()
+                .is_some_and(PersistentCancelSignal::is_cancelled)
     }
 
     fn into_snapshot(self) -> Self {

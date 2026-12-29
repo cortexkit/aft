@@ -1,15 +1,24 @@
-use super::*;
+use super::super::*;
 
 const META: &str = "cortexkit/harness-permission";
 const CH: u16 = 21;
 
 async fn bind(stream: &mut tokio::net::TcpStream, root: &std::path::Path) {
+    bind_at(stream, root, CH, 410).await;
+}
+
+async fn bind_at(
+    stream: &mut tokio::net::TcpStream,
+    root: &std::path::Path,
+    channel: u16,
+    corr: u64,
+) {
     write_bind_project_config(root, &minimal_bind_doc());
     let host = Principal::Reserved {
         module_id: "thalamus-harness".into(),
     };
     let mut body = serde_json::to_value(ModuleControlRequest::RouteBind {
-        route_channel: CH,
+        route_channel: channel,
         epoch: 1,
         target: RouteTarget::ToolProvider {
             module_id: "aft".into(),
@@ -40,13 +49,13 @@ async fn bind(stream: &mut tokio::net::TcpStream, root: &std::path::Path) {
             control_flags(),
             0,
             0,
-            410,
+            corr,
             serde_json::to_vec(&body).unwrap(),
         )
         .unwrap(),
     )
     .await;
-    expect_route_bind_ack(stream, 410).await;
+    expect_route_bind_ack(stream, corr).await;
 }
 
 async fn send(
@@ -402,5 +411,65 @@ fn personal_trial_route_lost_before_yes_withdraws_question() {
         |_, _, roots| {
             assert!(!roots.root1.path().join("no-write.txt").exists());
         },
+    );
+}
+
+#[test]
+fn personal_trial_route_lost_after_yes_keeps_the_keyed_result() {
+    run_subc_bridge_test(
+        "personal_trial_route_lost_after_yes_keeps_the_keyed_result",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            send(
+                &mut stream,
+                460,
+                "write",
+                json!({"path":"approved.txt","content":"approved\n"}),
+                None,
+            )
+            .await;
+            let (corr, _) = question(&mut stream).await;
+            allow(&mut stream, corr).await;
+            send_route_goodbye(&mut stream, CH, 461).await;
+            bind_at(&mut stream, &root1, CH + 1, 462).await;
+            let entry = tokio::time::timeout(Duration::from_secs(8), async {
+                for corr in 470.. {
+                    send_tool_call(
+                        &mut stream,
+                        CH + 1,
+                        corr,
+                        "late_results",
+                        json!({"since":null}),
+                    )
+                    .await;
+                    let page = terminal(&mut stream, corr).await;
+                    let page: Value = serde_json::from_slice(&page.body).unwrap();
+                    let entries = page["entries"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{page}"));
+                    if let Some(entry) = entries
+                        .iter()
+                        .find(|item| item["call_key"] == "personal-460")
+                    {
+                        return entry.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                unreachable!()
+            })
+            .await
+            .expect("approved call must remain retrievable by its original key");
+            assert_eq!(entry["call_key"], "personal-460");
+            assert_eq!(
+                std::fs::read_to_string(root1.join("approved.txt")).unwrap(),
+                "approved\n"
+            );
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
     );
 }

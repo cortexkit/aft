@@ -11,6 +11,10 @@ use subc_protocol::{Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, PROTO
 use subc_transport::authenticate_server;
 use tokio::net::TcpStream;
 
+#[cfg(feature = "personal-trial")]
+#[path = "personal.rs"]
+mod personal;
+
 use super::{
     control_flags, expect_health_check_report, read_any_frame_timeout, send_connection_goodbye,
     send_control_request, send_frame, FakeDaemonInput, FakeDaemonSession, FAKE_DAEMON_VERSION,

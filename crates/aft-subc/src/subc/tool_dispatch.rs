@@ -1568,11 +1568,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     .run_owner
                     .as_ref()
                     .map(|owner| owner.ledger_carrier()),
-                connection: if personal {
-                    PersistentCancelSignal::new()
-                } else {
-                    connection_cancel.clone()
-                },
+                connection: connection_cancel.clone(),
                 route: route_cancel.wait_signal(reply_custody || personal),
                 drain: module_drain.clone(),
             };

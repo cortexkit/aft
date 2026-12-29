@@ -290,8 +290,13 @@ async fn run_file(
     // A concrete path may need one outside-directory approval. If the approval no
     // longer covers it on recheck, do not approve a different target implicitly.
     if let Some(grant) = consent::requested_ask(&response) {
+        let for_host = grant.clone();
+        let Ok(question) = tokio::task::spawn_blocking(move || outside_question(&for_host)).await
+        else {
+            return unavailable(&run.request_id);
+        };
         let started = Instant::now();
-        if !call.ask(outside_question(&grant), false).await {
+        if !call.ask(question, false).await {
             return declined(&run.request_id, operation, &grant.path.to_string_lossy());
         }
         call.extend_deadline(started.elapsed());

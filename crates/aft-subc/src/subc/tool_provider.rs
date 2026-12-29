@@ -2688,7 +2688,8 @@ impl LedgerEdge {
                 attached_repeat: false,
                 drained: false,
                 stop_report: None,
-                custody_identity: identity.reply_custody().then(|| identity.clone()),
+                custody_identity: (identity.reply_custody() || identity.personal_permissions())
+                    .then(|| identity.clone()),
             },
         );
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
