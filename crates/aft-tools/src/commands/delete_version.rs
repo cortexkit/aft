@@ -45,15 +45,27 @@ impl EntryVersion {
     }
 
     #[allow(clippy::unnecessary_cast)]
-    pub(crate) fn matches(&self, current: &libc::stat, unlinked: u64) -> bool {
+    pub(crate) fn matches(
+        &self,
+        current: &libc::stat,
+        unlinked: Option<(u64, (i64, i64))>,
+    ) -> bool {
+        let (unlinked, changed) = unlinked.unwrap_or((0, self.changed));
         self.identity == (current.st_dev as u64, current.st_ino as u64)
             && self.len == current.st_size as u64
             && self.mode == current.st_mode as u32
             && self.modified == (current.st_mtime as i64, current.st_mtime_nsec as i64)
             && self.links.checked_sub(unlinked) == Some(current.st_nlink as u64)
-            // Unlinking another name changes ctime but not mtime or mode.
-            && (unlinked != 0
-                || self.changed == (current.st_ctime as i64, current.st_ctime_nsec as i64))
+            && changed == Self::change_time(current)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    pub(crate) fn change_time(stat: &libc::stat) -> (i64, i64) {
+        (stat.st_ctime as i64, stat.st_ctime_nsec as i64)
+    }
+
+    pub(super) fn has_other_links(&self) -> bool {
+        self.links > 1
     }
 }
 

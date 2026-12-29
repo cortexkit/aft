@@ -145,11 +145,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn restore_preserves_save_after_removing_a_symlink() {
-        use aft_base::call_places::{
-            project_work,
-            test_hook::{self, Step},
-        };
-        use std::{fs, os::unix::fs::symlink};
+        use crate::edit::mutation::set_before_last_look;
+        use std::{fs, os::unix::fs::symlink, sync::Arc};
         let root = tempfile::tempdir().unwrap();
         let ctx = test_context(root.path());
         let path = root.path().join("file.txt");
@@ -162,20 +159,24 @@ mod tests {
         .unwrap();
         assert!(handle_checkpoint(&create, &ctx).success);
         fs::remove_file(&path).unwrap();
-        symlink(&target, &path).unwrap();
         let restore = serde_json::from_value(serde_json::json!({
             "id":"r", "command":"restore_checkpoint", "name":"start",
         }))
         .unwrap();
         let saved = path.clone();
-        test_hook::before(Step::Write, &path, move || {
-            assert!(!saved.is_symlink());
-            fs::write(saved, "last save").unwrap();
-        });
-        let _call = project_work(root.path()).enter();
+        // Register while the name is absent so the hook only matches the
+        // installation check, not the earlier check of the existing link.
+        set_before_last_look(
+            &path,
+            Some(Arc::new(move || {
+                assert!(!saved.is_symlink());
+                fs::write(&saved, "last save").unwrap();
+            })),
+        );
+        symlink(&target, &path).unwrap();
         let result = crate::commands::restore_checkpoint::handle_restore_checkpoint(&restore, &ctx);
+        set_before_last_look(&path, None);
         assert!(!result.success, "{result:?}");
-        assert!(!test_hook::is_waiting(Step::Write, &path));
         assert_eq!(fs::read_to_string(&path).unwrap(), "last save");
         assert_eq!(fs::read_to_string(&target).unwrap(), "target");
     }

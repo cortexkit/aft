@@ -1259,7 +1259,7 @@ fn unlink_pinned(
         .map_err(UnlinkError::Io)?;
     let watched = aft_base::settings_notes::watch(path);
     let current = super::delete_tree::stat_entry(&directory, &name).map_err(UnlinkError::Io)?;
-    if !seen.matches(&current, 0) {
+    if !seen.matches(&current, None) {
         return Err(entry_changed(req, path));
     }
     // SAFETY: `directory` is an open descriptor for the whole call and `name`
