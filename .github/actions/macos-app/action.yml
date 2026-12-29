@@ -1,5 +1,5 @@
 name: macOS app
-description: Make AFT's signed macOS app with CortexKit's shared step, or check a finished ZIP of it. Runs on macOS arm64.
+description: Make or check AFT's signed app for Apple silicon or Intel. Runs on Apple silicon.
 # Every use goes through this file, so the shared step is pinned in one place.
 inputs:
   mode:
@@ -47,7 +47,7 @@ runs:
   steps:
     - name: Make or check the app
       id: app
-      uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b
+      uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
       with:
         mode: ${{ inputs.mode }}
         module-id: aft

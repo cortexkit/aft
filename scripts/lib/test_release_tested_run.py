@@ -177,6 +177,16 @@ class TestedRunTests(unittest.TestCase):
         self.add_run(2, self.merge)
         self.assert_refused(self.ask(), "2 runs built the source", "actions/runs/1", "actions/runs/2", "Delete the runs that weren't")
 
+    def test_changes_to_mac_app_packaging_require_a_new_tested_run(self) -> None:
+        self.add_run(1)
+        # Both tested apps go through installer-assets. A run from before a
+        # packaging change cannot supply that artifact to the new workflow.
+        for name in (".github/workflows/release.yml", ".github/actions/macos-app/action.yml",
+                     "scripts/release-macos-app.sh", "scripts/release-installer-assets.py"):
+            with self.subTest(path=name):
+                self.git("checkout", "-q", "--detach", self.merge)
+                self.assert_refused(self.ask(self.commit(name)), "no manual run of release.yml was made")
+
     def test_runs_that_cannot_be_published_are_refused_with_their_reason(self) -> None:
         fork = {"full_name": "someone/aft"}
         for changes, reason in (
