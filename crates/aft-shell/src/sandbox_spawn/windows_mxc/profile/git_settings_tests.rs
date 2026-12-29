@@ -22,6 +22,14 @@ fn repository(home: &Path, root: &Path) {
     assert!(git(home, root, &["init", "-q"]).status.success());
 }
 
+/// The resolved path as Git takes it, without Windows' verbatim prefix.
+fn plain(path: &Path) -> PathBuf {
+    let path = path.canonicalize().unwrap();
+    #[cfg(windows)]
+    let path = aft_base::windows_path::normalize_windows_path(&path);
+    path
+}
+
 /// Git spells the paths with `/` also on Windows.
 fn slashes(path: &Path) -> String {
     path.to_str().unwrap().replace('\\', "/")
@@ -45,8 +53,7 @@ fn profile(temp: &Path) -> SandboxProfile {
 #[test]
 fn mxc_profile_git_settings_name_every_file_that_git_reads_in_the_home_folder() {
     let fixture = tempfile::tempdir().unwrap();
-    let base = fixture.path().canonicalize().unwrap();
-    let base = aft_base::windows_path::normalize_windows_path(&base);
+    let base = plain(fixture.path());
     let (home, root) = (base.join("Jörg Müller"), base.join("Projekt Äpfel & Öl"));
     fs::create_dir_all(home.join(".config/git")).unwrap();
     repository(&home, &root);
@@ -95,7 +102,7 @@ fn mxc_profile_git_settings_survive_a_git_that_answers_nothing() {
 #[test]
 fn mxc_profile_git_settings_are_found_before_there_is_a_repository() {
     let fixture = tempfile::tempdir().unwrap();
-    let home = fixture.path().canonicalize().unwrap();
+    let home = plain(fixture.path());
     let folder = home.join("new project");
     fs::create_dir(&folder).unwrap();
     fs::write(home.join(".gitconfig"), "").unwrap();
@@ -110,7 +117,7 @@ fn mxc_profile_git_settings_are_found_before_there_is_a_repository() {
 #[test]
 fn mxc_profile_makes_the_worktree_settings_readable_once_git_asks_for_them() {
     let fixture = tempfile::tempdir().unwrap();
-    let base = fixture.path().canonicalize().unwrap();
+    let base = plain(fixture.path());
     let root = base.join("project");
     repository(&base, &root);
     let own = root.join(".git/config.worktree");
@@ -139,7 +146,7 @@ fn mxc_profile_makes_the_worktree_settings_readable_once_git_asks_for_them() {
 #[test]
 fn mxc_profile_lets_a_linked_checkout_look_up_the_shared_head() {
     let fixture = tempfile::tempdir().unwrap();
-    let base = fixture.path().canonicalize().unwrap();
+    let base = plain(fixture.path());
     let (main, linked) = (base.join("main"), base.join("linked"));
     repository(&base, &main);
     for args in [
