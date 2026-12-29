@@ -2610,7 +2610,8 @@ impl<'a> Resolver<'a> {
         }
         // Relative imports are resolved only to manifest members. Library imports
         // are not allowed to bind a coincidentally same-named project type.
-        for import in parse.imports_naming(name) {
+        // When a file imports a name twice, only the first import counts.
+        if let Some(import) = parse.imports_naming(name).into_iter().next() {
             let imported_name = import.imported.unwrap_or(name);
             // The import targets belong to the importing file's facts, which
             // this lookup already recorded.
