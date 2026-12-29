@@ -17,8 +17,8 @@ from zipfile import BadZipFile, ZipFile
 BINARIES = ("ck-aft",)
 TARGETS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-arm64", "windows-x64")
 NOTICE = "THIRD-PARTY-NOTICES.md"
-# The one ZIP that can hold a macOS app in place of the bare program.
-APP_TARGET = "darwin-arm64"
+# Both macOS ZIPs switch together between app folders and bare programs.
+APP_TARGETS = ("darwin-arm64", "darwin-x64")
 # Every file of that app, below the app folder. CortexKit's shared step wrote and
 # checked their contents on a Mac. The last file is Apple's notarization ticket.
 APP_PROGRAM = "Contents/MacOS/ck-aft"
@@ -102,7 +102,7 @@ def check_archives(directory: Path, macos_app: bool) -> list[Path]:
         members = {f"{binary}.exe", "aft-mxc-launch.exe"} if windows else {binary}
         members.add(NOTICE)
         with ZipFile(path) as archive:
-            if macos_app and target == APP_TARGET:
+            if macos_app and target in APP_TARGETS:
                 check_app(path, archive)
                 if archive.testzip() is not None:
                     raise ValueError(f"{path}: ZIP integrity check failed")
@@ -276,7 +276,7 @@ def main() -> None:
     version.add_argument("--rehearsal", action="store_true", help="take the version from the program")
     # The release workflow passes its switch, so a ZIP of the other form is refused.
     assembly.add_argument("--macos-app", choices=("true", "false"), default="false",
-                          help=f"whether the {APP_TARGET} ZIP holds an app instead of the bare program")
+                          help="whether both macOS ZIPs hold apps instead of bare programs")
     check = commands.add_parser("check-manifest")
     check.add_argument("manifest", type=Path)
     tagged = commands.add_parser("check-version")

@@ -1032,7 +1032,7 @@ class ReleaseMacSigningWorkflowTests(unittest.TestCase):
         })
         for step in self.job["steps"]:
             cleanup = step.get("name") == "Remove signing credentials"
-            app = " && matrix.arch == 'arm64' && env.AFT_MACOS_APP == 'true'" if step.get("name") in APP_SIGNING_STEPS else ""
+            app = " && env.AFT_MACOS_APP == 'true'" if step.get("name") in APP_SIGNING_STEPS else ""
             self.assertEqual(step["if"], ("always() && " if cleanup else "") + "matrix.built == 'true'" + app)
 
     def test_only_the_signing_job_sees_the_apple_secrets_and_it_removes_them_before_the_upload(self) -> None:
@@ -1089,6 +1089,7 @@ class ReleaseMacSigningWorkflowTests(unittest.TestCase):
         self.assertEqual(self.steps["Download the build's bundle"]["with"]["name"], "shipped-darwin-${{ matrix.arch }}-" + sha)
         self.assertEqual(self.steps["Upload the signed bundle"]["with"]["name"], "signed-darwin-${{ matrix.arch }}-" + sha)
         self.assertEqual(self.steps["Upload the signed bundle"]["with"]["path"], "${{ runner.temp }}/signed/release.tar")
+        self.assertEqual(self.steps["Upload the signed app"]["with"]["name"], "signed-app-darwin-${{ matrix.arch }}-" + sha)
         self.assertEqual(
             self.steps["Verify, sign and notarize"]["run"],
             'bash scripts/release-sign-macos.sh "${{ matrix.target }}" "$RUNNER_TEMP/shipped/release.tar" "$RUNNER_TEMP/signed/release.tar"',
@@ -1105,15 +1106,18 @@ class ReleaseMacSigningWorkflowTests(unittest.TestCase):
         published = {f"tested-darwin-arm64-{sha}", f"signed-darwin-x64-{sha}"}
         # The app is the one form that a rehearsal also makes from unsigned bytes.
         # Nothing takes that app further.
-        self.assertEqual(consumers.pop("rehearse-macos-app"), {f"shipped-darwin-arm64-{sha}"})
+        rehearsal = self.jobs["rehearse-macos-app"]
+        self.assertEqual(rehearsal["strategy"], self.job["strategy"])
+        self.assertEqual(consumers.pop("rehearse-macos-app"), {"shipped-darwin-${{ matrix.arch }}-" + sha})
         self.assertNotIn("upload-artifact", json.dumps(self.jobs["rehearse-macos-app"]))
         self.assertEqual([name for name, job in self.jobs.items() if "rehearse-macos-app" in job.get("needs", ())], [])
         self.assertEqual(consumers, {
             "e2e-darwin-arm64": {f"signed-darwin-arm64-{sha}", f"signed-app-darwin-arm64-{sha}"},
+            "e2e-darwin-x64": {f"signed-darwin-x64-{sha}", f"signed-app-darwin-x64-{sha}"},
             "rehearse-publish": published,
             **{name: {artifact.replace(sha, "${{ needs.tested-run.outputs.commit }}") for artifact in published}
                for name in ("publish-npm", "github-release")},
-            "installer-assets": published | {f"tested-app-darwin-arm64-{sha}"},
+            "installer-assets": published | {f"tested-app-darwin-{arch}-{sha}" for arch in ("arm64", "x64")},
         })
         for name in (*consumers, "publish-crates"):
             # The tested run holds signed files only if its signing job succeeded.
