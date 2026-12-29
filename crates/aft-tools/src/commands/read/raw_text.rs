@@ -143,6 +143,9 @@ fn selected_text(
 ) -> Option<String> {
     let (start, last_requested) = requested_lines(req)?;
     let selection = select(start, last_requested).ok()?;
+    if aft_index::zero_gaps::has_gaps(&selection.bytes) {
+        return None;
+    }
     Some(render(
         &selection,
         start,
