@@ -230,6 +230,7 @@ pub(super) fn record(metadata: &mut PersistedTask, buffer: &BgBuffer, enforced: 
 
 /// Add the lines for what was found below a command's output and above its
 /// list trailer.
+#[allow(clippy::too_many_arguments)]
 pub fn append_notices(
     output: &mut String,
     app_launch_blocked: bool,
@@ -237,6 +238,7 @@ pub fn append_notices(
     saved_key_write_refused: bool,
     macos_exec_refusal: Option<MacosExecRefusal>,
     windows_msys_refusal: Option<WindowsMsysRefusal>,
+    secret_restart_notice_at: Option<u64>,
     trailer: Option<&str>,
 ) {
     use crate::local_secret::refusal::append_ending_line;
@@ -254,6 +256,9 @@ pub fn append_notices(
     }
     if let Some(refusal) = windows_msys_refusal {
         append_ending_line(output, &refusal.notice(), trailer);
+    }
+    if let Some(at) = secret_restart_notice_at {
+        append_ending_line(output, &super::notice_text::secret_restart(at), trailer);
     }
 }
 

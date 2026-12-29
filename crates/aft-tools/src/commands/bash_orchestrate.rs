@@ -1551,6 +1551,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
                 snapshot.saved_key_write_refused,
                 snapshot.macos_exec_refusal,
                 snapshot.windows_msys_refusal,
+                snapshot.secret_restart_notice_at,
                 None,
             );
             push_line(&mut output, &task_line);
@@ -1572,6 +1573,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
                 snapshot.saved_key_write_refused,
                 snapshot.macos_exec_refusal,
                 snapshot.windows_msys_refusal,
+                snapshot.secret_restart_notice_at,
                 None,
             );
             push_line(&mut output, &task_line);
@@ -2145,6 +2147,7 @@ mod tests {
             app_launch_blocked: false,
             missed_login: None,
             saved_key_write_refused: false,
+            secret_restart_notice_at: None,
             macos_exec_refusal: None,
             windows_msys_refusal: None,
             settings_protection_notice: false,
@@ -2294,6 +2297,34 @@ mod tests {
         assert!(output.contains(&format!("{NOTICE}\n[task bash-test]")));
         crate::commands::bash_status::append_ending_notices(&mut snapshot);
         assert_eq!(snapshot.output_preview, format!("command output\n{NOTICE}"));
+    }
+
+    #[test]
+    fn secret_restart_notice_is_below_output_and_before_the_list_trailer() {
+        const NOTICE: &str = "AFT restarted at 22:10 UTC while this command ran. Its saved keys and sign-ins stopped working then; run it again if it still needed them.";
+        let envelope = crate::list_surfaces::bash::build_bash_output_envelope(1, 2).unwrap();
+        let trailer = crate::list_surfaces::bash::envelope_trailer(&envelope);
+        let preview = format!("command output\n{trailer}");
+        let at = (24 * 60 + 22 * 60 + 10) * 60_000 + 59_999;
+
+        let mut running = snapshot(&preview, false, None, BgTaskStatus::Running, None);
+        running.secret_restart_notice_at = Some(at);
+        running.bash_output_list_envelope = Some(envelope.clone());
+        crate::commands::bash_status::append_ending_notices(&mut running);
+        assert_eq!(
+            running.output_preview,
+            format!("command output\n{NOTICE}\n{trailer}")
+        );
+
+        let mut finished = snapshot(&preview, false, None, BgTaskStatus::Completed, Some(0));
+        finished.secret_restart_notice_at = Some(at);
+        finished.bash_output_list_envelope = Some(envelope);
+        let reply = foreground_result_response("request", finished);
+        assert_eq!(
+            reply.data["output"],
+            format!("command output\n{NOTICE}\n[task bash-test]\n{trailer}")
+        );
+        assert_eq!(reply.data["output_preview"], preview);
     }
 
     #[test]

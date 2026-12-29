@@ -101,6 +101,7 @@ pub(super) struct CompactTask {
     artifact_root: Option<PathBuf>,
     status: BgTaskStatus,
     exit_code: Option<i64>,
+    secret_restart_notice_at: Option<u64>,
     mode: BgMode,
     pub(super) started_at: u64,
     pub(super) finished_at: Option<u64>,
@@ -153,6 +154,7 @@ impl CompactTask {
                 .then(|| task.artifact_root.clone()),
             status: metadata.status.clone(),
             exit_code: metadata.exit_code,
+            secret_restart_notice_at: metadata.secret_restart_notice_at(),
             mode: metadata.mode.clone(),
             started_at: metadata.started_at,
             finished_at: metadata.finished_at,
@@ -677,10 +679,14 @@ impl BgTaskRegistry {
             })
             .map(|row| (PersistedTask::from(row.clone()), row))
             .filter(|(metadata, _)| metadata.is_terminal());
-        match row {
+        let mut snapshot = match row {
             Some((metadata, row)) => terminal_db_row_snapshot(row, metadata),
             None => terminal_metadata_snapshot(entry.known_metadata()),
-        }
+        };
+        snapshot.secret_restart_notice_at = snapshot
+            .secret_restart_notice_at
+            .or(entry.secret_restart_notice_at);
+        snapshot
     }
 
     /// The harness and database of a compact task, as

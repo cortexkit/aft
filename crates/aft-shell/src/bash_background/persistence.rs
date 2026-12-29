@@ -657,6 +657,10 @@ pub struct PersistedTask {
     /// Captured stderr showed an SSH disconnect after a local sign-in question.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) ssh_disconnect_after_question: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) secret_helpers: Option<super::secret_restart::Helpers>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) secret_helpers_lost_at: Option<u64>,
     /// What a local stop could verify about the command's processes, distinct
     /// from the command's exit status. Saved records already use this name, from
     /// when only time limits checked.
@@ -865,6 +869,8 @@ impl PersistedTask {
             timeout_cleanup: None,
             timeout_waiting_on_local_approval: false,
             ssh_disconnect_after_question: false,
+            secret_helpers: None,
+            secret_helpers_lost_at: None,
             group_member_identities: Vec::new(),
             group_member_identities_truncated: false,
             completion_delivered: !notify_on_completion,
@@ -1102,6 +1108,8 @@ impl From<BashTaskRow> for PersistedTask {
             timeout_cleanup: None,
             timeout_waiting_on_local_approval: false,
             ssh_disconnect_after_question: false,
+            secret_helpers: None,
+            secret_helpers_lost_at: None,
             group_member_identities: Vec::new(),
             group_member_identities_truncated: false,
             completion_delivered: row.completion_delivered,

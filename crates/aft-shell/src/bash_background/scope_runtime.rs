@@ -613,7 +613,7 @@ impl BgTaskRegistry {
                 }
                 Ok(None) => return None,
                 Err(_) => {
-                    let reason = "Command stopped: memory monitor recovery failed.".to_string();
+                    let reason = super::super::memory_limit::MONITOR_RECOVERY_FAILED.to_owned();
                     state.pending_terminal_override = Some(BgTaskStatus::Failed);
                     state.metadata.status_reason = Some(reason.clone());
                     return Some(reason);

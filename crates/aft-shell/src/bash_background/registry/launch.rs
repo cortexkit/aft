@@ -489,6 +489,7 @@ impl BgTaskRegistry {
         if host_sudo {
             metadata.execution_mode = Some("host_sudo".into());
         }
+        metadata.secret_helpers = secret_launch.helpers();
         metadata.default_hard_kill = hard_kill.renewable();
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
         // Pipeline-status capture is a Unix-only mechanism: the wrapper needs
@@ -1118,6 +1119,7 @@ impl BgTaskRegistry {
         attach_sandbox_metadata(&mut metadata, &spawn_plan);
         self.note_closed_logins(&mut metadata, &spawn_plan, &env, shell.is_powershell());
         metadata.mode = BgMode::Pty;
+        metadata.secret_helpers = secret_launch.helpers();
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
         let defer_bootstrap = crate::gh_shim_ticket::pty_seal_required();
         if defer_bootstrap {

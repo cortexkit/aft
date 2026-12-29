@@ -62,6 +62,7 @@ mod saved_key_write;
 pub(crate) mod scope_start;
 #[doc(hidden)]
 pub mod scoped_tasks;
+mod secret_restart;
 #[doc(hidden)]
 pub mod shell_metadata;
 pub mod start_error;

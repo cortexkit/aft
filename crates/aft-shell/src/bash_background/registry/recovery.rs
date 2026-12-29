@@ -1018,6 +1018,18 @@ impl BgTaskRegistry {
                     if disk.task_id == metadata.task_id
                         && disk.session_id == metadata.session_id =>
                 {
+                    // JSON is written before the database mirror. Read the
+                    // first helper-loss time from either record so a stale DB
+                    // row cannot replace it with a later restart time.
+                    let secret_helpers_lost_at = (metadata.started_at == disk.started_at)
+                        .then(|| {
+                            metadata
+                                .secret_helpers_lost_at
+                                .into_iter()
+                                .chain(disk.secret_helpers_lost_at)
+                                .min()
+                        })
+                        .flatten();
                     // Output, cursor and direct terminal acknowledgement can
                     // commit to the task file before its database mirror.
                     if (disk.is_terminal()
@@ -1032,6 +1044,9 @@ impl BgTaskRegistry {
                             && (disk.child_pid.is_some() || disk.pgid.is_some()))
                     {
                         metadata = disk;
+                    }
+                    if secret_helpers_lost_at.is_some() {
+                        metadata.secret_helpers_lost_at = secret_helpers_lost_at;
                     }
                 }
                 Err(error) if skip_unread_task(&metadata.task_id, "replay", &error) => continue,
@@ -1351,6 +1366,7 @@ impl BgTaskRegistry {
                     memory_reason,
                 );
                 metadata.completion_delivered |= completion_was_delivered;
+                metadata.record_secret_helper_loss();
                 let _ = self.persist_task(&paths, &metadata);
                 self.enqueue_replay_completion_if_needed(&mut metadata, &paths, session_id)?;
                 self.insert_rehydrated_task(metadata, paths, true)?;
@@ -1422,6 +1438,16 @@ impl BgTaskRegistry {
                     self.enqueue_replay_completion_if_needed(&mut metadata, &paths, session_id)?;
                     self.insert_rehydrated_task(metadata, paths, true)?;
                 } else if process_alive {
+                    if metadata.record_secret_helper_loss() {
+                        // Keep the first adoption time even if AFT restarts
+                        // again before the command writes its exit marker.
+                        if let Err(error) = self.persist_task(&paths, &metadata) {
+                            crate::slog_warn!(
+                                "could not save sign-in helper loss for {}: {error}",
+                                metadata.task_id
+                            );
+                        }
+                    }
                     self.insert_rehydrated_task(metadata, paths, true)?;
                 } else {
                     let completion_was_delivered = metadata.completion_delivered;

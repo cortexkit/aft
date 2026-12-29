@@ -1216,6 +1216,17 @@ fn local_secret_scrub_spawn_reader_survives_registry_restart_and_keeps_gap_outpu
                 first,
             )
             .unwrap();
+        let scope_for_helpers = crate::secret::SecretScope::from_stamp(&scope);
+        let helpers = super::super::secrets::local_call_scope(Some(
+            crate::local_secret::eligibility::EligibleCall {
+                scopes: crate::secret::eligibility::CallScopes {
+                    authorization: scope_for_helpers.clone(),
+                    lifetime: scope_for_helpers,
+                },
+                form: crate::secret::eligibility::EligibilityForm::DirectHead,
+                upstream_ssh_auth_sock: None,
+            },
+        ));
         let id = spawn(&original, root.path(), concat!(
             "set -eu; test ! -t 1; ",
             "printf 'start\n' > /dev/stdout; ",
@@ -1225,6 +1236,7 @@ fn local_secret_scrub_spawn_reader_survives_registry_restart_and_keeps_gap_outpu
             "touch wrote; for ((i=0;i<1500;i++)); do if [ -f finish ]; then break; fi; sleep 0.02; done; test -f finish; ",
             "printf 'end\n'; exit 7",
         ), true);
+        drop(helpers);
         let paths = original.task(&id).unwrap().paths.clone();
         wait(
             &|| root.path().join("ready").is_file(),
@@ -1260,6 +1272,14 @@ fn local_secret_scrub_spawn_reader_survives_registry_restart_and_keeps_gap_outpu
             .unwrap();
         if !finish_while_away {
             assert!(!replacement.is_task_terminal(&id));
+            assert_eq!(
+                replacement
+                    .task(&id)
+                    .unwrap()
+                    .snapshot(0)
+                    .secret_restart_notice_at,
+                None
+            );
             fs::write(root.path().join("finish"), b"").unwrap();
         }
         wait_done(&replacement, &id);
@@ -1276,6 +1296,13 @@ fn local_secret_scrub_spawn_reader_survives_registry_restart_and_keeps_gap_outpu
         assert_eq!(notices[0].task_id, id);
         assert_eq!(notices[0].exit_code, Some(7));
         assert!(!notices[0].output_incomplete);
+        let notice =
+            super::super::notice_text::completion(&serde_json::to_value(&notices[0]).unwrap());
+        assert_eq!(
+            notice.matches("AFT restarted at ").count(),
+            usize::from(!finish_while_away),
+            "{notice}"
+        );
         let mut expected = b"start\n".to_vec();
         #[cfg(target_os = "linux")]
         expected.extend_from_slice(b"proc\n");
