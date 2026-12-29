@@ -111,3 +111,6 @@ permission_write_file = Covers reading and changing this file only.
 
 # Reason for permission to read and change a folder tree.
 permission_write_tree = Covers reading and changing everything in this folder and the folders in it. Places that are always closed, such as saved logins, stay closed.
+
+# Note below an outside-the-sandbox command when a Fonso could change a program it might start.
+sandbox_escape_agent_writable = You're asked each time, because a Fonso could change a program that this command may start.

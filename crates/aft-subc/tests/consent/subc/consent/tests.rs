@@ -709,6 +709,7 @@ struct FakeState {
     #[cfg(unix)]
     sandbox_escape_always: bool,
     sandbox_escape_partly_read: bool,
+    sandbox_escape_command_note: bool,
     report_refusal: Option<String>,
     /// An Approvals version that knows no Windows paths.
     unix_paths_only: bool,
@@ -965,6 +966,15 @@ impl FakeCingulate {
                         "sandbox_escape always_programs cannot be combined with partly_read",
                     ));
                 }
+                let escape = &params["sandbox_escape"];
+                if escape.get("command_note").is_some()
+                    && (!state.sandbox_escape_command_note || escape["partly_read"] == json!(true))
+                {
+                    return Err(fake_refusal(
+                        "elicitation_invalid_request",
+                        "sandbox_escape does not accept a command_note here",
+                    ));
+                }
                 let filed_path = params["paths"][0]
                     .as_str()
                     .or_else(|| params["sandbox_escape"]["cwd"].as_str());
@@ -1140,6 +1150,11 @@ impl ConsentTransport for SharedFake {
 
     fn sandbox_escape_partly_read(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
         let advertised = self.0.state.lock().unwrap().sandbox_escape_partly_read;
+        Box::pin(async move { advertised })
+    }
+
+    fn sandbox_escape_command_note(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        let advertised = self.0.state.lock().unwrap().sandbox_escape_command_note;
         Box::pin(async move { advertised })
     }
 

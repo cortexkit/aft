@@ -889,6 +889,11 @@
       "code": "permission_write_tree",
       "as": "sentence",
       "about": "Reason for permission to read and change a folder tree."
+    },
+    {
+      "code": "sandbox_escape_agent_writable",
+      "as": "sentence",
+      "about": "Note below an outside-the-sandbox command when a Fonso could change a program it might start."
     }
   ]
 }

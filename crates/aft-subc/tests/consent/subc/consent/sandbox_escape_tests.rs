@@ -14,6 +14,8 @@ mod always;
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/closed_login.rs"]
 mod closed_login;
+#[path = "sandbox_escape_tests/command_note.rs"]
+mod command_note;
 #[path = "sandbox_escape_tests/desktop.rs"]
 mod desktop;
 #[cfg(unix)]
@@ -2829,6 +2831,7 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
             false,
             None,
             false,
+            false,
         )
         .unwrap() else {
             panic!("the saved card was not opened");
@@ -3393,6 +3396,7 @@ async fn card_check_saved_escape_card_keeps_its_outer_require_presence() {
             true,
             None,
             false,
+            false,
         )
         .unwrap() else {
             panic!("card should file")
@@ -3581,6 +3585,7 @@ fn sandbox_escape_windows_card_accepts_absolute_windows_paths() {
         reason: "Windows request".into(),
         expires_in_ms: 10_000,
         partly_read: None,
+        command_note: None,
     };
     assert_eq!(fields.validate(), Ok(()));
     for shell in [

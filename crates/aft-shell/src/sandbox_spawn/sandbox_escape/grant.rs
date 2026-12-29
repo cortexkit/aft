@@ -1,12 +1,12 @@
 use super::super::*;
-use super::{EscapeCardApproval, OfferBasis};
+use super::{EscapeCardApproval, OfferBasis, ProgramOfferRefusal};
 use crate::bash_background::persistence::{self, ResolvedTask};
 use crate::bash_permissions::host_lane_analyzer::Analysis;
 use aft_db::db::saved_authority::SavedAuthority;
 
 /// A finished analysis and the saved authority it was worked out from. The
 /// card may offer to save the programs only while that authority is unchanged.
-pub type CardProof = (Analysis, Arc<SavedAuthority>);
+pub type CardProof = (Result<Analysis, ProgramOfferRefusal>, Arc<SavedAuthority>);
 
 #[allow(clippy::too_many_arguments)]
 pub fn mint_host_escalation_grant(
@@ -168,11 +168,12 @@ impl EscapePayload {
         }
         let mut approval = EscapeCardApproval::at_mint();
         let pin_prefix = proof.map_or_else(String::new, |(analysis, saved)| {
-            approval.programs = Some(OfferBasis {
-                programs: analysis.programs,
-                saved,
-            });
-            analysis.pin_prefix
+            let (programs, pin_prefix) = match analysis {
+                Ok(analysis) => (Ok(analysis.programs), analysis.pin_prefix),
+                Err(reason) => (Err(reason), String::new()),
+            };
+            approval.programs = Some(OfferBasis { programs, saved });
+            pin_prefix
         });
         self.materialize(
             principal, command, root, cwd, shell_path, now, approval, pin_prefix,

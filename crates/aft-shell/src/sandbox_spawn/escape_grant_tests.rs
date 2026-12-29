@@ -124,7 +124,7 @@ fn sandbox_escape_card_binds_task_environment_and_exact_pin_prefix() {
             let analysis = analyze_card(env);
             prefix.clone_from(&analysis.pin_prefix);
             analyzed_env = Some(env.clone());
-            Some((analysis, Default::default()))
+            Some((Ok(analysis), Default::default()))
         },
     )
     .unwrap();
@@ -155,7 +155,7 @@ fn sandbox_escape_card_binds_task_environment_and_exact_pin_prefix() {
         &environment,
         &root,
         "pin-card",
-        |env| Some((analyze_card(env), Default::default())),
+        |env| Some((Ok(analyze_card(env)), Default::default())),
     )
     .unwrap();
     let (session, task) = {

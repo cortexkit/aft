@@ -10,7 +10,7 @@ use crate::config::{SandboxEscape, SandboxMode};
 use crate::db::access_asks::{self as asks, Permission};
 use crate::db::sandbox_escape_records::{self as records, NewRecord};
 #[cfg(unix)]
-use aft_engine::sandbox_spawn::sandbox_escape::AlwaysPrograms;
+use aft_engine::sandbox_spawn::sandbox_escape::{AlwaysPrograms, ProgramOfferRefusal};
 use aft_engine::sandbox_spawn::sandbox_escape::{EscapePlan, REFUSED_CODE};
 use std::collections::HashMap;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
@@ -25,7 +25,9 @@ const LIVE_ESCAPE_ONLY: &str = "_live_escape_only";
 #[cfg(unix)]
 pub(super) const ALWAYS_CAPABILITY: &str = "sandbox-escape-always/v1";
 pub(super) const PARTLY_READ_CAPABILITY: &str = "sandbox-escape-partly-read/v1";
+pub(super) const COMMAND_NOTE_CAPABILITY: &str = "sandbox-escape-command-note/v1";
 const PARTLY_READ: &str = "partly_read";
+const COMMAND_NOTE: &str = "command_note";
 
 #[cfg(unix)]
 #[path = "sandbox_escape/program_offer.rs"]
@@ -47,7 +49,7 @@ pub enum CardKind {
 }
 
 /// The closed sandbox-escape request object accepted by Cingulate.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CardFields {
     pub call_key: String,
@@ -66,6 +68,12 @@ pub struct CardFields {
         deserialize_with = "present_partly_read"
     )]
     pub partly_read: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_command_note"
+    )]
+    pub command_note: Option<CommandNote>,
     #[cfg(unix)]
     #[serde(
         default,
@@ -73,6 +81,19 @@ pub struct CardFields {
         deserialize_with = "present_offer"
     )]
     pub always_programs: Option<AlwaysPrograms>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandNote {
+    text: String,
+    words: cortexkit_causes::Text,
+}
+
+fn present_command_note<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<CommandNote>, D::Error> {
+    CommandNote::deserialize(d).map(Some)
 }
 
 #[cfg(unix)]
@@ -86,7 +107,7 @@ fn present_partly_read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<
     bool::deserialize(d).map(Some)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CardRequest {
     pub kind: CardKind,
@@ -134,6 +155,17 @@ impl CardFields {
         #[cfg(unix)]
         if self.partly_read == Some(true) && self.always_programs.is_some() {
             return Err("partly_read cannot be combined with always_programs");
+        }
+        if let Some(note) = &self.command_note {
+            if self.partly_read == Some(true) {
+                return Err("command_note cannot be combined with partly_read");
+            }
+            if note.text.trim().is_empty()
+                || note.text.chars().count() > 500
+                || note.words.check().is_err()
+            {
+                return Err("command_note must carry a short sentence and valid words");
+            }
         }
         Ok(())
     }
@@ -745,6 +777,7 @@ fn fields(call_key: &str, permission: &Permission) -> CardFields {
         reason: reason.clone(),
         expires_in_ms: aft_engine::sandbox_spawn::sandbox_escape::EXPIRES_IN_MS,
         partly_read: None,
+        command_note: None,
         #[cfg(unix)]
         always_programs: None,
     }
@@ -967,6 +1000,7 @@ pub fn prepare(
     everyday: bool,
     offer_context: Option<(&AppContext, bool)>,
     partly_read_capability: bool,
+    command_note_capability: bool,
 ) -> Result<Prep, String> {
     // Key the ask to the caller so a codemode retry keeps approvals for paths
     // flagged by the shell scanner, even though its session owns the card.
@@ -992,6 +1026,7 @@ pub fn prepare(
         offer_context.map(|(ctx, _)| ctx),
         drafts,
         partly_read_capability,
+        command_note_capability,
     )
     .map_err(|error| error.to_string())
 }
@@ -1007,6 +1042,7 @@ fn prepare_locked(
     ctx: Option<&AppContext>,
     drafts: OfferDrafts,
     partly_read_capability: bool,
+    command_note_capability: bool,
 ) -> rusqlite::Result<Prep> {
     let stamp =
         consent_stamp(identity).expect("sandbox escape preflight requires an approval scope");
@@ -1031,6 +1067,7 @@ fn prepare_locked(
                     ctx,
                     drafts,
                     partly_read_capability && stored_partly,
+                    command_note_capability,
                 );
                 return Ok(Prep::Ask(Prepared {
                     key,
@@ -1133,6 +1170,7 @@ fn prepare_locked(
         ctx,
         drafts,
         partly_read,
+        command_note_capability,
     );
     presence::mark_everyday(&mut request, everyday);
     let mut stored = stored_request(&request, Some(identity));
@@ -1195,13 +1233,26 @@ fn offered_request(
     ctx: Option<&AppContext>,
     drafts: OfferDrafts,
     partly_read: bool,
+    command_note_capability: bool,
 ) -> Value {
     #[cfg(unix)]
-    if let Some(offer) = ctx.and_then(|ctx| program_offer::freeze(conn, ctx, permission, drafts)) {
-        request["sandbox_escape"][ALWAYS_PROGRAMS] = json!(&offer.member);
+    match ctx.and_then(|ctx| program_offer::freeze(conn, ctx, permission, drafts)) {
+        Some(Ok(offer)) => request["sandbox_escape"][ALWAYS_PROGRAMS] = json!(&offer.member),
+        Some(Err(ProgramOfferRefusal::AgentWritable))
+            if command_note_capability && !partly_read =>
+        {
+            let wording = super::card_words::SANDBOX_ESCAPE_AGENT_WRITABLE.fixed();
+            if let Some(words) = wording.words {
+                request["sandbox_escape"][COMMAND_NOTE] = json!(CommandNote {
+                    text: wording.english,
+                    words
+                });
+            }
+        }
+        _ => {}
     }
     #[cfg(not(unix))]
-    let _ = (conn, permission, ctx, drafts);
+    let _ = (conn, permission, ctx, drafts, command_note_capability);
     // A card that carries a program offer never carries the mark as well.
     if partly_read && request["sandbox_escape"].get("always_programs").is_none() {
         write_partly_read(&mut request, true);
@@ -1240,22 +1291,47 @@ fn permission_partly_read(permission: &Permission) -> bool {
     )
 }
 
-async fn offers_partly_read(transport: &dyn ConsentTransport) -> bool {
-    tokio::time::timeout(UNARY_TIMEOUT, transport.sandbox_escape_partly_read())
+pub(super) async fn supports_optional_member(capability: presence::CapabilityFuture) -> bool {
+    tokio::time::timeout(UNARY_TIMEOUT, capability)
         .await
         .unwrap_or(false)
 }
 
-/// The card body to send on `transport`: an Approvals that does not provide
-/// `sandbox-escape-partly-read/v1` refuses `partly_read` as an unknown member,
-/// so leave it out then.
-pub(super) async fn wire_request(request: Value, transport: &dyn ConsentTransport) -> Value {
-    if !request_has_partly_read(&request) || offers_partly_read(transport).await {
-        request
-    } else {
-        let mut request = request;
-        write_partly_read(&mut request, false);
-        request
+/// An older Approvals rejects unknown members, including on a replay of a
+/// saved request that was first filed to a newer Approvals.
+pub(super) async fn wire_request(mut request: Value, transport: &dyn ConsentTransport) -> Value {
+    if let Some(fields) = request
+        .get_mut("sandbox_escape")
+        .and_then(Value::as_object_mut)
+    {
+        let partly_read = fields.get(PARTLY_READ).and_then(Value::as_bool) == Some(true);
+        if fields.contains_key(COMMAND_NOTE)
+            && (partly_read
+                || fields.contains_key("always_programs")
+                || !supports_command_note(transport).await)
+        {
+            fields.remove(COMMAND_NOTE);
+        }
+        if partly_read && !supports_optional_member(transport.sandbox_escape_partly_read()).await {
+            fields.remove(PARTLY_READ);
+        }
+    }
+    request
+}
+
+pub(super) async fn supports_command_note(transport: &dyn ConsentTransport) -> bool {
+    #[cfg(unix)]
+    {
+        let (note, always) = tokio::join!(
+            supports_optional_member(transport.sandbox_escape_command_note()),
+            supports_optional_member(transport.sandbox_escape_always()),
+        );
+        note && always
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = transport;
+        false
     }
 }
 
@@ -1484,11 +1560,15 @@ fn refreshed_grant(
         shown["require_presence"] = json!(true);
     }
     presence::mark_everyday(&mut shown, presence::is_everyday(request));
-    if let Some(partly) = request
-        .get("sandbox_escape")
-        .and_then(|fields| fields.get(PARTLY_READ))
-    {
-        shown["sandbox_escape"][PARTLY_READ] = partly.clone();
+    // These descriptions belong to the saved card, not to the replacement
+    // token. The command fields still have to match before we refresh it.
+    for member in [PARTLY_READ, COMMAND_NOTE] {
+        if let Some(value) = request
+            .get("sandbox_escape")
+            .and_then(|fields| fields.get(member))
+        {
+            shown["sandbox_escape"][member] = value.clone();
+        }
     }
     if shown != *request {
         return Ok(saved);
