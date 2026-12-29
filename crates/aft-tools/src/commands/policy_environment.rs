@@ -58,17 +58,17 @@ mod tests {
         let current = AccessPolicy::from_config(&config, &storage, vec![project.clone()], &home);
         let mut original = current.clone();
         // Build the expected path list independently of the registered callback.
-        let legacy_paths = vec![
+        let expected_paths = vec![
             crate::pinned_executable::shims_dir(&storage),
             crate::agent_child_env::shim_binary(&config).unwrap(),
             crate::agent_child_env::managed_git_hooks_dir(&storage),
+            configured_hooks_dir.clone(),
             crate::agent_child_env::shim_binary(&config).unwrap(),
         ];
         original.private_stores.read_allow = vec![project.clone()];
         original.private_stores.read_allow.extend(
-            legacy_paths
+            expected_paths
                 .into_iter()
-                .chain([configured_hooks_dir.clone()])
                 .filter(|path| path.exists())
                 .map(|path| crate::policy_path::policy_path(&path)),
         );
