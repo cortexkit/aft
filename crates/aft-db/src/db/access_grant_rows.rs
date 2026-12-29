@@ -469,8 +469,8 @@ fn revoke_live_through_at(
     requested_at_ms: Option<i64>,
     now_ms: i64,
 ) -> rusqlite::Result<Revoke<GrantRow>> {
-    let (result, journal) = revoke_live_committed_at(conn, grant_id, requested_at_ms, now_ms)?;
-    super::store_journal::append(journal);
+    let (result, compaction) = revoke_live_committed_at(conn, grant_id, requested_at_ms, now_ms)?;
+    super::store_journal::finish_revocation(compaction);
     Ok(result)
 }
 
