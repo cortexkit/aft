@@ -1,1 +1,0 @@
-- When a command with a saved key can't start on macOS or Linux, the log and the problem report say which step failed, for example a certificate list in `SSL_CERT_FILE` that is missing.
