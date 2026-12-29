@@ -537,6 +537,8 @@ pub struct PersistedTask {
     /// records written before AFT recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_used: Option<AwakeTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) program_door_paused_ms: Option<u64>,
     /// Whether `timeout_ms` is AFT's default background limit rather than a
     /// caller's `timeout`. Only the default may be extended while a delegated
     /// worker waits on the task, and that must still hold after a restart
@@ -842,6 +844,7 @@ impl PersistedTask {
             duration_ms: None,
             timeout_ms,
             time_used: Some(AwakeTime::start()),
+            program_door_paused_ms: None,
             default_hard_kill: false,
             timeout_explicitly_extended: false,
             exit_code: None,
@@ -973,6 +976,7 @@ impl PersistedTask {
         self.finished_at = Some(finished_at);
         self.duration_ms = Some(finished_at.saturating_sub(self.started_at));
         self.time_used = None;
+        self.program_door_paused_ms = None;
         self.child_pid = None;
         self.status_reason = reason;
         // Reconciliation uses the undelivered-task index. Keep awaited results
@@ -1072,6 +1076,7 @@ impl From<BashTaskRow> for PersistedTask {
             duration_ms: finished_at.map(|finished_at| finished_at.saturating_sub(started_at)),
             timeout_ms: row.timeout_ms.and_then(|value| u64::try_from(value).ok()),
             time_used: None,
+            program_door_paused_ms: None,
             default_hard_kill: false,
             timeout_explicitly_extended: false,
             exit_code: row.exit_code,

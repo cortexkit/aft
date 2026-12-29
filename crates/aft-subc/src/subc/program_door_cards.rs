@@ -8,10 +8,13 @@ use super::consent::sandbox_escape::{
 use super::consent::{malformed, path_field, UNARY_TIMEOUT};
 use super::{ConsentCall, ConsentError, ConsentTransport};
 use aft_db::asked_programs::Broad;
+use aft_db::local_secret::cards::{self, AuthorizationStamp, CardDb, PendingCard, Withdrawal};
 use aft_engine::local_secret::program_door::decision::{Card, CardAnswer, NegativeAnswer};
+use aft_engine::local_secret::program_door::queue::{Ask, CardSlot};
 use aft_engine::sandbox_spawn::sandbox_escape::EXPIRES_IN_MS;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_protocol::scope::ScopeSelector;
 
@@ -41,6 +44,14 @@ impl DoorCards<'_> {
     /// so the open card can be withdrawn if the client leaves. Errors settle the
     /// start as unavailable, not as refusal by the person or as run-inside.
     pub async fn file(&self, card: &Card) -> Result<FiledCard, ConsentError> {
+        self.file_owned(card, None).await
+    }
+
+    async fn file_owned(
+        &self,
+        card: &Card,
+        journal: Option<Journal>,
+    ) -> Result<FiledCard, ConsentError> {
         let mut key = [0; 16];
         getrandom::fill(&mut key).map_err(|_| malformed("could not generate a door card key"))?;
         let key = format!("program-door-{:032x}", u128::from_be_bytes(key));
@@ -49,10 +60,24 @@ impl DoorCards<'_> {
         let request = request(card, key, with_note, with_always)?;
         let params = serde_json::to_value(&request)
             .map_err(|_| malformed("could not encode the door card"))?;
-        let filed = self
-            .transport
-            .call(self.call("consent.request", params.clone(), UNARY_TIMEOUT))
-            .await?;
+        let call = self.call("consent.request", params.clone(), UNARY_TIMEOUT);
+        let filed = if let Some(journal) = journal {
+            let expected = params.clone();
+            self.transport
+                .call_with_receipt(
+                    call,
+                    Box::new(move |reply| {
+                        Box::pin(async move {
+                            let id = sandbox_escape::decode_elicitation_id(&expected, &reply)?;
+                            journal.record(id).await?;
+                            Ok(reply)
+                        })
+                    }),
+                )
+                .await?
+        } else {
+            self.transport.call(call).await?
+        };
         Ok(FiledCard {
             id: sandbox_escape::decode_elicitation_id(&params, &filed)?,
             fields: request.sandbox_escape,
@@ -90,6 +115,168 @@ impl DoorCards<'_> {
             timeout,
         )
     }
+}
+
+struct Journal {
+    db: CardDb,
+    scope: AuthorizationStamp,
+    known: Arc<Mutex<Option<PendingCard>>>,
+}
+
+impl Journal {
+    async fn record(self, elicitation_id: String) -> Result<(), ConsentError> {
+        let record = PendingCard {
+            scope: self.scope,
+            elicitation_id,
+            expires_at_ms: now_ms().saturating_add(EXPIRES_IN_MS as i64),
+        };
+        *self.known.lock().unwrap_or_else(|e| e.into_inner()) = Some(record.clone());
+        on_db(self.db, move |conn| cards::record(conn, &record)).await
+    }
+}
+
+/// A card request outlives the socket handler that asked for it. Pass AFT's
+/// runtime, never the listener runtime (which ends with the command).
+pub struct QueuedDoorCards {
+    pub transport: Arc<dyn ConsentTransport>,
+    pub scope: AuthorizationStamp,
+    pub project_root: PathBuf,
+    pub session: String,
+    pub db: CardDb,
+    pub runtime: tokio::runtime::Handle,
+}
+
+impl QueuedDoorCards {
+    pub fn ask(self) -> Ask {
+        let owner = Arc::new(self);
+        Arc::new(move |card, slot| {
+            let owner = owner.clone();
+            Box::pin(async move {
+                let (answer, waiting) = tokio::sync::oneshot::channel();
+                owner.runtime.clone().spawn(owner.serve(card, slot, answer));
+                waiting.await.unwrap_or(CardAnswer::Unavailable)
+            })
+        })
+    }
+
+    async fn serve(
+        self: Arc<Self>,
+        card: Card,
+        mut slot: CardSlot,
+        mut reply: tokio::sync::oneshot::Sender<CardAnswer>,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        let cards = DoorCards {
+            transport: self.transport.as_ref(),
+            scope: self.scope.selector(),
+            project_root: self.project_root.clone(),
+            session: self.session.clone(),
+        };
+        let known = Arc::new(Mutex::new(None));
+        let journal = Journal {
+            db: self.db.clone(),
+            scope: self.scope.clone(),
+            known: known.clone(),
+        };
+        // Don't cancel filing in flight: if the client leaves, we still need the
+        // ID to withdraw. A hard crash before receipt leaves only a card that
+        // expires on its own; without this waiter a late yes cannot start anything.
+        let filed = cards.file_owned(&card, Some(journal)).await;
+        let record = known.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let (Ok(filed), Some(record)) = (&filed, &record) {
+            if !reply.is_closed() && slot.filed() {
+                let answer = tokio::select! {
+                    biased;
+                    _ = reply.closed() => None,
+                    answer = wait_for_answer(&cards, filed, record.expires_at_ms) => answer.ok(),
+                };
+                if let Some(answer) = answer {
+                    slot.settled();
+                    let id = record.elicitation_id.clone();
+                    let _ = on_db(self.db.clone(), move |conn| cards::settle(conn, &id)).await;
+                    let _ = reply.send(answer);
+                    return;
+                }
+            }
+        }
+        let _ = reply.send(CardAnswer::Unavailable);
+        if let Some(record) = record {
+            // Hold the queue through withdrawal, including retries, so a failed
+            // transport cannot leave this card open next to the following one.
+            loop {
+                let mut withdraw = |pending: PendingCard| {
+                    let cards = &cards;
+                    async move { cards.withdraw(&pending.elicitation_id).await }
+                };
+                match cards::withdraw_one(&self.db, record.clone(), now_ms(), &mut withdraw).await {
+                    Ok(true) => break,
+                    Ok(false) if now_ms() < record.expires_at_ms => {
+                        tokio::time::sleep(Duration::from_secs(1)).await
+                    }
+                    _ => break,
+                }
+            }
+        }
+        slot.settled();
+    }
+}
+
+impl DoorCards<'_> {
+    async fn withdraw(&self, id: &str) -> Withdrawal {
+        match self
+            .transport
+            .call(self.call(
+                "consent.withdraw",
+                json!({"elicitation_id": id}),
+                UNARY_TIMEOUT,
+            ))
+            .await
+        {
+            Ok(_) | Err(ConsentError::Refused { .. } | ConsentError::ScopeGone(_)) => {
+                Withdrawal::Replied
+            }
+            Err(_) => Withdrawal::Unavailable,
+        }
+    }
+}
+
+async fn wait_for_answer(
+    cards: &DoorCards<'_>,
+    filed: &FiledCard,
+    expires_at_ms: i64,
+) -> Result<CardAnswer, ConsentError> {
+    loop {
+        let remaining = expires_at_ms.saturating_sub(now_ms());
+        let hold = (remaining > 0).then(|| Duration::from_millis((remaining as u64).min(1_000)));
+        if let Some(answer) = cards.read(filed, hold).await? {
+            return Ok(answer);
+        }
+        if hold.is_none() {
+            return Err(malformed("door card was still pending at its expiry"));
+        }
+        // A transport may return pending without waiting for the requested hold.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn on_db(
+    db: CardDb,
+    run: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<()> + Send + 'static,
+) -> Result<(), ConsentError> {
+    tokio::task::spawn_blocking(move || {
+        let conn = db
+            .lock()
+            .map_err(|_| malformed("door card database unavailable"))?;
+        run(&conn).map_err(|_| malformed("could not checkpoint the door card"))
+    })
+    .await
+    .map_err(|_| malformed("could not checkpoint the door card"))?
+}
+
+fn now_ms() -> i64 {
+    crate::secret::vault::now_ms().min(i64::MAX as u64) as i64
 }
 
 fn request(
@@ -358,3 +545,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "test-hooks"))]
+#[path = "program_door_lifetime_tests.rs"]
+mod lifetime_tests;

@@ -6,6 +6,7 @@ pub mod decision;
 mod display;
 mod environment;
 mod launch;
+pub mod queue;
 mod search_path;
 mod shim_policy;
 mod shim_script;
@@ -135,16 +136,20 @@ pub struct Start {
 pub struct LaunchTarget {
     pub executable: PathBuf,
     pub task_id: Arc<str>,
+    pub session_id: Arc<str>,
     pub scopes: Arc<CallScopes>,
     pub command_names: Arc<BTreeSet<OsString>>,
+    pub queue: Arc<queue::CommandQueue>,
 }
 
 struct LaunchInventory {
     programs: BTreeMap<String, PathBuf>,
     policies: BTreeMap<String, aft_base::config::SandboxProgramPolicy>,
     task_id: Arc<str>,
+    session_id: Arc<str>,
     scopes: Arc<CallScopes>,
     command_names: Arc<BTreeSet<OsString>>,
+    queue: Arc<queue::CommandQueue>,
 }
 
 pub type Decision = Arc<dyn Fn(Start, Connection) -> HandlerFuture + Send + Sync>;
@@ -207,8 +212,10 @@ async fn receive(
         Some(LaunchTarget {
             executable: executable.clone(),
             task_id: launch.task_id.clone(),
+            session_id: launch.session_id.clone(),
             scopes: launch.scopes.clone(),
             command_names: launch.command_names.clone(),
+            queue: launch.queue.clone(),
         })
     } else {
         None
@@ -242,7 +249,8 @@ async fn receive(
         None
     };
     let environment = request.refilter(start);
-    decision(
+    let disconnected = connection.door_disconnected();
+    let decide = decision(
         Start {
             request,
             environment,
@@ -251,8 +259,12 @@ async fn receive(
             gh_owners,
         },
         connection,
-    )
-    .await
+    );
+    tokio::select! {
+        biased;
+        _ = disconnected => Ok(()),
+        result = decide => result,
+    }
 }
 
 pub async fn send_reply(connection: &mut Connection, reply: &Reply) -> Result<()> {

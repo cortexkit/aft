@@ -860,6 +860,23 @@ pub struct Connection {
 }
 
 impl Connection {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn door_disconnected(&self) -> impl Future<Output = ()> + use<> {
+        let stream = self.stream.clone();
+        let mut stop = self.stop.clone();
+        async move {
+            let mut probe = tokio::time::interval(Duration::from_millis(25));
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = probe.tick() => {
+                        if !door_peer_connected(&stream) { break; }
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     pub(super) fn duplicate_door_stream(&self) -> Result<std::os::unix::net::UnixStream> {
         use std::os::fd::AsFd;
@@ -882,6 +899,10 @@ impl Connection {
         }
         self.check(&gate)
             .map_err(|_| io::ErrorKind::PermissionDenied)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !door_peer_connected(&self.stream) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         action()
     }
 
@@ -1023,6 +1044,21 @@ impl Connection {
         }
         Ok(())
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn door_peer_connected(stream: &Stream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut status = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // Signal bytes belong to the supervisor; hangup detection must not read them.
+    // SAFETY: status describes exactly one live descriptor.
+    let result = unsafe { libc::poll(&mut status, 1, 0) };
+    (result >= 0 || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted)
+        && status.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0
 }
 
 const SYNC_SEND_TIMEOUT: Duration = Duration::from_millis(500);

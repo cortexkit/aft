@@ -513,7 +513,7 @@ impl BgTaskRegistry {
         let spawn_log_root = project_root.as_deref().unwrap_or(&workdir).to_path_buf();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let door = door
-            .map(|door| door.prepare(&mut spawn_plan, &task_layout, &workdir, &env))
+            .map(|door| door.prepare(&mut spawn_plan, &task_layout, &session_id, &workdir, &env))
             .transpose()
             .map_err(|error| error.to_string())?
             .flatten();
@@ -883,6 +883,7 @@ impl BgTaskRegistry {
                 launch_failure_written: false,
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
+                program_door_wait: None,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
                 display_text_cache: Default::default(),
                 terminal_output_cache: None,
@@ -1469,6 +1470,7 @@ impl BgTaskRegistry {
                 launch_failure_written: false,
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
+                program_door_wait: None,
                 buffer: BgBuffer::registered(&paths, BgMode::Pty),
                 display_text_cache: Default::default(),
                 terminal_output_cache: None,
