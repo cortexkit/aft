@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 const SESSION: &str = "native-program-door-shims";
 
 struct Fixture {
+    binary: PathBuf,
     ctx: AppContext,
     project: PathBuf,
     storage: PathBuf,
@@ -23,7 +24,7 @@ impl Fixture {
     fn new() -> Self {
         // The helper deploys the fixture binary on the temp filesystem so
         // each task can link it in its startup image instead of copying it.
-        let binary = aft_binary();
+        let binary = aft_binary::aft_binary();
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         let storage = root.path().join("storage");
@@ -53,6 +54,7 @@ impl Fixture {
                 .insert("added-cli".into(), SandboxProgramPolicy::Ask);
         });
         Self {
+            binary,
             ctx,
             project,
             storage,
@@ -81,7 +83,7 @@ impl Fixture {
             },
             EligibilityForm::DirectHead,
         ))));
-        let _launcher = install_sandbox_launcher_for_test(&self.project, aft_binary());
+        let _launcher = install_sandbox_launcher_for_test(&self.project, self.binary.clone());
         let now = Instant::now();
         let result = door::with_decision_for_test(decision, || {
             bash_background::spawn(
