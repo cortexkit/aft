@@ -136,9 +136,19 @@ pub fn native_profile(
                 translated.case_insensitive_nested_write_denies = false;
                 translated.keychain_deny.clear();
                 let read_deny = &profile.read_deny;
-                translated
-                    .write_deny
-                    .retain(|path| read_deny.contains(path));
+                translated.write_deny.retain(|path| {
+                    // The door's scripts and manifest stay immutable even
+                    // when Credentials otherwise leaves task storage writable.
+                    read_deny.contains(path)
+                        || (profile.program_door.is_some()
+                            && path.file_name().is_some_and(|name| {
+                                name == aft_base::pinned_executable::TASK_IMAGE_DIR
+                            })
+                            && data_policy
+                                .read_files
+                                .iter()
+                                .any(|file| file.starts_with(path)))
+                });
                 data_policy = native::SandboxDataPolicy::default();
             } else {
                 if worker {

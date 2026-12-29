@@ -3,6 +3,24 @@ use super::super::persistence::{
 };
 use super::verified_kill::{self, GroupEvidence};
 use super::{BgTask, BgTaskRegistry, BgTaskStatus};
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static TEST_SUPERVISOR: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn with_supervisor_for_test<T>(path: std::path::PathBuf, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::path::PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_SUPERVISOR.with(|path| path.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(TEST_SUPERVISOR.with(|slot| slot.replace(Some(path))));
+    run()
+}
 use crate::local_secret::helper::Connection;
 use crate::local_secret::program_door::{OmittedNames, PreparedStart, SUPERVISOR_ARG};
 use crate::local_secret::refusal::SudoRefusal;
@@ -200,7 +218,12 @@ impl BgTaskRegistry {
         let name = std::ffi::OsString::from(format!("{PREFIX}{number}"));
         let program = start.program().to_owned();
         let omitted_names = start.omitted().to_vec();
+        #[cfg(not(feature = "test-support"))]
         let executable = crate::pinned_executable::path()?;
+        #[cfg(feature = "test-support")]
+        let executable = TEST_SUPERVISOR
+            .with(|path| path.borrow().clone())
+            .map_or_else(crate::pinned_executable::path, Ok)?;
         let args = [std::ffi::OsString::from(SUPERVISOR_ARG)];
         #[cfg(target_os = "linux")]
         let scope_id = scope_id(&task.paths, &number);

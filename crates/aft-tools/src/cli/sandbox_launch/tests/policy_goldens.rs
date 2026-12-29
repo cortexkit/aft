@@ -119,11 +119,19 @@ fn seatbelt_policy_golden() {
         if case.mode == SandboxMode::Off {
             output.push_str(NO_LAUNCHER);
         } else {
-            let profile = native_profile(
-                &case.profile(Path::new("/fixture")),
-                NativeBackend::Seatbelt,
-            )
-            .unwrap();
+            let mut profile = case.profile(Path::new("/fixture"));
+            if case.mode == SandboxMode::Strict && !case.worker {
+                let image =
+                    Path::new("/fixture/store/session/bash-0000000000000001/io/startup-image");
+                profile.data_policy.read_files.extend([
+                    image.join("aft"),
+                    image.join("shims/vercel"),
+                    image.join("shims/npm"),
+                    image.join("program-door.json"),
+                ]);
+                profile.write_deny.push(image.into());
+            }
+            let profile = native_profile(&profile, NativeBackend::Seatbelt).unwrap();
             let rendered = cortexkit_sandbox::test_support::render_seatbelt(&profile).unwrap();
             // This hard-coded root differs between Linux and macOS. Preserve
             // the rest of the rule, including the regex and the socket exception.
@@ -131,6 +139,10 @@ fn seatbelt_policy_golden() {
             let prefix = format!("^{}", regex::escape(broker_root.to_str().unwrap()));
             output.push_str(&rendered.replace(&prefix, "^/fixture/task-temp"));
         }
+    }
+    if let Some(path) = std::env::var_os("AFT_SEATBELT_GOLDEN_OUTPUT") {
+        std::fs::write(path, output).expect("write rendered Seatbelt golden");
+        return;
     }
     assert_eq!(output, include_str!("golden/seatbelt.golden"));
 }

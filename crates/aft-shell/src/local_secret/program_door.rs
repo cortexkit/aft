@@ -2,6 +2,7 @@
 //! the returned listener and uses the same session identity as the SSH helper.
 
 mod client;
+pub mod decision;
 mod display;
 mod environment;
 mod launch;
@@ -189,15 +190,6 @@ async fn receive(
         .await;
     }
     send_reply(&mut connection, &Reply::Received).await?;
-    if let Err(error) = shown_call(&request, []) {
-        return send_reply(
-            &mut connection,
-            &Reply::Refused {
-                reason: error.reason(&request),
-            },
-        )
-        .await;
-    }
     let target = if let Some(launch) = launch {
         let Some(executable) = launch.programs.get(request.program()) else {
             return send_reply(
@@ -221,6 +213,15 @@ async fn receive(
     } else {
         None
     };
+    if let Err(error) = shown_call(&request, []) {
+        return send_reply(
+            &mut connection,
+            &Reply::Refused {
+                reason: error.reason(&request),
+            },
+        )
+        .await;
+    }
     let gh_owners = if request.program() == "gh" {
         // The sandboxed shim's routing isn't evidence of who owns the repo.
         // The approval shows the exact arguments it sent; compare our own owner view

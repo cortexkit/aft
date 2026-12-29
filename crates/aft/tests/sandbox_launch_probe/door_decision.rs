@@ -1,0 +1,571 @@
+use super::*;
+use aft::bash_background::registry::{with_supervisor_for_test, SavedDoorGrants};
+use aft::config::SandboxEscape;
+use aft::db::{self, DbMutex};
+use aft::local_secret::program_door::decision::{
+    BashCardFields, CallKey, Card, CardAnswer, Classification, ClassificationResult, DecisionStep,
+    Execution, NegativeAnswer, Resolution,
+};
+use aft_base::project_permission::ProjectLookup;
+use std::collections::HashMap;
+
+struct State {
+    db: DbMutex,
+    seen: Mutex<Vec<String>>,
+    revokes: Arc<aft_engine::late_result_bus::grant_revokes::Gate>,
+}
+
+impl State {
+    fn new(fixture: &Fixture) -> Arc<Self> {
+        Arc::new(Self {
+            db: DbMutex::new(db::open(&fixture.storage.join("door-grants.db")).unwrap()),
+            seen: Mutex::default(),
+            revokes: Arc::default(),
+        })
+    }
+
+    fn take_seen(&self) -> Vec<String> {
+        std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+}
+
+fn decision(
+    f: &Fixture,
+    state: Arc<State>,
+    escape: SandboxEscape,
+    env: HashMap<String, String>,
+    answer: impl Fn(&Card) -> CardAnswer + Send + Sync + 'static,
+) -> Decision {
+    let registry = f.ctx.bash_background().clone();
+    let supervisor = f.binary.clone();
+    let project_root = f.project.clone();
+    let home = f._root.path().join("fake-home");
+    let closed = f._root.path().join("closed");
+    let policies = f.ctx.config().sandbox.programs.clone();
+    let environment = door::EnvironmentSources::from_settings(
+        std::ffi::OsStr::new("/usr/bin:/bin"),
+        &HashMap::new(),
+        env.into_iter()
+            .map(|(name, value)| (name.into(), Some(value.into())))
+            .collect(),
+    );
+    let project = ProjectLookup::Resolved {
+        id: None,
+        worktree_of: None,
+        index: Default::default(),
+    };
+    let floor: Vec<_> = aft_db::login_files::closed_to_escapes(&home, |_| None).collect();
+    let command = Arc::new((
+        registry,
+        supervisor,
+        project_root,
+        home,
+        closed,
+        policies,
+        environment,
+        project,
+        floor,
+        answer,
+    ));
+    let remembered = Arc::new(tokio::sync::Mutex::new(
+        HashMap::<CallKey, NegativeAnswer>::new(),
+    ));
+    let omitted = Arc::new(door::OmittedNames::default());
+    Arc::new(move |start, mut connection| {
+        let command = command.clone();
+        let state = state.clone();
+        let remembered = remembered.clone();
+        let omitted = omitted.clone();
+        Box::pin(async move {
+            let (registry, supervisor, root, home, closed, policies, env, project, floor, answer) =
+                &*command;
+            let task_id = start.target.as_ref().unwrap().task_id.clone();
+            let classification = Classification {
+                environment: env,
+                policies,
+                home,
+                closed_to_escapes: floor,
+                sandbox_closes: &|path| path == closed,
+            };
+            let candidate = match classification.classify(start) {
+                ClassificationResult::Reply(reply) => {
+                    return door::send_reply(&mut connection, &reply).await
+                }
+                ClassificationResult::Question(candidate) => candidate,
+            };
+            let mut queue_front = remembered.lock().await;
+            let key = candidate.key().clone();
+            let task = registry
+                .test_task(&task_id)
+                .expect("command task registered");
+            let resolution = with_supervisor_for_test(supervisor.clone(), || {
+                let execution = Execution {
+                    registry,
+                    task: &task,
+                    grants: Some(SavedDoorGrants {
+                        db: &state.db,
+                        revoke_gate: &state.revokes,
+                        project_root: root,
+                        project,
+                    }),
+                    omitted: &omitted,
+                    connection: &connection,
+                    escape,
+                };
+                let fields = BashCardFields {
+                    shell: Path::new("/bin/bash"),
+                    level: SandboxMode::Strict,
+                    background: true,
+                    description: None,
+                };
+                match candidate.decide(&execution, fields, queue_front.get(&key).copied()) {
+                    DecisionStep::Resolved(resolution) => resolution,
+                    DecisionStep::Card(pending) => {
+                        state
+                            .seen
+                            .lock()
+                            .unwrap()
+                            .push(pending.card.command.clone());
+                        let reply = answer(&pending.card);
+                        pending.settle(&execution, reply)
+                    }
+                }
+            });
+            match resolution {
+                Resolution::Reply {
+                    reply, remember, ..
+                } => {
+                    if let Some(negative) = remember {
+                        queue_front.insert(key, negative);
+                    }
+                    door::send_reply(&mut connection, &reply).await
+                }
+                Resolution::HandedOff { .. } => Ok(()),
+            }
+        })
+    })
+}
+
+fn run(f: &Fixture, handler: Decision, script: &str, env: HashMap<String, String>) -> String {
+    let (id, _) = f.launch_with_env(script, Some(handler), env);
+    f.finish(&id)
+}
+
+fn fixture() -> Fixture {
+    let f = Fixture::new();
+    f.ctx
+        .update_config(|cfg| cfg.sandbox.profile.head = SandboxMode::Strict);
+    f
+}
+
+fn once(_: &Card) -> CardAnswer {
+    CardAnswer::RunOnce {
+        elicitation_id: "el_once".into(),
+    }
+}
+
+#[test]
+fn native_program_door_decision_hands_only_the_approved_call_to_the_supervisor() {
+    skip_if_landlock_absent!();
+    let f = fixture();
+    let state = State::new(&f);
+    let closed = shell_path(&f._root.path().join("closed"));
+    f.executable(
+        "vercel",
+        &format!("/bin/cat {closed} || exit 80; printf '\\narg=%s\\n' \"$1\"; /bin/cat; exit 23"),
+    );
+    fs::write(f.project.join("Makefile"), "all: t1 t2 t3 t4\n.PHONY: t1 t2 t3 t4\nt1 t2 t3 t4:\n\t@vercel $@ </dev/null; test $$? -eq 23\n").unwrap();
+    let output = run(
+        &f,
+        decision(
+            &f,
+            state.clone(),
+            SandboxEscape::Ask,
+            Default::default(),
+            |card| {
+                assert!(card.always.is_some());
+                if card.command == "vercel no" {
+                    CardAnswer::Negative(NegativeAnswer::Declined)
+                } else {
+                    once(card)
+                }
+            },
+        ),
+        &format!(
+            "set -o pipefail; /bin/cat {closed} 2>/dev/null || printf 'shell stayed inside\\n'; \
+        printf 'through stdin\\n' | vercel $'one\\ntwo' | /bin/cat; printf 'pipe=%s\\n' \"$?\"; \
+        for i in loop1 loop2; do vercel \"$i\" </dev/null; done; \
+         TMPDIR=\"$PWD\" /usr/bin/make -j4; printf 'make=%s\\n' \"$?\"; \
+        vercel no; printf 'first=%s\\n' \"$?\"; vercel no; printf 'second=%s\\n' \"$?\"; \
+        {} absolute </dev/null; printf 'absolute=%s\\n' \"$?\"",
+            shell_path(&f.path.join("vercel")),
+        ),
+        Default::default(),
+    );
+    for wanted in [
+        "shell stayed inside",
+        "arg=one\ntwo",
+        "through stdin",
+        "pipe=23",
+        "arg=loop1",
+        "arg=loop2",
+        "make=0",
+        "first=126",
+        "second=126",
+        "absolute=80",
+    ] {
+        assert!(output.contains(wanted), "missing {wanted:?}: {output}");
+    }
+    assert_eq!(output.matches("login fixture").count(), 7, "{output}");
+    let seen = state.take_seen();
+    assert_eq!(seen.len(), 8, "{seen:?}");
+    assert_eq!(seen[0], "vercel $'one\\ntwo'");
+    assert_eq!(seen.iter().filter(|call| *call == "vercel no").count(), 1);
+}
+
+#[test]
+fn native_program_door_decision_keeps_carrying_or_open_pointers_inside() {
+    skip_if_landlock_absent!();
+    let f = fixture();
+    let state = State::new(&f);
+    let closed = shell_path(&f._root.path().join("closed"));
+    let home = f._root.path().join("fake-home");
+    fs::create_dir_all(home.join(".aws")).unwrap();
+    fs::write(home.join(".aws/credentials"), "not a real login").unwrap();
+    fs::create_dir_all(home.join(".now")).unwrap();
+    fs::write(home.join(".now/auth.json"), "not a real login").unwrap();
+    fs::write(f.project.join("open"), "project file").unwrap();
+    f.executable(
+        "kubectl",
+        "printf 'kubectl %s %s\\n' \"$1\" \"${KUBECONFIG-unset}\"",
+    );
+    f.executable(
+        "aws",
+        "printf 'aws %s %s\\n' \"$AWS_CONFIG_FILE\" \"$AWS_SHARED_CREDENTIALS_FILE\"",
+    );
+    f.executable(
+        "terraform",
+        "printf 'terraform %s %s\\n' \"$1\" \"${TF_VAR_env-unset}\"",
+    );
+    f.executable(
+        "vercel",
+        "case ${VERCEL_TOKEN-unset} in carrying) printf 'vercel marker present\\n';; unset) printf 'vercel marker absent\\n';; *) exit 47;; esac",
+    );
+    f.executable("docker", "printf 'docker endpoint=%s\\n' \"$DOCKER_HOST\"");
+    f.executable("added-cli", "printf 'custom outside\\n'");
+    let env = HashMap::from([("VERCEL_TOKEN".into(), "carrying".into())]);
+    let output = run(&f, decision(&f, state.clone(), SandboxEscape::Ask, env.clone(), once), &format!(
+        "kubectl version; kubectl get; KUBECONFIG=open kubectl get; KUBECONFIG=missing kubectl get; \
+        KUBECONFIG={closed}:open kubectl get; KUBECONFIG={closed} kubectl --help; KUBECONFIG={closed} kubectl get; \
+        AWS_CONFIG_FILE=open AWS_SHARED_CREDENTIALS_FILE={closed} aws whoami; \
+        AWS_CONFIG_FILE={closed} AWS_SHARED_CREDENTIALS_FILE=open aws whoami; \
+        AWS_CONFIG_FILE={closed} AWS_SHARED_CREDENTIALS_FILE={closed} aws whoami; \
+        TF_VAR_env=staging terraform apply; terraform plan; \
+        DOCKER_HOST=ssh://build-host docker ps; DOCKER_HOST=unix:///missing.sock docker ps; \
+        added-cli; vercel deploy; unset VERCEL_TOKEN; vercel deploy; vercel --file={} && exit 40; printf 'closed argument=%s\\n' \"$?\"",
+        shell_path(&home.join(".aws/credentials")),
+    ), env);
+    for wanted in [
+        "kubectl get open",
+        "kubectl get unset",
+        "kubectl get missing",
+        "terraform apply staging",
+        "terraform plan unset",
+        "docker endpoint=ssh://build-host",
+        "docker endpoint=unix:///missing.sock",
+        "vercel marker present",
+        "vercel marker absent",
+        "closed argument=126",
+    ] {
+        assert!(output.contains(wanted), "missing {wanted:?}: {output}");
+    }
+    let seen = state.take_seen();
+    assert_eq!(
+        seen,
+        [
+            format!(
+                "KUBECONFIG={} kubectl get",
+                f._root.path().join("closed").display()
+            ),
+            format!(
+                "AWS_CONFIG_FILE={0} AWS_SHARED_CREDENTIALS_FILE={0} aws whoami",
+                f._root.path().join("closed").display()
+            ),
+            "terraform plan".into(),
+            "DOCKER_HOST=ssh://build-host docker ps".into(),
+            "added-cli".into(),
+            "vercel deploy".into(),
+        ]
+    );
+}
+
+#[test]
+fn native_program_door_decision_pins_before_asking_and_never_saves_publishing() {
+    skip_if_landlock_absent!();
+    let f = fixture();
+    let state = State::new(&f);
+    let _reader = state.revokes.start_for_test();
+    state.revokes.drain_for_test();
+    let home = f._root.path().join("fake-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join(".npmrc"), "not a real login").unwrap();
+    f.executable("vercel", "printf 'original vercel\\n'");
+    f.executable("npm", "printf 'published\\n'");
+    let handler = decision(
+        &f,
+        state.clone(),
+        SandboxEscape::Ask,
+        Default::default(),
+        |card| {
+            if card.program == "npm" {
+                assert!(card.always.is_none());
+                once(card)
+            } else {
+                let offer = card.always.as_ref().unwrap();
+                assert!(offer.programs[0].ends_with("/bin/vercel"));
+                CardAnswer::Always {
+                    elicitation_id: "el_always".into(),
+                    include_worktrees: false,
+                }
+            }
+        },
+    );
+    let output = run(
+        &f,
+        handler,
+        "vercel deploy; vercel deploy; npm publish; npm publish",
+        Default::default(),
+    );
+    assert_eq!(output.matches("original vercel").count(), 2, "{output}");
+    assert_eq!(output.matches("published").count(), 2, "{output}");
+    assert_eq!(
+        state.take_seen(),
+        ["vercel deploy", "npm publish", "npm publish"]
+    );
+    f.executable("vercel", "printf 'updated vercel\\n'");
+    let path = f.path.join("vercel");
+    let output = run(
+        &f,
+        decision(
+            &f,
+            state.clone(),
+            SandboxEscape::Ask,
+            Default::default(),
+            move |card| {
+                assert!(card.pin_changed);
+                fs::write(&path, "#!/bin/sh\nprintf 'unexpected replacement\\n'\n").unwrap();
+                once(card)
+            },
+        ),
+        "vercel deploy; printf 'updated between ask and start=%s\\n' \"$?\"",
+        Default::default(),
+    );
+    assert!(
+        output.contains("changed after the person was asked"),
+        "{output}"
+    );
+    assert!(
+        output.contains("updated between ask and start=126"),
+        "{output}"
+    );
+    assert!(!output.contains("unexpected replacement"), "{output}");
+    assert_eq!(state.take_seen(), ["vercel deploy"]);
+    let output = run(
+        &f,
+        decision(
+            &f,
+            state.clone(),
+            SandboxEscape::Allow,
+            Default::default(),
+            |_| panic!("allow filed a card"),
+        ),
+        "vercel deploy; npm publish",
+        Default::default(),
+    );
+    assert!(
+        output.contains("unexpected replacement") && output.contains("published"),
+        "{output}"
+    );
+    assert!(state.take_seen().is_empty());
+
+    let answer_state = state.clone();
+    let run = decision(
+        &f,
+        state.clone(),
+        SandboxEscape::Ask,
+        Default::default(),
+        move |card| {
+            if card.always.is_some() {
+                // The store is writable when the card is built but rejects its save.
+                answer_state
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute_batch("DROP TABLE door_grants")
+                    .unwrap();
+                CardAnswer::Always {
+                    elicitation_id: "el_write_failure".into(),
+                    include_worktrees: false,
+                }
+            } else {
+                once(card)
+            }
+        },
+    );
+    let output = self::run(&f, run, "vercel deploy; vercel deploy", Default::default());
+    assert_eq!(
+        output.matches("unexpected replacement").count(),
+        2,
+        "{output}"
+    );
+    assert_eq!(state.take_seen(), ["vercel deploy", "vercel deploy"]);
+}
+
+#[test]
+fn native_program_door_decision_hides_values_in_refusals_and_remembers_expiry() {
+    skip_if_landlock_absent!();
+    let f = fixture();
+    let state = State::new(&f);
+    f.executable("vercel", "test \"$VERCEL_SCOPE\" = https://user:pass-three@example.org && printf 'got real value\\n'");
+    let answers = Mutex::new(
+        [
+            CardAnswer::Negative(NegativeAnswer::Expired),
+            CardAnswer::Unavailable,
+            CardAnswer::RunOnce {
+                elicitation_id: "el_good".into(),
+            },
+        ]
+        .into_iter(),
+    );
+    let output = run(&f, decision(&f, state.clone(), SandboxEscape::Ask, Default::default(), move |card| {
+        assert_eq!(card.command, "VERCEL_SCOPE=(hidden) vercel deploy");
+        answers.lock().unwrap().next().expect("only three questions")
+    }),
+    "for key in one one two three; do \
+        VERCEL_SCOPE=\"https://user:pass-$key@example.org\" vercel deploy; printf 'status=%s\\n' \"$?\"; \
+     done", Default::default());
+    assert_eq!(
+        output.matches("Nobody answered the question").count(),
+        2,
+        "{output}"
+    );
+    assert_eq!(
+        output.matches("AFT couldn't ask the person").count(),
+        1,
+        "{output}"
+    );
+    assert_eq!(output.matches("status=126").count(), 3, "{output}");
+    assert!(
+        output.contains("got real value") && output.contains("status=0"),
+        "{output}"
+    );
+    assert!(
+        !output.contains("pass-") && !output.contains("declined"),
+        "{output}"
+    );
+    assert_eq!(
+        state.take_seen(),
+        ["VERCEL_SCOPE=(hidden) vercel deploy"; 3]
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_program_door_decision_seatbelt_client_is_executable_but_not_writable() {
+    let f = fixture();
+    let state = State::new(&f);
+    let home = f._root.path().join("fake-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join(".npmrc"), "not a real login").unwrap();
+    f.executable("npm", "printf 'stand-in ran\\n'");
+    f.executable(
+        "vercel",
+        "printf 'argc=%s\\n' \"$#\"; printf '[%s]\\n' \"$@\"",
+    );
+    let output = run(
+        &f,
+        decision(
+            &f,
+            state.clone(),
+            SandboxEscape::Ask,
+            Default::default(),
+            once,
+        ),
+        r#"shim=$(command -v npm)
+           client="$(command -v vercel)"
+           npm publish || exit 47
+           vercel 'with spaces' "it's" $'line\nbreak' '' --version || exit 52
+           if (printf modified >> "$client") 2>/dev/null; then exit 48; fi
+           if /bin/mv "$client" "$client.moved" 2>/dev/null; then exit 49; fi
+           if /bin/rm "$client" 2>/dev/null; then exit 50; fi
+           if (printf created > "$client.new") 2>/dev/null; then exit 51; fi
+           if [ -e "${shim%/shims/npm}/door-clients" ]; then exit 53; fi
+           printf 'client and directory unmodified\n'"#,
+        Default::default(),
+    );
+    assert!(
+        output.contains("stand-in ran") && output.contains("client and directory unmodified"),
+        "{output}"
+    );
+    assert!(
+        output.contains("argc=5\n[with spaces]\n[it's]\n[line\nbreak]\n[]\n[--version]"),
+        "{output}"
+    );
+    for name in ["_", "SHLVL", "PWD", "OLDPWD"] {
+        assert!(
+            !output.contains(&format!("`{name}` wasn't passed")),
+            "{output}"
+        );
+    }
+    assert_eq!(
+        state.take_seen(),
+        [
+            "npm publish",
+            "vercel 'with spaces' 'it'\\''s' $'line\\nbreak' '' --version"
+        ]
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_program_door_decision_hand_typed_client_cannot_reach_another_task() {
+    let f = fixture();
+    let state = State::new(&f);
+    f.executable("vercel", "printf 'stand-in ran\\n'");
+    let handler = decision(
+        &f,
+        state.clone(),
+        SandboxEscape::Ask,
+        Default::default(),
+        once,
+    );
+    let (id, _) = f.launch(
+        "vercel deploy || exit 47; : > ready; while [ ! -f release ]; do /bin/sleep 0.02; done",
+        Some(handler),
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    while !f.project.join("ready").is_file() {
+        assert!(
+            Instant::now() < until,
+            "owner's approved program did not run"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    use bash_background::persistence::{resolve_task_layout, session_tasks_dir};
+    let task = resolve_task_layout(&session_tasks_dir(&f.storage, SESSION), &id).unwrap();
+    let manifest = task.paths.io_dir.join("startup-image/program-door.json");
+    assert!(manifest.is_file());
+    let output = Command::new(&f.binary)
+        .arg("__program-door")
+        .arg("vercel")
+        .arg(manifest)
+        .arg("deploy")
+        .current_dir(&f.project)
+        .output()
+        .unwrap();
+    fs::write(f.project.join("release"), "").unwrap();
+    assert_eq!(output.status.code(), Some(126), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(f.finish(&id).contains("stand-in ran"));
+    assert_eq!(state.take_seen(), ["vercel deploy"]);
+}

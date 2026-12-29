@@ -14,6 +14,8 @@ mod launch;
 mod pipe_tail;
 #[cfg(unix)]
 mod program_starts;
+#[cfg(all(unix, feature = "test-support"))]
+pub use program_starts::with_supervisor_for_test;
 #[cfg(unix)]
 mod saved_door_grants;
 #[cfg(unix)]

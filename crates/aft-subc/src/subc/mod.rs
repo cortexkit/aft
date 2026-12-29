@@ -98,6 +98,8 @@ pub(crate) mod card_words;
 mod codemode;
 mod codemode_owners;
 mod consent;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod program_door_cards;
 #[cfg(test)]
 pub(crate) fn build_manifest_for_test() -> subc_protocol::manifest::ModuleManifest {
     manifest::build_manifest_for_host(true)

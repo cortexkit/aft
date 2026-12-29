@@ -101,6 +101,27 @@ pub(super) fn collect<'a>(args: impl IntoIterator<Item = &'a str>, cwd: Option<&
     });
 }
 
+/// Apply the same option and path rules to argv the shell already produced.
+/// Quotes, dollar signs and wildcards in those arguments are literal bytes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn literal_argv_targets<'a>(
+    args: impl IntoIterator<Item = &'a str>,
+    cwd: &Path,
+) -> Vec<AccessGrant> {
+    let mut capture = Capture::default();
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+        } else if !arg.is_empty() && !(options && arg == "-") {
+            for value in argument_values(arg, options) {
+                capture.path(value, Some(cwd), false);
+            }
+        }
+    }
+    capture.candidates
+}
+
 pub(super) fn collect_command(
     head: Option<&str>,
     words: &[&str],

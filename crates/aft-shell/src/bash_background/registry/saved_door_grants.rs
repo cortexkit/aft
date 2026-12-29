@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+#[derive(Clone, Copy)]
 pub struct SavedDoorGrants<'a> {
     pub db: &'a DbMutex,
     pub revoke_gate: &'a Gate,

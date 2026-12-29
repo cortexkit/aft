@@ -73,6 +73,25 @@ pub struct CardFields {
         deserialize_with = "present_offer"
     )]
     pub always_programs: Option<AlwaysPrograms>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_command_note"
+    )]
+    pub command_note: Option<CommandNote>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandNote {
+    pub text: String,
+    pub words: Value,
+}
+
+fn present_command_note<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<CommandNote>, D::Error> {
+    CommandNote::deserialize(d).map(Some)
 }
 
 #[cfg(unix)]
@@ -99,11 +118,22 @@ pub struct CardRequest {
 
 impl CardFields {
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_for(false)
+    }
+
+    pub(in crate::subc) fn validate_for(&self, door: bool) -> Result<(), &'static str> {
         if self.call_key.trim().is_empty() {
             return Err("call_key must be nonblank");
         }
-        aft_engine::sandbox_spawn::sandbox_escape::validate_fields(&self.command, &self.reason)
-            .map_or(Ok(()), |refusal| Err(refusal.message))?;
+        use aft_engine::sandbox_spawn::sandbox_escape::{validate_door_fields, validate_fields};
+        let invalid = if door {
+            validate_door_fields(&self.command, &self.reason)
+        } else {
+            validate_fields(&self.command, &self.reason)
+        };
+        if let Some(refusal) = invalid {
+            return Err(refusal.message);
+        }
         // The folder and the shell are in the spelling Approvals accepts, not
         // merely in one that this system would open.
         let agreed = |path: &str| consent_path_text(Path::new(path)).as_deref() == Some(path);
@@ -134,6 +164,15 @@ impl CardFields {
         #[cfg(unix)]
         if self.partly_read == Some(true) && self.always_programs.is_some() {
             return Err("partly_read cannot be combined with always_programs");
+        }
+        if self.command_note.as_ref().is_some_and(|note| {
+            !door || self.partly_read.is_some()
+                || note.text.trim().is_empty() || note.text.chars().count() > 500
+                || note.text.chars().any(|ch| ch.is_control() || matches!(ch,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+                || cortexkit_causes::Text::from_json(&note.words).is_err()
+        }) {
+            return Err("command_note must be one readable line on a door card without partly_read");
         }
         Ok(())
     }
@@ -744,6 +783,7 @@ fn fields(call_key: &str, permission: &Permission) -> CardFields {
         partly_read: None,
         #[cfg(unix)]
         always_programs: None,
+        command_note: None,
     }
 }
 
@@ -931,7 +971,7 @@ pub(in crate::subc) async fn resume_live_escape(call: &HeldCall) -> Option<(Resp
     ))
 }
 
-fn answered_by_person(metadata: &serde_json::Map<String, Value>) -> bool {
+pub(in crate::subc) fn answered_by_person(metadata: &serde_json::Map<String, Value>) -> bool {
     match metadata.get("answered_by") {
         Some(answerer) => answerer.as_str() == Some("user"),
         // Ordinary cards can omit `answered_by`. For a local Desktop approval,
