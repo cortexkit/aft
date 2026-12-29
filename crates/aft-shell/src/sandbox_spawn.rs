@@ -110,7 +110,7 @@ use checkout_controls::checkout_control_denies;
 
 pub use checkout_controls::remote_control_denies;
 #[cfg(any(unix, windows))]
-mod credential_floor;
+pub(crate) mod credential_floor;
 #[cfg(unix)]
 use aft_db::login_files::operator_ssh_agent;
 #[cfg(all(test, unix))]

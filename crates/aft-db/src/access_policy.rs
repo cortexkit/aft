@@ -874,7 +874,7 @@ impl AccessPolicy {
             })
             .collect::<Vec<_>>();
         let mut resolved = crate::policy_path::PolicyPaths::default();
-        let logins = LoginFloor::load(home, &roots, &mut resolved);
+        let logins = LoginFloor::load(home, &roots, &mut resolved, &config.bash.env);
         let shell_write_floor = closed_to_escapes(home, |key| std::env::var_os(key))
             .map(|path| {
                 let path = resolved.resolve(&path);

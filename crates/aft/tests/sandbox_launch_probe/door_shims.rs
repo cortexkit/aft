@@ -15,6 +15,8 @@ const SESSION: &str = "native-program-door-shims";
 mod door_decision;
 #[path = "managed_gh.rs"]
 mod managed_gh;
+#[path = "program_closing.rs"]
+mod program_closing;
 #[path = "sudo_door.rs"]
 mod sudo_door;
 

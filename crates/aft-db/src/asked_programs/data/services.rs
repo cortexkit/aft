@@ -11,7 +11,9 @@ const fn endpoint(name: &'static str) -> Location {
 
 pub(super) const DOCKER: &[ServicePlace] = &[
     Socket(absolute("/var/run/docker.sock")),
+    Socket(home(".docker/run/docker.sock")),
     Directory(home(".docker/run")),
+    Socket(home(".docker/desktop/docker.sock")),
     Directory(home(".docker/desktop")),
     Socket(env_path("XDG_RUNTIME_DIR", "docker.sock")),
     Socket(endpoint("DOCKER_HOST")),
@@ -27,9 +29,11 @@ pub(super) const CONTAINERD: &[ServicePlace] = &[
 ];
 pub(super) const PODMAN: &[ServicePlace] = &[
     Socket(absolute("/run/podman/podman.sock")),
+    Socket(absolute("/var/run/podman/podman.sock")),
     Socket(env_path("XDG_RUNTIME_DIR", "podman/podman.sock")),
     Directory(env_path("XDG_RUNTIME_DIR", "podman")),
-    Directory(home(".local/share/containers/podman/machine/podman.sock")),
+    Socket(home(".local/share/containers/podman/machine/podman.sock")),
+    Directory(home(".local/share/containers/podman/machine")),
     Socket(endpoint("CONTAINER_HOST")),
 ];
 pub(super) const LIMA: &[ServicePlace] = &[
