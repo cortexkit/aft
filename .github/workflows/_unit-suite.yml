@@ -58,6 +58,10 @@ on:
         value: ${{ jobs.unit-windows-results.outputs.checks }}
 
 env:
+  # A fetch that stands still for a minute fails, and the checkout tries it again.
+  # GitHub's servers have let one hang until the job's time limit.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_INCREMENTAL: "0"
   AFT_CI_CACHE_READ_ONLY: ${{ !inputs.cache_write }}

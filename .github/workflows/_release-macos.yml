@@ -22,6 +22,10 @@ permissions:
 
 # The caller's workflow-level env is not inherited by a reusable workflow.
 env:
+  # A fetch that stands still for a minute fails, and the checkout tries it again.
+  # GitHub's servers have let one hang until the job's time limit.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   AFT_BUILD_GIT_SHA: ${{ github.sha }}
