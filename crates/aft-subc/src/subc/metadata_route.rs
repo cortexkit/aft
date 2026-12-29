@@ -239,6 +239,7 @@ mod tests {
             legacy_root: None,
             model_only: false,
             held_updates: false,
+            harness_display: None,
         }
     }
 

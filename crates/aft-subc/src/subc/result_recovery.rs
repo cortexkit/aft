@@ -129,7 +129,7 @@ pub(crate) fn project_held_ledger_result(
         );
     }
     Ok(crate::db::call_ledger::RecordedFrame {
-        ty: outgoing.header.ty,
+        ty: outgoing.frame.header.ty,
         body,
     })
 }
