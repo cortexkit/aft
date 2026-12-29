@@ -28,7 +28,8 @@ use super::checkout::{Checkout, CheckoutView, DataError};
 use super::old_index::OldIndex;
 use super::status::MeaningOff;
 use super::vectors::{Coverage, FillBudget, FillProgress, MeaningSnapshot, Producer, VectorPlane};
-use crate::config::SemanticBackendConfig;
+use crate::config::{SemanticBackend, SemanticBackendConfig};
+use crate::ort_install::managed::{late_onnx_runtime_for_backend, WAITING_FOR_RUNTIME};
 use crate::semantic_index::SemanticEmbeddingModel;
 
 /// Files whose vectors one fill job publishes together: a round of the
@@ -79,7 +80,7 @@ impl FillFailure {
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::Unreachable(reason) | Self::Failed(reason) => reason,
-            Self::WaitingForRuntime => "waiting for the ONNX Runtime download to finish",
+            Self::WaitingForRuntime => WAITING_FOR_RUNTIME,
             Self::DiskFull => crate::view_disk_full::MESSAGE,
             Self::Off(off) => off.reason(),
         }
@@ -739,15 +740,24 @@ impl Meaning {
 
     /// Tells `error` apart as today's semantic build does, and records an
     /// unreachable backend in its health, which aft_search and status read
-    /// for the root at `root`. `loading` is true for an error loading the
-    /// model, which is where a missing ONNX Runtime shows.
-    fn failure(&self, root: &Path, error: String, loading: bool) -> FillFailure {
-        if loading
-            && error.starts_with(crate::semantic_index::ONNX_RUNTIME_MISSING_PREFIX)
-            && matches!(
-                crate::semantic_index::late_onnx_runtime(&self.storage),
-                crate::semantic_index::LateOnnxRuntime::Downloading
-            )
+    /// for the root at `root`. Only a failure loading the configured model
+    /// can report missing ONNX Runtime and start a download.
+    fn failure(
+        &self,
+        root: &Path,
+        error: String,
+        loading: Option<&SemanticBackendConfig>,
+    ) -> FillFailure {
+        if error.starts_with(crate::semantic_index::ONNX_RUNTIME_MISSING_PREFIX)
+            && loading.is_some_and(|config| {
+                matches!(
+                    late_onnx_runtime_for_backend(
+                        &self.storage,
+                        config.backend == SemanticBackend::Fastembed
+                    ),
+                    crate::semantic_index::LateOnnxRuntime::Downloading
+                )
+            })
         {
             return FillFailure::WaitingForRuntime;
         }
@@ -811,7 +821,7 @@ impl Meaning {
             }
             #[cfg(any(test, feature = "test-support"))]
             if let Some(error) = model_failure_for_test(checkout.root()) {
-                return Round::Failed(self.failure(checkout.root(), error, true));
+                return Round::Failed(self.failure(checkout.root(), error, Some(config)));
             }
             #[cfg(any(test, feature = "test-support"))]
             if let Some(dimensions) = model_free_dimensions_for_test(checkout.root()) {
@@ -829,14 +839,16 @@ impl Meaning {
             hold_model_creation_for_exit_test();
             match SemanticEmbeddingModel::from_config(config) {
                 Ok(loaded) => *model = Some((config.clone(), loaded)),
-                Err(error) => return Round::Failed(self.failure(checkout.root(), error, true)),
+                Err(error) => {
+                    return Round::Failed(self.failure(checkout.root(), error, Some(config)))
+                }
             }
         }
         let (_, model) = model.as_mut().expect("loaded above");
         let plane = match self.plane_for(checkout, config, revision, || model.fingerprint(config)) {
             Ok(Some(plane)) => plane,
             Ok(None) => return Round::More,
-            Err(error) => return Round::Failed(self.failure(checkout.root(), error, false)),
+            Err(error) => return Round::Failed(self.failure(checkout.root(), error, None)),
         };
         let budget = FillBudget {
             max_batch: model.max_batch_size(),
@@ -855,7 +867,7 @@ impl Meaning {
         match filled {
             Err(error) => Round::from_write_error(error),
             Ok(report) => match report.error {
-                Some(error) => Round::Failed(self.failure(checkout.root(), error, false)),
+                Some(error) => Round::Failed(self.failure(checkout.root(), error, None)),
                 None if report.blocked_by_other_fill => Round::Waiting,
                 None if report.files_left > 0 => Round::More,
                 None => Round::Done,

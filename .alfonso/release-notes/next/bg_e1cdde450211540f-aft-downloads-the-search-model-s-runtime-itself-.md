@@ -1,0 +1,1 @@
+- If you use AFT’s own search model, the CortexKit service now downloads its ONNX Runtime automatically on supported systems.

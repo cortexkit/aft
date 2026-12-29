@@ -213,7 +213,7 @@ pub fn require_pinned_onnx_runtime() {
     PINNED_RUNTIME_REQUIRED.store(true, Ordering::SeqCst);
 }
 
-fn pinned_runtime_required() -> bool {
+pub(crate) fn pinned_runtime_required() -> bool {
     PINNED_RUNTIME_REQUIRED.load(Ordering::SeqCst)
 }
 
@@ -543,9 +543,16 @@ fn is_inside_any(path: &Path, roots: &[PathBuf]) -> bool {
 }
 
 /// Lowercase hex sha256 of a file's bytes, following symlinks.
-#[cfg(any(test, feature = "test-support"))]
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    sha256_reader(&mut File::open(path)?)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    sha256_reader(&mut file)
 }
 
 /// Lowercase hex sha256 of everything `reader` yields from its current
@@ -1075,6 +1082,11 @@ pub mod tests {
         rust_pins.sort_unstable();
         installer_pins.sort_unstable();
         assert_eq!(installer_pins, rust_pins);
+        let version = source
+            .split_once("const ORT_VERSION = \"")
+            .and_then(|(_, value)| value.split('"').next())
+            .expect("the TypeScript installer must define a pinned version");
+        assert_eq!(crate::ort_install::download_version(), version);
     }
 
     #[test]

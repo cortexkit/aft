@@ -1,0 +1,232 @@
+//! Background provisioning of the native runtime, shared with the bridge.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use reqwest::Url;
+
+use crate::data_layer::checkout::disk_retry::SharedCacheDiskRetry;
+use crate::ort_pin::PINNED_ORT_LIBRARIES;
+use crate::{slog_info, slog_warn};
+
+mod http;
+mod lock;
+pub(crate) mod managed;
+mod publish;
+mod zip_entry;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use lock::NAME as LOCK_NAME;
+
+const MAX_RETRIES: u32 = 6;
+static DRAINING: AtomicBool = AtomicBool::new(false);
+static WORKER: Mutex<Worker> = Mutex::new(Worker {
+    storage: None,
+    active: false,
+});
+
+struct Worker {
+    storage: Option<PathBuf>,
+    active: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Pin {
+    version: &'static str,
+    entry: &'static str,
+    sha256: &'static str,
+}
+
+impl Pin {
+    fn lib(self) -> &'static str {
+        self.entry.rsplit('/').next().unwrap()
+    }
+}
+
+pub(super) fn download_version() -> &'static str {
+    PINNED_ORT_LIBRARIES
+        .iter()
+        .filter(|pin| pin.asset.ends_with(".nupkg"))
+        .next_back()
+        .expect("at least one NuGet library must be pinned")
+        .version
+}
+
+fn platform_pin(os: &str, arch: &str) -> Option<Pin> {
+    let os = match os {
+        "macos" => "osx",
+        "linux" => "linux",
+        "windows" => "win",
+        _ => return None,
+    };
+    let arch = match arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        _ => return None,
+    };
+    let rid = format!("{os}-{arch}");
+    let version = download_version();
+    PINNED_ORT_LIBRARIES
+        .iter()
+        .find(|pin| {
+            pin.version == version
+                && pin.asset.ends_with(".nupkg")
+                && pin.library.split('/').nth(1) == Some(rid.as_str())
+        })
+        .map(|pin| Pin {
+            version,
+            entry: pin.library,
+            sha256: pin.sha256,
+        })
+}
+
+fn package_url(pin: Pin) -> Url {
+    Url::parse(&format!("https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/{v}/microsoft.ml.onnxruntime.{v}.nupkg", v = pin.version))
+        .expect("the pinned NuGet URL is valid")
+}
+
+pub(crate) fn eligible(
+    supervised: bool,
+    enabled_native_backend: bool,
+    spawn_override: bool,
+) -> bool {
+    supervised && enabled_native_backend && !spawn_override
+}
+
+/// Called only after automatic discovery found no usable runtime. Mark the
+/// install active before starting its thread so the caller reports waiting
+/// even before the cross-process lock becomes visible.
+pub(crate) fn ensure_background(storage: &Path) -> bool {
+    if draining() {
+        return false;
+    }
+    let mut worker = WORKER.lock();
+    if let Some(known) = &worker.storage {
+        return worker.active && known == storage;
+    }
+    let Some(pin) = platform_pin(std::env::consts::OS, std::env::consts::ARCH) else {
+        return false;
+    };
+    worker.storage = Some(storage.to_owned());
+    worker.active = true;
+    let storage = storage.to_owned();
+    if let Err(error) = std::thread::Builder::new()
+        .name("aft-ort-install".into())
+        .spawn(move || {
+            let _active = Active;
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(run(&storage, pin)),
+                Err(error) => log_failure(&error, 1),
+            }
+        })
+    {
+        worker.active = false;
+        log_failure(&error, 1);
+    }
+    worker.active
+}
+
+struct Active;
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        WORKER.lock().active = false;
+    }
+}
+
+pub(crate) fn cancel() {
+    DRAINING.store(true, Ordering::Release);
+}
+
+fn draining() -> bool {
+    DRAINING.load(Ordering::Acquire)
+}
+
+async fn run(storage: &Path, pin: Pin) {
+    let base = storage.join("onnxruntime");
+    let mut disk = SharedCacheDiskRetry::default();
+    for attempt in 0..=MAX_RETRIES {
+        if draining() {
+            return;
+        }
+        let before = crate::disk_full::volume_space(storage);
+        let usable = || managed::find_pinned_managed_onnx_runtime(storage).is_some();
+        let result = match http::client() {
+            Ok(client) => {
+                publish::install(&base, pin, &client, package_url(pin), usable, draining).await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(Some(bytes)) => {
+                slog_info!(
+                    "ONNX Runtime installed (version={}, downloaded_bytes={})",
+                    pin.version,
+                    bytes
+                );
+                return;
+            }
+            Ok(None) => return,
+            Err(_) if draining() => return,
+            Err(error) => {
+                log_failure(&error, attempt + 1);
+                if attempt == MAX_RETRIES {
+                    return;
+                }
+                if crate::disk_full::is_disk_full(&error) {
+                    disk.failed(before, crate::disk_full::volume_space(storage));
+                    while !disk.ready(crate::disk_full::volume_space(storage)) {
+                        if publish::interruptible_sleep(Duration::from_secs(1), &draining)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        let wait = Duration::from_secs((60 << attempt).min(3600));
+        if publish::interruptible_sleep(wait, &draining).await.is_err() {
+            return;
+        }
+    }
+}
+
+fn log_failure(error: &io::Error, attempt: u32) {
+    slog_warn!(
+        "ONNX Runtime install failed (attempt={}, error={})",
+        attempt,
+        error
+    );
+}
+
+fn check_cancel(cancelled: impl FnOnce() -> bool) -> io::Result<()> {
+    if cancelled() {
+        Err(io::Error::from(io::ErrorKind::Interrupted))
+    } else {
+        Ok(())
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn private_file(path: &Path, read: bool) -> io::Result<File> {
+    aft_base::private_storage::options()
+        .create_new(true)
+        .write(true)
+        .read(read)
+        .open(path)
+}
