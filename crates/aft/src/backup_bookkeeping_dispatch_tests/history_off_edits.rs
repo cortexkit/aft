@@ -211,10 +211,15 @@ fn history_off_mutations_leave_seeded_disk_and_db_history_untouched() {
         "hashed\n"
     );
     if root.join("lower.txt").exists() {
-        check(hashline(&ctx, "Lower.txt", "MV lower.txt"));
-        assert!(fs::read_dir(&root)
+        let moved = check(hashline(&ctx, "Lower.txt", "MV lower.txt"));
+        let names: Vec<_> = fs::read_dir(&root)
             .unwrap()
-            .any(|entry| entry.unwrap().file_name() == "lower.txt"));
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "lower.txt"),
+            "{names:?} after {moved:?}"
+        );
     }
     assert_eq!(
         fs::read_to_string(root.join("seed.txt")).unwrap(),
