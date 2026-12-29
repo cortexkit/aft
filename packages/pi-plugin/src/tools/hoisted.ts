@@ -489,7 +489,8 @@ const GrepParams = Type.Object({
       minimum: 0,
       maximum: 100000,
       default: 0,
-      description: "Rows of shown results to skip; follow the next offset the reply names.",
+      description:
+        "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
     }),
   ),
 });
@@ -807,7 +808,7 @@ export function registerHoistedTools(
         description: renderDescription(
           [
             "Write content to a file, creating it and parent directories automatically. ",
-            ...writeBackupParts(ctx.config.backup?.enabled !== false),
+            ...writeBackupParts(),
             " Auto-formats when the project has a formatter configured. Uses `path`.",
             needsTools("edit", [" For partial edits, use the `", toolName("edit"), "` tool."]),
             ` Write very large new files in parts: a single call can exceed the model's output limit and is then aborted with empty arguments.${githubWriteDescription}`,

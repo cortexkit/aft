@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use aft_base::config::SandboxMode;
+use aft_base::config::{SandboxConfig, SandboxMode, SandboxRoles};
 use aft_base::config_resolve::resolve_sandbox_for_all_harnesses;
 use aft_db::access_policy::{expand_home, GrantKind};
 
@@ -24,6 +24,18 @@ pub(crate) struct WriteBounds {
     pub trees: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub task_roots: Vec<PathBuf>,
+}
+
+/// The levels of main agents and workers under the service, the only place that
+/// can save a program. A main agent has a level there also when nobody wrote one
+/// down, and that one leaves most of the home folder writable.
+fn levels(sandbox: &SandboxConfig) -> [SandboxMode; 2] {
+    let head = if sandbox.profile_explicit.head {
+        sandbox.profile.head
+    } else {
+        SandboxRoles::SERVICE_HEAD_DEFAULT
+    };
+    [head, sandbox.profile.worker]
 }
 
 pub(crate) fn derive(project: ProjectInputs<'_>) -> io::Result<WriteBounds> {
@@ -51,19 +63,17 @@ fn derive_with_home(
     // in other projects write outside their checkout. Bound that authority
     // before applying this project's restrictions.
     let broad = user_resolutions.iter().any(|(_, sandbox)| {
-        [sandbox.profile.head, sandbox.profile.worker]
+        levels(sandbox)
             .into_iter()
             .any(|mode| matches!(mode, SandboxMode::Standard | SandboxMode::Credentials))
     });
     let managed_paths_protected = project.managed_path.is_some_and(|(_, _, backend)| {
         user_resolutions.iter().all(|(_, sandbox)| {
-            [sandbox.profile.head, sandbox.profile.worker]
-                .into_iter()
-                .all(|mode| match mode {
-                    SandboxMode::Off | SandboxMode::Strict => true,
-                    SandboxMode::Standard => matches!(backend, ManagedPathBackend::Seatbelt),
-                    SandboxMode::Credentials => false,
-                })
+            levels(sandbox).into_iter().all(|mode| match mode {
+                SandboxMode::Off | SandboxMode::Strict => true,
+                SandboxMode::Standard => matches!(backend, ManagedPathBackend::Seatbelt),
+                SandboxMode::Credentials => false,
+            })
         })
     });
     // Still validate the full configuration and account for project harnesses.

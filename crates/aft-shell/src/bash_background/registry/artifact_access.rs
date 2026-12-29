@@ -1,6 +1,7 @@
 //! Artifact ownership checks and reads for background tasks.
 
 use super::*;
+use crate::bash_background::capture_cut::{self, ArtifactPageSource, SampledArtifactPage};
 use crate::bash_background::persistence::ValidatedArtifact;
 
 pub(super) fn canonical_artifact_root(paths: &TaskPaths) -> PathBuf {
@@ -206,7 +207,11 @@ impl BgTaskRegistry {
         artifact: TaskArtifact,
         offset: u64,
     ) -> Result<ArtifactPage, String> {
-        self.read_artifact_page_mode(task_id, session_id, artifact, offset, false)
+        let mut page = self
+            .read_artifact_page_context(task_id, session_id, artifact, offset)?
+            .page;
+        page.limit_to_one_page();
+        Ok(page)
     }
 
     pub fn read_artifact_page_context(
@@ -215,18 +220,7 @@ impl BgTaskRegistry {
         session_id: &str,
         artifact: TaskArtifact,
         offset: u64,
-    ) -> Result<ArtifactPage, String> {
-        self.read_artifact_page_mode(task_id, session_id, artifact, offset, true)
-    }
-
-    fn read_artifact_page_mode(
-        &self,
-        task_id: &str,
-        session_id: &str,
-        artifact: TaskArtifact,
-        offset: u64,
-        context: bool,
-    ) -> Result<ArtifactPage, String> {
+    ) -> Result<SampledArtifactPage, String> {
         validate_task_id(task_id).map_err(|error| error.to_string())?;
         let paths = self
             .task_paths_for_session(task_id, session_id)
@@ -243,17 +237,8 @@ impl BgTaskRegistry {
                 std::thread::sleep(delay);
             }
         };
-        let page = if context {
-            super::super::capture_cut::read_page_context_with(
-                &paths,
-                artifact,
-                offset,
-                after_sample,
-            )
-        } else {
-            super::super::capture_cut::read_page_with(&paths, artifact, offset, after_sample)
-        };
-        page.map_err(|error| format!("artifact_refused: {error}"))
+        capture_cut::read_page_context_with(&paths, artifact, offset, after_sample)
+            .map_err(|error| format!("artifact_refused: {error}"))
     }
 
     pub fn read_artifact(
@@ -286,7 +271,7 @@ impl BgTaskRegistry {
         from: u64,
         bytes: &[u8],
     ) -> String {
-        self.masked_status_page_with_display(task_id, artifact, from, bytes, None, false)
+        self.masked_status_page_with_display(task_id, artifact, (from, bytes), None, false, None)
             .0
     }
 
@@ -296,10 +281,10 @@ impl BgTaskRegistry {
         &self,
         task_id: &str,
         artifact: TaskArtifact,
-        from: u64,
-        bytes: &[u8],
+        (from, bytes): (u64, &[u8]),
         scope: Option<(&str, Option<&TaskPaths>)>,
         capture_display: bool,
+        mut source: Option<&mut ArtifactPageSource>,
     ) -> (String, Option<String>, String) {
         const MASK_CHUNK_BYTES: usize = 4 * 1024;
         let mut text = String::new();
@@ -351,13 +336,13 @@ impl BgTaskRegistry {
                 Err(_) => {}
             }
         };
-        let render = |start, end| {
+        let mut render = |start, end| {
             self.masked_agent_page_range(
                 task_id,
                 artifact,
-                from + start as u64,
-                from + end as u64,
+                from + start as u64..from + end as u64,
                 scope,
+                source.as_deref_mut(),
             )
         };
         let mut start = 0;
@@ -425,9 +410,9 @@ impl BgTaskRegistry {
         &self,
         id: &str,
         artifact: TaskArtifact,
-        from: u64,
-        to: u64,
+        range: std::ops::Range<u64>,
         scope: Option<(&str, Option<&TaskPaths>)>,
+        source: Option<&mut ArtifactPageSource>,
     ) -> Result<(String, bool, bool), completion_preview::UnavailablePreview> {
         use super::completion_preview::{
             watch_preview_source_range, UnavailablePreview, TRUNCATED_PREVIEW_WITHHELD,
@@ -457,12 +442,18 @@ impl BgTaskRegistry {
             return Err(unavailable());
         }
         let values = super::agent_output::agent_secret_values(&metadata, live)?;
-        let (mut file, len, removed) = super::super::capture_cut::sample_with_cut(paths, artifact)
-            .map_err(|_| unavailable())?;
+        let mut opened;
+        let sampled = source.is_some();
+        let (file, len, removed) = if let Some(source) = source {
+            (&mut source.file, source.len, source.removed_prefix)
+        } else {
+            opened = capture_cut::sample_with_cut(paths, artifact).map_err(|_| unavailable())?;
+            (&mut opened.0, opened.1, opened.2)
+        };
         let len = usize::try_from(len).map_err(|_| unavailable())?;
         let (mut from, to) = (
-            usize::try_from(from).map_err(|_| unavailable())?,
-            usize::try_from(to).map_err(|_| unavailable())?,
+            usize::try_from(range.start).map_err(|_| unavailable())?,
+            usize::try_from(range.end).map_err(|_| unavailable())?,
         );
         if to > len || from > to {
             return Err(unavailable());
@@ -495,7 +486,11 @@ impl BgTaskRegistry {
             // whole one matches. A finished command may do so only in a JSON
             // value; a running one can still complete any of them.
             let text = String::from_utf8_lossy(&bytes);
-            let cut = if metadata.status.is_terminal() {
+            // The task can finish after sampling the page. A sampled end that
+            // grew meanwhile is not a terminal boundary for checking secrets.
+            let terminal_end = metadata.status.is_terminal()
+                && (!sampled || file.len().is_ok_and(|current| current == len as u64));
+            let cut = if terminal_end {
                 crate::log_redact::open_json_secret_value_start(&text, text.len())
                     .map(|_| super::pipe_tail::ready_end(&bytes, &values))
             } else {

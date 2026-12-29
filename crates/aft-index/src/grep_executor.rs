@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 pub(crate) const NO_FILES_IN_SCOPE_NOTE: &str =
     "(No files were found after default directory skips (.git, node_modules, target, etc.); nothing was searched.)";
 
+#[cfg(test)]
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 
@@ -1376,7 +1377,9 @@ fn execute_root_profiled(
     }
     let filters = &root.path_filters(filters, false);
 
-    if crate::data_layer::read_fence::active() {
+    if crate::data_layer::read_fence::active()
+        || aft_base::project_walk::WalkGuard::for_root(&root.search_root).is_active()
+    {
         let mut counts = ScopeFileCounts::default();
         let result = fallback_for_root(
             ctx,
@@ -1792,6 +1795,25 @@ impl WalkCoverage {
             _ => true,
         }
     }
+
+    #[cfg(windows)]
+    fn allows_mount_point(
+        &self,
+        path: &Path,
+        boundary: Option<&crate::walk_boundary::DeviceBoundary>,
+    ) -> bool {
+        match boundary.map(|boundary| boundary.skips_mount_point(path)) {
+            Some(Ok(true)) => {
+                self.foreign_mounts.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Some(Err(error)) => {
+                self.record_error(path, error);
+                false
+            }
+            _ => true,
+        }
+    }
 }
 
 /// The whole-project walker semantic search sweeps with. Confined calls never
@@ -1803,7 +1825,7 @@ pub fn fallback_project_walk_builder(
     search_root: &Path,
     coverage: WalkCoverage,
     filters: &PathFilters,
-) -> WalkBuilder {
+) -> aft_base::project_walk::GuardedWalkBuilder {
     target_walk_builder(
         search_root,
         coverage,
@@ -1815,9 +1837,19 @@ pub fn fallback_project_walk_builder(
     )
 }
 
+#[derive(Clone, Copy)]
 enum WalkPaths<'a> {
     Matches(&'a Path),
+    NamesFirst(&'a Path),
     Unpruned(&'a Path),
+}
+
+impl<'a> WalkPaths<'a> {
+    fn root(self) -> &'a Path {
+        match self {
+            Self::Matches(root) | Self::NamesFirst(root) | Self::Unpruned(root) => root,
+        }
+    }
 }
 
 /// The grep/glob directory walker for `search_root`, or `None` when a
@@ -1832,7 +1864,7 @@ fn fallback_target_walk_builder(
     ignore_ancestors: bool,
     paths: WalkPaths<'_>,
     filters: &PathFilters,
-) -> Option<WalkBuilder> {
+) -> Option<aft_base::project_walk::GuardedWalkBuilder> {
     if !crate::data_layer::read_fence::admits_walk_root(search_root) {
         return None;
     }
@@ -1852,7 +1884,7 @@ fn bounded_target_walk_entries<'a>(
     coverage: WalkCoverage,
     ignored_target: bool,
     ignore_ancestors: bool,
-    filter_root: &'a Path,
+    paths: WalkPaths<'a>,
     filters: &'a PathFilters,
     shallow_first: bool,
 ) -> Option<impl Iterator<Item = Option<Result<ignore::DirEntry, ignore::Error>>> + 'a> {
@@ -1866,7 +1898,7 @@ fn bounded_target_walk_entries<'a>(
             coverage.clone(),
             ignored_target,
             ignore_ancestors,
-            WalkPaths::Matches(filter_root),
+            paths,
             shallow.then_some(1),
             filters,
         )
@@ -1912,10 +1944,10 @@ fn target_walk_builder(
     paths: WalkPaths<'_>,
     max_depth: Option<usize>,
     filters: &PathFilters,
-) -> WalkBuilder {
+) -> aft_base::project_walk::GuardedWalkBuilder {
     #[cfg(test)]
     TARGET_WALK_BUILDERS.with(|count| count.set(count.get() + 1));
-    let mut builder = WalkBuilder::new(search_root);
+    let mut builder = aft_base::project_walk::GuardedWalkBuilder::new(search_root);
     let boundary = crate::walk_boundary::DeviceBoundary::for_root(search_root)
         .inspect_err(|error| coverage.record_error(search_root, error))
         .ok();
@@ -1925,10 +1957,14 @@ fn target_walk_builder(
     let confined = crate::data_layer::read_fence::ConfinedIgnoreRules::current(
         crate::data_layer::read_fence::SEARCH_IGNORE_FILES,
     );
+    let sidecars = aft_base::live_db_files::WalkSidecarRefresh::default();
     let ignore_root = ignore_ancestors.then(|| search_root.to_path_buf());
-    let (filter_root, directory_filter) = match paths {
-        WalkPaths::Matches(root) => (root, filters.fallback_walk_directory_filter(root)),
-        WalkPaths::Unpruned(root) => (root, None),
+    let filter_root = paths.root();
+    let directory_filter = match paths {
+        WalkPaths::Matches(root) | WalkPaths::NamesFirst(root) => {
+            filters.fallback_walk_directory_filter(root)
+        }
+        WalkPaths::Unpruned(_) => None,
     };
     let floor_disclosure =
         crate::data_layer::read_fence::capture().for_floor_filter_root(filter_root, filters);
@@ -1937,6 +1973,7 @@ fn target_walk_builder(
     // A disappearing child mount can make ReadDir::drop panic on ENXIO and abort
     // the daemon, so never open directories outside this walk root's filesystem.
     builder
+        .as_mut()
         .same_file_system(true)
         .hidden(false)
         .max_depth(max_depth);
@@ -1949,6 +1986,8 @@ fn target_walk_builder(
     let permission_root = search_root.to_path_buf();
     let filters = filters.clone();
     let active = crate::data_layer::read_fence::active();
+    let early_names =
+        (!active && matches!(paths, WalkPaths::NamesFirst(_))).then(|| filter_root.to_path_buf());
     let mut bounded_ignores = (!active)
         .then(|| crate::project_walk::BoundedIgnoreRules::for_root(search_root))
         .flatten();
@@ -1958,15 +1997,15 @@ fn target_walk_builder(
         }
     }
     crate::data_layer::ignore_rules::apply_project_ignore_rules(
-        &mut builder,
+        builder.as_mut(),
         search_root,
         if active {
             crate::project_walk::IgnoreFileAccess::Fenced
         } else {
             crate::project_walk::IgnoreFileAccess::Allowed
         },
-    )
-    .filter_entry(move |entry| {
+    );
+    builder.filter_entry(move |entry| {
         let file_type = entry.file_type();
         let is_dir = file_type.as_ref().is_some_and(std::fs::FileType::is_dir);
         if !filters.admits_walk_entry(entry.path(), is_dir)
@@ -1981,7 +2020,24 @@ fn target_walk_builder(
         if !crate::bounded_io::walk_path(entry.path()) {
             return false;
         }
-        if crate::project_content::is_excluded_with_file_type(entry.path(), file_type.as_ref()) {
+        if entry.depth() > 0
+            && file_type.as_ref().is_some_and(std::fs::FileType::is_file)
+            && early_names
+                .as_ref()
+                .is_some_and(|root| !filters.matches_include_name(root, entry.path()))
+        {
+            // Return the entry for the visit cap and progress accounting. The
+            // loop rejects its name before it can become a result.
+            return true;
+        }
+        let sidecars = confined
+            .as_ref()
+            .map_or(&sidecars, |rules| rules.sidecar_refresh());
+        if crate::project_content::is_excluded_walk_entry(
+            entry.path(),
+            file_type.as_ref(),
+            sidecars,
+        ) {
             floor_disclosure.record_source_exclusion(entry.path());
             return false;
         }
@@ -2031,6 +2087,17 @@ fn target_walk_builder(
         {
             return false;
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            if entry.depth() > 0
+                && max_depth.is_none_or(|depth| entry.depth() < depth)
+                && file_type.as_ref().is_some_and(|kind| kind.is_symlink_dir())
+                && !coverage.allows_mount_point(entry.path(), boundary.as_ref())
+            {
+                return false;
+            }
+        }
         // A directory at the depth limit is only named, never opened.
         // Probing its contents would turn a shallow ignore comparison
         // into extra reads below the searched folder.
@@ -2047,12 +2114,16 @@ fn target_walk_builder(
         // without stopping at a nested repository's boundary, even inside a
         // Git work tree. The crate never filters depth zero, but still applies
         // its own precedence and pruning to every descendant.
-        builder.require_git(false);
+        builder.as_mut().require_git(false);
     }
     if ignore_ancestors {
         // Naming an ignored folder overrides rules above it, not ignore files
         // inside it or the walker's built-in content and directory exclusions.
-        builder.parents(false).git_global(false).git_exclude(false);
+        builder
+            .as_mut()
+            .parents(false)
+            .git_global(false)
+            .git_exclude(false);
     }
     builder
 }
@@ -2323,6 +2394,7 @@ fn ignored_entries_in_folder(
         return None;
     }
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(search_root);
+    let guard = aft_base::project_walk::WalkGuard::for_root(search_root);
     let mut result = IgnoredScopeEntries::default();
     for (visited, entry) in compared_directory_entries(search_root, &accepted)
         .ok()?
@@ -2336,7 +2408,7 @@ fn ignored_entries_in_folder(
             break;
         }
         let (entry, admitted) = entry.ok()?;
-        if admitted {
+        if admitted || guard.prunes(&entry.path()) {
             continue;
         }
         let kind = entry.file_type().ok()?;
@@ -2540,7 +2612,7 @@ pub fn bounded_fallback_walk_files(
     tool: &'static str,
 ) -> FallbackWalkOutcome {
     bounded_fallback_walk_files_with_limits_target(
-        filter_root,
+        WalkPaths::Matches(filter_root),
         search_root,
         filters,
         fallback_walk_limit(),
@@ -2562,7 +2634,7 @@ pub fn bounded_fallback_walk_files_for_target(
     tool: &'static str,
 ) -> FallbackWalkOutcome {
     bounded_fallback_walk_files_with_limits_target(
-        filter_root,
+        WalkPaths::Matches(filter_root),
         search_root,
         filters,
         fallback_walk_limit(),
@@ -2580,19 +2652,48 @@ pub fn bounded_glob_walk_in_named_ignored_folder(
     filter_root: &Path,
     search_root: &Path,
     filters: &PathFilters,
+    ordinary_scope_is_ignored: Option<bool>,
 ) -> FallbackWalkOutcome {
-    bounded_fallback_walk_files_with_limits_target(
-        filter_root,
+    let budget = fallback_walk_budget();
+    let started = Instant::now();
+    let mut outcome = bounded_fallback_walk_files_with_limits_target(
+        WalkPaths::Matches(filter_root),
         search_root,
         filters,
         fallback_walk_limit(),
-        fallback_walk_budget(),
+        budget,
         true,
         true,
         true,
         "named_ignored",
         "glob",
-    )
+    );
+    if let Some(ignored_target) = ordinary_scope_is_ignored {
+        // The extra scope uses the usual ignore rules and the time left over
+        // from the named walk, not a second full walk budget.
+        if !outcome.walk_time_limit_reached {
+            let ordinary = bounded_fallback_walk_files_with_limits_target(
+                WalkPaths::Matches(filter_root),
+                filter_root,
+                filters,
+                fallback_walk_limit(),
+                budget.saturating_sub(started.elapsed()),
+                ignored_target,
+                false,
+                true,
+                "target",
+                "glob",
+            );
+            outcome.files.extend(ordinary.files);
+            outcome.error = outcome.error.or(ordinary.error);
+            outcome.walk_truncated |= ordinary.walk_truncated;
+            outcome.walk_time_limit_reached |= ordinary.walk_time_limit_reached;
+            outcome.walk_entry_limit_reached |= ordinary.walk_entry_limit_reached;
+            outcome.entries_visited += ordinary.entries_visited;
+            outcome.skipped_foreign_mounts += ordinary.skipped_foreign_mounts;
+        }
+    }
+    outcome
 }
 
 /// Every file of `root` that the filters admit, source files before all
@@ -2674,7 +2775,7 @@ pub fn bounded_fallback_walk_files_with_limits(
     budget: Duration,
 ) -> FallbackWalkOutcome {
     bounded_fallback_walk_files_with_limits_target(
-        filter_root,
+        WalkPaths::Matches(filter_root),
         search_root,
         filters,
         max_files,
@@ -2690,7 +2791,7 @@ pub fn bounded_fallback_walk_files_with_limits(
 }
 
 fn bounded_fallback_walk_files_with_limits_target(
-    filter_root: &Path,
+    paths: WalkPaths<'_>,
     search_root: &Path,
     filters: &PathFilters,
     max_files: usize,
@@ -2702,7 +2803,8 @@ fn bounded_fallback_walk_files_with_limits_target(
     tool: &'static str,
 ) -> FallbackWalkOutcome {
     let started = Instant::now();
-    let filter_root = filter_root.to_path_buf();
+    let filter_root = paths.root().to_path_buf();
+    let early_names = matches!(paths, WalkPaths::NamesFirst(_));
     let filters = filters.clone();
     let entry_delay = fallback_walk_entry_delay();
     #[cfg(test)]
@@ -2730,7 +2832,11 @@ fn bounded_fallback_walk_files_with_limits_target(
         },
         move |search_root, progress| {
             walk_files_unbounded(
-                &filter_root,
+                if early_names {
+                    WalkPaths::NamesFirst(&filter_root)
+                } else {
+                    WalkPaths::Matches(&filter_root)
+                },
                 &search_root,
                 &filters,
                 max_files,
@@ -2776,7 +2882,7 @@ fn log_walk_outcome(
 }
 
 fn walk_files_unbounded(
-    filter_root: &Path,
+    paths: WalkPaths<'_>,
     search_root: &Path,
     filters: &PathFilters,
     max_files: usize,
@@ -2796,7 +2902,7 @@ fn walk_files_unbounded(
         coverage.clone(),
         ignored_target,
         ignore_ancestors,
-        filter_root,
+        paths,
         filters,
         shallow_first,
     ) else {
@@ -2810,6 +2916,7 @@ fn walk_files_unbounded(
             entries_visited: 0,
         });
     };
+    let filter_root = paths.root();
     let filter_root = if filter_root == search_root && search_root.is_file() {
         search_root.parent().unwrap_or(search_root)
     } else {
@@ -2864,7 +2971,10 @@ fn walk_files_unbounded(
             continue;
         }
         let path = entry.into_path();
-        if filters.matches(filter_root, &path) {
+        if (!matches!(paths, WalkPaths::NamesFirst(_))
+            || filters.matches_include_name(filter_root, &path))
+            && filters.matches(filter_root, &path)
+        {
             if files.len() >= max_files {
                 walk_truncated = true;
                 break;
@@ -3014,7 +3124,7 @@ fn walk_each_file_unbounded<F: FnMut(&PathBuf)>(
         coverage.clone(),
         ignored_target,
         false,
-        filter_root,
+        WalkPaths::Matches(filter_root),
         filters,
         shallow_first,
     ) else {
@@ -3591,7 +3701,7 @@ fn fallback_search_file(
         }
     };
     crate::large_read::record_whole(crate::large_read::Site::GrepFallback, bytes.len());
-    if crate::search_index::is_binary_bytes(&bytes) {
+    if crate::zero_gaps::binary(&bytes) {
         return Vec::new();
     }
     let content = bytes;
@@ -3630,10 +3740,20 @@ fn fallback_search_file(
     };
     match pattern {
         CompiledPattern::Literal(literal) => {
-            literal.for_each_line_match(&content, stop, visit);
+            literal.for_each_text_match(
+                &content,
+                crate::zero_gaps::match_gap_min(&content),
+                stop,
+                visit,
+            );
         }
         CompiledPattern::Regex { compiled, .. } => {
-            compiled.for_each_line_match(&content, stop, visit);
+            compiled.for_each_text_match(
+                &content,
+                crate::zero_gaps::match_gap_min(&content),
+                stop,
+                visit,
+            );
         }
     }
     if let Some(kinds) = held_kinds.filter(|_| state.matched_this_file) {
@@ -3824,8 +3944,7 @@ fn fallback_search_file_streamed(
     };
     let size = large.reader.size_at_open();
     let mut read = 0u64;
-    let mut utf8 = crate::large_read::Utf8Check::default();
-    let mut valid_utf8 = true;
+    let mut gaps = crate::zero_gaps::Check::new(&large.head);
     let mut held: Vec<HeldMatch> = Vec::new();
     let mut same_line = 0usize;
     let mut reported_line_end = 0usize;
@@ -3839,8 +3958,9 @@ fn fallback_search_file_streamed(
         true,
         |bytes| {
             read += bytes.len() as u64;
-            if valid_utf8 {
-                valid_utf8 = utf8.feed(bytes, |_| {});
+            gaps.push(bytes, |_| {});
+            if gaps.binary(false) {
+                return Some(crate::large_read::ScanEnd::Stopped);
             }
             if deadline.passed() {
                 return Some(crate::large_read::ScanEnd::Interrupted(
@@ -3886,8 +4006,7 @@ fn fallback_search_file_streamed(
             validate_rest(
                 &mut large.reader,
                 remaining,
-                &mut utf8,
-                &mut valid_utf8,
+                &mut gaps,
                 deadline.read_at,
                 job_cancellation,
                 &mut read,
@@ -3925,7 +4044,10 @@ fn fallback_search_file_streamed(
             return Vec::new();
         }
     }
-    let valid_utf8 = valid_utf8 && utf8.finish();
+    if gaps.binary(true) {
+        return Vec::new();
+    }
+    let valid_utf8 = gaps.valid_utf8(true);
     // Counted where a whole read counts it: after the read, before the scan.
     files_searched.fetch_add(1, Ordering::Relaxed);
 
@@ -3983,21 +4105,20 @@ fn fallback_search_file_streamed(
 }
 
 /// Read the rest of a streamed file, `remaining` bytes up to its size at
-/// open, only to finish its UTF-8 check; stops as soon as the bytes are
-/// known invalid. `Some` when the deadline or cancellation stopped it. Adds
+/// open, to validate the text and all zero runs before publishing rows.
+/// Stops early for a known binary. `Some` when interrupted. Adds
 /// the bytes it reads to `read`.
-fn validate_rest(
+pub(crate) fn validate_rest(
     reader: &mut crate::bounded_io::Reader,
     remaining: u64,
-    utf8: &mut crate::large_read::Utf8Check,
-    valid_utf8: &mut bool,
+    gaps: &mut crate::zero_gaps::Check,
     deadline: Option<Instant>,
     job_cancellation: Option<&crate::executor::JobCancellation>,
     read: &mut u64,
 ) -> std::io::Result<Option<crate::large_read::Interrupted>> {
     let mut steps = crate::large_read::Steps::new(reader, remaining);
     let mut step = Vec::new();
-    while *valid_utf8 {
+    while !gaps.binary(false) {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(Some(crate::large_read::Interrupted::Deadline));
         }
@@ -4010,7 +4131,7 @@ fn validate_rest(
         if count == 0 {
             break;
         }
-        *valid_utf8 = utf8.feed(&step, |_| {});
+        gaps.push(&step, |_| {});
     }
     Ok(None)
 }
@@ -4103,8 +4224,25 @@ pub fn ripgrep_glob(
     pattern: &str,
     max_results: usize,
 ) -> Option<FallbackWalkOutcome> {
-    let (_, filters) = glob_path_filters(pattern).ok()?;
-    let mut outcome = bounded_fallback_walk_files(search_root, search_root, &filters, "glob");
+    let (includes, filters) = glob_path_filters(pattern).ok()?;
+    let names_first = !crate::data_layer::read_fence::active()
+        && includes.iter().any(|include| !include.is_empty());
+    let mut outcome = bounded_fallback_walk_files_with_limits_target(
+        if names_first {
+            WalkPaths::NamesFirst(search_root)
+        } else {
+            WalkPaths::Matches(search_root)
+        },
+        search_root,
+        &filters,
+        fallback_walk_limit(),
+        fallback_walk_budget(),
+        false,
+        false,
+        true,
+        "index_unavailable",
+        "glob",
+    );
     outcome.files.truncate(max_results);
     Some(outcome)
 }
@@ -4183,7 +4321,7 @@ mod tests {
         let filters = PathFilters::default();
         let (_, lines) = crate::logging::capture_log_lines(|| {
             bounded_fallback_walk_files(dir.path(), dir.path(), &filters, "grep");
-            bounded_glob_walk_in_named_ignored_folder(dir.path(), dir.path(), &filters);
+            bounded_glob_walk_in_named_ignored_folder(dir.path(), dir.path(), &filters, None);
         });
         let lines: Vec<_> = lines
             .iter()
@@ -5082,6 +5220,28 @@ mod tests {
         assert!(result.matches.iter().all(|row| direct.contains(&row.file)));
     }
 
+    #[test]
+    fn outside_glob_counts_nonmatching_names_and_still_admits_matching_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("source");
+        std::fs::create_dir(&source).unwrap();
+        let wanted = source.join("wanted.rs");
+        std::fs::write(&wanted, "source").unwrap();
+        std::fs::write(source.join(".DS_Store"), "not project content").unwrap();
+        for i in 0..24 {
+            std::fs::write(source.join(format!("other-{i}.rs")), "source").unwrap();
+        }
+        let target = root.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("wanted.rs"), "not project content").unwrap();
+
+        let outcome = ripgrep_glob(&root, "**/wanted.rs,**/.DS_Store", 100).unwrap();
+        assert_eq!(outcome.files, [wanted]);
+        assert_eq!(outcome.entries_visited, 27); // Root, source directory and 25 source names.
+        assert!(!outcome.walk_truncated && outcome.error.is_none());
+    }
+
     #[cfg(unix)]
     #[test]
     fn shallow_first_fallback_walk_preserves_complete_results_and_order() {
@@ -5825,6 +5985,59 @@ mod streamed_fallback_tests {
 
     const STEPS: [usize; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 13, 300];
 
+    #[test]
+    fn legacy_nul_compatibility_streamed() {
+        legacy_nul_streamed(false);
+    }
+
+    #[test]
+    fn legacy_nul_compatibility_streamed_with_a_later_gap() {
+        legacy_nul_streamed(true);
+    }
+
+    fn legacy_nul_streamed(with_gap: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("output.log");
+        let mut bytes = vec![b'x'; 1_995];
+        bytes.extend_from_slice(b"\nleft\0right\n");
+        if with_gap {
+            bytes.extend_from_slice(b"lost");
+            bytes.extend([0; 1_500]);
+            bytes.extend_from_slice(b"resume\n");
+        }
+        std::fs::write(&path, bytes).unwrap();
+        for needle in ["left.right", "left\0right"] {
+            let crate::pattern_compile::CompileResult::Ok(pattern) =
+                crate::pattern_compile::compile(needle, Default::default())
+            else {
+                panic!("pattern compiles");
+            };
+            assert!(fallback_line_matcher(&pattern).is_some());
+            let (rows, counts, _) =
+                crate::large_read::with_test_steps(4, 0, || scan(&path, &pattern, 100));
+            assert_eq!(counts, [1, 1, 1]);
+            assert_eq!((rows[0].line, rows[0].column), (2, 1));
+            assert_eq!(rows[0].line_text, "left\0right");
+            assert_eq!(rows[0].match_text, "left\0right");
+        }
+        if with_gap {
+            for (needle, count) in [("resume", 1), ("lost.*resume", 0)] {
+                let crate::pattern_compile::CompileResult::Ok(pattern) =
+                    crate::pattern_compile::compile(needle, Default::default())
+                else {
+                    panic!("pattern compiles");
+                };
+                let (rows, counts, _) =
+                    crate::large_read::with_test_steps(4, 0, || scan(&path, &pattern, 100));
+                assert_eq!(counts, [count, 1, count]);
+                if count == 1 {
+                    assert_eq!((rows[0].line, rows[0].column), (3, 1_505));
+                    assert_eq!(rows[0].line_text, "lost[1,500 zero bytes]resume");
+                }
+            }
+        }
+    }
+
     fn patterns() -> Vec<CompiledPattern> {
         let mut patterns = Vec::new();
         for (pattern, literal, case_insensitive) in [
@@ -5975,6 +6188,14 @@ mod streamed_fallback_tests {
         files.push([valid.as_slice(), &[0xFF]].concat());
         files.push([&[0xFF], valid.as_slice()].concat());
         files.push(valid);
+        // The first gap spans the header sniff and the second splits a line.
+        // A short zero run in the tail invalidates even matches before it.
+        let mut gapped = [vec![0; 1_503], b"foo one\nfoo ".to_vec()].concat();
+        gapped.extend([0; 16]);
+        gapped.extend_from_slice(b"two\nfoo three\n");
+        files.push(gapped.clone());
+        gapped.extend_from_slice(b"short\0run\n");
+        files.push(gapped);
         for (index, bytes) in files.into_iter().enumerate() {
             let path = directory.path().join(format!("file{index}.txt"));
             std::fs::write(&path, &bytes).unwrap();

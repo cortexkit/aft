@@ -1,6 +1,6 @@
 {
-  "generation": "d713c3ba6d5eb2d0b7c607ad75f0888c14796c6cbe51f1cf53f08a7792c97823",
-  "catalog_digest": "d713c3ba6d5eb2d0b7c607ad75f0888c14796c6cbe51f1cf53f08a7792c97823",
+  "generation": "190f1c208abe94d7270ebf8c444a507af121d06c4c9a08a68fd5f4124e88a9cb",
+  "catalog_digest": "190f1c208abe94d7270ebf8c444a507af121d06c4c9a08a68fd5f4124e88a9cb",
   "tools": [
     {
       "read_only": true,
@@ -93,7 +93,7 @@
             "type": "string"
           },
           "offset": {
-            "description": "Rows of shown results to skip; follow the next offset the reply names.",
+            "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
             "type": "integer",
             "minimum": 0,
             "maximum": 100000

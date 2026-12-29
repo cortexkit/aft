@@ -18,9 +18,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aft_base::project_walk::GuardedWalkBuilder;
 use aft_db::path_filters::to_glob_path;
 pub use aft_db::path_filters::{build_path_filters, NamedPath, PathFilters};
-use ignore::WalkBuilder;
 use rayon::prelude::*;
 use regex_syntax::hir::{Hir, HirKind};
 
@@ -2402,10 +2402,20 @@ impl SearchMatcher {
         let visit = |start, end| !matches!(visit(lines, start, end), MatchVisit::Stop);
         match self {
             SearchMatcher::Literal(literal) => {
-                literal.for_each_line_match(content, stop, visit);
+                literal.for_each_text_match(
+                    content,
+                    crate::zero_gaps::match_gap_min(content),
+                    stop,
+                    visit,
+                );
             }
             SearchMatcher::Regex(regex) => {
-                regex.for_each_line_match(content, stop, visit);
+                regex.for_each_text_match(
+                    content,
+                    crate::zero_gaps::match_gap_min(content),
+                    stop,
+                    visit,
+                );
             }
         }
     }
@@ -2516,13 +2526,9 @@ fn search_candidate_file(
     };
     crate::large_read::record_whole(crate::large_read::Site::GrepIndexed, content.len());
     bytes_verified.fetch_add(content.len(), Ordering::Relaxed);
-    // Defense in depth: even though indexing tries to filter binaries via
-    // The index classifies bytes at ingestion; we double-check at
-    // query time. content_inspector is fast (~bytes-per-cycle on a small
-    // preview) and this guarantees we never surface matches inside binary
-    // files even if the indexer somehow let one through (e.g. file changed
-    // between indexing and query).
-    if is_binary_bytes(&content) {
+    // Unindexed files are candidates too. Verify their bytes with the same
+    // gap rule as the walk, regardless of how the index classified them.
+    if crate::zero_gaps::binary(&content) {
         return Vec::new();
     }
     files_searched.fetch_add(1, Ordering::Relaxed);
@@ -2576,6 +2582,7 @@ struct CandidateScan {
     // one per occurrence.
     reported_line_end: usize,
     matched_this_file: bool,
+    counted: usize,
 }
 
 impl CandidateScan {
@@ -2586,6 +2593,7 @@ impl CandidateScan {
             matches: Vec::new(),
             reported_line_end: 0,
             matched_this_file: false,
+            counted: 0,
         }
     }
 
@@ -2623,6 +2631,7 @@ impl CandidateScan {
         self.reported_line_end = next_line_start;
 
         self.matched_this_file = true;
+        self.counted += 1;
         let match_number = total_matches.fetch_add(1, Ordering::Relaxed) + 1;
         if match_number > max_results {
             truncated.store(true, Ordering::Relaxed);
@@ -2695,6 +2704,7 @@ fn search_candidate_file_streamed(
     let size = large.reader.size_at_open();
     let mut state = CandidateScan::new(file, kept_text);
     let mut read = 0u64;
+    let mut gaps = crate::zero_gaps::Check::new(&large.head);
     let scan = crate::large_read::scan_lines(
         crate::large_read::Site::GrepIndexed,
         &file.path,
@@ -2705,6 +2715,10 @@ fn search_candidate_file_streamed(
         false,
         |bytes| {
             read += bytes.len() as u64;
+            gaps.push(bytes, |_| {});
+            if gaps.binary(false) {
+                return Some(crate::large_read::ScanEnd::Stopped);
+            }
             if let Some(interrupted) = cancelled(job_cancellation) {
                 return Some(crate::large_read::ScanEnd::Interrupted(interrupted));
             }
@@ -2741,9 +2755,30 @@ fn search_candidate_file_streamed(
             )
         },
     );
+    let scan = match scan {
+        Ok(crate::large_read::ScanEnd::Stopped) => crate::grep_executor::validate_rest(
+            &mut large.reader,
+            size.saturating_sub(read),
+            &mut gaps,
+            deadline.read_at,
+            job_cancellation,
+            &mut read,
+        )
+        .map(|end| {
+            end.map_or(
+                crate::large_read::ScanEnd::Stopped,
+                crate::large_read::ScanEnd::Interrupted,
+            )
+        }),
+        other => other,
+    };
     crate::large_read::record(crate::large_read::Site::GrepIndexed, size, read);
     let failure = match scan {
         Ok(end @ (crate::large_read::ScanEnd::Finished | crate::large_read::ScanEnd::Stopped)) => {
+            if gaps.binary(true) {
+                total_matches.fetch_sub(state.counted, Ordering::Relaxed);
+                return Ok(Vec::new());
+            }
             if end == crate::large_read::ScanEnd::Finished && deadline.passed() {
                 engine_capped.store(true, Ordering::Relaxed);
             }
@@ -2761,14 +2796,15 @@ fn search_candidate_file_streamed(
         Err(error) if crate::large_read::is_ceiling_error(&error) => {
             // Earlier complete lines participated, but the unread tail is not
             // byte-verified and is disclosed separately as a coverage gap.
-            files_searched.fetch_add(1, Ordering::Relaxed);
-            return Ok(state.finish(files_with_matches));
+            if gaps.legacy_text() || !gaps.saw_gaps() {
+                files_searched.fetch_add(1, Ordering::Relaxed);
+                return Ok(state.finish(files_with_matches));
+            }
+            None
         }
         Err(error) => Some(error),
     };
-    // Every match counted for this file was recorded: a count past the cap
-    // stops the scan, which then ends as `Stopped`.
-    total_matches.fetch_sub(state.matches.len(), Ordering::Relaxed);
+    total_matches.fetch_sub(state.counted, Ordering::Relaxed);
     match failure {
         Some(error) => Err(error),
         None => Ok(Vec::new()),
@@ -3582,7 +3618,7 @@ fn walk_project_files_from_inner(
 }
 
 #[doc(hidden)]
-pub fn project_walk_builder(search_root: &Path) -> WalkBuilder {
+pub fn project_walk_builder(search_root: &Path) -> GuardedWalkBuilder {
     project_walk_builder_with_admission(
         search_root,
         crate::project_content::is_excluded_with_file_type,
@@ -3592,7 +3628,7 @@ pub fn project_walk_builder(search_root: &Path) -> WalkBuilder {
 fn project_walk_builder_with_admission(
     search_root: &Path,
     excludes: fn(&Path, Option<&std::fs::FileType>) -> bool,
-) -> WalkBuilder {
+) -> GuardedWalkBuilder {
     crate::io_accounting::WORK
         .full_walks
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3610,11 +3646,11 @@ fn project_walk_builder_pruned(
     search_root: &Path,
     excludes: fn(&Path, Option<&std::fs::FileType>) -> bool,
     descend: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
-) -> WalkBuilder {
-    let mut builder = WalkBuilder::new(search_root);
+) -> GuardedWalkBuilder {
+    let mut builder = GuardedWalkBuilder::new(search_root);
     // A disappearing child mount can make ReadDir::drop panic on ENXIO and abort
     // the daemon, so never open directories outside this walk root's filesystem.
-    builder.same_file_system(true).hidden(false);
+    builder.as_mut().same_file_system(true).hidden(false);
     // Nested linked worktrees of this repository index again under their own
     // roots; prune them here so every walk sharing this builder skips them.
     // The named root itself is always admitted (depth 0), so an explicitly
@@ -3816,7 +3852,7 @@ fn open_grep_file_after_open(
     after_open();
     let sniff_bytes = reader.size_at_open().min(1024) as usize;
     let prefix = reader.chunk(Vec::new(), sniff_bytes)?;
-    if is_binary_bytes(&prefix) {
+    if crate::zero_gaps::binary_prefix(&prefix, prefix.len() as u64 == reader.size_at_open()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             BinaryGrepInput,
@@ -4549,9 +4585,7 @@ pub fn resolve_search_scope(project_root: &Path, path: Option<&str>) -> SearchSc
 }
 
 #[doc(hidden)]
-pub fn is_binary_bytes(content: &[u8]) -> bool {
-    content_inspector::inspect(content).is_binary()
-}
+pub use crate::zero_gaps::is_binary_bytes;
 
 /// `storage_dir` is the root for rebuildable cache artifacts (see
 /// [`aft_base::storage_path::cache_artifact_root`]), not AFT's storage root
@@ -4647,11 +4681,11 @@ fn collect_ignore_rule_files(
     files: &mut Vec<PathBuf>,
     keep_going: &dyn Fn() -> bool,
 ) -> bool {
-    let mut builder = WalkBuilder::new(root);
+    let mut builder = GuardedWalkBuilder::new(root);
     // Nested ignore discovery is a background recursive walk. Staying on one
     // filesystem keeps a mount that disappears mid-walk from aborting the
     // daemon when its directory listing is dropped.
-    builder.same_file_system(true).hidden(false);
+    builder.as_mut().same_file_system(true).hidden(false);
     // Same rules as the project walk, so rule files inside ignored trees
     // (which cannot change what is indexed) are not discovered.
     aft_base::project_walk::apply_project_ignore_rules(
@@ -4712,8 +4746,8 @@ fn collect_ignore_rule_files(
 #[cfg(test)]
 pub(crate) fn count_ignore_rule_discovery_dirs(root: &Path) -> usize {
     let mut dirs = 0usize;
-    let mut builder = WalkBuilder::new(root);
-    builder.same_file_system(true).hidden(false);
+    let mut builder = GuardedWalkBuilder::new(root);
+    builder.as_mut().same_file_system(true).hidden(false);
     aft_base::project_walk::apply_project_ignore_rules(
         &mut builder,
         root,
@@ -5137,36 +5171,9 @@ pub(crate) fn line_details_bytes_with_cr_policy(
     (line_index as u32 + 1, column, line_text, next_line_start)
 }
 
-/// The text grep keeps for a matching line. A line of at most
-/// `GREP_MAX_LINE_CHARS` characters is kept whole. A longer line is kept as
-/// a bounded prefix and the truncation marker, without decoding and copying
-/// a whole multi-megabyte minified line.
-pub(crate) fn bounded_grep_line_text(line: &str) -> String {
-    match line.char_indices().nth(GREP_MAX_LINE_CHARS) {
-        None => line.to_string(),
-        Some((cut, _)) => {
-            let end = aft_base::text_boundary::preserve_token_boundaries(
-                line.as_bytes(),
-                0..cut,
-                GREP_MAX_LINE_CHARS,
-            )
-            .end;
-            format!("{}{}", &line[..end], GREP_LINE_TRUNCATED_MARKER)
-        }
-    }
-}
-
-/// [`bounded_grep_line_text`] for raw line bytes, decoded lossily as the
-/// whole line would be. Only a prefix of the line is decoded: a UTF-8
-/// character is at most 4 bytes and an invalid byte decodes to one
-/// replacement character. Leave enough bytes after the cut to tell whether a
-/// run crossing it is longer than the display window.
+pub(crate) use crate::large_read::bounded_grep_line_text;
 #[doc(hidden)]
-pub fn bounded_grep_line_text_bytes(line: &[u8]) -> String {
-    const PREFIX_BYTES: usize = GREP_MAX_LINE_CHARS * 5 + 4;
-    let prefix = &line[..line.len().min(PREFIX_BYTES)];
-    bounded_grep_line_text(&String::from_utf8_lossy(prefix))
-}
+pub use crate::large_read::bounded_grep_line_text_bytes;
 
 #[cfg(test)]
 #[test]

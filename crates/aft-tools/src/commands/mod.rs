@@ -93,6 +93,8 @@ pub mod grep;
 mod grep_text_scope_tests;
 pub mod hashline;
 pub mod health_digest;
+#[doc(hidden)]
+pub mod history_access;
 pub mod impact;
 pub mod inline_symbol;
 pub mod inspect;

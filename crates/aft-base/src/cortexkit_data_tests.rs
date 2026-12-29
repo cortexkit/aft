@@ -101,3 +101,48 @@ fn agent_workspace_is_not_carried_through_a_link() {
     assert!(found.holds(&other.join("x.key")));
     assert!(found.holds(&spelled.join("x.key")));
 }
+
+#[test]
+fn service_logs_can_be_read_and_nothing_else_beside_them() {
+    let data = Path::new("/data/cortexkit");
+    let closed = |path: &str, write| {
+        matches!(
+            floor(data, &data.join(path), write),
+            Some(Floor::Closed("run"))
+        )
+    };
+    for log in [
+        "run/logs",
+        "run/logs/subc.log",
+        "run/logs/motor.stderr.log",
+        "run/logs/motor.stderr.log.2",
+        "run/logs/subc.2026-12-29.log",
+    ] {
+        assert!(
+            floor(data, &data.join(log), false).is_none(),
+            "{log} is open for reading"
+        );
+        assert!(closed(log, true), "{log} stays closed for writing");
+    }
+    for other in [
+        "run",
+        "run/subc.log",
+        "run/subc-connection.json",
+        "run/logs/subc.log.gz",
+        "run/logs/subc.log.",
+        "run/logs/connection.json",
+        "run/logs/older/subc.log",
+        "run/logs-old/subc.log",
+    ] {
+        assert!(closed(other, false), "{other} stays closed");
+    }
+    // The names that are closed everywhere are closed here, too.
+    assert!(matches!(
+        floor(data, &data.join("run/logs/token.log"), false),
+        Some(Floor::Credential)
+    ));
+    assert!(matches!(
+        floor(data, &data.join("signing/logs/a.log"), false),
+        Some(Floor::Closed("signing"))
+    ));
+}

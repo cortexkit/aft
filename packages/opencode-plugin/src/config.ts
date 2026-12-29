@@ -64,6 +64,7 @@ import {
   translateConfigDocument,
   USER_ONLY_CONFIG_REASON,
   unionDisabledTools,
+  userConfigTurnsHistoryOff,
   validateResolvedConfig,
 } from "@cortexkit/aft-bridge";
 import { parse as parseJsonc } from "comment-json";
@@ -661,7 +662,7 @@ const IdleConfigSchema = z.object({
 });
 
 const BackupConfigSchema = z.object({
-  /** Master switch for agent-facing undo backups. Defaults to true. */
+  /** Save earlier versions of files so a Fonso can undo changes or restore a checkpoint. Turning this off stops new copies. It does not delete earlier ones. Changes made while it is off cannot be undone with AFT. */
   enabled: z.boolean().optional(),
   /** Per-file undo stack depth. Defaults to 20. */
   max_depth: z.number().int().positive().optional(),
@@ -1499,6 +1500,9 @@ function loadConfigFromPath(configPath: string, tier: "user" | "project"): AftCo
     parsed = { ...parsed, disabled_tools: [...DEFAULT_DISABLED_TOOLS] };
   }
   const merged = applyActiveHarnessOverride(parsed, tier === "user");
+  if (tier === "user" && userConfigTurnsHistoryOff(normalized, ACTIVE_HARNESS)) {
+    merged.backup = { ...merged.backup, enabled: false };
+  }
   // A project's `bash.env` must pass the project strength of the deny list
   // even though its values only apply while the project is trusted: a refused
   // name rejects the candidate at the tier it was written at, base block or

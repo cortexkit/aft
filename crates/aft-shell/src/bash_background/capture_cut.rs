@@ -40,6 +40,34 @@ pub struct ArtifactPage {
     pub removed_prefix: u64,
 }
 
+impl ArtifactPage {
+    pub(super) fn limit_to_one_page(&mut self) {
+        let start = self.next_offset - self.bytes.len() as u64;
+        let end = aft_base::text_boundary::preserve_token_boundaries(
+            &self.bytes,
+            0..ARTIFACT_PAGE_BYTES.min(self.bytes.len()),
+            ARTIFACT_PAGE_BYTES,
+        )
+        .end;
+        self.has_more |= end < self.bytes.len();
+        self.next_offset = start + end as u64;
+        self.bytes.truncate(end);
+    }
+}
+
+pub struct SampledArtifactPage {
+    pub page: ArtifactPage,
+    /// Masking can read context on either side of the page. Use the same
+    /// handle and EOF as the page so a concurrent cut cannot shift that range.
+    pub source: ArtifactPageSource,
+}
+
+pub struct ArtifactPageSource {
+    pub(super) file: ValidatedArtifact,
+    pub(super) len: u64,
+    pub(super) removed_prefix: u64,
+}
+
 /// A cut's record: the removed count in effect before and after it, and the
 /// capture's length when it was cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,17 +158,8 @@ pub fn read_page_with(
     offset: u64,
     after_sample: impl FnOnce(),
 ) -> io::Result<ArtifactPage> {
-    let mut page = read_page_context_with(paths, artifact, offset, after_sample)?;
-    let start = page.next_offset - page.bytes.len() as u64;
-    let end = aft_base::text_boundary::preserve_token_boundaries(
-        &page.bytes,
-        0..ARTIFACT_PAGE_BYTES.min(page.bytes.len()),
-        ARTIFACT_PAGE_BYTES,
-    )
-    .end;
-    page.has_more |= end < page.bytes.len();
-    page.next_offset = start + end as u64;
-    page.bytes.truncate(end);
+    let mut page = read_page_context_with(paths, artifact, offset, after_sample)?.page;
+    page.limit_to_one_page();
     Ok(page)
 }
 
@@ -152,7 +171,7 @@ pub fn read_page_context_with(
     artifact: TaskArtifact,
     offset: u64,
     after_sample: impl FnOnce(),
-) -> io::Result<ArtifactPage> {
+) -> io::Result<SampledArtifactPage> {
     let (mut file, len, removed_prefix) = sample_with_cut(paths, artifact)?;
     after_sample();
     let start = offset.min(len);
@@ -164,11 +183,18 @@ pub fn read_page_context_with(
     // A short/empty read reached the handle's current EOF, even if its
     // length shrank after the sample. Do not spin on a stale sampled end.
     let has_more = bytes.len() as u64 == requested && !bytes.is_empty() && next_offset < len;
-    Ok(ArtifactPage {
-        bytes,
-        next_offset,
-        has_more,
-        removed_prefix,
+    Ok(SampledArtifactPage {
+        page: ArtifactPage {
+            bytes,
+            next_offset,
+            has_more,
+            removed_prefix,
+        },
+        source: ArtifactPageSource {
+            file,
+            len,
+            removed_prefix,
+        },
     })
 }
 

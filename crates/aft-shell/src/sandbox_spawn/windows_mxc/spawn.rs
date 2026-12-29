@@ -106,47 +106,48 @@ fn launch(
             WindowsShell::Pwsh => "ps1",
             _ => "sh",
         }));
-    let mut environment = environment(plan, &profile.temp_dir, env)?;
     let mut capability = None;
     let mut ssh_folder = None;
-    if let Some((_, runtime)) = local_call {
-        let runtime = runtime.lock().unwrap_or_else(|poison| poison.into_inner());
-        capability = runtime.capability();
-        let routes = runtime.exec_environment_with(env);
-        let ssh_client = runtime.ssh_client();
-        drop(runtime);
-        super::super::proxy_variables::remove(&mut environment, env);
-        // Windows names ignore case, so drop any other spelling AFT replaces.
-        environment.retain(|key, _| {
-            !["GIT_ASKPASS", "SSH_ASKPASS"]
-                .into_iter()
-                .chain(routes.iter().map(|(name, _)| name.as_str()))
-                .any(|name| key.eq_ignore_ascii_case(name))
-        });
-        environment.extend(
-            routes
-                .into_iter()
-                .map(|(name, value)| (name.into(), value.into())),
-        );
-        if let Some(client) = ssh_client {
-            ssh_folder = client.bash_path_entry();
-            if let Some((_, path)) = environment
-                .iter_mut()
-                .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
-            {
-                client.prepend_to(path);
-            }
-            if let Some((name, value)) = client
-                .git_variable(|name| environment.keys().any(|key| key.eq_ignore_ascii_case(name)))
-            {
-                environment.insert(name.into(), value.into());
-                if let Some((name, value)) = client.git_variant() {
-                    environment.retain(|key, _| !key.eq_ignore_ascii_case(name));
+    let mut environment = environment(plan, &profile.temp_dir, env, |environment| {
+        if let Some((_, runtime)) = local_call {
+            let runtime = runtime.lock().unwrap_or_else(|poison| poison.into_inner());
+            capability = runtime.capability();
+            let routes = runtime.exec_environment_with(env);
+            let ssh_client = runtime.ssh_client();
+            drop(runtime);
+            super::super::proxy_variables::remove(environment, env);
+            // Windows names ignore case, so drop any other spelling AFT replaces.
+            environment.retain(|key, _| {
+                !["GIT_ASKPASS", "SSH_ASKPASS"]
+                    .into_iter()
+                    .chain(routes.iter().map(|(name, _)| name.as_str()))
+                    .any(|name| key.eq_ignore_ascii_case(name))
+            });
+            environment.extend(
+                routes
+                    .into_iter()
+                    .map(|(name, value)| (name.into(), value.into())),
+            );
+            if let Some(client) = ssh_client {
+                ssh_folder = client.bash_path_entry();
+                if let Some((_, path)) = environment
+                    .iter_mut()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+                {
+                    client.prepend_to(path);
+                }
+                if let Some((name, value)) = client.git_variable(|name| {
+                    environment.keys().any(|key| key.eq_ignore_ascii_case(name))
+                }) {
                     environment.insert(name.into(), value.into());
+                    if let Some((name, value)) = client.git_variant() {
+                        environment.retain(|key, _| !key.eq_ignore_ascii_case(name));
+                        environment.insert(name.into(), value.into());
+                    }
                 }
             }
         }
-    }
+    })?;
     for (name, value) in crate::agent_child_env::NO_SSH_QUESTIONS {
         if environment
             .get(OsStr::new(name))
@@ -170,9 +171,7 @@ fn launch(
     let capture_pipes = matches!(shell, WindowsShell::Posix(_));
     let bash_start_marker = capture_pipes.then(bash_start_marker).transpose()?;
     if capture_pipes {
-        environment.entry("HOME".into()).or_insert_with(|| {
-            crate::windows_path::normalize_windows_path(&profile.temp_dir).into_os_string()
-        });
+        set_bash_home(&mut environment, &profile.temp_dir);
     }
     let script = match shell {
         WindowsShell::Cmd => {
@@ -186,7 +185,8 @@ fn launch(
                 script
             }
         }
-        _ => command.to_owned(),
+        WindowsShell::Posix(_) => crate::bash_permissions::empty_cd::guard(command).into_owned(),
+        WindowsShell::Powershell => command.to_owned(),
     };
     std::fs::OpenOptions::new()
         .create_new(true)
@@ -303,10 +303,35 @@ pub(super) fn prepare_temp_in(profile: &mut SandboxProfile, parent: &Path) -> io
     Ok(())
 }
 
+/// Windows sets no `HOME`, and Git Bash looks there for `~/.gitconfig`, which
+/// has the name for commits. Take the folder that `git.exe` takes without it.
+fn set_bash_home(environment: &mut BTreeMap<OsString, OsString>, temp: &Path) {
+    if environment.contains_key(OsStr::new("HOME")) {
+        return;
+    }
+    let value = |wanted: &str| {
+        environment
+            .iter()
+            .find(|(name, value)| name.eq_ignore_ascii_case(wanted) && !value.is_empty())
+            .map(|(_, value)| value.clone())
+    };
+    let home = value("HOMEDRIVE")
+        .zip(value("HOMEPATH"))
+        .map(|(mut drive, path)| {
+            drive.push(path);
+            drive
+        })
+        .filter(|home| Path::new(home).is_dir())
+        .or_else(|| value("USERPROFILE"))
+        .unwrap_or_else(|| crate::windows_path::normalize_windows_path(temp).into_os_string());
+    environment.insert("HOME".into(), home);
+}
+
 pub(super) fn environment(
     plan: &SpawnPlan,
     temp: &Path,
     env: &HashMap<String, String>,
+    add_local_routes: impl FnOnce(&mut BTreeMap<OsString, OsString>),
 ) -> io::Result<BTreeMap<OsString, OsString>> {
     let mut environment = super::super::isolated_environment_for_plan(plan, env)
         .ok_or_else(|| io::Error::other("missing sandbox environment"))?;
@@ -331,6 +356,12 @@ pub(super) fn environment(
         environment.insert(key.into(), dos_temp.as_os_str().to_owned());
     }
     crate::agent_child_env::gradle_home::use_task_gradle_home(&mut environment, temp);
+    // The local proxy also appends numbered Git configuration. Give the
+    // worktree setting the next index only after the proxy entries are in place.
+    add_local_routes(&mut environment);
+    if let SpawnPlan::Launcher { project_root, .. } = plan {
+        crate::windows_git_safe_directory::add(&mut environment, project_root);
+    }
     Ok(environment)
 }
 
@@ -573,4 +604,25 @@ fn windows_mxc_git_bash_marks_before_sourcing_the_script() {
         run(Some("/c/Windows/System32/OpenSSH")),
         format!("/c/Windows/System32/OpenSSH:{ordinary}")
     );
+}
+
+#[cfg(test)]
+#[test]
+fn mxc_git_bash_gets_the_persons_home_folder() {
+    let temp = Path::new(r"C:\task\temp");
+    let home = |set: &[(&str, &str)]| {
+        let mut environment = set
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect();
+        set_bash_home(&mut environment, temp);
+        environment[OsStr::new("HOME")].clone()
+    };
+    let person = r"C:\Users\Jörg Müller";
+    assert_eq!(home(&[("UserProfile", person)]), person);
+    assert_eq!(
+        home(&[("USERPROFILE", person), ("HOME", r"D:\home")]),
+        r"D:\home"
+    );
+    assert_eq!(home(&[]), temp.as_os_str());
 }

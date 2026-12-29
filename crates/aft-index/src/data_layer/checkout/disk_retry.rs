@@ -379,6 +379,23 @@ impl ClassState {
     }
 }
 
+/// Retry timing for a large shared-cache write that has no checkout family.
+#[derive(Default)]
+pub(crate) struct SharedCacheDiskRetry(ClassState);
+
+impl SharedCacheDiskRetry {
+    pub(crate) fn failed(&mut self, before: Option<VolumeSpace>, after: Option<VolumeSpace>) {
+        let baseline = before
+            .zip(after)
+            .map(|(before, after)| before.available.min(after.available));
+        self.0.failed(baseline, Instant::now());
+    }
+
+    pub(crate) fn ready(&self, sample: Option<VolumeSpace>) -> bool {
+        self.0.ready(sample, Instant::now())
+    }
+}
+
 impl Checkout {
     #[cfg(test)]
     pub(crate) fn set_disk_retry_time_for_test(&self, now: Instant) {

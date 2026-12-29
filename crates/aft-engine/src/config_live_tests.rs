@@ -268,6 +268,329 @@ fn approved_tier(doc: serde_json::Value) -> ConfigTier {
     }
 }
 
+#[test]
+fn local_history_daemon_commit_pins_host_and_base_generation_separately() {
+    use crate::backup::boundary::with_history_admission;
+    use crate::context::App;
+    use crate::error::AftError;
+    use crate::harness::Harness::{Opencode, Pi};
+    use crate::subc_config::{ApprovedUser, UserViewProvenance};
+
+    let root = tempfile::tempdir().unwrap();
+    let app = App::default_shared();
+    let user = ApprovedUser::new(approved_tier(json!({})));
+    let project = ApprovedUser::project(&user);
+    project.replace(approved_tier(
+        json!({"backup":{"enabled":true,"max_file_size":0}}),
+    ));
+    let ctx = stack_context(app.clone(), root.path(), &project);
+    let process = AppContext::from_app(app, ctx.config_unpinned().as_ref().clone());
+    commit_daemon_history(&process, &user, false).unwrap();
+    stage_configure_sources(ctx.config_live().sources().unwrap());
+    finish_configure(&ctx, true);
+    let initial = ctx.admit_local_history(Some(&Opencode));
+    assert!(initial.require_generation().unwrap().is_initial());
+    assert!(!ctx.storage_dir().join(".history-boundary.lock").exists());
+
+    let publish = |doc| {
+        replace_daemon_history(
+            &process,
+            &user,
+            approved_tier(doc),
+            UserViewProvenance::VERIFIED,
+            false,
+        )
+        .unwrap()
+    };
+    with_history_admission(initial, || {
+        publish(json!({"harnesses":{"pi":{"backup":{"enabled":false}}}}));
+        assert_eq!(
+            ctx.admit_local_history(Some(&Opencode))
+                .require_generation()
+                .unwrap(),
+            initial.generation()
+        );
+    });
+    let off = |host| {
+        assert!(matches!(
+            ctx.admit_local_history(Some(&host)).require_named(),
+            Err(AftError::BackupsDisabled)
+        ))
+    };
+    off(Pi);
+    assert!(!ctx.storage_dir().join("history-boundary.json").exists());
+
+    publish(json!({"backup":{"enabled":false}, "harnesses":{"pi":{"backup":{"enabled":false}}}}));
+    off(Opencode);
+    off(Pi);
+    assert!(ctx.build_status_snapshot()["checkpoints_total"].is_null());
+    publish(json!({"harnesses":{"pi":{"backup":{"enabled":false}}}}));
+    off(Pi);
+    let now = ctx
+        .admit_local_history(Some(&Opencode))
+        .require_generation()
+        .unwrap();
+    assert_ne!(now, initial.generation());
+
+    publish(json!({}));
+    assert_eq!(
+        ctx.admit_local_history(Some(&Pi))
+            .require_generation()
+            .unwrap(),
+        now
+    );
+    publish(json!({"harnesses":{"pi":{"backup":{"enabled":5}}}}));
+    off(Pi);
+    assert_eq!(
+        ctx.admit_local_history(Some(&Opencode))
+            .require_generation()
+            .unwrap(),
+        now
+    );
+}
+
+#[test]
+fn local_history_daemon_retry_finishes_enable_before_next_operation() {
+    use crate::error::AftError;
+    use crate::harness::Harness::Pi;
+    use crate::subc_config::{ApprovedUser, UserViewProvenance};
+
+    let fixture = OutsideProjectFiles::new(OutsideProject::Ask);
+    let ctx = &fixture.ctx;
+    let user = ApprovedUser::new(approved_tier(json!({"backup":{"enabled":false}})));
+    commit_daemon_history(ctx, &user, false).unwrap();
+    let path = ctx.storage_dir().join("history-boundary.json");
+    let saved = path.with_extension("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(matches!(
+        ctx.admit_local_history(Some(&Pi)).require_named(),
+        Err(AftError::BackupsDisabled)
+    ));
+    assert!(replace_daemon_history(
+        ctx,
+        &user,
+        approved_tier(json!({})),
+        UserViewProvenance::VERIFIED,
+        false
+    )
+    .is_err());
+    assert!(matches!(
+        ctx.admit_local_history(Some(&Pi)).require_named(),
+        Err(AftError::UndoHistoryUnavailable)
+    ));
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&saved, &path).unwrap();
+    assert!(!ctx
+        .admit_local_history(Some(&Pi))
+        .require_generation()
+        .unwrap()
+        .is_initial());
+}
+
+#[test]
+fn local_history_losing_reload_cannot_fence_a_newer_bind() {
+    let fixture = OutsideProjectFiles::new(OutsideProject::Ask);
+    let ctx = &fixture.ctx;
+    reload_file_history(ctx, Some(fixture.user.clone()));
+    let current = ctx.config_unpinned();
+    let before = ctx.admit_local_history(None).require_generation().unwrap();
+    let mut user = ctx.config_live().sources().unwrap().user;
+    user.text = Some(r#"{"backup":{"enabled":false}}"#.into());
+    let observed = local_history::HistoryReload::read(
+        &TierRead::Use(user),
+        None,
+        current.harness.as_ref(),
+        ConfigMode::Standalone,
+        ctx.config_live()
+            .bind_config_revision
+            .load(Ordering::Acquire),
+    );
+    let mut next = current.as_ref().clone();
+    next.format_on_edit = !next.format_on_edit;
+    ctx.set_config(next);
+    let _reload = ctx.config_live().reload_lock.lock();
+    observed.keep_off(ctx, &ctx.config_unpinned(), false);
+    assert_eq!(
+        ctx.admit_local_history(None).require_generation().unwrap(),
+        before
+    );
+    assert!(!ctx.storage_dir().join("history-boundary.json").exists());
+}
+
+#[test]
+fn local_history_failed_reload_applies_only_off() {
+    for (bad_setting, reason_fragment) in [
+        (json!({"backup":{"max_depth":0}}), "positive"),
+        (json!({"inspect":false}), "invalid setting"),
+    ] {
+        let fixture = OutsideProjectFiles::new(OutsideProject::Ask);
+        let original = fixture.ctx.config_unpinned();
+        let mut candidate = bad_setting;
+        candidate["backup"]["enabled"] = json!(false);
+        candidate["format_on_edit"] = json!(!original.format_on_edit);
+        std::fs::write(&fixture.user, candidate.to_string()).unwrap();
+        let outcome = reload_config_now(&fixture.ctx);
+        assert!(
+            matches!(&outcome, ReloadOutcome::Kept { reason } if reason.contains(reason_fragment)),
+            "{outcome:?}"
+        );
+        let off = fixture.ctx.config_unpinned();
+        assert_eq!(off.backup.enabled, Some(false));
+        assert_eq!(off.backup.max_depth, original.backup.max_depth);
+        assert_eq!(off.format_on_edit, original.format_on_edit);
+
+        candidate["backup"]["enabled"] = json!(true);
+        std::fs::write(&fixture.user, candidate.to_string()).unwrap();
+        assert!(matches!(
+            reload_config_now(&fixture.ctx),
+            ReloadOutcome::Kept { .. }
+        ));
+        assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(false));
+
+        std::fs::write(
+            &fixture.user,
+            r#"{"backup":{"enabled":true,"max_depth":3}}"#,
+        )
+        .unwrap();
+        let outcome = reload_config_now(&fixture.ctx);
+        assert!(
+            matches!(outcome, ReloadOutcome::Reloaded { applied, deferred, .. }
+            if applied.contains(&"backup.enabled") && deferred.contains(&"backup.max_depth"))
+        );
+        assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(true));
+        assert_eq!(
+            fixture.ctx.config_unpinned().backup.max_depth,
+            original.backup.max_depth
+        );
+        assert!(matches!(
+            reload_config_now(&fixture.ctx),
+            ReloadOutcome::Unchanged
+        ));
+    }
+}
+
+#[test]
+fn local_history_reload_uses_approved_user_even_when_project_view_is_unchanged() {
+    use crate::subc_config::{ApprovedUser, UserViewProvenance};
+
+    let temp = tempfile::tempdir().unwrap();
+    let user = ApprovedUser::new(approved_tier(json!({"backup": {"enabled": true}})));
+    let project = ApprovedUser::project(&user);
+    project.replace(approved_tier(
+        json!({"backup": {"enabled": true, "max_file_size": 0}}),
+    ));
+    let ctx = stack_context(crate::context::App::default_shared(), temp.path(), &project);
+    user.replace(approved_tier(json!({"backup": {"enabled": false}})));
+    let outcome = reload_daemon_settings(&ctx, &user);
+    assert!(
+        matches!(outcome, ReloadOutcome::Reloaded { applied, .. } if applied == ["backup.enabled"])
+    );
+    assert_eq!(ctx.config_unpinned().backup.enabled, Some(false));
+    assert_eq!(ctx.config_unpinned().backup.max_file_size, Some(0));
+
+    user.replace_with_provenance(
+        approved_tier(json!({})),
+        UserViewProvenance {
+            verified: false,
+            backup_enabled_omitted: false,
+        },
+    );
+    assert!(matches!(
+        reload_daemon_settings(&ctx, &user),
+        ReloadOutcome::Unchanged
+    ));
+    assert_eq!(ctx.config_unpinned().backup.enabled, Some(false));
+
+    user.replace(approved_tier(json!({})));
+    let outcome = reload_daemon_settings(&ctx, &user);
+    assert!(
+        matches!(outcome, ReloadOutcome::Reloaded { applied, .. } if applied == ["backup.enabled"])
+    );
+    assert_eq!(ctx.config_unpinned().backup.enabled, Some(true));
+    assert_eq!(ctx.config_unpinned().backup.max_file_size, Some(0));
+
+    ctx.update_config(|config| config.harness = Some(crate::harness::Harness::Pi));
+    let before = ctx.config_unpinned();
+    user.replace(approved_tier(json!({"harnesses": {"pi": {
+        "backup": {"enabled": false}, "inspect": false, "sandbox": {"profile": {"head": "strict"}}
+    }}})));
+    project.replace(approved_tier(
+        json!({"format_on_edit": !before.format_on_edit}),
+    ));
+    let outcome = reload_daemon_settings(&ctx, &user);
+    assert!(
+        matches!(outcome, ReloadOutcome::Kept { reason } if reason.contains("invalid_security_config:harnesses.pi"))
+    );
+    let after = ctx.config_unpinned();
+    assert_eq!(after.backup.enabled, Some(false));
+    assert_eq!(after.backup.max_file_size, Some(0));
+    assert_eq!(after.format_on_edit, before.format_on_edit);
+}
+
+#[test]
+fn local_history_reload_keeps_off_after_user_file_deletion() {
+    let fixture = OutsideProjectFiles::new(OutsideProject::Ask);
+    std::fs::write(&fixture.user, r#"{"backup":{"enabled":false}}"#).unwrap();
+    let outcome = reload_config_now(&fixture.ctx);
+    assert!(
+        matches!(outcome, ReloadOutcome::Reloaded { applied, .. } if applied.contains(&"backup.enabled"))
+    );
+    assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(false));
+
+    std::fs::remove_file(&fixture.user).unwrap();
+    let outcome = reload_config_now(&fixture.ctx);
+    assert!(matches!(outcome, ReloadOutcome::Kept { reason } if reason.contains("was deleted")));
+    assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(false));
+}
+
+#[test]
+fn local_history_reload_of_pi_block_does_not_weaken_hardening_or_enable_on_discard() {
+    let fixture = OutsideProjectFiles::new(OutsideProject::Ask);
+    fixture
+        .ctx
+        .update_config(|config| config.harness = Some(crate::harness::Harness::Pi));
+    let write = |doc: serde_json::Value| std::fs::write(&fixture.user, doc.to_string()).unwrap();
+
+    let discarded = |enabled| {
+        json!({
+            "harnesses": {"pi": {"inspect": false, "backup": {"enabled": enabled}}}
+        })
+    };
+    write(discarded(false));
+    assert!(matches!(
+        reload_config_now(&fixture.ctx),
+        ReloadOutcome::Reloaded { .. }
+    ));
+    assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(false));
+    write(discarded(true));
+    reload_config_now(&fixture.ctx);
+    assert_eq!(fixture.ctx.config_unpinned().backup.enabled, Some(false));
+
+    write(json!({"sandbox": {"profile": {"head": "strict"}}}));
+    assert!(matches!(
+        reload_config_now(&fixture.ctx),
+        ReloadOutcome::Reloaded { .. }
+    ));
+    let before = fixture.ctx.config_unpinned();
+    assert_ne!(before.backup.enabled, Some(false));
+    assert_eq!(
+        before.sandbox.profile.head,
+        crate::config::SandboxMode::Strict
+    );
+    write(json!({"harnesses": {"pi": {
+        "backup": {"enabled": false}, "inspect": false, "sandbox": {"profile": {"head": "strict"}}
+    }}}));
+    let outcome = reload_config_now(&fixture.ctx);
+    assert!(
+        matches!(outcome, ReloadOutcome::Kept { reason } if reason.contains("invalid_security_config:harnesses.pi"))
+    );
+    let after = fixture.ctx.config_unpinned();
+    assert_eq!(after.backup.enabled, Some(false));
+    assert_eq!(after.sandbox.profile, before.sandbox.profile);
+    assert_eq!(after.inspect, before.inspect);
+}
+
 fn stack_context(
     app: Arc<crate::context::App>,
     root: &Path,

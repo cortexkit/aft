@@ -633,6 +633,19 @@ fn config_settings_approved_titles_and_harness_copies() {
 }
 
 #[test]
+fn config_settings_local_history_is_live_and_user_only() {
+    let schema = super::settings_declaration();
+    let setting = &schema["properties"]["backup"]["properties"]["enabled"];
+    assert_eq!(setting["title"], "Local history");
+    assert_eq!(setting["description"], "Save earlier versions of files so a Fonso can undo changes or restore a checkpoint. Turning this off stops new copies. It does not delete earlier ones. Changes made while it is off cannot be undone with AFT.");
+    assert_eq!(setting["default"], true);
+    assert_eq!(setting["x-ck-layers"], json!(["user"]));
+    assert_eq!(setting["x-ck-apply"], "live");
+    let depth = &schema["properties"]["backup"]["properties"]["max_depth"];
+    assert_eq!(depth["x-ck-apply"], "module_restart");
+}
+
+#[test]
 fn config_settings_served_group_titles_and_descriptions() {
     let schema = validated();
     let groups = schema.normalized()["properties"].as_object().unwrap();

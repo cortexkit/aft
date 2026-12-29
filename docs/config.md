@@ -1,7 +1,7 @@
 # Configuration
 
 AFT uses a two-level config system: user-level defaults plus project-level overrides.
-Both files are JSONC (comments allowed). One location serves every harness:
+Both files are JSONC (comments allowed). These are the default locations:
 
 | Scope | Path |
 |---|---|
@@ -11,13 +11,19 @@ Both files are JSONC (comments allowed). One location serves every harness:
 Where this page names `~/.config/cortexkit`, Windows uses `%APPDATA%\cortexkit`. On every
 system, a set `XDG_CONFIG_HOME` moves the folder to `$XDG_CONFIG_HOME/cortexkit`.
 
+AFT under the CortexKit service uses `aft.module.jsonc` from the same folder if
+that file exists when AFT starts. It replaces `aft.jsonc` for the whole run;
+the two files are never merged. Standalone AFT and the OpenCode and Pi plugins
+continue to use `aft.jsonc` and never read `aft.module.jsonc`.
+
 Agents may read and edit files in the CortexKit settings folder after you allow it, or without a
 question if `file_access.outside_project` is `allow`. That includes any key or token files still there:
 secrets belong in the vault, never in the settings folder. When Subconscious's settings
 protection is on, an edit of a module's file that waits for approval becomes a proposal
 for you, and an agent's file tools edit that file without asking for access first.
 They still ask for `aft.jsonc` and `magic-context.jsonc`, which the OpenCode and Pi plugins
-also read without Subconscious, and for files that count as soon as they are saved. CortexKit's state
+also read without Subconscious, for their module-only counterparts, and for files whose changes
+take effect as soon as they are saved. CortexKit's state
 folder (`~/.local/state/cortexkit` or its `XDG_STATE_HOME` equivalent), AFT's storage
 directory, and the daemon connection file remain blocked. In CortexKit's data folder
 (`~/.local/share/cortexkit` or its `XDG_DATA_HOME` equivalent), file tools never open
@@ -28,16 +34,17 @@ message-bus data. Other files there follow the normal rules for paths outside th
 
 When Subconscious advertises `config.gate`, AFT declares its settings schema
 so the desktop app can display and edit them. AFT uses the user settings that
-Subconscious returns, not a separate read of `aft.jsonc`. On an unstamped install,
+Subconscious returns, not a separate read of the selected file. With settings protection off,
 Subconscious reads that file and supplies the effective values at generation 0.
 It notifies AFT when those values change, even though the generation stays at 0.
 Settings that require a restart still need one.
 
 On a stamped install, AFT uses the last approved view while a new declaration
 awaits approval. If there is no approved view, AFT does not become ready and
-does not fall back to the file. A refusal from the daemon never permits file
-fallback. Standalone AFT and older daemons that do not advertise `config.gate`
-keep the existing file-based settings behavior.
+does not fall back to the file. If an older service refuses the module file's
+name, AFT can read that same file itself when settings protection is off. Standalone
+AFT and older daemons that do not advertise `config.gate` keep the existing
+file-based settings behavior.
 
 `dev.text_overrides` is a hidden, user-only setting for benchmarks. **Do not use
 it outside a dedicated benchmark stack.** Map override names to absolute JSON file paths, for
@@ -1001,7 +1008,7 @@ On macOS, `credentials`, `standard` and `strict` protect the credential files li
 
 **macOS keychain and SSH agent:** `credentials`, `standard` and `strict` deny Mach lookups to `com.apple.SecurityServer` (file-based keychains), `com.apple.securityd.xpc` (data-protection keychain), and `com.apple.securityd.systemkeychain` (system keychain in recovery). Certificate trust (`trustd`) remains available for HTTPS. These profiles also deny connections to the operator's `SSH_AUTH_SOCK` pathname and its resolved target. They do not block other sockets in that directory or a separate per-call agent socket.
 
-**macOS setuid limitation:** Seatbelt refuses to execute setuid tools, including `/bin/ps` and `top`, even with an allow-default profile. `pgrep` and `pkill` work in sandboxed shells. Select `off` when a command genuinely needs `ps`; AFT does not add an unsandboxed-exec exception or copy platform binaries to evade this restriction.
+**macOS setuid limitation:** Seatbelt refuses to execute setuid tools such as `top`, even with an allow-default profile. `/bin/ps` is the one exception: AFT lets it start, and it then runs outside the sandbox, which `prlctl` and many scripts need. `ps` shows the arguments of every process, and the environment of your own ones. macOS lets a sandboxed command read your own processes' arguments and environment without `ps`, too, and no sandbox rule can stop that. So don't start a program with a password or key in its arguments or environment.
 
 **Opening apps, files and links:** a sandboxed command can't open apps, files or links through the operating system, or have a desktop service start a program for it, because that program would run outside the sandbox. If a command needs this, run it with `escape_sandbox`. On Linux this protection needs bubblewrap, and AFT reports when it is missing.
 
@@ -1010,6 +1017,8 @@ On macOS, `credentials`, `standard` and `strict` protect the credential files li
 On macOS, Linux and Windows, a trusted local session with a command sandbox can use `bash`'s `escape_sandbox` argument to request that an exact command run outside the sandbox. AFT still checks the shell's ordinary permission asks first. In a session that cannot show those asks, the approval card also covers folders outside the project that the command names. If there is no matching saved approval, the person can approve the command once or decline it on a CortexKit approval card. The OpenCode and Pi plugins offer the argument only on macOS and Linux.
 
 When the card offers **Always allow these programs for this project**, that choice saves the resolved executable paths for the project and any registered worktrees selected on the card. A later escape in one of those sessions runs without a card only when AFT can verify every program in the command and all are still covered. Newly added or detached worktrees are not covered. The list is shared by the project's heads and workers; there is no setting for adding programs. Untrusted sessions, remote runs (`runon`), and sessions without a sandbox do not use the list.
+
+The card leaves this choice out when agents could change one of the programs, or a folder on your `PATH`, such as `~/.local/bin` or Homebrew's folder. A program could then start something that an agent put there. For `ssh` and Git, sign-in cards (`secrets.local.enabled`) avoid the question: the command stays in the sandbox and only the use of your key is asked for.
 
 A command authorized by the list starts its output with `sandbox escape: ran outside the sandbox (programs allowed for this project)`. It keeps AFT's prepared environment, task limits, and output capture, but the approved programs and anything they start run without the OS sandbox. Saved program approvals appear in the Permissions page. Revoking one stops future matches that relied on it; it does not kill a running command or remove other approvals.
 

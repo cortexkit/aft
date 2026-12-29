@@ -1748,7 +1748,7 @@ where
         AuthStatusAnswer::UnsupportedFlag(text) => refuse(RefusalCode::UnsupportedFlag, &text),
         AuthStatusAnswer::Report { text, exit_code } => {
             if exit_code == 0 {
-                print!("{text}");
+                cortexkit_cli_output::out!("{text}");
             } else {
                 eprint!("{text}");
             }
@@ -2045,7 +2045,7 @@ fn governed_outcome_status(
 ) -> i32 {
     match outcome {
         RouteOutcome::Result(output) => {
-            print!("{output}");
+            cortexkit_cli_output::out!("{output}");
             0
         }
         RouteOutcome::ResultStderr(output) => {
@@ -2054,7 +2054,7 @@ fn governed_outcome_status(
         }
         RouteOutcome::StateAppliedCommentFailed(output)
         | RouteOutcome::PartiallyApplied(output) => {
-            print!("{output}");
+            cortexkit_cli_output::out!("{output}");
             UPSTREAM_FAILURE_EXIT_STATUS
         }
         RouteOutcome::UpstreamError(body) => {
@@ -2093,7 +2093,7 @@ fn governed_outcome_status(
         }
         RouteOutcome::CommentOutcomeUnknown { text, comment } => {
             if let Some(comment) = comment {
-                println!("{}", json!({"comment": comment}));
+                cortexkit_cli_output::outln!("{}", json!({"comment": comment}));
             }
             refuse_outcome_unknown_with_text(paths, agent_binding, now, &text)
         }

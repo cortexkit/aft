@@ -123,6 +123,7 @@ export {
   mergeWatchLineBatches,
   WATCH_EACH_LINE_NEEDS_BACKGROUND,
 } from "./bash-watch-lines.js";
+export { pauseForWatchNews, statusRecheckMs, type WatchNews } from "./bash-watch-pause.js";
 export {
   WatchBatchAdmissions,
   WatchBatchProgress,
@@ -350,6 +351,7 @@ export {
   acquireBridge,
   captureEditRegistration,
   getBridgeLifecycleTopology,
+  getStandaloneBridgeOwner,
   releaseBridge,
   sampleBridgeLifecycleCensus,
 } from "./location-lifecycle.js";
@@ -396,6 +398,7 @@ export {
   isPinnedOnnxRuntimeLibrary,
 } from "./onnx-runtime.js";
 export { type OutboundRequest, outboundFetch } from "./outbound-fetch.js";
+export { type OwnApp, type OwnAppDecision, readOwnApp } from "./own-app.js";
 export {
   InvalidRequestError,
   isWellFormedUnicodeString,
@@ -412,6 +415,7 @@ export {
 export type { LegacyAftConfigSource, MigrationHarness, ResolvedAftConfigPaths } from "./paths.js";
 export {
   decodeFileUrl,
+  getPiAgentDir,
   hasPendingWindowsUserConfigMove,
   legacyProjectConfigLocationNotice,
   markAnnouncementSeen,
@@ -504,7 +508,7 @@ export {
   type SubcTransportPoolOptions,
   SubcTransportShuttingDownError,
 } from "./subc-transport.js";
-export { createSyncWatchAbortStore } from "./sync-watch-abort.js";
+export { createSyncWatchAbortStore, type SyncWatchAbortStore } from "./sync-watch-abort.js";
 export { execTarExtractionSync, windowsTarExecutable } from "./tar-executable.js";
 // --- shared agent-facing tool formatting ---
 export type { ReadFooterOptions } from "./tool-format.js";

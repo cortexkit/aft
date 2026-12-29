@@ -46,6 +46,54 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 #[test]
+fn staged_files_still_report_wide_conflict_markers() {
+    for width in [7, 9] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let ctx = context(&repo);
+        let file = repo.join("note.txt");
+        git(&repo, &["init", "--quiet"]);
+        git(&repo, &["config", "user.name", "AFT Test"]);
+        git(&repo, &["config", "user.email", "aft@example.com"]);
+        std::fs::write(
+            repo.join(".gitattributes"),
+            format!("note.txt conflict-marker-size={width}\n"),
+        )
+        .unwrap();
+        std::fs::write(&file, "base\n").unwrap();
+        git(&repo, &["add", ".gitattributes", "note.txt"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        git(&repo, &["checkout", "-qb", "other"]);
+        std::fs::write(&file, "other side\n").unwrap();
+        git(&repo, &["commit", "-qam", "other"]);
+        git(&repo, &["checkout", "--quiet", "--detach", "HEAD^"]);
+        std::fs::write(&file, "this side\n").unwrap();
+        git(&repo, &["commit", "-qam", "this side"]);
+        assert_eq!(
+            git_output(&repo, &["merge", "other"]).status.code(),
+            Some(1)
+        );
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert!(content.starts_with(&format!("{} HEAD", "<".repeat(width))));
+        assert_eq!(conflicts(&ctx, json!({})).data["unmerged_count"], 1);
+
+        git(&repo, &["add", "note.txt"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+        let reply = conflicts(&ctx, json!({}));
+        assert!(reply.success, "{}", reply.data);
+        assert_eq!(reply.data["unmerged_count"], 0);
+        assert!(
+            reply.data["text"]
+                .as_str()
+                .unwrap()
+                .contains("note.txt [1 marker region]"),
+            "width {width}: {}",
+            reply.data
+        );
+    }
+}
+
+#[test]
 fn fresh_linked_worktree_uses_its_own_index_after_session_root_disappears() {
     let temp = tempfile::tempdir().unwrap();
     let session_root = temp.path().join("session");

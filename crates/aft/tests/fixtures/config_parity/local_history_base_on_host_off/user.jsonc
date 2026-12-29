@@ -1,0 +1,12 @@
+{
+  "backup": {
+    "enabled": true
+  },
+  "harnesses": {
+    "pi": {
+      "backup": {
+        "enabled": false
+      }
+    }
+  }
+}

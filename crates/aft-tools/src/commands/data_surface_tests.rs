@@ -49,6 +49,9 @@ mod tests {
         let space = aft_base::disk_full::free_bytes_for_test(storage.path(), Some(100));
         let full = aft_base::disk_full::fail_write_for_test(storage.path(), "scratch");
         bind_for_test(&ctx);
+        // Any session opening a project makes the search ask again whether
+        // this one may be searched by meaning.
+        crate::semantic_admission::note_opened("disk-full-status-test", &root);
         let data = ctx.data_checkout().unwrap();
         configure_meaning_without_fill(&data, &ctx.config().semantic);
         let checkout = data.checkout();
@@ -214,7 +217,7 @@ mod tests {
             }
         }
         let restore = Restore(locked.clone());
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(
             std::fs::read_dir(&locked)
                 .err()
@@ -321,7 +324,7 @@ mod tests {
             }
         }
         let restore = Restore(root.clone());
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(
             std::fs::read_dir(&root)
                 .err()

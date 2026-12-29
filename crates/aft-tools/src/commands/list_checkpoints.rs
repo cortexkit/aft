@@ -9,6 +9,10 @@ use crate::protocol::{RawRequest, Response};
 /// The list hydrates from the durable disk tree after a bridge or daemon restart.
 /// The restart notice is emitted only when that hydration finds no checkpoints.
 pub fn handle_list_checkpoints(req: &RawRequest, ctx: &AppContext) -> Response {
+    super::history_access::with_access(req, ctx, "list_checkpoints", || list_checkpoints(req, ctx))
+}
+
+fn list_checkpoints(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut checkpoint_store = ctx.checkpoint().lock();
     let list = match checkpoint_store.list(req.session()) {
         Ok(list) => list,

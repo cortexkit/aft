@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "aft-base"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-store",
  "blake3",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "aft-compress"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "regex",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "aft-db"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "blake3",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "aft-edit"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "aft-engine"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "aft-github"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -333,6 +333,7 @@ dependencies = [
  "apollo-parser",
  "base64 0.22.1",
  "blake3",
+ "cortexkit-cli-output",
  "getrandom 0.3.4",
  "glob",
  "graphql-parser",
@@ -364,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "aft-index"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -425,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "aft-inspect"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -471,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "aft-lsp-install"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "chrono",
@@ -508,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "aft-net"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "aft-secret-rules",
@@ -535,6 +536,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "subc-client-rs",
  "subc-protocol",
  "subc-transport",
@@ -544,6 +546,7 @@ dependencies = [
  "tokio-util",
  "tower-layer",
  "tower-service",
+ "tracing",
  "url",
  "windows-sys 0.61.2",
  "x25519-dalek",
@@ -552,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "aft-parse"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "aft-store",
@@ -615,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "aft-secret-rules"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "idna",
  "serde",
@@ -626,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "aft-shell"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -703,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "aft-store"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "blake3",
  "content_inspector",
@@ -722,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "aft-subc"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -815,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "aft-tokenizer"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "criterion",
  "fancy-regex 0.18.0",
@@ -826,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "aft-tools"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -845,6 +848,7 @@ dependencies = [
  "blake3",
  "bytes",
  "content_inspector",
+ "cortexkit-cli-output",
  "cortexkit-paths",
  "cortexkit-role-tool-provider",
  "cortexkit-sandbox",
@@ -881,6 +885,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
  "tree-sitter",
  "tree-sitter-rust",
  "url",
@@ -891,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "agent-file-tools"
-version = "0.77.3"
+version = "0.79.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -913,6 +918,7 @@ dependencies = [
  "bytes",
  "chrono",
  "cortexkit-causes",
+ "cortexkit-cli-output",
  "cortexkit-doctor",
  "cortexkit-doctor-conformance",
  "cortexkit-log",
@@ -2082,13 +2088,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "cortexkit-doctor"
-version = "0.7.7"
+name = "cortexkit-cli-output"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2718ac3025b2fce0997ad3eeb1c2f57a6406cfe6e84f5756027680d54640aac7"
+checksum = "1b3a29ed8ee311b6ca8cca4696c19a96ca6bcced035e1d61c920ab8005f41a5e"
+
+[[package]]
+name = "cortexkit-doctor"
+version = "0.7.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "335f81e320547185cfd3c0a5d35c6ebbf37b3f5f3c122977594b5eb27b53af18"
 dependencies = [
  "chrono",
  "cortexkit-causes",
+ "cortexkit-cli-output",
  "cortexkit-lease",
  "cortexkit-log",
  "cortexkit-store-types",
@@ -2105,9 +2118,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor-conformance"
-version = "0.7.7"
+version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "deaab14d8269562ac47673d4a2c45cc5684517d2c7ae86490db63b33e7256840"
+checksum = "c710841d3247715be4329dfbce9263bfd5bc4869114cb42d95e38bfae9f59845"
 dependencies = [
  "cortexkit-doctor",
  "rustix",
@@ -2262,9 +2275,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-restore"
-version = "0.1.7"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ded77572b52a30c08ca6cc23722611db64ca34de266b560fda72ca33b80bf589"
+checksum = "51c11ec5146a9e1b9b88f63f3363f5794c8b3b2a3d6ee41c830fa76877c9c206"
 dependencies = [
  "cortexkit-causes",
  "serde",
@@ -2385,9 +2398,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-sandbox"
-version = "0.3.13"
+version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c747951cdd50f6586abe6e9812c60026f06c3e59fb25ef5c5015c0e657bb147"
+checksum = "385f0635c9eced8bd2998764757136f7d83f09b2645c7aa7eb73dc5022bd5eff"
 dependencies = [
  "landlock",
  "libc",
@@ -2463,9 +2476,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-windows-program-info"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d351be12b12a42d7e71d01f909ba0e2344b4e50d3dfe260d282610664fbab7b"
+checksum = "3bec8a3528ce09d58f93c6de26eaf13ffe54beed88e5b8604e3eadb2eddbdfbd"
 
 [[package]]
 name = "cortexkit-worktree-include"

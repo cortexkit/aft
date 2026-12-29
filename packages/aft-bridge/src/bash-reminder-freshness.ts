@@ -1,3 +1,4 @@
+import { KeyedListeners } from "./keyed-listeners.js";
 import type { AftProjectTransport } from "./transport.js";
 
 const RECENT_TERMINAL_TASKS = 256;
@@ -6,6 +7,7 @@ const LOOKUP_TIMEOUT_MS = 1_000;
 /** Local completion evidence also covers old or temporarily unreachable daemons. */
 export class BashReminderFreshness {
   private readonly terminal = new Set<string>();
+  private readonly listeners = new KeyedListeners();
 
   rememberTerminal(taskId: string): void {
     this.terminal.add(taskId);
@@ -13,6 +15,12 @@ export class BashReminderFreshness {
       const oldest = this.terminal.values().next().value;
       if (oldest !== undefined) this.terminal.delete(oldest);
     }
+    this.listeners.notify(taskId);
+  }
+
+  /** Call `listener` at each end report of this task. Returns the function that removes it. */
+  onTerminal(taskId: string, listener: () => void): () => void {
+    return this.listeners.add(taskId, listener);
   }
 
   isTerminal(taskId: string): boolean {

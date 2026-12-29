@@ -90,14 +90,6 @@ fn log_startup_waiting(reason: &'static str) {
     );
 }
 
-async fn first_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
-    control: &readiness::DaemonControl,
-    op: &str,
-    request: &T,
-) -> Result<R, FirstViewError> {
-    first_reply(op, request_reply(control, request).await)
-}
-
 fn first_reply<R>(
     op: &str,
     reply: Result<R, readiness::ControlError>,
@@ -136,12 +128,16 @@ impl LegacySettings {
         executor: &Arc<Executor>,
         control: &readiness::DaemonControl,
     ) -> Self {
+        if path.is_none() {
+            crate::config_live::reload_file_history(ctx, None);
+        }
         let _watch = path.map(|path| {
             let ctx = ctx.clone();
             let executor = Arc::downgrade(executor);
             let registry = control.metrics.text_overrides.clone();
             let watched = path.to_path_buf();
             let reload = move || {
+                crate::config_live::reload_file_history(&ctx, Some(watched.clone()));
                 match crate::subc_config::catalog_user_config(Some(&watched)) {
                     Ok(config) => {
                         registry.configure(&config);
@@ -330,6 +326,7 @@ pub(super) async fn drive_first_view(
     // declaration that timed out or failed in transit is sent again on the
     // next attempt.
     let declared = std::sync::atomic::AtomicBool::new(false);
+    let path_refused = std::sync::atomic::AtomicBool::new(false);
     let mut retry_delay: Option<Duration> = None;
     let mut backoff = FETCH_RETRY_MIN;
     loop {
@@ -337,6 +334,7 @@ pub(super) async fn drive_first_view(
         let attempt_declare = !declared.load(std::sync::atomic::Ordering::Acquire);
         let delay = retry_delay.take();
         let declared = &declared;
+        let path_refused = &path_refused;
         // True while the attempt only waits out its backoff and has no request
         // in flight, so a `config.changed` push can restart it at once.
         let backing_off = std::sync::atomic::AtomicBool::new(delay.is_some());
@@ -353,12 +351,29 @@ pub(super) async fn drive_first_view(
                 .as_ref()
                 .ok_or(Waiting::DeclarationUnavailable)?;
             if attempt_declare {
-                let _: ConfigDeclareReply = first_request(control, "config.declare", input).await?;
+                let reply: Result<ConfigDeclareReply, _> = request_reply(control, input).await;
+                match reply {
+                    Err(error) if own_file::is_module_path_refusal(&error, &input.user_file) => {
+                        tracing::warn!(code = "path_invalid", path = %input.user_file, "the service refused the settings file");
+                        path_refused.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    reply => {
+                        first_reply("config.declare", reply)?;
+                    }
+                }
                 declared.store(true, std::sync::atomic::Ordering::Release);
             }
+            let local = path_refused.load(std::sync::atomic::Ordering::Acquire);
             let mut rewrite = true;
             let mut ask_until = None;
-            let (mut view, recovery, file_notice) = loop {
+            let (mut view, recovery, mut file_notice) = loop {
+                if local {
+                    let until = tokio::time::Instant::now() + approval::START_TIMEOUT;
+                    let approval = approval::is_on_at_start(control, until).await;
+                    let (view, notice) =
+                        own_file::recover_undeclared(approval, &input.user_file, schema).await;
+                    break (view, None, notice);
+                }
                 match request_reply(control, &ConfigGetRequest::new()).await {
                     Err(error) if own_file::is_file_refusal(&error) => {
                         if let readiness::ControlError::Refused { code, .. } = &error {
@@ -391,20 +406,35 @@ pub(super) async fn drive_first_view(
                 }
             };
             let candidate = view.clone();
+            let provenance = own_file::history_provenance(file_notice.as_ref());
             let apply_ctx = ctx.clone();
             let overrides = control.metrics.text_overrides.clone();
             let applied = tokio::task::spawn_blocking(move || {
-                apply_initial(&apply_ctx, &candidate, &overrides)
+                let result = apply_initial(&apply_ctx, &candidate, &overrides);
+                if matches!(result, Err(Waiting::InvalidSettingsView)) && !history_view_pending(&candidate) {
+                    let user = ApprovedUser::new_with_provenance(ConfigTier {
+                        tier: "user".into(),
+                        source: "Subconscious settings".into(),
+                        doc: candidate.effective.to_string(),
+                    }, provenance);
+                    if let Err(error) = crate::config_live::commit_rejected_daemon_history(&apply_ctx, &user, user.user_snapshot_with_provenance()) {
+                        tracing::warn!(error = %error, "could not commit local history from the refused settings at startup");
+                    }
+                }
+                result
             })
             .await
             .unwrap_or(Err(Waiting::ApplyFailed));
             let tier = match applied {
                 Ok(applied) => applied,
                 Err(reason) => {
-                    report(control, &view, Err(reason.as_str())).await?;
+                    if !local {
+                        report(control, &view, Err(reason.as_str())).await?;
+                    }
                     view = recovery
                         .filter(|view| view.status == ConfigStatus::Active)
                         .ok_or(reason)?;
+                    file_notice = None;
                     let candidate = view.clone();
                     let ctx = ctx.clone();
                     let overrides = control.metrics.text_overrides.clone();
@@ -420,11 +450,35 @@ pub(super) async fn drive_first_view(
             .await
             .map_err(|_| Waiting::CatalogUnavailable)?
             .map_err(|_| Waiting::CatalogUnavailable)?;
-            report(control, &view, Ok(())).await?;
-            Ok::<_, FirstViewError>(Arc::new(
-                Session::new(schema.clone(), ctx.clone(), tier, view, project_views)
-                    .with_user_file(input.user_file.clone(), file_notice),
-            ))
+            let session = Arc::new(
+                Session::new(
+                    schema.clone(),
+                    ctx.clone(),
+                    tier,
+                    view.clone(),
+                    project_views && !local,
+                )
+                .with_user_file(input.user_file.clone(), file_notice)
+                .with_local_file(local),
+            );
+            let startup_ctx = ctx.clone();
+            let user = session.user().clone();
+            let pending = history_view_pending(&view);
+            let history = tokio::task::spawn_blocking(move || {
+                crate::config_live::commit_daemon_history(&startup_ctx, &user, pending)
+            })
+            .await;
+            let result = match history {
+                Ok(Ok(())) => Ok(()),
+                result => {
+                    tracing::warn!(result = ?result, "could not initialize local history");
+                    Err(Waiting::ApplyFailed.as_str())
+                }
+            };
+            if !local {
+                report(control, &view, result).await?;
+            }
+            Ok::<_, FirstViewError>(session)
         };
         tokio::pin!(fetch);
         let mut changed = false;

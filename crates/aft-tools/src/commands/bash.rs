@@ -180,6 +180,9 @@ fn handle_with_preflight(
             params.shell.is_powershell(),
         )
         .is_some();
+    if !remote_requested {
+        crate::agent_child_env::managed_chat::strip_override(&mut params.env);
+    }
     // Keep one scope and upstream-agent snapshot for the ssh-agent and git-route
     // launch hand-off. Ineligible calls retain the existing environment path.
     let local_secret_call = crate::local_secret::eligibility::decide(
@@ -897,6 +900,7 @@ fn handle_with_preflight(
                         );
                     }
                 }
+                crate::agent_child_env::managed_chat::apply_local(&mut overrides);
                 crate::sandbox_spawn::approved_payload_environment(
                     &overrides,
                     &std::env::temp_dir(),

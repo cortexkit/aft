@@ -210,7 +210,7 @@ fn imported_undo_alone_opts_into_guarded_format_and_floor() {
         serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
     assert_eq!(meta["schema_version"], 6);
     assert!(meta["entries"][0]["imported_guard"].is_object());
-    let entry = store.history(SESSION, &path).pop().unwrap();
+    let entry = store.try_history(SESSION, &path).unwrap().pop().unwrap();
     let restore: Value = serde_json::from_str(&restore_metadata_json(&entry)).unwrap();
     assert_eq!(restore["version"], 3);
     assert!(restore["imported_guard"].is_object());

@@ -298,7 +298,7 @@ fn project_control_file_tools_refuse_when_an_outside_directory_is_unreadable() {
     fs::write(root.join("ordinary.json"), "old\n").unwrap();
 
     let permissions = fs::metadata(&external).unwrap().permissions();
-    fs::set_permissions(&external, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&external, fs::Permissions::from_mode(0o000)).unwrap();
     let probe = fs::read_dir(&external);
     let request = RawRequest {
         id: "write-unreadable".into(),

@@ -1,0 +1,28 @@
+{
+  "tool": "glob",
+  "name": "matches",
+  "args": {
+    "pattern": "*.txt"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "files": [
+      "note.txt"
+    ],
+    "total": 1,
+    "complete": true,
+    "truncated": false
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "count": 1,
+      "total": 1,
+      "complete": true,
+      "truncated": false
+    }
+  }
+}

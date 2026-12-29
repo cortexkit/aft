@@ -64,11 +64,13 @@ impl RollbackOutcome {
         self.restored && self.errors.is_empty()
     }
 
-    pub(super) fn append_to(&self, data: &mut Value, checkpoint: &str) {
+    pub(super) fn append_to(&self, data: &mut Value, checkpoint: Option<&str>) {
         data["rollback_complete"] = self.complete().into();
         if !self.complete() {
             data["rollback_error"] = self.errors.join("; ").into();
-            data["recovery_checkpoint"] = checkpoint.into();
+            if let Some(checkpoint) = checkpoint {
+                data["recovery_checkpoint"] = checkpoint.into();
+            }
             if !self.failed_deletions.is_empty() {
                 data["recovery_remove_files"] = self
                     .failed_deletions
@@ -80,14 +82,14 @@ impl RollbackOutcome {
         }
     }
 
-    pub(super) fn failure_message(&self, message: &str, checkpoint: &str) -> String {
+    pub(super) fn failure_message(&self, message: &str, checkpoint: Option<&str>) -> String {
         if self.complete() {
             return message.to_string();
         }
-        let mut message = format!(
-            "{message}; rollback incomplete: {}; recovery checkpoint: {checkpoint}",
-            self.errors.join("; ")
-        );
+        let mut message = format!("{message}; rollback incomplete: {}", self.errors.join("; "));
+        if let Some(checkpoint) = checkpoint {
+            message.push_str(&format!("; recovery checkpoint: {checkpoint}"));
+        }
         // Checkpoints restore pre-existing files but cannot remove a newly
         // created destination. Name the cleanup still required beside it.
         if !self.failed_deletions.is_empty() {

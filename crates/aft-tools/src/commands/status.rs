@@ -142,9 +142,9 @@ mod tests {
         assert_eq!(census_builds.load(Ordering::Relaxed), 0);
         assert!(passive.get("memory").is_none());
         assert_eq!(passive["session"]["id"], "active");
-        assert_eq!(passive["session"]["tracked_files"], 0);
-        assert_eq!(passive["session"]["checkpoints"], 0);
-        assert_eq!(passive["checkpoints_total"], 0);
+        assert!(passive["session"]["tracked_files"].is_null());
+        assert!(passive["session"]["checkpoints"].is_null());
+        assert!(passive["checkpoints_total"].is_null());
         assert!(passive["compression"].get("session").is_some());
         assert_eq!(passive["status_bar_values"]["todos"], 5);
 

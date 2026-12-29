@@ -14,6 +14,8 @@ mod always;
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/closed_login.rs"]
 mod closed_login;
+#[path = "sandbox_escape_tests/command_note.rs"]
+mod command_note;
 #[path = "sandbox_escape_tests/desktop.rs"]
 mod desktop;
 #[cfg(unix)]
@@ -2416,6 +2418,45 @@ async fn sandbox_escape_setting_is_live_and_project_harness_cannot_skip_card() {
     decline_escape(&f, 1, completed).await;
 }
 
+/// A main agent under CortexKit has a level also when nobody wrote one down.
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_allow_works_with_the_level_that_nobody_wrote_down() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = head_with_host(&f);
+    // Only a session under the service gets the default level.
+    f.ctx
+        .app()
+        .set_subc_connection_file(f.ctx.storage_dir().join("connection.json"));
+    let sandbox = f.ctx.config_unpinned().sandbox.clone();
+    assert!(!sandbox.profile_explicit.head && sandbox.profile.head == SandboxMode::Off);
+    publish_escape_setting(&f, SandboxEscape::Allow);
+    let arguments = json!({
+        "command": "printf escaped",
+        "escape_sandbox": "Print a fixture.",
+        "permissions_granted": ["printf escaped"],
+    });
+    let (completed, _touched) = submit_scoped_bash(&f, &identity, "implicit-allow", arguments);
+    let done = escape_reply(completed).await;
+    let response = done.response_for_test();
+    assert!(response.success, "{response:?}");
+    assert!(f.fake.calls("consent.request").is_empty());
+    let level: String = f
+        .ctx
+        .db()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT escapes_level FROM sandbox_escape_records WHERE decision='allowed_by_setting'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(level, "credentials");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_allow_keeps_shell_scanner_and_launches_once() {
@@ -2789,6 +2830,7 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
             None,
             false,
             None,
+            false,
             false,
         )
         .unwrap() else {
@@ -3353,6 +3395,7 @@ async fn card_check_saved_escape_card_keeps_its_outer_require_presence() {
             None,
             true,
             None,
+            false,
             false,
         )
         .unwrap() else {

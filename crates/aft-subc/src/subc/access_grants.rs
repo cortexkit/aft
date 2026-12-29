@@ -426,7 +426,7 @@ pub fn operation(
                 store::revoke_committed(conn, &target, path)
                     .map_err(|e| refusal("grants_unavailable", e.to_string()))
             };
-            let (exact, mut journal) = revoke(&conn, listed)?;
+            let (exact, mut compaction) = revoke(&conn, listed)?;
             drop(conn);
             let (path, removed) = if exact > 0 {
                 (listed.to_path_buf(), exact)
@@ -436,24 +436,22 @@ pub fn operation(
                 let resolved = policy_path(listed);
                 let conn = lock()?;
                 authorize(&conn)?;
-                let (exact, lines) = revoke(&conn, listed)?;
-                journal.extend(lines);
+                let (exact, pending) = revoke(&conn, listed)?;
+                compaction = pending.or(compaction);
                 if exact > 0 {
                     (listed.to_path_buf(), exact)
                 } else {
                     let removed = if resolved.as_os_str() == listed.as_os_str() {
                         0
                     } else {
-                        let (removed, lines) = revoke(&conn, &resolved)?;
-                        journal.extend(lines);
+                        let (removed, pending) = revoke(&conn, &resolved)?;
+                        compaction = pending.or(compaction);
                         removed
                     };
                     (resolved, removed)
                 }
             };
-            for line in journal {
-                line.append();
-            }
+            crate::db::store_journal::finish_revocation(compaction);
             if removed > 0 {
                 // All grant kinds for this key are gone. Tasks record a grant
                 // by scope and path, so they need only one stop scan.
@@ -916,7 +914,7 @@ fn not_held_advice(head: &AccessPolicy, grant: &AccessGrant) -> String {
     };
     let mut advice = format!(". You don't have {access} access to this folder yourself, so you can't give it to a worker.");
     match head.decide_capability(grant.operation, grant.kind, &grant.path) {
-        AccessDecision::Ask => advice.push_str(&format!(" {first_step} The person can then allow the folder on the permission card until your session ends. Then launch the worker again.")),
+        AccessDecision::Ask => advice.push_str(&format!(" {first_step} The person can then allow the folder on the permission card until your session ends. Then launch the worker again. If no card appears, launch the worker without this folder: the worker can ask for it itself.")),
         AccessDecision::Deny(AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_)) => advice
             .push_str(" The person's settings don't allow access outside the project."),
         // No card can lift another denial, and it isn't about the setting.

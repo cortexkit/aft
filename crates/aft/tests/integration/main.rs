@@ -126,6 +126,8 @@ mod landlock_storage_test;
 mod lexical_score_test;
 #[cfg(target_os = "linux")]
 mod linux_allocator_mode_test;
+#[cfg(feature = "test-hooks")]
+mod local_history_boundary_test;
 #[cfg(unix)]
 mod local_secret_ssh_agent_test;
 mod locks_test;
@@ -169,6 +171,7 @@ mod sandbox_native_test;
 mod score_floor_drop_test;
 mod search_index_warm_restart_test;
 mod security_test;
+mod semantic_migration_test;
 mod shared_db_call_ledger_test;
 mod shared_db_contention_test;
 mod shared_index_scope_test;

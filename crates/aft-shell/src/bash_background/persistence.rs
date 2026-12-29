@@ -484,11 +484,16 @@ pub struct PersistedTask {
     /// The launch used a strict sandbox because the command named a saved key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sandbox_confines_saved_keys: bool,
-    /// The command with a saved key failed and reported a refused write.
+    /// The saved key made the command's sandbox stricter than its usual level.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_saved_key_raised: bool,
+    /// The command with a saved key failed and reported a refusal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub saved_key_write_refused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_exec_refusal: Option<super::sandbox_refusal::MacosExecRefusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_msys_refusal: Option<super::sandbox_refusal::WindowsMsysRefusal>,
     /// Settings files changed while the service was known to protect them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settings_protection_notice: bool,
@@ -897,8 +902,10 @@ impl PersistedTask {
             closed_logins: None,
             missed_login: None,
             sandbox_confines_saved_keys: false,
+            sandbox_saved_key_raised: false,
             saved_key_write_refused: false,
             macos_exec_refusal: None,
+            windows_msys_refusal: None,
             settings_protection_notice: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
@@ -1133,8 +1140,10 @@ impl From<BashTaskRow> for PersistedTask {
             closed_logins: None,
             missed_login: None,
             sandbox_confines_saved_keys: false,
+            sandbox_saved_key_raised: false,
             saved_key_write_refused: false,
             macos_exec_refusal: None,
+            windows_msys_refusal: None,
             settings_protection_notice: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
@@ -2362,24 +2371,47 @@ fn delete_task_tombstone(session_dir: &Path, task_id: &str) -> io::Result<bool> 
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    validate_and_cleanup_task_tombstone_metadata(&task, task_id)?;
-    remove_optional_task_directory(&task, IO_DIR, remove_tree_contents)?;
-    remove_optional_task_directory(&task, CONTROL_DIR, remove_control_contents)?;
+    delete_pinned_task_tombstone(&session, &name, &task, task_id)?;
+    Ok(true)
+}
 
-    let current = session.open_dir_at(&name)?;
-    if !current.same_identity(&task)? {
+#[cfg(unix)]
+mod tombstones;
+#[cfg(unix)]
+pub(super) use tombstones::{recover_task_tombstones, task_tombstone_id};
+
+#[cfg(unix)]
+fn delete_pinned_task_tombstone(
+    session: &PinnedDir,
+    name: &OsStr,
+    task: &PinnedDir,
+    task_id: &str,
+) -> io::Result<()> {
+    let current = session.open_dir_at(name)?;
+    if !current.same_identity(task)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "task tombstone identity changed before deletion",
         ));
     }
-    let name = os_cstring(&name)?;
+    validate_and_cleanup_task_tombstone_metadata(task, task_id)?;
+    remove_optional_task_directory(task, IO_DIR, remove_tree_contents)?;
+    remove_optional_task_directory(task, CONTROL_DIR, remove_control_contents)?;
+
+    let current = session.open_dir_at(name)?;
+    if !current.same_identity(task)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "task tombstone identity changed before deletion",
+        ));
+    }
+    let name = os_cstring(name)?;
     let result =
         unsafe { libc::unlinkat(session.file.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2704,8 +2736,11 @@ fn remove_windows_directory_task(
 }
 
 #[cfg(unix)]
+const TASK_TOMBSTONE_PREFIX: &str = ".aft-task-delete-";
+
+#[cfg(unix)]
 fn task_tombstone_prefix(task_id: &str) -> String {
-    format!(".aft-task-delete-{task_id}-")
+    format!("{TASK_TOMBSTONE_PREFIX}{task_id}-")
 }
 
 #[cfg(unix)]
@@ -5124,6 +5159,42 @@ mod tests {
             .expect("a later cleanup pass must resume deletion from the renamed task");
 
         assert_eq!(fs::read_dir(session).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_sweep_reclaims_interrupted_bundle_deletion_after_grace() {
+        use crate::bash_background::BgTaskRegistry;
+        let storage = tempfile::tempdir().unwrap();
+        let (task, mut record) = counted_task(storage.path());
+        record.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+        record.completion_delivered = true;
+        write_task_at(&task, &record).unwrap();
+        fs::write(&task.paths.stdout, vec![b'x'; 1024 * 1024]).unwrap();
+        remove_directory_task_with_io_cleanup(&task, |_| {
+            Err(io::Error::other("I/O cleanup failed"))
+        })
+        .expect_err("simulate an interrupted deletion after rename");
+        let name = find_task_tombstone(&task.dirs.session, &task.paths.task_id)
+            .unwrap()
+            .unwrap();
+        let tombstone = task.paths.session_dir.join(name);
+        let capture = tombstone.join("io/stdout");
+
+        BgTaskRegistry::default()
+            .maybe_gc_persisted(storage.path())
+            .unwrap();
+        assert_eq!(fs::metadata(&capture).unwrap().len(), 1024 * 1024);
+        let later = SystemTime::now() + Duration::from_secs(2 * 86400);
+        for _ in 0..3 {
+            BgTaskRegistry::default()
+                .gc_persisted_with_clock(storage.path(), || later, true)
+                .unwrap();
+        }
+        assert!(
+            !tombstone.exists(),
+            "a later sweep should discover the renamed bundle"
+        );
     }
 
     #[cfg(unix)]

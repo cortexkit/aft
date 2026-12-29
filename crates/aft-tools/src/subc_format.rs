@@ -16,16 +16,10 @@ use denied_note::{prepend_callgraph_skipped_denied, with_denied_note};
 
 const MAX_UNCHECKED_FILES_IN_FOOTER: usize = 10;
 
-/// Soft threshold for a whole-file read that was NOT truncated: when the
-/// returned text exceeds this many bytes, append a gentle note that range
-/// parameters exist, so the agent knows it can narrow a large read without
-/// being told it lost content (it did not).
-const READ_SOFT_NOTE_BYTES: usize = 20 * 1024;
-
-/// One-line, non-scolding note appended when a whole file read is large but
-/// complete. Names both parameter shapes the agent can use to narrow it.
-const READ_SOFT_NOTE: &str =
-    "\n(File is large; use startLine/endLine or offset/limit to read a section.)";
+/// A complete read of a whole file names the end of the file when its text is
+/// larger than this. A hint about ranges there sent agents to the line after
+/// the last one, because it reads as if more lines follow.
+const READ_END_NOTE_BYTES: usize = 20 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutlineMode {
@@ -2062,25 +2056,38 @@ fn format_attachment_size(bytes: u64) -> String {
     }
 }
 
-pub(crate) fn format_read_footer(agent_specified_range: bool, data: &Value) -> String {
-    if agent_specified_range {
-        return String::new();
+/// The line after a read that shows the last line of the file, in the words of
+/// OpenCode's own read tool. Without it, an agent asks for the next line to
+/// find out if there is one. A GitHub document can miss a part and still show
+/// its last line, so the read itself must call its reply complete.
+fn end_of_file_note(data: &Value) -> String {
+    let end = data.get("end_line").and_then(Value::as_u64);
+    match data.get("total_lines").and_then(Value::as_u64) {
+        Some(total) if data["complete"] == true && total > 0 && end == Some(total) => {
+            format!("\n(End of file - total {total} lines)")
+        }
+        _ => String::new(),
     }
-    if !data
-        .get("truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        // Not truncated. If the caller read the file whole and it came back
-        // large, offer a soft note that ranges exist — but only when the
-        // caller did not already pick a range (checked above).
+}
+
+pub(crate) fn format_read_footer(agent_specified_range: bool, data: &Value) -> String {
+    let truncated = data.get("truncated").and_then(Value::as_bool);
+    if agent_specified_range {
+        return if truncated == Some(false) {
+            end_of_file_note(data)
+        } else {
+            String::new()
+        };
+    }
+    if !truncated.unwrap_or(false) {
+        // Not truncated: a large file is complete here, so say that it ends.
         let content_len = data
             .get("content")
             .and_then(Value::as_str)
             .map(str::len)
             .unwrap_or(0);
-        if content_len > READ_SOFT_NOTE_BYTES {
-            return READ_SOFT_NOTE.to_string();
+        if content_len > READ_END_NOTE_BYTES {
+            return end_of_file_note(data);
         }
         return String::new();
     }

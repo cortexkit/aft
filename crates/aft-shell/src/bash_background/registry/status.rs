@@ -186,8 +186,10 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         sudo_refusal: metadata.sudo_refusal.clone(),
         app_launch_blocked: metadata.app_launch_blocked,
         missed_login: metadata.missed_login.clone(),
-        saved_key_write_refused: metadata.saved_key_write_refused,
+        saved_key_write_refused: metadata.sandbox_saved_key_raised
+            && metadata.saved_key_write_refused,
         macos_exec_refusal: metadata.macos_exec_refusal,
+        windows_msys_refusal: metadata.windows_msys_refusal,
         settings_protection_notice: metadata.settings_protection_notice,
         changed_files: None,
         info: BgTaskInfo {
@@ -688,6 +690,17 @@ impl BgTaskRegistry {
         };
         let _ = self.poll_task(&task);
         task.is_terminal()
+    }
+
+    /// Subscribe independently of the caller's wait or completion notice delivery.
+    /// Task lookup can read storage; callers on the frame loop must do it elsewhere.
+    pub fn command_end(
+        &self,
+        task_id: &str,
+        session_id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<CommandEnd>> {
+        let task = self.task_for_session(task_id, session_id)?;
+        Some(task.remote_control.subscribe())
     }
 
     /// Read a finished task's files without registering tasks, rewriting records,

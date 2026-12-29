@@ -189,29 +189,24 @@ export const AST_SAFETY_PART = needsTools("safety", [
   " checkpoint before bulk replacements.",
 ]);
 
-export function writeBackupParts(enabled: boolean): DescriptionParts {
-  return enabled
-    ? [
-        "Existing files are backed up before overwriting",
-        needsTools("safety", [" (undo via ", toolName("safety"), ")"]),
-        ".",
-      ]
-    : ["Backup capture is disabled by user config."];
+export function writeBackupParts(): DescriptionParts {
+  return [
+    "Existing files are backed up before overwriting",
+    needsTools("safety", [" (undo via ", toolName("safety"), ")"]),
+    ", unless local history is off.",
+  ];
 }
 
-export function deleteBackupParts(enabled: boolean, quoteSafety: boolean): DescriptionParts {
-  if (!enabled) {
-    return [
-      "Backup capture is disabled by user config, so this tool does not create undo snapshots. A directory tree containing a mount point of another filesystem is still refused. ",
-    ];
-  }
+export function deleteBackupParts(quoteSafety: boolean): DescriptionParts {
   const quote = quoteSafety ? "`" : "";
   return [
+    "Each file is backed up before deletion",
     needsTools("safety", [
-      `Each file is backed up before deletion — use ${quote}`,
+      ` (use ${quote}`,
       toolName("safety"),
-      ` undo${quote} to recover any of them. `,
+      ` undo${quote} to recover any of them)`,
     ]),
+    ". If local history is off, a deletion is final. ",
     "A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces",
     needsTools("bash", [", or use ", toolName("bash"), " `rm -rf` when no undo is needed"]),
     ". ",

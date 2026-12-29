@@ -30,7 +30,10 @@ use crate::symbols::Symbol;
 pub type StoreAdapterResult<T> = Result<T, CallGraphStoreError>;
 
 mod tracked_bindings;
-use tracked_bindings::{declaration_scope, local_definition, luau_declared_names, TrackedBindings};
+use tracked_bindings::{
+    callback_with_parameter, declaration_scope, is_function, local_definition, luau_declared_names,
+    TrackedBindings,
+};
 
 pub use crate::list_surfaces::callgraph as callgraph_surface;
 pub use callgraph_surface::*;
@@ -2118,8 +2121,14 @@ fn trace_data_inner(
     let definition = (current_depth == 0)
         .then(|| local_definition(body_node, source, tracking_name))
         .flatten();
+    let callback = (current_depth == 0 && definition.is_none())
+        .then(|| callback_with_parameter(body_node, source, tracking_name))
+        .flatten();
     let mut tracked =
         TrackedBindings::with_origin(tracking_name, tracking_approximate || stale, definition);
+    if let Some(callback) = callback {
+        tracked.follow_callback_parameter(callback, tracking_name);
+    }
     walk_for_data_flow(
         store,
         symbol_cache,
@@ -2188,11 +2197,11 @@ fn walk_for_data_flow(
                 visited,
             )?;
         }
-        // Parallel assignments are not attributed. Discard overwritten names
-        // rather than claiming that their old values survive the assignment.
+        // A parallel assignment cannot be traced to its individual values.
+        // An old value survives only if the assignment might not run.
         if kind == "assignment_statement" {
             for (name, _) in crate::luau::assignment_pairs(node) {
-                tracked.kill(&trace_node_text(name, source));
+                tracked.overwrite(&trace_node_text(name, source), control_flow_uncertain);
             }
         } else {
             for name in luau_declared_names(node, source) {
@@ -2263,20 +2272,37 @@ fn walk_for_data_flow(
         )?;
     }
 
-    let is_function = function_container(kind)
+    let is_function = is_function(node)
         || (lang == crate::parser::LangId::Luau
             && matches!(kind, "local_function_declaration" | "function_definition"));
-    let descendants_uncertain = control_flow_uncertain
-        || conditional_flow_container(kind)
-        || (is_function && origin_function_seen);
+    let nested_function = is_function && origin_function_seen;
+    let descendants_uncertain = control_flow_uncertain || nested_function;
     let descendants_origin_function_seen = origin_function_seen || is_function;
-    let scoped = declaration_scope(kind);
+    let scoped = declaration_scope(kind) || nested_function;
     if scoped {
         tracked.enter_block();
     }
     let mut cursor = node.walk();
+    let mut parameters_shadowed = false;
     if cursor.goto_first_child() {
         loop {
+            let field = cursor.field_name();
+            // Python defaults run outside the function. JavaScript and
+            // TypeScript defaults already see the parameter scope.
+            if nested_function
+                && !parameters_shadowed
+                && (field == Some("body")
+                    || (matches!(field, Some("parameter" | "parameters"))
+                        && matches!(
+                            lang,
+                            crate::parser::LangId::JavaScript
+                                | crate::parser::LangId::TypeScript
+                                | crate::parser::LangId::Tsx
+                        )))
+            {
+                tracked.shadow_parameters(node, source);
+                parameters_shadowed = true;
+            }
             walk_for_data_flow(
                 store,
                 symbol_cache,
@@ -2290,7 +2316,7 @@ fn walk_for_data_flow(
                 rel_file,
                 max_depth,
                 current_depth,
-                descendants_uncertain,
+                descendants_uncertain || conditional_flow_child(kind, field),
                 descendants_origin_function_seen,
                 hops,
                 depth_limited,
@@ -2444,25 +2470,52 @@ fn is_identifier_reference(node: Node<'_>) -> bool {
         })
 }
 
-fn conditional_flow_container(kind: &str) -> bool {
+fn conditional_flow_child(kind: &str, field: Option<&str>) -> bool {
+    // Rust evaluates these operands before choosing an arm or deciding
+    // whether the loop body will run. An overwrite there cannot be skipped.
+    if matches!(
+        (kind, field),
+        ("if_expression" | "while_expression", Some("condition"))
+            | ("match_expression" | "for_expression", Some("value"))
+    ) {
+        return false;
+    }
     matches!(
         kind,
         "if_statement"
+            | "if_expression"
             | "else_clause"
             | "conditional_expression"
             | "ternary_expression"
             | "switch_statement"
             | "switch_expression"
+            | "expression_switch_statement"
+            | "type_switch_statement"
+            | "select_statement"
             | "match_expression"
+            | "match_statement"
             | "when_expression"
             | "for_statement"
+            | "for_expression"
             | "for_in_statement"
             | "for_each_statement"
             | "while_statement"
+            | "while_expression"
+            | "loop_expression"
             | "do_statement"
             | "try_statement"
             | "catch_clause"
             | "finally_clause"
+            | "if"
+            | "unless"
+            | "if_modifier"
+            | "unless_modifier"
+            | "case"
+            | "for"
+            | "while"
+            | "until"
+            | "while_modifier"
+            | "until_modifier"
     )
 }
 

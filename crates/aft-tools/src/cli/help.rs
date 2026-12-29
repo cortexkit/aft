@@ -299,7 +299,7 @@ fn command(path: &str) -> &Command {
 }
 
 pub fn print_usage(path: &str) {
-    print!("{}", usage_for(path));
+    cortexkit_cli_output::out!("{}", usage_for(path));
 }
 
 pub fn usage_for(path: &str) -> String {
@@ -445,14 +445,17 @@ impl<'a> Invocation<'a> {
         if self.json() {
             let error = error.to_string();
             if usage {
-                println!("{}", serde_json::json!({"error": error, "help": help}));
+                cortexkit_cli_output::outln!(
+                    "{}",
+                    serde_json::json!({"error": error, "help": help})
+                );
             } else {
-                println!("{}", serde_json::json!({"error": error}));
+                cortexkit_cli_output::outln!("{}", serde_json::json!({"error": error}));
             }
         } else if usage {
-            eprintln!("{error}; see {help}");
+            cortexkit_cli_output::errln!("{error}; see {help}");
         } else {
-            eprintln!("{error}");
+            cortexkit_cli_output::errln!("{error}");
         }
     }
 

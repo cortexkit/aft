@@ -442,6 +442,10 @@ fn run_entry() -> std::process::ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
+    #[cfg(target_os = "macos")]
+    if args.first().is_some_and(|arg| arg == "--guarded-search") {
+        return cli::sandbox_launch::guarded_search::run(&args[1..]);
+    }
     // sudo askpass receives only the prompt as an argument, so it selects the
     // helper by executable name instead of the explicit helper-mode token.
     // Check before argument parsing, which would reject the prompt as a command.
@@ -458,11 +462,11 @@ fn run_entry() -> std::process::ExitCode {
             std::process::exit(code);
         }
         if invocation.version_requested() {
-            println!("aft {}", env!("CARGO_PKG_VERSION"));
+            cortexkit_cli_output::outln!("aft {}", env!("CARGO_PKG_VERSION"));
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--causes" {
-            print!("{}", doctor::cause_list().to_json());
+            print_document(&doctor::cause_list().to_json());
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--manifest" {
@@ -470,10 +474,8 @@ fn run_entry() -> std::process::ExitCode {
                 option_env!("AFT_BUILD_GIT_SHA"),
                 option_env!("AFT_BUILD_GIT_SHA_ABSENCE_REASON"),
             );
-            println!(
-                "{}",
-                serde_json::to_string(&manifest).expect("serialize AFT manifest")
-            );
+            let manifest = serde_json::to_string(&manifest).expect("serialize AFT manifest");
+            print_document(&format!("{manifest}\n"));
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.is_doctor() {
@@ -498,6 +500,15 @@ fn run_cache_command(path: &str, argv: Vec<std::ffi::OsString>) -> i32 {
             cli::help::print_usage("cache");
             0
         }
+    }
+}
+
+/// Print a document that another program reads. It exits with an error if the
+/// document can't be handed over.
+fn print_document(document: &str) {
+    if let Err(error) = cortexkit_cli_output::write_all(document.as_bytes()) {
+        cortexkit_cli_output::errln!("aft: could not write the output: {error}");
+        std::process::exit(1);
     }
 }
 
@@ -619,7 +630,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // floor, so it must stay side-effect free: no storage, no logging, no
     // PATH probe.
     if invocation.path() == "--formats" {
-        println!("{}", aft::persisted_format::formats_json());
+        print_document(&format!("{}\n", aft::persisted_format::formats_json()));
         return;
     }
 
@@ -848,9 +859,9 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         // Nothing is known yet about settings approval, so leave the user's
         // settings file as it is until the service has said that it is off.
         aft_base::settings_approval::expect_service();
-        // Pass the user file path to Subconscious in the settings declaration.
-        // Only a daemon that does not advertise config.gate uses the legacy file read.
-        let user_config_path = aft::subc_config::startup_cortexkit_user_config_path();
+        // Keep the selected user file for the lifetime of the module, including
+        // local reads when a service cannot supply its settings.
+        let user_config_path = aft::subc_config::startup_module_user_config_path();
         // AFT_TEST_HOLD_ORT_SECTION holds an ORT section open during shutdown,
         // without loading ORT or relying on inference speed. Release builds
         // ignore the environment variable.
@@ -964,6 +975,10 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     aft::subc::register_tool_callbacks();
     let app = App::default_shared();
     let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), Config::default()));
+    aft::config_live::reload_file_history(
+        &ctx,
+        aft::subc_config::startup_cortexkit_user_config_path(),
+    );
     // Same catalog as in subc mode, written before the first request.
     aft_engine::engram_catalog::refresh_catalog(&ctx.storage_dir());
     ctx.set_daemonless_query_mode(true);
@@ -1899,7 +1914,63 @@ fn dispatch_config_probe_for_test(ctx: &AppContext) {
 }
 
 fn dispatch(req: RawRequest, ctx: &AppContext) -> Response {
-    aft::native_route::with_native_route(req, ctx, dispatch_on_route)
+    with_standalone_history(req, ctx, |req| {
+        aft::native_route::with_native_route(req, ctx, dispatch_on_route)
+    })
+}
+
+fn with_standalone_history(
+    req: RawRequest,
+    ctx: &AppContext,
+    run: impl FnOnce(RawRequest) -> Response,
+) -> Response {
+    use aft::backup::boundary::current_history_admission;
+    let (name, params) = standalone_history_inputs(&req);
+    if !aft::commands::history_access::uses_history(name, params) {
+        return run(req);
+    }
+    let _config = ctx.pin_config();
+    let admission = ctx.admit_local_history(ctx.config().harness.as_ref());
+    if let Some(response) = aft::commands::history_access::refusal(admission, name, params, &req.id)
+    {
+        return response;
+    }
+    let install = current_history_admission().is_none().then_some(admission);
+    run_with_history(install, || run(req))
+}
+
+fn standalone_history_inputs(req: &RawRequest) -> (&str, &serde_json::Value) {
+    let name = tool_call_name(&req).unwrap_or(&req.command);
+    let params = if req.command == "tool_call" {
+        req.params
+            .get("arguments")
+            .or_else(|| req.params.get("args"))
+            .unwrap_or(&req.params)
+    } else {
+        &req.params
+    };
+    (name, params)
+}
+
+fn standalone_offload_history(
+    req: &RawRequest,
+    ctx: &AppContext,
+    config: &Config,
+) -> Option<aft::backup::boundary::HistoryAdmission> {
+    let (name, params) = standalone_history_inputs(req);
+    aft::commands::history_access::uses_history(name, params)
+        .then(|| ctx.admit_local_history(config.harness.as_ref()))
+}
+
+fn run_with_history<R>(
+    admission: Option<aft::backup::boundary::HistoryAdmission>,
+    run: impl FnOnce() -> R,
+) -> R {
+    if let Some(admission) = admission {
+        aft::backup::boundary::with_history_admission(admission, run)
+    } else {
+        run()
+    }
 }
 
 fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
@@ -1923,8 +1994,9 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     let (watcher_pending, callgraph_pending) =
         aft::response_finalize::query_pending(ctx, &req.command);
     let requester = (req.id.clone(), req.session().to_owned());
-    let _finish_undo_steps = (!aft::run_tool_call::is_read_only_request(&req))
-        .then(|| aft::run_tool_call::FinishUndoSteps(ctx));
+    let _finish_undo_steps = (req.command != "configure"
+        && !aft::run_tool_call::is_read_only_request(&req))
+    .then(|| aft::run_tool_call::FinishUndoSteps(ctx));
     let close_data_walks = matches!(
         req.command.as_str(),
         "grep" | "glob" | "semantic_search" | "outline" | "zoom"
@@ -2020,30 +2092,6 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         "outline" => aft::commands::outline::handle_outline(&req, ctx),
         "zoom" => aft::commands::zoom::handle_zoom(&req, ctx),
         "read" => aft::commands::read::handle_read(&req, ctx),
-        "undo" | "undo_preview"
-            if ctx.config().backup.enabled == Some(false)
-                && ctx
-                    .backup()
-                    .lock()
-                    .latest_skipped_reason_for_undo(req.session(), None)
-                    .is_none() =>
-        {
-            Response::error(
-                &req.id,
-                "backups_disabled",
-                "Backup tools are disabled by configuration.",
-            )
-        }
-        "edit_history" | "checkpoint" | "checkpoint_paths" | "restore_checkpoint"
-        | "list_checkpoints"
-            if ctx.config().backup.enabled == Some(false) =>
-        {
-            Response::error(
-                &req.id,
-                "backups_disabled",
-                "backups disabled by user config",
-            )
-        }
         "undo" => aft::commands::undo::handle_undo(&req, ctx),
         "undo_preview" => aft::commands::undo::handle_undo_preview(&req, ctx),
         "edit_history" => aft::commands::edit_history::handle_edit_history(&req, ctx),
@@ -2214,26 +2262,29 @@ fn handle_dispatch_deferred(req: RawRequest, ctx: Arc<AppContext>) -> DispatchOu
     let disconnected_request_id = request_id.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     let admitted_config = ctx.config();
+    let history = standalone_offload_history(&req, &ctx, &admitted_config);
     let ask_route = aft::access_policy::capture_ask_route();
     #[cfg(test)]
     let probe = DEFERRED_DISPATCH_PROBE.with(|probe| probe.borrow_mut().take());
     thread::spawn(move || {
-        let _ask_route = ask_route.install();
-        let _cancellation = aft::executor::install_job_cancellation(worker_cancellation);
-        let _config_pin = ctx.pin_config_to(admitted_config);
-        #[cfg(test)]
-        if let Some(probe) = probe {
-            probe(&ctx);
-        }
-        let command = req.command.clone();
-        let id = req.id.clone();
-        complete_deferred_dispatch(
-            &id,
-            &command,
-            tx,
-            || log_ctx::with_context(worker_log_session, || dispatch(req, &ctx)),
-            wake_standalone_loop_for_deferred_response,
-        );
+        run_with_history(history, || {
+            let _ask_route = ask_route.install();
+            let _cancellation = aft::executor::install_job_cancellation(worker_cancellation);
+            let _config_pin = ctx.pin_config_to(admitted_config);
+            #[cfg(test)]
+            if let Some(probe) = probe {
+                probe(&ctx);
+            }
+            let command = req.command.clone();
+            let id = req.id.clone();
+            complete_deferred_dispatch(
+                &id,
+                &command,
+                tx,
+                || log_ctx::with_context(worker_log_session, || dispatch(req, &ctx)),
+                wake_standalone_loop_for_deferred_response,
+            );
+        })
     });
 
     DispatchOutcome::Deferred(
@@ -2315,14 +2366,16 @@ fn handle_cancel_request(req: &RawRequest, pending: &mut PendingResponses) -> Re
 
 fn dispatch_outcome(req: RawRequest, ctx: &Arc<AppContext>) -> DispatchOutcome {
     let mut deferred = None;
-    let response = aft::native_route::with_native_route(req, ctx, |req, _| {
-        match dispatch_outcome_on_route(req, ctx) {
-            DispatchOutcome::Immediate(response) => response,
-            DispatchOutcome::Deferred(pending) => {
-                deferred = Some(pending);
-                Response::success("native-deferred", serde_json::json!({}))
+    let response = with_standalone_history(req, ctx, |req| {
+        aft::native_route::with_native_route(req, ctx, |req, _| {
+            match dispatch_outcome_on_route(req, ctx) {
+                DispatchOutcome::Immediate(response) => response,
+                DispatchOutcome::Deferred(pending) => {
+                    deferred = Some(pending);
+                    Response::success("native-deferred", serde_json::json!({}))
+                }
             }
-        }
+        })
     });
     deferred
         .map(DispatchOutcome::Deferred)
@@ -2501,21 +2554,24 @@ fn dispatch_with_offloaded_validation(req: RawRequest, ctx: Arc<AppContext>) -> 
     let (tx, rx) = mpsc::channel::<OffloadedEditEvent>();
     let started_tx = tx.clone();
     let admitted_config = ctx.config();
+    let history = standalone_offload_history(&req, &ctx, &admitted_config);
     let ask_route = aft::access_policy::capture_ask_route();
     thread::spawn(move || {
-        let _ask_route = ask_route.install();
-        let _wake = CompletionWake(Some(wake_standalone_loop_for_deferred_response));
-        let tx = tx;
-        let _config_pin = ctx.pin_config_to(admitted_config);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            aft::edit::with_full_validation_start_hook(
-                Box::new(move || {
-                    let _ = started_tx.send(OffloadedEditEvent::ValidationStarted);
-                }),
-                || log_ctx::with_context(worker_log_session, || dispatch(req, &ctx)),
-            )
-        }));
-        let _ = tx.send(OffloadedEditEvent::Finished(result));
+        run_with_history(history, || {
+            let _ask_route = ask_route.install();
+            let _wake = CompletionWake(Some(wake_standalone_loop_for_deferred_response));
+            let tx = tx;
+            let _config_pin = ctx.pin_config_to(admitted_config);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                aft::edit::with_full_validation_start_hook(
+                    Box::new(move || {
+                        let _ = started_tx.send(OffloadedEditEvent::ValidationStarted);
+                    }),
+                    || log_ctx::with_context(worker_log_session, || dispatch(req, &ctx)),
+                )
+            }));
+            let _ = tx.send(OffloadedEditEvent::Finished(result));
+        })
     });
 
     match rx.recv() {
@@ -4920,8 +4976,25 @@ mod watcher_filter_tests {
                 &ctx,
             );
             assert!(!response.success, "{command} unexpectedly succeeded");
-            assert_eq!(response.data["code"], "backups_disabled");
+            assert_eq!(
+                response.data,
+                serde_json::json!({
+                    "code": "backups_disabled",
+                    "message": "Local history is off on this computer."
+                })
+            );
         }
+        let wrapped = dispatch(
+            RawRequest {
+                id: "wrapped-history".into(),
+                command: "tool_call".into(),
+                params: serde_json::json!({"name":"aft_safety", "arguments":{"op":"history", "path":"issue://invalid"}}),
+                session_id: None,
+                lsp_hints: None,
+            },
+            &ctx,
+        );
+        assert_eq!(wrapped.data["code"], "backups_disabled");
     }
 
     #[test]
@@ -5420,6 +5493,7 @@ mod policy_environment_startup_tests {
             ("aft::subc::AdoptedRegistration::adopt(", 1),
             ("cli::fix_config::run(", 1),
             ("aft::subc_config::startup_cortexkit_user_config_path(", 1),
+            ("aft::subc_config::startup_module_user_config_path(", 1),
             ("AppContext::from_app(", 2),
             ("Config::default(", 2),
         ] {

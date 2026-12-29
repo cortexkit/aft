@@ -94,6 +94,8 @@ fn grep_single_file_150_matches_pages_by_offset() {
     );
     assert_eq!(data["rendered_matches"], 40);
     assert_eq!(data["next_offset"], 40);
+    assert_eq!(data["complete"], true);
+    assert_eq!(data["matches_complete"], false);
     assert!(text.contains("(More lines; continue with offset=40.)"));
     assert!(
         text.ends_with("shown 40 of 150 rows (cap) · narrow: offset, path, include"),
@@ -125,6 +127,7 @@ fn grep_single_file_150_matches_pages_by_offset() {
     );
     assert_eq!(data["rendered_matches"], 10);
     assert!(data["next_offset"].is_null());
+    assert!(data.get("matches_complete").is_none());
     assert!(!text.contains("continue with offset"));
     assert!(
         text.ends_with("shown 10 of 150 rows (cap) · narrow: path, include"),

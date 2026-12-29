@@ -13,7 +13,7 @@ use aft_base::call_places;
 
 use super::content_target::{language_link, validate_content_path};
 use super::edit_symbol::{defined_in_another_file, display_from_root};
-use super::multi_file::discard_undo_steps_except;
+use super::multi_file::{discard_undo_steps_except, history_is_off, save_rollback_checkpoint};
 use super::rollback_outcome::RollbackOutcome;
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
@@ -275,19 +275,29 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     // --- Read source file ---
     let mut captures = HashMap::new();
     let mut versions = HashMap::new();
+    let history_off = history_is_off(ctx);
+    let read = |path: &Path| {
+        if history_off {
+            let bytes = CapturedRegularFile::read_without_capture(path)?;
+            let text = String::from_utf8(bytes).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error())
+            })?;
+            return Ok((text, None));
+        }
+        match CapturedRegularFile::read_text(path)? {
+            Some((capture, text)) => Ok((text, Some(capture))),
+            None => call_places::read_to_string(path).map(|text| (text, None)),
+        }
+    };
     let mut source_version =
         edit::mutation::Version::existing(source_path, std::sync::Arc::from([]));
-    let source_content = match CapturedRegularFile::read_text(source_path) {
-        Ok(Some((capture, source))) => {
-            captures.insert(source_path.to_path_buf(), capture);
+    let source_content = match read(source_path) {
+        Ok((source, capture)) => {
+            if let Some(capture) = capture {
+                captures.insert(source_path.to_path_buf(), capture);
+            }
             source
         }
-        Ok(None) => match call_places::read_to_string(source_path) {
-            Ok(source) => source,
-            Err(error) => {
-                return Response::error(&req.id, "file_not_found", format!("{}: {}", file, error));
-            }
-        },
         Err(error) => {
             return Response::error(&req.id, "file_not_found", format!("{}: {}", file, error));
         }
@@ -364,15 +374,13 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         edit::mutation::Version::missing(dest_path)
     };
     let dest_content = if dest_path.exists() {
-        match CapturedRegularFile::read_text(dest_path) {
-            Ok(Some((capture, content))) => {
-                captures.insert(dest_path.to_path_buf(), capture);
+        match read(dest_path) {
+            Ok((content, capture)) => {
+                if let Some(capture) = capture {
+                    captures.insert(dest_path.to_path_buf(), capture);
+                }
                 content
             }
-            Ok(None) => match call_places::read_to_string(dest_path) {
-                Ok(content) => content,
-                Err(error) => return Response::error(&req.id, "io_error", error.to_string()),
-            },
             Err(error) => return Response::error(&req.id, "io_error", error.to_string()),
         }
     } else {
@@ -444,15 +452,9 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         }
         let mut version =
             edit::mutation::Version::existing(consumer_file, std::sync::Arc::from([]));
-        let (consumer_content, consumer_capture) =
-            match CapturedRegularFile::read_text(consumer_file) {
-                Ok(Some((capture, content))) => (content, Some(capture)),
-                Ok(None) => match call_places::read_to_string(consumer_file) {
-                    Ok(content) => (content, None),
-                    Err(_) => continue,
-                },
-                Err(_) => continue,
-            };
+        let Ok((consumer_content, consumer_capture)) = read(consumer_file) else {
+            continue;
+        };
 
         match rewrite_consumer_imports(
             &consumer_content,
@@ -520,8 +522,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             return Response::error(&req.id, error.code(), error.to_string());
         }
     }
-    let checkpoint_name = format!("move_symbol-{symbol_name}-{op_id}");
-    {
+    let checkpoint_name = {
         let mut all_files: Vec<PathBuf> = vec![source_path.to_path_buf()];
         if dest_path.exists() {
             all_files.push(dest_path.to_path_buf());
@@ -530,18 +531,17 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             all_files.push(path.clone());
         }
 
-        let backup_store = ctx.backup().lock();
-        let mut cp_store = ctx.checkpoint().lock();
-        if let Err(e) = cp_store.create_from_captures(
+        match save_rollback_checkpoint(
+            ctx,
             req.session(),
-            &checkpoint_name,
+            format!("move_symbol-{symbol_name}-{op_id}"),
             all_files,
-            &backup_store,
             &mut captures,
         ) {
-            return Response::error(&req.id, e.code(), e.to_string());
+            Ok(name) => name,
+            Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
         }
-    }
+    };
 
     let mut backup_ids: Vec<String> = Vec::new();
     let dest_existed = dest_path.exists();
@@ -583,10 +583,19 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
                 Ok(Some(id)) => backup_ids.push(id),
                 Ok(None) if path == source_path => {
                     source_recorded = false;
-                    break;
                 }
                 Ok(None) => {}
                 Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
+            }
+            if !source_recorded {
+                // No destination or consumer history can be recorded when undo
+                // cannot restore the source. Still check every mutation target.
+                for path in refs.iter().copied().filter(|path| *path != source_path) {
+                    if let Err(e) = crate::backup::check_mutation_storage(path) {
+                        return Response::error(&req.id, e.code(), e.to_string());
+                    }
+                }
+                break;
             }
         }
         if source_recorded && dest_existed {
@@ -642,7 +651,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             new_files,
             code,
             message,
-            &checkpoint_name,
+            checkpoint_name.as_deref(),
             &outcome,
         )
     };
@@ -856,10 +865,12 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         "ok": true,
         "files_modified": files_modified,
         "consumers_updated": consumers_updated,
-        "checkpoint_name": checkpoint_name,
         "backup_ids": backup_ids,
         "results": results,
     });
+    if let Some(checkpoint_name) = checkpoint_name {
+        result["checkpoint_name"] = serde_json::json!(checkpoint_name);
+    }
     if let Some(validation) = validation {
         result["output"] = serde_json::json!(validation.summary());
     }
@@ -3009,7 +3020,7 @@ fn move_error(
     new_files: &[PathBuf],
     code: &str,
     message: &str,
-    checkpoint: &str,
+    checkpoint: Option<&str>,
     outcome: &RollbackOutcome,
 ) -> Response {
     let mut rolled_back: Vec<serde_json::Value> = written_files
@@ -3773,7 +3784,7 @@ mod rollback_tests {
             &[],
             MOVE_FAILED,
             "write failed; the move was rolled back and nothing changed",
-            "checkpoint",
+            Some("checkpoint"),
             &outcome,
         );
         assert_eq!(response.data["rollback_complete"], false);
@@ -3826,7 +3837,7 @@ mod rollback_tests {
             std::slice::from_ref(&created),
             MOVE_FAILED,
             "write failed",
-            "checkpoint",
+            Some("checkpoint"),
             &outcome,
         );
         assert_eq!(response.data["rollback_complete"], false);
@@ -3874,7 +3885,7 @@ mod rollback_tests {
             std::slice::from_ref(&created),
             MOVE_FAILED,
             "write failed",
-            "checkpoint",
+            Some("checkpoint"),
             &outcome,
         );
         ctx.checkpoint()
@@ -3908,7 +3919,7 @@ mod rollback_tests {
             &[],
             MOVE_FAILED,
             "write failed",
-            "checkpoint",
+            Some("checkpoint"),
             &outcome,
         );
         assert_eq!(response.data["rollback_complete"], true);

@@ -1,1 +1,0 @@
-- Saved sandbox program allowances and output-filter trust follow a registered project when it moves, without passing to a different project at its old folder.

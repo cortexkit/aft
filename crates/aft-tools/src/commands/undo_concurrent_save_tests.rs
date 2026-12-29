@@ -4,14 +4,88 @@
 
 use super::handle_undo;
 use crate::context::AppContext;
+use crate::edit::mutation::set_before_last_look;
 use crate::protocol::{RawRequest, Response};
 use crate::run_tool_call::FinishUndoSteps;
 use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const ORIGINAL: &str = "const value = 1;\n";
 const SAVED: &str = "const value = 'someone else';\n";
+
+#[test]
+fn safety_and_direct_undo_keep_a_save_after_checkpointing_the_earlier_version() {
+    use crate::protocol::DEFAULT_SESSION_ID;
+
+    const SAVED_EARLIER: &str = "const value = 'earlier save';\n";
+    for (safety, by_file) in [(false, false), (false, true), (true, false), (true, true)] {
+        let Fixture { _dir, file, ctx } = fixture();
+        let steps = FinishUndoSteps(&ctx);
+        let written = crate::commands::write::handle_write(
+            &request(
+                "write",
+                json!({"file": file, "content": "const value = 2;\n"}),
+            ),
+            &ctx,
+        );
+        assert!(written.success, "{written:?}");
+        drop(steps);
+        std::fs::write(&file, SAVED_EARLIER).unwrap();
+
+        let undo = if safety {
+            let args = if by_file {
+                json!({"op": "undo", "path": file})
+            } else {
+                json!({"op": "undo"})
+            };
+            let translated =
+                crate::subc_translate::subc_translate_owned("safety", args, file.parent().unwrap())
+                    .unwrap();
+            assert_eq!(translated.command, "undo");
+            request(&translated.command, Value::Object(translated.args))
+        } else {
+            request(
+                "undo",
+                if by_file {
+                    json!({"file": file})
+                } else {
+                    json!({})
+                },
+            )
+        };
+        let saved = file.clone();
+        set_before_last_look(
+            &file,
+            Some(Arc::new(move || std::fs::write(&saved, SAVED).unwrap())),
+        );
+        let result = handle_undo(&undo, &ctx);
+        set_before_last_look(&file, None);
+
+        assert!(!result.success, "{result:?}");
+        assert_eq!(result.data["code"], "file_changed_since_read");
+        assert!(result.data.get("restored").is_none());
+        assert!(result.data.get("backup_id").is_none());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SAVED);
+        let history = ctx
+            .backup()
+            .lock()
+            .try_history(DEFAULT_SESSION_ID, &file)
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(history[0].external_change_checkpoint.is_none());
+
+        let checkpoints = ctx.checkpoint().lock().list(DEFAULT_SESSION_ID).unwrap();
+        assert_eq!(checkpoints.len(), 1, "{checkpoints:?}");
+        let restored = crate::commands::restore_checkpoint::handle_restore_checkpoint(
+            &request("restore_checkpoint", json!({"name": checkpoints[0].name})),
+            &ctx,
+        );
+        assert!(restored.success, "{restored:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SAVED_EARLIER);
+    }
+}
 
 struct Fixture {
     _dir: tempfile::TempDir,

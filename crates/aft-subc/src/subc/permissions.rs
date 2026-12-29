@@ -859,32 +859,33 @@ pub fn apply_revoke(
         program_grants::revoke_committed,
         door_grants::revoke_committed,
     ] {
-        let (program, journal) = revoke_program(&conn, id).map_err(revoke_failure)?;
+        let (program, compaction) = revoke_program(&conn, id).map_err(revoke_failure)?;
         match program {
             Revoke::Revoked(()) => {
                 drop(conn);
-                crate::db::store_journal::append(journal);
+                crate::db::store_journal::finish_revocation(compaction);
                 return Ok((Outcome::Revoked, 0));
             }
             Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
             Revoke::NotFound => {}
         }
     }
-    let (remote, journal) =
+    let (remote, compaction) =
         remote_grant_rows::revoke_committed(&conn, id, requested_at_ms).map_err(revoke_failure)?;
     match remote {
         Revoke::Revoked(()) => {
             drop(conn);
-            crate::db::store_journal::append(journal);
+            crate::db::store_journal::finish_revocation(compaction);
             return Ok((Outcome::Revoked, stop(RevokedGrant::Remote(id))));
         }
         Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
         Revoke::NotFound => {}
     }
-    let (revoked, journal) = access_grant_rows::revoke_live_committed(&conn, id, requested_at_ms)
-        .map_err(revoke_failure)?;
+    let (revoked, compaction) =
+        access_grant_rows::revoke_live_committed(&conn, id, requested_at_ms)
+            .map_err(revoke_failure)?;
     drop(conn);
-    crate::db::store_journal::append(journal);
+    crate::db::store_journal::finish_revocation(compaction);
     Ok(match revoked {
         Revoke::NotFound => (Outcome::NotFound, 0),
         Revoke::KeptRegranted => (Outcome::KeptRegranted, 0),

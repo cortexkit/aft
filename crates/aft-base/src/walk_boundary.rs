@@ -10,10 +10,8 @@ use std::path::{Path, PathBuf};
 
 /// Filesystem identity captured from the root of one recursive walk.
 ///
-/// Unix exposes the device id directly through `MetadataExt::dev`. Windows does
-/// not expose a stable volume serial through `std::fs::Metadata`, so raw
-/// `read_dir` walkers keep their historical behavior there; `ignore::WalkBuilder`
-/// still uses its cross-platform `same_file_system` implementation.
+/// Unix compares device numbers, and Windows compares the volume serials
+/// reported by the same handle query as `ignore::WalkBuilder`.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceBoundary {
     root_device: Option<u64>,
@@ -38,14 +36,52 @@ impl DeviceBoundary {
         F: FnOnce(&Path) -> io::Result<Option<u64>>,
     {
         let Some(root_device) = self.root_device else {
-            // See the type-level Windows note above. There is no std-only volume
-            // serial to compare on Windows, so this intentionally remains a no-op.
             return Ok(true);
         };
         let Some(child_device) = device_lookup(child)? else {
             return Ok(true);
         };
         Ok(same_filesystem_device(root_device, child_device))
+    }
+
+    /// Windows walkers skip directory links without a device comparison. A
+    /// folder mount or junction on a different volume still counts as a mount.
+    #[cfg(windows)]
+    pub fn skips_mount_point(&self, path: &Path) -> io::Result<bool> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+
+        self.skips_mount_point_with(
+            path,
+            |path| {
+                if crate::network_share::withheld(path.parent().unwrap_or(path)) {
+                    return Err(crate::network_share::withheld_error());
+                }
+                let entry = std::fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)?;
+                crate::held_entry::reparse_tag(&entry)
+            },
+            filesystem_device_id,
+        )
+    }
+
+    #[cfg(any(windows, test))]
+    fn skips_mount_point_with(
+        &self,
+        path: &Path,
+        reparse_tag: impl FnOnce(&Path) -> io::Result<Option<u32>>,
+        volume: impl FnOnce(&Path) -> io::Result<Option<u64>>,
+    ) -> io::Result<bool> {
+        if self.root_device.is_none()
+            || reparse_tag(path)? != Some(crate::held_entry::IO_REPARSE_TAG_MOUNT_POINT)
+        {
+            return Ok(false);
+        }
+        self.should_descend_with(path, volume).map(|same| !same)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -141,7 +177,25 @@ pub fn filesystem_device_id(path: &Path) -> io::Result<Option<u64>> {
     Ok(Some(metadata.dev()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn filesystem_device_id(path: &Path) -> io::Result<Option<u64>> {
+    // Even an identity-only open can sign in to a server. Check before following
+    // the path, including any links that lead to a share.
+    if crate::network_share::withheld(path) {
+        return Err(crate::network_share::withheld_error());
+    }
+    let (_, identity) = crate::file_identity::metadata(path)?;
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(device) = simulated_volumes::device_of(path) {
+        return Ok(Some(device));
+    }
+    Ok(match identity {
+        crate::file_identity::FileIdentity::Known { volume, .. } => Some(volume),
+        crate::file_identity::FileIdentity::Unavailable => None,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn filesystem_device_id(path: &Path) -> io::Result<Option<u64>> {
     // Standard metadata on non-Unix platforms has file attributes but no
     // reliable volume identifier, so this raw-directory-walk check is a no-op.
@@ -401,5 +455,48 @@ mod tests {
                 .is_err(),
             "walkers must disclose stat failures instead of treating them as safe"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_walk_boundary_compares_volume_serials() {
+        let root = tempfile::tempdir().unwrap();
+        let ordinary = root.path().join("ordinary");
+        let mounted = root.path().join("mounted");
+        std::fs::create_dir(&ordinary).unwrap();
+        std::fs::create_dir(&mounted).unwrap();
+        let serial = super::filesystem_device_id(root.path()).unwrap().unwrap();
+        let boundary = DeviceBoundary::for_root(root.path()).unwrap();
+        let _foreign = super::simulated_volumes::simulate(&mounted, serial + 1);
+
+        assert!(boundary.should_descend(&ordinary).unwrap());
+        assert!(!boundary.should_descend(&mounted).unwrap());
+    }
+
+    #[test]
+    fn windows_walk_boundary_reports_only_foreign_mount_points() {
+        use crate::held_entry::IO_REPARSE_TAG_MOUNT_POINT;
+        let boundary = DeviceBoundary::from_device_for_test(41);
+        let path = Path::new(r"C:\scope\junction");
+        for (volume, foreign) in [(41, false), (99, true)] {
+            assert_eq!(
+                boundary
+                    .skips_mount_point_with(
+                        path,
+                        |_| Ok(Some(IO_REPARSE_TAG_MOUNT_POINT)),
+                        |_| { Ok(Some(volume)) }
+                    )
+                    .unwrap(),
+                foreign
+            );
+        }
+        const SYMLINK: u32 = 0xA000_000C;
+        assert!(!boundary
+            .skips_mount_point_with(
+                path,
+                |_| Ok(Some(SYMLINK)),
+                |_| { panic!("must not follow a directory symlink for its volume") }
+            )
+            .unwrap());
     }
 }

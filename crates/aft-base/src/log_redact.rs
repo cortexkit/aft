@@ -11,10 +11,8 @@
 //! contextual secret fields and private-key records before shortening them.
 //!
 //! What is masked:
-//! - GitHub tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`),
-//!   prefixed Cloudflare credentials, `sk-` API keys, JWTs, AWS access key IDs,
-//!   and `Authorization: Bearer|Basic`
-//!   header values;
+//! - known service tokens and keys, JWTs, AWS access key IDs, and
+//!   `Authorization: Bearer|Basic` header values;
 //! - URL userinfo (`https://user:pass@host` becomes `https://***@host`);
 //! - credential query parameters (`token=`, `access_token=`, `api_key=`,
 //!   `…secret=`, `password=`), and `key=` when its value looks like a secret.
@@ -186,6 +184,66 @@ const KEY_TOKEN_PREFIXES: &[&str] = &[
     "xoxs-",
 ];
 
+// Prefix and body shapes from gitleaks v8.30.0 config/gitleaks.toml. Docker,
+// Supabase and NVIDIA document their formats in docker/portcullis (rules.go),
+// supabase/cli (auth/access-token.ts), and NVIDIA/NemoClaw
+// (credential-filter-boundary.cts), respectively. Some lengths differ from
+// gitleaks: real keys can be longer, and a short minimum would mask names such
+// as `sk_test_placeholder`. Mirror in the CLI sanitizer.
+const SERVICE_KEYS: &[(&str, &str)] = &[
+    (
+        "glpat-",
+        r"(?:[A-Za-z0-9_-]{27,300}\.[a-z0-9]{9}|[A-Za-z0-9_-]{20})",
+    ),
+    ("glptt-", r"[a-f0-9]{40}"),
+    ("gldt-", r"[A-Za-z0-9_-]{20}"),
+    ("npm_", r"[A-Za-z0-9]{36}"),
+    ("hf_", r"[A-Za-z0-9]{34}"),
+    ("sk_live_", r"[A-Za-z0-9]{24,}"),
+    ("sk_test_", r"[A-Za-z0-9]{24,}"),
+    ("rk_live_", r"[A-Za-z0-9]{24,}"),
+    ("rk_test_", r"[A-Za-z0-9]{24,}"),
+    ("AIza", r"[A-Za-z0-9_-]{35}"),
+    // A root token has 24 characters, other service tokens about 95.
+    ("hvs.", r"(?:[A-Za-z0-9_-]{90,300}|[A-Za-z0-9]{24})"),
+    ("hvb.", r"[A-Za-z0-9_-]{138,300}"),
+    ("dckr_pat_", r"[A-Za-z0-9]{27}"),
+    ("dckr_oat_", r"[A-Za-z0-9]{27}"),
+    // Groq, xAI and Stripe don't publish lengths for these keys. The cutoffs
+    // keep ordinary names with these prefixes readable.
+    ("gsk_", r"[A-Za-z0-9]{40,}"),
+    ("xai-", r"[A-Za-z0-9]{60,}"),
+    ("whsec_", r"[A-Za-z0-9+/]{24,}={0,2}"),
+    ("pypi-", r"AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,1000}"),
+    ("dop_v1_", r"[a-f0-9]{64}"),
+    ("doo_v1_", r"[a-f0-9]{64}"),
+    ("shpat_", r"[A-Fa-f0-9]{32}"),
+    ("SG.", r"[A-Za-z0-9=_.-]{66}"),
+    ("lin_api_", r"[A-Za-z0-9]{40}"),
+    ("ntn_", r"[0-9]{11}[A-Za-z0-9]{35}"),
+    ("sbp_", r"(?:oauth_|v0_)?[a-f0-9]{40}"),
+    ("nvapi-", r"[A-Za-z0-9_-]{60,}"),
+    (
+        "AGE-SECRET-KEY-1",
+        r"[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}",
+    ),
+];
+
+static SERVICE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    let alternatives: Vec<_> = SERVICE_KEYS
+        .iter()
+        .map(|(prefix, body)| format!("{}{body}", regex::escape(prefix)))
+        .collect();
+    compile(&format!(r"(?-u:\b)(?:{})", alternatives.join("|")))
+});
+
+fn key_token_prefixes() -> impl Iterator<Item = &'static str> {
+    KEY_TOKEN_PREFIXES
+        .iter()
+        .copied()
+        .chain(SERVICE_KEYS.iter().map(|(prefix, _)| *prefix))
+}
+
 const SHELL_FORMAT_TRIGGERS: &[&str] = &[
     "PRIVATE KEY-----",
     "xox",
@@ -205,7 +263,8 @@ const SHELL_FORMAT_TRIGGERS: &[&str] = &[
 static SHELL_FORMAT_TRIGGER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     let alternatives: Vec<_> = SHELL_FORMAT_TRIGGERS
         .iter()
-        .chain(KEY_TOKEN_PREFIXES)
+        .copied()
+        .chain(key_token_prefixes())
         .map(|trigger| regex::escape(trigger))
         .collect();
     let pattern = format!("(?i-u:{})", alternatives.join("|"));
@@ -221,7 +280,8 @@ pub fn shells_may_need_format_context(text: &str) -> bool {
 pub fn shells_format_scan_overlap() -> usize {
     SHELL_FORMAT_TRIGGERS
         .iter()
-        .chain(KEY_TOKEN_PREFIXES)
+        .copied()
+        .chain(key_token_prefixes())
         .map(|trigger| trigger.len())
         .max()
         .unwrap_or(1)
@@ -238,10 +298,25 @@ pub fn unfinished_key_word_at_end(text: &str) -> bool {
         .next()
         .unwrap_or_default()
         .trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-    KEY_TOKEN_PREFIXES
-        .iter()
-        .any(|prefix| word.starts_with(prefix))
+    if key_token_prefixes().any(|prefix| word.starts_with(prefix))
         && matches!(aft_redactor(word), Cow::Borrowed(_))
+    {
+        return true;
+    }
+    // Stripe webhook secrets can also contain base64 punctuation, which
+    // otherwise separates words (for example a path or a shell assignment).
+    let tail = text
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '/' | '=')))
+        .next()
+        .unwrap_or_default();
+    tail.rfind("whsec_").is_some_and(|start| {
+        (start == 0 || !is_ascii_word_byte(tail.as_bytes()[start - 1]))
+            && matches!(aft_redactor(&tail[start..]), Cow::Borrowed(_))
+    })
+}
+
+fn is_ascii_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 static SHELL_PRIVATE_BOUNDARY: LazyLock<Regex> =
@@ -603,8 +678,7 @@ fn unquote_shell_word(word: &str) -> String {
     out
 }
 
-/// Mask the passwords that curl (`-u`/`--user`), the MySQL family (`-p<pw>`)
-/// and sshpass (`-p pw`) take on the command line, wherever those programs
+/// Mask passwords and secret HTTP headers passed as options, wherever those programs
 /// run in `command`: after assignments or wrappers (`env`, `sudo`,
 /// `command`), inside subshells and substitutions, across continuation
 /// lines, and inside a quoted string handed to another shell.
@@ -612,6 +686,9 @@ fn mask_tool_passwords(command: &str) -> Cow<'_, str> {
     if !["curl", "mysql", "mariadb", "sshpass"]
         .iter()
         .any(|program| command.contains(program))
+        && !(command.contains("docker") && command.contains("-p"))
+        && !((command.contains("gh") || command.contains("wget"))
+            && (command.contains("-H") || command.contains("--header")))
     {
         return Cow::Borrowed(command);
     }
@@ -706,21 +783,23 @@ fn collect_tool_password_masks(
         // A program's arguments run to the end of its command, as the
         // shell passes them; each program seen so far keeps reading them.
         let (mut curl, mut mysql) = (false, false);
-        let mut curl_user_next = false;
+        let mut value_mask: Option<fn(&str) -> Option<String>> = None;
+        let mut subcommand = None;
+        let mut header_options = None;
+        let mut docker_login = false;
         let mut sshpass = SshpassOptions::NotSeen;
         for token in tokens {
             if token.kind == ShellTokenKind::Redirect {
                 // An option followed by a redirection has no value here.
-                curl_user_next = false;
+                value_mask = None;
                 if sshpass == SshpassOptions::PasswordNext || sshpass == SshpassOptions::SkipValue {
                     sshpass = SshpassOptions::Done;
                 }
                 continue;
             }
             let raw = &text[token.range.clone()];
-            if curl_user_next {
-                curl_user_next = false;
-                if let Some(masked) = mask_curl_password(raw) {
+            if let Some(mask) = value_mask.take() {
+                if let Some(masked) = mask(raw) {
                     local.push((token.range.clone(), masked));
                 }
                 continue;
@@ -740,6 +819,42 @@ fn collect_tool_password_masks(
                 _ => {}
             }
             let plain = unquote_shell_word(raw);
+            match (subcommand.take(), plain.as_str()) {
+                (Some(("docker", _)), "login") => docker_login = true,
+                (Some(("gh", _)), "api") => header_options = Some(true),
+                // The program's own options stand before its subcommand. The
+                // word after one can be its value: `docker --context prod login`.
+                (Some((program, _)), option) if option.starts_with('-') => {
+                    subcommand = Some((program, true));
+                }
+                (Some((program, true)), _) => subcommand = Some((program, false)),
+                _ => {}
+            }
+            if plain == "--" {
+                header_options = None;
+                docker_login = false;
+            }
+            if let Some(short) = header_options {
+                if plain == "--header" || (short && plain == "-H") {
+                    value_mask = Some(mask_header_value);
+                    continue;
+                }
+                if let Some(prefix) = ["--header=", "-H"]
+                    .into_iter()
+                    .find(|prefix| (*prefix != "-H" || short) && plain.starts_with(*prefix))
+                {
+                    mask_attached_value(text, token, prefix, mask_header_value, &mut local);
+                    continue;
+                }
+            }
+            if docker_login && plain.starts_with("-p") {
+                if plain == "-p" {
+                    value_mask = Some(mask_password_value);
+                } else {
+                    mask_attached_password(text, token, "-p", &mut local);
+                }
+                continue;
+            }
             let program = plain.rsplit('/').next().unwrap_or_default();
             let program = program.strip_suffix(".exe").unwrap_or(program);
             let is_curl = program == "curl";
@@ -751,6 +866,7 @@ fn collect_tool_password_masks(
             match program {
                 _ if is_curl => {
                     curl = true;
+                    header_options = Some(true);
                     continue;
                 }
                 _ if is_mysql => {
@@ -761,17 +877,20 @@ fn collect_tool_password_masks(
                     sshpass = SshpassOptions::Reading;
                     continue;
                 }
+                "wget" => header_options = Some(false),
+                "docker" => subcommand = Some(("docker", false)),
+                "gh" => subcommand = Some(("gh", false)),
                 _ => {}
             }
             if curl {
                 if plain == "-u" || plain == "--user" {
-                    curl_user_next = true;
+                    value_mask = Some(mask_curl_password);
                     continue;
                 }
                 if plain.starts_with("--user=") {
-                    curl_attached_mask(text, token, "--user=", &mut local);
+                    mask_attached_value(text, token, "--user=", mask_curl_password, &mut local);
                 } else if plain.starts_with("-u") && !plain.starts_with("--") {
-                    curl_attached_mask(text, token, "-u", &mut local);
+                    mask_attached_value(text, token, "-u", mask_curl_password, &mut local);
                 }
             }
             if mysql && plain.starts_with("-p") {
@@ -824,29 +943,62 @@ fn attached_option_value(
         .then(|| token.range.start + prefix.len()..token.range.end)
 }
 
-/// Mask the password half of an attached curl user value. When the option
+/// Mask the sensitive part of an attached option value. When the option
 /// itself is quoted, the whole word becomes the placeholder: every byte that
 /// stays in the log is then one the command really had.
-fn curl_attached_mask(
+fn mask_attached_value(
     text: &str,
     token: &ShellToken,
     prefix: &str,
+    mask: fn(&str) -> Option<String>,
     masks: &mut Vec<(std::ops::Range<usize>, String)>,
 ) {
     match attached_option_value(text, token, prefix) {
         Some(range) => {
-            if let Some(masked) = mask_curl_password(&text[range.clone()]) {
+            if let Some(masked) = mask(&text[range.clone()]) {
                 masks.push((range, masked));
             }
         }
         None => {
             let plain = unquote_shell_word(&text[token.range.clone()]);
             let value = plain.strip_prefix(prefix).unwrap_or_default();
-            if mask_curl_password(value).is_some() {
+            if mask(value).is_some() {
                 masks.push((token.range.clone(), SECRET_PLACEHOLDER.to_string()));
             }
         }
     }
+}
+
+fn mask_password_value(word: &str) -> Option<String> {
+    (!command_value_is_reference(word)).then(|| SECRET_PLACEHOLDER.to_string())
+}
+
+fn mask_header_value(word: &str) -> Option<String> {
+    let quote = word
+        .chars()
+        .next()
+        .filter(|first| matches!(first, '"' | '\'') && word.len() > 1 && word.ends_with(*first));
+    let body = match quote {
+        Some(_) => &word[1..word.len() - 1],
+        None => word,
+    };
+    let (name, value) = body.split_once(':')?;
+    let lower = unquote_shell_word(name).to_ascii_lowercase();
+    if !lower
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        || !["token", "api-key", "secret"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        || matches!(value.trim(), "" | SECRET_PLACEHOLDER)
+    {
+        return None;
+    }
+    let padding = &value[..value.len() - value.trim_start_matches([' ', '\t']).len()];
+    let quote = quote.map(String::from).unwrap_or_default();
+    Some(format!(
+        "{quote}{name}:{padding}{SECRET_PLACEHOLDER}{quote}"
+    ))
 }
 
 /// Push a placeholder over an attached option value unless it is a
@@ -904,7 +1056,7 @@ fn command_value_is_reference(value: &str) -> bool {
 /// Mask credentials typed inline in a shell command, for logs that quote the
 /// command. Applies [`aft_redactor`] plus command-only shapes: secret-named
 /// `NAME=value` assignments (including after `export` or `env`), credential
-/// long options, MySQL's `-p<value>`, `sshpass -p` and `curl -u user:pass`.
+/// long options, tool-specific passwords and secret HTTP headers.
 /// Mask the whole command before shortening it for a log line: a token cut
 /// short no longer matches its pattern.
 pub fn redact_command(command: &str) -> Cow<'_, str> {
@@ -1253,6 +1405,29 @@ fn redact_with_range<'a>(
             SECRET_PLACEHOLDER,
             mapping,
         );
+    }
+    // Don't recognize the beginning of a longer identifier as an exact-length
+    // key. Check the following byte without consuming the delimiter of a
+    // possible second key.
+    if let Cow::Owned(masked) = replace_in(
+        Cow::Borrowed(&out),
+        range.as_deref_mut(),
+        &SERVICE_KEY,
+        |caps: &Captures<'_>| {
+            let found = caps.get(0).unwrap();
+            if out
+                .as_bytes()
+                .get(found.end())
+                .is_some_and(|byte| is_ascii_word_byte(*byte) || *byte == b'-')
+            {
+                found.as_str().to_string()
+            } else {
+                SECRET_PLACEHOLDER.to_string()
+            }
+        },
+        mapping,
+    ) {
+        out = Cow::Owned(masked);
     }
     if text.contains('=') && (text.contains('?') || text.contains('&')) {
         out = replace_in(
@@ -2100,11 +2275,18 @@ mod tests {
         let secrets = SecretValues::default();
         let _ = secrets.redact(&text); // Initialize regex automata outside the measurement.
         let start = std::time::Instant::now();
-        let (out, allocations) = crate::test_allocations::count(|| secrets.redact(&text));
-        assert!(matches!(out, Cow::Borrowed(_)));
-        assert_eq!(allocations, 0);
+        // A matcher that another test is using at this moment makes the regex
+        // crate allocate working memory for this one, so one clean run counts.
+        let allocations = (0..20)
+            .map(|_| {
+                let (out, allocations) = crate::test_allocations::count(|| secrets.redact(&text));
+                assert!(matches!(out, Cow::Borrowed(_)));
+                allocations
+            })
+            .min();
+        assert_eq!(allocations, Some(0));
         eprintln!(
-            "64 KiB completion redaction: {:?}, {allocations} allocations",
+            "20 redactions of a 64 KiB completion: {:?}",
             start.elapsed()
         );
     }
@@ -2176,6 +2358,45 @@ mod tests {
             .map(|command| format!("{command} -> {}", redact_command(command)))
             .collect();
         assert!(mangled.is_empty(), "{}", mangled.join("\n"));
+    }
+
+    #[test]
+    fn masks_service_tokens_in_commands_even_without_a_secret_option() {
+        for (command, key) in [
+            (
+                "echo {} | glab auth login --stdin",
+                format!("glpat-{}", "Aa1-".repeat(5)),
+            ),
+            (
+                "npm config set //registry.npmjs.org/:_authToken {}",
+                format!("npm_{}", "Ab3".repeat(12)),
+            ),
+            ("echo {} | hf auth login", format!("hf_{}", "Ab".repeat(17))),
+            (
+                "curl https://api.stripe.com/v1/charges -u {}:",
+                format!("sk_live_{}", "A7bc".repeat(6)),
+            ),
+            ("vault login {}", format!("hvs.{}", "Z_-".repeat(30))),
+        ] {
+            assert_eq!(
+                redact_command(&command.replace("{}", &key)),
+                command.replace("{}", SECRET_PLACEHOLDER)
+            );
+        }
+    }
+
+    #[test]
+    fn command_header_and_docker_password_options_do_not_mask_unrelated_arguments() {
+        for command in [
+            "rg -H 'token: value' README.md",
+            "curl -H 'Content-Type: application/json' https://example.invalid",
+            "gh release view -H 'token: value'",
+            "wget -H 'token: value'",
+            "docker run -p 8000:80 image",
+            "docker login -p \"$DOCKER_PASSWORD\"",
+        ] {
+            assert_eq!(redact_command(command), command);
+        }
     }
 
     /// The curl, MySQL and sshpass rules as they were before commands were

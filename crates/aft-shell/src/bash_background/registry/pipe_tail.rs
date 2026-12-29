@@ -248,6 +248,9 @@ pub(super) fn ready_end(bytes: &[u8], values: &SecretValues) -> usize {
     })
 }
 
+/// An address that ends inside its password, before the `@` that the masking
+/// rule looks for. Up to five digits after the colon are a port, and `[` starts
+/// an IPv6 address.
 fn unfinished_url_password_at_end(text: &str) -> bool {
     let word = text.rsplit(char::is_whitespace).next().unwrap_or_default();
     let Some((_, authority)) = word.rsplit_once("://") else {
@@ -382,6 +385,30 @@ mod tests {
             ),
             6
         );
+    }
+
+    #[test]
+    fn running_raw_preview_waits_for_a_service_key_to_finish() {
+        for token in [
+            format!("npm_{}", "A1b2".repeat(9)),
+            format!("whsec_{}==", "Ab+/".repeat(6)),
+        ] {
+            let registry = BgTaskRegistry::default();
+            let root = tempfile::tempdir().unwrap();
+            let (id, task) = insert_terminal_piped_task(&registry, &root, "cmd", "", "", false);
+            let read = |len| {
+                fs::write(&task.paths.stdout, format!("ready\n{}", &token[..len])).unwrap();
+                registry
+                    .masked_pipe_tail(&id, "session", None, true)
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(read(token.len() / 2), "ready\n");
+            assert_eq!(
+                read(token.len()),
+                format!("ready\n{}", crate::log_redact::SECRET_PLACEHOLDER)
+            );
+        }
     }
 
     #[test]

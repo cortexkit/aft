@@ -248,8 +248,14 @@ fn a_changed_reason_is_said_once_and_an_arrived_model_is_found() {
             .filter(|meaning| meaning.complete())
             .map(|_| ())
     });
-    let (text, data) = setup.ask(session, json!({"query": QUERY}));
-    assert!(text.ends_with("semantic: ready"), "{text}");
+    let (text, data) = wait_for("a search that met the model", || {
+        let (text, data) = setup.ask(session, json!({"query": QUERY}));
+        if text.ends_with("semantic: ready") {
+            return Some((text, data));
+        }
+        assert_only_the_tag(&text);
+        None
+    });
     // This engine has no reranking model, and that is no fault either.
     assert!(!text.contains("rerank"), "{text}");
     assert_eq!(data["semantic_status"], "ready", "{data}");

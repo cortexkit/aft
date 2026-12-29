@@ -121,8 +121,12 @@ fn a_password_that_sudo_could_not_read_is_logged() {
 #[test]
 fn a_password_that_sudo_does_not_take_is_logged() {
     let script = "exec 0<&-\nprintf '%s' \"$SUDO_PROMPT\" >&2\nsleep 0.3\n";
-    let (lines, writes) = run(call(PASSWORD), script);
-    assert_eq!(writes, 0);
+    // The write fails once nobody holds the pipe's other end. A program that
+    // another test is just starting holds a copy until its exec.
+    let (lines, _) = (0..5)
+        .map(|_| run(call(PASSWORD), script))
+        .find(|(_, writes)| *writes == 0)
+        .expect("the password never met a closed pipe");
     assert_line(
         &lines,
         "handoff_failed",

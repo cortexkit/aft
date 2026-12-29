@@ -1,3 +1,4 @@
+use super::build_job::READER_MAX_WAIT;
 use super::tests::{admit, identity, only_wait_log, poll_ready};
 use super::*;
 use serde_json::json;
@@ -129,6 +130,92 @@ async fn a_reader_still_has_a_two_second_limit_for_a_missing_call() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn closed_route_reader_waits_past_the_fallback_for_a_tracked_command() {
+    use crate::bash_background::CommandEnd;
+
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    let route = route_key(1, 1);
+    start_command(&order, &owner);
+    let (end, completion) = tokio::sync::watch::channel(CommandEnd::Pending);
+    order.shell_completion(route, 1, completion);
+    order.close_route(route).unwrap();
+
+    // Keep the command's position even if the new route does not send its
+    // read until after the ordinary retention period.
+    advance(RECENT_IDLE + MAX_WAIT).await;
+    assert!(poll_ready(&order).is_pending());
+    follower(&order, &owner, 2, "read", json!({}));
+    order.terminal_reply(route, 1);
+    assert!(poll_ready(&order).is_pending());
+    end.send_replace(CommandEnd::Finished);
+    drop(end);
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_route_reader_uses_the_retention_bound_when_the_command_fate_is_unknown() {
+    use crate::bash_background::CommandEnd;
+
+    for unconfirmed in [false, true] {
+        let order = StepOrder::default();
+        let owner = identity("runner");
+        let route = route_key(1, 1);
+        start_command(&order, &owner);
+        let (end, completion) = tokio::sync::watch::channel(CommandEnd::Pending);
+        if unconfirmed {
+            order.shell_completion(route, 1, completion);
+        }
+        order.close_route(route).unwrap();
+        follower(&order, &owner, 2, "read", json!({}));
+        advance(MAX_WAIT).await;
+        if unconfirmed {
+            end.send_replace(CommandEnd::Unconfirmed);
+        }
+        let remaining = RECENT_IDLE - MAX_WAIT;
+        assert!(
+            tokio::time::timeout(remaining - Duration::from_millis(1), order.next_ready())
+                .await
+                .is_err()
+        );
+        let ready = tokio::time::timeout(Duration::from_millis(2), order.next_ready())
+            .await
+            .unwrap();
+        assert_eq!(ready.frame.header.corr, 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_route_reader_can_start_at_once_if_the_command_already_ended() {
+    use crate::bash_background::CommandEnd;
+
+    for had_task in [false, true] {
+        let order = StepOrder::default();
+        let owner = identity("runner");
+        let route = route_key(1, 1);
+        start_command(&order, &owner);
+        if had_task {
+            let (_, completion) = tokio::sync::watch::channel(CommandEnd::Finished);
+            order.shell_completion(route, 1, completion);
+        } else {
+            order.shell_ended_without_task(route, 1);
+        }
+        order.close_route(route).unwrap();
+        assert!(matches!(
+            admit(
+                &order,
+                &owner,
+                2,
+                "read",
+                json!({}),
+                CallStep::new("msg", 1, vec![0], vec![])
+            ),
+            Admission::Ready(_)
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn file_readers_do_not_change_the_limit_for_shell_controls_or_writers() {
     let order = StepOrder::default();
     let owner = identity("runner");
@@ -229,6 +316,28 @@ async fn a_held_reader_sends_periodic_keepalives_until_the_session_stops() {
     advance(interval).await;
     assert!(poll_ready(&order).is_pending());
     assert!(sent().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_goes_on_before_a_caller_without_keepalives_gives_up() {
+    let order = StepOrder::default();
+    let mut owner = identity("runner");
+    start_command(&order, &owner);
+    follower(&order, &owner, 2, "read", json!({}));
+    advance(READER_MAX_WAIT - Duration::from_millis(1)).await;
+    assert!(poll_ready(&order).is_pending());
+    advance(Duration::from_millis(1)).await;
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
+    assert!(only_wait_log().contains("waited_ms=100000 release=deadline"));
+
+    let order = StepOrder::default();
+    Arc::get_mut(&mut owner.0).unwrap().call_keepalive = true;
+    start_command(&order, &owner);
+    follower(&order, &owner, 2, "read", json!({}));
+    advance(READER_MAX_WAIT * 3).await;
+    assert!(poll_ready(&order).is_pending());
+    order.terminal_reply(route_key(1, 1), 1);
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
 }
 
 #[tokio::test(start_paused = true)]

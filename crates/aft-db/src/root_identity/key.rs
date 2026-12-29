@@ -1364,8 +1364,24 @@ pub fn canonical_git_root_commit_identity(
 /// folder is not a repository (or has no commit yet), and an error when Git
 /// could not tell, so the caller can wait rather than key the folder by its
 /// path and later find it belongs to a repository.
+///
+/// A shallow repository goes by its shared Git folder instead. Its oldest
+/// commit is only where the download stopped, so two worktrees at different
+/// tags have different ones, and every shallow pull brings a new one: each
+/// time the whole index would be built again.
 #[doc(hidden)]
 pub fn root_commit_identity_or_folder(project_root: &Path) -> Result<Option<String>, String> {
+    let identity = root_commits_or_folder(project_root)?;
+    Ok(identity.map(|roots| shallow_repository(project_root).unwrap_or(roots)))
+}
+
+fn shallow_repository(project_root: &Path) -> Option<String> {
+    let common = aft_base::project_content::project_git_common_dir(project_root)?;
+    let boundary = fs::metadata(common.join("shallow")).ok()?;
+    (boundary.is_file() && boundary.len() > 0).then(|| format!("shallow:{}", common.display()))
+}
+
+fn root_commits_or_folder(project_root: &Path) -> Result<Option<String>, String> {
     if let Some(roots) = bind_git::retained_family(project_root) {
         return Ok(Some(roots));
     }
@@ -4416,6 +4432,63 @@ pub(crate) mod tests {
             assert!(bind_git::prepared_roots(&root).is_err());
         });
         bind_git::expired_for_test(|| assert!(root_commit_identity_or_folder(&root).is_err()));
+    }
+
+    #[test]
+    fn worktrees_and_pulls_of_a_shallow_repository_keep_one_identity() {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().to_path_buf();
+        let source = base.join("source");
+        fs::create_dir(&source).unwrap();
+        root_commit_test_git(&source, &["init", "--quiet", "-b", "main"]);
+        for version in ["v1", "v2", "v3"] {
+            fs::write(source.join("version.txt"), version).unwrap();
+            root_commit_test_git(&source, &["add", "version.txt"]);
+            root_commit_test_git(&source, &["commit", "--quiet", "-m", version]);
+            root_commit_test_git(&source, &["tag", version]);
+        }
+        // Git only makes a shallow clone of an address, not of a path.
+        let path = source.display().to_string().replace('\\', "/");
+        let url = format!("file:///{}", path.trim_start_matches('/'));
+        let identity = |root: &Path| root_commit_identity_or_folder(root).unwrap().unwrap();
+        let clone = |name: &str, options: &[&str]| {
+            let target = base.join(name);
+            let mut args = vec!["clone", "--quiet"];
+            args.extend(options);
+            args.extend([url.as_str(), target.to_str().unwrap()]);
+            root_commit_test_git(&base, &args);
+            target
+        };
+
+        let shallow = clone("shallow", &["--depth", "1", "--branch", "v1"]);
+        let first = identity(&shallow);
+        root_commit_test_git(
+            &shallow,
+            &["fetch", "--quiet", "--depth", "1", "origin", "tag", "v2"],
+        );
+        let worktree = base.join("worktree");
+        root_commit_test_git(
+            &shallow,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                worktree.to_str().unwrap(),
+                "v2",
+            ],
+        );
+        assert_eq!(identity(&worktree), first, "a worktree at another tag");
+        root_commit_test_git(&shallow, &["checkout", "--quiet", "v2"]);
+        assert_eq!(identity(&shallow), first, "after moving to another tag");
+
+        // Whole repositories still share by their history, wherever they are.
+        let whole = clone("whole", &[]);
+        assert_eq!(identity(&whole), identity(&source));
+        assert_ne!(identity(&whole), first);
+        // With its whole history, the clone joins them.
+        root_commit_test_git(&shallow, &["fetch", "--quiet", "--unshallow", "origin"]);
+        assert_eq!(identity(&shallow), identity(&source));
     }
 
     #[test]

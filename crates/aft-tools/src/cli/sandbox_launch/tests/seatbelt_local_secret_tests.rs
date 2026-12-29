@@ -29,8 +29,11 @@ fn listener(parent: &Path) -> Listener {
     .unwrap()
 }
 
+/// The one program that a sandboxed command can start outside its sandbox.
+const PS_RULE: &str = "(allow process-exec (literal \"/bin/ps\") (with no-sandbox))\n";
+
 #[test]
-fn ordinary_profiles_add_only_the_app_launch_rule_to_their_seatbelt_bytes() {
+fn ordinary_profiles_add_only_the_app_launch_and_ps_rules_to_their_seatbelt_bytes() {
     let legacy = r#"{"v":7,"mode":"strict","worker_jail":false,"deny_prefixes":[],"data_policy":{"deny":[],"read_allow":[],"write_allow":[]},"writable_roots":[],"write_deny":[],"write_deny_nested":[],"read_allow":[],"read_allow_listed":[],"read_deny":[],"socket_deny":[],"cache_roots":[],"temp_dir":"/policy"}"#;
     let mut profile: SandboxProfile = serde_json::from_str(legacy).unwrap();
     let ordinary = |profile: &SandboxProfile| {
@@ -40,12 +43,13 @@ fn ordinary_profiles_add_only_the_app_launch_rule_to_their_seatbelt_bytes() {
     };
     let mut expected = cortexkit_sandbox::SandboxOptionalRules::default();
     expected.deny_app_launch = true;
+    expected.allow_ps = true;
     profile.temp_dir = std::env::temp_dir().canonicalize().unwrap();
     let base = render_profile(&profile).unwrap();
     assert_eq!(
         ordinary(&profile),
         (
-            format!("{base}(deny lsopen)\n(deny appleevent-send)\n"),
+            format!("{base}(deny lsopen)\n(deny appleevent-send)\n{PS_RULE}"),
             expected.clone()
         )
     );
@@ -152,6 +156,12 @@ fn local_secret_seatbelt_v2_pins_ssh_and_git_rules() {
                 rendered.contains("(deny lsopen)\n(deny appleevent-send)\n"),
                 "{mode}: {rendered}"
             );
+            assert_eq!(
+                rendered.matches("no-sandbox").count(),
+                1,
+                "{mode}: {rendered}"
+            );
+            assert!(rendered.contains(PS_RULE), "{mode}: {rendered}");
         }
     }
 }

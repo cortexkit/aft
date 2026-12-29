@@ -45,9 +45,9 @@ struct Probe {
 
 /// The findings for this computer. Nothing is run when the sandbox is off.
 #[cfg(target_os = "linux")]
-pub(super) fn check(config_home: Option<&std::path::Path>) -> Vec<Finding> {
-    let settings = config_home.and_then(|home| {
-        let file = std::fs::File::open(home.join("cortexkit/aft.jsonc")).ok()?;
+pub(super) fn check(user_path: Option<&std::path::Path>) -> Vec<Finding> {
+    let settings = user_path.and_then(|path| {
+        let file = aft_base::config::open_config_file(path).ok()?;
         aft_base::subc_config::read_bounded_config(file, 1024 * 1024).ok()
     });
     let mut found = findings(settings.as_deref(), || probe().unwrap_or_default(), system);

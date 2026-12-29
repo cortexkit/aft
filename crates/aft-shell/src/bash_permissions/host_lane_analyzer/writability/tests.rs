@@ -194,13 +194,18 @@ fn refuses_a_path_folder_holding_a_symlink_into_the_write_bounds() {
         fs::remove_file(bin.join("mytool")).unwrap();
     }
     assert_eq!(search(), Ok(()));
-    // A folder too large to scan is refused, not partly checked.
+    // A folder too large to scan is refused, without claiming it is writable.
     let large = root.join("large");
     fs::create_dir(&large).unwrap();
     for index in 0..10_001 {
         fs::write(large.join(index.to_string()), "").unwrap();
     }
-    assert_eq!(strict.check_search_path(large.as_os_str()), refused);
+    assert_eq!(
+        strict.check_search_path(large.as_os_str()),
+        Err(NotProvable::ProgramPolicy(
+            ProgramRefusal::PolicyUnavailable
+        ))
+    );
 }
 
 #[test]

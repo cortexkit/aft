@@ -198,7 +198,7 @@ fn undo_of_an_interrupted_step_is_refused_when_newer_content_cannot_be_saved() {
     assert_eq!(read(&edited), "newer edit");
     assert_eq!(read(&created), "newer file");
     for path in [&edited, &created] {
-        assert_eq!(restarted.history(SESSION, path).len(), 1);
+        assert_eq!(restarted.try_history(SESSION, path).unwrap().len(), 1);
     }
 }
 
@@ -255,7 +255,7 @@ fn undo_does_not_overwrite_a_path_it_cannot_identify() {
         }
         store.record_post_mutation_states();
         assert_eq!(
-            store.history(SESSION, &path)[0].post_state,
+            store.try_history(SESSION, &path).unwrap()[0].post_state,
             Some(PathFingerprint::Other)
         );
 
@@ -283,7 +283,7 @@ fn undo_does_not_overwrite_a_path_it_cannot_identify() {
         } else {
             assert_eq!(read(&path.join("inside.txt")), "not from AFT");
         }
-        assert_eq!(store.history(SESSION, &path).len(), 1);
+        assert_eq!(store.try_history(SESSION, &path).unwrap().len(), 1);
     }
 }
 
@@ -337,11 +337,11 @@ fn announced_content_lets_undo_recognise_an_interrupted_write() {
 
     let restarted = fixture.start();
     assert_eq!(
-        restarted.history(SESSION, &path)[0].post_state,
+        restarted.try_history(SESSION, &path).unwrap()[0].post_state,
         Some(PathFingerprint::of_bytes(b"edited by AFT"))
     );
     assert_eq!(
-        restarted.history(SESSION, &later)[0].post_state,
+        restarted.try_history(SESSION, &later).unwrap()[0].post_state,
         None,
         "the content was announced for the first snapshot only"
     );

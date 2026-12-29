@@ -464,8 +464,8 @@ fn refused_hand_over_tells_the_head_how_to_get_the_folder() {
         error.message
     };
     set_outside(&ctx, OutsideProject::Ask);
-    assert_eq!(refusal("read"), "allow_paths[0]: head_not_held. You don't have read access to this folder yourself, so you can't give it to a worker. Read something in it first. The person can then allow the folder on the permission card until your session ends. Then launch the worker again.");
-    assert_eq!(refusal("write"), "allow_paths[0]: head_not_held. You don't have write access to this folder yourself, so you can't give it to a worker. Make a change in it yourself first. The person can then allow the folder on the permission card until your session ends. Then launch the worker again.");
+    assert_eq!(refusal("read"), "allow_paths[0]: head_not_held. You don't have read access to this folder yourself, so you can't give it to a worker. Read something in it first. The person can then allow the folder on the permission card until your session ends. Then launch the worker again. If no card appears, launch the worker without this folder: the worker can ask for it itself.");
+    assert_eq!(refusal("write"), "allow_paths[0]: head_not_held. You don't have write access to this folder yourself, so you can't give it to a worker. Make a change in it yourself first. The person can then allow the folder on the permission card until your session ends. Then launch the worker again. If no card appears, launch the worker without this folder: the worker can ask for it itself.");
     set_outside(&ctx, OutsideProject::Refuse);
     for access in ["read", "write"] {
         assert_eq!(refusal(access), format!("allow_paths[0]: head_not_held. You don't have {access} access to this folder yourself, so you can't give it to a worker. The person's settings don't allow access outside the project."));

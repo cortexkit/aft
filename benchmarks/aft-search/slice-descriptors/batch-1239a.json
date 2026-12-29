@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Local history switch, faster walks over hard links, and named skipped mounts on Windows. Candidates, scoring and rendering of project searches do not change."
+}

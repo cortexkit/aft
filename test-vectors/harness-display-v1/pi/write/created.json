@@ -1,0 +1,32 @@
+{
+  "tool": "write",
+  "name": "created",
+  "args": {
+    "path": "fresh.txt",
+    "content": "🌱"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "created": true,
+    "diff": {
+      "before": "",
+      "after": "🌱",
+      "additions": 1,
+      "deletions": 0
+    },
+    "formatted": false
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "details": {
+      "diff": "+1 🌱",
+      "firstChangedLine": 1,
+      "additions": 1,
+      "deletions": 0,
+      "formatted": false
+    }
+  }
+}

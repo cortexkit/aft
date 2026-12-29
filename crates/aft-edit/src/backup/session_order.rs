@@ -9,6 +9,18 @@ thread_local! {
     static TEST_CLOCK_NS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+pub(super) fn with_clock_for_test<R>(now: u64, run: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u64>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_CLOCK_NS.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_CLOCK_NS.replace(Some(now)));
+    run()
+}
+
 pub(super) fn current_timestamp_nanos() -> u64 {
     #[cfg(test)]
     if let Some(now) = TEST_CLOCK_NS.with(std::cell::Cell::get) {
@@ -49,7 +61,7 @@ impl BackupStore {
     /// what it saw. The order is then only wrong if the clock went back, too.
     fn highest_saved_order(&self, session: &str) -> u128 {
         let mut highest = self
-            .skips(session)
+            .all_skips(session)
             .into_iter()
             .map(|entry| entry.order)
             .max()
@@ -102,7 +114,7 @@ impl BackupStore {
                 .flat_map(|files| files.values())
                 .flatten()
                 .map(|entry| entry.order)
-                .chain(self.skips(session).into_iter().map(|entry| entry.order))
+                .chain(self.all_skips(session).into_iter().map(|entry| entry.order))
                 .max()
                 .unwrap_or(0),
         };
@@ -150,7 +162,7 @@ mod tests {
             .snapshot_with_op("s", &other, "edit", Some("second"))
             .unwrap()
             .unwrap();
-        assert_eq!(store.history("s", &other).len(), 1);
+        assert_eq!(store.try_history("s", &other).unwrap().len(), 1);
     }
 
     #[test]
@@ -175,7 +187,7 @@ mod tests {
             .snapshot_with_op("s", &old, "old edit", Some("old"))
             .unwrap()
             .unwrap();
-        let old_order = store.history("s", &old)[0].order;
+        let old_order = store.try_history("s", &old).unwrap()[0].order;
         // Keep only the durable stacks, as a new process would see them.
         *store.session_order_lock("s").unwrap().lock().unwrap() = None;
         drop(store);
@@ -186,8 +198,11 @@ mod tests {
             .unwrap()
             .unwrap();
         TEST_CLOCK_NS.with(|clock| clock.set(None));
-        assert_eq!(store.history("s", &old)[0].order, old_order);
-        assert_eq!(store.history("s", &new)[0].order, old_order + 1);
+        assert_eq!(store.try_history("s", &old).unwrap()[0].order, old_order);
+        assert_eq!(
+            store.try_history("s", &new).unwrap()[0].order,
+            old_order + 1
+        );
         assert_eq!(
             store.preview_last_operation_paths("s").unwrap(),
             vec![canonicalize_key(&new)]

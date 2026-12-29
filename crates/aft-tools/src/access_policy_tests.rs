@@ -71,6 +71,7 @@ fn access_policy_move_checks_both_locations_before_mutation() {
         .backup()
         .lock()
         .tracked_files("policy-session")
+        .unwrap()
         .is_empty());
     std::fs::write(&denied, "protected").unwrap();
     let response = crate::commands::move_file::handle_move_file(
@@ -103,6 +104,7 @@ fn access_policy_delete_batch_checks_floor_before_first_unlink() {
         .backup()
         .lock()
         .tracked_files("policy-session")
+        .unwrap()
         .is_empty());
 }
 

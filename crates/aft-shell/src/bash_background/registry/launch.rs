@@ -658,6 +658,7 @@ impl BgTaskRegistry {
                 self.local_secret_pipe_masks(),
                 &session_id,
                 capture_pipeline_status,
+                true,
                 memory_limit_mib.is_some(),
                 scope,
                 LocalIdentityGate::Required,

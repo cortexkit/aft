@@ -25,6 +25,9 @@ impl BackupStore {
     /// rename. If this can't be recorded, undo of the whole operation still
     /// works, and only undo by the new name doesn't find it.
     pub fn mark_case_change(&mut self, session: &str, op_id: &str, path: &Path, renamed: &Path) {
+        if self.history_admission().require_generation().is_err() {
+            return;
+        }
         let Some(name) = renamed.file_name() else {
             return;
         };
@@ -52,6 +55,9 @@ impl BackupStore {
         };
         let file = dir.join(FILE_NAME);
         let _lock = self.acquire_stack_disk_lock(session, &file)?;
+        if !self.append_allowed(self.history_admission()) {
+            return Ok(());
+        }
         let mut names: OldNames = session_record::read(&file);
         names.retain(|_, old| {
             old.retain(|stack| dir.join(stack).join("meta.json").exists());
@@ -111,13 +117,16 @@ impl BackupStore {
     /// atomically, so this reads it without the lock.
     fn newest_step(&self, session: &str, key: &Path) -> Option<BackupEntry> {
         if self.session_dir(session).is_none() {
-            return self.entries.get(session)?.get(key)?.last().cloned();
+            return self
+                .eligible_top(self.entries.get(session)?.get(key)?)
+                .cloned();
         }
-        self.read_stack_from_disk_unlocked(session, key)
+        let stack = self
+            .read_stack_from_disk_unlocked(session, key)
             .unwrap_or_else(|error| {
                 crate::slog_warn!("backup disk read failed for {}: {error}", key.display());
                 None
-            })?
-            .pop()
+            })?;
+        self.eligible_top(&stack).cloned()
     }
 }

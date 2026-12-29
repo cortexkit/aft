@@ -7,6 +7,10 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+mod calls;
+#[cfg(test)]
+pub(super) use calls::{append_at as append_call_at, hour_path as call_hour_path, HOUR_MS};
+
 const CALLS: &str = "aft.db-journal-calls";
 const PREVIOUS: &str = "aft.db-journal-calls.previous";
 const AUTHORITY: &str = "aft.db-journal-authority";
@@ -19,7 +23,6 @@ pub const FILE_NAMES: &[&str] = &[
     aft_base::project_trust_journal::FILE_NAME,
 ];
 
-const CALL_BYTES: u64 = 8 * 1024 * 1024;
 const AUTHORITY_LINES: usize = 10_000;
 /// Lines that a compaction leaves, so that a full journal isn't rewritten for
 /// every new line.
@@ -27,13 +30,11 @@ const COMPACTED_LINES: usize = 7_500;
 
 // Rotation and append must not race. Permission syncs don't hold the call
 // writer's lock, and neither lock is shared with the database connection.
-static CALL_WRITER: Mutex<()> = Mutex::new(());
 static AUTHORITY_WRITER: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
 
 pub(super) fn append(dir: &Path, line: Line) -> io::Result<()> {
     if matches!(line.change, Change::Call { .. }) {
-        let _writer = CALL_WRITER.lock();
-        append_call(dir, &line, CALL_BYTES)
+        calls::append(dir, &line)
     } else {
         let mut writer = AUTHORITY_WRITER.lock();
         let count = writer.entry(dir.to_owned()).or_insert_with(|| {
@@ -52,18 +53,51 @@ pub(super) fn append(dir: &Path, line: Line) -> io::Result<()> {
             lines.push(line);
             *count = compact(dir, &mut lines)?;
         } else {
-            let mut file = open_append(&dir.join(AUTHORITY))?;
-            let first = *count == 0;
-            // Count the write even if syncing it fails: the record may be readable.
-            *count += 1;
-            write_line(&mut file, &line)?;
-            file.sync_all()?;
-            if first {
-                sync_parent(dir)?;
-            }
+            write_authority(dir, &line, count)?;
         }
         Ok(())
     }
+}
+
+pub(super) fn append_revocation(dir: &Path, line: &Line) -> io::Result<bool> {
+    let mut writer = AUTHORITY_WRITER.lock();
+    let count = writer
+        .entry(dir.to_owned())
+        .or_insert_with(|| read(&dir.join(AUTHORITY), &mut ReadHealth::default()).len());
+    write_authority(dir, line, count)?;
+    Ok(*count > AUTHORITY_LINES)
+}
+
+pub(super) fn compact_authority(dir: &Path) -> io::Result<()> {
+    let mut writer = AUTHORITY_WRITER.lock();
+    let Some(count) = writer
+        .get_mut(dir)
+        .filter(|count| **count > AUTHORITY_LINES)
+    else {
+        return Ok(());
+    };
+    let mut health = ReadHealth::default();
+    let mut lines = read(&dir.join(AUTHORITY), &mut health);
+    if health.unreadable {
+        return Err(io::Error::other(
+            "could not read authority journal for compaction",
+        ));
+    }
+    *count = compact(dir, &mut lines)?;
+    Ok(())
+}
+
+fn write_authority(dir: &Path, line: &Line, count: &mut usize) -> io::Result<()> {
+    let mut file = open_append(&dir.join(AUTHORITY))?;
+    let first = *count == 0;
+    // Count the write even if syncing it fails: the record may be readable.
+    *count += 1;
+    write_line(&mut file, line)?;
+    file.sync_all()?;
+    if first {
+        sync_parent(dir)?;
+    }
+    Ok(())
 }
 
 fn open_append(path: &Path) -> io::Result<File> {
@@ -73,27 +107,16 @@ fn open_append(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn write_line(file: &mut File, line: &Line) -> io::Result<()> {
+fn encode_line(line: &Line) -> io::Result<Vec<u8>> {
     // Put the separator first so a partial last write cannot spoil the next
     // record. The JSON encoding keeps each record on one physical line.
     let mut bytes = vec![b'\n'];
     serde_json::to_writer(&mut bytes, line)?;
-    file.write_all(&bytes)
+    Ok(bytes)
 }
 
-pub(super) fn append_call(dir: &Path, line: &Line, limit: u64) -> io::Result<()> {
-    let path = dir.join(CALLS);
-    let mut file = open_append(&path)?;
-    if file.metadata()?.len() >= limit {
-        drop(file);
-        // On Windows a reader may not share delete access. Keep recording in
-        // the current file and retry the rename on a later append.
-        let rotation = fs::rename(&path, dir.join(PREVIOUS));
-        file = open_append(&path)?;
-        write_line(&mut file, line)?;
-        return rotation;
-    }
-    write_line(&mut file, line)
+fn write_line(file: &mut File, line: &Line) -> io::Result<()> {
+    file.write_all(&encode_line(line)?)
 }
 
 #[derive(Default)]
@@ -177,12 +200,7 @@ fn sync_parent(_: &Path) -> io::Result<()> {
 
 pub(super) fn read_at_start(dir: &Path) -> Vec<Line> {
     let mut health = ReadHealth::default();
-    let calls = {
-        let _writer = CALL_WRITER.lock();
-        let mut calls = read(&dir.join(PREVIOUS), &mut health);
-        calls.extend(read(&dir.join(CALLS), &mut health));
-        calls
-    };
+    let calls = calls::read_at_start(dir, &mut health);
     let mut authority = ReadHealth::default();
     let mut failed_compaction = false;
     let mut lines = {

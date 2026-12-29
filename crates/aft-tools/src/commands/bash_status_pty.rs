@@ -60,12 +60,9 @@ impl PtyCapture<'_> {
             } => {
                 let registry = ctx.bash_background();
                 let page = if context {
-                    registry.read_artifact_page_context(
-                        task_id,
-                        session_id,
-                        TaskArtifact::Pty,
-                        offset,
-                    )
+                    registry
+                        .read_artifact_page_context(task_id, session_id, TaskArtifact::Pty, offset)
+                        .map(|sampled| sampled.page)
                 } else {
                     registry.read_artifact_page(task_id, session_id, TaskArtifact::Pty, offset)
                 }?;

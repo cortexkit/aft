@@ -134,3 +134,6 @@ program_door_runs_project_code = `{ $program }` runs files from this project. Wi
 
 # Warning in the note under the command on a sandbox escape card for a program that can run project code, when the card does not offer to allow it always.
 program_door_runs_project_files = `{ $program }` runs files from this project.
+
+# Note below an outside-the-sandbox command when a Fonso could change a program it might start.
+sandbox_escape_agent_writable = You're asked each time, because a Fonso could change a program that this command may start.

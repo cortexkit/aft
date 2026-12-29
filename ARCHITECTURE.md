@@ -179,7 +179,8 @@ child environment strips daemon credentials and puts the `gh` shim and managed
 git hooks on `PATH`. Foreground commands that outlast their wait window become
 background tasks. `aft-base` and `aft-compress` handle output: finished output
 is compressed, using project filters only for trusted projects; running output
-stays raw.
+is not. Replies and completion previews mask credentials; saved output files
+stay unmasked.
 
 **Remote execution.** With user-tier `remote_exec.enabled`, `aft-shell` sends
 bash calls with `runon` to the daemon's `exec-remote/v1` capability. The job gets

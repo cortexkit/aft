@@ -102,6 +102,23 @@ function object(value: unknown): ConfigObject | undefined {
     : undefined;
 }
 
+/**
+ * Read the off signal in a user document for the plugin's resolved config view.
+ * Invalid sections still go through normal validation and are not restored;
+ * only an explicit off or an unusable switch survives that validation. Native
+ * AFT applies the history policy using the original user settings.
+ */
+export function userConfigTurnsHistoryOff(input: unknown, harness: string): boolean {
+  const config = object(input);
+  const host = object(object(config?.harnesses)?.[harness]);
+  const isOff = (value: unknown) => {
+    if (value === undefined) return false;
+    const backup = object(value);
+    return backup === undefined || (Object.hasOwn(backup, "enabled") && backup.enabled !== true);
+  };
+  return isOff(config?.backup) || isOff(host?.backup);
+}
+
 export type CacheDirChoice =
   | { kind: "default" }
   | { kind: "main_disk" }

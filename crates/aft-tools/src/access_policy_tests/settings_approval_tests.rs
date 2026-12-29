@@ -257,6 +257,49 @@ fn settings_files_that_nobody_holds_back_keep_the_card_while_approval_is_on() {
 }
 
 #[test]
+fn settings_module_files_keep_the_same_permission_as_plugin_settings() {
+    let f = Fixture::new();
+    let on = FixedApproval::new(true, true);
+    for name in [
+        "aft.jsonc",
+        "aft.module.jsonc",
+        "magic-context.module.jsonc",
+    ] {
+        let file = f.settings.join(name);
+        assert_card(&f.write(&on, &file, "{}\n"), &file);
+        assert!(!file.exists(), "{name}");
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: {}\n+{{}}\n*** End Patch",
+            file.display()
+        );
+        assert_card(
+            &f.call(&on, "apply_patch", json!({"patch_text": patch})),
+            &file,
+        );
+        assert!(!file.exists(), "{name}");
+
+        std::fs::write(&file, "{}\n").unwrap();
+        assert_card(
+            &f.call(
+                &on,
+                "edit_match",
+                json!({"file": file, "match": "{}", "replacement": "{ }"}),
+            ),
+            &file,
+        );
+        assert_card(&f.call(&on, "delete_file", json!({"file": file})), &file);
+        let moved = file.with_extension("moved.jsonc");
+        let patch = format!("*** Begin Patch\n*** Update File: {}\n*** Move to: {}\n@@\n-{{}}\n+{{ }}\n*** End Patch", file.display(), moved.display());
+        assert_card(
+            &f.call(&on, "apply_patch", json!({"patch_text": patch})),
+            &file,
+        );
+        assert!(!moved.exists());
+        assert_eq!(read(&file), "{}\n");
+    }
+}
+
+#[test]
 fn other_places_and_names_keep_the_card_while_settings_approval_is_on() {
     let f = Fixture::new();
     let on = FixedApproval::new(true, true);

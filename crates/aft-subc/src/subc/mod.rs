@@ -192,6 +192,7 @@ mod project_folders;
 mod push;
 mod queued_call;
 use queued_call::AdmissionWait;
+mod harness_display_wire;
 mod readiness;
 mod remote_builds_presence;
 mod remote_policy;

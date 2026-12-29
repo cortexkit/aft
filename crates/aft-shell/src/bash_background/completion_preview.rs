@@ -134,8 +134,9 @@ pub(super) fn append_ending_notices(
         output_preview,
         metadata.app_launch_blocked,
         metadata.missed_login.as_ref(),
-        metadata.saved_key_write_refused,
+        metadata.sandbox_saved_key_raised && metadata.saved_key_write_refused,
         metadata.macos_exec_refusal,
+        metadata.windows_msys_refusal,
         trailer.as_deref(),
     );
     secret_custody::append_lines(output_preview, &metadata.approval_lines, envelope);
@@ -299,7 +300,7 @@ pub(super) const RESTART_PREVIEW_WITHHELD: &str =
 pub(super) const RESTART_WATCH_PREVIEW_WITHHELD: &str =
     "Output preview withheld: this task's secret values aren't available after the daemon restarted.";
 pub(super) const TRUNCATED_PREVIEW_WITHHELD: &str =
-    "Output preview withheld because intact output is unavailable for credential masking; use bash_status.";
+    "Part of the output is left out here, because it could show part of a password or key. Read it again when the command has written more or has ended.";
 
 /// Prefer whole lines for masking. At a cut, this much surrounding context
 /// covers the bounded formats and exact values, including JSON secret values.
@@ -929,8 +930,9 @@ impl BgTaskRegistry {
         ticket: Option<&str>,
     ) -> Result<String, UnavailablePreview> {
         let text = String::from_utf8_lossy(bytes);
-        let range = lossy_watch_offset(bytes, range.start, false)
+        let mut range = lossy_watch_offset(bytes, range.start, false)
             ..lossy_watch_offset(bytes, range.end, true);
+        align_page_range(&text, &mut range);
         let region = agent_mask_region(
             &text,
             &range,
@@ -940,6 +942,7 @@ impl BgTaskRegistry {
         )?;
         let mut range = range.start - region.start..range.end - region.start;
         let values = secrets.redact_stream_range(&text[region], &mut range);
+        align_page_range(&values, &mut range);
         crate::log_redact::shells_ticket_range(&values, range, ticket)
             .map_err(|_| UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD))
     }
@@ -1880,6 +1883,31 @@ mod shells_stream_tests {
     use super::*;
 
     #[test]
+    fn shells_v1_service_key_crossing_a_chunk_cut_is_masked_once() {
+        let token = format!("npm_{}", "Ab2c".repeat(9));
+        let raw = format!("before {token} after\n");
+        let cut = raw.find(&token).unwrap() + 16;
+        let values = crate::log_redact::SecretValues::default();
+        let render = |range| {
+            BgTaskRegistry::shell_mask_window_with_values(
+                raw.as_bytes(),
+                range,
+                true,
+                true,
+                false,
+                (false, false),
+                &values,
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            render(0..cut) + &render(cut..raw.len()),
+            format!("before {} after\n", crate::log_redact::SECRET_PLACEHOLDER),
+        );
+    }
+
+    #[test]
     fn shells_v1_generic_header_replacement_is_owned_by_one_raw_chunk() {
         let prefix = format!("{}\n", "x".repeat(61));
         let spaces = " ".repeat(200);
@@ -2078,6 +2106,15 @@ fn withheld_preview(reason: &str, cache: &TerminalOutputCache) -> (String, bool,
 
 fn align_watch_range(text: &str, range: &mut std::ops::Range<usize>) {
     range.start = text.floor_char_boundary(range.start.min(text.len()));
+    range.end = text.ceil_char_boundary(range.end.min(text.len()).max(range.start));
+}
+
+/// Move both ends of a page to whole characters. A caller can ask for any byte
+/// offset, so a page can start or end inside a character. The page where a
+/// character starts shows all of it and the next page leaves it out; widening
+/// the start as `align_watch_range` does would show it on both.
+fn align_page_range(text: &str, range: &mut std::ops::Range<usize>) {
+    range.start = text.ceil_char_boundary(range.start.min(text.len()));
     range.end = text.ceil_char_boundary(range.end.min(text.len()).max(range.start));
 }
 

@@ -106,7 +106,7 @@ fn a_file_that_cannot_be_read_is_named() {
             ),
         ],
         |root| {
-            let locked = std::fs::Permissions::from_mode(0);
+            let locked = std::fs::Permissions::from_mode(0o000);
             std::fs::set_permissions(root.join("caller.c"), locked).unwrap();
         },
     );
@@ -147,7 +147,7 @@ fn unread_files_the_request_may_not_read_are_neither_named_nor_counted() {
         let denied = root.join(folder);
         let gate = ReadGate::new(
             root,
-            std::sync::Arc::new(move |path: &Path| !path.starts_with(&denied)),
+            std::sync::Arc::new(move |path: &Path, _| !path.starts_with(&denied)),
         );
         with_root("t", || Ok(with_gate(gate, || disclosed(admitted)))).unwrap()
     };

@@ -55,6 +55,7 @@ pub fn prepare_environment(
         .map(|(name, value)| (name.to_ascii_uppercase(), value.clone()))
         .collect();
     crate::agent_child_env::inject(ctx.config().as_ref(), child_storage, &mut overrides, None)?;
+    crate::agent_child_env::managed_chat::apply_local(&mut overrides);
     let environment = sandboxed_child_environment(&overrides, &std::env::temp_dir());
     // Prefer uppercase overrides to an inherited mixed-case spelling.
     Ok(environment

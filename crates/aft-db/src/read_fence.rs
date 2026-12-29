@@ -4,6 +4,7 @@ use crate::{path_filters::PathFilters, protocol::Response, read_policy::ReadPoli
 #[doc(hidden)]
 pub use aft_base::confined_read::refuses;
 use aft_base::cortexkit_data::AgentWorkspace;
+use aft_base::live_db_files::WalkSidecarRefresh;
 use aft_base::project_content::{own_agent_workspace, replace_own_agent_workspace};
 #[doc(hidden)]
 pub use aft_base::read_deny;
@@ -230,6 +231,10 @@ impl Fence {
     /// path is remembered so the reply can say how many paths were left out.
     #[doc(hidden)]
     pub fn admits_walk_entry(&self, path: &Path) -> bool {
+        self.admits_entry(path, None)
+    }
+
+    fn admits_entry(&self, path: &Path, sidecars: Option<&WalkSidecarRefresh>) -> bool {
         if crate::project_content::in_saved_outputs(path) {
             return false;
         }
@@ -253,7 +258,10 @@ impl Fence {
         let Some(gate) = &self.gate else {
             return false;
         };
-        if gate.admits(path) {
+        if sidecars.map_or_else(
+            || gate.admits(path),
+            |sidecars| gate.decide(path, Some(sidecars)),
+        ) {
             return true;
         }
         gate.denied.lock().insert(path.to_path_buf());
@@ -268,7 +276,10 @@ mod ignore_probe_tests {
     #[test]
     fn grep_ignore_disclosure_detached_fence_keeps_authority_not_output_collector() {
         let dir = tempfile::tempdir().unwrap();
-        let gate = Arc::new(ReadGate::new(dir.path().to_path_buf(), Arc::new(|_| true)));
+        let gate = Arc::new(ReadGate::new(
+            dir.path().to_path_buf(),
+            Arc::new(|_, _| true),
+        ));
         let omissions = Arc::new(parking_lot::Mutex::new(FloorOmissions::default()));
         let original = Fence {
             requests: vec!["probe-fence".to_string()],
@@ -407,7 +418,7 @@ pub fn note_incomplete_floor_walk() {
 #[doc(hidden)]
 pub struct ReadGate {
     root: PathBuf,
-    decision: aft_base::confined_read::Admits,
+    decision: GateDecision,
     /// What `decision` said about each path this call asked for. Index lanes
     /// ask about the same file several times, and each answer resolves links.
     decided: parking_lot::Mutex<HashMap<PathBuf, bool>>,
@@ -416,9 +427,11 @@ pub struct ReadGate {
     denied: parking_lot::Mutex<HashSet<PathBuf>>,
 }
 
+type GateDecision = Arc<dyn Fn(&Path, Option<&WalkSidecarRefresh>) -> bool + Send + Sync>;
+
 impl ReadGate {
     #[doc(hidden)]
-    pub fn new(root: PathBuf, decision: aft_base::confined_read::Admits) -> Self {
+    pub fn new(root: PathBuf, decision: GateDecision) -> Self {
         Self {
             root,
             decision,
@@ -436,10 +449,17 @@ impl ReadGate {
         if let Some(known) = self.decided.lock().get(path) {
             return *known;
         }
-        // Resolving a path on another computer already signs in there.
-        let admitted = !self.on_other_network_share(path) && (self.decision)(path);
+        let admitted = self.decide(path, None);
         self.decided.lock().insert(path.to_path_buf(), admitted);
         admitted
+    }
+
+    fn decide(&self, path: &Path, sidecars: Option<&WalkSidecarRefresh>) -> bool {
+        if aft_base::task_temp_reads::is_admitted_saved_output(path) {
+            return true;
+        }
+        // Resolving a path on another computer already signs in there.
+        !self.on_other_network_share(path) && (self.decision)(path, sidecars)
     }
 
     fn on_other_network_share(&self, path: &Path) -> bool {
@@ -1016,6 +1036,7 @@ pub fn preflight(
 pub struct ConfinedIgnoreRules {
     fence: Fence,
     names: &'static [&'static str],
+    sidecars: WalkSidecarRefresh,
     directories: parking_lot::Mutex<HashMap<PathBuf, Arc<DirectoryRules>>>,
 }
 
@@ -1047,6 +1068,7 @@ impl ConfinedIgnoreRules {
             Arc::new(Self {
                 fence,
                 names,
+                sidecars: WalkSidecarRefresh::default(),
                 directories: parking_lot::Mutex::new(HashMap::new()),
             })
         })
@@ -1056,7 +1078,12 @@ impl ConfinedIgnoreRules {
     /// [`Fence::admits_walk_entry`].
     #[doc(hidden)]
     pub fn admits(&self, path: &Path) -> bool {
-        self.fence.admits_walk_entry(path)
+        self.fence.admits_entry(path, Some(&self.sidecars))
+    }
+
+    #[doc(hidden)]
+    pub fn sidecar_refresh(&self) -> &WalkSidecarRefresh {
+        &self.sidecars
     }
 
     /// Whether the confined root's own ignore files exclude `path`.
@@ -1140,7 +1167,7 @@ impl ConfinedIgnoreRules {
             .fence
             .gate
             .as_ref()
-            .is_some_and(|gate| gate.admits(&file));
+            .is_some_and(|gate| gate.decide(&file, None));
         if !metadata.file_type().is_file() || !admitted {
             return None;
         }
@@ -1237,7 +1264,7 @@ mod tests {
     }
 
     fn gate() -> ReadGate {
-        let gate = ReadGate::new(PathBuf::from("root"), Arc::new(|_| false));
+        let gate = ReadGate::new(PathBuf::from("root"), Arc::new(|_, _| false));
         gate.denied.lock().insert(PathBuf::from("denied"));
         gate
     }
@@ -1250,7 +1277,7 @@ mod tests {
         let seen = Arc::clone(&asked);
         let gate = ReadGate::new(
             PathBuf::from(r"\\server\project"),
-            Arc::new(move |path| {
+            Arc::new(move |path, _| {
                 seen.lock().push(path.to_path_buf());
                 true
             }),
@@ -1267,6 +1294,47 @@ mod tests {
         assert!(gate.admits(inside));
         assert!(gate.admits(inside));
         assert_eq!(*asked.lock(), [inside], "one path is resolved once");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_walk_cannot_authorize_reading_a_database_as_an_ignore_file() {
+        use aft_base::live_db_files::{is_live_sqlite_file, note_close, note_open};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let database = root.join("database.sqlite");
+        let alias = root.join(".ignore");
+        drop(rusqlite::Connection::open(&database).unwrap());
+        std::fs::hard_link(&database, &alias).unwrap();
+
+        let gate = ReadGate::new(
+            root.clone(),
+            Arc::new(|path, sidecars| {
+                !sidecars.map_or_else(
+                    || is_live_sqlite_file(path),
+                    |sidecars| sidecars.is_live_file(path),
+                )
+            }),
+        );
+        with_root("read-ignore", || {
+            with_gate(gate, || {
+                let walk = ConfinedIgnoreRules::current(&[".ignore"]).unwrap();
+                assert!(walk.admits(&alias));
+                assert!(!ReadCheck::current().refuses(&alias));
+                let database = rusqlite::Connection::open(&database).unwrap();
+                let key = note_open(Path::new(database.path().unwrap()), "walk test");
+                let watch = crate::bounded_io::tests::watch_opens(&alias);
+
+                let rule = walk.load(&root, ".ignore");
+                drop(database);
+                note_close(&key, "walk test");
+
+                assert!(rule.is_none());
+                assert_eq!(watch.opens.load(std::sync::atomic::Ordering::Relaxed), 0);
+                Ok(())
+            })
+        })
+        .unwrap();
     }
 
     /// Results that every session gets are read under the project's own rule,

@@ -28,6 +28,108 @@ fn named_sink_hops(file: &str, source: &str, variable: &str) -> Vec<String> {
 }
 
 #[test]
+fn trace_data_does_not_follow_outer_values_through_shadowing_parameters() {
+    let declarations =
+        "function inner_sink(shadow: number) {}\nfunction outer_sink(original: number) {}\n";
+    for callback in [
+        "(x) => { inner_sink(x); }",
+        "x => inner_sink(x)",
+        "({value: [x]}) => inner_sink(x)",
+        "({x = 0}) => inner_sink(x)",
+        "(x = 0, next = inner_sink(x)) => inner_sink(x)",
+    ] {
+        let ts = format!(
+            "{declarations}function entry(x: number) {{ [0].forEach({callback}); outer_sink(x); }}"
+        );
+        assert_eq!(sink_hops("lib.ts", &ts), ["original"], "{callback}");
+    }
+}
+
+#[test]
+fn trace_data_does_not_enter_a_shadowing_callback_of_an_arrow_function() {
+    let ts = "function inner_sink(shadow: number) {}\nfunction outer_sink(original: number) {}\nconst entry = (x: number) => { [0].forEach((x) => { inner_sink(x); }); outer_sink(x); };";
+    assert_eq!(sink_hops("lib.ts", ts), ["original"]);
+}
+
+#[test]
+fn trace_data_follows_a_parameter_that_only_a_callback_has() {
+    for (file, source) in [
+        ("lib.ts", "function sink(input: number) {}\nfunction entry(app: any) { app.get(\"/\", (x) => { sink(x); }); }"),
+        ("lib.ts", "function sink(input: number) {}\nconst entry = (app: any) => { app.get(\"/\", (x) => { sink(x); }); };"),
+        ("lib.ts", "function sink(input: number) {}\nfunction entry() { run(() => run((x) => sink(x))); }"),
+        ("src/lib.rs", "fn sink(input: i32) {}\nfn entry() { run(|x| { sink(x); }); }"),
+        ("lib.go", "package p\nfunc sink(input int) {}\nfunc entry() { run(func(x int) { sink(x) }) }\n"),
+        ("lib.py", "def sink(input): pass\ndef entry():\n    run(lambda x: sink(x))\n"),
+    ] {
+        assert_eq!(sink_hops(file, source), ["input"], "{source}");
+    }
+}
+
+#[test]
+fn trace_data_keeps_two_callbacks_with_the_same_parameter_apart() {
+    let declarations =
+        "function first_sink(first: number) {}\nfunction second_sink(second: number) {}\n";
+    for body in [
+        "run((x) => { first_sink(x); run((x) => second_sink(x)); });",
+        "run((x) => { run((x) => second_sink(x)); first_sink(x); });",
+        "run((x) => { first_sink(x); }); run((x) => { second_sink(x); });",
+    ] {
+        let ts = format!("{declarations}function entry() {{ {body} }}");
+        assert_eq!(sink_hops("lib.ts", &ts), ["first"], "{body}");
+    }
+}
+
+#[test]
+fn trace_data_keeps_an_outer_name_apart_from_a_later_callback_parameter() {
+    let ts = "let x = 1;\nfunction captured_sink(captured: number) {}\nfunction other_sink(other: number) {}\nfunction entry() { run(() => captured_sink(x)); run((x) => other_sink(x)); }";
+    assert_eq!(sink_hops("lib.ts", ts), ["captured"]);
+}
+
+#[test]
+fn trace_data_follows_captures_in_callback_defaults_and_bodies() {
+    let ts = "function default_sink(defaulted: number) {}\nfunction body_sink(captured: number) {}\nfunction entry(x: number) { [0].forEach((item = default_sink(x), copy = x) => body_sink(x)); }";
+    assert_eq!(sink_hops("lib.ts", ts), ["defaulted", "captured"]);
+    let python = "def default_sink(defaulted): pass\ndef body_sink(shadow): pass\ndef entry(x):\n    def inner(x=default_sink(x)):\n        body_sink(x)\n";
+    assert_eq!(sink_hops("lib.py", python), ["defaulted"]);
+}
+
+#[test]
+fn trace_data_keeps_possible_values_after_rust_branches_and_loops() {
+    let after = |middle: &str| {
+        let rust = format!("fn sink(input: i32) {{}}\nfn entry(x: i32, flag: bool) {{ let mut y = x; {middle} sink(y); }}");
+        sink_hops("src/lib.rs", &rust)
+    };
+    for conditional in [
+        "if flag { y = 0; }",
+        "if let Some(_) = flag.then_some(1) { y = 0; }",
+        "match flag { true => y = 0, false => () }",
+        "while flag { y = 0; break; }",
+        "while let Some(_) = flag.then_some(1) { y = 0; break; }",
+        "for _ in 0..0 { y = 0; }",
+        "loop { if flag { break; } y = 0; break; }",
+    ] {
+        assert_eq!(after(conditional), ["input~"], "{conditional}");
+    }
+    assert_eq!(after(""), ["input"]);
+    assert!(after("{ y = 0; }").is_empty());
+    assert!(after("if { y = 0; flag } {}").is_empty());
+    assert!(after("match { y = 0; flag } { _ => () }").is_empty());
+    assert!(after("for _ in { y = 0; 0..0 } {}").is_empty());
+}
+
+#[test]
+fn trace_data_marks_a_value_introduced_in_a_go_switch_case_approximate() {
+    let go = "package p\nfunc sink(input int) {}\nfunc entry(x int, flag bool) { switch flag { case true: y := x; sink(y) } }\n";
+    assert_eq!(sink_hops("lib.go", go), ["input~"]);
+}
+
+#[test]
+fn trace_data_keeps_a_possible_value_after_a_python_match() {
+    let python = "def sink(input): pass\ndef entry(x, flag):\n    y = x\n    match flag:\n        case True: y = 0\n    sink(y)\n";
+    assert_eq!(sink_hops("lib.py", python), ["input~"]);
+}
+
+#[test]
 fn trace_data_follows_rust_locals_named_like_macros_and_imports() {
     let file = "src/lib.rs";
     let macro_source =

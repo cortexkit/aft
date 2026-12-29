@@ -585,20 +585,24 @@ fn handle_semantic_search_with_disk_fallback(
     let extensions = crate::commands::semantic_search::planner::install_defaults();
     let import_building = false;
     let allow_disk_fallback = allow_disk_fallback || import_building;
-    if let Some((pattern_text, compiled)) = pattern {
-        return handle_pattern_request(
+    if let Some((original, pattern)) = pattern {
+        let response = handle_pattern_request(
             req,
             ctx,
             page_request,
             extensions,
             (!query.trim().is_empty()).then_some(query),
-            pattern_text,
-            &compiled,
+            pattern.text(original),
+            &pattern.compiled,
             external_root.as_deref(),
             pattern_page,
         );
+        return entry::disclose_pattern(response, original, &pattern);
     }
-    if let Some(reason) = ctx.cache_unavailable_reason() {
+    if let Some(reason) = ctx
+        .cache_unavailable_reason()
+        .filter(|_| external_root.is_none() || folder_scope::file().is_none())
+    {
         let code = crate::root_cache::cache_status_code(&reason);
         let disclosure = if code == crate::root_cache::CACHE_DIR_BUSY {
             "cache_dir_busy; bounded lexical walk only"
@@ -846,7 +850,7 @@ fn handle_pattern_request(
                 page_request,
                 extensions,
                 &plan,
-                true,
+                Some(compiled),
                 None,
                 pattern_page,
             );
@@ -1073,7 +1077,7 @@ fn split_semantic_results(
         Err(()) => return SplitSemantic::from_gap(semantic_artifacts_busy_gap()),
     };
     if !loaded {
-        return SplitSemantic::from_gap(semantic_not_loaded_gap(ctx));
+        return SplitSemantic::from_gap(semantic_not_loaded_gap());
     }
     let query_vector = match embed_query(prose, ctx) {
         Ok(vector) => vector,
@@ -1145,7 +1149,7 @@ fn split_semantic_from_data(
         return SplitSemantic::not_ready(ctx, status);
     }
     let Some(meaning) = meaning else {
-        return SplitSemantic::from_gap(semantic_not_loaded_gap(ctx));
+        return SplitSemantic::from_gap(semantic_not_loaded_gap());
     };
     let query_vector = match embed_query_for_data(prose, ctx, &meaning) {
         Ok(vector) => vector,
@@ -2080,7 +2084,7 @@ fn handle_semantic_search_inner(
                 page_request,
                 extensions,
                 engine_plan,
-                false,
+                None,
                 None,
                 None,
             ),
@@ -2121,12 +2125,7 @@ fn append_reply_paragraph(data: &mut serde_json::Map<String, serde_json::Value>,
     data.insert("text".to_string(), serde_json::json!(text));
 }
 
-/// Bounded lexical scan of a foreign git root that has no borrowable AFT
-/// index. Mirrors the `grep` tool's unindexed-external behavior (fallback
-/// filesystem walk via the shared `grep_executor`) so `aft_search` degrades to
-/// real results with a disclosure instead of a hard `not_indexed` error.
-/// Semantic/hybrid intent cannot run without embeddings, so every mode degrades
-/// to a lexical substring/regex scan here.
+/// Bounded lexical scan of an external target when no AFT index is available.
 fn handle_external_unindexed_fallback(
     req: &RawRequest,
     ctx: &AppContext,
@@ -2139,11 +2138,12 @@ fn handle_external_unindexed_fallback(
     let display_root = absolute_display_root(external_root);
     let folder = folder_scope::folder();
     let searched = folder.as_deref().unwrap_or(external_root);
-    // For an identifier query, list every line that contains the identifier,
-    // reading source files before docs and data, instead of the generic
-    // substring scan below, which reads files newest first.
+    let file = folder_scope::file();
+    // Keep source-first ordering for identifier queries over a folder. A
+    // named file needs no walk or ignore rules, so scan it directly below.
     if let Some(terms) =
         external_exact::IdentifierTerms::from_query(&params.query, public_query(req))
+            .filter(|_| file.is_none())
     {
         let outcome = external_exact::sweep(
             external_root,
@@ -2183,11 +2183,10 @@ fn handle_external_unindexed_fallback(
             },
         );
     }
-    let literal = true;
     let compiled = match pattern_compile::compile(
         &params.query,
         CompileOpts {
-            literal,
+            literal: true,
             ..CompileOpts::default()
         },
     ) {
@@ -2212,7 +2211,8 @@ fn handle_external_unindexed_fallback(
         }
     };
 
-    let path_value = serde_json::Value::String(external_root.to_string_lossy().into_owned());
+    let target = file.as_deref().unwrap_or(external_root);
+    let path_value = serde_json::json!(target.to_string_lossy());
     let scope = match grep_executor::resolve_grep_scope(
         ctx,
         Some(&path_value),
@@ -2228,7 +2228,7 @@ fn handle_external_unindexed_fallback(
         include: Vec::new(),
         exclude: Vec::new(),
         max_results: top_k,
-        path_exclusion: grep_path_exclusion(params.include_tests),
+        path_exclusion: grep_path_exclusion(params.include_tests || file.is_some()),
     };
     let result = waits::timed(waits::SearchWait::Grep, || {
         folder_scope::grep(ctx, &compiled, &scope, &grep_params)
@@ -2237,11 +2237,10 @@ fn handle_external_unindexed_fallback(
         return cancelled_search_response(req);
     }
 
-    let result_source = if literal { "literal" } else { "regex" };
     let result_values = result
         .matches
         .iter()
-        .map(|grep_match| grep_match_to_json(grep_match, result_source))
+        .map(|grep_match| grep_match_to_json(grep_match, "literal"))
         .collect::<Vec<_>>();
     let more_available =
         result.walk_truncated || result.truncated || result.total_matches > result.matches.len();
@@ -2436,13 +2435,14 @@ fn handle_grep_search(
     page_request: paging::ValidatedPageRequest,
     extensions: &dyn extensions::SearchExtensions,
     engine_plan: &extensions::LanePlan<'_>,
-    explicit_pattern: bool,
+    explicit: Option<&pattern_compile::CompiledPattern>,
     external: Option<&external_pattern::Corpus<'_>>,
     pattern_page: Option<&mut Option<ChildPatternPage>>,
 ) -> Response {
     // An explicit `pattern` is the agent's regex: it is never re-read as a
     // literal, and a pattern that matches nothing is reported as such rather
     // than re-run as prose.
+    let explicit_pattern = explicit.is_some();
     let auto_regex = mode == SearchMode::Regex && !explicit_pattern;
     let mut effective_mode = mode;
     let compile_literal_fallback = || -> Result<_, Response> {
@@ -2471,13 +2471,7 @@ fn handle_grep_search(
         }
     };
 
-    let compiled = match pattern_compile::compile(
-        query,
-        CompileOpts {
-            literal: mode == SearchMode::Literal,
-            ..CompileOpts::default()
-        },
-    ) {
+    let compiled = match entry::grep_search_pattern(query, mode, explicit) {
         CompileResult::Ok(compiled) => compiled,
         CompileResult::InvalidPattern { message, .. } => {
             if auto_regex {
@@ -5808,7 +5802,7 @@ fn handle_semantic_or_hybrid_search(
         SemanticIndexStatus::Disabled
         | SemanticIndexStatus::Off(_)
         | SemanticIndexStatus::Failed(_) => {
-            let gap = semantic_status_gap(ctx, &status)
+            let gap = semantic_status_gap(&status)
                 .expect("a disabled, off or failed semantic index always has a gap");
             return semantic_unavailable_or_fallback_response(
                 req,
@@ -5852,7 +5846,7 @@ fn handle_semantic_or_hybrid_search(
                     page_request,
                     extensions,
                     engine_plan,
-                    false,
+                    None,
                     None,
                     None,
                 );
@@ -5921,7 +5915,7 @@ fn handle_semantic_or_hybrid_search(
     };
     let data_meaning = data_meaning.flatten();
     if !semantic_loaded {
-        let gap = semantic_not_loaded_gap(ctx);
+        let gap = semantic_not_loaded_gap();
         return semantic_unavailable_or_fallback_response(
             req,
             ctx,
@@ -7457,8 +7451,8 @@ fn collect_degraded_grep_files(
     let permission_root = project_root.to_path_buf();
     let filters = folder_scope::filters();
     let fence = crate::context::confinement::capture();
-    let mut builder = ignore::WalkBuilder::new(project_root);
-    builder.same_file_system(true).hidden(false);
+    let mut builder = crate::project_walk::GuardedWalkBuilder::new(project_root);
+    builder.as_mut().same_file_system(true).hidden(false);
     let walker = crate::context::apply_project_ignore_rules(
         &mut builder,
         project_root,
@@ -9901,7 +9895,7 @@ mod tests {
         install_ready_search_index(&ctx, &root);
         search_status_building(&ctx);
         let req = search_status_request(STATUS_PATTERN, 1, Some(STATUS_PROSE));
-        let (_, Some((pattern, compiled))) = entry::SearchInput::parse(&req)
+        let (_, Some((pattern, prepared))) = entry::SearchInput::parse(&req)
             .map(|input| (input.query, input.pattern))
             .unwrap()
         else {
@@ -9923,7 +9917,7 @@ mod tests {
             &root,
             STATUS_PROSE,
             pattern,
-            &compiled,
+            &prepared.compiled,
             false,
             None,
             None,
@@ -12287,13 +12281,112 @@ mod tests {
             "{reply}"
         );
         assert_eq!(subfolder_scope_paths(&reply).len(), 3, "{reply}");
+        let file = external_scope.join("one/scope_fixture.rs");
         let reply = subfolder_scope_search(
             &ctx,
-            serde_json::json!({
-                "pattern": "scope_marker", "path": external_scope.join("one/scope_fixture.rs"),
-            }),
+            serde_json::json!({"pattern": "scope_marker", "path": file}),
         );
-        assert_eq!(reply["code"], "file_scope_unavailable", "{reply}");
+        let paths = subfolder_scope_paths(&reply);
+        assert_eq!(paths.len(), 1, "{reply}");
+        assert_eq!(
+            crate::path_identity::normalize_path(&paths[0]),
+            crate::path_identity::normalize_path(&file),
+            "{reply}"
+        );
+    }
+
+    #[test]
+    fn file_scope_external_unindexed_searches_the_named_file_without_walking() {
+        use aft_engine::test_bridge::search_misc::grep_executor::{
+            with_before_directory_walk_for_test, with_walk_limit,
+        };
+
+        let project = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let root = subfolder_scope_fixture(external.path(), true);
+        std::fs::write(root.join(".gitignore"), "/scope/two/\n").unwrap();
+        let test_file = root.join("scope/three/scope_fixture_test.rs");
+        std::fs::copy(root.join("scope/one/scope_fixture.rs"), &test_file).unwrap();
+        let ctx = test_context(project.path());
+
+        for file in [
+            root.join("scope/one/scope_fixture.rs"),
+            root.join("scope/two/scope_fixture.rs"),
+            test_file,
+        ] {
+            for mut params in [
+                serde_json::json!({"pattern": "scope_marke[r]"}),
+                serde_json::json!({"query": "scope_marker"}),
+                serde_json::json!({"query": "remove jobs in priority order"}),
+                serde_json::json!({"query": "scope_marker", "pattern": "scope_marke[r]"}),
+            ] {
+                params["path"] = serde_json::json!(file);
+                let has_pattern = params.get("pattern").is_some();
+                let split = has_pattern && params.get("query").is_some();
+                let reply = crate::tools_test_support::with_generous_scan_budgets(|| {
+                    with_walk_limit(0, || {
+                        with_before_directory_walk_for_test(
+                            || panic!("a named file must not start a directory walk"),
+                            || subfolder_scope_search(&ctx, params),
+                        )
+                    })
+                });
+                let paths = subfolder_scope_paths(&reply);
+                let expected = crate::path_identity::normalize_path(&file);
+                assert!(
+                    !paths.is_empty()
+                        && paths
+                            .iter()
+                            .all(|path| crate::path_identity::normalize_path(path) == expected),
+                    "{reply}"
+                );
+                let display = aft_base::windows_path::display_path_text(&file);
+                if has_pattern {
+                    assert_eq!(reply["unindexed_scan"]["files_examined"], 1, "{reply}");
+                    assert_eq!(reply["unindexed_scan"]["pattern_complete"], true, "{reply}");
+                    if split {
+                        assert_eq!(reply["unindexed_scan"]["query_files_ranked"], 1, "{reply}");
+                    }
+                    assert!(
+                        reply["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&format!("No AFT index is available for {display}.")),
+                        "{reply}"
+                    );
+                } else {
+                    assert_eq!(reply["semantic_status"], "external_unindexed", "{reply}");
+                    assert!(
+                        reply["warnings"][0]
+                            .as_str()
+                            .unwrap()
+                            .starts_with(&format!("No AFT index exists for {display} ")),
+                        "{reply}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_scope_external_unindexed_keeps_the_named_file_read_denial() {
+        let project = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let root = subfolder_scope_fixture(external.path(), true);
+        let file = root.join("scope/one/scope_fixture.rs");
+        let ctx = test_context(project.path());
+        ctx.update_config(|config| config.sandbox.read_deny = vec![file.clone()]);
+
+        for mut params in [
+            serde_json::json!({"pattern": "scope_marker"}),
+            serde_json::json!({"query": "scope_marker"}),
+        ] {
+            params["path"] = serde_json::json!(file);
+            let reply = subfolder_scope_search(&ctx, params);
+            assert_eq!(reply["success"], false, "{reply}");
+            assert_eq!(reply["code"], "denied_floor", "{reply}");
+            assert!(reply.get("results").is_none(), "{reply}");
+        }
     }
 
     #[test]
@@ -16234,15 +16327,15 @@ mod split_request_tests {
 
     /// An uncompilable pattern is refused with grep's `invalid_pattern` code and
     /// grep's error text, whether or not `query` is also given. Benchmark
-    /// harnesses send `pattern: "["` and rely on this code to detect that the
-    /// engine supports `pattern`.
+    /// harnesses send an invalid escape and rely on this code to detect that
+    /// the engine supports `pattern`.
     #[test]
     fn invalid_pattern_is_refused_with_the_invalid_pattern_code() {
         let (_dir, root) = project();
         let ctx = context(&root);
         for params in [
-            serde_json::json!({ "pattern": "[" }),
-            serde_json::json!({ "query": "how is config loaded", "pattern": "[" }),
+            serde_json::json!({ "pattern": r"\q" }),
+            serde_json::json!({ "query": "how is config loaded", "pattern": r"\q" }),
         ] {
             let response = search(&ctx, params);
             assert_eq!(response["success"], false, "{response}");

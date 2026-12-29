@@ -2,6 +2,10 @@ use super::*;
 
 #[cfg(unix)]
 impl PreparedTask {
+    pub(crate) fn set_key_raised_sandbox(&mut self, raised: bool) {
+        self.2 = raised;
+    }
+
     pub(crate) fn set_secret_runtime(
         &self,
         runtime: crate::bash_background::secrets::SharedRuntime,

@@ -28,6 +28,29 @@ pub(super) struct DiscoveryLimits {
 }
 
 impl BackupStore {
+    pub(super) fn eligible_disk_paths(
+        &self,
+        session: &str,
+        generation: super::HistoryGeneration,
+    ) -> Result<Vec<PathBuf>, AftError> {
+        let Some(dir) = self.session_dir(session) else {
+            return Ok(Vec::new());
+        };
+        let mut paths = Vec::new();
+        discover_session_stacks_with(
+            &dir,
+            &self.discovery_limits(BackupIoBudget::request()),
+            |meta, count| {
+                if super::stack_has_generation(meta, count, generation) {
+                    if let Some(path) = meta.get("path").and_then(serde_json::Value::as_str) {
+                        paths.push(PathBuf::from(path));
+                    }
+                }
+            },
+        )?;
+        Ok(paths)
+    }
+
     /// Discover durable paths without making their stacks resident again.
     pub(super) fn read_session_disk_index(
         &self,

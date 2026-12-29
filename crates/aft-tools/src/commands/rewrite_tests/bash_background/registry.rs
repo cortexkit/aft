@@ -105,6 +105,41 @@ mod tests {
     }
 
     #[test]
+    fn read_of_task_output_rejects_line_parameters_that_exceed_u32() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::AppContext::from_app(
+            crate::test_app(),
+            crate::config::Config {
+                project_root: Some(dir.path().into()),
+                storage_dir: Some(dir.path().into()),
+                ..Default::default()
+            },
+        );
+        let (_, task) = insert_terminal_piped_task(
+            ctx.bash_background(),
+            &dir,
+            "true",
+            "first\nsecond\n",
+            "",
+            false,
+        );
+        let read = |field: &str, value: u64| {
+            let mut request = serde_json::json!({
+                "id": "lines", "command": "read", "session_id": "session",
+                "file": task.paths().stdout, "start_line": 2, "limit": 1,
+            });
+            request[field] = value.into();
+            crate::commands::read::handle_read(&serde_json::from_value(request).unwrap(), &ctx)
+        };
+        assert_eq!(read("start_line", 2).data["content"], "2: second\n");
+        for field in ["start_line", "end_line", "limit"] {
+            let response = read(field, u64::from(u32::MAX) + 2);
+            assert!(!response.success, "{field}: {:?}", response.data);
+            assert_eq!(response.data["code"], "invalid_request", "{field}");
+        }
+    }
+
+    #[test]
     fn read_of_task_output_lines_does_not_load_the_whole_capture() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::context::AppContext::from_app(

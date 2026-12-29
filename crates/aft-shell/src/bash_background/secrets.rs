@@ -188,7 +188,7 @@ pub(crate) fn prepare_local(
     let proxy = SecretProxy::start_local(config, delivery);
     let proxy = proxy.map_err(|error| unavailable("proxy", &format!("{error:?}")))?;
     let bundle = task.paths.control_dir.join("git-trust.pem");
-    write_bundle(&bundle, proxy.ca_pem()).map_err(|()| unavailable("trust bundle", ""))?;
+    write_bundle(&bundle, proxy.ca_pem()).map_err(|error| unavailable("trust bundle", &error))?;
     // The public bundle is read-only and outside the call's writable roots.
     // Host-tier and sandbox-off calls share AFT's OS user and can undo that bit,
     // changing only their own trust. The CA signer stays in daemon memory.
@@ -389,6 +389,7 @@ pub fn refusal(id: &str, labels: &[String], code: &str, message: &str) -> Respon
 pub struct Preflight {
     pub(crate) plan: SpawnPlan,
     pub(crate) task: Option<super::persistence::ResolvedTask>,
+    pub(crate) key_raised_sandbox: bool,
     requirement: SandboxRequirement,
 }
 
@@ -418,7 +419,7 @@ pub fn preflight(
             ))
         })?;
     let principal = crate::sandbox_spawn::current_authenticated_principal();
-    let plan = crate::sandbox_spawn::resolve_command_sandbox_spawn(
+    let (plan, key_raised_sandbox) = crate::sandbox_spawn::resolve_command_sandbox_spawn_with_raise(
         ctx,
         &principal,
         RequestedSandboxTier::Native,
@@ -436,6 +437,7 @@ pub fn preflight(
     let preflight = Preflight {
         plan,
         task: Some(task),
+        key_raised_sandbox,
         requirement,
     };
     if let Some(message) = preflight.plan.refusal_message() {
@@ -737,8 +739,10 @@ pub fn authorize(
         task.paths.task_id.clone(),
     );
     config.forbidden_loopback_ports = preflight.plan.forbidden_loopback_ports();
-    let proxy = start_proxy(config)
-        .map_err(|_| refusal(id, labels, "secrets_unavailable", PROXY_UNAVAILABLE))?;
+    let failed = |step: &str, error: &str| {
+        refusal(id, labels, "secrets_unavailable", &unavailable(step, error))
+    };
+    let proxy = start_proxy(config).map_err(|error| failed("proxy", &format!("{error:?}")))?;
     preflight
         .plan
         .enable_secret_proxy(proxy.address().port())
@@ -766,8 +770,7 @@ pub fn authorize(
             )
         })?
         .join("secret-trust.pem");
-    write_bundle(&bundle, proxy.ca_pem())
-        .map_err(|_| refusal(id, labels, "secrets_unavailable", PROXY_UNAVAILABLE))?;
+    write_bundle(&bundle, proxy.ca_pem()).map_err(|error| failed("trust bundle", &error))?;
     Ok(Launch {
         preflight,
         adopted: false,
@@ -813,32 +816,38 @@ fn outcome_response(id: &str, labels: &[String], outcome: crate::secret::LabelOu
     }
 }
 
-pub(crate) fn write_bundle(path: &Path, ca: &str) -> Result<(), ()> {
+/// The error names the source that failed, for the log.
+pub(crate) fn write_bundle(path: &Path, ca: &str) -> Result<(), String> {
+    const NO_CERTIFICATE: &str = "holds no certificate, or one that can't be read";
     let mut pem = Vec::new();
-    let native = zeroize::Zeroizing::new(native_roots()?);
-    append_public_certificates(&mut pem, &native)?;
+    let native =
+        native_roots().map_err(|()| "the system's certificate list can't be read".to_owned())?;
+    append_public_certificates(&mut pem, &zeroize::Zeroizing::new(native))
+        .map_err(|()| format!("the system's certificate list {NO_CERTIFICATE}"))?;
     for key in TRUST_KEYS {
         // Only daemon-inherited trust paths are authority to read a file.
         // Tool env values are replaced, not read on the caller's behalf.
         if let Some(path) = std::env::var_os(key).map(PathBuf::from) {
-            let input = zeroize::Zeroizing::new(std::fs::read(path).map_err(|_| ())?);
-            append_public_certificates(&mut pem, &input)?;
+            let input = std::fs::read(path).map_err(|error| format!("{key}: {error}"))?;
+            append_public_certificates(&mut pem, &zeroize::Zeroizing::new(input))
+                .map_err(|()| format!("{key} {NO_CERTIFICATE}"))?;
         }
     }
     if let Some(directories) = std::env::var_os("SSL_CERT_DIR") {
+        let failed = |error: std::io::Error| format!("SSL_CERT_DIR: {error}");
         for directory in std::env::split_paths(&directories) {
-            let entries = std::fs::read_dir(directory).map_err(|_| ())?;
-            for entry in entries {
-                let path = entry.map_err(|_| ())?.path();
+            for entry in std::fs::read_dir(directory).map_err(failed)? {
+                let path = entry.map_err(failed)?.path();
                 if path.is_file() {
-                    let input = zeroize::Zeroizing::new(std::fs::read(path).map_err(|_| ())?);
+                    let input = zeroize::Zeroizing::new(std::fs::read(path).map_err(failed)?);
                     let _ = append_public_certificates(&mut pem, &input);
                 }
             }
         }
     }
-    append_public_certificates(&mut pem, ca.as_bytes())?;
-    crate::private_storage::write(path, pem).map_err(|_| ())
+    append_public_certificates(&mut pem, ca.as_bytes())
+        .map_err(|()| format!("the proxy's own certificate list {NO_CERTIFICATE}"))?;
+    crate::private_storage::write(path, pem).map_err(|error| format!("writing the list: {error}"))
 }
 
 fn append_public_certificates(output: &mut Vec<u8>, input: &[u8]) -> Result<(), ()> {
@@ -1007,7 +1016,7 @@ pub(crate) mod test_support {
     }
 
     #[cfg(unix)]
-    pub fn write_bundle(path: &Path, ca: &str) -> Result<(), ()> {
+    pub fn write_bundle(path: &Path, ca: &str) -> Result<(), String> {
         super::write_bundle(path, ca)
     }
 }

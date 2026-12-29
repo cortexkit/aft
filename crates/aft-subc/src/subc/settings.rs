@@ -1,6 +1,6 @@
-//! Connection-local config.gate delivery. Only the legacy, non-negotiated
-//! path may read the user settings file. In gated mode, its path is sent to
-//! the daemon in `config.declare`; only `config.get` supplies user settings.
+//! Connection-local config.gate delivery. In gated mode, AFT declares the
+//! selected user file to the service; a refusal can fall back to a local
+//! read only when settings approval is known to be off.
 
 use super::{readiness, *};
 use crate::{
@@ -315,6 +315,7 @@ pub(super) struct Session {
     /// settings file that the service refuses.
     file_notice: parking_lot::Mutex<Option<own_file::FileNotice>>,
     user_file: String,
+    local_file: bool,
     schema: Arc<Schema>,
     process_context: Arc<AppContext>,
     user: ApprovedUser,
@@ -339,6 +340,7 @@ impl Session {
         Self {
             file_notice: Default::default(),
             user_file: String::new(),
+            local_file: false,
             schema,
             process_context,
             user: ApprovedUser::new(user),
@@ -355,8 +357,31 @@ impl Session {
 
     fn with_user_file(mut self, file: String, notice: Option<own_file::FileNotice>) -> Self {
         self.user_file = file;
+        self.user = ApprovedUser::new_with_provenance(
+            self.user.user_snapshot(),
+            own_file::history_provenance(notice.as_ref()),
+        );
         self.file_notice = parking_lot::Mutex::new(notice);
         self
+    }
+
+    fn with_local_file(mut self, local: bool) -> Self {
+        self.local_file = local;
+        self
+    }
+
+    pub(super) fn watch_local_file(
+        self: &Arc<Self>,
+    ) -> Option<crate::config_live::ConfigFileWatch> {
+        self.local_file.then(|| {
+            let session = self.clone();
+            crate::config_live::start_process_user_config_watch(
+                PathBuf::from(&self.user_file),
+                move || {
+                    session.notify_user_changed();
+                },
+            )
+        })
     }
 
     pub(super) fn user(&self) -> &ApprovedUser {
@@ -432,35 +457,44 @@ impl Session {
         executor: &Arc<Executor>,
     ) -> Result<(), &'static str> {
         let notice;
-        let next = match request_reply(control, &ConfigGetRequest::new()).await {
-            Ok(reply) => {
-                let (view, own) = own_file::usable(
-                    view_from_reply(reply).map_err(startup::Waiting::as_str)?,
-                    &self.user_file,
-                    &self.schema,
-                )
-                .await;
-                notice = own;
-                view
-            }
-            Err(error) if unanswered(&error) => return Err(FETCH_UNANSWERED),
-            // After an edit that is still refused, the parts that are right
-            // now count. Without a notice, AFT has a view that the service
-            // served, and keeps it.
-            Err(error)
-                if own_file::is_file_refusal(&error) && self.file_notice.lock().is_some() =>
-            {
-                let file = self.user_file.as_str();
-                let approval = approval::is_on(control).await;
-                match own_file::recover(approval, file, &self.schema, false).await {
-                    own_file::Recovery::Own(own) => {
-                        notice = Some(own.notice);
-                        own.view
-                    }
-                    own_file::Recovery::Rewritten => return Err(request_failure(error).as_str()),
+        let next = if self.local_file {
+            let approval = approval::is_on(control).await;
+            let (view, own) =
+                own_file::recover_undeclared(approval, &self.user_file, &self.schema).await;
+            notice = own;
+            view
+        } else {
+            match request_reply(control, &ConfigGetRequest::new()).await {
+                Ok(reply) => {
+                    let (view, own) = own_file::usable(
+                        view_from_reply(reply).map_err(startup::Waiting::as_str)?,
+                        &self.user_file,
+                        &self.schema,
+                    )
+                    .await;
+                    notice = own;
+                    view
                 }
+                Err(error) if unanswered(&error) => return Err(FETCH_UNANSWERED),
+                // If the edited file is still refused, use the settings AFT can
+                // read from it. Without a notice, keep the service's last view.
+                Err(error)
+                    if own_file::is_file_refusal(&error) && self.file_notice.lock().is_some() =>
+                {
+                    let file = self.user_file.as_str();
+                    let approval = approval::is_on(control).await;
+                    match own_file::recover(approval, file, &self.schema, false).await {
+                        own_file::Recovery::Own(own) => {
+                            notice = Some(own.notice);
+                            own.view
+                        }
+                        own_file::Recovery::Rewritten => {
+                            return Err(request_failure(error).as_str())
+                        }
+                    }
+                }
+                Err(error) => return Err(request_failure(error).as_str()),
             }
-            Err(error) => return Err(request_failure(error).as_str()),
         };
         let mut current = self.view.lock().await;
         if superseded(&next, &current) {
@@ -469,10 +503,36 @@ impl Session {
         let user = self.user.clone();
         let process_context = self.process_context.clone();
         let candidate = next.clone();
+        let provenance = own_file::history_provenance(notice.as_ref());
         let overrides = control.metrics.text_overrides.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let (tier, config) = resolve_user(&candidate).map_err(startup::Waiting::as_str)?;
-            let old = resolve_daemon_user_tier(&user.snapshot()).config;
+            let pending = history_view_pending(&candidate);
+            let resolved = resolve_user(&candidate).and_then(|(tier, config)| {
+                if crate::config_resolve::strict_tier_error(&tier, None).is_some() {
+                    Err(startup::Waiting::InvalidSettingsView)
+                } else {
+                    Ok((tier, config))
+                }
+            });
+            let (tier, config) = match resolved {
+                Ok(valid) => valid,
+                Err(reason) => {
+                    if !pending {
+                        let mut rejected = user.user_snapshot_with_provenance();
+                        rejected.tier.doc = candidate.effective.to_string();
+                        rejected.provenance = provenance;
+                        if let Err(error) = crate::config_live::commit_rejected_daemon_history(
+                            &process_context,
+                            &user,
+                            rejected,
+                        ) {
+                            tracing::warn!(error = %error, "could not commit local history from the refused settings");
+                        }
+                    }
+                    return Err(reason.as_str());
+                }
+            };
+            let old = resolve_daemon_user_tier(&user.user_snapshot()).config;
             if crate::config_live::apply_live_config(&old, &config, &old)
                 .deferred
                 .into_iter()
@@ -482,8 +542,17 @@ impl Session {
             }
             publish_process_roots(&process_context, &config);
             overrides.configure(&config);
-            user.replace(tier);
-            Ok(())
+            let history = crate::config_live::replace_daemon_history(
+                &process_context,
+                &user,
+                tier,
+                provenance,
+                pending,
+            );
+            Ok(history.map_err(|error| {
+                tracing::warn!(error = %error, "could not commit local history on settings refresh");
+                startup::Waiting::ApplyFailed.as_str()
+            }))
         })
         .await
         .unwrap_or(Err("settings_apply_failed"));
@@ -494,6 +563,7 @@ impl Session {
             *current = next.clone();
             *self.file_notice.lock() = notice;
         }
+        let result = result.and_then(|history| history);
         report(control, &next, result)
             .await
             .map_err(startup::Waiting::as_str)?;
@@ -534,6 +604,10 @@ impl Session {
     }
 }
 
+fn history_view_pending(view: &ConfigView) -> bool {
+    view.status == ConfigStatus::Pending || view.declaration_pending.is_some()
+}
+
 #[derive(Default)]
 pub(super) struct SettingsHealth {
     pub(super) reason: Option<super::health::summary::Reason>,
@@ -548,6 +622,15 @@ pub(super) fn note_health(
     use super::health::summary::Reason;
     let notice = session.and_then(|session| session.file_notice.lock().clone());
     let approval_pending = session.is_some_and(Session::pending);
+    let user_file = session
+        .and_then(|session| Path::new(&session.user_file).file_name())
+        .and_then(std::ffi::OsStr::to_str);
+    if let (Some(name), Some(metrics)) = (
+        user_file,
+        report.metrics.as_mut().and_then(Value::as_object_mut),
+    ) {
+        metrics.insert("settings".into(), json!({"user_file": name}));
+    }
     let (detail, reason, metric, skipped) = if let Some(notice) = notice {
         (notice.detail, notice.reason, "file_refused", notice.skipped)
     } else if approval_pending {
@@ -572,7 +655,8 @@ pub(super) fn note_health(
         existing => *existing = Some(detail),
     }
     if let Some(metrics) = report.metrics.as_mut().and_then(Value::as_object_mut) {
-        metrics.insert("settings".into(), json!({(metric): true}));
+        let settings = metrics.entry("settings").or_insert_with(|| json!({}));
+        settings[metric] = json!(true);
     }
     SettingsHealth {
         reason: Some(reason),

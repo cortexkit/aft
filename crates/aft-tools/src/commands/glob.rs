@@ -257,7 +257,7 @@ fn handle_glob_inner(
     let mut skipped_ignored_prefix = None;
     for (root, ignored) in search_roots.iter().zip(&ignored_targets) {
         if let [include] = includes.as_slice() {
-            match named_ignored_root(req, ctx, root, include) {
+            match named_ignored_root(req, ctx, &project_root, root, include) {
                 Ok(named) => named_ignored_roots.push(named),
                 Err(refusal) => return refusal,
             }
@@ -330,7 +330,7 @@ fn handle_glob_inner(
         )
     } else if search_roots.len() == 1 {
         let discovery = match discover_glob_root(
-            named_ignored_roots[0].as_deref(),
+            named_ignored_roots[0].as_ref(),
             ctx,
             &project_root,
             &search_roots[0],
@@ -374,7 +374,7 @@ fn handle_glob_inner(
             .zip(&named_ignored_roots)
         {
             match discover_glob_root(
-                named.as_deref(),
+                named.as_ref(),
                 ctx,
                 &project_root,
                 root,
@@ -663,12 +663,12 @@ fn handle_glob_inner(
                 note
             ));
         }
-        if skipped_foreign_mounts > 0 {
-            body["text"] = serde_json::Value::String(format!(
-                "{}\n\n(Fallback directory walk skipped {skipped_foreign_mounts} foreign filesystem mount(s); results may be incomplete.)",
-                body["text"].as_str().unwrap_or_default(),
-            ));
-        }
+    }
+    if skipped_foreign_mounts > 0 {
+        body["text"] = serde_json::Value::String(format!(
+            "{}\n\n(Fallback directory walk skipped {skipped_foreign_mounts} foreign filesystem mount(s); results may be incomplete.)",
+            body["text"].as_str().unwrap_or_default(),
+        ));
     }
 
     let mut response = Response::success(&req.id, body);
@@ -703,18 +703,34 @@ fn handle_glob_inner(
     response
 }
 
+struct NamedIgnoredRoot {
+    path: PathBuf,
+    also_walk_scope: bool,
+}
+
 fn named_ignored_root(
     req: &RawRequest,
     ctx: &AppContext,
+    project_root: &Path,
     search_root: &Path,
     pattern: &str,
-) -> Result<Option<PathBuf>, Response> {
-    let Some((candidate, _)) = ignored_pattern_root(search_root, pattern) else {
+) -> Result<Option<NamedIgnoredRoot>, Response> {
+    let Some((candidate, prefix)) = ignored_pattern_root(search_root, pattern) else {
         return Ok(None);
     };
     ctx.validate_read_path(&req.id, req.session(), &candidate)?;
     crate::context::confinement::check_walk_root(&req.id, &candidate)?;
-    Ok(Some(candidate))
+    // The literal prefix can also start at the project root. If that spelling
+    // overlaps the search scope outside the named folder, keep the normal walk.
+    let project_prefix = project_root.join(prefix);
+    let also_walk_scope = search_root != project_root
+        && search_root.starts_with(project_root)
+        && (project_prefix.starts_with(search_root) || search_root.starts_with(&project_prefix))
+        && !project_prefix.starts_with(&candidate);
+    Ok(Some(NamedIgnoredRoot {
+        path: candidate,
+        also_walk_scope,
+    }))
 }
 
 fn ignored_pattern_root(search_root: &Path, pattern: &str) -> Option<(PathBuf, PathBuf)> {
@@ -770,7 +786,7 @@ fn ignored_pattern_root(search_root: &Path, pattern: &str) -> Option<(PathBuf, P
 }
 
 fn discover_glob_root(
-    named_ignored_root: Option<&Path>,
+    named_ignored_root: Option<&NamedIgnoredRoot>,
     ctx: &AppContext,
     project_root: &Path,
     search_root: &Path,
@@ -786,14 +802,19 @@ fn discover_glob_root(
         let started = Instant::now();
         let outcome = crate::grep_executor::bounded_glob_walk_in_named_ignored_folder(
             search_root,
-            named_root,
+            &named_root.path,
             &filters,
+            named_root.also_walk_scope.then_some(ignored_target),
         );
         return Ok(GlobDiscovery {
             scope_has_files: !outcome.files.is_empty()
                 || outcome.walk_truncated
                 || outcome.skipped_foreign_mounts > 0,
-            files: outcome.files,
+            files: if named_root.also_walk_scope {
+                merge_glob_files(outcome.files)
+            } else {
+                outcome.files
+            },
             indexed_mtimes: HashMap::new(),
             unretained_candidates: 0,
             walk_failed: outcome.error.is_some(),
@@ -884,7 +905,10 @@ fn glob_root(
     let search_root_text = search_root.to_string_lossy();
     let search_scope = resolve_search_scope(project_root, Some(search_root_text.as_ref()));
     let mut index_wait = Duration::ZERO;
-    if search_scope.use_index && !ignored_target {
+    if search_scope.use_index
+        && !ignored_target
+        && !crate::project_walk::WalkGuard::for_root(&search_scope.root).is_active()
+    {
         let index_started = Instant::now();
         let view = crate::data_layer::text_scope::ready_view(ctx);
         index_wait = index_started.elapsed();
@@ -906,7 +930,9 @@ fn glob_root(
         if let Some(outcome) = super::grep::ripgrep_glob(&search_scope.root, pattern, max_results) {
             let walk_time = walk_started.elapsed();
             let scope_started = Instant::now();
-            let scope_has_files = !outcome.files.is_empty() || outcome.walk_truncated;
+            let scope_has_files = !outcome.files.is_empty()
+                || outcome.walk_truncated
+                || outcome.skipped_foreign_mounts > 0;
             return Ok(GlobDiscovery {
                 files: outcome.files,
                 indexed_mtimes: HashMap::new(),
@@ -920,7 +946,7 @@ fn glob_root(
                 walk_time,
                 scope_has_files,
                 scope_probe: scope_started.elapsed(),
-                skipped_foreign_mounts: 0,
+                skipped_foreign_mounts: outcome.skipped_foreign_mounts,
             });
         }
     }
@@ -1402,6 +1428,50 @@ mod tests {
     }
 
     #[test]
+    fn glob_keeps_project_relative_matches_when_an_ignored_prefix_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap();
+        for file in [
+            "src/visible.ts",
+            "src/src/hidden.ts",
+            "src/other/skipped.ts",
+        ] {
+            let path = project.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "source").unwrap();
+        }
+        let mut config = crate::config::Config {
+            project_root: Some(project.clone()),
+            ..Default::default()
+        };
+        config.indexes.trigram = false;
+        let ctx = crate::test_context(crate::context::default_language_provider_factory(), config);
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "glob", "command": "glob", "pattern": "src/**/*.ts", "path": "src",
+        }))
+        .unwrap();
+        std::fs::write(project.join(".gitignore"), "/src/other/\n").unwrap();
+        let ask = || {
+            let reply = handle_glob(&request, &ctx);
+            assert!(reply.success, "{reply:?}");
+            assert_eq!(reply.data["complete"], true, "{reply:?}");
+            assert_eq!(reply.data["total"], 2, "{reply:?}");
+            let files = reply.data["files"].as_array().unwrap();
+            for name in ["src/visible.ts", "src/src/hidden.ts"] {
+                assert!(
+                    files
+                        .iter()
+                        .any(|file| Path::new(file.as_str().unwrap()).ends_with(name)),
+                    "{reply:?}"
+                );
+            }
+        };
+        ask();
+        std::fs::write(project.join(".gitignore"), "/src/other/\n/src/src/\n").unwrap();
+        ask();
+    }
+
+    #[test]
     fn glob_path_exclusions_preserve_named_ignored_folder_rules() {
         let dir = tempfile::tempdir().unwrap();
         let project = std::fs::canonicalize(dir.path()).unwrap();
@@ -1684,6 +1754,42 @@ mod tests {
             std::fs::remove_file(path).unwrap();
         }
         compare_refill(exhausted, true);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn outside_project_glob_discloses_a_skipped_mount_instead_of_an_empty_scope() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside = outside.path().canonicalize().unwrap();
+        let nested = outside.join("mounted");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("skip.rs"), "source").unwrap();
+        let _foreign = aft_base::walk_boundary::simulated_volumes::simulate(&nested, 987654321);
+        let ctx = crate::test_context(
+            crate::context::default_language_provider_factory(),
+            crate::config::Config {
+                project_root: Some(project.path().canonicalize().unwrap()),
+                ..Default::default()
+            },
+        );
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "glob", "command": "glob", "pattern": "**/*.rs", "path": outside,
+        }))
+        .unwrap();
+        let reply = handle_glob(&request, &ctx);
+        assert!(reply.success, "{reply:?}");
+        assert_eq!(reply.data["complete"], false, "{}", reply.data);
+        assert_eq!(
+            reply.data["no_files_matched_scope"], false,
+            "{}",
+            reply.data
+        );
+        assert_eq!(reply.data["skipped_foreign_mounts"], 1);
+        assert_eq!(reply.data["files"], serde_json::json!([]));
+        assert!(reply.data["text"].as_str().unwrap().contains(
+            "Fallback directory walk skipped 1 foreign filesystem mount(s); results may be incomplete."
+        ));
     }
 
     #[test]

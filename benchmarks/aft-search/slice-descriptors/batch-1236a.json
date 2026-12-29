@@ -1,7 +1,12 @@
 {
-  "slice_class": "non_ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
-  "fixtures": ["harness-goldens"],
-  "note": "Masked command results do not change search requests or ranked results."
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-base/src/lib.rs"
+  ],
+  "note": "Masked command results, project permissions by the project's id, undo history on moves, and failed checks first in shortened output. aft-base only gains a module for project permissions. Search candidates, scoring and rendering don't change; ranked rows must stay byte-identical to the committed reference."
 }

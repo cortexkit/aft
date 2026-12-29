@@ -63,6 +63,7 @@ describe.serial.skipIf(process.platform === "win32")(
         PATH: "",
         AFT_TEST_EXEC_LOG: execLog,
         HOME: home,
+        PI_CODING_AGENT_DIR: join(tempDir, "agent"),
         // CI runners export XDG_CONFIG_HOME, which would point config reads
         // at the runner's real config instead of this test's.
         XDG_CONFIG_HOME: join(tempDir, "config"),
@@ -234,6 +235,75 @@ describe.serial.skipIf(process.platform === "win32")(
       expect(tools).toContain("read");
       expect(tools).toContain("write");
       expect(started).toEqual([]);
+    });
+
+    test.each([
+      "Pi takeover",
+      "Pi without marker",
+      "OMP with marker",
+    ])("honors Setup only in Pi: %s", async (scenario: string) => {
+      const settings = join(tempDir, "agent");
+      const markerDir = join(tempDir, "data", "cortexkit", "setup", "own-apps");
+      mkdirSync(settings);
+      if (scenario !== "Pi without marker") {
+        const sample = JSON.parse(
+          readFileSync(
+            new URL("../../../../test-vectors/own-app-v1/new-plugin.json", import.meta.url),
+            "utf8",
+          ),
+        );
+        mkdirSync(markerDir, { recursive: true });
+        writeFileSync(
+          join(markerDir, "pi.json"),
+          JSON.stringify({ ...sample, app: "pi", config_dirs: [settings] }),
+        );
+      }
+
+      const binary = spyOn(bridge, "findBinary").mockResolvedValue(null);
+      const cached = spyOn(bridge, "findBinarySync").mockReturnValue(null);
+      const download = spyOn(bridge, "ensureBinary").mockRejectedValue(
+        new Error("No downloads in the fixture"),
+      );
+      const pool = spyOn(bridge, "createAftTransportPool").mockRejectedValue(
+        new Error("No transport in the fixture"),
+      );
+      const ownership = spyOn(bridge, "readOwnApp");
+      const migrate = spyOn(bridge, "migrateAftConfigFile");
+      const notify = mock(() => {});
+      const pi = Object.assign(makePi(), {
+        registerTool: mock(() => {}),
+        registerCommand: mock(() => {}),
+        registerMessageRenderer: mock(() => {}),
+        on: mock(() => {}),
+        ui: { notify },
+        ...(scenario === "OMP with marker" ? { registerFileWriteFallback: () => {} } : {}),
+      });
+
+      await (await loadPlugin())(pi);
+      if (scenario === "Pi takeover") {
+        expect(notify.mock.calls).toEqual([
+          [
+            "The new CortexKit plugin does this now. You can remove this one from your settings.",
+            "warning",
+          ],
+        ]);
+        expect(pi.registerTool).not.toHaveBeenCalled();
+        expect(pi.registerCommand).not.toHaveBeenCalled();
+        expect(pi.registerMessageRenderer).not.toHaveBeenCalled();
+        expect(pi.on).not.toHaveBeenCalled();
+        expect(migrate).not.toHaveBeenCalled();
+        expect(existsSync(execLog)).toBe(false);
+      } else {
+        expect(pi.registerTool).toHaveBeenCalled();
+        expect(pi.registerCommand).toHaveBeenCalled();
+        expect(pi.on).toHaveBeenCalled();
+        expect(notify).not.toHaveBeenCalled();
+      }
+      expect(ownership).toHaveBeenCalledTimes(scenario === "OMP with marker" ? 0 : 1);
+      expect(binary).not.toHaveBeenCalled();
+      expect(cached).not.toHaveBeenCalled();
+      expect(download).not.toHaveBeenCalled();
+      expect(pool).not.toHaveBeenCalled();
     });
 
     test("Pi fresh-session hooks signal only new and fork lifetimes", async () => {

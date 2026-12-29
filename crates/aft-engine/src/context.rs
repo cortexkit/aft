@@ -1731,6 +1731,7 @@ pub struct App {
     /// The authenticated module connection's endpoint, independent of model
     /// backend configuration. Consumer routes must use this same daemon.
     subc_connection: runtime_handles::SubcConnection,
+    history_roots: crate::config_live::history_runtime::HistoryRoots,
     provider_vault: std::sync::OnceLock<aft_base::provider_vault::ProviderVault>,
     pub route_delivery_sessions: Arc<crate::bash_background::registry::RouteDeliverySessions>,
     lifecycle_census: crate::lifecycle_census::LifecycleCensusCache,
@@ -4307,17 +4308,6 @@ impl AppContext {
         &self.backup
     }
 
-    /// Route teardown must not wait for a request holding the backup mutex.
-    pub fn release_backup_session_in_background(
-        self: &Arc<Self>,
-        session: String,
-    ) -> std::thread::JoinHandle<()> {
-        let ctx = Arc::clone(self);
-        std::thread::spawn(move || {
-            ctx.backup.lock().release_session_memory(&session);
-        })
-    }
-
     /// Session-scoped hashline bindings installed by successful configure calls.
     pub fn hashline_bindings(&self) -> &crate::hashline::integration::BindingRegistry {
         &self.hashline_bindings
@@ -4326,19 +4316,6 @@ impl AppContext {
     /// Access the checkpoint store.
     pub fn checkpoint(&self) -> &parking_lot::Mutex<CheckpointStore> {
         &self.checkpoint
-    }
-
-    /// Select the checkpoint store's durable namespace without waiting on
-    /// anything: no store mutex, no file lock, no I/O. The store applies it at
-    /// the start of its next operation; moving checkpoints saved before
-    /// configure happens then or in deferred maintenance.
-    pub fn request_checkpoint_namespace(
-        &self,
-        storage_dir: PathBuf,
-        harness: crate::harness::Harness,
-    ) {
-        self.checkpoint_namespace_request
-            .request(storage_dir, harness);
     }
 
     /// Swap in a test-built checkpoint store that answers this context's
@@ -4844,27 +4821,6 @@ impl AppContext {
             Err(poisoned) => poisoned.into_inner(),
         };
         Arc::clone(&*guard)
-    }
-
-    /// Atomically publish a fully-built configuration snapshot.
-    ///
-    /// Which language servers apply to the project (the diagnostics
-    /// authority behind the status bar) is recomputed on a background
-    /// thread, never here: that walks the whole project tree and then waits
-    /// for the language-server manager lock, and configure publishes on the
-    /// bind path, where a large or busy checkout made route binds miss their
-    /// deadline. Until the walk finishes, the status bar reports diagnostics
-    /// as pending for a new root, and keeps the previous result on a rebind
-    /// of the same root.
-    pub fn set_config(&self, config: Config) {
-        let previous_root = self.config_unpinned().project_root.clone();
-        // Configure publishes this way, and it runs inside a pinned request:
-        // it must see its own publication for the rest of that request.
-        let _ = self.publish_config(|_| Some(config), true);
-        let config = self.config();
-        let root_changed = previous_root.as_deref() != config.project_root.as_deref();
-        self.refresh_applicability_for_config(config, root_changed);
-        self.note_request();
     }
 
     /// Publish `config` only if the published snapshot is still `expected`.
@@ -10280,7 +10236,14 @@ mod callgraph_store_for_ops_tests {
         assert!(ctx.evict_idle_artifacts());
         assert_eq!(ctx.backup().lock().resident_entry_count(), 0);
 
-        assert_eq!(ctx.backup().lock().history("session", &path).len(), 1);
+        assert_eq!(
+            ctx.backup()
+                .lock()
+                .try_history("session", &path)
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(ctx.backup().lock().resident_entry_count(), 0);
         ctx.backup()
             .lock()
@@ -10295,7 +10258,14 @@ mod callgraph_store_for_ops_tests {
         }
         assert!(ctx.try_evict_idle_artifacts());
         assert_eq!(ctx.backup().lock().resident_entry_count(), 0);
-        assert_eq!(ctx.backup().lock().history("session", &path).len(), 2);
+        assert_eq!(
+            ctx.backup()
+                .lock()
+                .try_history("session", &path)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }
 

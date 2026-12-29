@@ -1,11 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import type { BashCompletedPayload } from "@cortexkit/aft-bridge";
+import type { AftProjectTransport, BashCompletedPayload } from "@cortexkit/aft-bridge";
 import type { ToolContext } from "@opencode-ai/plugin";
 import { Effect, Exit, PubSub, Scope, Stream } from "effect";
 
 import {
   __resetBgNotificationStateForTests,
   consumeBgCompletion,
+  existingBgReminderFreshness,
+  markTaskWaiting,
   type PatternMatchEntry,
   sessionBgStates,
 } from "../bg-notifications.js";
@@ -410,6 +412,23 @@ for (const transport of ["standalone", "subc"] as const) {
     }
   });
 
+  // AFT signals a finished task until it is acknowledged, and a held result is
+  // acknowledged only when a tool result carries it.
+  test(`${transport}: repeated signals hold one copy of each result`, async () => {
+    const r = await rig({ transport });
+    try {
+      await r.event("started");
+      for (let signal = 0; signal < 5; signal += 1) {
+        await r.finish("bash-a");
+        await r.finish("bash-b");
+      }
+      const text = JSON.stringify(await r.toolResult());
+      for (const task of ["bash-a", "bash-b"]) expect(text.split(task)).toHaveLength(2);
+    } finally {
+      await r.close();
+    }
+  });
+
   test(`${transport}: a result that no tool call picked up wakes the subagent when its turn ends`, async () => {
     const r = await rig({ transport });
     try {
@@ -534,6 +553,48 @@ for (const [name, options] of [
     }
   });
 }
+
+test("subc: a task_exit match given to the route of a session tells its waiting watch", async () => {
+  const r = await rig({ transport: "subc" });
+  try {
+    markTaskWaiting("child", "bash-a");
+    const ends = existingBgReminderFreshness("child");
+    let heard = 0;
+    ends?.onTerminal("bash-a", () => {
+      heard += 1;
+    });
+    // A drain in this copy of the module remembers the end before it calls the
+    // route. A drain in another copy has only the route, so call that here.
+    const { routes } = (globalThis as Record<symbol, unknown>)[
+      Symbol.for("@cortexkit/aft-opencode/wake-routes/v1")
+    ] as {
+      routes: Map<
+        string,
+        { patternMatch(match: PatternMatchEntry, bridge: AftProjectTransport): Promise<boolean> }
+      >;
+    };
+    const admitted = await routes.get("child")?.patternMatch(
+      {
+        task_id: "bash-a",
+        session_id: "child",
+        watch_id: "watch-exit",
+        match_text: "",
+        match_offset: 0,
+        context: "task exited",
+        once: true,
+        reason: "task_exit",
+      },
+      r.ctx.pool.getBridge(directory),
+    );
+    // The waiting watch gives the result, so the route starts no turn for it.
+    expect(admitted).toBe(false);
+    expect(r.wokenBy()).toEqual([]);
+    expect(ends?.isTerminal("bash-a")).toBe(true);
+    expect(heard).toBe(1);
+  } finally {
+    await r.close();
+  }
+});
 
 test("a Code Mode marker inherited from the parent does not hold the result", async () => {
   const r = await rig({ metadata: { codemodeAgent: { childID: "parent", structured: false } } });

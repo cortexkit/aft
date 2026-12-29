@@ -4,6 +4,7 @@ use crate::bash_background::{BashHintNames, TaskIdentityAuth};
 
 mod admission;
 pub use admission::submit_deferred_bash;
+mod harness_display;
 
 #[cfg(all(test, unix))]
 #[path = "bash_keepalive_tests.rs"]
@@ -30,9 +31,11 @@ pub(super) use self::finished_reply::deliver_bash_completion;
 pub(super) use self::handoff::build_drain_detach_reply;
 use self::held_wait::{
     finish_bash_poll_done, foreground_bash_poll_interval, observe_deferred_bash_wait,
-    DeferredWaitObservation,
+    send_bash_deferred_completion, DeferredWaitObservation,
 };
 use self::wait_limit::{unread_wait_limit_message, BlockingCapHandoff};
+#[cfg(all(test, unix))]
+mod managed_chat_tests;
 #[cfg(all(test, unix))]
 mod step_order_tests;
 
@@ -2193,8 +2196,16 @@ fn submit_admitted_bash(
     let spawn_timing_for_test = timing_for_test.clone();
     let run_scope = cancel.run_scope.clone();
     let scope_stamp = cancel.scope.clone();
+    let managed_chat = super::route_bind::is_managed_chat_scope(scope_stamp.as_ref());
     let speech_seed = cancel.speech_seed.clone();
     let secret_identity = super::secret_consent::current_identity();
+    let display_tx = harness_display::forward(
+        secret_identity.as_ref(),
+        &spawn_ctx,
+        completion_tx,
+        &arguments,
+    );
+    let completion_tx = display_tx.as_ref().unwrap_or(completion_tx);
     let log_issuer = secret_identity
         .as_ref()
         .map(|identity| identity.harness.clone())
@@ -2794,6 +2805,10 @@ fn submit_admitted_bash(
                     let (response, storage_dir) =
                         crate::sandbox_spawn::with_authenticated_principal(spawn_principal, || {
                             let history_route = secret_identity.clone();
+                            let history_admission = history_route.as_ref().map_or_else(
+                                || ctx.admit_local_history(ctx.config().harness.as_ref()),
+                                |identity| super::persistence::history::admit(ctx, &identity.harness),
+                            );
                             let _settings_notes = secret_identity.as_ref().and_then(|identity| {
                                 super::settings::record_settings_edits(ctx, identity, bind_trust)
                             });
@@ -2864,6 +2879,8 @@ fn submit_admitted_bash(
                                                                         None => run_dispatch(),
                                                                     };
                                                                     let run_dispatch = || crate::bash_permissions::with_no_shell_permission_responder(no_shell_permission_responder, run_dispatch);
+                                                                    let run_dispatch = || crate::backup::boundary::with_history_admission(history_admission, run_dispatch);
+                                                                    let run_dispatch = || aft_engine::agent_child_env::managed_chat::with_route(managed_chat, run_dispatch);
                                                                    #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
                                                                    let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);
                                                                    #[cfg(any(test, all(unix, feature = "test-hooks")))]
@@ -2895,6 +2912,11 @@ fn submit_admitted_bash(
                          super::remote_policy::note_use(ctx, remote_source);
                      }
                      if let Some(task_id) = response.data["task_id"].as_str().filter(|_| response.success) {
+                         if step_order.tracks_shell_end(route, corr) {
+                             if let Some(completion) = ctx.bash_background().command_end(task_id, &session_for_spawn) {
+                                 step_order.shell_completion(route, corr, completion);
+                             }
+                         }
                          step_order.shell_started(route, corr, step_background_shell, task_id);
                      }
                     super::tool_provider::note_native_outcome(ctx, ledger_key.as_ref(), &response, follows_approval);
@@ -3162,6 +3184,7 @@ fn submit_admitted_bash(
                 // takes, so the outcome read here is final (see `SpawnReceipt`).
                 let outcome = receipt.expire();
                 if outcome == crate::bash_background::StartupOutcome::Refused {
+                    task_metrics.step_order.shell_ended_without_task(route, corr);
                     spawn_cancel.request_cancel();
                 }
                 // An in-process rewrite has no task id to hand off, so its
@@ -3227,6 +3250,17 @@ fn submit_admitted_bash(
                 }
             }
         };
+        if spawn_response.data["task_id"].as_str().is_none()
+            && task_metrics.step_order.tracks_shell_end(route, corr)
+            && !matches!(
+                receipt.expire(),
+                crate::bash_background::StartupOutcome::Task(_)
+            )
+        {
+            task_metrics
+                .step_order
+                .shell_ended_without_task(route, corr);
+        }
         let spawn_control = spawn_control_rx.await;
         if let Some(candidate) = awaited {
             let key = spawn_response.data["task_id"]
@@ -5024,39 +5058,6 @@ pub(super) async fn committed_startup_reply_for_test(
     let result = bash_result_from_response(response, &Default::default());
     finalize_timed_promotion_reply(result, registry, Some(awaited), None, Instant::now().into())
         .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn send_bash_deferred_completion(
-    completion_tx: &mpsc::Sender<BashDeferredCompletion>,
-    metrics: &DispatchPathMetrics,
-    route: RouteChannel,
-    corr: u64,
-    flags: Flags,
-    ver: u8,
-    root: ProjectRootId,
-    request_id: String,
-    result: Option<ToolCallResult>,
-    fatal: bool,
-) {
-    let _ = send_counted_channel(
-        completion_tx,
-        &metrics.bash_deferred_queued,
-        BashDeferredCompletion {
-            route,
-            corr,
-            flags,
-            ver,
-            root,
-            request_id,
-            result,
-            fatal,
-            settles_hold: true,
-            held_frame: None,
-            display_handoff: None,
-        },
-    )
-    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12382,13 +12383,13 @@ mod grant_path_tests {
         let assert_bucket = |bucket: &str| {
             let store = ctx.backup().lock();
             assert_eq!(
-                store.history(DEADLINE_SESSION, &path).len(),
+                store.try_history(DEADLINE_SESSION, &path).unwrap().len(),
                 usize::from(bucket != "runner"),
                 "append history in {bucket}"
             );
             for (expected, path) in &deletions {
                 assert_eq!(
-                    store.history(DEADLINE_SESSION, path).len(),
+                    store.try_history(DEADLINE_SESSION, path).unwrap().len(),
                     usize::from(bucket == *expected),
                     "delete history in {bucket} for {path:?}"
                 );

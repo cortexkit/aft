@@ -133,6 +133,7 @@ const fn name(key: &'static str) -> StaticValueSpec {
 }
 
 wordings! {
+    SANDBOX_ESCAPE_AGENT_WRITABLE: "sandbox_escape_agent_writable", "sentence", "Note below an outside-the-sandbox command when a Fonso could change a program it might start.", ["You're asked each time, because a Fonso could change a program that this command may start."], [];
     READ_TREE: "permission_read_tree", "sentence", "Reason for permission to read a folder tree.", ["Covers reading everything in this folder and the folders in it. Places that are always closed, such as saved logins, stay closed."], [];
     READ_FILE: "permission_read_file", "sentence", "Reason for permission to read one file.", ["Covers reading this file only."], [];
     WRITE_TREE: "permission_write_tree", "sentence", "Reason for permission to read and change a folder tree.", ["Covers reading and changing everything in this folder and the folders in it. Places that are always closed, such as saved logins, stay closed."], [];

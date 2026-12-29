@@ -1,6 +1,6 @@
 [package]
 name = "aft-net"
-version = "0.77.3"
+version = "0.79.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -14,8 +14,8 @@ test-hooks = ["aft-base/test-hooks"]
 secret-test-fake = ["aft-base/secret-test-fake"]
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.77.3" }
-secret-rules = { path = "../secret-rules", version = "0.77.3", package = "aft-secret-rules" }
+aft-base = { path = "../aft-base", version = "0.79.0" }
+secret-rules = { path = "../secret-rules", version = "0.79.0", package = "aft-secret-rules" }
 async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib", "brotli"] }
 base64 = "0.22"
 bytes = "1"
@@ -41,11 +41,13 @@ subc-client-rs = "=0.52.40"
 subc-protocol = "=0.40.23"
 subc-transport = { version = "=0.20.4", optional = true }
 tempfile = "3"
+socket2 = "0.6"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
 tokio-rustls.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
 tower-layer = "0.3"
 tower-service = "0.3"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 url = "2"
 zeroize = "1"
 # HPKE disables the Dalek defaults; erase temporary private keys.
@@ -71,7 +73,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-aft-base = { path = "../aft-base", version = "0.77.3", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.79.0", features = ["test-support"] }
 flate2 = "1.1"
 subc-transport = "=0.20.4"
 tokio = { version = "1", features = ["test-util"] }

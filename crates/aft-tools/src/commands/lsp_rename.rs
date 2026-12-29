@@ -11,7 +11,9 @@ use serde::Deserialize;
 
 use super::content_target::validate_content_path;
 use crate::backup::CapturedRegularFile;
-use crate::commands::multi_file::{discard_undo_steps_except, UnwrittenSteps};
+use crate::commands::multi_file::{
+    delete_rollback_checkpoint, discard_undo_steps_except, save_rollback_checkpoint, UnwrittenSteps,
+};
 use crate::context::AppContext;
 use crate::edit::guarded::{ReplaceError, ReplacedFiles};
 use crate::edit::mutation;
@@ -44,7 +46,7 @@ struct FileChange {
 }
 
 struct RenameRollback {
-    checkpoint_name: String,
+    checkpoint_name: Option<String>,
     op_id: String,
     files: Vec<PathBuf>,
     captures: HashMap<PathBuf, CapturedRegularFile>,
@@ -263,7 +265,7 @@ fn apply_workspace_edit(
         ctx.backup()
             .lock()
             .discard_operation_entries(session, op_id);
-        delete_rename_checkpoint(ctx, session, &rollback.checkpoint_name);
+        delete_rollback_checkpoint(ctx, session, rollback.checkpoint_name.as_deref());
         return Err(stale_file_response(ctx, req_id, changed));
     }
     let mut replaced = ReplacedFiles::default();
@@ -271,7 +273,7 @@ fn apply_workspace_edit(
 
     match result {
         Ok(changes) => {
-            delete_rename_checkpoint(ctx, session, &rollback.checkpoint_name);
+            delete_rollback_checkpoint(ctx, session, rollback.checkpoint_name.as_deref());
             Ok(changes)
         }
         Err(err) => {
@@ -279,7 +281,7 @@ fn apply_workspace_edit(
             Err(rename_failure_response(
                 req_id,
                 &err,
-                &rollback.checkpoint_name,
+                rollback.checkpoint_name.as_deref(),
                 &outcome,
             ))
         }
@@ -316,7 +318,7 @@ fn stale_file_response(ctx: &AppContext, req_id: &str, path: &Path) -> Response 
 fn rename_failure_response(
     req_id: &str,
     error: &LspError,
-    checkpoint: &str,
+    checkpoint: Option<&str>,
     outcome: &super::rollback_outcome::RollbackOutcome,
 ) -> Response {
     let mut data = serde_json::json!({});
@@ -339,7 +341,7 @@ fn collect_workspace_edit_changes(
 
     if let Some(changes) = &edit.changes {
         for (uri, edits) in changes {
-            let path = path_for_uri(uri, ctx, req_id)?;
+            let path = path_for_uri(uri, sent_texts, ctx, req_id)?;
             let edits = edits.iter().map(|text_edit| PendingTextEdit {
                 range: text_edit.range,
                 new_text: text_edit.new_text.clone(),
@@ -354,7 +356,7 @@ fn collect_workspace_edit_changes(
 
     let mut add_document = |document_edit: &TextDocumentEdit| {
         let document = &document_edit.text_document;
-        let path = path_for_uri(&document.uri, ctx, req_id)?;
+        let path = path_for_uri(&document.uri, sent_texts, ctx, req_id)?;
         if !sent_texts.has_version(&path, document.version) {
             return Err(stale_file_response(ctx, req_id, &path));
         }
@@ -426,25 +428,18 @@ fn snapshot_affected_files(
     op_id: &str,
 ) -> Result<RenameRollback, LspError> {
     let files = file_changes.keys().cloned().collect::<Vec<_>>();
-    let checkpoint_name = format!("lsp_rename-{op_id}");
-    {
-        let backup = ctx.backup().lock();
-        let mut checkpoint = ctx.checkpoint().lock();
-        checkpoint
-            .create_from_captures(
-                session,
-                &checkpoint_name,
-                files.clone(),
-                &backup,
-                &mut captures,
-            )
-            .map_err(|err| {
-                LspError::NotFound(format!(
-                    "failed to create rollback checkpoint '{}': {err}",
-                    checkpoint_name
-                ))
-            })?;
-    }
+    let checkpoint_name = save_rollback_checkpoint(
+        ctx,
+        session,
+        format!("lsp_rename-{op_id}"),
+        files.clone(),
+        &mut captures,
+    )
+    .map_err(|err| {
+        LspError::NotFound(format!(
+            "failed to create rollback checkpoint 'lsp_rename-{op_id}': {err}"
+        ))
+    })?;
 
     let undo_steps = UnwrittenSteps::new(ctx, session, op_id);
     let snapshot_result = (|| -> Result<(), LspError> {
@@ -469,7 +464,7 @@ fn snapshot_affected_files(
     })();
 
     if let Err(error) = snapshot_result {
-        delete_rename_checkpoint(ctx, session, &checkpoint_name);
+        delete_rollback_checkpoint(ctx, session, checkpoint_name.as_deref());
         return Err(error);
     }
     undo_steps.keep();
@@ -501,13 +496,9 @@ fn rollback_rename(
     discard_undo_steps_except(ctx, session, &rollback.op_id, paths, &left);
     let outcome = super::rollback_outcome::RollbackOutcome::from_left(&left);
     if outcome.complete() {
-        delete_rename_checkpoint(ctx, session, &rollback.checkpoint_name);
+        delete_rollback_checkpoint(ctx, session, rollback.checkpoint_name.as_deref());
     }
     outcome
-}
-
-fn delete_rename_checkpoint(ctx: &AppContext, session: &str, checkpoint_name: &str) {
-    ctx.checkpoint().lock().delete(session, checkpoint_name);
 }
 
 fn apply_collected_changes<'a>(
@@ -697,7 +688,12 @@ fn compare_ranges(left: &Range, right: &Range) -> std::cmp::Ordering {
     (left.start, left.end).cmp(&(right.start, right.end))
 }
 
-fn path_for_uri(uri: &lsp_types::Uri, ctx: &AppContext, req_id: &str) -> Result<PathBuf, Response> {
+fn path_for_uri(
+    uri: &lsp_types::Uri,
+    sent_texts: &SentTexts,
+    ctx: &AppContext,
+    req_id: &str,
+) -> Result<PathBuf, Response> {
     let path = uri_to_path(uri).ok_or_else(|| {
         Response::error(
             req_id,
@@ -708,7 +704,14 @@ fn path_for_uri(uri: &lsp_types::Uri, ctx: &AppContext, req_id: &str) -> Result<
             ),
         )
     })?;
-    validate_content_path(ctx, req_id, &path)
+    let path = validate_content_path(ctx, req_id, &path)?;
+    if !sent_texts.has_target(uri, &path) {
+        let error = AftError::FileChangedSinceRead {
+            path: path.display().to_string(),
+        };
+        return Err(Response::error(req_id, error.code(), error.to_string()));
+    }
+    Ok(path)
 }
 
 fn line_col_to_byte_lsp(source: &str, line: u32, character: u32) -> Result<usize, LspError> {
@@ -750,6 +753,106 @@ thread_local! {
 mod tests {
     use super::*;
     use lsp_types::Position;
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_refuses_a_document_whose_link_target_changed() {
+        use crate::lsp::registry::ServerKind;
+        use std::{
+            fs,
+            os::unix::fs::{symlink, PermissionsExt},
+        };
+        for (switched, versioned) in [(false, true), (true, true), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let ctx = crate::test_context(
+                Box::new(crate::parser::TreeSitterProvider::new()),
+                crate::config::Config {
+                    project_root: Some(root.clone()),
+                    storage_dir: Some(root.join("storage")),
+                    ..Default::default()
+                },
+            );
+            let link = root.join("lib.rs");
+            let original = root.join("first");
+            let different = root.join("second");
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname='example'\nversion='1.0.0'\n",
+            )
+            .unwrap();
+            fs::write(&original, "fn old() {}\n").unwrap();
+            fs::write(&different, "fn log() {}\n").unwrap();
+            symlink(&original, &link).unwrap();
+            let server = root.join("server.py");
+            // Return edits for the document that was opened, even if a build
+            // has replaced the source link during the request.
+            fs::write(
+                &server,
+                r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(__file__).parent
+stdin = sys.stdin.buffer
+while True:
+    header = stdin.readline()
+    if not header: break
+    size = int(header.split(b':')[1])
+    while stdin.readline().strip(): pass
+    msg = json.loads(stdin.read(size))
+    method = msg.get('method')
+    if method == 'exit': break
+    if method == 'textDocument/didOpen':
+        doc = msg['params']['textDocument']
+    if 'id' not in msg: continue
+    reply = None
+    if method == 'initialize':
+        reply = {'capabilities': {'renameProvider': True, 'textDocumentSync': 1}}
+    elif method == 'textDocument/rename':
+        uri = msg['params']['textDocument']['uri']
+        assert uri == doc['uri'] == (root / 'lib.rs').as_uri()
+        assert doc['text'] == 'fn old() {}\n'
+        if os.environ['SIMULATE_SWITCH'] == 'yes':
+            (root / 'tmp.rs').symlink_to(root / 'second')
+            (root / 'tmp.rs').replace(root / 'lib.rs')
+        span = {'start':{'line':0,'character':3}, 'end':{'line':0,'character':6}}
+        edit = {'range':span,'newText':'new'}
+        if os.environ['VERSIONED'] == 'yes':
+            reply = {'documentChanges':[{'textDocument':{'uri':uri,'version':doc['version']},
+                                         'edits':[edit]}]}
+        else:
+            reply = {'changes':{uri.replace('lib.rs', '%6cib.rs'):[edit]}}
+    data = json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':reply})
+    print(f'Content-Length: {len(data)}\r\n\r\n{data}',end='',flush=True)
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+            {
+                let mut manager = ctx.lsp();
+                manager.override_binary(ServerKind::Rust, server);
+                manager.set_extra_env("SIMULATE_SWITCH", if switched { "yes" } else { "no" });
+                manager.set_extra_env("VERSIONED", if versioned { "yes" } else { "no" });
+            }
+            let request = serde_json::from_value(serde_json::json!({
+                "id":"r", "command":"lsp_rename", "file":link,
+                "line":1, "character":4, "new_name":"new",
+            }))
+            .unwrap();
+            let result = handle_lsp_rename(&request, &ctx);
+            let _ = ctx.lsp().shutdown_all();
+            if !switched {
+                assert!(result.success, "{result:?}");
+                assert_eq!(fs::read_to_string(&original).unwrap(), "fn new() {}\n");
+            } else {
+                assert!(!result.success, "{result:?}");
+                assert_eq!(result.data["code"], "file_changed_since_read");
+                assert_eq!(fs::read_link(&link).unwrap(), different);
+                assert_eq!(fs::read_to_string(&original).unwrap(), "fn old() {}\n");
+            }
+            assert_eq!(fs::read_to_string(&different).unwrap(), "fn log() {}\n");
+        }
+    }
 
     /// The new text is written beside the file and then takes its place, so an
     /// interruption leaves the old text or the new one.
@@ -1033,7 +1136,8 @@ mod rollback_tests {
             let backup = ctx.backup().lock();
             files.each_ref().map(|file| {
                 backup
-                    .history(session, file)
+                    .try_history(session, file)
+                    .unwrap()
                     .into_iter()
                     .map(|entry| entry.backup_id)
                     .collect::<Vec<_>>()
@@ -1089,6 +1193,40 @@ mod rollback_tests {
             std::fs::read_to_string(&second).unwrap(),
             "log();\nold();\n"
         );
+    }
+
+    #[test]
+    fn history_off_rename_rolls_back_without_a_recovery_checkpoint() {
+        for save_both in [false, true] {
+            let (_dir, [first, second], ctx, edit) = two_files();
+            ctx.backup().lock().set_policy(crate::backup::BackupPolicy {
+                enabled: false,
+                ..Default::default()
+            });
+            let sent = SentTexts::from_disk_now();
+            let saved = [first.clone(), second.clone()];
+            mutation::set_before_check(
+                &second,
+                Some(std::sync::Arc::new(move || {
+                    std::fs::write(&saved[1], "saved();\n").unwrap();
+                    if save_both {
+                        std::fs::write(&saved[0], "saved();\n").unwrap();
+                    }
+                })),
+            );
+
+            let result = apply_rename_response(&edit, &sent, &ctx, "rename-session", "rename");
+            mutation::set_before_check(&second, None);
+
+            assert!(!result.success, "{result:?}");
+            assert_eq!(result.data["rollback_complete"], !save_both, "{result:?}");
+            assert!(result.data.get("recovery_checkpoint").is_none());
+            assert_eq!(std::fs::read_to_string(second).unwrap(), "saved();\n");
+            assert_eq!(
+                std::fs::read_to_string(first).unwrap(),
+                if save_both { "saved();\n" } else { "old();\n" }
+            );
+        }
     }
 
     /// "Save All" in an editor saves a file that the rename already changed,
@@ -1175,7 +1313,7 @@ mod rollback_tests {
         let response = rename_failure_response(
             "rename",
             &LspError::NotFound("apply failed".into()),
-            &rollback.checkpoint_name,
+            rollback.checkpoint_name.as_deref(),
             &outcome,
         );
         assert_eq!(response.data["rollback_complete"], false);
@@ -1188,7 +1326,7 @@ mod rollback_tests {
             .contains("rollback incomplete"));
         assert_eq!(
             response.data["recovery_checkpoint"],
-            rollback.checkpoint_name
+            rollback.checkpoint_name.as_deref().unwrap()
         );
         let retained = ctx
             .backup()
@@ -1203,7 +1341,10 @@ mod rollback_tests {
         std::fs::remove_dir(&file).unwrap();
         ctx.checkpoint()
             .lock()
-            .restore("rename-recovery", &rollback.checkpoint_name)
+            .restore(
+                "rename-recovery",
+                rollback.checkpoint_name.as_deref().unwrap(),
+            )
             .unwrap();
         assert_eq!(std::fs::read_to_string(file).unwrap(), "before");
     }
@@ -1214,8 +1355,12 @@ mod rollback_tests {
         let replaced = replace(&file);
         let outcome = rollback_rename(&ctx, "rename-recovery", &rollback, replaced);
         let error = LspError::NotFound("apply failed".into());
-        let response =
-            rename_failure_response("rename", &error, &rollback.checkpoint_name, &outcome);
+        let response = rename_failure_response(
+            "rename",
+            &error,
+            rollback.checkpoint_name.as_deref(),
+            &outcome,
+        );
         assert_eq!(response.data["rollback_complete"], true);
         assert!(response.data.get("rollback_error").is_none());
         assert_eq!(response.data["message"], format!("rename failed: {error}"));

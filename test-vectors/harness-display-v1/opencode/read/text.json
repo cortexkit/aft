@@ -1,0 +1,21 @@
+{
+  "tool": "read",
+  "name": "text",
+  "args": {
+    "path": "note.txt"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "1: Grüße 🌱",
+    "raw_text": "Grüße 🌱",
+    "hashline_raw_text": "1#OD:Grüße 🌱"
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "title": "note.txt"
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "tool": "read",
+  "name": "image",
+  "args": {
+    "path": "paint.png"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "attachments": [
+      {
+        "kind": "image",
+        "mime": "image/png",
+        "data": "AQID",
+        "bytes": 3,
+        "width": 1,
+        "height": 1
+      }
+    ]
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "preview": "Fixture reply",
+      "filepath": "/harness-fixture/paint.png",
+      "title": "paint.png",
+      "isImage": true,
+      "isPdf": false
+    }
+  }
+}

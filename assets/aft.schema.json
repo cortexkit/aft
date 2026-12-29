@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AFT configuration",
-  "description": "Configuration schema for the @cortexkit/aft-opencode and @cortexkit/aft-pi plugins. Place as aft.jsonc in ~/.config/opencode/, <project>/.opencode/, ~/.pi/agent/, or <project>/.pi/.",
+  "description": "The settings of Agent Foundational Toolkit.",
   "type": "object",
   "properties": {
     "memory": {
@@ -383,7 +383,7 @@
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "Keep backups of the files agents edit, so you can undo their changes.",
+          "description": "Save earlier versions of files so a Fonso can undo changes or restore a checkpoint. Turning this off stops new copies. It does not delete earlier ones. Changes made while it is off cannot be undone with AFT.",
           "type": "boolean"
         },
         "max_depth": {
@@ -471,7 +471,7 @@
               ]
             },
             "head": {
-              "description": "Choose how strictly AFT limits a main agent's shell commands. Without the CortexKit service, the default is `off`.",
+              "description": "Choose how strictly AFT limits a main agent's shell commands.",
               "type": "string",
               "enum": [
                 "off",
@@ -1454,7 +1454,7 @@
             "type": "object",
             "properties": {
               "enabled": {
-                "description": "Keep backups of the files agents edit, so you can undo their changes.",
+                "description": "Save earlier versions of files so a Fonso can undo changes or restore a checkpoint. Turning this off stops new copies. It does not delete earlier ones. Changes made while it is off cannot be undone with AFT.",
                 "type": "boolean"
               },
               "max_depth": {
@@ -1542,7 +1542,7 @@
                     ]
                   },
                   "head": {
-                    "description": "Choose how strictly AFT limits a main agent's shell commands. Without the CortexKit service, the default is `off`.",
+                    "description": "Choose how strictly AFT limits a main agent's shell commands.",
                     "type": "string",
                     "enum": [
                       "off",

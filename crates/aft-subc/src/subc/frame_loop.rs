@@ -149,6 +149,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
     let _legacy_settings = startup_ctx.as_ref().filter(|_| !gated).map(|ctx| {
         settings::LegacySettings::watch(user_config_path.as_deref(), ctx, &executor, &control)
     });
+    let _local_settings = session
+        .as_ref()
+        .and_then(settings::Session::watch_local_file);
     let _approved_config = startup_ctx
         .as_ref()
         .filter(|_| gated)
@@ -1254,7 +1257,12 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 step_resume,
                                 database_waits: Some(&mut database_waits),
                             }) {
-                                Ok(()) => continue,
+                                Ok(()) => {
+                                    if step_order.owns((route, corr)) {
+                                        dispatch_path_metrics.tool_waits_for_step(route, corr, true);
+                                    }
+                                    continue;
+                                }
                                 Err(decoded) => decoded,
                             }
                         } else {decoded};
@@ -1506,6 +1514,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                  scope_describe_task.abort();
                                  speech_runtime.handoff_startup();
                                   module_drain.begin(until);
+                                  crate::semantic_index::cancel_onnx_runtime_install();
                                   crate::bash_background::registry::BgTaskRegistry::save_saved_task_scan(storage_dir);
                                   root_quiesce::settle_goodbye_quiesces(tokio::time::Instant::now(), true, &mut live_roots, &pending_binds, &mut root_channels, &executor);
                                  management_waits.drain();

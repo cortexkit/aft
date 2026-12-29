@@ -179,7 +179,7 @@ fn work_limit() -> usize {
     usize::MAX
 }
 
-/// One file the walk reached.
+/// One file admitted by the requested scope.
 struct WalkedFile {
     path: PathBuf,
     size: u64,
@@ -190,26 +190,41 @@ struct WalkedFile {
     left_out: bool,
 }
 
-/// Search an unpublished external project for `pattern` and, when `rank_query`
-/// asks for it, index files for ranking the query, both within the budgets and
-/// source first. Published repositories are served by `ExternalSearch`
-/// instead; this corpus starts empty on every request and is never saved to
-/// the target repository.
-///
-/// `can_read` gets each file's path and whether that is the file's only name.
-/// It runs for every file, so it must not repeat work per file: a check that
-/// took the time of a full path validation would use up the whole budget.
-pub(super) fn collect_bounded_corpus(
+fn collect_candidates(
     root: &Path,
-    pattern: &CompiledPattern,
     include_tests: bool,
-    rank_query: bool,
-    can_read: impl Fn(&Path, bool) -> bool,
-) -> CheckedIndex {
-    let budgets = budgets();
-    let walk_deadline = Instant::now() + budgets.walk;
+    walk_budget: Duration,
+    check: &mut DiskCheck,
+) -> Vec<WalkedFile> {
+    // An explicitly named file is the whole corpus, even if a directory
+    // search would skip it. Keep the read-policy check before scanning it.
+    if let Some(file) = super::folder_scope::file() {
+        let Ok(metadata) = crate::bounded_io::metadata(&file) else {
+            return Vec::new();
+        };
+        if !metadata.is_file() {
+            return Vec::new();
+        }
+        check.walk_complete = true;
+        // Spell the file as a walk from `root` would. On Windows it can carry
+        // the `\\?\` prefix that the root and the index don't have.
+        let path = crate::path_identity::normalize_path(&file)
+            .strip_prefix(crate::path_identity::normalize_path(root))
+            .ok()
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map_or_else(|| file.to_path_buf(), |relative| root.join(relative));
+        return vec![WalkedFile {
+            path,
+            size: metadata.len(),
+            modified: metadata.modified().unwrap_or(UNIX_EPOCH),
+            // Check access without relying on the path alone: the file may have other links.
+            single_name: false,
+            left_out: false,
+        }];
+    }
+
+    let walk_deadline = Instant::now() + walk_budget;
     let file_limit = crate::grep_executor::fallback_walk_limit();
-    let mut check = DiskCheck::default();
     let coverage = crate::grep_executor::WalkCoverage::default();
     let mut walked = Vec::new();
     check.walk_complete = true;
@@ -255,6 +270,28 @@ pub(super) fn collect_bounded_corpus(
         });
     }
     check.walk_complete &= coverage.complete();
+    walked
+}
+
+/// Search an unpublished external project for `pattern` and, when `rank_query`
+/// asks for it, index files for ranking the query. Both steps are bounded and
+/// prioritize source files. Published repositories are served by `ExternalSearch`
+/// instead; this corpus starts empty on every request and is never saved to
+/// the target repository.
+///
+/// `can_read` gets each file's path and whether that is the file's only name.
+/// It runs for every file, so it must not repeat work per file: a check that
+/// took the time of a full path validation would use up the whole budget.
+pub(super) fn collect_bounded_corpus(
+    root: &Path,
+    pattern: &CompiledPattern,
+    include_tests: bool,
+    rank_query: bool,
+    can_read: impl Fn(&Path, bool) -> bool,
+) -> CheckedIndex {
+    let budgets = budgets();
+    let mut check = DiskCheck::default();
+    let mut walked = collect_candidates(root, include_tests, budgets.walk, &mut check);
     check.tests_left_out = walked.iter().filter(|file| file.left_out).count();
     check.files_examined = walked.len() - check.tests_left_out;
     walked.sort_by_cached_key(|file| (classify_file(&file.path), file.path.clone()));

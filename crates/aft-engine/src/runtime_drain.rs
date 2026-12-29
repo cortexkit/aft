@@ -4760,7 +4760,16 @@ mod watcher_slice_tests {
             .lock()
             .as_ref()
             .is_some_and(|receiver| !receiver.is_empty()));
-        let _ = crate::watcher_filter::take_watcher_overflow_logs_for_test();
+        // The filter can hand over the rescan before it logs this loss. Its line
+        // must not count for the second burst.
+        let own_line = format!("root={}", root.display());
+        while !crate::watcher_filter::take_watcher_overflow_logs_for_test()
+            .iter()
+            .any(|line| line.contains(&own_line))
+        {
+            assert!(Instant::now() < deadline, "the first loss was not logged");
+            std::thread::yield_now();
+        }
 
         let (rescan_reached, release_rescan) = install_watcher_rescan_gate_for_test(&ctx);
         let drain_ctx = Arc::clone(&ctx);
@@ -4818,7 +4827,7 @@ mod watcher_slice_tests {
         filter.join().unwrap();
         let lines = crate::watcher_filter::take_watcher_overflow_logs_for_test()
             .into_iter()
-            .filter(|line| line.contains(&format!("root={}", root.display())))
+            .filter(|line| line.contains(&own_line))
             .collect::<Vec<_>>();
         assert_eq!(
             lines.len(),

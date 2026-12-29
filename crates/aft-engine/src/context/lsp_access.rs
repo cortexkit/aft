@@ -58,6 +58,7 @@ impl App {
             db: parking_lot::Mutex::new(None),
             grant_revokes: Arc::default(),
             subc_connection: Default::default(),
+            history_roots: Default::default(),
             provider_vault: std::sync::OnceLock::new(),
             route_delivery_sessions: Arc::default(),
             lifecycle_census: crate::lifecycle_census::LifecycleCensusCache::default(),

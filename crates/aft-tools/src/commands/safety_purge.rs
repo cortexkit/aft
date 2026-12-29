@@ -308,7 +308,11 @@ mod tests {
             assert_eq!(purged.data["checkpoint_paths_removed"], json!(selected));
             for path in [&link, &target, &other] {
                 assert_eq!(
-                    ctx.backup().lock().history("s1", path).is_empty(),
+                    ctx.backup()
+                        .lock()
+                        .try_history("s1", path)
+                        .unwrap()
+                        .is_empty(),
                     selected.contains(&path)
                 );
             }
@@ -410,8 +414,18 @@ mod tests {
             json!([{ "name": "saved", "files_removed": 2 }]),
             "{purged}"
         );
-        assert!(ctx.backup().lock().history("s1", &secret).is_empty());
-        assert!(!ctx.backup().lock().history("s1", &unrelated).is_empty());
+        assert!(ctx
+            .backup()
+            .lock()
+            .try_history("s1", &secret)
+            .unwrap()
+            .is_empty());
+        assert!(!ctx
+            .backup()
+            .lock()
+            .try_history("s1", &unrelated)
+            .unwrap()
+            .is_empty());
         assert_eq!(
             ctx.checkpoint().lock().session_file_paths("s1").unwrap(),
             vec![("saved".to_string(), unrelated.clone())]
@@ -494,7 +508,12 @@ mod tests {
                 .contains("failed to read durable checkpoint session"),
             "{response}"
         );
-        assert!(ctx.backup().lock().history("s1", &secret).is_empty());
+        assert!(ctx
+            .backup()
+            .lock()
+            .try_history("s1", &secret)
+            .unwrap()
+            .is_empty());
         fs::write(&secret, "changed").unwrap();
         ctx.checkpoint().lock().restore("s1", "saved").unwrap();
         assert_eq!(fs::read_to_string(&secret).unwrap(), "saved-secret");

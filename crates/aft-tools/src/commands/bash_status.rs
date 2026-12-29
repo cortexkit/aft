@@ -539,6 +539,8 @@ fn handle_projected(
                 response
             };
             response.notices.settings_protection = snapshot.settings_protection_notice;
+            response.notices.masked_shell_command =
+                snapshot.display_command.map(String::into_boxed_str);
             if inputs_captured == Some(false) && in_flight {
                 let mut response =
                     super::bash_orchestrate::with_input_advice(&response, inputs_copied);
@@ -630,6 +632,7 @@ pub(crate) fn append_ending_notices(
         snapshot.missed_login.as_ref(),
         snapshot.saved_key_write_refused,
         snapshot.macos_exec_refusal,
+        snapshot.windows_msys_refusal,
         trailer.as_deref(),
     );
 }
@@ -699,10 +702,10 @@ fn maybe_render_pty_screen(
             .masked_status_page_with_display(
                 task_id,
                 crate::bash_background::persistence::TaskArtifact::Pty,
-                tail.omitted,
-                &tail.bytes,
+                (tail.omitted, &tail.bytes),
                 Some((session_id, disk_paths)),
                 false,
+                None,
             )
             .0
     };
@@ -774,14 +777,15 @@ fn read_status_artifact_page(
             registry.read_artifact_page_context(pages.task, pages.session, artifact, offset)
         }
     };
-    let mut page = read(offset)?;
-    let mut start = page.next_offset - page.bytes.len() as u64;
-    if page.removed_prefix > 0 && offset > start {
+    let mut sampled = read(offset)?;
+    let start = sampled.page.next_offset - sampled.page.bytes.len() as u64;
+    if sampled.page.removed_prefix > 0 && offset > start {
         // Only an offset from before the front was removed can lie past the
         // end. Continue at the same byte, or at the first one still there.
-        page = read(offset.saturating_sub(page.removed_prefix))?;
-        start = page.next_offset - page.bytes.len() as u64;
+        sampled = read(offset.saturating_sub(sampled.page.removed_prefix))?;
     }
+    let (mut page, mut source) = (sampled.page, sampled.source);
+    let start = page.next_offset - page.bytes.len() as u64;
     // The line budget shrinks with the byte budget when two streams share a reply.
     let line_budget = crate::tool_output::LIST_BODY_LINES * text_budget / STATUS_PAGE_TEXT_BYTES;
     let line_end = memchr::memchr_iter(b'\n', &page.bytes)
@@ -796,7 +800,7 @@ fn read_status_artifact_page(
                 String::new(),
             )
         } else {
-            pages.render(ctx, artifact, start, &page.bytes[..end])
+            pages.render(ctx, artifact, start, &page.bytes[..end], &mut source)
         };
         if text.len() <= text_budget && crate::tool_output::line_count(&text) <= line_budget {
             break (text, display, content);
@@ -1039,7 +1043,7 @@ mod tests {
             let page = response.data["output_page_text"].as_str().unwrap();
             assert!(page.contains("first line"), "{page:?}");
             assert!(
-                page.contains("withheld") && !page.contains("opaque"),
+                page.contains("left out here") && !page.contains("opaque"),
                 "{page:?}"
             );
             let bytes = base64::engine::general_purpose::STANDARD
@@ -1047,6 +1051,39 @@ mod tests {
                 .unwrap();
             assert_eq!(bytes, b"first line\n");
             assert_eq!(response.data["output_next_offset"], output.len());
+        }
+    }
+
+    #[test]
+    fn agent_output_page_may_start_inside_a_character() {
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        // Long lines and more than one mask chunk, as test runners print them.
+        let output = format!("{}\n", "─".repeat(120)).repeat(40);
+        for path in [&fixture.running.stdout, &fixture.running.stderr] {
+            fs::write(path, &output).unwrap();
+        }
+        for offset in 8_695..8_702 {
+            let whole = (offset..).find(|&at| output.is_char_boundary(at)).unwrap();
+            for (parameter, page) in [
+                ("output_offset", "output_page_text"),
+                ("stderr_offset", "stderr_page_text"),
+            ] {
+                let (response, _) =
+                    fixture.observed_reply(serde_json::json!({ parameter: offset }));
+                assert!(response.success, "{response:?}");
+                assert_eq!(response.data[page], output[whole..], "{parameter} {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn agent_raw_preview_of_a_running_command_may_be_cut_inside_a_character() {
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        for shift in 0..4 {
+            let output = format!("{}{}\n", "x".repeat(shift), "─🙂é".repeat(4_000));
+            fs::write(&fixture.running.stdout, &output).unwrap();
+            let (response, _) = fixture.observed_reply(serde_json::json!({"output_mode": "raw"}));
+            assert!(response.success, "{response:?}");
         }
     }
 
@@ -1071,7 +1108,7 @@ mod tests {
         let first = page();
         assert!(
             first.contains("ready")
-                && first.contains("withheld")
+                && first.contains("left out here")
                 && !first.contains("synthetic-password"),
             "{first:?}"
         );

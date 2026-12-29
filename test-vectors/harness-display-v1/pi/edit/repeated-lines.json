@@ -1,0 +1,33 @@
+{
+  "tool": "edit",
+  "name": "repeated-lines",
+  "args": {
+    "path": "note.txt",
+    "oldString": "ältere",
+    "newString": "neuere"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "created": false,
+    "diff": {
+      "before": "a\nb\na\na\nb\n",
+      "after": "b\na\nb\na\n",
+      "additions": 1,
+      "deletions": 1
+    },
+    "formatted": false
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "details": {
+      "diff": "-1 a\n 2 b\n 3 a\n-4 a\n 5 b\n+4 a",
+      "firstChangedLine": 1,
+      "additions": 1,
+      "deletions": 1,
+      "formatted": false
+    }
+  }
+}

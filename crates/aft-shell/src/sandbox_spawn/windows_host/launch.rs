@@ -146,7 +146,8 @@ pub fn run_from_stdin() -> io::Result<i32> {
         .creation_flags(NO_WINDOW);
     match payload.kind {
         ShellKind::Posix => {
-            command.arg("-c").arg(payload.command);
+            let script = crate::bash_permissions::empty_cd::guard(&payload.command);
+            command.arg("-c").arg(script.as_ref());
         }
         ShellKind::Cmd => {
             // cmd does not use C-runtime argument quoting. /S removes just

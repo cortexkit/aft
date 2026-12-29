@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use aft_index::zero_gaps::{self, is_binary_bytes as is_binary};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use image::metadata::Orientation;
 use image::{DynamicImage, GenericImageView, ImageDecoder};
@@ -37,11 +38,14 @@ mod missing;
 mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
+mod ranged_line;
 mod raw_text;
 mod registered;
 mod saved_output;
 pub(crate) use raw_text::HASHLINE_MODE as HASHLINE_RAW_TEXT_MODE;
 mod unranged;
+#[cfg(test)]
+mod zero_gap_tests;
 
 const DEFAULT_LIMIT: u32 = 2000;
 const MAX_LINE_LENGTH: usize = 2000;
@@ -126,12 +130,6 @@ struct ProcessedImage {
     source_mime: Option<&'static str>,
     animation: &'static str,
     orientation_applied: bool,
-}
-
-/// Check if file content is binary using the content_inspector crate.
-/// Detects null bytes, UTF-16 BOMs, and other binary indicators.
-fn is_binary(content: &[u8]) -> bool {
-    content_inspector::inspect(content).is_binary()
 }
 
 fn read_magic(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -274,7 +272,7 @@ fn prepare_media_read(
         }
     };
     if let Some(source) = source {
-        *captured_source = Some(CapturedRead {
+        *captured_source = Some(CapturedRead::Source {
             path: path.to_path_buf(),
             source,
         });
@@ -1726,6 +1724,11 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         return response;
     }
 
+    // Gap marks describe missing bytes; they are not editable snapshot rows.
+    if matches!(captured_source, Some(CapturedRead::ZeroGaps)) {
+        return response;
+    }
+
     let Some(guard) = guard else {
         return response;
     };
@@ -1736,8 +1739,8 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let Some(file) = req.params.get("file").and_then(Value::as_str) else {
         return response;
     };
-    let path = if let Some(captured) = &captured_source {
-        captured.path.clone()
+    let path = if let Some(CapturedRead::Source { path, .. }) = &captured_source {
+        path.clone()
     } else {
         match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
             Ok(path) => path.as_path().to_path_buf(),
@@ -1789,14 +1792,14 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let reuse = true;
     let reused_source = captured_source.as_ref().filter(|_| reuse);
     let publication = guard.with_binding_mut(|binding| {
-        if let Some(captured) = reused_source {
+        if let Some(CapturedRead::Source { source, .. }) = reused_source {
             return crate::hashline::snapshot::capture_taggable_source_with_options(
                 binding.snapshots_mut(),
                 &path,
                 requested_path.clone(),
                 selection,
                 render_options,
-                &captured.source,
+                source,
             );
         }
         if let Some(kind) = bash_kind {
@@ -2061,9 +2064,12 @@ fn handle_read_legacy(req: &RawRequest, ctx: &AppContext) -> Response {
     handle_read_local(req, ctx, false, &mut None)
 }
 
-struct CapturedRead {
-    path: std::path::PathBuf,
-    source: crate::hashline::snapshot::ReadSource,
+enum CapturedRead {
+    Source {
+        path: PathBuf,
+        source: crate::hashline::snapshot::ReadSource,
+    },
+    ZeroGaps,
 }
 
 #[cfg(test)]
@@ -2148,7 +2154,7 @@ fn handle_read_file(
 
     if let Some(opened) = ctx.output_files().open(req.session(), &path) {
         return opened
-            .and_then(|file| registered::read(req, file))
+            .and_then(|file| registered::read_with_capture(req, file, None, captured_source))
             .unwrap_or_else(|error| {
                 Response::error(
                     &req.id,
@@ -2164,7 +2170,9 @@ fn handle_read_file(
     {
         return opened
             .and_then(|file| {
-                registered::read(req, file).map_err(|error| format!("artifact_refused: {error}"))
+                let size = file.len().ok();
+                registered::read_with_capture(req, file, size, captured_source)
+                    .map_err(|error| format!("artifact_refused: {error}"))
             })
             .unwrap_or_else(|error| {
                 Response::error(
@@ -2200,8 +2208,12 @@ fn handle_read_file(
         let mut size = None;
         let mut response =
             handle_read_path(&owned_req, &path, capture_source, &mut captured, &mut size);
-        if let PreparedPathRead::Response(response) = &mut response {
-            raw_text::attach(&owned_req, &path, response);
+        // Raw text is a byte-exact projection, so it cannot substitute a
+        // display mark for missing bytes.
+        if !matches!(captured, Some(CapturedRead::ZeroGaps)) {
+            if let PreparedPathRead::Response(response) = &mut response {
+                raw_text::attach(&owned_req, &path, response);
+            }
         }
         #[cfg(test)]
         let observations = (
@@ -2356,16 +2368,18 @@ fn handle_text_or_binary_read(
             start_line,
             explicit_end_line,
             limit,
+            captured_source,
         );
         // A ranged read streams its ordinary response. If the caller wants
         // snapshot-bound plain text, keep the full capture that tags those rows.
         if capture_source
             && raw_text::wants_hashline_text(req)
+            && captured_source.is_none()
             && response.success
             && response.data["content"].is_string()
         {
             if let Ok(source) = crate::hashline::snapshot::read_source(path) {
-                *captured_source = Some(CapturedRead {
+                *captured_source = Some(CapturedRead::Source {
                     path: path.to_path_buf(),
                     source,
                 });
@@ -2390,9 +2404,9 @@ fn handle_text_or_binary_read(
     let read_source = capture_source
         .then(|| crate::hashline::snapshot::read_source(path).ok())
         .flatten()
-        .filter(|source| source.has_complete_bytes());
+        .filter(|source| source.has_complete_bytes() && !zero_gaps::has_gaps(source.bytes()));
     let Some(source) = read_source else {
-        return unranged::read(req, path, limit);
+        return unranged::read(req, path, file_byte_size, limit, captured_source);
     };
     let raw_bytes = source.bytes();
 
@@ -2441,7 +2455,7 @@ fn handle_text_or_binary_read(
         limit,
         skip_render,
     );
-    *captured_source = Some(CapturedRead {
+    *captured_source = Some(CapturedRead::Source {
         path: path.to_path_buf(),
         source,
     });
@@ -2594,27 +2608,6 @@ fn render_text_read<'a>(
     )
 }
 
-/// Discard a line using only the reader's fixed-size buffer. Skipped bytes count
-/// toward the 50 MiB input ceiling, not the much smaller rendered-response budget.
-fn skip_streamed_line(reader: &mut impl BufRead, budget: usize) -> std::io::Result<(usize, bool)> {
-    let mut consumed = 0;
-    while consumed < budget {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() {
-            return Ok((consumed, true));
-        }
-        let available = &buffer[..buffer.len().min(budget - consumed)];
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let count = newline.map_or(available.len(), |index| index + 1);
-        reader.consume(count);
-        consumed += count;
-        if newline.is_some() {
-            return Ok((consumed, true));
-        }
-    }
-    Ok((consumed, false))
-}
-
 fn handle_streaming_range_read(
     req: &RawRequest,
     path: &Path,
@@ -2622,6 +2615,7 @@ fn handle_streaming_range_read(
     start_line: u32,
     explicit_end_line: Option<u64>,
     limit: u32,
+    captured_source: &mut Option<CapturedRead>,
 ) -> Response {
     let mut file = match crate::task_temp_reads::open_observed(path) {
         Ok(file) => file,
@@ -2646,16 +2640,11 @@ fn handle_streaming_range_read(
         }
     };
 
-    if is_binary(&sample[..sample_len]) {
-        return Response::success(
-            &req.id,
-            serde_json::json!({
-                "binary": true,
-                "complete": true,
-                "byte_size": byte_size as usize,
-                "message": format!("Binary file ({} bytes), cannot display as text", byte_size),
-            }),
-        );
+    let sample = &sample[..sample_len];
+    let mut sniff = zero_gaps::Check::new(sample);
+    sniff.push(sample, |_| {});
+    if sniff.binary(sample_len as u64 == byte_size) {
+        return ranged_line::binary(req, byte_size);
     }
 
     if let Err(e) = file.seek(SeekFrom::Start(0)) {
@@ -2674,9 +2663,9 @@ fn handle_streaming_range_read(
 
     let mut selected_lines = Vec::new();
     let mut observed_lines = 0u32;
-    let mut invalid_utf8 = false;
     let mut has_more_after_range = false;
     let mut reader = std::io::BufReader::new(file);
+    let mut gaps = zero_gaps::Check::new(sample);
     let mut scanned_bytes = 0usize;
     let mut retained_bytes = 0usize;
     let mut scan_gap = false;
@@ -2690,7 +2679,8 @@ fn handle_streaming_range_read(
         }
         if index < requested_start_idx {
             let (consumed, finished) =
-                match skip_streamed_line(&mut reader, scan_ceiling.saturating_sub(scanned_bytes)) {
+                match ranged_line::read(&mut reader, &mut gaps, scan_ceiling - scanned_bytes, None)
+                {
                     Ok(result) => result,
                     Err(error) => {
                         return Response::error(
@@ -2712,33 +2702,30 @@ fn handle_streaming_range_read(
             observed_lines = observed_lines.saturating_add(1);
             continue;
         }
-        let allowance = LINE_CONTEXT_BYTES.min(scan_ceiling.saturating_sub(scanned_bytes));
+        let allowance = scan_ceiling - scanned_bytes;
         if allowance == 0 || retained_bytes >= MAX_BYTES {
             scan_gap = true;
             missing_lines = true;
             break;
         }
         let mut bytes = Vec::new();
-        let len = match reader
-            .by_ref()
-            .take(allowance as u64)
-            .read_until(b'\n', &mut bytes)
-        {
-            Ok(len) => len,
-            Err(error) => {
-                return Response::error(
-                    &req.id,
-                    "io_error",
-                    format!("read: failed to read file: {error}"),
-                )
-            }
-        };
+        let (len, finished) =
+            match ranged_line::read(&mut reader, &mut gaps, allowance, Some(&mut bytes)) {
+                Ok(result) => result,
+                Err(error) => {
+                    return Response::error(
+                        &req.id,
+                        "io_error",
+                        format!("read: failed to read file: {error}"),
+                    )
+                }
+            };
         if len == 0 {
             break;
         }
         scanned_bytes += len;
-        let partial_line = bytes.last() != Some(&b'\n') && len == allowance;
-        if partial_line && allowance < LINE_CONTEXT_BYTES {
+        let partial_line = !finished;
+        if partial_line && scanned_bytes == scan_ceiling && bytes.len() < LINE_CONTEXT_BYTES {
             // Without enough bytes after the cutoff, displaying this line's
             // prefix could expose part of a password or key.
             scan_gap = true;
@@ -2751,16 +2738,7 @@ fn handle_streaming_range_read(
                 bytes.pop();
             }
         }
-        let line = match std::str::from_utf8(&bytes) {
-            Ok(line) => line,
-            Err(error) if partial_line && error.error_len().is_none() => {
-                std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("valid UTF-8 prefix")
-            }
-            Err(_) => {
-                invalid_utf8 = true;
-                break;
-            }
-        };
+        let line = std::str::from_utf8(&bytes).expect("validated text");
         observed_lines = observed_lines.saturating_add(1);
         if index >= requested_start_idx {
             let (line, clipped) = clip_read_line(line);
@@ -2773,7 +2751,8 @@ fn handle_streaming_range_read(
                 break;
             }
             let (consumed, finished) =
-                match skip_streamed_line(&mut reader, scan_ceiling.saturating_sub(scanned_bytes)) {
+                match ranged_line::read(&mut reader, &mut gaps, scan_ceiling - scanned_bytes, None)
+                {
                     Ok(result) => result,
                     Err(error) => {
                         return Response::error(
@@ -2791,7 +2770,15 @@ fn handle_streaming_range_read(
         }
     }
 
-    if invalid_utf8 {
+    if gaps.binary(scanned_bytes as u64 == byte_size)
+        || (!gaps.legacy_text() && gaps.has_pending_run())
+    {
+        return ranged_line::binary(req, byte_size);
+    }
+    if gaps.saw_gaps() || sniff.saw_gaps() {
+        *captured_source = Some(CapturedRead::ZeroGaps);
+    }
+    if !gaps.valid_utf8(scanned_bytes as u64 == byte_size) {
         return Response::success(
             &req.id,
             serde_json::json!({
@@ -3207,10 +3194,17 @@ mod tests {
             2000,
             false,
         );
-        let ranged =
-            super::handle_streaming_range_read(&req, &path, text.len() as u64, 2, Some(3), 2);
+        let ranged = super::handle_streaming_range_read(
+            &req,
+            &path,
+            text.len() as u64,
+            2,
+            Some(3),
+            2,
+            &mut None,
+        );
         let registered = super::registered::read(&req, text.as_bytes()).unwrap();
-        let streamed = super::unranged::read(&req, &path, 2000);
+        let streamed = super::unranged::read(&req, &path, text.len() as u64, 2000, &mut None);
         for reply in [legacy, ranged, registered, streamed] {
             let shown = reply.data["content"].as_str().unwrap();
             assert!(shown.contains(&format!("2: {prefix}... (truncated)\n")));
@@ -4307,9 +4301,12 @@ mod tests {
             let response = read_response(temp.path(), &path, params.clone());
             assert!(response.success, "{params}: {response:?}");
             let width = end.to_string().len();
-            let text: String = (start..=end)
+            let mut text: String = (start..=end)
                 .map(|n| format!("{n:>width$}: line {n}\n"))
                 .collect();
+            if let Some(total) = total {
+                text.push_str(&format!("\n(End of file - total {total} lines)"));
+            }
             assert_eq!(render_read(&response, true), text, "{params}");
             assert_eq!(response.data["lines_read"], end - start + 1);
             assert_eq!(response.data["total_lines"].as_u64(), total);
@@ -4414,10 +4411,11 @@ mod tests {
     }
 
     #[test]
-    fn whole_large_read_carries_soft_note_but_ranged_read_of_same_file_does_not() {
+    fn a_read_that_shows_the_last_line_names_the_end_of_the_file() {
         let temp = tempfile::tempdir().expect("tempdir");
         // Build a file that is large (>20KB soft threshold) yet still fits
         // under the 50KB truncation cap when read whole.
+        let end = "\n(End of file - total 600 lines)";
         let line = "y".repeat(40);
         let mut content = String::new();
         // ~600 lines * ~45 bytes ≈ 27KB: over the 20KB soft threshold, under
@@ -4427,17 +4425,21 @@ mod tests {
         }
         let path = write_fixture(temp.path(), "medium.txt", content.as_bytes());
 
-        // Whole read: not truncated, but large enough for the soft note.
+        // Whole read: complete, and large enough to doubt it.
         let whole = read_response(temp.path(), &path, json!({}));
         assert!(whole.success);
         assert_eq!(whole.data["truncated"], json!(false));
         let whole_text = render_read(&whole, false);
         assert!(
-            whole_text.contains(
-                "File is large; use startLine/endLine or offset/limit to read a section."
-            ),
-            "whole large read should carry the soft note, got: {whole_text}"
+            whole_text.ends_with(end) && !whole_text.contains("startLine"),
+            "a complete large read must name its end and no ranges, got: {whole_text}"
         );
+
+        // The last line of a document with a missing part is not its end.
+        let mut gap = whole;
+        gap.data["complete"] = json!(false);
+        assert!(!render_read(&gap, false).contains("End of file"));
+        assert!(!render_read(&gap, true).contains("End of file"));
 
         // Ranged read of the same file: no soft note, no truncation footer.
         let ranged = read_response(
@@ -4448,9 +4450,19 @@ mod tests {
         assert!(ranged.success);
         let ranged_text = render_read(&ranged, true);
         assert!(
-            !ranged_text.contains("File is large"),
-            "ranged read must not carry the soft note, got: {ranged_text}"
+            !ranged_text.contains("End of file"),
+            "lines follow this range, got: {ranged_text}"
         );
+        // A range up to the last line, or over it.
+        for last in [600, 900] {
+            let tail = read_response(
+                temp.path(),
+                &path,
+                json!({ "start_line": 590, "end_line": last }),
+            );
+            let tail_text = render_read(&tail, true);
+            assert!(tail_text.ends_with(end), "to line {last}: {tail_text}");
+        }
         assert!(
             !ranged_text.contains("Use startLine/endLine"),
             "ranged read must not carry the truncation footer, got: {ranged_text}"
@@ -4659,6 +4671,25 @@ mod hashline_wiring_tests {
                 snapshots.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.tag.cmp(&b.1.tag)));
                 snapshots
             })
+    }
+
+    #[test]
+    fn zero_gap_reads_do_not_publish_hashline_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("output.log");
+        std::fs::write(&path, [vec![0; 16], b"after\nnext\n".to_vec()].concat()).unwrap();
+        let ctx = registered_context(&root);
+        let mut req = request_for(&path);
+        req.params["raw_text"] = json!("hashline");
+        for expected in ["1: [16 zero bytes]after\n2: next\n", "2: next\n"] {
+            let reply = handle_read(&req, &ctx);
+            assert_eq!(reply.data["content"], expected);
+            assert!(reply.data.get("hashline_tag").is_none());
+            assert!(reply.data.get("hashline_raw_text").is_none());
+            assert!(snapshots(&ctx, &root).is_empty());
+            req.params["start_line"] = json!(2);
+        }
     }
 
     #[test]

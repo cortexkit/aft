@@ -307,7 +307,7 @@ export function buildSubcToolSchemas(
     read: describe(canonicalFileSchema(read)),
     write: describe(canonicalFileSchema(write), writeDescriptionParts(ctx)),
     edit: describe(canonicalFileSchema(edit), editDescriptionParts(ctx)),
-    patch: describe(argsToJsonSchema(applyPatch), patchDescriptionParts(ctx)),
+    patch: describe(argsToJsonSchema(applyPatch), patchDescriptionParts()),
     grep: describe(argsToJsonSchema(grepTool), GREP_DESCRIPTION_PARTS),
     glob: describe(argsToJsonSchema(globTool)),
     search: describe(argsToJsonSchema(search)),
@@ -318,7 +318,7 @@ export function buildSubcToolSchemas(
     conflicts: describe(argsToJsonSchema(conflicts)),
     ast_search: describe(argsToJsonSchema(astSearch)),
     ast_replace: describe(argsToJsonSchema(astReplace), AST_REPLACE_DESCRIPTION_PARTS),
-    delete: describe(argsToJsonSchema(deleteTool), deleteDescriptionParts(ctx)),
+    delete: describe(argsToJsonSchema(deleteTool), deleteDescriptionParts()),
     move: describe(argsToJsonSchema(moveTool)),
     safety: describe(argsToJsonSchema(safety)),
     // Companions for the task ids `bash` hands back: its reply text tells the

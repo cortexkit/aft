@@ -20,8 +20,9 @@ pub(super) struct TrackedBindings {
     scopes: Vec<HashMap<String, Option<bool>>>,
     /// The followed name while it is a local that has no value yet.
     awaited: Option<AwaitedLocal>,
-    /// The followed name while it is a local of an inner function, and the id
-    /// of that function. Outside it the name means something else.
+    /// The followed name while it belongs to an inner function, as its local or
+    /// its parameter, and the id of that function. Outside it the name means
+    /// something else.
     ends_with: Option<(usize, String)>,
 }
 
@@ -103,9 +104,14 @@ impl TrackedBindings {
         self.approximate_by_name.remove(name);
     }
 
-    fn mark_approximate(&mut self, name: &str) {
-        if let Some(approximate) = self.approximate_by_name.get_mut(name) {
-            *approximate = true;
+    pub(super) fn overwrite(&mut self, name: &str, may_be_skipped: bool) {
+        if may_be_skipped {
+            // The assignment may not run, so an earlier value can survive.
+            if let Some(approximate) = self.approximate_by_name.get_mut(name) {
+                *approximate = true;
+            }
+        } else {
+            self.kill(name);
         }
     }
 
@@ -139,6 +145,23 @@ impl TrackedBindings {
         self.kill(name);
     }
 
+    /// The followed name is the parameter of the callback with the id
+    /// `function`: entering that callback must not end it, leaving it does.
+    pub(super) fn follow_callback_parameter(&mut self, function: usize, name: &str) {
+        self.ends_with = Some((function, name.to_string()));
+    }
+
+    /// Notes the parameters of `function` inside the searched one.
+    pub(super) fn shadow_parameters(&mut self, function: Node<'_>, source: &str) {
+        for name in parameter_names(function, source) {
+            let followed =
+                matches!(&self.ends_with, Some((id, own)) if *id == function.id() && *own == name);
+            if !followed {
+                self.shadow(&name);
+            }
+        }
+    }
+
     /// Applies the assignment or declaration `node` once its right side has
     /// run. `carried` is the text of the target that took the followed value,
     /// and whether only approximately: a name, or a pattern whose names each
@@ -169,12 +192,8 @@ impl TrackedBindings {
                 if !format_string_reads(node, source, &name) {
                     self.kill(&name);
                 }
-            } else if control_flow_uncertain {
-                // Because an assignment inside a conditional or loop may be skipped,
-                // retain the previously tracked path and mark subsequent uses as approximate.
-                self.mark_approximate(&name);
             } else {
-                self.kill(&name);
+                self.overwrite(&name, control_flow_uncertain);
             }
         }
         if let Some((binding, approximate)) = carried {
@@ -362,6 +381,50 @@ fn first_definition<'tree>(
     ControlFlow::Continue(())
 }
 
+/// The id of the callback inside the function at `node` whose parameter `name`
+/// is, if the name doesn't mean something else there before. As with a
+/// callback's locals, the function around it is the one to ask about.
+pub(super) fn callback_with_parameter(node: Node<'_>, source: &str, name: &str) -> Option<usize> {
+    let mut inner = Vec::new();
+    let function = if is_function(node) {
+        node
+    } else {
+        inner_functions(node, &mut inner);
+        inner.first().copied().unwrap_or(node)
+    };
+    if has_parameter(function, source, name) {
+        return None;
+    }
+    first_function_with_parameter(function, source, name)
+        .break_value()
+        .flatten()
+}
+
+fn first_function_with_parameter(
+    function: Node<'_>,
+    source: &str,
+    name: &str,
+) -> ControlFlow<Option<usize>> {
+    if first_use(function, source, name, false).is_break() {
+        return ControlFlow::Break(None);
+    }
+    let mut inner = Vec::new();
+    inner_functions(function, &mut inner);
+    for function in inner {
+        if has_parameter(function, source, name) {
+            return ControlFlow::Break(Some(function.id()));
+        }
+        first_function_with_parameter(function, source, name)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn has_parameter(function: Node<'_>, source: &str, name: &str) -> bool {
+    parameter_names(function, source)
+        .iter()
+        .any(|parameter| parameter == name)
+}
+
 /// Adds the functions below `node` to `found`, without those inside them.
 fn inner_functions<'tree>(node: Node<'tree>, found: &mut Vec<Node<'tree>>) {
     for child in node.children(&mut node.walk()) {
@@ -373,11 +436,23 @@ fn inner_functions<'tree>(node: Node<'tree>, found: &mut Vec<Node<'tree>>) {
     }
 }
 
-fn is_function(node: Node<'_>) -> bool {
+pub(super) fn is_function(node: Node<'_>) -> bool {
     function_container(node.kind())
         || ["parameters", "parameter"]
             .iter()
             .any(|field| node.child_by_field_name(field).is_some())
+}
+
+/// A nested function's parameter bindings, excluding type and default values.
+pub(super) fn parameter_names(function: Node<'_>, source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(parameters) = function
+        .child_by_field_name("parameters")
+        .or_else(|| function.child_by_field_name("parameter"))
+    {
+        pattern_names(parameters, source, &mut names);
+    }
+    names
 }
 
 /// Whether the assignment `node` makes its target a local of the function
@@ -582,7 +657,16 @@ fn pattern_names(pattern: Node<'_>, source: &str, names: &mut Vec<String>) {
         loop {
             // The type of a struct pattern, the key a property is read from
             // and the default of an absent one bind nothing.
-            if !matches!(cursor.field_name(), Some("type" | "key" | "right")) {
+            let parameter_default = cursor.field_name() == Some("value")
+                && matches!(
+                    pattern.kind(),
+                    "required_parameter"
+                        | "optional_parameter"
+                        | "default_parameter"
+                        | "typed_default_parameter"
+                );
+            if !parameter_default && !matches!(cursor.field_name(), Some("type" | "key" | "right"))
+            {
                 pattern_names(cursor.node(), source, names);
             }
             if !cursor.goto_next_sibling() {

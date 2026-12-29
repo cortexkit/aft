@@ -398,4 +398,4 @@
 398: line 398 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 399: line 399 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
-(File is large; use startLine/endLine or offset/limit to read a section.)
+(End of file - total 399 lines)

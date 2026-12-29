@@ -176,22 +176,39 @@ describe("OpenCode V2 tool surface", () => {
     expect(hashes).toEqual({
       ...directBase.sha256,
       // Pin reviewed schema and description changes separately from the frozen baseline.
+      aft_delete: "e6d741e24ace6a72ce5bb5cea6ff146265244a0e8b832ff251f9357da6a70764",
       aft_inspect: "df2669d92c1bbf5374f93f883c32503ab2c523a031a0fa6b2de6928aeb7e3eb9",
+      aft_move: "e703f77fdcc6082fc7768cfb29941241ed594205f64f1ebc68b175e410999040",
       aft_search: "1c16d12600c7f01d53d239f56b0793504ff09db3a987a723d77444a4f4a2491d",
       aft_conflicts: "3ece160b5ff9deb3348ba49db83947d783422ebd45af048acf06aa977439ae99",
-      bash_status: "9d08898e0c2171fc549db36837ce8b9501fe4735969fbce57bcb3ab85ee76339",
-      aft_safety: "ec794d6e444030c6a0f176bf4a19c1c053a33db31d0d78d6cc48087a0f0966d8",
+      bash_status: "ae8005e70bfeeb7f8936d5ee23b291201c01877bf420d5ef90f7c26017bf23c5",
+      aft_safety: "c1c55ab829dfbaaaaf9f0a307356307b2704e2efd0eeb903702d93e71fcf9631",
       ast_grep_replace: "54132b956c9fb37e41e5e16f10acf4ee4dc675c921263fa322b222d8144a6844",
       ast_grep_search: "7ccb784841ca0353cc6d6e85c9eb39560c24eef73085200b48b1cac6f94d0280",
       bash_watch: "46a1b962c19591cecce6f6171a9023776fff65796baecd3106eba4dd09e73b27",
       bash_write: "59e629aac7c0c46fd7638ea7b7797d1100568c945fd1af6370aa81c3f51dd908",
-      edit: "a011e75fdddd5d89679cc9973fa906636913a9f9882323c135acaa76a1051fa8",
+      edit: "ccf0ac8dbf63ab32e6daca710e4eb23539cb52f7d8b5775dd05370d961082e7f",
       aft_zoom: "3605f04d538af4f6d16a44c91eabd908eb907bfa4443ccca44d1edf9f64ae86d",
       glob: "098f21a9e94659652e72a51dd8d900c886aeb4ca48d3b641bf5934b69d89d836",
-      grep: "4cf3e1b4f5a4dc6e494857e5c5eb613117e35e717b5b24c340e79206ebf272e4",
-      patch: "690476f9e9c552b04a4ebb778f137710990b8f87ce996bc74557680abf990f1c",
+      grep: "dc0f6e013fd55d258bb59dc5a258c1d9727b1a854180d4e6a8453f22fe264d4a",
+      patch: "39b0b74d7dabf83af8fdc5c59115c09ed907543c38d6fdb04f45eeab457ccbb1",
       shell: "4cdd21b05835ba2c39f100e18fcc09d589c71e446b195c9794746075092750b3",
+      write: "edf2a722bb319b97d06975b257182e031f2d25a448cedfdda6a8d8beffa57a86",
     });
+  });
+
+  test("local history does not change the offered tool descriptions", async () => {
+    const { added } = await captureRegistration();
+    const off = await captureRegistration({ ...ALL_TOOLS_CONFIG, backup: { enabled: false } });
+    const descriptions = (definitions: V2ProviderTool[]) =>
+      Object.fromEntries(definitions.map(({ name, description }) => [name, description]));
+
+    const onDescriptions = descriptions(added);
+    expect(descriptions(off.added)).toEqual(onDescriptions);
+    for (const name of ["write", "edit", "patch", "aft_delete", "aft_move", "aft_safety"]) {
+      expect(onDescriptions[name]).toMatch(/local history (?:is )?off/);
+      expect(onDescriptions[name]).not.toContain("backup.enabled");
+    }
   });
 
   test("offers exactly seven read-only copies with shared schemas and handlers", async () => {

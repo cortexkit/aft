@@ -14,6 +14,7 @@ impl slot::BuildInputs {
             cache_unavailable,
             cache_lease,
             cache_epoch,
+            ort_install_storage: None,
         }
     }
 }

@@ -42,6 +42,10 @@ pub enum AftError {
     FileChangedSinceRead {
         path: String,
     },
+    UndoConflict {
+        path: String,
+        rollback_succeeded: bool,
+    },
     InvalidRequest {
         message: String,
     },
@@ -51,6 +55,8 @@ pub enum AftError {
     NoUndoHistory {
         path: String,
     },
+    BackupsDisabled,
+    UndoHistoryUnavailable,
     UndoMissingFolder {
         path: String,
     },
@@ -94,10 +100,14 @@ impl AftError {
             AftError::AmbiguousSymbol { .. } => "ambiguous_symbol",
             AftError::ParseError { .. } => "parse_error",
             AftError::FileNotFound { .. } => "file_not_found",
-            AftError::FileChangedSinceRead { .. } => "file_changed_since_read",
+            AftError::FileChangedSinceRead { .. } | AftError::UndoConflict { .. } => {
+                "file_changed_since_read"
+            }
             AftError::InvalidRequest { .. } => "invalid_request",
             AftError::CheckpointNotFound { .. } => "checkpoint_not_found",
             AftError::NoUndoHistory { .. } => "no_undo_history",
+            AftError::BackupsDisabled => "backups_disabled",
+            AftError::UndoHistoryUnavailable => "undo_history_unavailable",
             AftError::UndoMissingFolder { .. } => "undo_missing_folder",
             AftError::AmbiguousMatch { .. } => "ambiguous_match",
             AftError::ScopeNotFound { .. } => "scope_not_found",
@@ -178,6 +188,11 @@ impl fmt::Display for AftError {
             AftError::FileChangedSinceRead { path } => {
                 f.write_str(&FILE_CHANGED_SINCE_READ_MESSAGE.replace("{path}", path))
             }
+            AftError::UndoConflict { path, rollback_succeeded } => write!(
+                f,
+                "{path}: it changed on disk after this call read it, so it was left as it is; partial_rollback: {}; rollback_succeeded: {rollback_succeeded}",
+                !rollback_succeeded,
+            ),
             AftError::InvalidRequest { message } => {
                 write!(f, "invalid request: {}", message)
             }
@@ -187,6 +202,8 @@ impl fmt::Display for AftError {
             AftError::NoUndoHistory { path } => {
                 write!(f, "no undo history for: {}", path)
             }
+            AftError::BackupsDisabled => f.write_str("Local history is off on this computer."),
+            AftError::UndoHistoryUnavailable => f.write_str("Undo history is unavailable; try again."),
             AftError::UndoMissingFolder { path } => write!(
                 f,
                 "Undo stopped: {path} and its folder are gone, so the file was probably moved or renamed. Nothing was changed."

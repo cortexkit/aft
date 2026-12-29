@@ -38,10 +38,35 @@ pub(super) fn is_file_refusal(error: &readiness::ControlError) -> bool {
     ))
 }
 
+pub(super) fn is_module_path_refusal(error: &readiness::ControlError, file: &str) -> bool {
+    Path::new(file).file_name() == Some(aft_base::subc_config::MODULE_USER_CONFIG_NAME.as_ref())
+        && matches!(error, readiness::ControlError::Refused { code, .. } if code == "path_invalid")
+}
+
 pub(super) enum Recovery {
     /// Old names in the file now have their current ones; ask the service again.
     Rewritten,
     Own(Box<OwnView>),
+}
+
+/// A service that refused the path cannot reread it after a rewrite. Parse the
+/// selected file as it stands, without treating it as approved.
+pub(super) async fn recover_undeclared(
+    approval: Option<bool>,
+    file: &str,
+    schema: &Arc<Schema>,
+) -> (ConfigView, Option<FileNotice>) {
+    match recover(approval, file, schema, false).await {
+        Recovery::Own(own) => {
+            let notice = (!matches!(
+                own.notice.skipped,
+                Some(cortexkit_causes::Value::Names { total: 0, .. })
+            ))
+            .then_some(own.notice);
+            (own.view, notice)
+        }
+        Recovery::Rewritten => unreachable!("recovery did not request a rewrite"),
+    }
 }
 
 pub(super) struct OwnView {
@@ -55,6 +80,7 @@ pub(super) struct FileNotice {
     pub(super) detail: String,
     pub(super) reason: Reason,
     pub(super) skipped: Option<cortexkit_causes::Value>,
+    backup_enabled_omitted: bool,
 }
 
 impl FileNotice {
@@ -63,7 +89,17 @@ impl FileNotice {
             detail: detail.into(),
             reason: Reason::SettingsFileUnread,
             skipped: None,
+            backup_enabled_omitted: false,
         }
+    }
+}
+
+pub(super) fn history_provenance(
+    notice: Option<&FileNotice>,
+) -> crate::subc_config::UserViewProvenance {
+    crate::subc_config::UserViewProvenance {
+        verified: notice.is_none_or(|notice| notice.reason == Reason::SettingsEntriesSkipped),
+        backup_enabled_omitted: notice.is_some_and(|notice| notice.backup_enabled_omitted),
     }
 }
 
@@ -166,6 +202,10 @@ fn own_view(schema: &Schema, path: &Path) -> OwnView {
                 Reason::SettingsEntriesSkipped
             },
             skipped: (!whole_file).then(|| skipped_names(&left_out)),
+            // Use the full list of refused pointers, not the capped display names.
+            backup_enabled_omitted: left_out
+                .iter()
+                .any(|entry| matches!(entry.as_str(), "/" | "/backup" | "/backup/enabled")),
         },
     }
 }

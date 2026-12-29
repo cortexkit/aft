@@ -375,7 +375,7 @@ mod audit_regressions {
             "{logs:?}"
         );
         for path in paths {
-            assert_eq!(store.history(session, &path).len(), 1);
+            assert_eq!(store.try_history(session, &path).unwrap().len(), 1);
         }
     }
 }
@@ -1328,7 +1328,7 @@ mod a03_tests {
         assert_eq!(reads, 2);
         // The backup, the content announced for the write, and what it wrote.
         assert_eq!(hashes, 3);
-        let history = store.history(req.session(), &path);
+        let history = store.try_history(req.session(), &path).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(
             history[0].content_bytes().unwrap().as_ref(),

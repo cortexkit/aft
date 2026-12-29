@@ -191,3 +191,36 @@ pub(super) fn foreground_bash_poll_interval(
         })
         .max(PENDING_POLL_INTERVAL)
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_bash_deferred_completion(
+    completion_tx: &mpsc::Sender<BashDeferredCompletion>,
+    metrics: &DispatchPathMetrics,
+    route: RouteChannel,
+    corr: u64,
+    flags: Flags,
+    ver: u8,
+    root: ProjectRootId,
+    request_id: String,
+    result: Option<ToolCallResult>,
+    fatal: bool,
+) {
+    let _ = send_counted_channel(
+        completion_tx,
+        &metrics.bash_deferred_queued,
+        BashDeferredCompletion {
+            route,
+            corr,
+            flags,
+            ver,
+            root,
+            request_id,
+            result,
+            fatal,
+            settles_hold: true,
+            held_frame: None,
+            display_handoff: None,
+        },
+    )
+    .await;
+}

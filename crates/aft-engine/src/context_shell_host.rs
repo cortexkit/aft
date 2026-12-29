@@ -74,6 +74,11 @@ impl SpawnHost for AppContext {
         self.bash_background()
             .stop_if_folder_grant_revoked(task, session, self.db());
     }
+
+    #[cfg(target_os = "macos")]
+    fn registered_search_folders(&self, session: &str) -> Vec<PathBuf> {
+        self.approved_project_folders(session)
+    }
 }
 
 impl OutputStoreHost for AppContext {

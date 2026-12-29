@@ -85,6 +85,7 @@ pub(super) fn run_subc_mode_on_runtime_thread(
             path = %connection_file_path.display(),
             "subc attach authenticated to the daemon"
         );
+        crate::semantic_index::set_onnx_runtime_install_storage(&storage_dir);
         let (read_half, write_half) = tokio::io::split(stream);
         heap_module_future(|| {
             run_module_loop_with_task_scopes(

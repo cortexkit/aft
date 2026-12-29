@@ -205,8 +205,10 @@ impl BgTask {
             sudo_refusal: metadata.sudo_refusal.clone(),
             app_launch_blocked: metadata.app_launch_blocked,
             missed_login: metadata.missed_login.clone(),
-            saved_key_write_refused: metadata.saved_key_write_refused,
+            saved_key_write_refused: metadata.sandbox_saved_key_raised
+                && metadata.saved_key_write_refused,
             macos_exec_refusal: metadata.macos_exec_refusal,
+            windows_msys_refusal: metadata.windows_msys_refusal,
             settings_protection_notice: metadata.settings_protection_notice,
             changed_files: None,
             info: BgTaskInfo {
@@ -855,7 +857,7 @@ impl BgTaskRegistry {
             kill_settled: std::sync::Condvar::new(),
             descendant_sample_saved: std::sync::Condvar::new(),
             remote_cancel_notify: tokio::sync::Notify::new(),
-            remote_control: Default::default(),
+            remote_control: remote::stream_wait::ControlChanges::for_status(&metadata.status),
             local_capture_command: Default::default(),
             runon_copy_overlaps: Mutex::default(),
             staged_probe: Mutex::default(),

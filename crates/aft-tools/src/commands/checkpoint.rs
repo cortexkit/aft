@@ -23,9 +23,11 @@ use crate::protocol::{RawRequest, Response};
 /// response adds `skipped: [{ file, error }, ...]` for every omitted path. When
 /// none of the requested files can be read, the command fails instead.
 pub fn handle_checkpoint(req: &RawRequest, ctx: &AppContext) -> Response {
-    match handle_checkpoint_impl(req, ctx) {
-        Ok(resp) | Err(resp) => resp,
-    }
+    super::history_access::with_access(req, ctx, "checkpoint", || {
+        match handle_checkpoint_impl(req, ctx) {
+            Ok(resp) | Err(resp) => resp,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -35,6 +37,150 @@ mod tests {
     thread_local! {
         pub(super) static BEFORE_CREATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn restore_preserves_late_save_and_rolls_back_earlier_writes() {
+        use crate::commands::restore_checkpoint::handle_restore_checkpoint;
+        use aft_base::call_places::{
+            project_work,
+            test_hook::{self, Step},
+        };
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let ctx = test_context(root.path());
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        let files = [&a, &b];
+        for path in files {
+            fs::write(path, "original").unwrap();
+        }
+        let create = serde_json::from_value(serde_json::json!({
+            "id":"c", "command":"checkpoint", "name":"start", "files": files,
+        }))
+        .unwrap();
+        assert!(handle_checkpoint(&create, &ctx).success);
+        for path in files {
+            fs::write(path, "intermediate").unwrap();
+        }
+        let restore = serde_json::from_value(serde_json::json!({
+            "id":"r", "command":"restore_checkpoint", "name":"start", "files": files,
+        }))
+        .unwrap();
+        // Save B at the start of the write of A, not in the final rename syscall.
+        let other = b.clone();
+        test_hook::before(Step::Write, &a, move || {
+            fs::write(other, "last save").unwrap()
+        });
+        let _call = project_work(root.path()).enter();
+        let response = handle_restore_checkpoint(&restore, &ctx);
+        assert!(!test_hook::is_waiting(Step::Write, &a));
+        assert!(!response.success, "{response:?}");
+        assert_eq!(response.data["code"], "file_changed_since_read");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "intermediate");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "last save");
+    }
+
+    #[test]
+    fn restore_refuses_incompatible_snapshots_for_shared_hard_links() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let ctx = test_context(root.path());
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        let earlier = root.path().join("0.txt");
+        fs::write(&earlier, "earlier").unwrap();
+        fs::write(&a, "alpha").unwrap();
+        fs::write(&b, "bravo").unwrap();
+        let create = serde_json::from_value(serde_json::json!({
+            "id":"c", "command":"checkpoint", "name":"start", "files":[earlier,a,b],
+        }))
+        .unwrap();
+        assert!(handle_checkpoint(&create, &ctx).success);
+        fs::remove_file(&b).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        fs::write(&earlier, "keep this").unwrap();
+        let restore = serde_json::from_value(serde_json::json!({
+            "id":"r", "command":"restore_checkpoint", "name":"start",
+        }))
+        .unwrap();
+        let result = crate::commands::restore_checkpoint::handle_restore_checkpoint(&restore, &ctx);
+        assert!(!result.success, "{result:?}");
+        assert_eq!(result.data["code"], "file_changed_since_read");
+        let reply = result.data.to_string();
+        assert!(
+            reply.contains("a.txt") && reply.contains("b.txt"),
+            "{reply}"
+        );
+        assert_eq!(fs::read_to_string(&a).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(&earlier).unwrap(), "keep this");
+    }
+
+    #[test]
+    fn restore_keeps_hard_links_with_compatible_snapshots() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let ctx = test_context(root.path());
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        fs::write(&a, "checkpoint").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        let create = serde_json::from_value(serde_json::json!({
+            "id":"c", "command":"checkpoint", "name":"start", "files":[a,b],
+        }))
+        .unwrap();
+        assert!(handle_checkpoint(&create, &ctx).success);
+        fs::write(&a, "intermediate").unwrap();
+        let restore = serde_json::from_value(serde_json::json!({
+            "id":"r", "command":"restore_checkpoint", "name":"start",
+        }))
+        .unwrap();
+        let result = crate::commands::restore_checkpoint::handle_restore_checkpoint(&restore, &ctx);
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.data["changed_count"], 2);
+        assert_eq!(fs::read_to_string(&b).unwrap(), "checkpoint");
+        fs::write(&a, "still linked").unwrap();
+        assert_eq!(fs::read_to_string(&b).unwrap(), "still linked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_preserves_save_after_removing_a_symlink() {
+        use crate::edit::mutation::set_before_last_look;
+        use std::{fs, os::unix::fs::symlink, sync::Arc};
+        let root = tempfile::tempdir().unwrap();
+        let ctx = test_context(root.path());
+        let path = root.path().join("file.txt");
+        let target = root.path().join("target.txt");
+        fs::write(&path, "checkpoint").unwrap();
+        fs::write(&target, "target").unwrap();
+        let create = serde_json::from_value(serde_json::json!({
+            "id":"c", "command":"checkpoint", "name":"start", "files":[path],
+        }))
+        .unwrap();
+        assert!(handle_checkpoint(&create, &ctx).success);
+        fs::remove_file(&path).unwrap();
+        let restore = serde_json::from_value(serde_json::json!({
+            "id":"r", "command":"restore_checkpoint", "name":"start",
+        }))
+        .unwrap();
+        let saved = path.clone();
+        // Register while the name is absent so the hook only matches the
+        // installation check, not the earlier check of the existing link.
+        set_before_last_look(
+            &path,
+            Some(Arc::new(move || {
+                assert!(!saved.is_symlink());
+                fs::write(&saved, "last save").unwrap();
+            })),
+        );
+        symlink(&target, &path).unwrap();
+        let result = crate::commands::restore_checkpoint::handle_restore_checkpoint(&restore, &ctx);
+        set_before_last_look(&path, None);
+        assert!(!result.success, "{result:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "last save");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "target");
     }
 
     #[test]
@@ -429,6 +575,10 @@ fn validate_checkpoint_files(
 /// Params: `name` (string, required) — checkpoint name, plus optional `file`/`files` scope.
 /// Returns: `{ name, paths, file_count }` without mutating checkpoint or filesystem state.
 pub fn handle_checkpoint_paths(req: &RawRequest, ctx: &AppContext) -> Response {
+    super::history_access::with_access(req, ctx, "checkpoint_paths", || checkpoint_paths(req, ctx))
+}
+
+fn checkpoint_paths(req: &RawRequest, ctx: &AppContext) -> Response {
     let name = match req.params.get("name").and_then(|v| v.as_str()) {
         Some(n) => n,
         None => {

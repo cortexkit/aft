@@ -58,6 +58,99 @@ fn unreadable_piped_capture_is_named_not_rendered_as_empty() {
 pub(crate) use super::test_support::insert_terminal_piped_task;
 
 #[test]
+fn status_page_masks_the_same_capture_that_supplied_its_offset() {
+    use crate::bash_background::persistence::{allocate_task_layout, replace_artifact_with_tail};
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!("old 001\nold 002\nnew 001\nnew 002\n{}", "other line\n".repeat(5000));
+    let layout = allocate_task_layout(dir.path(), "session").unwrap();
+    let id = layout.paths.task_id.clone();
+    let mut record = PersistedTask::starting(
+        id.clone(), "session".into(), "build".into(), dir.path().into(), None, None, false, false,
+    );
+    record.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+    crate::bash_background::persistence::write_task_at(&layout, &record).unwrap();
+    fs::write(&layout.paths.stdout, &source).unwrap();
+    fs::write(&layout.paths.stderr, "").unwrap();
+    registry
+        .insert_rehydrated_task(record, layout.paths.clone(), true)
+        .unwrap();
+    let stdout = TaskArtifact::Stdout;
+    ARTIFACT_RANGE_AFTER_STAT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|paths| {
+            let len = fs::metadata(&paths.stdout).unwrap().len();
+            assert_eq!(
+                replace_artifact_with_tail(paths, TaskArtifact::Stdout, len - 16).unwrap(),
+                16
+            );
+        }));
+    });
+    let mut sampled = registry
+        .read_artifact_page_context(&id, "session", stdout, 8)
+        .unwrap();
+    let page = &sampled.page;
+    let start = page.next_offset - page.bytes.len() as u64;
+    assert_eq!((page.removed_prefix, start), (0, 8));
+    assert!(page.bytes.starts_with(b"old 002\n"));
+    let fresh = registry
+        .read_artifact_page_context(&id, "session", stdout, 8)
+        .unwrap();
+    assert_eq!(fresh.page.removed_prefix, 16);
+    let (shown, display, content) = registry.masked_status_page_with_display(
+        &id,
+        stdout,
+        (start, &page.bytes[..4096]),
+        Some(("session", None)),
+        true,
+        Some(&mut sampled.source),
+    );
+    for text in [shown.as_str(), display.as_deref().unwrap(), content.as_str()] {
+        assert!(
+            text.starts_with("old 002\n"),
+            "first line: {:?}",
+            text.lines().next()
+        );
+    }
+}
+
+#[test]
+fn status_page_does_not_treat_a_growing_sample_as_terminal_for_masking() {
+    use std::io::Write;
+
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let partial = "ready\nhttps://user:unfinished-value";
+    let (id, task) = insert_terminal_piped_task(&registry, &dir, "true", partial, "", false);
+    let stdout = TaskArtifact::Stdout;
+    let mut sampled = registry
+        .read_artifact_page_context(&id, "session", stdout, 0)
+        .unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&task.paths.stdout)
+        .unwrap()
+        .write_all(b"-suffix@example.test\n")
+        .unwrap();
+
+    assert_eq!(sampled.page.next_offset, partial.len() as u64);
+    let (shown, display, content) = registry.masked_status_page_with_display(
+        &id,
+        stdout,
+        (0, &sampled.page.bytes),
+        Some(("session", None)),
+        true,
+        Some(&mut sampled.source),
+    );
+    assert!(
+        shown.contains("ready") && shown.contains(completion_preview::TRUNCATED_PREVIEW_WITHHELD),
+        "{shown}"
+    );
+    for text in [shown.as_str(), display.as_deref().unwrap(), content.as_str()] {
+        assert!(!text.contains("unfinished-value"), "{text}");
+    }
+}
+
+#[test]
 fn approved_artifact_range_pages_without_skipping_bytes() {
     let registry = BgTaskRegistry::default();
     let dir = tempfile::tempdir().unwrap();
@@ -1724,8 +1817,9 @@ fn cargo_verdict_fixture_layer_diagnosis() {
 /// A command no compressor recognises gets only the reply byte cap, which
 /// keeps a 6 KiB head and at most twenty tail lines. The compressor-level
 /// failure rescue never runs for it, so for a failed command the cap itself
-/// keeps the failure lines it cuts from the middle, under the same label,
-/// before the final line. A successful command's reply is unchanged.
+/// puts the failure lines that it would cut from the middle first, each with
+/// the lines before it, under the label. A successful command's reply is
+/// unchanged.
 #[test]
 fn reply_cap_keeps_failure_lines_from_the_middle_of_unrecognised_output() {
     let stdout: String = (1..=3000)
@@ -1753,12 +1847,16 @@ fn reply_cap_keeps_failure_lines_from_the_middle_of_unrecognised_output() {
         );
     }
     assert!(
-            foreground.contains(&format!(
-                "{}\nFAILED: step 1500 could not open fixture\nERROR: step 2200 lost its connection\nstep 3000 processed\n",
-                crate::compress::PRESERVED_FAILURES_LABEL
-            )),
-            "{foreground}"
-        );
+        foreground.starts_with(&format!(
+            "{}\nstep 1498 processed\nstep 1499 processed\n\
+             FAILED: step 1500 could not open fixture\n\
+             step 2198 processed\nstep 2199 processed\n\
+             ERROR: step 2200 lost its connection\nstep 0001 processed\n",
+            crate::compress::PRESERVED_FAILURES_LABEL
+        )),
+        "{foreground}"
+    );
+    assert!(foreground.contains("step 3000 processed"), "{foreground}");
     let (succeeded, _completion) =
         cargo_verdict_agent_text("./scripts/run-steps.sh", &stdout, "", 0);
     assert!(

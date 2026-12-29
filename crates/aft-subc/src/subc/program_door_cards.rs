@@ -21,8 +21,6 @@ use std::time::Duration;
 #[path = "program_door_sudo_consent.rs"]
 mod sudo_consent;
 
-pub(super) const COMMAND_NOTE_CAPABILITY: &str = "sandbox-escape-command-note/v1";
-
 /// Bind every request and read to the same authenticated command route.
 pub struct DoorCards<'a> {
     pub transport: &'a dyn ConsentTransport,
@@ -473,9 +471,10 @@ fn command_note(card: &Card, offers_always: bool) -> Result<CommandNote, Consent
         );
     }
     let words = if parts.len() == 1 {
-        json!(&parts[0])
+        parts.remove(0)
     } else {
-        json!({"join": "sentences", "of": parts})
+        cortexkit_causes::Text::from_json(&json!({"join": "sentences", "of": parts}))
+            .map_err(|_| malformed("invalid door card phrases"))?
     };
     Ok(CommandNote { text, words })
 }

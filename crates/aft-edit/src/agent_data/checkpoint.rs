@@ -22,6 +22,9 @@ impl CheckpointStore {
         &self,
         session: &str,
     ) -> Result<Option<fs_lock::LockGuard>, String> {
+        self.history_admission()
+            .require_named()
+            .map_err(|error| error.to_string())?;
         try_checkpoint_fence(&self.mutation_lock_path(Some(session)))
     }
 
@@ -71,6 +74,9 @@ impl CheckpointStore {
         session: &str,
         planned: &BTreeMap<String, CheckpointPlan>,
     ) -> Result<bool, String> {
+        self.history_admission()
+            .require_named()
+            .map_err(|error| error.to_string())?;
         for checkpoint in self
             .checkpoints
             .get(session)
@@ -106,6 +112,9 @@ impl CheckpointStore {
     /// Loads the session's checkpoints, refusing a session larger than one
     /// snapshot may carry.
     fn hydrate_bounded(&mut self, session: &str) -> Result<(), String> {
+        self.history_admission()
+            .require_named()
+            .map_err(|error| error.to_string())?;
         let _lock = self
             .acquire_mutation_lock(Some(session))
             .map_err(|error| error.to_string())?;
@@ -118,6 +127,9 @@ impl CheckpointStore {
         repair: bool,
         allow_unpublished: bool,
     ) -> Result<(), String> {
+        self.history_admission()
+            .require_named()
+            .map_err(|error| error.to_string())?;
         // Check stored lengths before hydration, which otherwise reads every blob.
         let mut count = 0usize;
         let mut bytes = 0u64;
@@ -207,6 +219,9 @@ impl CheckpointStore {
         drops: &mut DropCounts,
         capture_guard: impl Fn(&Path) -> Result<ExpectedState, String>,
     ) -> Result<Vec<SnapshotGroup<P>>, String> {
+        self.history_admission()
+            .require_named()
+            .map_err(|error| error.to_string())?;
         let mut groups = Vec::new();
         let mut bytes = 0u64;
         let mut entries = 0usize;
@@ -284,6 +299,9 @@ impl CheckpointStore {
         session: &str,
         groups: &[(SnapshotGroup, Vec<PathBuf>)],
     ) -> Result<(), String> {
+        self.history_admission()
+            .require_named()
+            .map_err(|error| error.to_string())?;
         let _lock = self
             .acquire_mutation_lock(Some(session))
             .map_err(|error| error.to_string())?;
@@ -296,6 +314,9 @@ impl CheckpointStore {
         groups: impl IntoIterator<Item = &'a (SnapshotGroup<P>, Vec<PathBuf>)>,
         preserve_verified: bool,
     ) -> Result<(), String> {
+        self.history_admission()
+            .require_named()
+            .map_err(|error| error.to_string())?;
         let mut imported = HashMap::new();
         for (group, paths) in groups {
             let SnapshotGroup::Checkpoint {

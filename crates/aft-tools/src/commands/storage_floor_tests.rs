@@ -60,6 +60,7 @@ impl Fixture {
             .backup()
             .lock()
             .tracked_files("storage-floor")
+            .unwrap()
             .is_empty());
     }
 }

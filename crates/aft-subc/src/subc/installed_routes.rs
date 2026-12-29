@@ -98,6 +98,7 @@ pub struct RouteIdentity(
     Option<aft_base::spend_usage::ProjectStamp>,
     Option<Arc<AtomicBool>>,
     Option<crate::lsp::BoundApplicabilityRoute>,
+    Option<aft_tools::harness_display::Harness>,
 );
 
 impl RouteIdentityData {
@@ -187,7 +188,19 @@ impl RouteIdentity {
     }
 
     pub fn new(data: Arc<RouteIdentityData>) -> Self {
-        Self(data, None, None, None, None)
+        Self(data, None, None, None, None, None)
+    }
+
+    pub(super) fn with_harness_display(
+        mut self,
+        display: Option<aft_tools::harness_display::Harness>,
+    ) -> Self {
+        self.5 = display;
+        self
+    }
+
+    pub(super) fn harness_display(&self) -> Option<aft_tools::harness_display::Harness> {
+        self.5
     }
 
     pub(super) fn with_reply_custody(mut self, enabled: bool) -> Self {
@@ -220,7 +233,7 @@ impl RouteIdentity {
         drop(self.1);
         drop(self.2);
         drop(self.4);
-        Self(self.0, None, None, self.3, None)
+        Self(self.0, None, None, self.3, None, self.5)
     }
 }
 
@@ -228,7 +241,9 @@ impl Clone for RouteIdentity {
     fn clone(&self) -> Self {
         // Only the installed entry owns the guard. Work queued on a route
         // can keep its identity without keeping the route open.
-        Self::new(Arc::clone(&self.0)).inherit_reply_custody(self)
+        Self::new(Arc::clone(&self.0))
+            .inherit_reply_custody(self)
+            .with_harness_display(self.5)
     }
 }
 

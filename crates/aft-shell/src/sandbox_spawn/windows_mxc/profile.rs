@@ -10,7 +10,7 @@ pub(super) fn build(
     principal: &AuthenticatedPrincipal,
     session_dir: &Path,
     mode: SandboxMode,
-) -> Result<SandboxProfile, String> {
+) -> Result<(SandboxProfile, PathBuf), String> {
     let config = ctx.config();
     let home = crate::production_storage::account_home().map_err(|error| error.to_string())?;
     let checkout = match principal {
@@ -89,7 +89,7 @@ pub(super) fn build(
         .extend(config.sandbox.read_deny.iter().cloned());
     super::super::protected_folders::protect_inside_writable(&mut profile, &folders);
     controls::add(&mut profile, &access)?;
-    super::super::add_credential_floor(&mut profile, &home, &[checkout])?;
+    super::super::add_credential_floor(&mut profile, &home, std::slice::from_ref(&checkout))?;
     for path in tool_homes::credential_paths(&home, |key| std::env::var_os(key)) {
         profile.read_deny.push(path.clone());
         profile.write_deny.push(path);
@@ -100,7 +100,7 @@ pub(super) fn build(
     {
         super::super::add_credential_floor(&mut profile, &home, &access.roots)?;
     }
-    Ok(profile)
+    Ok((profile, checkout))
 }
 
 fn add_cargo_paths(profile: &mut SandboxProfile, cargo_home: &Path) {

@@ -949,6 +949,11 @@
           "type": "name"
         }
       ]
+    },
+    {
+      "code": "sandbox_escape_agent_writable",
+      "as": "sentence",
+      "about": "Note below an outside-the-sandbox command when a Fonso could change a program it might start."
     }
   ]
 }

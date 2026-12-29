@@ -2,6 +2,8 @@ use super::*;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+mod history_off_edits;
+
 fn request(command: &str, params: serde_json::Value) -> RawRequest {
     RawRequest {
         id: format!("backup-bookkeeping-{command}"),
@@ -148,7 +150,8 @@ fn backup_bookkeeping_wrapped_write_keeps_undo_entry_and_post_state() {
     assert_eq!(
         ctx.backup()
             .lock()
-            .history("backup-bookkeeping", &path)
+            .try_history("backup-bookkeeping", &path)
+            .unwrap()
             .len(),
         1
     );
@@ -166,6 +169,134 @@ fn backup_bookkeeping_wrapped_write_keeps_undo_entry_and_post_state() {
         "undo failed to preserve the external edit: {restored:?}"
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn local_history_late_multifile_patch_never_joins_the_new_generation() {
+    use serde_json::json;
+    use std::fs;
+
+    for (fallback, after_read) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (root, ctx) = fixture();
+        let storage = ctx.storage_dir();
+        let user = root.path().join("user.jsonc");
+        let a = root.path().join("a.txt");
+        let b = root.path().join("b.txt");
+        fs::write(&a, "original\n").unwrap();
+        fs::write(&b, "original\n").unwrap();
+        let set_history = |doc| {
+            fs::write(&user, doc).unwrap();
+            aft::config_live::reload_file_history(&ctx, Some(user.clone()));
+        };
+        set_history("{}");
+        if fallback {
+            let db = Arc::new(aft::db::DbMutex::new(
+                aft::db::open(&storage.join("aft.db")).unwrap(),
+            ));
+            let store = ctx.backup().lock();
+            store.set_db_pool(db);
+            store.set_db_harness(aft_base::harness::Harness::Pi);
+            store.set_db_project_key("local-history-fixture".into());
+        }
+        let patch = |patch_text| request("apply_patch", json!({"patch_text": patch_text}));
+        let undo_a = || request("undo", json!({"file": "a.txt"}));
+        let (paused, waiting) = mpsc::sync_channel(0);
+        let (resume, resumed) = mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            let worker_ctx = &ctx;
+            let gate_path = a.clone();
+            let late = patch("*** Begin Patch\n*** Update File: a.txt\n@@\n-other\n+late\n*** Update File: b.txt\n@@\n-original\n+late\n*** End Patch");
+            let worker = scope.spawn(move || {
+                if after_read {
+                    let worker = std::thread::current().id();
+                    let hold = std::sync::Mutex::new(Some((paused, resumed)));
+                    aft::edit::mutation::set_before_check(
+                        &gate_path,
+                        Some(Arc::new(move || {
+                            if std::thread::current().id() == worker {
+                                if let Some((paused, resumed)) = hold.lock().unwrap().take() {
+                                    paused.send(()).unwrap();
+                                    resumed.recv_timeout(Duration::from_secs(30)).unwrap();
+                                }
+                            }
+                        })),
+                    );
+                } else {
+                    DISPATCH_CONFIG_PROBE.with(|probe| {
+                        *probe.borrow_mut() = Some(Box::new(move |_| {
+                            paused.send(()).unwrap();
+                            resumed.recv_timeout(Duration::from_secs(30)).unwrap();
+                        }));
+                    });
+                }
+                let unscoped = aft::backup::boundary::unscoped_history_accesses_for_test;
+                let before = unscoped();
+                let result = dispatch(late, worker_ctx);
+                assert_eq!(
+                    unscoped(),
+                    before,
+                    "patch accessed a store without its admitted policy"
+                );
+                if after_read {
+                    aft::edit::mutation::set_before_check(&gate_path, None);
+                }
+                result
+            });
+            waiting.recv_timeout(Duration::from_secs(30)).unwrap();
+            set_history(r#"{"backup":{"enabled":false}}"#);
+            set_history("{}");
+            let current = dispatch(
+                patch(
+                    "*** Begin Patch\n*** Update File: a.txt\n@@\n-original\n+other\n*** End Patch",
+                ),
+                &ctx,
+            );
+            resume.send(()).unwrap();
+            assert!(current.success, "{current:?}");
+            let late = worker.join().unwrap();
+            if after_read {
+                assert!(!late.success, "{late:?}");
+                assert_eq!(late.data["code"], "file_changed_since_read", "{late:?}");
+            } else {
+                assert!(late.success, "{late:?}");
+                assert_eq!(late.data["backup_skipped_reason"], "disabled", "{late:?}");
+            }
+        });
+        assert_eq!(
+            fs::read_to_string(&a).unwrap(),
+            if after_read { "other\n" } else { "late\n" }
+        );
+        let expected_b = if after_read { "original\n" } else { "late\n" };
+        assert_eq!(fs::read_to_string(&b).unwrap(), expected_b);
+        if fallback {
+            let mut removed = 0;
+            let mut directories = vec![storage];
+            while let Some(directory) = directories.pop() {
+                for entry in fs::read_dir(directory).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_dir() {
+                        directories.push(entry.path());
+                    } else if entry.file_name() == "meta.json" {
+                        fs::remove_file(entry.path()).unwrap();
+                        removed += 1;
+                    }
+                }
+            }
+            assert!(removed > 0);
+            ctx.backup().lock().release_memory();
+        }
+        let undone = dispatch(undo_a(), &ctx);
+        assert!(undone.success, "{undone:?}");
+        assert_eq!(
+            undone.data["external_change_checkpoint"].is_string(),
+            !after_read,
+            "{undone:?}"
+        );
+        assert_eq!(fs::read_to_string(&a).unwrap(), "original\n");
+        assert!(!dispatch(undo_a(), &ctx).success);
+        assert!(!dispatch(request("undo", json!({"file": "b.txt"})), &ctx).success);
+        assert_eq!(fs::read_to_string(&b).unwrap(), expected_b);
+    }
 }
 
 /// Every ordinary way to change a file must leave a finished undo step, so that
@@ -287,7 +418,8 @@ fn every_ordinary_mutation_finishes_its_undo_step() {
             for entry in ctx
                 .backup()
                 .lock()
-                .history(session, &root.path().join(file))
+                .try_history(session, &root.path().join(file))
+                .unwrap()
             {
                 assert!(entry.post_state.is_some(), "{name}: {file} is unfinished");
             }

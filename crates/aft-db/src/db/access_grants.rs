@@ -560,10 +560,8 @@ fn stored_spelling(conn: &Connection, key: &ScopeKey, path: &Path) -> rusqlite::
 }
 
 pub fn revoke(conn: &Connection, key: &ScopeKey, path: &Path) -> rusqlite::Result<usize> {
-    let (deleted, journal) = revoke_committed(conn, key, path)?;
-    for line in journal {
-        line.append();
-    }
+    let (deleted, compaction) = revoke_committed(conn, key, path)?;
+    super::store_journal::finish_revocation(compaction);
     Ok(deleted)
 }
 
@@ -571,7 +569,7 @@ pub fn revoke_committed(
     conn: &Connection,
     key: &ScopeKey,
     path: &Path,
-) -> rusqlite::Result<(usize, Vec<super::store_journal::CommittedLine>)> {
+) -> rusqlite::Result<(usize, Option<super::store_journal::AuthorityCompaction>)> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let mut delete = tx.prepare(
         "DELETE FROM access_grants WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND path=?4 RETURNING grant_id",
@@ -589,19 +587,17 @@ pub fn revoke_committed(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(delete);
     let deleted = removed.len();
-    let mut journal = Vec::new();
+    let mut compaction = None;
     for id in removed.iter().flatten() {
-        if let Some(line) =
+        compaction =
             super::store_journal::revoke(&tx, super::store_journal::GrantTable::Access, id)?
-        {
-            journal.push(line);
-        }
+                .or(compaction);
     }
     tx.commit()?;
     if deleted > 0 {
         aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Grants);
     }
-    Ok((deleted, journal))
+    Ok((deleted, compaction))
 }
 
 /// Whether `key` still holds a saved grant for exactly `path`, of any kind or

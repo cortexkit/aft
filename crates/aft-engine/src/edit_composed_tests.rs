@@ -221,7 +221,12 @@ mod cases {
         )
         .unwrap_err();
         assert_eq!(error.code(), "file_changed_since_read");
-        assert!(ctx.backup().lock().history("freshness", &path).is_empty());
+        assert!(ctx
+            .backup()
+            .lock()
+            .try_history("freshness", &path)
+            .unwrap()
+            .is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), b"external\n");
     }
 
@@ -257,7 +262,12 @@ mod cases {
                 backup.join().unwrap().unwrap_err().code(),
                 "file_changed_since_read"
             );
-            assert!(ctx.backup().lock().history("session", path).is_empty());
+            assert!(ctx
+                .backup()
+                .lock()
+                .try_history("session", path)
+                .unwrap()
+                .is_empty());
             assert_eq!(std::fs::read(path).unwrap(), b"external\n");
         });
     }

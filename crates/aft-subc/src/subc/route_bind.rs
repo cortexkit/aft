@@ -1,6 +1,19 @@
 //! Channel-zero control handling and route bind admission, completion, and expiry.
 
 use super::*;
+use subc_protocol::scope::{ScopeKind, ScopeStamp};
+
+/// Classify the daemon's verified stamp, not the consumer harness name.
+/// When the protocol adds `personal: true`, it means "not managed".
+pub(super) fn is_managed_chat_scope(scope: Option<&ScopeStamp>) -> bool {
+    scope.is_some_and(|stamp| match stamp.kind {
+        ScopeKind::Head | ScopeKind::Worker => true,
+        ScopeKind::Ephemeral => {
+            stamp.attributes.run_id.is_some() || stamp.attributes.flow_id.is_some()
+        }
+        _ => false,
+    })
+}
 
 pub(super) const DISPATCH_PATH_BIND_WARN_AFTER: Duration = Duration::from_secs(6);
 /// How long the subc daemon's bind relay waits for this module's RouteBind
@@ -913,6 +926,14 @@ pub(super) async fn handle_control_request(
                         held_updates: cortexkit_role_tool_provider::consumer_reads_held_update_v1(
                             consumer_capabilities.as_deref(),
                         ),
+                        harness_display: (bind_trust == BindTrust::FirstParty)
+                            .then(|| {
+                                aft_tools::harness_display::Harness::from_bind(
+                                    &identity.harness,
+                                    consumer_capabilities.as_deref(),
+                                )
+                            })
+                            .flatten(),
                     }
                 } else if metadata_route::is_occipital(principal.as_ref()) {
                     ManagementAdmission::Occipital
@@ -1248,6 +1269,11 @@ pub(super) async fn handle_control_request(
                 ) {
                     Ok(snapshot) => Some(snapshot),
                     Err(error) => {
+                        crate::config_live::observe_rejected_history_bind(
+                            shared_app,
+                            storage_dir,
+                            &error,
+                        );
                         root_channels.release_if_unbound(&bind_root_id, pending_binds, None);
                         let code = if error.code == "config_rejected" {
                             "config_divergence"
@@ -1332,7 +1358,17 @@ pub(super) async fn handle_control_request(
                 made_tool_call: AtomicBool::new(false),
                 run_owner: None,
             }))
-            .with_reply_custody(reply_custody);
+            .with_reply_custody(reply_custody)
+            .with_harness_display(
+                if tool_provider && !remote && bind_trust == BindTrust::FirstParty {
+                    aft_tools::harness_display::Harness::from_bind(
+                        &bind_harness,
+                        consumer_capabilities.as_deref(),
+                    )
+                } else {
+                    None
+                },
+            );
             if let Some(scopes) = run_scopes {
                 scopes.bind(&route_identity);
             }

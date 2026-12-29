@@ -6,27 +6,28 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "macos")]
 mod darwin;
 
-pub(super) fn may_change(path: &CStr, metadata: &Metadata) -> bool {
+pub(super) fn may_change(path: &CStr, metadata: &Metadata) -> io::Result<bool> {
     // access(2) uses the real credentials, as does the ownership check.
     let uid = unsafe { libc::getuid() };
     if metadata.uid() == uid {
-        return true;
+        return Ok(true);
     }
     // access follows the final symlink. The walker checks the target
     // separately, under its own bound, and visits the link's parent too.
     if !metadata.is_symlink() {
         // SAFETY: path is a live NUL-terminated string.
         if unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0 {
-            return true;
+            return Ok(true);
         }
+        let error = io::Error::last_os_error();
         if !matches!(
-            io::Error::last_os_error().raw_os_error(),
+            error.raw_os_error(),
             Some(libc::EACCES | libc::EPERM | libc::EROFS)
         ) {
-            return true;
+            return Err(error);
         }
     }
-    acl_may_change(path, uid).unwrap_or(true)
+    acl_may_change(path, uid)
 }
 
 #[cfg(target_os = "macos")]
@@ -51,7 +52,7 @@ fn acl_may_change(path: &CStr, _uid: libc::uid_t) -> io::Result<bool> {
     if len < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(names[..len as usize].split(|byte| *byte == 0).any(|name| {
+    let unknown = names[..len as usize].split(|byte| *byte == 0).any(|name| {
         // User xattrs do not confer OS authority. Treat unfamiliar system
         // attributes and ACLs in other namespaces conservatively.
         (name.starts_with(b"system.")
@@ -63,5 +64,9 @@ fn acl_may_change(path: &CStr, _uid: libc::uid_t) -> io::Result<bool> {
                 name,
                 b"system.posix_acl_access" | b"system.posix_acl_default"
             )
-    }))
+    });
+    if unknown {
+        return Err(io::Error::other("unrecognized filesystem ACL"));
+    }
+    Ok(false)
 }

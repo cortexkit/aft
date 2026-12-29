@@ -28,6 +28,10 @@ permissions:
   id-token: write
 
 env:
+  # A fetch that stands still for a minute fails, and the checkout tries it again.
+  # GitHub's servers have let one hang until the job's time limit.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
   # The switch for ck-aft-darwin-arm64.zip. "false": the bare ck-aft program.
   # "true": the app folder "Agent Foundational Toolkit.app" around it, so that macOS's permission
   # windows show a readable name and a reason. All other files stay the same.

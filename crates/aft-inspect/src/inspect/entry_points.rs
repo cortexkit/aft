@@ -215,12 +215,14 @@ thread_local! {
     pub(super) static ENTRY_POINT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(super) fn manifest_walk_builder(project_root: &Path) -> ignore::WalkBuilder {
-    let mut builder = ignore::WalkBuilder::new(project_root);
+pub(super) fn manifest_walk_builder(
+    project_root: &Path,
+) -> crate::project_walk::GuardedWalkBuilder {
+    let mut builder = crate::project_walk::GuardedWalkBuilder::new(project_root);
     // A vanished child filesystem can make directory cleanup abort; stay on
     // the root filesystem instead of opening directories on child mounts.
-    builder.same_file_system(true).hidden(true);
-    read_ignore_files(&mut builder, project_root);
+    builder.as_mut().same_file_system(true).hidden(true);
+    read_ignore_files(builder.as_mut(), project_root);
     builder
 }
 
@@ -657,10 +659,10 @@ fn framework_route_walk_files(package_dir: &Path) -> Vec<PathBuf> {
     // is always admitted (depth 0).
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(&package_dir);
     // A vanished framework mount could otherwise make ReadDir::drop abort on ENXIO.
-    let mut builder = ignore::WalkBuilder::new(&package_dir);
+    let mut builder = crate::project_walk::GuardedWalkBuilder::new(&package_dir);
     let package_root = package_dir.clone();
-    builder.same_file_system(true).hidden(true);
-    read_ignore_files(&mut builder, &package_dir);
+    builder.as_mut().same_file_system(true).hidden(true);
+    read_ignore_files(builder.as_mut(), &package_dir);
     builder.filter_entry(move |entry| {
         if crate::project_walk::walk_leaves_out(entry, &worktrees) {
             return false;

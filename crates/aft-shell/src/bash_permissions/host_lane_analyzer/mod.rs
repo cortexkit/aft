@@ -103,6 +103,8 @@ pub enum NotProvable {
 pub enum ProgramRefusal {
     AgentWritable,
     PinOrTaskImage,
+    /// The program or its write bounds could not be checked completely.
+    PolicyUnavailable,
 }
 
 #[derive(Debug, PartialEq, Eq)]

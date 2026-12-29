@@ -35,22 +35,21 @@ impl BackupStore {
     /// The path under which the newest step is saved that a caller means with
     /// `path`. If a link stands there, that can be the file it leads to, or the
     /// link itself, for example if it was deleted once.
-    pub fn newest_step_path(&self, session: &str, path: &Path) -> PathBuf {
+    pub fn newest_step_path(&self, session: &str, path: &Path) -> Result<PathBuf, AftError> {
+        self.history_admission().require_generation()?;
         let named = path.to_path_buf();
-        let Ok(session) = request_session(session) else {
-            return named;
-        };
+        let session = request_session(session)?;
         // The steps are found by name. Only a link needs a look at the disk,
         // and a network folder gets none without a permission.
         if aft_base::network_share::withheld(path) || !path.is_symlink() {
-            return named;
+            return Ok(named);
         }
         // Also finds the place of a target that is missing by now.
         let target = aft_base::policy_path::policy_path(path);
         if self.newest_step_order(&session, &target) > self.newest_step_order(&session, path) {
-            target
+            Ok(target)
         } else {
-            named
+            Ok(named)
         }
     }
 
@@ -72,15 +71,17 @@ impl BackupStore {
 
     /// Whether the newest step of `path` holds only a link, not the text that
     /// an edit through it replaced.
-    pub fn newest_step_is_only_a_link(&self, session: &str, path: &Path) -> bool {
-        self.history(session, path)
+    pub fn newest_step_is_only_a_link(&self, session: &str, path: &Path) -> Result<bool, AftError> {
+        Ok(self
+            .try_history(session, path)?
             .last()
-            .is_some_and(|entry| holds_only_the_link(entry, path))
+            .is_some_and(|entry| holds_only_the_link(entry, path)))
     }
 
     /// Drop the newest step of `path` if it holds only a link. Returns whether
     /// it did.
     pub fn drop_link_step(&mut self, session: &str, path: &Path) -> Result<bool, AftError> {
+        self.history_admission().require_generation()?;
         let session = &*request_session(session)?;
         self.run_restore_maintenance()?;
         let key = canonicalize_key(path);
@@ -101,6 +102,7 @@ impl BackupStore {
         mut plan: OperationPlan,
         dropped: &mut Vec<PathBuf>,
     ) -> Result<Option<OperationPlan>, AftError> {
+        self.history_admission().require_generation()?;
         let session = &*request_session(session)?;
         if !plan
             .keys
@@ -130,7 +132,7 @@ impl BackupStore {
 
     /// The newest loaded step of `key`, if it holds only a link.
     fn link_step(&self, session: &str, key: &Path) -> Option<String> {
-        let top = self.entries.get(session)?.get(key)?.last()?;
+        let top = self.eligible_top(self.entries.get(session)?.get(key)?)?;
         holds_only_the_link(top, key).then(|| top.backup_id.clone())
     }
 }

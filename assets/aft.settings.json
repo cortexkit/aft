@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AFT configuration",
-  "description": "Configuration schema for the @cortexkit/aft-opencode and @cortexkit/aft-pi plugins. Place as aft.jsonc in ~/.config/opencode/, <project>/.opencode/, ~/.pi/agent/, or <project>/.pi/.",
+  "description": "The settings of Agent Foundational Toolkit.",
   "type": "object",
   "properties": {
     "memory": {
@@ -922,13 +922,13 @@
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "Keep backups of the files agents edit, so you can undo their changes.",
+          "description": "Save earlier versions of files so a Fonso can undo changes or restore a checkpoint. Turning this off stops new copies. It does not delete earlier ones. Changes made while it is off cannot be undone with AFT.",
           "type": "boolean",
-          "title": "Keep undo backups",
+          "title": "Local history",
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-apply": "module_restart",
+          "x-ck-apply": "live",
           "default": true,
           "x-ck-level": "simple"
         },
@@ -1188,7 +1188,7 @@
               "x-ck-level": "advanced"
             },
             "head": {
-              "description": "Choose how strictly AFT limits a main agent's shell commands. Without the CortexKit service, the default is `off`.",
+              "description": "Choose how strictly AFT limits a main agent's shell commands.",
               "type": "string",
               "default": "credentials",
               "title": "Main agent sandbox level",
@@ -4129,7 +4129,7 @@
       ],
       "x-ck-apply": "live",
       "x-ck-required": false,
-      "description": "Configuration schema for the @cortexkit/aft-opencode and @cortexkit/aft-pi plugins. Place as aft.jsonc in ~/.config/opencode/, <project>/.opencode/, ~/.pi/agent/, or <project>/.pi/."
+      "description": "The settings of Agent Foundational Toolkit."
     },
     "dev": {
       "type": "object",

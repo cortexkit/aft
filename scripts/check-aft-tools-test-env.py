@@ -33,6 +33,14 @@ def main() -> int:
                 # The CLI exports its cache before starting workers. Tests
                 # that run the CLI startup do so in their own test process.
                 continue
+            if (
+                path == TOOLS / "cli/sandbox_launch/guarded_search.rs"
+                and match.group() == 'set_var("PATH"'
+            ):
+                # The guarded search sets it right before this process becomes
+                # the search program, so no other code runs with it. Its tests
+                # start it as a process of its own.
+                continue
             line = source.count("\n", 0, match.start()) + 1
             violations.append(f"{path.relative_to(ROOT)}:{line}: {match.group().split()[0]}")
     if violations:

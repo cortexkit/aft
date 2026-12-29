@@ -40,6 +40,7 @@ export {
   type SandboxEscape,
   type SandboxPrograms,
   USER_ONLY_CONFIG_REASON,
+  userConfigTurnsHistoryOff,
 } from "./settings-shape.js";
 
 const RETIRED_OUTSIDE_PROJECT = [

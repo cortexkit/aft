@@ -31,6 +31,11 @@ pub trait SpawnHost: SandboxHost + TaskRegistryAccess {
         #[cfg(not(feature = "test-support"))]
         return None;
     }
+
+    #[cfg(target_os = "macos")]
+    fn registered_search_folders(&self, _session: &str) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
 }
 
 impl<T: SpawnHost + Send + ?Sized> SpawnHost for Arc<T> {
@@ -53,5 +58,10 @@ impl<T: SpawnHost + Send + ?Sized> SpawnHost for Arc<T> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn program_door_decision(&self) -> Option<crate::local_secret::program_door::Decision> {
         (**self).program_door_decision()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn registered_search_folders(&self, session: &str) -> Vec<std::path::PathBuf> {
+        (**self).registered_search_folders(session)
     }
 }

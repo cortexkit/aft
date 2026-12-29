@@ -108,7 +108,7 @@ fn make_program_offer(
     let draft = crate::sandbox_spawn::sandbox_escape::draft_program_offer(ctx, grant_id)?;
     let db = ctx.db().unwrap();
     let conn = db.lock().unwrap();
-    draft.offer(ctx, &crate::db::saved_authority::SavedAuthority::read(&conn).unwrap())
+    draft.resolve(ctx, &crate::db::saved_authority::SavedAuthority::read(&conn).unwrap())?.ok()
 }
 
 fn output(ctx: &AppContext, req: &RawRequest, response: &Response) -> String {
@@ -500,6 +500,45 @@ fn sandbox_escape_list_refuses_a_launch_path_the_agent_can_plant_in() {
         }
         assert!(!marker.exists(), "{path}: the planted interpreter ran outside the sandbox");
         card(&response);
+    }
+}
+
+#[test]
+fn sandbox_escape_command_note_basis_distinguishes_writable_from_unprovable() {
+    use crate::sandbox_spawn::sandbox_escape as host;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let project = base.join("project");
+    let bin = project.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("program");
+    fs::copy("/bin/ls", &program).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let ctx = context(&project, &base.join("storage"));
+    let path_with_bin = format!("{LAUNCH_PATH}:{}", bin.display());
+
+    for (command, path, writable) in [
+        (format!("'{}'", program.display()), LAUNCH_PATH, true),
+        ("/bin/ls".into(), path_with_bin.as_str(), true),
+        ("/bin/ls".into(), ".:/bin", false),
+    ] {
+        let response = handle_with_preflight(&request(&command), &ctx, |ctx, cwd, env| {
+            let result = crate::shell_env_provider::host_preflight(ctx, cwd, env);
+            env.insert("PATH".into(), path.into());
+            result
+        });
+        let token = card(&response);
+        let draft = host::draft_program_offer(&ctx, &token);
+        if writable {
+            let db = ctx.db().unwrap();
+            let current = crate::db::saved_authority::SavedAuthority::read(&db.lock().unwrap()).unwrap();
+            assert!(matches!(draft.and_then(|draft| draft.resolve(&ctx, &current)),
+                Some(Err(host::ProgramOfferRefusal::AgentWritable))), "{command} with {path}");
+        } else {
+            assert!(draft.is_none(), "{command} with {path}");
+        }
     }
 }
 

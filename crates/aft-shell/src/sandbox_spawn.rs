@@ -168,6 +168,8 @@ pub mod windows_mxc;
 mod worker_reads;
 
 pub(crate) use requirement::resolve_command_sandbox_spawn;
+#[cfg(unix)]
+pub(crate) use requirement::resolve_command_sandbox_spawn_with_raise;
 
 pub use requirement::SandboxRequirement;
 
@@ -379,7 +381,7 @@ struct PreparedTaskInner {
 #[cfg(unix)]
 #[derive(Clone)]
 #[doc(hidden)]
-pub struct PreparedTask(Arc<PreparedTaskInner>, LauncherWireMode);
+pub struct PreparedTask(Arc<PreparedTaskInner>, LauncherWireMode, bool);
 
 #[cfg(unix)]
 impl std::fmt::Debug for PreparedTask {
@@ -399,6 +401,7 @@ impl PartialEq for PreparedTask {
             && self.0.paths.session_dir == other.0.paths.session_dir
             && self.0.digest == other.0.digest
             && self.1 == other.1
+            && self.2 == other.2
     }
 }
 
@@ -1068,6 +1071,7 @@ fn verify_payload(
             _environment_file: Arc::new(environment_file),
         }),
         LauncherWireMode::Current,
+        false,
     ))
 }
 
@@ -2112,19 +2116,6 @@ fn relaxed_compile_environment_key(key: &str) -> bool {
             | "CARGO_BUILD_RUSTC_WRAPPER"
     )
 }
-
-#[cfg(any(unix, windows))]
-fn sccache_server_ports(configured: Option<&str>) -> Vec<u16> {
-    let mut ports = vec![4226];
-    if let Some(port) = configured.and_then(|value| value.parse::<u16>().ok()) {
-        if port != 0 && port != 4226 {
-            ports.push(port);
-        }
-    }
-    ports
-}
-
-/// What a jailed worker's shell may write outside its worktree.
 
 #[cfg(unix)]
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -5103,7 +5094,7 @@ pub(crate) fn pty_command_for_plan(
     for arg in args {
         command.arg(arg);
     }
-    crate::agent_child_env::scrub_pty_command(&mut command);
+    crate::agent_child_env::scrub_pty_command(&mut command, None);
     command.cwd(workdir.as_os_str());
     if let Some(environment) = isolated_environment_for_plan(plan, env) {
         command.env_clear();
@@ -5138,7 +5129,7 @@ pub(crate) fn pty_command_for_plan(
     }
     // Scrub credentials after explicit overrides too; only the command's own
     // governance paths and ticket may be restored from the trusted spawn map.
-    crate::agent_child_env::scrub_pty_command(&mut command);
+    crate::agent_child_env::scrub_pty_command(&mut command, Some(env));
     for key in crate::gh_shim_worker_broker::CHILD_KEYS {
         if let Some(value) = env.get(key) {
             command.env(key, value);

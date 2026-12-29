@@ -82,6 +82,93 @@ fn backed_delete_commits_one_full_sync_before_unlink_and_restores_after_restart(
     }
 }
 
+#[cfg(any(unix, windows))]
+fn delete_after_save(tree: bool, history: bool) {
+    use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+    use std::fs;
+    let fixture = Fixture::new(1);
+    if history {
+        fixture
+            .ctx
+            .backup()
+            .lock()
+            .permit_temp_path_snapshots_for_test();
+    }
+    let leaf = fixture.tree.path().join("leaf-0");
+    let file = leaf.clone();
+    let _seam = install_unlink_seam_for_test(Box::new(move |stage| {
+        if stage == UnlinkStage::BeforePin {
+            if tree {
+                fs::write(&file, "last save").unwrap();
+            } else {
+                let other = file.with_extension("saving");
+                fs::write(&other, "last save").unwrap();
+                fs::rename(other, &file).unwrap();
+            }
+            assert_eq!(fs::read_to_string(&file).unwrap(), "last save");
+        }
+    }));
+    let response = if tree {
+        fixture.delete()
+    } else {
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "single", "command": "delete_file", "file": leaf,
+        }))
+        .unwrap();
+        handle_delete_file(&req, &fixture.ctx)
+    };
+    assert!(!response.success, "{response:?}");
+    assert_eq!(response.data["code"], "path_changed");
+    assert_eq!(fs::read_to_string(&leaf).unwrap(), "last save");
+    if history {
+        let mut reopened = aft_engine::test_bridge::search_misc::backup::new_for_test();
+        reopened.set_storage_dir(fixture.storage.path().into());
+        assert!(reopened
+            .restore_last_operation(crate::protocol::DEFAULT_SESSION_ID)
+            .is_err());
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn single_delete_preserves_editor_rename() {
+    for history in [true, false] {
+        delete_after_save(false, history);
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn tree_delete_preserves_in_place_save() {
+    for history in [true, false] {
+        delete_after_save(true, history);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tree_delete_does_not_confuse_its_own_hard_link_removals_with_saves() {
+    use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+    let fixture = Fixture::new(1);
+    fixture
+        .ctx
+        .backup()
+        .lock()
+        .permit_temp_path_snapshots_for_test();
+    let first = fixture.tree.path().join("leaf-0");
+    let second = fixture.tree.path().join("hard-link");
+    std::fs::hard_link(&first, &second).unwrap();
+    let result = fixture.delete();
+    assert!(result.success, "{result:?}");
+    let mut reopened = aft_engine::test_bridge::search_misc::backup::new_for_test();
+    reopened.set_storage_dir(fixture.storage.path().into());
+    reopened
+        .restore_last_operation(crate::protocol::DEFAULT_SESSION_ID)
+        .unwrap();
+    std::fs::write(&first, "still linked").unwrap();
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "still linked");
+}
+
 struct ResetClock;
 impl Drop for ResetClock {
     fn drop(&mut self) {
@@ -140,15 +227,17 @@ fn assert_capture_expires(files: usize) {
         .ctx
         .backup()
         .lock()
-        .history(
+        .try_history(
             crate::protocol::DEFAULT_SESSION_ID,
             &fixture.tree.path().join("leaf-0")
         )
+        .unwrap()
         .is_empty());
     let mut reopened = aft_engine::test_bridge::search_misc::backup::new_for_test();
     reopened.set_storage_dir(fixture.storage.path().into());
     assert!(reopened
-        .history(crate::protocol::DEFAULT_SESSION_ID, fixture.tree.path())
+        .try_history(crate::protocol::DEFAULT_SESSION_ID, fixture.tree.path())
+        .unwrap()
         .is_empty());
 }
 
@@ -200,7 +289,8 @@ fn backed_delete_discard_does_not_full_sync_each_removed_snapshot() {
             .ctx
             .backup()
             .lock()
-            .history(crate::protocol::DEFAULT_SESSION_ID, &path)
+            .try_history(crate::protocol::DEFAULT_SESSION_ID, &path)
+            .unwrap()
             .is_empty());
     }
 }
@@ -285,7 +375,11 @@ fn deferred_backed_delete_records_its_result_before_returning() {
     std::fs::write(&file, "recreated").unwrap();
     ctx.backup().lock().record_post_mutation_states();
     assert_eq!(
-        ctx.backup().lock().history(req.session(), &file)[0].post_state,
+        ctx.backup()
+            .lock()
+            .try_history(req.session(), &file)
+            .unwrap()[0]
+            .post_state,
         Some(crate::backup::PathFingerprint::Absent)
     );
     drop(storage);

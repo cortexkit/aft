@@ -270,6 +270,41 @@ fn configure(aft: &mut AftProcess, root: &Path) {
     assert_eq!(resp["success"], true, "configure should succeed: {resp:?}");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn guarded_search_native_grep_and_glob_disclose_omissions() {
+    let home = setup_project(&[
+        ("public.txt", "guarded_search_needle"),
+        ("Documents/private.txt", "guarded_search_needle"),
+    ]);
+    let home = home.path().canonicalize().unwrap();
+    let mut aft = AftProcess::spawn_with_env(&[("HOME", home.as_os_str())]);
+    configure(&mut aft, &home);
+    for mut request in [
+        json!({"id":"guard-grep", "command":"grep", "pattern":"guarded_search_needle"}),
+        json!({"id":"guard-glob", "command":"glob", "pattern":"**/*.txt"}),
+    ] {
+        let public = send(&mut aft, request.clone());
+        assert_eq!(public["success"], true, "{public}");
+        assert_eq!(public["complete"], false, "{public}");
+        let text = public["text"].as_str().unwrap();
+        assert!(
+            text.contains("public.txt") && text.contains("Documents"),
+            "{public}"
+        );
+        assert!(!text.contains("private.txt"), "{public}");
+
+        request["path"] = json!("Documents");
+        let private = send(&mut aft, request);
+        assert_eq!(private["success"], true, "{private}");
+        assert!(
+            private["text"].as_str().unwrap().contains("private.txt"),
+            "{private}"
+        );
+        assert_ne!(private["complete"], false, "{private}");
+    }
+}
+
 fn configure_with_index(aft: &mut AftProcess, root: &Path) {
     let resp = send(
         aft,
@@ -329,13 +364,13 @@ fn grep_rejects_invalid_regex_with_pattern_data() {
         json!({
             "id": "grep-invalid-regex",
             "command": "grep",
-            "pattern": "[",
+            "pattern": r"\q",
         }),
     );
 
     assert_eq!(response["success"], false, "grep should fail: {response:?}");
     assert_eq!(response["code"], "invalid_pattern");
-    assert_eq!(response["pattern"], "[");
+    assert_eq!(response["pattern"], r"\q");
     assert!(response["message"]
         .as_str()
         .expect("message")
@@ -343,6 +378,148 @@ fn grep_rejects_invalid_regex_with_pattern_data() {
 
     let status = aft.shutdown();
     assert!(status.success());
+}
+
+#[test]
+fn grep_repairs_forgotten_escapes_in_code_patterns() {
+    let cases = [
+        (
+            "fn open(|resume|HeadTools::new|fn serve(",
+            r"fn open\(|resume|HeadTools::new|fn serve\(",
+            "fn serve(port: u16)",
+            "fn server(port: u16)",
+        ),
+        (
+            ".restart(|fn .*restart|run_module_list",
+            r".restart\(|fn .*restart|run_module_list",
+            "client.restart()",
+            "client.restarting()",
+        ),
+        (
+            "ActionKey|buttons[",
+            r"ActionKey|buttons\[",
+            "buttons[0]",
+            "buttonship",
+        ),
+        (
+            "^#[ignore|fn what_a_fonso",
+            r"^#\[ignore|fn what_a_fonso",
+            "#[ignore]",
+            " #[ignore]",
+        ),
+        (
+            "#[[]((tokio::)?test)[][(]",
+            r"#[\[]((tokio::)?test)[]\[(]",
+            "#[tokio::test]",
+            "#[tokio::tests]",
+        ),
+        (
+            "#[[]path|cfg_attr.*paths*=",
+            r"#[\[]path|cfg_attr.*paths*=",
+            "#[path = \"src/lib.rs\"]",
+            "#path = \"src/lib.rs\"",
+        ),
+        (
+            r#"^ (.*":|{)|"case"|"todo""#,
+            r#"^ (.*":|\{)|"case"|"todo""#,
+            " { value",
+            "{ value",
+        ),
+    ];
+    let project = setup_project(&[]);
+    for (i, (_, _, matching, nonmatching)) in cases.iter().enumerate() {
+        fs::write(
+            project.path().join(format!("case{i}.txt")),
+            format!("{matching}\n{nonmatching}\n"),
+        )
+        .unwrap();
+    }
+    let mut aft = AftProcess::spawn();
+    configure(&mut aft, project.path());
+    for (i, (pattern, used, matching, _)) in cases.iter().enumerate() {
+        let response = send(
+            &mut aft,
+            json!({
+                "id": format!("case{i}"), "command": "grep", "pattern": pattern,
+                "path": format!("case{i}.txt"),
+            }),
+        );
+        assert_eq!(response["success"], true, "{pattern}: {response}");
+        assert_eq!(response["pattern_used"], *used, "{response}");
+        assert_eq!(response["total_matches"], 1, "{response}");
+        assert_eq!(response["matches"][0]["line"], 1, "{response}");
+        assert!(
+            response["text"].as_str().unwrap().contains(*matching),
+            "{response}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn grep_repairs_and_discloses_the_same_pattern_in_search_and_with_or_without_an_index() {
+    let project = setup_project(&[(
+        "src/main.rs",
+        "fn repair_witness(value: usize) {}\nfn repair_witness_only() {}\n",
+    )]);
+    for indexed in [false, true] {
+        let mut aft = AftProcess::spawn();
+        if indexed {
+            configure_with_index(&mut aft, project.path());
+            wait_for_index_ready(
+                &mut aft,
+                || json!({"id":"ready", "command":"grep", "pattern":"repair_witness"}),
+            );
+        } else {
+            configure(&mut aft, project.path());
+        }
+        for command in ["grep", "semantic_search"] {
+            for (name, count) in [("repair_witness", 1), ("absent_witness", 0)] {
+                let response = send(
+                    &mut aft,
+                    json!({
+                        "id": format!("{command}-{name}"), "command": command,
+                        "pattern": format!("fn {name}("),
+                    }),
+                );
+                let used = format!(r"fn {name}\(");
+                let line = format!("Read `(` as a plain character, because the pattern isn't a valid regular expression otherwise: `{used}`");
+                assert_eq!(response["success"], true, "{response}");
+                assert_eq!(response["pattern_used"], used, "{response}");
+                assert!(
+                    response["text"]
+                        .as_str()
+                        .unwrap()
+                        .lines()
+                        .any(|text| text == line),
+                    "{response}"
+                );
+                let field = if command == "grep" {
+                    "total_matches"
+                } else {
+                    "result_count"
+                };
+                assert_eq!(response[field], count, "{response}");
+                if command == "grep" {
+                    assert_eq!(response["index_status"] == "Ready", indexed, "{response}");
+                }
+            }
+            let unrepaired = send(
+                &mut aft,
+                json!({"id":"odd", "command":command, "pattern":"[a[b]]"}),
+            );
+            assert_eq!(unrepaired["success"], true, "{unrepaired}");
+            assert!(unrepaired.get("pattern_used").is_none(), "{unrepaired}");
+            assert!(
+                !unrepaired["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("as a plain character"),
+                "{unrepaired}"
+            );
+        }
+        assert!(aft.shutdown().success());
+    }
 }
 
 fn canonical_path_string(path: &Path) -> String {

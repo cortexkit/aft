@@ -175,7 +175,7 @@ impl NestedWorktreeBoundary {
 /// checkout, or a submodule admin dir for a submodule checkout. `None` when
 /// no ancestor holds `.git`, so there is no repository whose worktrees could
 /// be nested below the root.
-fn project_git_common_dir(root: &Path) -> Option<PathBuf> {
+pub fn project_git_common_dir(root: &Path) -> Option<PathBuf> {
     let mut current = if root.is_absolute() {
         root.to_path_buf()
     } else {
@@ -362,6 +362,19 @@ pub fn is_excluded(path: &Path) -> bool {
 
 pub fn is_excluded_with_file_type(path: &Path, file_type: Option<&std::fs::FileType>) -> bool {
     admit(path, file_type).is_err()
+}
+
+/// Prefilter a directory entry without refreshing the sidecar list for every
+/// hard link. Never rely on this check to open a file.
+pub fn is_excluded_walk_entry(
+    path: &Path,
+    file_type: Option<&std::fs::FileType>,
+    sidecars: &crate::live_db_files::WalkSidecarRefresh,
+) -> bool {
+    admit_using(path, file_type, |path, metadata| {
+        crate::live_db_files::is_live_sqlite_walk_entry_with_metadata(path, metadata, sidecars)
+    })
+    .is_err()
 }
 
 /// Watcher events can name vanished directories. A SQLite suffix only excludes
@@ -794,6 +807,18 @@ pub fn open_with_metadata(path: &Path) -> std::io::Result<(std::fs::File, std::f
 
 // Return whether this check observed a regular file, not just a symlink.
 fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<bool> {
+    admit_using(
+        path,
+        file_type,
+        crate::live_db_files::is_live_sqlite_file_with_metadata,
+    )
+}
+
+fn admit_using(
+    path: &Path,
+    file_type: Option<&std::fs::FileType>,
+    is_live: impl FnOnce(&Path, Option<&std::fs::Metadata>) -> bool,
+) -> std::io::Result<bool> {
     // Walker types are enough for name/storage exclusions and for entries that
     // cannot alias SQLite. Regular files still need inode checks: a harmless
     // source name may be a hard link to a live database or a newly created sidecar.
@@ -834,9 +859,7 @@ fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<
         .as_ref()
         .is_some_and(|metadata| metadata.file_type().is_symlink())
         && path.canonicalize().is_ok_and(|target| is_excluded(&target));
-    if excluded_alias
-        || crate::live_db_files::is_live_sqlite_file_with_metadata(path, metadata.as_ref())
-    {
+    if excluded_alias || is_live(path, metadata.as_ref()) {
         Err(excluded_error())
     } else {
         Ok(metadata.as_ref().is_some_and(std::fs::Metadata::is_file))

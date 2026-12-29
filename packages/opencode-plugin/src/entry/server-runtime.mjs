@@ -1,4 +1,4 @@
-import { acquireBridge, captureEditRegistration, releaseBridge } from "@cortexkit/aft-bridge";
+import { acquireBridge, captureEditRegistration, getStandaloneBridgeOwner, releaseBridge } from "@cortexkit/aft-bridge";
 import { Cause, Effect } from "effect";
 
 import {
@@ -17,6 +17,7 @@ import { startOpenCodeLiveConfigReload } from "../config-live-reload.js";
 import { debug, error, log, warn } from "../logger.js";
 import { resolvePluginVersion } from "../plugin-version.js";
 import { registerAftConfigErrorRpc, registerAftRpc } from "../rpc/register.js";
+import { readOpenCode2Ownership } from "../shared/app-ownership.js";
 import { hoistedV2ToolConsumers } from "../tools/hoisted/v2.js";
 import { V2_HOST_TOOL_NAMES } from "../v2-host-tool-names.js";
 import { registerV2PromptDetachHook } from "../v2-prompt-detach.js";
@@ -46,9 +47,9 @@ const defaults = {
   registerWorkflowHints: registerV2WorkflowHints,
   // `getConfig` returns the Location's current config, which a live reload
   // replaces; the wake consumer reads it when a completion arrives.
-  toolConsumers: (context, config, getConfig = () => config, getBridge) => ({
+  toolConsumers: (context, config, getConfig = () => config, getBridge, getStandaloneOwner) => ({
     ...hoistedV2ToolConsumers(context),
-    ...createV2RuntimeConsumer(context, getConfig, getBridge),
+    ...createV2RuntimeConsumer(context, getConfig, getBridge, { getStandaloneOwner }),
   }),
   acquireBridge,
   releaseBridge,
@@ -87,11 +88,14 @@ async function bootLocation(context, location, dependencies) {
     dependencies,
   );
   let liveConfig = config;
+  // The callbacks run only after the Location acquires its lease.
+  let pool;
   const consumers = dependencies.toolConsumers(
     context,
     config,
     () => liveConfig,
     (root = directory) => pool.getBridge(root),
+    () => getStandaloneBridgeOwner(pool),
   );
   // Only a rejected configuration keeps AFT out of a project; there is no
   // config switch that turns it off.
@@ -99,8 +103,6 @@ async function bootLocation(context, location, dependencies) {
   const subcWakes = config.subc?.connection_file?.trim()
     ? consumers.subcWakes?.(() => pool, directory)
     : undefined;
-  // getPool is only called on a version mismatch, after the pool exists.
-  let pool;
   let liveConfigReload;
   try {
   pool = await dependencies.acquireBridge(directory, {
@@ -241,6 +243,12 @@ export function makeServerEffect(overrides = {}) {
     }
 
     return Effect.gen(function* () {
+      const ownership = yield* Effect.promise(readOpenCode2Ownership);
+      if (ownership.kind === "step-aside") {
+        warn(ownership.message);
+        return;
+      }
+      if (ownership.debug) debug(ownership.debug);
       // Logged when the program runs, so every start pairs with the stop its
       // finalizer logs when the host disposes the Location.
       const logRuntimeStop = logRuntimeStart(location);

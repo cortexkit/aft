@@ -286,7 +286,7 @@ fn planned_with_grant(
 
 /// File the card through `run_with_consent`, answer it with `choice` and return
 /// the params Approvals received, the echoed record and the settled reply.
-async fn file_and_answer(
+pub(super) async fn file_and_answer(
     f: &Fixture,
     identity: &RouteIdentity,
     arguments: Value,
@@ -460,6 +460,7 @@ async fn sandbox_escape_partly_read_belongs_to_first_filed_card_across_retries_a
                 false,
                 Some((&f.ctx, false)),
                 cap,
+                false,
             )
             .unwrap()
         };
@@ -588,6 +589,7 @@ async fn sandbox_escape_partly_read_offer_wins_when_card_has_program_offer() {
             false,
             Some((&f.ctx, advertised_always)),
             true,
+            false,
         )
         .unwrap() else {
             panic!("card should prepare")
@@ -860,6 +862,7 @@ async fn sandbox_escape_partly_read_unmarked_card_stays_unmarked_on_retry() {
             false,
             Some((&f.ctx, false)),
             cap,
+            false,
         )
         .unwrap()
     };
@@ -917,6 +920,7 @@ async fn sandbox_escape_partly_read_replaced_card_and_its_resend_keep_their_mark
             false,
             Some((&f.ctx, false)),
             true,
+            false,
         )
         .unwrap() else {
             panic!("first card prepared")
@@ -984,7 +988,7 @@ async fn sandbox_escape_partly_read_replaced_card_and_its_resend_keep_their_mark
     }
 }
 
-fn list_prefrontal_for_head_route(listed: bool) {
+pub(super) fn list_prefrontal_for_head_route(listed: bool) {
     use aft_subc::testing::consent::sandbox_escape::head_route;
     let provides = if listed {
         vec![head_route::CAPABILITY]
@@ -999,7 +1003,7 @@ fn list_prefrontal_for_head_route(listed: bool) {
     head_route::observe_catalog(Some(&[entry]));
 }
 
-struct HeadCatalogGuard;
+pub(super) struct HeadCatalogGuard;
 
 impl Drop for HeadCatalogGuard {
     fn drop(&mut self) {
@@ -1090,6 +1094,7 @@ async fn sandbox_escape_partly_read_head_routed_requests_keep_their_mark() {
             false,
             Some((&f.ctx, false)),
             first_cap,
+            false,
         )
         .unwrap() else {
             panic!("head ask prepared")
@@ -1110,6 +1115,7 @@ async fn sandbox_escape_partly_read_head_routed_requests_keep_their_mark() {
             false,
             Some((&f.ctx, false)),
             retry_cap,
+            false,
         )
         .unwrap() else {
             panic!("head retry prepared")

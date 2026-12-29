@@ -166,6 +166,7 @@ pub struct WriterFrame {
     response_policy: Option<ToolResponsePolicy>,
     result_projection: Option<(ToolResponsePolicy, usize, Option<ToolCallResult>)>,
     prepared_projection: Option<Arc<Vec<u8>>>,
+    harness_display: Option<(Box<Value>, usize)>,
     ack_receipt: Option<(
         super::a0_egress::AckPublication,
         tokio::sync::oneshot::Sender<Result<bool, SubcError>>,
@@ -205,6 +206,7 @@ impl WriterFrame {
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
+            harness_display: None,
             ack_receipt: None,
             ack_completion: None,
             cancelled_calls: Default::default(),
@@ -239,6 +241,7 @@ impl WriterFrame {
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
+            harness_display: None,
             ack_receipt: None,
             ack_completion: None,
             cancelled_calls: Default::default(),
@@ -345,6 +348,7 @@ impl WriterFrame {
         policy: ToolResponsePolicy,
         image_alt: Option<&str>,
     ) -> Self {
+        let display = Self::retained_display(&mut frame, &policy);
         if let Some(scope) = &policy.output_scope {
             if let Ok(mut result) = retained_tool_result(&frame.body) {
                 if crate::tool_output::exceeds_limits(&result.text) {
@@ -369,6 +373,7 @@ impl WriterFrame {
             }
         }
         let mut outgoing = Self::plain(frame);
+        outgoing.harness_display = display;
         outgoing.response_policy = Some(policy.clone());
         if policy.tool_result_body {
             let source = if outgoing.header.ty == FrameType::Response {
@@ -429,7 +434,7 @@ impl WriterFrame {
     }
 
     pub(super) fn retained_tool_response_with_source(
-        frame: Frame,
+        mut frame: Frame,
         policy: ToolResponsePolicy,
         image_alt: Option<&str>,
         source: Option<Vec<u8>>,
@@ -439,6 +444,7 @@ impl WriterFrame {
         else {
             return Self::retained_tool_response(frame, policy, image_alt);
         };
+        let display = Self::retained_display(&mut frame, &policy);
         let pdf_size = super::retained_result::pdf_attachment_size(&source);
         if let Some(byte_size) =
             pdf_size.filter(|byte_size| *byte_size >= super::result_body::MAX_RESULT_BYTES)
@@ -490,6 +496,7 @@ impl WriterFrame {
                         .expect("bounded PDF omission must serialize");
                     }
                     let mut outgoing = Self::plain(frame);
+                    outgoing.harness_display = display;
                     outgoing.response_policy = Some(policy);
                     outgoing.prepared_projection = Some(Arc::new(rendered.bytes));
                     return outgoing;
@@ -581,6 +588,26 @@ impl WriterFrame {
         Ok(Some(source.bytes))
     }
 
+    fn retained_display(
+        frame: &mut Frame,
+        policy: &ToolResponsePolicy,
+    ) -> Option<(Box<Value>, usize)> {
+        let display = super::harness_display_wire::take_from_frame(frame)?;
+        (policy.harness_display.is_some()
+            && policy.harness_display == super::harness_display_wire::format(&display))
+        .then_some((Box::new(display), CLIENT_REPLY_BODY_LIMIT))
+    }
+
+    pub(super) fn append_retained_display(&self, body: &mut Vec<u8>) {
+        if let Some((display, limit)) = &self.harness_display {
+            super::harness_display_wire::append(
+                body,
+                display,
+                (*limit).min(super::result_body::MAX_RESULT_BYTES - 1),
+            );
+        }
+    }
+
     /// The ledger proxy forwards legacy response bytes unchanged. The final
     /// transport writer projects the reply after the ledger has persisted those bytes.
     pub fn project_tool_result(&mut self) -> Result<(), SubcError> {
@@ -634,6 +661,13 @@ impl WriterFrame {
                     body = serde_json::to_vec(&envelope).map_err(SubcError::Json)?;
                 }
             }
+        }
+        if let Some((display, limit)) = self.harness_display.take() {
+            super::harness_display_wire::append(
+                &mut body,
+                &display,
+                limit.min(CLIENT_REPLY_BODY_LIMIT),
+            );
         }
         let header = &self.frame.header;
         self.frame = Frame::build_with_version(
@@ -1555,6 +1589,7 @@ pub struct ToolResponsePolicy {
     pub(super) model_only: bool,
     pub(super) codemode: bool,
     pub(super) output_scope: Option<Arc<crate::output_store::OutputScope>>,
+    pub(super) harness_display: Option<aft_tools::harness_display::Harness>,
 }
 
 impl ToolResponsePolicy {
@@ -1575,6 +1610,7 @@ impl ToolResponsePolicy {
             model_only: false,
             codemode: false,
             output_scope: None,
+            harness_display: None,
         }
     }
 
@@ -1595,13 +1631,18 @@ impl ToolResponsePolicy {
     /// Custody replies embed recorded results, not freshly serialized tool
     /// replies. Project those copies without changing the durable records.
     pub(super) fn project_custody_body(self, body: Vec<u8>) -> Result<Vec<u8>, serde_json::Error> {
-        if !self.model_only {
+        if !self.model_only && !super::harness_display_wire::present(&body) {
             return Ok(body);
         }
         let mut reply: Value = serde_json::from_slice(&body)?;
         let strip_result = |entry: &mut Value| {
             if let Some(result) = entry.get_mut("result").and_then(Value::as_object_mut) {
-                result.remove("structuredContent");
+                if self.model_only {
+                    result.remove("structuredContent");
+                }
+            }
+            if let Some(result) = entry.get_mut("result") {
+                super::harness_display_wire::strip_unless(result, self.harness_display);
             }
         };
         // Completed withdraw answers and individual late entries embed one
@@ -1624,6 +1665,7 @@ impl From<BindTrust> for ToolResponsePolicy {
             model_only: false,
             codemode: false,
             output_scope: None,
+            harness_display: None,
         }
     }
 }
@@ -1644,6 +1686,7 @@ impl From<&super::RouteIdentity> for ToolResponsePolicy {
             model_only: Self::model_only_for_bind(principal, &identity.call_mode),
             codemode: identity.call_mode == subc_protocol::call_mode::CallMode::Codemode,
             output_scope: identity.output_scope.get().cloned(),
+            harness_display: identity.harness_display(),
         }
     }
 }
@@ -1722,6 +1765,21 @@ pub(super) fn build_tool_response_frame_with_limit(
     }
     let _alloc_label = crate::alloc_trace::scope(crate::alloc_trace::Label::FRAME_ENCODE, None);
     let policy = policy.into();
+    let display = result
+        .response
+        .notices
+        .harness_display
+        .clone()
+        .filter(|value| {
+            policy.harness_display.is_some()
+                && policy.harness_display == super::harness_display_wire::format(value)
+        })
+        .map(|value| {
+            (
+                value,
+                max_body_len.min(super::result_body::MAX_RESULT_BYTES - 1),
+            )
+        });
     let cancelled_calls = result.response.notices.cancelled_calls.clone();
     let launch_failure = result.response.notices.launch_failure.clone();
     let mut capped;
@@ -1793,6 +1851,7 @@ pub(super) fn build_tool_response_frame_with_limit(
             None
         };
         let mut outgoing = WriterFrame::plain(frame);
+        outgoing.harness_display = display;
         outgoing.native_error_code = native_error_code;
         outgoing.response_policy = Some(policy);
         outgoing.prepared_projection = projection.map(Arc::new);
@@ -1847,6 +1906,7 @@ pub(super) fn build_tool_response_frame_with_limit(
         }
     }
     let mut outgoing = WriterFrame::plain(frame);
+    outgoing.harness_display = display;
     outgoing.native_error_code = native_error_code;
     outgoing.cancelled_calls = cancelled_calls;
     outgoing.launch_failure = launch_failure;
@@ -3141,6 +3201,7 @@ pub(super) mod tests {
                 model_only: false,
                 codemode: false,
                 output_scope: None,
+                harness_display: None,
             },
         ))
         .unwrap();
@@ -3159,6 +3220,7 @@ pub(super) mod tests {
                     model_only: false,
                     codemode: false,
                     output_scope: None,
+                    harness_display: None,
                 }
             ),
         );

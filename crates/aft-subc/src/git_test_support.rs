@@ -13,10 +13,11 @@
 use std::process::Command;
 
 /// A `git` command isolated from global, system and inherited command-scope
-/// config.
+/// config. It starts no automatic maintenance: that goes on in the background
+/// and can remove the folder of a worktree that the next command is adding.
 pub fn git_command() -> Command {
     let mut command = Command::new("git");
-    isolate_git_config(&mut command);
+    isolate_git_config(&mut command).args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"]);
     command
 }
 

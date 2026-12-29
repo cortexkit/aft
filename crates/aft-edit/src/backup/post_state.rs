@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::thread::ThreadId;
 
 use super::{
-    latency, BackupEntry, BackupEntryKind, BackupStore, DbMirrorPlan, ExternalChangeSaver,
-    PathFingerprint, RestoredLatest,
+    boundary::HistoryAdmission, latency, BackupEntry, BackupEntryKind, BackupStore, DbMirrorPlan,
+    ExternalChangeSaver, PathFingerprint, RestoredLatest,
 };
 use crate::durability::{atomic_write, AtomicWriteDurability};
 use crate::error::AftError;
@@ -69,6 +69,7 @@ mod reply_tests {
 /// path is not recorded yet.
 #[derive(Debug)]
 pub(super) struct PendingPostState {
+    admission: HistoryAdmission,
     pub(super) namespace: Option<String>,
     pub(super) session: String,
     key: PathBuf,
@@ -90,15 +91,17 @@ impl PendingPostState {
         backup_id: String,
         op_id: Option<String>,
         before: PathFingerprint,
+        admission: HistoryAdmission,
     ) -> Self {
         Self {
+            admission,
             namespace,
             session: session.to_string(),
             key: key.to_path_buf(),
             backup_id,
             op_id,
             owner: std::thread::current().id(),
-            step: installed::open(key, before),
+            step: installed::open(key, before, admission.generation()),
         }
     }
 
@@ -117,6 +120,11 @@ thread_local! {
 /// finished mutation replaces it with what AFT really installed, for example a
 /// formatter's result.
 pub fn with_expected_content<R>(content: &[u8], run: impl FnOnce() -> R) -> R {
+    if super::boundary::current_history_admission()
+        .is_some_and(|admission| admission.require_generation().is_err())
+    {
+        return run();
+    }
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
@@ -202,12 +210,18 @@ impl BackupStore {
             .entries
             .get(session)
             .and_then(|files| files.get(key))
-            .and_then(|stack| stack.last())
+            .and_then(|stack| self.eligible_top(stack))
             .cloned()
             .ok_or_else(|| AftError::NoUndoHistory {
                 path: path.display().to_string(),
             })?;
 
+        // Ask the checkpoint saver even if undo couldn't read the file. Undo
+        // still needs its own copy of what to put back if a later step fails.
+        let before = match super::Capture::read(path) {
+            unreadable @ Err(AftError::IoError { .. }) => unreadable,
+            other => Ok(other?),
+        };
         if let Some(guard) = &top.imported_guard {
             guard.check(path, self.portable_registry.as_deref())?;
         }
@@ -219,8 +233,8 @@ impl BackupStore {
             None
         };
 
-        let (entry, _) = self
-            .do_restore_locked(session, key, path)
+        let (entry, _) = before
+            .and_then(|before| self.do_restore_locked(session, key, path, &before))
             .map_err(|error| match (&checkpoint, error) {
                 (Some(name), AftError::IoError { path, message }) => AftError::IoError {
                     path,
@@ -309,7 +323,7 @@ impl BackupStore {
         }
         self.entries
             .get(session)
-            .and_then(|files| files.get(target)?.last())
+            .and_then(|files| self.eligible_top(files.get(target)?))
             .map_or(PathFingerprint::Other, PathFingerprint::of_entry)
     }
 
@@ -379,6 +393,9 @@ impl BackupStore {
     }
 
     fn finish_steps(&mut self, left: impl Fn() -> Left) {
+        let Ok(generation) = self.history_admission().require_generation() else {
+            return;
+        };
         // A failed request already spent its cleanup time budget and reported
         // any leftovers. Retry before a later snapshot or undo, not here.
         self.select_resident_namespace();
@@ -408,6 +425,9 @@ impl BackupStore {
                 || unfinished.contains(&(operation.session.as_str(), operation.op_id.as_str()))
         });
         for pending in finished {
+            if pending.admission.generation() != generation {
+                continue;
+            }
             if let Err(error) = self.record_post_mutation_state(&pending, left(), Operation::Ended)
             {
                 crate::slog_warn!(
@@ -444,6 +464,9 @@ impl BackupStore {
         path: &Path,
         content: &[u8],
     ) {
+        if self.history_admission().require_generation().is_err() {
+            return;
+        }
         // Without a matching route, the snapshot was refused as well.
         let Ok(session) = super::namespace::request_session(session) else {
             return;
@@ -461,6 +484,9 @@ impl BackupStore {
             return; // Policy skipped the snapshot, so there is no step.
         };
         let pending = self.pending_post_states.remove(index);
+        if !self.append_allowed(pending.admission) {
+            return;
+        }
         let expected = PathFingerprint::of_bytes(content);
         if let Err(error) =
             self.record_post_mutation_state(&pending, Left::Announced(expected), Operation::Running)
@@ -478,6 +504,9 @@ impl BackupStore {
     /// path first, or refuse. For a step whose path has since received content
     /// that no backup holds, such as a moved file that is too large for one.
     pub fn preserve_before_undo(&mut self, session: &str, op_id: &str, path: &Path) {
+        if self.history_admission().require_generation().is_err() {
+            return;
+        }
         let Ok(session) = super::namespace::request_session(session) else {
             return;
         };
@@ -514,8 +543,14 @@ impl BackupStore {
         left: Left,
         operation: Operation,
     ) -> Result<(), AftError> {
+        if !self.append_allowed(pending.admission) {
+            return Ok(());
+        }
         let (session, key) = (pending.session.as_str(), pending.key.as_path());
         let _disk_lock = self.acquire_stack_disk_lock(session, key)?;
+        if !self.append_allowed(pending.admission) {
+            return Ok(());
+        }
         if !self.memory_stack_matches_disk(session, key) {
             self.ensure_stack_hydrated_locked(session, key)?;
         }
@@ -531,14 +566,17 @@ impl BackupStore {
         else {
             return Err(missing("the file"));
         };
-        let Some(index) = stack
-            .iter()
-            .position(|entry| entry.backup_id == pending.backup_id)
-        else {
+        let Some(index) = stack.iter().position(|entry| {
+            entry.backup_id == pending.backup_id
+                && entry.history_generation == pending.admission.generation()
+        }) else {
             self.restore_in_memory_stack(session, key, Some(stack));
             return Err(missing("the step"));
         };
-        let state = left.at(pending, stack.get(index + 1));
+        let next = stack
+            .get(index + 1)
+            .filter(|entry| entry.history_generation == pending.admission.generation());
+        let state = left.at(pending, next);
         let before = stack[index].post_state.replace(state);
         let result = self.write_post_states(session, key, &stack, PostStateDurability::BestEffort);
         let over = match operation {

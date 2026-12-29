@@ -41,6 +41,8 @@ enum Change {
         key: String,
         digest: String,
         scope: Option<ledger::ScopeIdentity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_event: Option<String>,
     },
 }
 
@@ -109,18 +111,51 @@ fn record_at(
     }))
 }
 
-pub fn revoke(
+/// A withdrawal must reach the journal before the database commits. If the
+/// transaction fails, replaying the withdrawal only removes a saved grant.
+pub(super) fn revoke(
     conn: &Connection,
     table: GrantTable,
     id: &str,
-) -> rusqlite::Result<Option<CommittedLine>> {
-    record(conn, || Change::Revoke {
+) -> rusqlite::Result<Option<AuthorityCompaction>> {
+    let Some(CommittedLine { dir, line }) = record(conn, || Change::Revoke {
         table,
         id: id.to_owned(),
-    })
+    })?
+    else {
+        return Ok(None);
+    };
+    match files::append_revocation(&dir, &line) {
+        Ok(needs_compaction) => Ok(needs_compaction.then_some(AuthorityCompaction(dir))),
+        Err(error) => {
+            tracing::warn!(error = %error, "could not append to the database recovery journal");
+            Ok(None)
+        }
+    }
 }
 
-pub type Revocation<T> = (super::access_grant_rows::Revoke<T>, Option<CommittedLine>);
+/// Compact after the withdrawal commits, without holding the shared connection.
+#[must_use]
+pub struct AuthorityCompaction(PathBuf);
+
+impl AuthorityCompaction {
+    pub fn finish(self) {
+        if let Err(error) = files::compact_authority(&self.0) {
+            tracing::warn!(error = %error, "could not compact the database recovery journal");
+        }
+    }
+}
+
+pub fn finish_revocation(compaction: Option<AuthorityCompaction>) {
+    if let Some(compaction) = compaction {
+        compaction.finish();
+    }
+}
+
+pub type Revocation<T> = (
+    super::access_grant_rows::Revoke<T>,
+    Option<AuthorityCompaction>,
+);
 
 pub(super) fn revoke_grant<T>(
     conn: &Connection,
@@ -130,13 +165,13 @@ pub(super) fn revoke_grant<T>(
 ) -> rusqlite::Result<Revocation<T>> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let result = remove(&tx)?;
-    let journal = if matches!(result, super::access_grant_rows::Revoke::Revoked(_)) {
+    let compaction = if matches!(result, super::access_grant_rows::Revoke::Revoked(_)) {
         revoke(&tx, table, id)?
     } else {
         None
     };
     tx.commit()?;
-    Ok((result, journal))
+    Ok((result, compaction))
 }
 
 pub(super) fn claim(conn: &Connection, key: &AskKey) -> rusqlite::Result<Option<CommittedLine>> {
@@ -154,11 +189,35 @@ pub(super) fn call(
     digest: &str,
     scope: Option<&ledger::ScopeIdentity>,
 ) -> rusqlite::Result<Option<CommittedLine>> {
+    record_call(conn, key, digest, scope, None)
+}
+
+pub(super) fn approved(
+    conn: &Connection,
+    row: &ledger::Row,
+) -> rusqlite::Result<Option<CommittedLine>> {
+    record_call(
+        conn,
+        &row.key,
+        &row.digest,
+        row.scope.as_ref(),
+        Some(&row.event_id),
+    )
+}
+
+fn record_call(
+    conn: &Connection,
+    key: &ledger::Key,
+    digest: &str,
+    scope: Option<&ledger::ScopeIdentity>,
+    approved_event: Option<&str>,
+) -> rusqlite::Result<Option<CommittedLine>> {
     record(conn, || Change::Call {
         carrier: key.carrier.clone(),
         key: key.call_key.clone(),
         digest: digest.to_owned(),
         scope: scope.cloned(),
+        approved_event: approved_event.map(str::to_owned),
     })
 }
 
@@ -178,6 +237,7 @@ pub struct LostCall {
     pub admitted_at_ms: i64,
     pub scope: Option<ledger::ScopeIdentity>,
     digest: String,
+    approved_event: Option<String>,
 }
 
 /// Repair the provider connection before callers can use it. Only scan task folders when a
@@ -228,6 +288,7 @@ fn repair(
                 key,
                 digest,
                 scope,
+                approved_event,
             } if line.at >= recent => {
                 calls.insert(
                     ledger::Key {
@@ -238,6 +299,7 @@ fn repair(
                         admitted_at_ms: line.at,
                         scope,
                         digest,
+                        approved_event,
                     },
                 );
             }
@@ -293,6 +355,7 @@ fn repair(
             &call.digest,
             call.scope.as_ref(),
             task.as_ref().map(|task| task.task_id.as_str()),
+            call.approved_event.as_deref(),
         )?;
     }
     super::state::set_host_state(&tx, SEQ_KEY, &highest.to_string(), ledger::now_ms())?;

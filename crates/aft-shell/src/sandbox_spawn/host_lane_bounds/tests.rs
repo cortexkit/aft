@@ -121,8 +121,22 @@ fn checks_other_harnesses_and_forced_strict_with_off_roles() {
     use crate::bash_permissions::host_lane_analyzer::{NotProvable, ProgramRefusal};
     assert_eq!(
         result,
-        Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable))
+        Err(NotProvable::ProgramPolicy(
+            ProgramRefusal::PolicyUnavailable
+        ))
     );
+}
+
+#[test]
+fn host_lane_counts_the_main_agents_level_that_nobody_wrote_down() {
+    let f = Fixture::new();
+    let broad = |profile| {
+        let configs = [tier(json!({"profile": profile}), json!({}))];
+        f.bounds(&configs).unwrap().broad
+    };
+    assert!(broad(json!({"worker": "strict"})));
+    assert!(!broad(json!({"worker": "strict", "head": "strict"})));
+    assert!(!broad(json!({"worker": "strict", "head": "off"})));
 }
 
 #[test]
