@@ -212,8 +212,7 @@ pub(super) fn rendered_door_results(
     let results = results
         .as_deref()
         .or(metadata.program_door_results.as_deref())?;
-    // A loop can start the same call many times. Say what ran once, but
-    // keep any input warning for each individual start that lost bytes.
+    // A loop can start the same call many times. Saying each line once is enough.
     let mut lines = Vec::new();
     let stopped = matches!(
         metadata.status,
@@ -224,7 +223,10 @@ pub(super) fn rendered_door_results(
             lines.push(line);
         }
         if !stopped && start.outcome == StartOutcome::Executed {
-            lines.extend(start.input_warning.iter().map(InputWarning::line));
+            let warning = start.input_warning.as_ref().map(InputWarning::line);
+            if let Some(line) = warning.filter(|line| !lines.contains(line)) {
+                lines.push(line);
+            }
         }
     }
     (!lines.is_empty()).then(|| lines.join("\n"))

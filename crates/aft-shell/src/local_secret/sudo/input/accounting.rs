@@ -4,7 +4,10 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::sync::Mutex;
 
-pub(super) const CHUNK: usize = 4096;
+/// At most this much is in each of three places: read ahead, queued, and in the
+/// child's pipe. The monitor moves one chunk per round of about a millisecond,
+/// so a small one would slow down `tar c . | sudo tar x`.
+pub(super) const CHUNK: usize = 64 * 1024;
 
 pub(super) enum Availability {
     Pending,

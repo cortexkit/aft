@@ -524,6 +524,7 @@ fn check_input_relay(f: &Fixture, session: &str, handler: Decision) {
         ((while [ ! -f late-input.ready ]; do /bin/sleep .05; done; /bin/sleep 15; printf 'late input\n') |
             sudo /usr/bin/tee late-input >/dev/null; echo late:$?) &
         (printf 'script input\n' | sudo bin/read-under-bash interpreter; echo script:$?) &
+        (/usr/bin/head -c 20000000 /dev/zero | sudo /usr/bin/tee large-input >/dev/null; echo large:$?) &
         (printf 'withheld\n' | sudo /bin/echo wrong-password; echo retry:$?) &
         (printf 'withheld\n' | sudo /bin/echo early-exit; echo early:$?) &
         (sudo /bin/echo silent-empty </dev/null; echo empty:$?) &
@@ -546,6 +547,7 @@ fn check_input_relay(f: &Fixture, session: &str, handler: Decision) {
         "unprompted:0",
         "late:0",
         "script:0",
+        "large:0",
         "retry:126",
         "early:61",
         "empty:47",
@@ -574,6 +576,11 @@ fn check_input_relay(f: &Fixture, session: &str, handler: Decision) {
     ] {
         assert_eq!(fs::read_to_string(f.project.join(file)).unwrap(), expected);
     }
+
+    assert_eq!(
+        fs::metadata(f.project.join("large-input")).unwrap().len(),
+        20_000_000
+    );
 
     fs::write(f.path.join("pam.d/sudo"), "auth include common-auth\n").unwrap();
     fs::write(
