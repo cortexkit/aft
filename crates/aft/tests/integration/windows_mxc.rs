@@ -766,11 +766,7 @@ fn person_with_a_repository(mut fixture: Fixture) -> Fixture {
     std::fs::create_dir_all(&fixture.project).unwrap();
     std::fs::write(
         home.join(".gitconfig"),
-        // An administrator's folders belong to the group of administrators,
-        // which a sandboxed command isn't in. GitHub's own Git trusts every
-        // folder in its system settings; the pinned Git Bash has only these.
-        "[include]\n\tpath = work.gitconfig\n\tpath = empty.gitconfig\n[init]\n\tdefaultBranch = main\n\
-         [safe]\n\tdirectory = *\n",
+        "[include]\n\tpath = work.gitconfig\n\tpath = empty.gitconfig\n[init]\n\tdefaultBranch = main\n",
     )
     .unwrap();
     std::fs::write(home.join("empty.gitconfig"), "").unwrap();
@@ -819,6 +815,15 @@ fn windows_mxc_git_works_with_a_gitconfig_and_per_worktree_settings() {
     std::fs::write(project.join("basket.txt"), "Korb").unwrap();
     let mut aft = fixture.daemon(false, 0);
     expect(&mut aft, COMMIT, "GIT_WORKED", 0);
+    expect(
+        &mut aft,
+        r"for ($i = 0; $i -lt [int]$env:GIT_CONFIG_COUNT; $i++) {
+            if ([Environment]::GetEnvironmentVariable('GIT_CONFIG_KEY_' + $i) -eq 'safe.directory' -and
+                [Environment]::GetEnvironmentVariable('GIT_CONFIG_VALUE_' + $i).Contains('*')) { exit 1 }
+        }; 'NO_WILDCARD'",
+        "NO_WILDCARD",
+        0,
+    );
     assert_eq!(
         person_git(&fixture, &project, &["log", "-1", "--format=%an %s"]).trim(),
         "Jörg Müller inner"
