@@ -115,6 +115,7 @@ const POSSIBLE_LAUNCH_ADDITIONS: &[&str] = &[
     "USER",
     "_",
     // Agent governance, including the optional speech and worker routing view.
+    super::managed_chat::ENV,
     crate::privacy_spawn::CONTROL_ENV,
     crate::give_way::CONTROL_ENV,
     crate::gh_shim_paths::GH_SHIMS_DIR_ENV,

@@ -5103,7 +5103,7 @@ pub(crate) fn pty_command_for_plan(
     for arg in args {
         command.arg(arg);
     }
-    crate::agent_child_env::scrub_pty_command(&mut command);
+    crate::agent_child_env::scrub_pty_command(&mut command, None);
     command.cwd(workdir.as_os_str());
     if let Some(environment) = isolated_environment_for_plan(plan, env) {
         command.env_clear();
@@ -5138,7 +5138,7 @@ pub(crate) fn pty_command_for_plan(
     }
     // Scrub credentials after explicit overrides too; only the command's own
     // governance paths and ticket may be restored from the trusted spawn map.
-    crate::agent_child_env::scrub_pty_command(&mut command);
+    crate::agent_child_env::scrub_pty_command(&mut command, Some(env));
     for key in crate::gh_shim_worker_broker::CHILD_KEYS {
         if let Some(value) = env.get(key) {
             command.env(key, value);
