@@ -52,6 +52,7 @@ const REGEX_SCAN_CONTEXT_BYTES: usize = 4;
 /// older output from its window, so the non-match is not a complete answer.
 /// Literal patterns never set it: their kept tail is exact.
 const REGEX_WINDOW_SCAN_INCOMPLETE: &str = "No match found, but the scan is incomplete: a regex match longer than 64 KiB may have been missed. Literal patterns are always scanned in full.";
+const TERMINAL_SCAN_INCOMPLETE: &str = "The task already exited; the pattern scan is incomplete. Use a longer watch or paged raw output to inspect the remaining bytes.";
 /// Added to an exited task's no-match result when the terminal cap removed
 /// output the watch had not read, so a match there was not checked. It is
 /// distinct from the regex-window sentence above.
@@ -190,6 +191,7 @@ struct Waited {
     masked_match: Option<String>,
     /// The task exited without a match, but the regex window dropped bytes.
     scan_incomplete: bool,
+    read_failed: bool,
     /// The terminal cap removed output from the front of a capture before
     /// the watch had read it. Reported through `scan_incomplete` (for
     /// completeness) and `scan_incomplete_reason: "output_dropped"` in the
@@ -222,10 +224,10 @@ struct StreamScan {
     base: u64,
     next: u64,
     has_more: bool,
+    read_failed: bool,
     read_timed_out: bool,
-    /// A regex match ended exactly at the end of the buffer while more
-    /// captured bytes were still to be read. It is checked again once the
-    /// next page arrives or the stream is known to end there.
+    /// A regex match may depend on bytes past the page edge. Check it again
+    /// once the next page arrives or the stream is known to end there.
     deferred: bool,
     /// A regex scan cut older bytes out of its window, so a match longer
     /// than the window could have been missed.
@@ -958,6 +960,7 @@ impl WatchJob {
             matched: None,
             masked_match: None,
             scan_incomplete: false,
+            read_failed: false,
             output_skipped: false,
         }
     }
@@ -1068,7 +1071,11 @@ impl WatchJob {
                         return Some(result);
                     }
                     // A read that failed has not seen what the stamp shows.
-                    scanned = stamp.filter(|stamp| stamp.read_to_end(stdout.next, stderr.next));
+                    scanned = stamp.filter(|stamp| {
+                        !stdout.read_failed
+                            && !stderr.read_failed
+                            && stamp.read_to_end(stdout.next, stderr.next)
+                    });
                 }
                 // Task exit is not the end of a paged scan. Check unread
                 // captured bytes before reporting a terminal non-match.
@@ -1077,19 +1084,23 @@ impl WatchJob {
             // The filesystem access cap can expire before the reply deadline.
             // Do not spin retrying failed I/O or turn unread output into EOF.
             if stdout.read_timed_out || stderr.read_timed_out {
-                return Some(waited(
+                let mut result = waited(
                     if terminal {
                         WaitReason::Exited
                     } else {
                         WaitReason::Timeout
                     },
                     None,
-                ));
+                );
+                result.read_failed = true;
+                result.output_skipped = stdout.skipped || stderr.skipped;
+                return Some(result);
             }
             let now = self.budget.now();
             // A nearby process kill may extend an ordinary watch limit, never
             // the reply deadline: the caller must receive its task id in time.
             let window_dropped = stdout.dropped || stderr.dropped;
+            let read_failed = stdout.read_failed || stderr.read_failed;
             // A handed-back watch ends the way a watch whose limit passed
             // does, reporting how long it actually waited.
             if now >= self.budget.deadline
@@ -1112,6 +1123,7 @@ impl WatchJob {
                     None,
                 );
                 result.scan_incomplete = terminal && window_dropped;
+                result.read_failed = read_failed;
                 result.output_skipped = stdout.skipped || stderr.skipped;
                 return Some(result);
             }
@@ -1128,10 +1140,11 @@ impl WatchJob {
             {
                 let mut result = waited(reason, None);
                 result.scan_incomplete = reason == WaitReason::Exited && window_dropped;
+                result.read_failed = read_failed;
                 result.output_skipped = stdout.skipped || stderr.skipped;
                 return Some(result);
             }
-            if stdout.has_more || stderr.has_more {
+            if !read_failed && (stdout.has_more || stderr.has_more) {
                 continue;
             }
             // The wait timer might not count time spent suspended. Keep the
@@ -1283,11 +1296,13 @@ impl WatchJob {
                     // The helper's queue-wait or access cap can expire before the reply deadline.
                     // A timed-out read did not establish EOF, even for an exited task.
                     scan.read_timed_out = error.kind() == std::io::ErrorKind::TimedOut;
+                    scan.read_failed = true;
                     scan.has_more =
                         scan.read_timed_out || self.budget.now() >= self.budget.deadline;
                     continue;
                 }
             };
+            scan.read_failed = false;
             scan.has_more = page.has_more;
             // The terminal cap can cut the front off a capture between two
             // pages, which shifts every offset in it. Move this scan's offsets
@@ -1321,12 +1336,12 @@ impl WatchJob {
             if let Some(found) = pattern.regex().find_at(&scan.buffer, scan.search_from) {
                 // A page ends where the read stopped, not where the output
                 // ends. A regex match that reaches the end of the buffer may
-                // depend on what follows ($, \z, \b, a greedy repeat), so while
-                // more captured bytes follow it is not yet a match of the
-                // whole output. A literal is complete once all its bytes are in.
+                // depend on what follows ($, \z, \b, a greedy repeat). So can
+                // a match just before an incomplete UTF-8 character, which can
+                // look like a non-word byte. Literal matches need no lookahead.
                 let end_dependent = matches!(pattern, WaitPattern::Regex(_))
                     && scan.has_more
-                    && found.end() == scan.buffer.len();
+                    && found.end() >= regex_page_boundary(&scan.buffer);
                 if !end_dependent {
                     // A capped file may begin mid-credential, and a live
                     // stream may end before the rest of a credential arrives.
@@ -1498,7 +1513,7 @@ impl WatchJob {
             // A terminal task can still time out here when the watch ran out of
             // time while scanning output pages captured before the task exited.
             WaitReason::Timeout if !running => {
-                text.push_str(&format!("\n{waited_text}; watch limit reached while scanning captured output. The task already exited; the pattern scan is incomplete. Use a longer watch or paged raw output to inspect the remaining bytes."));
+                text.push_str(&format!("\n{waited_text}; watch limit reached while scanning captured output. {TERMINAL_SCAN_INCOMPLETE}"));
                 if waited.output_skipped {
                     text.push(' ');
                     text.push_str(OUTPUT_DROPPED_SCAN_INCOMPLETE);
@@ -1525,7 +1540,11 @@ impl WatchJob {
                     .exit_code
                     .map(|code| format!(", exit {code}"))
                     .unwrap_or_default();
-                text.push_str(&format!("\n{waited_text}; task exited ({status}{exit})."));
+                if waited.read_failed {
+                    text.push_str(&format!("\n{waited_text}. {TERMINAL_SCAN_INCOMPLETE}"));
+                } else {
+                    text.push_str(&format!("\n{waited_text}; task exited ({status}{exit})."));
+                }
                 if waited.output_skipped {
                     text.push(' ');
                     text.push_str(OUTPUT_DROPPED_SCAN_INCOMPLETE);
@@ -1626,6 +1645,21 @@ fn remote_phase_sentence(note: &str) -> String {
     }
 }
 
+/// The first byte whose interpretation can change when more bytes arrive.
+fn regex_page_boundary(bytes: &[u8]) -> usize {
+    let end = bytes.len();
+    for start in (end.saturating_sub(3)..end).rev() {
+        let width = bytes[start].leading_ones() as usize;
+        if (2..=4).contains(&width)
+            && start + width > end
+            && std::str::from_utf8(&bytes[start..]).is_err_and(|error| error.error_len().is_none())
+        {
+            return start;
+        }
+    }
+    end
+}
+
 /// The call's result, with `text` for the caller to read.
 fn answer(id: &str, snapshot: &BgTaskSnapshot, waited: &Waited, text: String) -> Response {
     let mut data = json!(snapshot);
@@ -1638,7 +1672,7 @@ fn answer(id: &str, snapshot: &BgTaskSnapshot, waited: &Waited, text: String) ->
         "elapsed_ms": waited.elapsed_ms,
         "limit_ms": waited.limit_ms,
     });
-    if waited.scan_incomplete || waited.output_skipped {
+    if waited.scan_incomplete || waited.output_skipped || waited.read_failed {
         data["waited"]["scan_incomplete"] = json!(true);
     }
     if waited.output_skipped {
@@ -1994,6 +2028,7 @@ mod tests {
             matched: None,
             masked_match: None,
             scan_incomplete: false,
+            read_failed: false,
             output_skipped: false,
         };
         let text = job.render(&snapshot, &waited);
@@ -2024,6 +2059,7 @@ mod tests {
             matched: None,
             masked_match: None,
             scan_incomplete: false,
+            read_failed: false,
             output_skipped: false,
         };
         let pattern = || {
@@ -2362,6 +2398,7 @@ mod tests {
             matched: None,
             masked_match: None,
             scan_incomplete: false,
+            read_failed: false,
             output_skipped: stdout.skipped,
         };
         let response = job.reply("cut", snapshot.clone(), &waited);
@@ -2474,6 +2511,18 @@ mod tests {
         assert_eq!(
             waited.matched,
             Some(("READY".into(), (PAGE - 5) as u64, Some("stdout")))
+        );
+    }
+
+    #[test]
+    fn word_boundary_is_deferred_before_a_split_utf8_character() {
+        let output = across_first_page(b"\n caf\xc3", b"\xa9\n");
+        let short_word = r"\bcaf\b";
+        assert!(!regex_pattern(short_word).regex().is_match(&output));
+        assert!(watch_exited_output(&output, short_word).matched.is_none());
+        assert_eq!(
+            watch_exited_output(&output, r"\bcafé\b").matched,
+            Some(("café".into(), (PAGE - 4) as u64, Some("stdout")))
         );
     }
 
@@ -2736,6 +2785,33 @@ mod tests {
         );
         assert!(!text.contains("without match"), "{text}");
         assert!(!text.contains("task exited ("), "{text}");
+    }
+
+    #[test]
+    fn terminal_watch_marks_a_missing_capture_read_incomplete() {
+        let (_dir, job, _) = approved_terminal_watch_fixture();
+        let watch = || job.wait(&crate::executor::JobCancellation::new()).unwrap();
+        let control = watch();
+        assert_eq!(control.matched.as_ref().unwrap().1, PAGE as u64 - 2);
+        let session =
+            crate::bash_background::persistence::session_tasks_dir(&job.storage_dir, SESSION);
+        let layout =
+            crate::bash_background::persistence::resolve_task_layout(&session, TASK).unwrap();
+        let stdout = &layout.paths.stdout;
+        let saved = stdout.with_extension("saved");
+        std::fs::rename(stdout, &saved).unwrap();
+        let waited = watch();
+        std::fs::rename(&saved, stdout).unwrap();
+        let snapshot = job.observed_status(PREVIEW_BYTES).unwrap();
+        let reply = job.reply("watch", snapshot, &waited);
+        assert_eq!(watch().matched, control.matched);
+        assert_eq!(reply.data["waited"]["reason"], "exited");
+        assert_eq!(reply.data["waited"]["scan_incomplete"], true);
+        assert!(reply.data["waited"]["scan_incomplete_reason"].is_null());
+        assert!(reply.data["output"]
+            .as_str()
+            .unwrap()
+            .contains(TERMINAL_SCAN_INCOMPLETE));
     }
 
     async fn watch_with_deadline(ctx: Arc<AppContext>, request: RawRequest) -> Response {

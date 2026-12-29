@@ -840,7 +840,7 @@ impl BgTaskRegistry {
             kill_settled: std::sync::Condvar::new(),
             descendant_sample_saved: std::sync::Condvar::new(),
             remote_cancel_notify: tokio::sync::Notify::new(),
-            remote_control: Default::default(),
+            remote_control: remote::stream_wait::ControlChanges::for_status(&metadata.status),
             local_capture_command: Default::default(),
             runon_copy_overlaps: Mutex::default(),
             staged_probe: Mutex::default(),

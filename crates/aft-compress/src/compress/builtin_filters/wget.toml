@@ -19,5 +19,6 @@ max_lines = 50
 keep = "tail"
 
 [shortcircuit]
-when = 'saved \[(\d+)/(\d+)\]'
+# Keep messages from other transfers or warnings beside the saved file.
+when = '''\A\s*(?:\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \([^\n)]*\) - )?(?:'[^'\n]+'|‘[^’\n]+’|"[^"\n]+") saved \[\d+/\d+\]\s*\z'''
 replacement = "wget: downloaded"

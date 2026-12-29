@@ -767,6 +767,7 @@ pub struct TrackedConnection {
     wal_hook: Arc<WalHookState>,
     background_close: AtomicBool,
     compression_fold_revision: u64,
+    pub(super) bash_task_retention_cursor: Option<super::bash_tasks::TerminalPruneCursor>,
     /// Key this connection is filed under in [`crate::db::file_identity`],
     /// resolved at open time because the database file may be gone by close.
     /// `None` for connections with no file of their own, such as in-memory ones.
@@ -1012,6 +1013,7 @@ impl TrackedConnection {
             wal_hook,
             background_close: AtomicBool::new(false),
             compression_fold_revision: 0,
+            bash_task_retention_cursor: None,
             file_identity_key,
         };
         #[cfg(target_os = "macos")]
@@ -1261,6 +1263,7 @@ impl Drop for TrackedConnection {
                 wal_hook: Arc::clone(&self.wal_hook),
                 background_close: AtomicBool::new(false),
                 compression_fold_revision: self.compression_fold_revision,
+                bash_task_retention_cursor: self.bash_task_retention_cursor,
                 file_identity_key: self.file_identity_key.take(),
             };
             super::deferred_checkpoint::close(move || {

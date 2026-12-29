@@ -1254,7 +1254,12 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 step_resume,
                                 database_waits: Some(&mut database_waits),
                             }) {
-                                Ok(()) => continue,
+                                Ok(()) => {
+                                    if step_order.owns((route, corr)) {
+                                        dispatch_path_metrics.tool_waits_for_step(route, corr, true);
+                                    }
+                                    continue;
+                                }
                                 Err(decoded) => decoded,
                             }
                         } else {decoded};

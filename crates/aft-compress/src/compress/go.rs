@@ -244,7 +244,7 @@ fn compress_build(output: &str) -> String {
         .collect();
 
     if errors.is_empty() {
-        "go build: ok".to_string()
+        summarize_quiet_go_output(output, "go build: ok")
     } else {
         trim_trailing_lines(&errors.join("\n"))
     }
@@ -264,9 +264,21 @@ fn compress_vet(output: &str) -> String {
         .collect();
 
     if warnings.is_empty() {
-        "go vet: clean".to_string()
+        summarize_quiet_go_output(output, "go vet: clean")
     } else {
         trim_trailing_lines(&warnings.join("\n"))
+    }
+}
+
+fn summarize_quiet_go_output(output: &str, summary: &str) -> String {
+    if output
+        .lines()
+        .map(str::trim)
+        .all(|line| line.is_empty() || is_go_download_chatter(line))
+    {
+        summary.to_string()
+    } else {
+        GenericCompressor::compress_output(output)
     }
 }
 
@@ -284,7 +296,7 @@ fn compress_golangci(output: &str) -> String {
 
 #[derive(Debug, Deserialize)]
 struct GolangciJsonOutput {
-    #[serde(rename = "Issues", default)]
+    #[serde(rename = "Issues")]
     issues: Vec<GolangciIssue>,
 }
 
@@ -315,7 +327,7 @@ fn compress_golangci_json(output: &str) -> String {
     };
 
     if parsed.issues.is_empty() {
-        return "golangci-lint: clean".to_string();
+        return GenericCompressor::compress_output(output);
     }
 
     let mut by_linter: BTreeMap<String, Vec<GolangciIssue>> = BTreeMap::new();
@@ -369,7 +381,7 @@ fn compress_golangci_text(output: &str) -> String {
     }
 
     if kept.is_empty() {
-        "golangci-lint: clean".to_string()
+        GenericCompressor::compress_output(output)
     } else {
         trim_trailing_lines(&kept.join("\n"))
     }
@@ -632,6 +644,33 @@ src/bar.go:3:8: ineffectual assignment (ineffassign)
             "main.go:42:2: vet: Printf format %d has arg x of wrong type string"
         );
         assert_eq!(go_compress("go vet ./...", ""), "go vet: clean");
+    }
+
+    #[test]
+    fn go_vet_json_findings_are_not_reported_clean() {
+        let output = "# example.test/repro\n{\n\t\"example.test/repro\": {\n\t\t\"assign\": [{\"posn\": \"bug.go:2:28\", \"message\": \"self-assignment of x to x\"}]\n\t}\n}\n";
+        let compressed =
+            GoCompressor.compress_with_exit_code("go vet -json ./...", output, Some(0));
+        assert!(compressed.contains("self-assignment of x to x"));
+        assert!(!compressed.contains("go vet: clean"));
+    }
+
+    #[test]
+    fn go_build_keeps_unknown_output_even_on_exit_zero() {
+        let output =
+            "go: downloading example.test/lib v1.2.3\n/usr/bin/ld: duplicate symbol _start\n";
+        let compressed = GoCompressor.compress_with_exit_code("go build ./...", output, Some(0));
+        assert!(compressed.contains("duplicate symbol _start"));
+    }
+
+    #[test]
+    fn golangci_keeps_unrecognized_formats_instead_of_reporting_clean() {
+        for output in [
+            "bug.go:2: self-assignment of x to x (assign)",
+            r#"{"Issues":[],"Report":{"Warnings":["package skipped"]}}"#,
+        ] {
+            assert_eq!(golangci_compress("golangci-lint run", output), output);
+        }
     }
 
     #[test]

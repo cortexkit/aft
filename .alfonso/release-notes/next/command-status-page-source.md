@@ -1,0 +1,1 @@
+- Command status shows output from the same capture that supplied the page offsets, even if the capture is shortened while it is being read.

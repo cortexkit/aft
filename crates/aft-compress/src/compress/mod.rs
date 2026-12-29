@@ -3115,14 +3115,19 @@ test result: FAILED. 0 passed; 40 failed; 0 ignored; 0 measured; 0 filtered out
         );
         assert_eq!(out.text, script);
 
-        let clean = format!("step 1 done\n{tool}");
-        let out = compress_with_registry_exit_code(
-            "./scripts/check.sh",
-            &clean,
-            Some(0),
-            &empty_registry(),
-        );
-        assert_eq!(out.text, tool.trim_end());
+        // A few lines beside the summary stay, many are summarized.
+        for (steps, kept) in [(1, true), (40, false)] {
+            let steps: String = (0..steps).map(|n| format!("step {n} done\n")).collect();
+            let clean = format!("{steps}{tool}");
+            let out = compress_with_registry_exit_code(
+                "./scripts/check.sh",
+                &clean,
+                Some(0),
+                &empty_registry(),
+            );
+            let expected = if kept { clean.as_str() } else { tool };
+            assert_eq!(out.text.trim_end(), expected.trim_end());
+        }
     }
 
     #[test]
