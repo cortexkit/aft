@@ -154,12 +154,13 @@ impl ProxyConfig {
 pub use git::GitApproval;
 pub use local::{GitPeer, LocalDelivery};
 
-/// Errors contain no transport diagnostics, URLs, credentials or vault text.
+/// Errors contain no transport diagnostics, URLs, credentials or vault text:
+/// `Initialization` only names the step that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyError {
     UnsupportedPlatform,
     InvalidRules,
-    Initialization,
+    Initialization(&'static str),
     InvalidSession,
     Stopped,
 }
@@ -189,11 +190,11 @@ pub fn protect_secret_process() -> Result<(), ProxyError> {
             rlim_max: 0,
         };
         if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
-            return Err(ProxyError::Initialization);
+            return Err(ProxyError::Initialization("core dump limit"));
         }
         #[cfg(target_os = "linux")]
         if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-            return Err(ProxyError::Initialization);
+            return Err(ProxyError::Initialization("memory protection"));
         }
     }
     Ok(())
@@ -442,15 +443,15 @@ impl SecretProxy {
 
     pub fn start(config: ProxyConfig) -> Result<Self, ProxyError> {
         protect_secret_process()?;
-        let upstream =
-            aft_base::platform_tls::client_config().map_err(|_| ProxyError::Initialization)?;
+        let upstream = aft_base::platform_tls::client_config()
+            .map_err(|_| ProxyError::Initialization("TLS settings"))?;
         Self::start_with_tls(config, upstream)
     }
 
     pub fn start_local(config: ProxyConfig, local: LocalDelivery) -> Result<Self, ProxyError> {
         protect_secret_process()?;
-        let upstream =
-            aft_base::platform_tls::client_config().map_err(|_| ProxyError::Initialization)?;
+        let upstream = aft_base::platform_tls::client_config()
+            .map_err(|_| ProxyError::Initialization("TLS settings"))?;
         Self::start_mode(config, upstream, Some(local))
     }
 
@@ -483,8 +484,8 @@ impl SecretProxy {
             return Err(ProxyError::InvalidRules);
         }
         aft_base::platform_tls::install_default_provider();
-        let mut params =
-            CertificateParams::new(Vec::new()).map_err(|_| ProxyError::Initialization)?;
+        let mut params = CertificateParams::new(Vec::new())
+            .map_err(|_| ProxyError::Initialization("certificate"))?;
         params.distinguished_name = rcgen::DistinguishedName::new();
         params
             .distinguished_name
@@ -494,13 +495,15 @@ impl SecretProxy {
             rcgen::KeyUsagePurpose::KeyCertSign,
             rcgen::KeyUsagePurpose::DigitalSignature,
         ];
-        let ca_key = KeyPair::generate().map_err(|_| ProxyError::Initialization)?;
+        let ca_key =
+            KeyPair::generate().map_err(|_| ProxyError::Initialization("certificate key"))?;
         let ca = params
             .self_signed(&ca_key)
-            .map_err(|_| ProxyError::Initialization)?;
+            .map_err(|_| ProxyError::Initialization("certificate signature"))?;
         let ca_pem = ca.pem();
         let mut random = Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut random[..]).map_err(|_| ProxyError::Initialization)?;
+        getrandom::fill(&mut random[..])
+            .map_err(|_| ProxyError::Initialization("random numbers"))?;
         let token =
             Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&random[..]));
         let expected_auth = basic_credentials(&token)?;
@@ -550,13 +553,13 @@ impl SecretProxy {
             test_accept_gate: Mutex::default(),
         });
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|_| ProxyError::Initialization)?;
+            .map_err(|_| ProxyError::Initialization("local port"))?;
         listener
             .set_nonblocking(true)
-            .map_err(|_| ProxyError::Initialization)?;
+            .map_err(|_| ProxyError::Initialization("local port settings"))?;
         let address = listener
             .local_addr()
-            .map_err(|_| ProxyError::Initialization)?;
+            .map_err(|_| ProxyError::Initialization("local port address"))?;
         let mut runtime = tokio::runtime::Builder::new_multi_thread();
         #[cfg(any(test, feature = "test-support"))]
         runtime.on_thread_start(aft_base::logging::capture_follower());
@@ -564,7 +567,7 @@ impl SecretProxy {
             .worker_threads(2)
             .enable_all()
             .build()
-            .map_err(|_| ProxyError::Initialization)?;
+            .map_err(|_| ProxyError::Initialization("worker threads"))?;
         let (stop, receiver) = watch::channel(false);
         let shared = state.clone();
         let thread = std::thread::Builder::new()
@@ -580,7 +583,7 @@ impl SecretProxy {
                     }
                 }
             })
-            .map_err(|_| ProxyError::Initialization)?;
+            .map_err(|_| ProxyError::Initialization("proxy thread"))?;
         Ok(Self {
             address,
             ca_pem,
@@ -1019,12 +1022,13 @@ fn basic_credentials(token: &str) -> Result<Zeroizing<Vec<u8>>, ProxyError> {
     userinfo.extend_from_slice(token.as_bytes());
     userinfo.push(b':');
     userinfo.extend_from_slice(LOGIN_PASSWORD.as_bytes());
-    let encoded = base64::encoded_len(userinfo.len(), true).ok_or(ProxyError::Initialization)?;
+    let encoded = base64::encoded_len(userinfo.len(), true)
+        .ok_or(ProxyError::Initialization("login length"))?;
     let mut header = Zeroizing::new(vec![0u8; 6 + encoded]);
     header[..6].copy_from_slice(b"Basic ");
     base64::engine::general_purpose::STANDARD
         .encode_slice(&userinfo[..], &mut header[6..])
-        .map_err(|_| ProxyError::Initialization)?;
+        .map_err(|_| ProxyError::Initialization("login"))?;
     Ok(header)
 }
 
