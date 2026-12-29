@@ -154,21 +154,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (name, path) = tombstone(dir.path());
         fs::write(dir.path().join("another-entry"), "").unwrap();
-        let recover = |limit, expired| {
+        let recover = |limit| {
             recover_bounded(
                 dir.path(),
                 std::slice::from_ref(&name),
                 SystemTime::now(),
                 Duration::ZERO,
-                expired,
+                || false,
                 limit,
                 |_| true,
             )
             .unwrap()
         };
-        assert_eq!(recover(1, || false), 0);
+        assert_eq!(recover(1), 0);
         assert!(path.is_dir());
-        assert_eq!(recover(8, || false), 1);
+        assert_eq!(recover(8), 1);
         assert!(!path.exists());
     }
 
