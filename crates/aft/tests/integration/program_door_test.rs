@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use subc_protocol::scope::ScopeStatus;
+use subc_protocol::session::{ModuleControlRequestFromModule, ModuleControlResponseToModule};
 use subc_protocol::{Frame, FrameType};
 use tokio::net::TcpStream;
 
@@ -168,6 +170,12 @@ fn run_scope() -> Value {
     stamp
 }
 
+fn worker_scope() -> Value {
+    let mut stamp = scope("worker", "door-worker");
+    stamp["attributes"]["on_behalf_of_agent"] = json!("door-agent");
+    stamp
+}
+
 struct Module {
     process: Child,
     daemon: tokio::task::JoinHandle<()>,
@@ -283,10 +291,8 @@ impl Module {
                 scope("head", "door-head"),
             )
             .await;
-        let mut worker = scope("worker", "door-worker");
-        worker["attributes"]["on_behalf_of_agent"] = json!("door-agent");
         module
-            .bind(WORKER, "door-worker-session", "classic", worker)
+            .bind(WORKER, "door-worker-session", "classic", worker_scope())
             .await;
         module
             .bind(RUN, "door-run-session", "codemode", run_scope())
@@ -352,13 +358,27 @@ impl Module {
             let request =
                 wire::read_any_frame_timeout(&mut self.stream, "program door fixture").await;
             if request.header.ty == FrameType::Request && request.header.channel == 0 {
-                let body: Value = serde_json::from_slice(&request.body).unwrap();
-                let (ty, response) = if body["op"] == "scope.describe" {
-                    assert_eq!(body["scope_ref"], "door-run");
+                let (ty, response) = if let Ok(ModuleControlRequestFromModule::ScopeDescribe {
+                    scope_ref,
+                    ..
+                }) = serde_json::from_slice(&request.body)
+                {
+                    let stamp = match scope_ref.as_str() {
+                        "door-run" => run_scope(),
+                        "door-head" => scope("head", "door-head"),
+                        "door-worker" => worker_scope(),
+                        other => panic!("unexpected described scope: {other}"),
+                    };
                     (
                         FrameType::Response,
-                        json!({"op":"scope.describe", "status":"live", "scope_epoch":1,
-                        "daemon_incarnation":"program-door-fixture", "owner_synced":true, "owner_configured":true, "scope":run_scope()}),
+                        json!(ModuleControlResponseToModule::ScopeDescribe {
+                            status: ScopeStatus::Live,
+                            scope_epoch: Some(1),
+                            daemon_incarnation: "program-door-fixture".into(),
+                            owner_synced: true,
+                            owner_configured: true,
+                            scope: Some(serde_json::from_value(stamp).unwrap()),
+                        }),
                     )
                 } else {
                     (
