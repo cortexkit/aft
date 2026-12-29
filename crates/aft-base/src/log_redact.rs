@@ -187,7 +187,9 @@ const KEY_TOKEN_PREFIXES: &[&str] = &[
 // Prefix and body shapes from gitleaks v8.30.0 config/gitleaks.toml. Docker,
 // Supabase and NVIDIA document their formats in docker/portcullis (rules.go),
 // supabase/cli (auth/access-token.ts), and NVIDIA/NemoClaw
-// (credential-filter-boundary.cts), respectively. Mirror in the CLI sanitizer.
+// (credential-filter-boundary.cts), respectively. Some lengths differ from
+// gitleaks: real keys can be longer, and a short minimum would mask names such
+// as `sk_test_placeholder`. Mirror in the CLI sanitizer.
 const SERVICE_KEYS: &[(&str, &str)] = &[
     (
         "glpat-",
@@ -196,13 +198,14 @@ const SERVICE_KEYS: &[(&str, &str)] = &[
     ("glptt-", r"[a-f0-9]{40}"),
     ("gldt-", r"[A-Za-z0-9_-]{20}"),
     ("npm_", r"[A-Za-z0-9]{36}"),
-    ("hf_", r"[A-Za-z]{34}"),
-    ("sk_live_", r"[A-Za-z0-9]{10,99}"),
-    ("sk_test_", r"[A-Za-z0-9]{10,99}"),
-    ("rk_live_", r"[A-Za-z0-9]{10,99}"),
-    ("rk_test_", r"[A-Za-z0-9]{10,99}"),
+    ("hf_", r"[A-Za-z0-9]{34}"),
+    ("sk_live_", r"[A-Za-z0-9]{24,}"),
+    ("sk_test_", r"[A-Za-z0-9]{24,}"),
+    ("rk_live_", r"[A-Za-z0-9]{24,}"),
+    ("rk_test_", r"[A-Za-z0-9]{24,}"),
     ("AIza", r"[A-Za-z0-9_-]{35}"),
-    ("hvs.", r"[A-Za-z0-9_-]{90,120}"),
+    // A root token has 24 characters, other service tokens about 95.
+    ("hvs.", r"(?:[A-Za-z0-9_-]{90,300}|[A-Za-z0-9]{24})"),
     ("hvb.", r"[A-Za-z0-9_-]{138,300}"),
     ("dckr_pat_", r"[A-Za-z0-9]{27}"),
     ("dckr_oat_", r"[A-Za-z0-9]{27}"),
@@ -219,7 +222,7 @@ const SERVICE_KEYS: &[(&str, &str)] = &[
     ("lin_api_", r"[A-Za-z0-9]{40}"),
     ("ntn_", r"[0-9]{11}[A-Za-z0-9]{35}"),
     ("sbp_", r"(?:oauth_|v0_)?[a-f0-9]{40}"),
-    ("nvapi-", r"[A-Za-z0-9_-]{10,}"),
+    ("nvapi-", r"[A-Za-z0-9_-]{60,}"),
     (
         "AGE-SECRET-KEY-1",
         r"[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}",

@@ -62,6 +62,14 @@
       "expected": "Vault service rejected (<REDACTED_SECRET>)"
     },
     {
+      "input": "Vault root rejected (hvs\u002eAb3dAb3dAb3dAb3dAb3dAb3d)",
+      "expected": "Vault root rejected (<REDACTED_SECRET>)"
+    },
+    {
+      "input": "Hugging Face with digits rejected (hf\u005fAb3Ab3Ab3Ab3Ab3Ab3Ab3Ab3Ab3Ab3Ab3d)",
+      "expected": "Hugging Face with digits rejected (<REDACTED_SECRET>)"
+    },
+    {
       "input": "Vault batch rejected (hvb\u002eUV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4UV_ab4)",
       "expected": "Vault batch rejected (<REDACTED_SECRET>)"
     },
@@ -110,7 +118,7 @@
       "expected": "Supabase OAuth rejected (<REDACTED_SECRET>)"
     },
     {
-      "input": "NVIDIA rejected (nvapi\u002da_B-C3a_B-C3a_B-C3a_B-C3a_B-C3)",
+      "input": "NVIDIA rejected (nvapi\u002da_B-C3a_B-C3a_B-C3a_B-C3a_B-C3a_B-C3a_B-C3a_B-C3a_B-C3a_B-C3a_B-C3)",
       "expected": "NVIDIA rejected (<REDACTED_SECRET>)"
     },
     {
@@ -295,6 +303,7 @@
     "X=Ab3dEfGhIjKlMnO"
   ],
   "untouched": [
+    "sk_test\u005fplaceholder rk_test\u005fyourkeygoeshere nvapi\u002dclient-library-tests hvs\u002elookup_self hvs\u002erenew",
     "gsk\u005fconfig whsec\u005ffixture xai\u002dsomething-very-long-to-show-up-in-a-path-even-with-hyphens",
     "gsk\u005fAb2CAb2CAb2CAb2CAb2CAb2CAb2CAb2CAb2CAb2",
     "xai\u002dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3dAb3",

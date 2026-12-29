@@ -28,10 +28,10 @@ const SERVICE_KEY_PATTERNS = [
   "glptt-[a-f0-9]{40}",
   "gldt-[A-Za-z0-9_-]{20}",
   "npm_[A-Za-z0-9]{36}",
-  "hf_[A-Za-z]{34}",
-  "(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,99}",
+  "hf_[A-Za-z0-9]{34}",
+  "(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}",
   "AIza[A-Za-z0-9_-]{35}",
-  String.raw`hvs\.[A-Za-z0-9_-]{90,120}`,
+  String.raw`hvs\.(?:[A-Za-z0-9_-]{90,300}|[A-Za-z0-9]{24})`,
   String.raw`hvb\.[A-Za-z0-9_-]{138,300}`,
   "dckr_(?:pat|oat)_[A-Za-z0-9]{27}",
   // The services don't publish lengths for these keys. The cutoffs keep
@@ -46,7 +46,7 @@ const SERVICE_KEY_PATTERNS = [
   "lin_api_[A-Za-z0-9]{40}",
   "ntn_[0-9]{11}[A-Za-z0-9]{35}",
   "sbp_(?:oauth_|v0_)?[a-f0-9]{40}",
-  "nvapi-[A-Za-z0-9_-]{10,}",
+  "nvapi-[A-Za-z0-9_-]{60,}",
   "AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}",
 ];
 const SERVICE_KEY_PATTERN = new RegExp(
