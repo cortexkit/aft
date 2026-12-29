@@ -113,7 +113,7 @@ fn iterating_differential_harness_compares_every_available_row() {
             failures.push(
                 &row.id,
                 format!(
-                    "command={:?}; workdir={:?}; manifest={:?}; basis={}; normalizations={:?}; expectations={:?}; env={{PATH:{:?}, LC_ALL:C, LANG:C, HOME:<side-root>/home}}; {error}",
+                    "command={:?}; workdir={:?}; manifest={:?}; basis={}; normalizations={:?}; expectations={:?}; env={{PATH:{:?}, LC_ALL:C, LANG:C, HOME:<empty folder>}}; {error}",
                     row.command,
                     row.workdir,
                     row.manifest,
@@ -149,8 +149,11 @@ fn utility_available(row: &CorpusRow) -> bool {
 fn run_row(row: &CorpusRow) -> Result<(), String> {
     let oracle_root = tempfile::tempdir().map_err(|error| error.to_string())?;
     let aft_root = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let oracle_home = oracle_root.path().join("home");
-    let aft_home = aft_root.path().join("home");
+    // The home folder lies outside of the project. A search from above it would
+    // leave out the folders that macOS guards, which the oracle doesn't do.
+    let homes = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let oracle_home = homes.path().join("oracle");
+    let aft_home = homes.path().join("aft");
     fs::create_dir_all(&oracle_home).map_err(|error| error.to_string())?;
     fs::create_dir_all(&aft_home).map_err(|error| error.to_string())?;
     row.materialize(oracle_root.path())?;

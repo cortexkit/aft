@@ -337,9 +337,9 @@ mod tests {
         let (_dir, root) = test_support::test_root("grep-record-golden");
         std::fs::write(root.as_path().join("witness.txt"), "é needle needle\n").unwrap();
         let success = r#"{"content":[{"type":"text","text":"witness.txt\n1: é needle needle\n\nFound 1 match in 1 file [index: fallback; searched 1 file directly]"}],"isError":false,"structuredContent":{"id":"subc-41-7","success":true,"text":"witness.txt\n1: é needle needle\n\nFound 1 match in 1 file [index: fallback; searched 1 file directly]","complete":true,"no_files_matched_scope":false,"skipped_foreign_mounts":0,"matches":[{"line":1,"column":3,"line_text":"é needle needle","match_text":"needle","file":"<root>/witness.txt"}],"rendered_matches":1,"offset":0,"output_byte_capped":false,"lines_truncated":0,"next_offset":null,"total_matches":1,"display_matches":1,"counted_matches":0,"counted_files":[],"files_searched":1,"files_read_directly":1,"files_with_matches":1,"index_status":"Fallback","truncated":false,"search_ms":1.25,"index":{"trigram":{"status":"unavailable","reason":"runtime_not_observed"}},"fallback":"filesystem"}}"#;
-        let error = r#"{"content":[{"type":"text","text":"invalid regex: regex parse error:\n     [\n     ^\nerror: unclosed character class"}],"isError":true,"structuredContent":{"id":"subc-41-7","success":false,"code":"invalid_pattern","message":"invalid regex: regex parse error:\n     [\n     ^\nerror: unclosed character class","pattern":" [","text":"invalid regex: regex parse error:\n     [\n     ^\nerror: unclosed character class"}}"#;
+        let error = r#"{"content":[{"type":"text","text":"invalid regex: regex parse error:\n     \\q\n     ^^\nerror: unrecognized escape sequence"}],"isError":true,"structuredContent":{"id":"subc-41-7","success":false,"code":"invalid_pattern","message":"invalid regex: regex parse error:\n     \\q\n     ^^\nerror: unrecognized escape sequence","pattern":" \\q","text":"invalid regex: regex parse error:\n     \\q\n     ^^\nerror: unrecognized escape sequence"}}"#;
         for negotiated in [false, true] {
-            for pattern in ["needle", " ["] {
+            for pattern in ["needle", " \\q"] {
                 let call = call(
                     "grep-golden",
                     json!({"pattern": pattern, "path": "witness.txt"}),
@@ -366,7 +366,10 @@ mod tests {
                     assert_eq!(writes[0].0, DisplayKind::Record);
                     assert_eq!(writes[0].1["outcome"], "error");
                     assert!(writes[0].1.get("pattern").is_none());
-                    assert!(!writes[0].1.to_string().contains("unclosed character class"));
+                    assert!(!writes[0]
+                        .1
+                        .to_string()
+                        .contains("unrecognized escape sequence"));
                 }
             }
         }
