@@ -15,6 +15,7 @@ pub(super) fn attach_sandbox_metadata(metadata: &mut PersistedTask, spawn_plan: 
     #[cfg(unix)]
     {
         metadata.sandbox_confines_saved_keys = spawn_plan.confines_saved_keys();
+        metadata.sandbox_saved_key_raised = spawn_plan.saved_key_raised_sandbox();
     }
 }
 
