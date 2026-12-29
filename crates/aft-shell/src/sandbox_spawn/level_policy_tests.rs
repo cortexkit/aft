@@ -474,6 +474,8 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
     if cfg!(target_os = "linux") {
         floor.insert(checkout_kube.clone());
     }
+    // What approved programs left behind is closed like a login.
+    floor.insert(base.join("store/door-results"));
     let prefixes = BTreeSet::from([
         home.join(".cargo/credentials"),
         home_alias.join(".cargo/credentials"),
