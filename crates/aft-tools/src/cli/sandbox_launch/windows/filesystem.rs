@@ -113,7 +113,7 @@ fn move_absent_readonly_to_denied(filesystem: &mut Value) -> io::Result<()> {
 /// Spell each deny by its resolved path. Policy comparisons match spellings, not
 /// 8.3 aliases, so a deny spelled through a short name (`C:\Users\RUNNER~1\...`)
 /// would not be recognized as the parent of a long-spelled grant beneath it, and
-/// `mxc_policy::open_denied_cwd_ancestors` would leave the working directory's
+/// `mxc_policy::open_denied_ancestors` would leave the working directory's
 /// ancestor denied. Both spellings name the same object, which ProcessContainer
 /// denies either way. A symbolic link or junction keeps its own spelling: it is a
 /// separate object, and its deny stops a worker from replacing it.

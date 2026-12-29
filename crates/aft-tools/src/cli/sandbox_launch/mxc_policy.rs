@@ -192,10 +192,27 @@ pub(super) fn grant_call_capability(request: &mut Value, capability: Option<&str
 /// without opening ancestors of the separate task temp or exact-file grants.
 /// Entries created in an ancestor after launch get only the access its own
 /// permissions give.
+///
+/// The same applies to each explicit writable root. A worker's checkout keeps
+/// its Git store in the project's main folder, which is denied; Git looks at
+/// every folder on the way to the store and stops at a denied one.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(super) fn open_denied_cwd_ancestors(
+pub(super) fn open_denied_ancestors(
     filesystem: &mut Value,
     cwd: &Path,
+    writable_roots: &[PathBuf],
+) -> std::io::Result<()> {
+    open_denied_ancestors_of(filesystem, cwd, writable_roots)?;
+    for root in writable_roots {
+        open_denied_ancestors_of(filesystem, root, writable_roots)?;
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn open_denied_ancestors_of(
+    filesystem: &mut Value,
+    path: &Path,
     writable_roots: &[PathBuf],
 ) -> std::io::Result<()> {
     let list = |field: &str| -> std::io::Result<BTreeSet<PathBuf>> {
@@ -206,7 +223,7 @@ pub(super) fn open_denied_cwd_ancestors(
     let mut denied = list("deniedPaths")?;
     let Some(grant) = rw
         .iter()
-        .filter(|grant| under(cwd, grant))
+        .filter(|grant| under(path, grant))
         .max_by_key(|grant| grant.components().count())
     else {
         return Ok(());
