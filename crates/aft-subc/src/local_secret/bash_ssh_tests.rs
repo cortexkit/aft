@@ -237,7 +237,10 @@ fn local_ssh_client() {
     if let Some(known_hosts) = &adds_server {
         std::fs::copy(path.with_extension("line"), known_hosts).unwrap();
     }
-    let mut socket = UnixStream::connect(socket).unwrap();
+    let mut socket = UnixStream::connect(&socket).unwrap_or_else(|error| {
+        let folder = Path::new(&socket).parent().map(std::fs::read_dir);
+        panic!("{error}: {socket:?}, its folder: {folder:?}")
+    });
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();

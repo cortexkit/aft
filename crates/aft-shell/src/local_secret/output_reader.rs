@@ -286,6 +286,18 @@ fn update_masks(
         {
             return Ok(());
         }
+        // macOS reports that AFT has gone only once, as the error of this read, and
+        // never as a hangup. The reader goes on masking the output without AFT.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NotConnected
+            ) =>
+        {
+            return Ok(());
+        }
         Err(error) => return Err(error),
     };
     let update = (|| {

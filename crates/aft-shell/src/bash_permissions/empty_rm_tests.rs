@@ -135,7 +135,8 @@ fn empty_rm_refuses_the_whole_invocation_in_real_shells() {
     let top = "a top folder of this computer";
     let home_or_above = "the home folder or lies above it";
     let cases = [
-        ("D=; set -f; rm -rf $D/*", "/*", Some(top)),
+        // `set -f` means something else in zsh.
+        ("D=; set -o noglob; rm -rf $D/*", "/*", Some(top)),
         ("D=; rm -rf $D/*", "", None),
         ("D=; rm -rf first-safe-name ${D}/ /etc", "/", Some(top)),
         (
