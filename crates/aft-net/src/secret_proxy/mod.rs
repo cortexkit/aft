@@ -71,6 +71,7 @@ mod ports;
 mod request;
 mod request_headers;
 mod response;
+mod shared_socket;
 pub(crate) mod unfilled;
 mod upstream;
 mod websocket;
@@ -775,7 +776,7 @@ async fn serve(
                             log_refusal(&state, Reason::ConnectCaller, "", "");
                             return;
                         }
-                        (socket, None)
+                        (shared_socket::SharedSocket::new(socket), None)
                     };
                     let refused_upload = Arc::new(AtomicBool::new(false));
                     let socket = limits::IdleIo::new(socket, state.idle_timeout())
