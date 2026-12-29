@@ -242,7 +242,7 @@ fn bash_background_ticket_budget_withholds_previews_and_keeps_pointers() {
         Some(blake3::hash(TICKET.as_bytes()).to_hex().to_string());
     let (matched, context) = registry.render_watch_preview(&id, output.as_bytes(), 0..output.len());
     assert_eq!(matched, SECRET_PLACEHOLDER);
-    assert!(context.starts_with(completion_preview::TRUNCATED_PREVIEW_WITHHELD));
+    assert!(context.starts_with("Part of the output is left out here, because it could show part of a password or key. Read it again when the command has written more or has ended."));
     let completion = registry.completion_snapshot_for_task(&task).unwrap();
     assert!(completion.output_truncated);
     // A completion notice no longer carries a whole over-budget ordinary line:
