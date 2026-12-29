@@ -86,6 +86,18 @@ pub(super) fn terminal_metadata_from_marker(
     marker: ExitMarker,
     reason: Option<String>,
 ) -> PersistedTask {
+    // On replay there is no in-memory override. The saved Killing row says
+    // that the timeout was already decided before the helpers closed.
+    if metadata.has_committed_approval_timeout() {
+        let reason = reason.or_else(|| metadata.status_reason.clone());
+        let status = BgTaskStatus::TimedOut;
+        metadata.mark_terminal(
+            status.clone(),
+            terminal_exit_code_for_status(&status),
+            reason,
+        );
+        return metadata;
+    }
     match marker {
         ExitMarker::Code(code) => {
             #[cfg(unix)]
@@ -270,6 +282,8 @@ impl BgTaskRegistry {
         }
         let child_exit_observed = state.child_exit_observed;
         let memory_reason = pending_resource_stop_reason(state);
+        let approval_timeout = state.metadata.has_committed_approval_timeout();
+        let timeout_reason = state.metadata.status_reason.clone();
         let output_incomplete = state.metadata.output_incomplete;
         let output_withheld = state.metadata.output_withheld;
         let updated = self.update_task_metadata_locked(task, &state.metadata, db, |metadata| {
@@ -277,6 +291,12 @@ impl BgTaskRegistry {
             metadata.output_withheld |= output_withheld;
             if let Some(reason) = &memory_reason {
                 metadata.mark_terminal(BgTaskStatus::Failed, Some(137), Some(reason.clone()));
+                super::super::persistence::persist_terminal_exit(&task.paths, metadata);
+                return;
+            }
+            if approval_timeout {
+                metadata.timeout_waiting_on_local_approval = true;
+                metadata.mark_terminal(BgTaskStatus::TimedOut, Some(124), timeout_reason);
                 super::super::persistence::persist_terminal_exit(&task.paths, metadata);
                 return;
             }
@@ -481,10 +501,13 @@ impl BgTaskRegistry {
             let memory_reason = pending_resource_stop_reason(&state);
             let pending_override = state.pending_terminal_override.take();
             let is_pty = state.metadata.mode == BgMode::Pty;
+            let approval_timeout = state.metadata.has_committed_approval_timeout();
             let committed_piped_override = if is_pty {
                 None
             } else {
-                pending_override.clone()
+                pending_override
+                    .clone()
+                    .or_else(|| approval_timeout.then_some(BgTaskStatus::TimedOut))
             };
             // Before a piped kill commits, numeric markers remain natural exits.
             // A known resource-limit breach or committed signal outcome takes precedence
@@ -524,6 +547,7 @@ impl BgTaskRegistry {
                     metadata
                 } else if let Some(target_status) = committed_piped_override.clone() {
                     let mut metadata = metadata.clone();
+                    metadata.timeout_waiting_on_local_approval |= approval_timeout;
                     let exit_code = terminal_exit_code_for_status(&target_status);
                     metadata.mark_terminal(target_status, exit_code, reason.clone());
                     metadata

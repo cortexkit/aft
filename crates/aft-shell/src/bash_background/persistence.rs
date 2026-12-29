@@ -651,7 +651,7 @@ pub struct PersistedTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_temp_delete_at: Option<u64>,
     pub status_reason: Option<String>,
-    /// A local-secret card was still open when the command's timeout fired.
+    /// The timeout was committed before closing a helper with an open card.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) timeout_waiting_on_local_approval: bool,
     /// Captured stderr showed an SSH disconnect after a local sign-in question.
@@ -967,6 +967,10 @@ impl PersistedTask {
         self.pgid = Some(pgid);
         self.record_child_identity(child_pid);
         crate::gh_shim_ticket::seal_spawn(self);
+    }
+
+    pub(crate) fn has_committed_approval_timeout(&self) -> bool {
+        self.status == BgTaskStatus::Killing && self.timeout_waiting_on_local_approval
     }
 
     pub fn mark_terminal(

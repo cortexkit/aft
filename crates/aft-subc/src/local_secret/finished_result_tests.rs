@@ -49,6 +49,26 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// A foreground launch returns a pending response until the command ends.
+pub(crate) fn foreground_reply(
+    ctx: &AppContext,
+    request: &crate::protocol::RawRequest,
+    launch: crate::protocol::Response,
+) -> crate::protocol::Response {
+    use crate::response_finalize::DispatchOutcome;
+    match crate::commands::bash_orchestrate::build_bash_outcome(request, ctx, launch) {
+        DispatchOutcome::Immediate(reply) => reply,
+        DispatchOutcome::Deferred(mut pending) => {
+            let mut reply = None;
+            wait_for("foreground result", || {
+                reply = (pending.poll)(ctx);
+                reply.is_some()
+            });
+            reply.unwrap()
+        }
+    }
+}
+
 fn bash_status(ctx: &AppContext, task: &str) -> Value {
     let request = serde_json::from_value(json!({
         "id": "approval-status", "command": "bash_status", "session_id": SESSION,
@@ -147,6 +167,102 @@ fn finished_ssh_command_says_that_its_card_was_withdrawn() {
 }
 
 const TIMEOUT_WAIT_NOTE: &str = "It was still waiting for the person's answer to the card.";
+
+fn assert_card_timeout(data: &Value, surface: &str, program_output: &str) {
+    assert_eq!(data["status"], "timed_out", "{data}");
+    assert_eq!(data["exit_code"], 124, "{data}");
+    let output = data[surface].as_str().unwrap();
+    assert!(output.contains(program_output), "{output}");
+    assert_eq!(output.matches(TIMEOUT_WAIT_NOTE).count(), 1, "{output}");
+}
+
+#[test]
+fn open_card_timeout_wins_when_ssh_exits_without_a_signal() {
+    use aft_engine::test_bridge::bash_remote::bash_background::registry::install_kill_signal_gate_for_test;
+    use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
+
+    let wiring = Wiring::new();
+    let root = wiring.root.path();
+    std::fs::write(wiring.known_hosts(), wiring.known_hosts_line()).unwrap();
+    cards_that_end(&wiring.cards, ("state", "pending"));
+    wiring.admitted(None, || {
+        let (request, result) = wiring.login_request("fast-ssh", "", 30_000, true, false);
+        std::fs::write(result.with_extension("exit-on-refusal"), []).unwrap();
+        let reply = crate::commands::bash::handle(&request, &wiring.ctx);
+        assert!(reply.success, "{reply:?}");
+        let task = reply.data["task_id"].as_str().unwrap();
+        let (reached, release) = install_kill_signal_gate_for_test(task);
+        wait_for("SSH card", || !wiring.cards.0.lock().unwrap().is_empty());
+        wiring
+            .ctx
+            .bash_background()
+            .set_hard_kill_limit_ms_for_test(task, SESSION, 1_000);
+        reached.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The helper has closed but no signal can be sent until the gate is
+        // released. The status reader must honor the deadline and drain stderr.
+        await_terminal(&wiring.ctx, root, task);
+        let status = bash_status(&wiring.ctx, task);
+        release.send(()).unwrap();
+        assert_card_timeout(&status, "output_preview", "Permission denied (publickey).");
+    });
+}
+
+#[test]
+fn open_card_timeout_is_reported_by_foreground_ssh_and_git_over_ssh() {
+    let wiring = Wiring::new();
+    std::fs::write(wiring.known_hosts(), wiring.known_hosts_line()).unwrap();
+    cards_that_end(&wiring.cards, ("state", "pending"));
+    for (name, via_git, background) in [
+        ("ssh", false, false),
+        ("git", true, false),
+        ("git-bg", true, true),
+    ] {
+        wiring.admitted(None, || {
+            let (request, result) = wiring.login_request(name, "", 6_000, background, via_git);
+            std::fs::write(result.with_extension("exit-on-refusal"), []).unwrap();
+            let reply = crate::commands::bash::handle(&request, &wiring.ctx);
+            let reply = if background {
+                reply
+            } else {
+                foreground_reply(&wiring.ctx, &request, reply)
+            };
+            assert!(reply.success, "{reply:?}");
+            let task = reply.data["task_id"].as_str().unwrap();
+            if background {
+                await_terminal(&wiring.ctx, wiring.root.path(), task);
+                assert_card_timeout(
+                    &bash_status(&wiring.ctx, task),
+                    "output_preview",
+                    "starting-login",
+                );
+            } else {
+                assert_card_timeout(&reply.data, "output", "starting-login");
+            }
+        });
+    }
+    assert_eq!(wiring.cards.0.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn git_over_ssh_says_that_its_card_timed_out_before_the_command_deadline() {
+    let wiring = Wiring::new();
+    std::fs::write(wiring.known_hosts(), wiring.known_hosts_line()).unwrap();
+    cards_that_end(&wiring.cards, TIMED_OUT);
+    wiring.admitted(None, || {
+        let (request, result) = wiring.login_request("git-expired", "", 30_000, false, true);
+        std::fs::write(result.with_extension("exit-on-refusal"), []).unwrap();
+        let reply = crate::commands::bash::handle(&request, &wiring.ctx);
+        let reply = foreground_reply(&wiring.ctx, &request, reply);
+        assert!(reply.success, "{reply:?}");
+        assert_eq!(reply.data["status"], "failed", "{reply:?}");
+        assert_eq!(reply.data["exit_code"], 128, "{reply:?}");
+        let output = reply.data["output"].as_str().unwrap();
+        assert!(
+            output.contains("No answer to the ssh request within 10 minutes; nothing was sent."),
+            "{output}"
+        );
+    });
+}
 
 #[test]
 fn ssh_disconnect_is_reported_once_on_each_terminal_result_without_editing_stderr() {
@@ -335,6 +451,18 @@ impl GitCalls {
         helper: std::sync::Arc<dyn aft_engine::local_secret::approval::CredentialHelper>,
         rest: &str,
     ) -> String {
+        let response = self.run((consent, lost), helper, rest, 30_000, true);
+        response.data["task_id"].as_str().unwrap().to_owned()
+    }
+
+    fn run(
+        &self,
+        (consent, lost): aft_engine::local_secret::approval::ConsentRoute,
+        helper: std::sync::Arc<dyn aft_engine::local_secret::approval::CredentialHelper>,
+        rest: &str,
+        timeout: u64,
+        background: bool,
+    ) -> crate::protocol::Response {
         use crate::bash_background::secrets::test_sources::{with_sources, TestHttps, TestSources};
         let sources = TestSources {
             consent,
@@ -348,37 +476,51 @@ impl GitCalls {
             }),
         };
         let command = format!(
-            "git ls-remote https://localhost:{}/org/repo.git{rest}",
+            "echo starting-login; git ls-remote https://localhost:{}/org/repo.git{rest}",
             self.server.address.port()
         );
-        let request = super::bash_ssh_tests::spawn_test_request("git-result", &command, true);
+        let mut request =
+            super::bash_ssh_tests::spawn_test_request("git-result", &command, background);
+        request.params["params"]["timeout"] = json!(timeout);
+        if !background {
+            request.params["params"]["wait"] = json!(true);
+        }
         let response = with_sources(sources, || {
             aft_tools::commands::bash::handle(&request, &self.ctx)
         });
+        let response = if background {
+            response
+        } else {
+            foreground_reply(&self.ctx, &request, response)
+        };
         assert!(response.success, "{:?}", response.data);
-        response.data["task_id"].as_str().unwrap().to_owned()
+        response
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct NoLogin;
+
+#[cfg(target_os = "linux")]
+impl aft_engine::local_secret::approval::CredentialHelper for NoLogin {
+    fn configured(&self) -> bool {
+        true
+    }
+    fn fill<'a>(
+        &'a self,
+        _: &'a super::statement::ProxyTarget,
+        _: &'a str,
+    ) -> aft_engine::local_secret::approval::ApprovalFuture<
+        'a,
+        Option<aft_engine::local_secret::approval::Credential>,
+    > {
+        panic!("a refused approval must not reach the credential helper")
     }
 }
 
 #[cfg(target_os = "linux")]
 fn finished_git_command(ending: Ending) {
-    use aft_engine::local_secret::approval;
     use std::sync::Arc;
-
-    struct NoLogin;
-    impl approval::CredentialHelper for NoLogin {
-        fn configured(&self) -> bool {
-            true
-        }
-        fn fill<'a>(
-            &'a self,
-            _: &'a super::statement::ProxyTarget,
-            _: &'a str,
-        ) -> approval::ApprovalFuture<'a, Option<approval::Credential>> {
-            panic!("a refused approval must not reach the credential helper")
-        }
-    }
-
     let git = GitCalls::new();
     let cards = Arc::new(Cards::default());
     cards_that_end(&cards, ending);
@@ -394,6 +536,39 @@ fn finished_git_command(ending: Ending) {
         );
     });
     assert_eq!(cards.0.lock().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_card_timeout_is_reported_by_foreground_and_background_git_https() {
+    use std::sync::Arc;
+    let git = GitCalls::new();
+    let cards = Arc::new(Cards::default());
+    cards_that_end(&cards, ("state", "pending"));
+    for background in [false, true] {
+        let (_connected, lost) = tokio::sync::watch::channel(false);
+        git.admitted(|| {
+            let reply = git.run(
+                (cards.clone(), lost),
+                Arc::new(NoLogin),
+                "",
+                6_000,
+                background,
+            );
+            let task = reply.data["task_id"].as_str().unwrap();
+            if background {
+                await_terminal(&git.ctx, git.root.path(), task);
+                assert_card_timeout(
+                    &bash_status(&git.ctx, task),
+                    "output_preview",
+                    "starting-login",
+                );
+            } else {
+                assert_card_timeout(&reply.data, "output", "starting-login");
+            }
+        });
+    }
+    assert_eq!(cards.0.lock().unwrap().len(), 2);
 }
 
 #[cfg(target_os = "linux")]

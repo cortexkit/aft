@@ -1349,6 +1349,30 @@ fn bash_background_replay_prefers_exit_marker_written_during_process_probe() {
     }
 }
 
+#[test]
+fn open_card_timeout_survives_replay_with_a_numeric_exit_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = task_paths(dir.path(), "session", &random_slug()).unwrap();
+    fs::create_dir_all(&paths.io_dir).unwrap();
+    let mut metadata = PersistedTask::starting(
+        paths.task_id.clone(), "session".into(), "ssh example.com".into(),
+        dir.path().into(), None, None, true, false,
+    );
+    metadata.status = BgTaskStatus::Killing;
+    metadata.timeout_waiting_on_local_approval = true;
+    let reason = "killed by the `timeout` of 6s you passed (exit 124)";
+    metadata.status_reason = Some(reason.into());
+    write_task(&paths.json, &metadata).unwrap();
+    fs::write(&paths.exit, "255").unwrap();
+    let restarted = BgTaskRegistry::default();
+    restarted.rehydrate_resolved_task_with_process_probe(metadata, paths.clone(), "session", |_| false).unwrap();
+    let persisted = read_task(&paths.json).unwrap();
+    assert_eq!(persisted.status, BgTaskStatus::TimedOut);
+    assert_eq!(persisted.exit_code, Some(124));
+    assert_eq!(persisted.status_reason.as_deref(), Some(reason));
+    assert!(persisted.timeout_waiting_on_local_approval);
+}
+
 /// A task persisted in `killing` with an empty exit file (the on-disk
 /// shape a failed kill left behind) is finished by the next restore.
 #[cfg(unix)]
