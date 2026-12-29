@@ -4,7 +4,7 @@ fn stamp(kind: &str, owner: &str, agent: Option<&str>, authorized: bool) -> Scop
     serde_json::from_value(json!({
         "kind": kind, "ref": "personal-trial", "scope_epoch": 1,
         "owner_authorized": authorized, "owner": {"kind":"reserved", "module_id":owner},
-        "attributes": {"agent_id": agent},
+        "attributes": {"agent_id": agent, "personal": true},
     }))
     .unwrap()
 }
@@ -14,39 +14,23 @@ fn personal_trial_requires_every_authenticated_bind_fact() {
     let capability = [CAPABILITY.to_owned()];
     let caps = Some(capability.as_slice());
     let own = stamp("head", "thalamus-harness", None, true);
-    assert_eq!(
-        for_bind(Some(&own), "opencode", caps),
-        cfg!(feature = "personal-trial")
-    );
-    for (scope, harness, caps) in [
+    assert!(for_bind(Some(&own), caps));
+    let mut managed = own.clone();
+    managed.attributes.personal = None;
+    assert!(marked(Some(&own)) && !marked(Some(&managed)) && !marked(None));
+    for (scope, caps) in [
+        (Some(managed), caps),
         (
             Some(stamp("head", "thalamus-harness", Some("agent-1"), true)),
-            "opencode",
             caps,
         ),
-        (
-            Some(stamp("worker", "thalamus-harness", None, true)),
-            "opencode",
-            caps,
-        ),
-        (
-            Some(stamp("head", "prefrontal-core", None, true)),
-            "opencode",
-            caps,
-        ),
-        (
-            Some(stamp("head", "thalamus-harness", None, false)),
-            "opencode",
-            caps,
-        ),
-        (Some(own.clone()), "opencode", None),
-        (Some(own), "pi", caps),
-        (None, "opencode", caps),
+        (Some(stamp("worker", "thalamus-harness", None, true)), caps),
+        (Some(stamp("head", "prefrontal-core", None, true)), caps),
+        (Some(stamp("head", "thalamus-harness", None, false)), caps),
+        (Some(own), None),
+        (None, caps),
     ] {
-        assert!(
-            !for_bind(scope.as_ref(), harness, caps),
-            "{scope:?} {harness:?} {caps:?}"
-        );
+        assert!(!for_bind(scope.as_ref(), caps), "{scope:?} {caps:?}");
     }
 }
 

@@ -7234,8 +7234,6 @@ dependencies = [
 [[package]]
 name = "subc-protocol"
 version = "0.40.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1504bb64dd8a7db1dfd7582c63bd33e736c8ed179bca28307423e43c658daaf"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",

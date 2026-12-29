@@ -33,6 +33,7 @@ async fn bind_at(
             serde_json::from_value(json!({
                 "kind":"head", "ref":"personal-test", "scope_epoch":1,
                 "owner": host, "owner_authorized":true, "project_id":"ignored-personal-project",
+                "attributes": {"personal": true},
             }))
             .unwrap(),
         ),

@@ -1098,6 +1098,10 @@ fn render_catalog(
         }
     }
     if options.personal {
+        // The app keeps its own tool wherever AFT can't ask its person yet.
+        answer
+            .tools
+            .retain(|tool| super::personal_permissions::tool(&tool.name).is_some());
         for tool in &mut answer.tools {
             if let Some(basic) = stands_in_for(&tool.name) {
                 tool.capabilities
@@ -5051,11 +5055,15 @@ mod tests {
         }
         let named: Vec<_> = named.iter().map(String::as_str).collect();
         assert!(named.contains(&"bash=shell/v1"), "{named:?}");
-        for basic in ["read", "grep", "glob"] {
+        for basic in ["read", "write", "edit"] {
             let pair = format!("{basic}={basic}/v1");
             assert!(named.contains(&pair.as_str()), "{named:?}");
         }
-        assert_eq!(personal["tools"], managed["tools"]);
+        assert_eq!(named.len(), 4, "{named:?}");
+        let managed = managed["tools"].as_array().unwrap();
+        for tool in personal["tools"].as_array().unwrap() {
+            assert!(managed.contains(tool), "{tool}");
+        }
     }
 
     #[test]

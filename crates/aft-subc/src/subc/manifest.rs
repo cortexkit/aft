@@ -364,6 +364,18 @@ pub(super) fn filter_manifest_tools(
 
 pub(crate) use crate::host_tool_names::{tool_call_is_mutating, tool_execution_mode};
 
+/// The trial build says that it knows a person's own chats, because the service
+/// opens such a chat only to a module that does.
+fn with_trial_capabilities(provides: Vec<String>) -> Vec<String> {
+    #[cfg(feature = "personal-trial")]
+    let provides = [
+        provides,
+        vec![subc_protocol::scope::SCOPE_PERSONAL_CAPABILITY.to_string()],
+    ]
+    .concat();
+    provides
+}
+
 /// Builds the manifest for a host where PowerShell is or is not runnable.
 ///
 /// The `powershell` tool is advertised only when `pwsh` resolves, checked when
@@ -452,7 +464,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         .trust_tier(Some(TrustTier::FirstParty))
         .ready(false)
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
-            provides: vec![
+            provides: with_trial_capabilities(vec![
                 cortexkit_role_tool_provider::CALL_KEEPALIVE_CAPABILITY.to_owned(),
                 cortexkit_role_tool_provider::PROVIDES.to_string(),
                 cortexkit_role_tool_provider::CALL_MODES_CAPABILITY.to_string(),
@@ -484,7 +496,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
             ]
             .into_iter()
             .chain(super::rich_ui::notices::WRITER_CAPABILITY.map(str::to_owned))
-            .collect(),
+            .collect()),
             requires: Vec::new(),
             must_never_reach: Vec::new(),
         }))

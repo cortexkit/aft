@@ -774,11 +774,14 @@ pub(super) async fn handle_control_request(
             };
 
             let personal_permissions = tool_provider
-                && personal_permissions::for_bind(
-                    scope.as_ref(),
-                    &identity.harness,
-                    consumer_capabilities.as_deref(),
+                && personal_permissions::for_bind(scope.as_ref(), consumer_capabilities.as_deref());
+            if personal_permissions::marked(scope.as_ref()) && !personal_permissions {
+                let refusal = cortexkit_role_tool_provider::errors::invalid_request(
+                    "consumer_capabilities",
+                    "a person's own chat needs a head scope and a caller that can ask the person",
                 );
+                return send_route_bind_error_body(tx, frame, &refusal, metrics).await;
+            }
             if personal_permissions {
                 if let Some(stamp) = &mut scope {
                     stamp.project_id = None;

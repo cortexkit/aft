@@ -260,21 +260,21 @@ pub(super) fn bash_questions(plan: &bash::BashElicitationPlan) -> VecDeque<Quest
     result
 }
 
-/// A bind declaration alone is not proof that this is a person's own session.
-pub(super) fn for_bind(
-    scope: Option<&ScopeStamp>,
-    harness: &str,
-    capabilities: Option<&[String]>,
-) -> bool {
-    scope.is_some_and(|stamp| {
+/// The daemon's word that the scope belongs to a chat in a person's own app.
+pub(super) fn marked(scope: Option<&ScopeStamp>) -> bool {
+    scope.is_some_and(|stamp| stamp.attributes.personal == Some(true))
+}
+
+/// Whether AFT asks the person in their own app for this bind. The app has to
+/// say that it can ask; without that the bind is refused, never treated as a
+/// managed chat.
+pub(super) fn for_bind(scope: Option<&ScopeStamp>, capabilities: Option<&[String]>) -> bool {
+    marked(scope)
+        && scope.is_some_and(|stamp| {
         stamp.kind == ScopeKind::Head
             && stamp.owner_authorized
             && matches!(&stamp.owner, Principal::Reserved { module_id } if module_id == "thalamus-harness")
             && stamp.attributes.agent_id.is_none()
             && capabilities.is_some_and(|caps| caps.iter().any(|cap| cap == CAPABILITY))
-            // Until the daemon can attest that the scope belongs to a person's
-            // own session, recognize this harness only on an opted-in build.
-            && cfg!(feature = "personal-trial")
-            && harness == "opencode"
     })
 }
