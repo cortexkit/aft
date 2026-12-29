@@ -92,6 +92,8 @@ pub struct Listener {
     /// endpoint. Kept until the command has started.
     #[cfg(target_os = "linux")]
     launchers_end: Mutex<Option<std::os::fd::OwnedFd>>,
+    #[cfg(target_os = "linux")]
+    announced_inbox: tokio::sync::mpsc::Sender<announced::Announced>,
     #[cfg(windows)]
     capability: Option<Arc<CallCapability>>,
 }
@@ -187,11 +189,15 @@ impl Listener {
             }
             (endpoint, directory, server)
         };
+        #[cfg(target_os = "linux")]
+        let (announced_inbox, routed) = tokio::sync::mpsc::channel(32);
         #[cfg(unix)]
         let server = Doors {
             server,
             #[cfg(target_os = "linux")]
             announced: None,
+            #[cfg(target_os = "linux")]
+            routed,
         };
         // Of these helpers only the agent for ssh is asked from inside the sandbox.
         #[cfg(target_os = "linux")]
@@ -274,6 +280,8 @@ impl Listener {
             endpoint,
             #[cfg(target_os = "linux")]
             launchers_end: Mutex::new(launchers_end),
+            #[cfg(target_os = "linux")]
+            announced_inbox,
             #[cfg(windows)]
             capability,
         })
@@ -287,6 +295,22 @@ impl Listener {
 
     pub fn endpoint(&self) -> &Path {
         &self.endpoint
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn announced_inbox(&self) -> tokio::sync::mpsc::Sender<announced::Announced> {
+        self.announced_inbox.clone()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn announced_channel_for_test(listeners: &[&Self]) -> io::Result<std::os::fd::OwnedFd> {
+        announced::route(
+            listeners
+                .iter()
+                .map(|listener| listener.announced_inbox())
+                .collect(),
+        )
     }
 
     /// A copy of the channel's end for the sandbox launcher of this call, before the
@@ -555,6 +579,8 @@ struct Doors {
     /// Connections that the sandbox launcher passes on instead of making them.
     #[cfg(target_os = "linux")]
     announced: Option<announced::Channel>,
+    #[cfg(target_os = "linux")]
+    routed: tokio::sync::mpsc::Receiver<announced::Announced>,
 }
 
 /// A connection whose other end isn't verified yet.
@@ -574,14 +600,23 @@ impl Doors {
     /// waiting for this.
     async fn next(&mut self, #[allow(unused)] program: Program) -> Option<Arrival> {
         #[cfg(target_os = "linux")]
-        if let Some(announced) = &mut self.announced {
+        {
             return tokio::select! {
                 accepted = self.server.accept() => accepted.ok().map(|(stream, _)| Arrival::Direct(stream)),
-                announced = announced.next(program) => Some(announced.map_or_else(Arrival::Refused, Arrival::Announced)),
+                Some(routed) = self.routed.recv() => Some(Arrival::Announced(routed)),
+                announced = async {
+                    match &mut self.announced {
+                        Some(channel) => channel.next(program).await,
+                        None => std::future::pending().await,
+                    }
+                } => Some(announced.map_or_else(Arrival::Refused, Arrival::Announced)),
             };
         }
-        let accepted = self.server.accept().await;
-        accepted.ok().map(|(stream, _)| Arrival::Direct(stream))
+        #[cfg(not(target_os = "linux"))]
+        {
+            let accepted = self.server.accept().await;
+            accepted.ok().map(|(stream, _)| Arrival::Direct(stream))
+        }
     }
 }
 

@@ -140,6 +140,9 @@ pub struct SandboxProfile {
     /// Per-call resources created by AFT, never taken from the shell environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_secret: Option<LocalSecretProfile>,
+    /// The per-call program door, independent of Sign-in cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_door: Option<ProgramDoorProfile>,
     pub v: u32,
     #[serde(default)]
     pub mode: crate::config::SandboxMode,
@@ -325,33 +328,42 @@ pub struct LocalSecretProxy {
     pub ca_bundle: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramDoorProfile {
+    pub socket: PathBuf,
+    /// On direct Landlock launches this one channel carries both the SSH helper
+    /// and the door. It is filled in only on the launcher's copy of the profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announced_channel: Option<i32>,
+}
+
+fn validate_helper_socket(path: &Path, field: &str) -> Result<(), SandboxProfileError> {
+    validate_absolute(path, field)?;
+    validate_normalized(path, field)?;
+    let canonical = canonicalize_required_paths(vec![path.to_owned()], field)?.remove(0);
+    if canonical != path {
+        return Err(SandboxProfileError::new(
+            "helper socket changed canonical path",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if !std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+            return Err(SandboxProfileError::new(
+                "helper endpoint is not a Unix socket",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl LocalSecretProfile {
     fn canonicalize(self) -> Result<Self, SandboxProfileError> {
-        let helper_socket = self
-            .helper_socket
-            .map(|path| {
-                validate_absolute(&path, "local_secret.helper_socket")?;
-                validate_normalized(&path, "local_secret.helper_socket")?;
-                let canonical =
-                    canonicalize_required_paths(vec![path.clone()], "local_secret.helper_socket")?
-                        .remove(0);
-                if canonical != path {
-                    return Err(SandboxProfileError::new(
-                        "helper socket changed canonical path",
-                    ));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::FileTypeExt;
-                    if !std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
-                        return Err(SandboxProfileError::new(
-                            "helper endpoint is not a Unix socket",
-                        ));
-                    }
-                }
-                Ok(path)
-            })
-            .transpose()?;
+        if let Some(path) = &self.helper_socket {
+            validate_helper_socket(path, "local_secret.helper_socket")?;
+        }
         let proxy = self
             .proxy
             .map(|proxy| {
@@ -390,7 +402,7 @@ impl LocalSecretProfile {
             ));
         }
         Ok(Self {
-            helper_socket,
+            helper_socket: self.helper_socket,
             agent_channel: self.agent_channel,
             proxy,
             read_only_files: self.read_only_files,
@@ -543,6 +555,7 @@ impl SandboxProfile {
         Ok(Self {
             secret_proxy: false,
             local_secret: None,
+            program_door: None,
             v: SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
             worker_jail: false,
@@ -578,6 +591,22 @@ impl SandboxProfile {
         })
     }
 
+    /// Socket order on the launcher's announcement channel: SSH first if it
+    /// exists, then the program door. With only one socket its index is zero.
+    pub fn helper_sockets(&self) -> impl Iterator<Item = &Path> {
+        self.local_secret
+            .iter()
+            .filter_map(|local| local.helper_socket.as_deref())
+            .chain(self.program_door.iter().map(|door| door.socket.as_path()))
+    }
+
+    pub fn announced_socket_channel(&self) -> Option<i32> {
+        match &self.program_door {
+            Some(door) => door.announced_channel,
+            None => self.local_secret.as_ref()?.agent_channel,
+        }
+    }
+
     /// Revalidate an inherited profile and canonicalize it in the launcher.
     ///
     /// Missing deny targets remain enforceable by resolving their nearest
@@ -590,6 +619,16 @@ impl SandboxProfile {
                 "unsupported sandbox profile version {}; expected {SANDBOX_PROFILE_VERSION}",
                 self.v
             )));
+        }
+        if let Some(door) = &self.program_door {
+            validate_helper_socket(&door.socket, "program_door.socket")?;
+            if self.local_secret.as_ref().is_some_and(|local| {
+                local.agent_channel.is_some() || local.helper_socket.as_ref() == Some(&door.socket)
+            }) {
+                return Err(SandboxProfileError::new(
+                    "conflicting helper socket registration",
+                ));
+            }
         }
 
         let mut deny_paths = HashMap::new();
@@ -610,6 +649,7 @@ impl SandboxProfile {
                 .local_secret
                 .map(LocalSecretProfile::canonicalize)
                 .transpose()?,
+            program_door: self.program_door,
             linux_mounts,
             saved_grants: self.saved_grants,
             v: self.v,
@@ -1817,6 +1857,7 @@ mod tests {
         let profile = SandboxProfile {
             secret_proxy: false,
             local_secret: None,
+            program_door: None,
             v: SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
             worker_jail: false,

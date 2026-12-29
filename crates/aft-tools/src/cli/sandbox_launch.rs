@@ -176,9 +176,10 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
             // Seal while still privileged: confinement must not be able to
             // block descriptor flag changes. CLOEXEC keeps this launcher’s
             // error write available but closes the channel in the target.
-            let agent_channel = profile.local_secret.as_ref();
-            let agent_channel = agent_channel.and_then(|local| local.agent_channel);
-            for fd in [args.failure_fd, agent_channel].into_iter().flatten() {
+            for fd in [args.failure_fd, profile.announced_socket_channel()]
+                .into_iter()
+                .flatten()
+            {
                 seal_channel_fd(fd).map_err(SandboxLaunchError::unavailable)?;
             }
             if let Some(original) = original {

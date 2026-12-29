@@ -119,6 +119,15 @@ jobs:
             cargo test -p aft-subc --lib -- known_servers_tests --include-ignored --test-threads=1 | tee "$log"
           # One skipped or renamed test would leave a part of the proof out.
           grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored;' "$log"
+      - name: Reach the program door and SSH helper with active bubblewrap
+        shell: bash
+        env:
+          AFT_REQUIRE_LANDLOCK: '1'
+          AFT_TEST_REQUIRE_BWRAP: '1'
+        run: |
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- \
+            program_door::native_program_door_coexists_with_both_kinds_of_ssh_agent --exact --nocapture
       - name: Run active bubblewrap launcher and shell regressions
         shell: bash
         run: |

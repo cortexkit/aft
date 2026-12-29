@@ -1,12 +1,11 @@
-//! Connections to a call's SSH agent that the sandbox launcher passes on.
+//! Connections to a call's helpers that the sandbox launcher passes on.
 //!
-//! The agent answers only a process of its call that is ssh. On Linux without
-//! bubblewrap a service of the launcher makes every connection of the command, so the
-//! kernel names that service and never the program. For this one socket the service
-//! therefore connects to nothing: it gives the program one end of a new pair, and
-//! sends AFT the other one over a channel, with the number of the process that asked
-//! and a descriptor for that process (a pidfd). Only the launcher holds the other
-//! end of the channel, so the command can't send such a message.
+//! On Linux without bubblewrap a service of the launcher makes every connection
+//! of the command, so the kernel names that service and never the program. For a
+//! registered helper socket the service gives the program one end of a new pair,
+//! and sends AFT the other end with the socket index, the number of the process
+//! that asked, and a descriptor for that process (a pidfd). Only the launcher
+//! holds the other end of the channel, so the command can't send such a message.
 //!
 //! The number means that process only as long as the pidfd says that it lives. So
 //! whoever uses it reads `/proc/<number>` first and asks the pidfd afterwards. It says
@@ -18,6 +17,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use tokio::io::unix::AsyncFd;
+use tokio::sync::mpsc;
 
 /// Longer than any valid message, so that a longer one is cut and refused.
 const LONGEST_MESSAGE: usize = 64;
@@ -25,13 +25,43 @@ const LONGEST_MESSAGE: usize = 64;
 /// closes those beyond this room and marks the message as cut.
 const MOST_DESCRIPTORS: usize = 8;
 
-/// One connection to the call's agent.
+/// One connection to a call's helper.
 #[derive(Debug)]
-pub(super) struct Announced {
+pub(crate) struct Announced {
+    index: usize,
     pub stream: UnixStream,
     /// The process that asked, while `process` says that it lives.
     pub pid: u32,
     pub process: OwnedFd,
+}
+
+/// Start the receiver for a prepared launch. Its destinations are fixed in the
+/// same order as the profile's sockets. The task holds the launcher end until
+/// spawn, and after that the receiver runs until the launcher closes its end.
+pub(crate) fn route(destinations: Vec<mpsc::Sender<Announced>>) -> io::Result<OwnedFd> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    let (mut channel, launchers_end) = {
+        let _entered = runtime.enter();
+        channel()?
+    };
+    std::thread::Builder::new()
+        .name("aft-helper-router".into())
+        .spawn(move || {
+            runtime.block_on(async move {
+                while let Some(message) = channel.read().await {
+                    if let Message::Connection(connection) = message {
+                        if let Some(destination) = destinations.get(connection.index) {
+                            // A busy or closed listener must not block other sockets.
+                            // Dropping the connection closes the program's peer.
+                            let _ = destination.try_send(connection);
+                        }
+                    }
+                }
+            });
+        })?;
+    Ok(launchers_end)
 }
 
 /// What arrived on the channel.
@@ -65,23 +95,28 @@ impl Channel {
     /// The next connection, or an error for a message that isn't one. After the
     /// channel's end this stays pending: the listener goes on without it.
     pub async fn next(&mut self, program: Program) -> Result<Announced, Refusal<'static>> {
+        match self.read().await {
+            Some(Message::Connection(connection)) if connection.index == 0 => Ok(connection),
+            Some(_) => Err(Refusal::SecretCallerUnverified { program }),
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn read(&mut self) -> Option<Message> {
         while let Some(channel) = &self.0 {
             let received = match channel.readable().await {
                 Ok(mut ready) => ready.try_io(|channel| receive(channel.get_ref())),
                 Err(error) => Ok(Err(error)),
             };
             match received {
-                Ok(Ok(Message::Connection(connection))) => return Ok(connection),
-                Ok(Ok(Message::Malformed)) => {
-                    return Err(Refusal::SecretCallerUnverified { program })
-                }
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
                 Ok(Ok(Message::End) | Err(_)) => self.0 = None,
+                Ok(Ok(message)) => return Some(message),
                 // Another wakeup than for a message.
                 Err(_) => {}
             }
         }
-        std::future::pending().await
+        None
     }
 }
 
@@ -146,15 +181,16 @@ fn take_descriptors(message: &libc::msghdr) -> Vec<OwnedFd> {
     descriptors
 }
 
-/// `ck-peer/1 <index> <pid>` with the connection and a pidfd of that process. AFT
-/// names one socket to the launcher, so the index is always 0.
+/// `ck-peer/1 <index> <pid>` with the connection and a pidfd of that process.
 fn connection(text: &[u8], descriptors: Vec<OwnedFd>) -> Option<Announced> {
-    let number = std::str::from_utf8(text)
+    let (index, number) = std::str::from_utf8(text)
         .ok()?
-        .strip_prefix("ck-peer/1 0 ")?;
+        .strip_prefix("ck-peer/1 ")?
+        .split_once(' ')?;
+    let parsed_index = index.parse::<usize>().ok()?;
     let pid = number.parse::<libc::pid_t>().ok().filter(|pid| *pid > 0)?;
     // `parse` also takes a sign and leading zeros.
-    if pid.to_string() != number {
+    if pid.to_string() != number || parsed_index.to_string() != index {
         return None;
     }
     let pid = u32::try_from(pid).ok()?;
@@ -162,6 +198,7 @@ fn connection(text: &[u8], descriptors: Vec<OwnedFd>) -> Option<Announced> {
     let connected = socket_option(&stream, libc::SO_DOMAIN) == Some(libc::AF_UNIX)
         && socket_option(&stream, libc::SO_TYPE) == Some(libc::SOCK_STREAM);
     (connected && process_of(&process) == Some(pid)).then(|| Announced {
+        index: parsed_index,
         stream: stream.into(),
         pid,
         process,

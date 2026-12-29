@@ -1,7 +1,7 @@
 //! Shell-owned launch and source handling for local secret delivery.
 
 #[cfg(target_os = "linux")]
-mod announced;
+pub(crate) mod announced;
 pub mod approval;
 pub mod eligibility;
 pub mod helper;

@@ -361,6 +361,8 @@ pub enum SandboxTaskKind {
 #[cfg(unix)]
 struct PreparedTaskInner {
     secret_runtime: Mutex<Option<crate::bash_background::secrets::SharedRuntime>>,
+    #[cfg(target_os = "linux")]
+    program_door_channel: Mutex<Option<std::os::fd::OwnedFd>>,
     provider_preflight: Mutex<Option<Arc<crate::shell_env_provider::PreflightLayout>>>,
     paths: crate::bash_background::persistence::TaskPaths,
     dirs: crate::bash_background::persistence::TaskDirs,
@@ -419,24 +421,6 @@ impl PreparedTask {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-    }
-    pub(crate) fn set_secret_runtime(
-        &self,
-        runtime: crate::bash_background::secrets::SharedRuntime,
-    ) {
-        *self
-            .0
-            .secret_runtime
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(runtime);
-    }
-
-    pub(crate) fn secret_runtime(&self) -> Option<crate::bash_background::secrets::SharedRuntime> {
-        self.0
-            .secret_runtime
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
     }
     #[cfg(test)]
     pub(crate) fn paths(&self) -> &crate::bash_background::persistence::TaskPaths {
@@ -1069,6 +1053,8 @@ fn verify_payload(
         .map_err(|error| format!("failed to rewind environment payload: {error}"))?;
     Ok(PreparedTask(
         Arc::new(PreparedTaskInner {
+            #[cfg(target_os = "linux")]
+            program_door_channel: Mutex::new(None),
             secret_runtime: Mutex::new(None),
             provider_preflight: Mutex::new(None),
             paths: task.paths,
@@ -8576,6 +8562,7 @@ mod read_allow_tests {
         let profile = SandboxProfile {
             secret_proxy: false,
             local_secret: None,
+            program_door: None,
             linux_mounts: None,
             v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
@@ -9229,6 +9216,7 @@ mod worker_gh_fence_tests {
         SandboxProfile {
             secret_proxy: false,
             local_secret: None,
+            program_door: None,
             linux_mounts: None,
             v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
