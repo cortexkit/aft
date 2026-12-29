@@ -121,7 +121,9 @@ fn checks_other_harnesses_and_forced_strict_with_off_roles() {
     use crate::bash_permissions::host_lane_analyzer::{NotProvable, ProgramRefusal};
     assert_eq!(
         result,
-        Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable))
+        Err(NotProvable::ProgramPolicy(
+            ProgramRefusal::PolicyUnavailable
+        ))
     );
 }
 

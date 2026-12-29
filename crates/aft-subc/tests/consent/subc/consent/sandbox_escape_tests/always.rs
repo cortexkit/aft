@@ -116,6 +116,15 @@ fn sandbox_escape_always_accepts_local_desktop_provenance() {
 
 #[cfg(unix)]
 pub(super) fn analyzed_plan(f: &Fixture, identity: &RouteIdentity) -> (Response, Value, String) {
+    analyzed_plan_with(f, identity, None)
+}
+
+#[cfg(unix)]
+pub(super) fn analyzed_plan_with(
+    f: &Fixture,
+    identity: &RouteIdentity,
+    refusal: Option<aft_engine::sandbox_spawn::sandbox_escape::ProgramOfferRefusal>,
+) -> (Response, Value, String) {
     use aft_engine::bash_background::BashShell;
     use aft_engine::bash_permissions::host_lane_analyzer::analyze;
     use aft_engine::sandbox_spawn::{self, sandbox_escape as host};
@@ -136,10 +145,15 @@ pub(super) fn analyzed_plan(f: &Fixture, identity: &RouteIdentity) -> (Response,
         &root.join("store"),
         "always-test",
         |env| {
-            let analysis = analyze(command, BashShell::Bash, &shell, &root, env, |_, _| Ok(()));
+            let analysis = match refusal {
+                Some(reason) => Err(reason),
+                None => Ok(
+                    analyze(command, BashShell::Bash, &shell, &root, env, |_, _| Ok(())).ok()?,
+                ),
+            };
             let db = f.ctx.db().unwrap();
             let saved = crate::db::saved_authority::SavedAuthority::read(&db.lock().unwrap());
-            Some((analysis.ok()?, Arc::new(saved.unwrap())))
+            Some((analysis, Arc::new(saved.unwrap())))
         },
     )
     .unwrap();
@@ -192,6 +206,7 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
             false,
             Some((&f.ctx, advertised)),
             false,
+            false,
         )
         .unwrap() else {
             panic!("the two-choice card must still file")
@@ -221,6 +236,7 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
             None,
             false,
             Some((&f.ctx, true)),
+            false,
             false,
         )
         .unwrap() else {
@@ -263,6 +279,7 @@ async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_
             None,
             false,
             Some((&f.ctx, advertised)),
+            false,
             false,
         )
         .unwrap()
@@ -333,6 +350,7 @@ fn offer_with_change(
                 None,
                 false,
                 Some((&f.ctx, true)),
+                false,
                 false,
             )
             .unwrap()
@@ -445,6 +463,7 @@ async fn sandbox_escape_always_offers_nothing_once_its_proof_is_stale() {
         None,
         false,
         Some((&f.ctx, true)),
+        false,
         false,
     )
     .unwrap() else {
@@ -683,6 +702,7 @@ async fn sandbox_escape_always_requires_verified_presence_to_save_or_run() {
             None,
             false,
             Some((&f.ctx, true)),
+            false,
             false,
         )
         .unwrap() else {

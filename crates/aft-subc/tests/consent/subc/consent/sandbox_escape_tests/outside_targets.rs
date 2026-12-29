@@ -343,6 +343,7 @@ fn answered_card_of_a_lost_call(
         false,
         Some((&*f.ctx, false)),
         false,
+        false,
     )
     .unwrap() else {
         panic!("the first card was not opened");

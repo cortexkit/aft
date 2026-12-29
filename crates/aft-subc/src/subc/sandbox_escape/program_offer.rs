@@ -48,21 +48,21 @@ pub(super) fn draft(
         .collect())
 }
 
-/// Attach the draft for `grant` if the proof behind it still holds. `conn` is
-/// the connection whose lock files the card.
+/// Resolve the draft for `grant` if the analysis behind it still holds.
+/// `conn` is the connection whose lock files the card.
 pub(super) fn freeze(
     conn: &rusqlite::Connection,
     ctx: &AppContext,
     grant: &Permission,
     drafts: OfferDrafts,
-) -> Option<Arc<host::ProgramOffer>> {
+) -> Option<Result<Arc<host::ProgramOffer>, host::ProgramOfferRefusal>> {
     let token = token(grant)?;
     let draft = drafts.into_iter().find(|draft| draft.grant_id() == token)?;
     if !ctx.grant_revoke_gate().programs_ready() {
         return None;
     }
     let current = crate::db::saved_authority::SavedAuthority::read(conn).ok()?;
-    draft.offer(ctx, &current)
+    draft.resolve(ctx, &current)
 }
 
 pub(super) fn existing(ctx: &AppContext, grant: &Permission) -> Option<Arc<host::ProgramOffer>> {
