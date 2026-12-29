@@ -1070,6 +1070,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "internal persisted-task and quarantine retention scans resume the same iterator next pass; the cap bounds inspection work, not returned records",
     },
     ExclusionEntry {
+        file: "bash_background/persistence/tombstones.rs",
+        enclosing_item: "recover_bounded",
+        location_or_primitive: "TOMBSTONE_LISTING_ENTRIES pinned directory iterator advancement",
+        reason: "internal deletion safety check; an incomplete listing leaves every candidate untouched rather than truncating returned records",
+    },
+    ExclusionEntry {
         file: "bash_background/gc_memo.rs",
         enclosing_item: "due_batches",
         location_or_primitive: "GC_ENTRY_BUDGET ordered deadline iterator advancement",

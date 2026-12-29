@@ -523,7 +523,7 @@ impl BgTaskRegistry {
     }
 
     #[cfg(test)]
-    pub(super) fn gc_persisted_with_clock(
+    pub(in crate::bash_background) fn gc_persisted_with_clock(
         &self,
         storage_dir: &Path,
         clock: impl FnMut() -> SystemTime,
@@ -562,6 +562,8 @@ impl BgTaskRegistry {
         scheduled_at: Option<Instant>,
         awake: Duration,
     ) -> Result<usize, String> {
+        #[cfg(unix)]
+        let tombstone_deadline = Instant::now() + Duration::from_secs(1);
         let now = clock();
         #[cfg(test)]
         {
@@ -703,6 +705,39 @@ impl BgTaskRegistry {
                 let task_ids = batch.ids;
                 let invalid_entries = batch.invalid;
                 let clean_listing = invalid_entries.is_empty();
+                #[cfg(unix)]
+                let clean_listing = {
+                    use super::super::persistence::{recover_task_tombstones, task_tombstone_id};
+                    let has_tombstones = batch
+                        .names
+                        .iter()
+                        .any(|name| task_tombstone_id(name).is_some());
+                    if has_tombstones {
+                        match recover_task_tombstones(
+                            &session_dir,
+                            &batch.names,
+                            now,
+                            PERSISTED_GC_GRACE,
+                            tombstone_deadline,
+                            |_task_id| {
+                                #[cfg(target_os = "linux")]
+                                if protected_scope_ids.contains(_task_id) {
+                                    return false;
+                                }
+                                undisturbed(self)
+                            },
+                        ) {
+                            Ok(removed) => deleted += removed,
+                            Err(error) => {
+                                tracing::warn!(session_dir = %session_dir.display(), %error,
+                                "failed to delete background task bundle")
+                            }
+                        }
+                    }
+                    // A young, duplicate or unverified tombstone must remain
+                    // discoverable on the next lap even if this session is quiet.
+                    clean_listing && !has_tombstones
+                };
                 for entry in invalid_entries {
                     if !undisturbed(self) {
                         break;

@@ -689,10 +689,10 @@ fn maybe_render_pty_screen(
             .masked_status_page_with_display(
                 task_id,
                 crate::bash_background::persistence::TaskArtifact::Pty,
-                tail.omitted,
-                &tail.bytes,
+                (tail.omitted, &tail.bytes),
                 Some((session_id, disk_paths)),
                 false,
+                None,
             )
             .0
     };
@@ -764,14 +764,15 @@ fn read_status_artifact_page(
             registry.read_artifact_page_context(pages.task, pages.session, artifact, offset)
         }
     };
-    let mut page = read(offset)?;
-    let mut start = page.next_offset - page.bytes.len() as u64;
-    if page.removed_prefix > 0 && offset > start {
+    let mut sampled = read(offset)?;
+    let start = sampled.page.next_offset - sampled.page.bytes.len() as u64;
+    if sampled.page.removed_prefix > 0 && offset > start {
         // Only an offset from before the front was removed can lie past the
         // end. Continue at the same byte, or at the first one still there.
-        page = read(offset.saturating_sub(page.removed_prefix))?;
-        start = page.next_offset - page.bytes.len() as u64;
+        sampled = read(offset.saturating_sub(sampled.page.removed_prefix))?;
     }
+    let (mut page, mut source) = (sampled.page, sampled.source);
+    let start = page.next_offset - page.bytes.len() as u64;
     // The line budget shrinks with the byte budget when two streams share a reply.
     let line_budget = crate::tool_output::LIST_BODY_LINES * text_budget / STATUS_PAGE_TEXT_BYTES;
     let line_end = memchr::memchr_iter(b'\n', &page.bytes)
@@ -786,7 +787,7 @@ fn read_status_artifact_page(
                 String::new(),
             )
         } else {
-            pages.render(ctx, artifact, start, &page.bytes[..end])
+            pages.render(ctx, artifact, start, &page.bytes[..end], &mut source)
         };
         if text.len() <= text_budget && crate::tool_output::line_count(&text) <= line_budget {
             break (text, display, content);

@@ -161,7 +161,12 @@ pub(crate) struct TerminalPrunePlan {
     candidates: Vec<TerminalPruneCandidate>,
     probed_candidates: usize,
     cutoff: i64,
+    pub(crate) next: Option<TerminalPruneCursor>,
+    pub(crate) examined: usize,
 }
+
+/// SQLite orders ties in the completion-time index by rowid.
+pub(crate) type TerminalPruneCursor = (i64, i64);
 
 /// Cloned per attempt when a retention transaction retries after finding
 /// another process's write lock, since each attempt consumes its copy.
@@ -644,21 +649,42 @@ pub(crate) fn select_terminal_prune_candidates(
     now_ms: i64,
     limit: usize,
 ) -> rusqlite::Result<TerminalPrunePlan> {
+    select_terminal_prune_candidates_after(conn, now_ms, limit, None)
+}
+
+pub(crate) fn select_terminal_prune_candidates_after(
+    conn: &Connection,
+    now_ms: i64,
+    limit: usize,
+    after: Option<TerminalPruneCursor>,
+) -> rusqlite::Result<TerminalPrunePlan> {
     let cutoff = now_ms.saturating_sub(TERMINAL_ROW_RETENTION_AGE_MS);
     let bounded_limit = limit.min(MAX_TERMINAL_PRUNE_ROWS);
     let probe_limit = bounded_limit.saturating_add(1);
+    let limit_param = i64::try_from(probe_limit).unwrap_or(501);
+    let after_params;
+    let base_params = [cutoff, limit_param];
+    let (params, seek): (&[i64], _) = if let Some((completed, rowid)) = after {
+        after_params = [cutoff, limit_param, completed, rowid];
+        (
+            &after_params,
+            "AND completed_at >= ?3 AND (completed_at, rowid) > (?3, ?4)",
+        )
+    } else {
+        (&base_params, "")
+    };
     let mut candidates = conn
         .prepare(&format!(
             "SELECT harness, session_id, task_id, pid, pgid, started_at,
-                    stdout_path, stderr_path
+                    stdout_path, stderr_path, completed_at, rowid
              FROM bash_tasks INDEXED BY idx_bash_tasks_terminal_retention
-             WHERE {TERMINAL_PRUNE_PREDICATE}
-             LIMIT ?2"
+             WHERE {TERMINAL_PRUNE_PREDICATE} {seek}
+             ORDER BY completed_at, rowid LIMIT ?2"
         ))?
-        .query_map(
-            params![cutoff, i64::try_from(probe_limit).unwrap_or(501)],
-            |row| {
-                Ok(TerminalPruneCandidate {
+        .query_map(rusqlite::params_from_iter(params), |row| {
+            Ok((
+                (row.get::<_, i64>(8)?, row.get::<_, i64>(9)?),
+                TerminalPruneCandidate {
                     harness: row.get(0)?,
                     session_id: row.get(1)?,
                     task_id: row.get(2)?,
@@ -667,12 +693,18 @@ pub(crate) fn select_terminal_prune_candidates(
                     started_at: row.get(5)?,
                     stdout_path: row.get(6)?,
                     stderr_path: row.get(7)?,
-                })
-            },
-        )?
+                },
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let probed_candidates = candidates.len();
     candidates.truncate(bounded_limit);
+    let examined = candidates.len();
+    let next = if probed_candidates > examined {
+        candidates.last().map(|(key, _)| *key)
+    } else {
+        None
+    };
     let storage_root = conn
         .path()
         .and_then(|path| Path::new(path).parent())
@@ -680,9 +712,14 @@ pub(crate) fn select_terminal_prune_candidates(
         .map(Path::to_path_buf);
     Ok(TerminalPrunePlan {
         storage_root,
-        candidates,
+        candidates: candidates
+            .into_iter()
+            .map(|(_, candidate)| candidate)
+            .collect(),
         probed_candidates,
         cutoff,
+        next,
+        examined,
     })
 }
 

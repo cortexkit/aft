@@ -52,7 +52,7 @@ pub(super) fn store(slot: &Slot, snapshot: &mut BgTaskSnapshot, waited: &mut Wai
             WaitReason::Exited => "finished",
             WaitReason::Timeout => "wait_timeout",
         },
-        scan_incomplete: waited.scan_incomplete || waited.output_skipped,
+        scan_incomplete: waited.scan_incomplete || waited.output_skipped || waited.read_failed,
         output_dropped: waited.output_skipped,
         command,
         command_omitted,

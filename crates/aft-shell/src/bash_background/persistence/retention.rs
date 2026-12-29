@@ -155,3 +155,70 @@ fn is_legacy_task_id(task_id: &str) -> bool {
         suffix.len() == 8 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_retention_advances_past_a_full_batch_of_preserved_layouts_and_wraps() {
+        use super::super::{
+            create_task_layout, session_tasks_dir, write_task_at, PersistedTask, TaskPaths,
+        };
+        use crate::bash_background::BgTaskStatus;
+        let storage = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(DbMutex::new(
+            crate::db::open(&storage.path().join("aft.db")).unwrap(),
+        ));
+        let now = super::super::unix_millis();
+        let batch = compression_events::BASH_TASK_STEADY_STATE_ROWS;
+        let mut kept = Vec::new();
+        for i in 0..batch + 3 {
+            let id = format!("bash-{i:016x}");
+            let session = if i < batch { "kept" } else { "absent" };
+            let paths = TaskPaths::directory(session_tasks_dir(storage.path(), session), &id);
+            let mut record = PersistedTask::starting(
+                id.clone(),
+                session.into(),
+                "true".into(),
+                storage.path().into(),
+                None,
+                None,
+                false,
+                true,
+            );
+            record.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+            record.completion_delivered = true;
+            // Every row ties on completion time, so moving to the next page
+            // must also use the row's position within that time.
+            record.started_at = now - 10 * 86_400_000;
+            record.finished_at = Some(record.started_at + 1);
+            if i < batch {
+                let layout = create_task_layout(storage.path(), session, &id).unwrap();
+                write_task_at(&layout, &record).unwrap();
+                kept.push(layout.paths.dir);
+            }
+            let row = record.to_bash_task_row("opencode", &paths).unwrap();
+            bash_tasks::upsert_bash_task(&db.lock().unwrap(), &row).unwrap();
+        }
+        let sweep = |minute| {
+            let outcome =
+                prune_retention_sweep(&db, now as i64 + minute * 60_000_i64, Some(&[])).unwrap();
+            let compression_events::RetentionSweepOutcome::Completed(sweep) = outcome else {
+                panic!("skipped sweep")
+            };
+            sweep
+        };
+        let first = sweep(0);
+        assert_eq!(first.initial_eligible_rows, batch + 3);
+        assert_eq!(first.passes, 2);
+        assert_eq!(first.bash_tasks_removed, 3);
+        assert_eq!(first.remaining_eligible_rows, Some(batch));
+        assert!(kept.iter().all(|path| path.is_dir()));
+
+        std::fs::remove_dir_all(&kept[0]).unwrap();
+        let second = sweep(1);
+        assert_eq!(second.bash_tasks_removed, 1);
+        assert_eq!(second.remaining_eligible_rows, Some(batch - 1));
+    }
+}

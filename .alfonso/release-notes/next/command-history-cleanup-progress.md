@@ -1,0 +1,1 @@
+- Cleanup of old command records continues past records whose output folders still exist.
