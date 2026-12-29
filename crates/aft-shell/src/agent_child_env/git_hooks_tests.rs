@@ -224,8 +224,9 @@ fn git_hooks_run_directory_hooks_once_in_a_linked_worktree() {
         let args = ["commit", "--quiet", "--allow-empty", "-m", "linked commit"];
         repo.run(&worktree, &args, &plain);
         let native_calls = fs::read_to_string(&log).unwrap();
-        assert!(native_calls
-            .starts_with("pre-commit\nprepare-commit-msg\nreference-transaction:prepared\n"));
+        // Git versions differ in the phases that they report for one transaction.
+        assert!(native_calls.starts_with("pre-commit\nprepare-commit-msg\nreference-transaction:"));
+        assert!(native_calls.contains("reference-transaction:prepared\n"));
         assert!(native_calls.contains("reference-transaction:committed\n"));
         fs::remove_file(&log).unwrap();
         let mut environment = repo.governed.clone();

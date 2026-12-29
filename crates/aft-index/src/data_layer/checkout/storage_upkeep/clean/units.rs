@@ -103,6 +103,7 @@ impl Needed {
             holders: HashMap::new(),
             counts: vec![[0; 3]; sections.len()],
         };
+        let mut other_extractor = false;
         for entry in snapshot.manifest().checkouts() {
             let mut dependencies = crate::data_layer::content::GraphDependencies::default();
             let state = snapshot
@@ -120,14 +121,7 @@ impl Needed {
                     needed.note(ReadUnit::Record(key), sections)?;
                 }
                 if let Some(fragment) = state.fragment(position) {
-                    // A different extractor can name records under keys we
-                    // cannot derive. Leaving the family alone also preserves
-                    // what a process using that extractor still reads.
-                    if !current {
-                        return Err(DataError::Store(
-                            "a named graph uses another extractor".into(),
-                        ));
-                    }
+                    other_extractor |= !current;
                     needed.note(
                         ReadUnit::Fragment(FragmentKey::from_digest(fragment)),
                         sections,
@@ -135,7 +129,40 @@ impl Needed {
                 }
             }
         }
+        // The state names text and fragments directly. Another extractor's records
+        // have names that cannot be worked out here, so keep them all: a process
+        // using that extractor may still read them. They are a small part of a
+        // family, and a checkout left alone can keep an old graph for weeks.
+        if other_extractor && !needed.note_every_record(sections, stop)? {
+            return Ok(None);
+        }
         Ok(Some(needed))
+    }
+
+    /// `false` when it was stopped.
+    fn note_every_record(
+        &mut self,
+        sections: &[Sections<'_>],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, DataError> {
+        // Newest first, because a lookup reads the newest holder.
+        for (place, sections) in sections.iter().enumerate().rev() {
+            let Some(content) = &sections.content else {
+                continue;
+            };
+            for ordinal in 0..content.len() {
+                if stop() {
+                    return Ok(false);
+                }
+                let key = content.key(ordinal).map_err(DataError::store)?;
+                let unit = ReadUnit::Record(key);
+                if let std::collections::hash_map::Entry::Vacant(entry) = self.holders.entry(unit) {
+                    entry.insert(Some((place, ordinal)));
+                    self.counts[place][plane(unit)] += 1;
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn note(&mut self, unit: ReadUnit, sections: &[Sections<'_>]) -> Result<(), DataError> {

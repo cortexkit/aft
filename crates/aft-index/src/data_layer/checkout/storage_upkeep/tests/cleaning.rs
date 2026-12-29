@@ -10,6 +10,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_unused_code(180)
+    }
+
+    /// `code_files` of the files that no checkout has any more are code, so
+    /// they left extracted records behind.
+    fn with_unused_code(code_files: u32) -> Self {
         let mut store = Store::new();
         store.upkeep.limits = clean::Limits {
             min_segment: 16 << 10,
@@ -36,11 +42,13 @@ impl Fixture {
                 })
                 .collect();
             write(&original, &format!("unused/{n}.txt"), &text);
-            write(
-                &original,
-                &format!("unused/stale_{n}.rs"),
-                &format!("pub fn stale_{n}() -> u32 {{ {n} }}\n"),
-            );
+            if n < code_files {
+                write(
+                    &original,
+                    &format!("unused/stale_{n}.rs"),
+                    &format!("pub fn stale_{n}() -> u32 {{ {n} }}\n"),
+                );
+            }
         }
         let checkout = store.bind(&original);
         checkout.build().unwrap();
@@ -175,6 +183,65 @@ fn cleaning_preserves_different_units_read_by_two_checkouts_and_matches_cold_bui
     let generation = fixture.generation();
     assert!(!fixture.pass().changed());
     assert_eq!(fixture.generation(), generation);
+}
+
+/// Every record that some segment of the family still holds.
+fn records(snapshot: &Snapshot) -> BTreeSet<aft_store::content::RecordKey> {
+    let cache = Arc::new(BlockCache::new(1 << 20));
+    let mut keys = BTreeSet::new();
+    for entry in snapshot.manifest().segments() {
+        let segment = snapshot
+            .open_shared_segment(entry.id, &known_sections(), &cache)
+            .unwrap();
+        if let Some(content) = aft_store::content::ContentSegment::open(&segment).unwrap() {
+            keys.extend((0..content.len()).map(|ordinal| content.key(ordinal).unwrap()));
+        }
+    }
+    keys
+}
+
+#[test]
+fn cleaning_keeps_every_record_while_a_checkout_has_another_extractors_graph() {
+    // Few enough records that keeping them all still leaves the segment mostly unread.
+    let mut fixture = Fixture::with_unused_code(10);
+    let family = fixture.store.family();
+    let snapshot = family.snapshot().unwrap();
+    let checkout = checkout_id(&fixture.roots[0]);
+    let state = snapshot.checkout_state(checkout).unwrap().unwrap();
+    let fragments = (0..state.paths().len())
+        .map(|position| state.fragment(position))
+        .collect();
+    let earlier = CheckoutState::new(state.git.clone(), state.conversion, state.paths().to_vec())
+        .unwrap()
+        .with_root(&fixture.roots[0])
+        .with_fragments_for(fragments, "an earlier extractor")
+        .unwrap();
+    let mut writer = family.try_write().unwrap().unwrap();
+    let earlier = writer.write_state(checkout, &earlier.encode()).unwrap();
+    writer
+        .publish(&Publication {
+            states: vec![earlier],
+            ..Publication::default()
+        })
+        .unwrap();
+    drop(writer);
+    let held = records(&snapshot);
+    drop(snapshot);
+    assert!(held.len() > 10);
+    let before = visible(&fixture.store.bind(&fixture.roots[1]).view().unwrap());
+
+    let pass = fixture.pass();
+    assert_eq!(pass.cleaned, 1, "{pass:?}");
+    assert!(!fixture.victim.exists());
+    let snapshot = family.snapshot().unwrap();
+    assert_eq!(records(&snapshot), held);
+    let now = snapshot.checkout_state(checkout).unwrap().unwrap();
+    assert_eq!(now.graph_extractor(), Some("an earlier extractor"));
+    drop(snapshot);
+    assert_eq!(
+        visible(&fixture.store.bind(&fixture.roots[1]).view().unwrap()),
+        before
+    );
 }
 
 #[test]

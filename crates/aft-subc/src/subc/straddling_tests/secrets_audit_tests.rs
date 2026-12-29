@@ -1087,12 +1087,8 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
             );
             assert_eq!(snapshot.exit_code, Some(124));
             let note = "It was still waiting for the person's answer to the card.";
-            assert_eq!(
-                snapshot.output_preview.matches(note).count(),
-                1,
-                "{}",
-                snapshot.output_preview
-            );
+            // The replies add the sentence to the output. The state only says so.
+            assert!(snapshot.timeout_waiting_on_local_approval, "{snapshot:?}");
             let lines: Vec<_> = snapshot
                 .output_preview
                 .lines()

@@ -218,8 +218,8 @@ impl Starter {
         platform::executable(&self.folder, "ssh")
     }
 
-    /// Hide injected options and show substituted identities by their home paths,
-    /// so the approval describes the key the call intended to use.
+    /// Hide injected options and name the key files in place of their copies, so the
+    /// approval shows the command as the shell passed it on.
     pub(crate) fn typed_command(&self, mut argv: Vec<String>) -> Vec<String> {
         let Some((_, mut typed)) = argv.split_first().filter(|(ssh, _)| **ssh == self.ssh) else {
             return argv;
@@ -241,7 +241,7 @@ impl Starter {
         }
         if identity_args::rewrite(&mut argv, false, |value| {
             let key = self.keys.iter().find(|key| key.is_copy(value))?;
-            Some(format!("~/.ssh/{}", key.name))
+            Some(key.original.clone())
         }) {
             argv[0] = "ssh".to_owned();
         }
@@ -654,19 +654,13 @@ mod tests {
         let argv = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
         let config = "IdentityFile=/h/.ssh/b.pub";
         let joined = format!("-vi{b}");
+        let [x_file, b_file] = [0, 1].map(|n| starter.keys[n].original.as_str());
+        let joined_file = format!("-vi{b_file}");
         assert_eq!(
             starter.typed_command(argv(&[
                 program, "-o", option, "-i", b_extra, "-i", x, &joined, "-o", config, "host"
             ])),
-            [
-                "ssh",
-                "-i",
-                "~/.ssh/id_x",
-                "-vi~/.ssh/b",
-                "-o",
-                config,
-                "host"
-            ]
+            ["ssh", "-i", x_file, &joined_file, "-o", config, "host"]
         );
         assert_eq!(
             starter.typed_command(argv(&[
@@ -678,15 +672,7 @@ mod tests {
                 "-i",
                 "/remote/key"
             ])),
-            [
-                "ssh",
-                "host",
-                "-vi",
-                "~/.ssh/id_x",
-                "cmd",
-                "-i",
-                "/remote/key"
-            ]
+            ["ssh", "host", "-vi", x_file, "cmd", "-i", "/remote/key"]
         );
         assert_eq!(
             starter.with_key_files(argv(&[
