@@ -484,7 +484,8 @@ mod execution {
         drain_deadline: OnceLock<Instant>,
         stop_delivery: tokio::sync::Notify,
         refusal: Mutex<Option<super::super::refusal::SudoRefusal>>,
-        stalled_input: Mutex<Option<std::process::ChildStdin>>,
+        stalled_input: Mutex<Option<File>>,
+        input_accounting: Option<Arc<super::input::Accounting>>,
     }
 
     impl Capture {
@@ -546,6 +547,9 @@ mod execution {
         }
         let capture = captures.remove(&pid).expect("capture is registered");
         drop(captures);
+        if let Some(input) = &capture.input_accounting {
+            input.finish();
+        }
         // A monitor delayed by I/O cannot hold up the exit or stop reply.
         if !done {
             return Poll::Ready(None);
@@ -568,10 +572,18 @@ mod execution {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn take_stalled_input(pid: u32) -> Option<std::process::ChildStdin> {
+    pub(crate) fn take_stalled_input(pid: u32) -> Option<File> {
         let capture = CAPTURES.get()?.lock().ok()?.get(&pid)?.clone();
         let pipe = capture.stalled_input.lock().ok()?.take();
         pipe
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn finish_door_input(pid: u32) -> bool {
+        let accounting = CAPTURES
+            .get()
+            .and_then(|captures| captures.lock().ok()?.get(&pid)?.input_accounting.clone());
+        accounting.is_some_and(|input| input.finish())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -777,7 +789,7 @@ mod execution {
         io: StartIo<'_>,
         before_spawn: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<crate::posix_spawn::Child> {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::{AsRawFd, OwnedFd};
         if handoff.argv.first().map(String::as_str)
             != Some(crate::local_secret::sudo_shape::SUDO_PATH)
         {
@@ -845,14 +857,23 @@ mod execution {
                 ))
             })
             .transpose()?;
+        let mut door_pipe = None;
         let mut child = run_async(handoff.approved.spawn_sudo(|| {
             // Includes std's creation of stdin/stderr pipes, not merely fork.
             crate::process_spawn::with_spawn_lock(|held| {
+                if command_input.is_some() {
+                    // Retain a close-on-exec read descriptor for backlog
+                    // accounting, not for reading passwords or input.
+                    let (reader, writer) = std::io::pipe()?;
+                    door_pipe = Some((File::from(OwnedFd::from(writer)), reader.try_clone()?));
+                    cmd.stdin(Stdio::from(reader));
+                }
                 before_spawn()?;
                 held.spawn(&mut cmd)
             })
         }))?
         .map_err(|_| nothing(NothingGiven::SudoNotStarted))?;
+        drop(cmd);
         let started = Instant::now();
         let pid = child.id();
         #[cfg(test)]
@@ -871,10 +892,25 @@ mod execution {
                 .insert(pid, writes.clone());
             writes
         };
-        let input = child
-            .stdin
-            .take()
-            .ok_or(nothing(NothingGiven::HandoffFailed))?;
+        let (input, command_input) = match command_input.zip(door_pipe) {
+            Some(((source, names), (input, reader))) => (
+                input,
+                Some(super::input::Input::new(
+                    source,
+                    sign::Sign::new(pid, names),
+                    reader,
+                )),
+            ),
+            None => (
+                child
+                    .stdin
+                    .take()
+                    .map(OwnedFd::from)
+                    .map(File::from)
+                    .ok_or(nothing(NothingGiven::HandoffFailed))?,
+                None,
+            ),
+        };
         let error = child
             .stderr
             .take()
@@ -885,8 +921,6 @@ mod execution {
             never_write: false,
         };
         initial_latch.check(&*observer);
-        let command_input = command_input
-            .map(|(source, names)| super::input::Input::new(source, sign::Sign::new(pid, names)));
         let latch = Arc::new(Mutex::new(initial_latch));
         let capture = Arc::new(Capture {
             done: AtomicBool::new(false),
@@ -894,6 +928,7 @@ mod execution {
             stop_delivery: tokio::sync::Notify::new(),
             refusal: Mutex::new(None),
             stalled_input: Mutex::new(None),
+            input_accounting: command_input.as_ref().map(super::input::Input::accounting),
         });
         CAPTURES
             .get_or_init(Mutex::default)
@@ -948,7 +983,7 @@ mod execution {
     fn monitor(
         handoff: Handoff,
         marker: String,
-        input: std::process::ChildStdin,
+        input: File,
         mut error: std::process::ChildStderr,
         mut output: File,
         mut command_input: Option<super::input::Input>,
@@ -998,7 +1033,7 @@ mod execution {
             }
             if let Some(relay) = command_input.as_mut().filter(|_| !capture.draining()) {
                 seen |= relay.saw_command();
-                if relay.sample().is_err() {
+                if relay.sample(seen).is_err() {
                     failure = Some(nothing(NothingGiven::HandoffFailed));
                     break;
                 }
@@ -1208,7 +1243,7 @@ pub(crate) use execution::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use execution::{
-    start_with as start_at_door, stop_door_input, take_stalled_input, StartIo,
+    finish_door_input, start_with as start_at_door, stop_door_input, take_stalled_input, StartIo,
 };
 
 /// Reports a stand-in program as sudo holding root, so tests can deliver an

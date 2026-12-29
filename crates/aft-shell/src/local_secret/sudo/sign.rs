@@ -60,7 +60,7 @@ impl CommandNames {
         #[cfg(any(test, feature = "test-support"))]
         let system = fixture.as_deref().unwrap_or(system);
         let _ = session;
-        Self::collect(command, cwd, &Pam::load(system))
+        Self::collect(command, cwd, &Pam::load(system, cfg!(target_os = "macos")))
     }
 
     fn collect(command: &str, cwd: &Path, pam: &Pam) -> Self {
@@ -166,12 +166,14 @@ fn shebang(path: &Path) -> Option<String> {
 struct Pam {
     safe: bool,
     helpers: HashSet<Vec<u8>>,
+    macos: bool,
 }
 
 impl Pam {
-    fn load(root: &Path) -> Self {
+    fn load(root: &Path, macos: bool) -> Self {
         let mut result = Self {
             safe: true,
+            macos,
             ..Self::default()
         };
         let mut seen = HashSet::new();
@@ -194,6 +196,7 @@ impl Pam {
             self.safe = false;
             return;
         }
+        let is_sudo = path == root.join("sudo");
         let Ok(path) = path.canonicalize() else {
             self.safe = false;
             return;
@@ -224,7 +227,11 @@ impl Pam {
             };
             if let Some(include) = include {
                 if let [path] = include {
-                    self.scan(root, &root.join(path), false, seen);
+                    let target = root.join(path);
+                    // macOS ships an include for the optional local override
+                    // even on machines that have never created that file.
+                    let optional_local = self.macos && is_sudo && target == root.join("sudo_local");
+                    self.scan(root, &target, optional_local, seen);
                 } else {
                     self.safe = false;
                 }
@@ -453,7 +460,7 @@ mod tests {
         let alias = root.join("alias");
         std::os::unix::fs::symlink(&script, &alias).unwrap();
 
-        let pam = Pam::load(root);
+        let pam = Pam::load(root, false);
         let names = CommandNames::collect("./alias", root, &pam).0;
         assert!(names.contains(b"alias".as_slice()));
         assert!(names.contains(b"read-a-line".as_slice()));
@@ -469,12 +476,36 @@ mod tests {
             .contains(b"tee".as_slice()));
 
         fs::write(root.join("another"), "auth optional pam_permit.so\n").unwrap();
-        assert!(CommandNames::collect("./alias", root, &Pam::load(root))
-            .0
-            .contains(b"python3".as_slice()));
+        assert!(
+            CommandNames::collect("./alias", root, &Pam::load(root, false))
+                .0
+                .contains(b"python3".as_slice())
+        );
         fs::write(root.join("sudo_local"), "auth include missing\n").unwrap();
-        assert!(!CommandNames::collect("./alias", root, &Pam::load(root))
-            .0
-            .contains(b"python3".as_slice()));
+        assert!(
+            !CommandNames::collect("./alias", root, &Pam::load(root, false))
+                .0
+                .contains(b"python3".as_slice())
+        );
+    }
+
+    #[test]
+    fn sudo_sign_allows_only_the_missing_macos_local_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("private");
+        let root = dir.path().join("etc");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &root).unwrap();
+        let fixture = include_str!("../../../tests/fixtures/sudo-pam-macos");
+        fs::write(root.join("sudo"), fixture).unwrap();
+        assert!(Pam::load(&root, true).safe);
+        assert!(!Pam::load(&root, false).safe);
+
+        fs::write(root.join("sudo_local"), "auth include another\n").unwrap();
+        assert!(!Pam::load(&root, true).safe);
+        fs::remove_file(root.join("sudo_local")).unwrap();
+        fs::write(root.join("sudo"), "auth include another\n").unwrap();
+        fs::write(root.join("another"), "auth include sudo_local\n").unwrap();
+        assert!(!Pam::load(&root, true).safe);
     }
 }

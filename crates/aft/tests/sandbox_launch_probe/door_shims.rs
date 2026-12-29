@@ -160,6 +160,15 @@ impl Fixture {
     }
 
     fn finish_with_limit(&self, id: &str, session: &str, limit: Duration) -> String {
+        self.finish_snapshot(id, session, limit).output_preview
+    }
+
+    fn finish_snapshot(
+        &self,
+        id: &str,
+        session: &str,
+        limit: Duration,
+    ) -> bash_background::registry::BgTaskSnapshot {
         let deadline = Instant::now() + limit;
         loop {
             let status = self
@@ -169,7 +178,7 @@ impl Fixture {
                 .unwrap();
             if status.info.status.is_terminal() {
                 assert_eq!(status.exit_code, Some(0), "{}", status.output_preview);
-                return status.output_preview;
+                return status;
             }
             assert!(
                 Instant::now() < deadline,

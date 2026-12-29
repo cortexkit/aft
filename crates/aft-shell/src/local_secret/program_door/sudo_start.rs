@@ -3,7 +3,7 @@
 use super::super::decision::{closed_argument, one_line};
 use super::super::{
     check_directory,
-    results::{StartAudit, StartOutcome, StartReason, Visibility},
+    results::{InputWarning, StartAudit, StartOutcome, StartReason, Visibility},
     shims::trusted_sudo,
     shown_call,
     sudo_check::{self, Password},
@@ -212,6 +212,7 @@ pub(super) async fn adjudicate(
         }
         Next::Password => {
             let input_not_passed = input_not_passed_line(&command.command_words[0]);
+            let unread_input = InputWarning::for_sudo(&command.command_words[0]);
             let approved =
                 ask_password(&options, &inputs, &target, &start, command, &shown, slot).await;
             let (argv, approval) = match approved {
@@ -243,6 +244,7 @@ pub(super) async fn adjudicate(
                 identity,
                 shown,
                 input_not_passed,
+                unread_input,
                 notices,
                 open,
                 received_at,
@@ -404,6 +406,7 @@ async fn run_password(
     identity: ProgramIdentity,
     shown: String,
     input_not_passed: String,
+    unread_input: InputWarning,
     notices: Vec<String>,
     open: bool,
     received_at: Instant,
@@ -484,7 +487,10 @@ async fn run_password(
                 let pid = child.id();
                 let (status, stalled_input) = wait_for_sudo(&mut child, &stream);
                 let input_stalled = stalled_input.is_some();
-                finish(status.is_some());
+                let lost_input = sudo::finish_door_input(pid);
+                let warning = (lost_input && !input_stalled && status.as_ref().is_some_and(|s| s.signal().is_none()))
+                    .then_some(unread_input);
+                finish(status.is_some(), warning);
                 if let Some(error) = sudo::finish_capture(pid) {
                     failure = Some(error.render());
                 }
@@ -528,10 +534,7 @@ async fn run_password(
 fn wait_for_sudo(
     child: &mut crate::posix_spawn::Child,
     client: &std::os::unix::net::UnixStream,
-) -> (
-    Option<std::process::ExitStatus>,
-    Option<std::process::ChildStdin>,
-) {
+) -> (Option<std::process::ExitStatus>, Option<std::fs::File>) {
     let pid = child.id() as i32;
     let mut stop = None;
     let mut stalled_input = None;

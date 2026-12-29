@@ -316,6 +316,15 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
     )
     .unwrap();
     f.executable(
+        "read-one",
+        "IFS= read -r line && printf 'read-one:%s\\n' \"$line\"",
+    );
+    f.executable(
+        "close-input",
+        "exec 0<&-; /bin/sleep .4; printf 'survived closed stdin\\n'",
+    );
+    f.executable("signal-input", "exec 0<&-; /bin/sleep .3; kill -TERM $$");
+    f.executable(
         "sudo-password",
         &format!(
             r#"
@@ -353,6 +362,7 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
                 exit 90 ;;
             *silent-empty*) /bin/sleep 15; exit 47 ;;
             *early-exit*) exit 61 ;;
+            loop-*|close-input|signal-input|-n1) exec "$@" ;;
         esac
         if IFS= read -r extra; then exit 97; fi
         printf 'received only the password\n' >> {}
@@ -437,7 +447,72 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
     );
 
     check_input_relay(&f, session, handler.clone());
+    check_unread_input(&f, session, handler.clone());
     check_sudo_disconnect(&f, session, handler, &HELD_ANSWER);
+}
+
+fn check_unread_input(f: &Fixture, session: &str, handler: Decision) {
+    fs::write(f.path.join("pam.d/sudo"), "auth required pam_permit.so\n").unwrap();
+    let task = f.spawn_with_limit(
+        session,
+        r#"
+        printf 'one\ntwo\nthree\n' > list
+        while IFS= read -r word; do sudo /bin/echo "loop-file-$word"; done < list
+        { sudo bin/read-one loop-read; IFS= read -r second; IFS= read -r third;
+          printf 'remaining:%s:%s\n' "$second" "$third"; } < list
+        printf 'one\ntwo\nthree\n' | while IFS= read -r word; do sudo /bin/echo "loop-pipe-$word"; done
+        (/bin/sleep .2; printf 'first from head\n'; /usr/bin/yes filler) | sudo /usr/bin/head -n1
+        echo head-status:${PIPESTATUS[1]}
+        /usr/bin/yes filler | sudo bin/close-input close-input
+        echo closed-input-status:"${PIPESTATUS[*]}"
+        /usr/bin/yes filler | sudo bin/signal-input signal-input
+        echo signal-input-status:"${PIPESTATUS[*]}"
+        "#,
+        Some(handler),
+        Default::default(),
+        Duration::from_secs(12),
+    );
+    assert!(task.success, "{task:?}");
+    let snapshot = f.finish_snapshot(
+        task.data["task_id"].as_str().unwrap(),
+        session,
+        Duration::from_secs(15),
+    );
+    let output = snapshot.output_preview;
+    let note = snapshot.program_door_result_note.unwrap();
+    for line in [
+        "loop-file-one",
+        "loop-file-two",
+        "loop-file-three",
+        "read-one:one",
+        "remaining:two:three",
+        "loop-pipe-one",
+        "first from head",
+        "head-status:0",
+        "survived closed stdin",
+        "closed-input-status:141 0",
+        "signal-input-status:141 143",
+    ] {
+        assert!(output.contains(line), "missing {line}: {output}");
+    }
+    if !output.contains("loop-pipe-two") || !output.contains("loop-pipe-three") {
+        assert!(
+            note.contains("`sudo` took input that `echo` didn't read"),
+            "{note}"
+        );
+    }
+    let warning = "`sudo` took input that `close-input` didn't read, so the rest of this command may be missing it. Give it none: `sudo close-input … < /dev/null`.";
+    assert_eq!(note.matches(warning).count(), 1, "{note}");
+    assert!(
+        !note.contains("`sudo` took input that `signal-input`"),
+        "{note}"
+    );
+    assert!(
+        !note.contains("`sudo` took input that `read-one`"),
+        "{note}"
+    );
+    assert!(!note.contains("invented-sudo-door-test-password"), "{note}");
+    assert!(!output.contains("`sudo` took input"), "{output}");
 }
 
 fn check_input_relay(f: &Fixture, session: &str, handler: Decision) {

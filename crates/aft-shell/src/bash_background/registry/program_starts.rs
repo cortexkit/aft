@@ -23,7 +23,7 @@ pub fn with_supervisor_for_test<T>(path: std::path::PathBuf, run: impl FnOnce() 
 }
 use crate::local_secret::helper::Connection;
 use crate::local_secret::program_door::results::{
-    read_results, ResultSlot, StartAudit, StartOutcome, StartResult, Visibility,
+    read_results, InputWarning, ResultSlot, StartAudit, StartOutcome, StartResult, Visibility,
 };
 use crate::local_secret::program_door::{OmittedNames, PreparedStart, Receipt, SUPERVISOR_ARG};
 use crate::local_secret::refusal::SudoRefusal;
@@ -166,13 +166,13 @@ fn saved_door_results(
         .map(|record| (record.start_id.clone(), record))
         .collect();
     for start in &mut allowed {
-        start.outcome = match evidence.remove(&start.start_id) {
+        (start.outcome, start.input_warning) = match evidence.remove(&start.start_id) {
             Some(result)
                 if start.task_id == result.task_id
                     && start.shown_call == result.shown_call
                     && start.visibility == result.visibility =>
             {
-                result.outcome
+                (result.outcome, result.input_warning)
             }
             _ => {
                 if warn {
@@ -180,7 +180,7 @@ fn saved_door_results(
                         "program door: no matching supervisor result for an allowed start"
                     );
                 }
-                StartOutcome::OutcomeUnknown
+                (StartOutcome::OutcomeUnknown, None)
             }
         };
     }
@@ -212,11 +212,19 @@ pub(super) fn rendered_door_results(
     let results = results
         .as_deref()
         .or(metadata.program_door_results.as_deref())?;
-    // A loop can start the same call many times. Saying it once is enough.
+    // A loop can start the same call many times. Say what ran once, but
+    // keep any input warning for each individual start that lost bytes.
     let mut lines = Vec::new();
-    for line in results.iter().filter_map(StartResult::reply_line) {
-        if !lines.contains(&line) {
+    let stopped = matches!(
+        metadata.status,
+        BgTaskStatus::Killed | BgTaskStatus::TimedOut
+    );
+    for start in results {
+        if let Some(line) = start.reply_line().filter(|line| !lines.contains(line)) {
             lines.push(line);
+        }
+        if !stopped && start.outcome == StartOutcome::Executed {
+            lines.extend(start.input_warning.iter().map(InputWarning::line));
         }
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
@@ -453,7 +461,7 @@ impl BgTaskRegistry {
         let task = task.clone();
         staged.reap(move |status| {
             let outcome = receipt.outcome().unwrap_or(StartOutcome::OutcomeUnknown);
-            registry.save_door_result(&task, &number, outcome);
+            registry.save_door_result(&task, &number, outcome, None);
             audit.settle(&program, outcome);
             if status.is_some() {
                 forget(control.path(), &number);
@@ -463,7 +471,13 @@ impl BgTaskRegistry {
         Ok(())
     }
 
-    fn save_door_result(&self, task: &BgTask, start_id: &str, outcome: StartOutcome) {
+    fn save_door_result(
+        &self,
+        task: &BgTask,
+        start_id: &str,
+        outcome: StartOutcome,
+        input_warning: Option<InputWarning>,
+    ) {
         let mut db = super::DeferredDbWrites::new(self, task);
         let Ok(mut state) = task.lock_state() else {
             return;
@@ -473,8 +487,11 @@ impl BgTaskRegistry {
             .program_door_results
             .as_mut()
             .and_then(|starts| starts.iter_mut().find(|start| start.start_id == start_id));
-        if let Some(start) = start.filter(|start| start.outcome != outcome) {
+        if let Some(start) =
+            start.filter(|start| start.outcome != outcome || start.input_warning != input_warning)
+        {
             start.outcome = outcome;
+            start.input_warning = input_warning;
             if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
                 crate::slog_warn!("program door: could not checkpoint start result: {error}");
             }
@@ -489,7 +506,10 @@ impl BgTaskRegistry {
         shown: &str,
         visibility: Visibility,
         launch: impl FnOnce() -> io::Result<crate::posix_spawn::Child>,
-    ) -> io::Result<(crate::posix_spawn::Child, Box<dyn FnOnce(bool) + Send>)> {
+    ) -> io::Result<(
+        crate::posix_spawn::Child,
+        Box<dyn FnOnce(bool, Option<InputWarning>) + Send>,
+    )> {
         let owner = result_owner().ok_or(io::ErrorKind::NotFound)?;
         let control = control(&task.paths)?;
         let mut random = [0; 8];
@@ -520,6 +540,7 @@ impl BgTaskRegistry {
                 shown_call: shown.clone(),
                 visibility,
                 outcome: StartOutcome::OutcomeUnknown,
+                input_warning: None,
             });
             if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
                 if let Some(starts) = &mut state.metadata.program_door_results {
@@ -581,10 +602,19 @@ impl BgTaskRegistry {
         let task = task.clone();
         Ok((
             child,
-            Box::new(move |reaped| {
+            Box::new(move |reaped, input_warning| {
                 let outcome = StartOutcome::Executed;
-                let _ = slot.write(&shown, outcome);
-                registry.save_door_result(&task, &number, outcome);
+                let input_warning = input_warning.filter(|_| {
+                    task.lock_state().is_ok_and(|state| {
+                        !state.kill_in_flight
+                            && !matches!(
+                                state.metadata.status,
+                                BgTaskStatus::Killed | BgTaskStatus::TimedOut
+                            )
+                    })
+                });
+                let _ = slot.write_with_input_warning(&shown, outcome, input_warning.clone());
+                registry.save_door_result(&task, &number, outcome, input_warning);
                 if reaped {
                     forget(control.path(), &number);
                     let _ = control.remove_file(&name);
@@ -717,6 +747,7 @@ mod tests {
             shown_call: shown.into(),
             outcome: StartOutcome::OutcomeUnknown,
             visibility: Visibility::OutsideSandbox,
+            input_warning: None,
         };
         metadata.program_door_results = Some(vec![
             allowed("0000000000000001", "added-cli deploy"),

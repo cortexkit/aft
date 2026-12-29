@@ -1,6 +1,6 @@
 //! Durable evidence of individual starts. Report ownership is process-local.
 
-use super::display::MAX_SHOWN_CHARACTERS;
+use super::display::{quote, MAX_SHOWN_CHARACTERS};
 use crate::bash_background::persistence::randomized_atomic_replace;
 use crate::sandbox_spawn::sandbox_escape::has_forbidden_command_character;
 use aft_base::pinned_dir::PinnedDir;
@@ -104,6 +104,50 @@ pub struct StartResult {
     pub shown_call: String,
     pub visibility: Visibility,
     pub outcome: StartOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_warning: Option<InputWarning>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputWarning {
+    name: Option<String>,
+}
+
+impl InputWarning {
+    pub(super) fn for_sudo(command: &str) -> Self {
+        use std::borrow::Cow;
+        let name = Path::new(command)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .filter(|name| {
+                valid_target(name)
+                    && matches!(
+                        aft_base::log_redact::aft_redactor(command),
+                        Cow::Borrowed(_)
+                    )
+                    && matches!(aft_base::log_redact::aft_redactor(name), Cow::Borrowed(_))
+            });
+        Self {
+            name: name.map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn line(&self) -> String {
+        let (target, call) = self
+            .name
+            .as_deref()
+            .filter(|name| valid_target(name))
+            .map_or_else(
+                || ("the command".into(), "sudo …".into()),
+                |name| (format!("`{name}`"), format!("sudo {} …", quote(name))),
+            );
+        format!("`sudo` took input that {target} didn't read, so the rest of this command may be missing it. Give it none: `{call} < /dev/null`.")
+    }
+}
+
+fn valid_target(name: &str) -> bool {
+    name.len() <= 255 && !name.starts_with('-') && !name.contains(['`', '/']) && valid_shown(name)
 }
 
 impl StartResult {
@@ -185,6 +229,15 @@ impl ResultSlot {
     }
 
     pub fn write(&self, shown_call: &str, outcome: StartOutcome) -> io::Result<()> {
+        self.write_with_input_warning(shown_call, outcome, None)
+    }
+
+    pub(crate) fn write_with_input_warning(
+        &self,
+        shown_call: &str,
+        outcome: StartOutcome,
+        input_warning: Option<InputWarning>,
+    ) -> io::Result<()> {
         if !valid_id(&self.start_id) || !valid_shown(shown_call) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -201,6 +254,7 @@ impl ResultSlot {
             shown_call: shown_call.into(),
             visibility: self.visibility,
             outcome,
+            input_warning,
         };
         randomized_atomic_replace(&directory, name, &serde_json::to_vec(&record)?)
     }

@@ -1,11 +1,12 @@
 //! Relays the command's input without sharing the password-delivery latch.
 
 use super::sign::Sign;
+mod accounting;
+pub(super) use accounting::Accounting;
+use accounting::{Availability, CHUNK};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::FileTypeExt;
-use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -13,38 +14,33 @@ use std::time::{Duration, Instant};
 const INPUT_GRACE: Duration = Duration::from_secs(10);
 pub(super) const PROMPT_LIMIT: Duration = Duration::from_secs(30);
 
-struct Chunk {
-    bytes: Vec<u8>,
-    read_at: Instant,
-}
-
 pub(super) struct Input {
-    reader: mpsc::Receiver<io::Result<Chunk>>,
+    accounting: Arc<Accounting>,
+    reader: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
     sign: Sign,
-    chunk: Option<Chunk>,
+    chunk: Option<Vec<u8>>,
     offset: usize,
     eof: bool,
     first_byte: Option<Instant>,
 }
 
 impl Input {
-    pub(super) fn new(source: File, sign: Sign) -> Self {
-        // Keep read-ahead bounded to a chunk at each end and one queued.
-        // Shared stdin can stall the reader, but not the monitor or stop.
-        let (sender, reader) = mpsc::sync_channel(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let cancelled = stop.clone();
-        std::thread::spawn(move || read_source(source, &cancelled, &sender));
+    pub(super) fn new(source: File, sign: Sign, pipe: io::PipeReader) -> Self {
         Self {
-            reader,
-            stop,
+            accounting: Arc::new(Accounting::new(source, pipe)),
+            reader: None,
+            stop: Arc::new(AtomicBool::new(false)),
             sign,
             chunk: None,
             offset: 0,
             eof: false,
             first_byte: None,
         }
+    }
+
+    pub(super) fn accounting(&self) -> Arc<Accounting> {
+        self.accounting.clone()
     }
 
     pub(super) fn saw_command(&mut self) -> bool {
@@ -61,12 +57,35 @@ impl Input {
         })
     }
 
-    pub(super) fn sample(&mut self) -> io::Result<()> {
-        if self.chunk.is_none() && !self.eof {
-            match self.reader.try_recv() {
-                Ok(Ok(chunk)) if chunk.bytes.is_empty() => self.eof = true,
+    pub(super) fn sample(&mut self, seen: bool) -> io::Result<()> {
+        if self.eof {
+            return Ok(());
+        }
+        if !seen {
+            match self.accounting.available(0) {
+                Ok(Availability::Pending) => {}
+                Ok(Availability::Data) => {
+                    self.first_byte.get_or_insert_with(Instant::now);
+                }
+                Ok(Availability::Eof) => self.eof = true,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+            return Ok(());
+        }
+        let reader = self.reader.get_or_insert_with(|| {
+            // Read only after the sign. Keep a chunk at each end and one
+            // queued; the reader may stall without holding up the monitor.
+            let (sender, reader) = mpsc::sync_channel(1);
+            let source = self.accounting.clone();
+            let cancelled = self.stop.clone();
+            std::thread::spawn(move || read_source(&source, &cancelled, &sender));
+            reader
+        });
+        if self.chunk.is_none() {
+            match reader.try_recv() {
+                Ok(Ok(chunk)) if chunk.is_empty() => self.eof = true,
                 Ok(Ok(chunk)) => {
-                    self.first_byte.get_or_insert(chunk.read_at);
                     self.chunk = Some(chunk);
                     self.offset = 0;
                 }
@@ -84,7 +103,7 @@ impl Input {
     /// make its own end of the pipe nonblocking without touching the caller's.
     pub(super) fn relay(
         &mut self,
-        pipe: &mut Option<ChildStdin>,
+        pipe: &mut Option<File>,
         saw_command: bool,
         no_password_left: bool,
     ) -> io::Result<()> {
@@ -93,7 +112,7 @@ impl Input {
         }
         if let (true, Some(chunk), Some(writer)) = (saw_command, &self.chunk, pipe.as_mut()) {
             nonblocking(writer.as_raw_fd())?;
-            match writer.write(&chunk.bytes[self.offset..]) {
+            match self.accounting.write(writer, &chunk[self.offset..]) {
                 Ok(n) => self.offset += n,
                 Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
                     // The command can close stdin without failing its start.
@@ -108,7 +127,7 @@ impl Input {
                     ) => {}
                 Err(err) => return Err(err),
             }
-            if self.offset == chunk.bytes.len() {
+            if self.offset == chunk.len() {
                 self.chunk = None;
             }
         }
@@ -131,50 +150,22 @@ fn input_deadline(
     deadline.max(first_byte + INPUT_GRACE)
 }
 
-fn read_source(mut source: File, stop: &AtomicBool, sender: &mpsc::SyncSender<io::Result<Chunk>>) {
-    let socket = source
-        .metadata()
-        .is_ok_and(|meta| meta.file_type().is_socket());
-    let fd = source.as_raw_fd();
+fn read_source(
+    source: &Accounting,
+    stop: &AtomicBool,
+    sender: &mpsc::SyncSender<io::Result<Vec<u8>>>,
+) {
     while !stop.load(Ordering::Acquire) {
-        let mut poll = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: poll points to a single live descriptor record.
-        let ready = unsafe { libc::poll(&mut poll, 1, 25) };
-        if ready == 0
-            || (ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted)
-        {
-            continue;
-        }
+        let ready = source.available(25);
         if stop.load(Ordering::Acquire) {
             return;
         }
-        let mut bytes = vec![0; 4096];
-        let read = if ready < 0 {
-            Err(io::Error::last_os_error())
-        } else if socket {
-            // SAFETY: recv can only write within bytes. MSG_DONTWAIT leaves
-            // the socket's shared open-file flags alone.
-            let n = unsafe {
-                libc::recv(
-                    fd,
-                    bytes.as_mut_ptr().cast(),
-                    bytes.len(),
-                    libc::MSG_DONTWAIT,
-                )
-            };
-            if n < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(n as usize)
-            }
-        } else {
-            // A sibling can consume the readiness event before this read.
-            // Only this reader can be stalled; the start can still end.
-            source.read(&mut bytes)
+        let mut bytes = vec![0; CHUNK];
+        let read = match ready {
+            Ok(Availability::Pending) => continue,
+            Ok(Availability::Eof) => Ok(0),
+            Ok(Availability::Data) => source.read(&mut bytes),
+            Err(error) => Err(error),
         };
         if stop.load(Ordering::Acquire) {
             return;
@@ -182,13 +173,7 @@ fn read_source(mut source: File, stop: &AtomicBool, sender: &mpsc::SyncSender<io
         let (item, done) = match read {
             Ok(n) => {
                 bytes.truncate(n);
-                (
-                    Ok(Chunk {
-                        bytes,
-                        read_at: Instant::now(),
-                    }),
-                    n == 0,
-                )
+                (Ok(bytes), n == 0)
             }
             Err(err)
                 if matches!(

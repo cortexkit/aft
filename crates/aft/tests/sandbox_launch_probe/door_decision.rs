@@ -497,6 +497,7 @@ fn check_landlock_result_recovery(f: &Fixture) {
         shown_call: shown.into(),
         outcome: StartOutcome::Executed,
         visibility: Visibility::OutsideSandbox,
+        input_warning: None,
     };
     let keep = row("0000000000000001", "added-cli keep");
     let remove = row("0000000000000002", "added-cli removed");
