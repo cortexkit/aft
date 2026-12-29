@@ -40,9 +40,11 @@ import {
   formatDroppedKeyWarnings,
   getManualInstallHint,
   getOnnxRuntimeInstallFailure,
+  getPiAgentDir,
   isHomeDirectoryRoot,
   observeFreshSessionStart,
   RevivableTransportPool,
+  readOwnApp,
   resolveCortexKitStorageRoot,
   resolveIndexes,
   setActiveLogger,
@@ -50,6 +52,7 @@ import {
   unknownDisabledTools,
 } from "@cortexkit/aft-bridge";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { clearPendingBashWaitDetach, interruptBashWaitsForInput } from "./bash-wait-detach.js";
 import {
   getActiveSessionId,
   handlePushedBgCompletion,
@@ -69,6 +72,9 @@ import {
   remoteRunsOffered,
   resolveBridgePoolTransportOptions,
 } from "./config.js";
+import { registerPiConfigErrorState, resolvePiBootstrapConfig } from "./config-error-state.js";
+import { startPiLiveConfigReload } from "./config-live-reload.js";
+import { detectPiHarness, recordActiveExtensionApi } from "./harness.js";
 import { bridgeLogger, error, flushLogs, log, warn } from "./logger.js";
 import {
   type ConfigureWarning,
@@ -76,14 +82,6 @@ import {
   formatFeatureAnnouncement,
   sendFeatureAnnouncement,
 } from "./notifications.js";
-
-// Register our logger with @cortexkit/aft-bridge before any bridge code runs.
-setActiveLogger(bridgeLogger);
-
-import { clearPendingBashWaitDetach, interruptBashWaitsForInput } from "./bash-wait-detach.js";
-import { registerPiConfigErrorState, resolvePiBootstrapConfig } from "./config-error-state.js";
-import { startPiLiveConfigReload } from "./config-live-reload.js";
-import { recordActiveExtensionApi } from "./harness.js";
 import { loadOmpInternalUrlRouter } from "./omp-internal-urls.js";
 import { MAGIC_CONTEXT_SUBAGENT_ENV, skipsEagerStartup } from "./session-kind.js";
 import { registerShutdownCleanup } from "./shutdown-hooks.js";
@@ -370,8 +368,7 @@ async function handleConfigureWarningsForSession(context: {
  * nothing that outlives the call starts here; see `startSessionWork`.
  */
 export default async function (pi: ExtensionAPI): Promise<void> {
-  recordActiveExtensionApi(pi);
-  const deliverConfigMigrationWarnings = (messages: readonly string[]) => {
+  const deliverStartupNotices = (messages: readonly string[]) => {
     for (const message of messages) {
       const notify = (pi as { ui?: { notify?: (message: string, type?: "warning") => void } }).ui
         ?.notify;
@@ -393,13 +390,24 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     }
   };
 
+  if (detectPiHarness(pi) === "pi") {
+    const ownership = await readOwnApp("pi", getPiAgentDir(), Date.now());
+    if (ownership.kind === "step-aside") {
+      deliverStartupNotices([ownership.message]);
+      return;
+    }
+    if (ownership.debug) bridgeLogger.debug(ownership.debug);
+  }
+
+  setActiveLogger(bridgeLogger);
+  recordActiveExtensionApi(pi);
   const projectRoot = process.cwd();
   // Load the AFT config before any binary, storage or index work. An unusable
   // configuration (a file that does not parse, a missing subc connection
   // file; retired keys are translated and never make it unusable) still loads the extension, in the config error state:
   // the tools register but every call fails with the error and its fix.
   const bootstrap = await resolvePiBootstrapConfig(projectRoot, (message) =>
-    deliverConfigMigrationWarnings([message]),
+    deliverStartupNotices([message]),
   );
   if (!bootstrap.ok) {
     registerPiConfigErrorState(pi, bootstrap.config, bootstrap.message);
@@ -407,11 +415,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   }
   const config = bootstrap.config;
   enqueueConfigParseWarnings(projectRoot, getConfigLoadErrors());
-  deliverConfigLoadNotices((message) => deliverConfigMigrationWarnings([message]));
+  deliverConfigLoadNotices((message) => deliverStartupNotices([message]));
   const unknownDisabled = unknownDisabledTools(config.disabled_tools ?? []);
   if (unknownDisabled.length > 0) {
     // One aggregated notice per load; unknown names stay inert and preserved.
-    deliverConfigMigrationWarnings([
+    deliverStartupNotices([
       `unknown_disabled_tools: disabled_tools lists names AFT does not know: ${unknownDisabled.join(", ")}`,
     ]);
   }
@@ -589,7 +597,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     // Warn once per load when hashline editing is requested but `read` or `edit`
     // is disabled; the tools that are still registered keep their normal behavior.
     warn(`[hashline] ${hashlineDowngrade.code}: ${hashlineDowngrade.message}`);
-    deliverConfigMigrationWarnings([hashlineDowngrade.message]);
+    deliverStartupNotices([hashlineDowngrade.message]);
   }
   pool.setConfigureOverride("edit_slot_survives", hashlineEditRegistered);
   // Tell Rust whether `aft_search` is registered for this surface so the
@@ -620,7 +628,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         reregisterBashTool(pi, ctx, surface.semantic);
       }
     },
-    notify: (message) => deliverConfigMigrationWarnings([message]),
+    notify: (message) => deliverStartupNotices([message]),
     refreshRevisionReadTools: () => refreshPiRevisionReadTools(pi, ctx, surface),
   });
 
