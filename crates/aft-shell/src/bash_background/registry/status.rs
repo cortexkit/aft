@@ -497,7 +497,7 @@ impl BgTaskRegistry {
         };
         let metadata = state.metadata.clone();
         drop(state);
-        let cached = super::super::recovery_hints::use_shared_recovery_preview()
+        let cached = super::recovery_hints::use_shared_recovery_preview()
             .then(|| self.saved_completion_preview(&metadata))
             .flatten();
         let mut preview = cached.unwrap_or_else(|| {

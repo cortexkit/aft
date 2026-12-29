@@ -192,7 +192,7 @@ impl BgTaskRegistry {
         let _render = TerminalRender::acquire(task);
         // A restricted reply bypasses the shared cache: its preview may omit
         // instructions other callers can use, or need to omit cached instructions.
-        let use_cache = super::super::recovery_hints::use_shared_recovery_preview();
+        let use_cache = super::recovery_hints::use_shared_recovery_preview();
         let (metadata, mut buffer, revision) = {
             let state = task.lock_state().ok()?;
             if !state.metadata.status.is_terminal() || state.metadata.mode == BgMode::Pty {

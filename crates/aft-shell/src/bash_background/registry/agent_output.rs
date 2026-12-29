@@ -188,7 +188,7 @@ impl BgTaskRegistry {
         raw: &TerminalOutputCache,
     ) -> (String, bool) {
         let _render = super::terminal_preview::TerminalRender::acquire(task);
-        let use_cache = super::super::recovery_hints::use_shared_recovery_preview();
+        let use_cache = super::recovery_hints::use_shared_recovery_preview();
         let (metadata, revision) = {
             let Ok(state) = task.lock_state() else {
                 return (TRUNCATED_PREVIEW_WITHHELD.into(), true);
