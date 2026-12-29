@@ -23,6 +23,8 @@ pub enum SpawnPlan {
         profile: SandboxProfile,
         launcher_path: PathBuf,
         task_launcher: Option<PathBuf>,
+        #[cfg(windows)]
+        project_root: PathBuf,
         #[cfg(all(unix, any(test, feature = "test-support")))]
         test_trust_anchor: Option<aft_net::local_secret::trusted_binary::TestTrustAnchor>,
     },

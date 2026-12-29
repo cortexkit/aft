@@ -6,6 +6,8 @@ use linux_mount_identity::MountIdentity;
 #[cfg(windows)]
 #[path = "pinned_dir/windows_owned.rs"]
 mod windows_owned;
+#[cfg(windows)]
+pub use windows_owned::WindowsOwnerContext;
 #[cfg(not(target_os = "linux"))]
 type MountIdentity = (u64, Vec<u8>);
 
@@ -28,6 +30,22 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+/// A file owner's relationship to the Windows process user.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowsFileOwner {
+    Administrators,
+    CurrentUser,
+    Other,
+}
+
+/// Which Windows token, if any, has enabled Administrators membership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowsAdminMembership {
+    Current,
+    Linked,
+    Neither,
+}
 
 #[derive(Debug)]
 pub struct PinnedDir {

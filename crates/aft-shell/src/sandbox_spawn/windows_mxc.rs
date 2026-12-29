@@ -158,11 +158,12 @@ pub(super) fn resolve(
     if let Err(plan) = admit(mode) {
         return plan;
     }
-    match profile::build(ctx, principal, session_dir, mode).and_then(|profile| {
+    match profile::build(ctx, principal, session_dir, mode).and_then(|(profile, project_root)| {
         Ok(SpawnPlan::Launcher {
             profile,
             launcher_path: std::env::current_exe().map_err(|error| error.to_string())?,
             task_launcher: None,
+            project_root,
         })
     }) {
         Ok(plan) => plan,

@@ -777,6 +777,8 @@ mod tests {
             profile,
             launcher_path: project.join("missing-launcher.exe"),
             task_launcher: None,
+            #[cfg(windows)]
+            project_root: project.into(),
             #[cfg(unix)]
             test_trust_anchor: None,
         }

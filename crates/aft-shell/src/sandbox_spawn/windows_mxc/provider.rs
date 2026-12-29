@@ -38,7 +38,7 @@ pub(crate) fn capture(
     else {
         unreachable!("only the launcher profile's scratch was updated");
     };
-    let environment = spawn::environment(plan, &profile.temp_dir, overrides)?;
+    let environment = spawn::environment(plan, &profile.temp_dir, overrides, |_| {})?;
     let path = environment
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
@@ -104,7 +104,7 @@ pub(crate) fn probe(
     let result = (|| {
         let mut profile = profile.clone();
         spawn::prepare_temp_in(&mut profile, &parent)?;
-        let mut environment = spawn::environment(plan, &profile.temp_dir, overrides)?;
+        let mut environment = spawn::environment(plan, &profile.temp_dir, overrides, |_| {})?;
         environment.retain(|name, _| name.to_str().is_some_and(|name| !withheld(name)));
         supervise(
             &profile,
