@@ -9,7 +9,7 @@ use crate::protocol::Response;
 use cortexkit_role_tool_provider::call::{self, CallStep};
 use cortexkit_role_tool_provider::stop_session::SessionKey as StopKey;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_protocol::{ErrorBody, Frame, FrameType};
@@ -20,6 +20,7 @@ mod build_job;
 #[cfg(test)]
 mod build_job_tests;
 mod census;
+mod closed_shell;
 mod program_job;
 #[cfg(test)]
 mod program_job_tests;
@@ -165,6 +166,7 @@ struct Call {
     job: bool,
     /// The task of a shell command that started on this machine.
     local_task: Option<Box<str>>,
+    shell: Option<Box<closed_shell::Shell>>,
     handoff: Handoff,
     gate_checked: bool,
 }
@@ -335,6 +337,7 @@ impl Drop for CustodyCompletion {
 /// reply: later calls of the step wait out the bound for it instead.
 #[derive(Default)]
 struct Registry {
+    closed_shells: HashSet<Request>,
     steps: HashMap<StepKey, Step>,
     recent: HashMap<StepKey, Recent>,
     calls: HashMap<Request, Call>,
@@ -502,6 +505,7 @@ impl Registry {
     }
 
     fn expire(&mut self, now: Instant) {
+        self.settle_closed_shells(now);
         // Forgetting a request never finishes its position on a settlement
         // from before the request arrived: its arrival withdrew that one.
         self.recent
@@ -525,8 +529,14 @@ impl Registry {
         // Forget stale observations, but leave a queued request to its own
         // dispatch deadline even if the frame loop was suspended.
         let count = self.steps.len();
+        let closed_shell_steps: HashSet<_> = self
+            .closed_shells
+            .iter()
+            .map(|request| &self.calls[request].step)
+            .collect();
         self.steps.retain(|key, step| {
             now - step.touched < RECENT_IDLE
+                || closed_shell_steps.contains(key)
                 || self
                     .waiters
                     .keys()
@@ -551,6 +561,7 @@ impl Registry {
 
     fn finish(&mut self, request: Request, now: Instant, why: Reason) -> bool {
         self.release_waiter(request, now, why);
+        self.closed_shells.remove(&request);
         let Some(call) = self.calls.remove(&request) else {
             return false;
         };
@@ -835,6 +846,15 @@ impl StepOrder {
         let job = build_job::is_job(&frame);
         let access = frame_access(&frame);
         let writes = access == FileAccess::Write;
+        let shell = writes
+            && frame.body().is_ok_and(|body| {
+                matches!(
+                    body["name"]
+                        .as_str()
+                        .and_then(crate::tool_gate::canonical_tool_name),
+                    Some("bash" | "powershell")
+                )
+            });
         let reads_only = access == FileAccess::Read;
         registry.expire(now);
         let existing = registry.calls.get(&request);
@@ -906,6 +926,7 @@ impl StepOrder {
                     background_shell,
                     job,
                     local_task: None,
+                    shell: shell.then(Box::default),
                     handoff: Handoff::default(),
                     gate_checked: gate,
                 },
@@ -1049,9 +1070,10 @@ impl StepOrder {
     }
 
     pub(super) async fn next_dispatch(&self) -> ReadyFrame {
+        use futures_util::StreamExt as _;
         loop {
             let changed = self.changed.notified();
-            let until = {
+            let (until, mut commands) = {
                 let mut registry = self.registry.lock().unwrap();
                 let now = Instant::now();
                 registry.expire(now);
@@ -1149,7 +1171,10 @@ impl StepOrder {
                         resume: Resume::Allowed,
                     };
                 }
-                registry
+                // Arm the completion waits before reading the deadline so a
+                // command that finishes or becomes unobservable wakes the gate.
+                let commands = registry.closed_shell_changes();
+                let until = registry
                     .waiters
                     .values()
                     .filter_map(|waiter| {
@@ -1175,15 +1200,20 @@ impl StepOrder {
                             .filter(|&until| now < until),
                     )
                     .chain(registry.reader_expiry())
-                    .min()
+                    .chain(registry.closed_shell_deadline())
+                    .min();
+                (until, commands)
             };
-            if let Some(until) = until {
-                tokio::select! {
-                    _ = changed => {},
-                    _ = tokio::time::sleep_until(until) => {},
-                }
-            } else {
-                changed.await;
+            tokio::select! {
+                _ = changed => {},
+                _ = commands.next(), if !commands.is_empty() => {},
+                _ = async {
+                    if let Some(until) = until {
+                        tokio::time::sleep_until(until).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {},
             }
         }
     }
@@ -1231,6 +1261,11 @@ impl StepOrder {
         };
         if let Some((_, record)) = registry.overtaken.get_mut(&request) {
             record.answered();
+        }
+        // A reply queued just before close can arrive while the command is still
+        // running. Once the route is gone, only the task can report its end.
+        if registry.waits_for_closed_shell_end(request) {
+            return;
         }
         let changed = if handed_off {
             registry.answer_handoff(request, now)
@@ -1531,6 +1566,7 @@ impl StepOrder {
         let frames = registry.take_pending(false, Reason::RouteClosed, |_, request, _| {
             request.0 == route
         });
+        registry.close_shells(route, now);
         drop(registry);
         self.changed.notify_one();
         frames

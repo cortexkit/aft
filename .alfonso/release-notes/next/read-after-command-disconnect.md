@@ -1,0 +1,1 @@
+- Reads waiting for a command in the same step can continue when it ends, even if its connection closed.

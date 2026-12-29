@@ -686,6 +686,17 @@ impl BgTaskRegistry {
         task.is_terminal()
     }
 
+    /// Subscribe independently of the caller's wait or completion notice delivery.
+    /// Task lookup can read storage; callers on the frame loop must do it elsewhere.
+    pub fn command_end(
+        &self,
+        task_id: &str,
+        session_id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<CommandEnd>> {
+        let task = self.task_for_session(task_id, session_id)?;
+        Some(task.remote_control.subscribe())
+    }
+
     /// Read a finished task's files without registering tasks, rewriting records,
     /// or starting threads to monitor surviving processes.
     pub fn terminal_status_from_disk(
