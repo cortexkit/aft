@@ -2286,7 +2286,7 @@ mod tests {
                 assert!(reply.data["output_page_text"]
                     .as_str()
                     .unwrap()
-                    .contains("withheld"));
+                    .contains("left out here"));
             }
             assert_eq!(reply.data["output_next_offset"], 1024);
             assert_eq!(reply.data["output_has_more"], false);

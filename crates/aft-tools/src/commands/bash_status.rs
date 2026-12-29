@@ -1030,7 +1030,7 @@ mod tests {
             let page = response.data["output_page_text"].as_str().unwrap();
             assert!(page.contains("first line"), "{page:?}");
             assert!(
-                page.contains("withheld") && !page.contains("opaque"),
+                page.contains("left out here") && !page.contains("opaque"),
                 "{page:?}"
             );
             let bytes = base64::engine::general_purpose::STANDARD
@@ -1062,7 +1062,7 @@ mod tests {
         let first = page();
         assert!(
             first.contains("ready")
-                && first.contains("withheld")
+                && first.contains("left out here")
                 && !first.contains("synthetic-password"),
             "{first:?}"
         );
