@@ -14,6 +14,8 @@ pub mod closed_login;
 #[cfg(target_os = "linux")]
 mod control_rollback;
 pub(crate) mod counted_mutex;
+#[cfg(unix)]
+mod detached_output;
 mod earlier_step_call;
 pub use earlier_step_call::EarlierStepCall;
 mod exit_observer;

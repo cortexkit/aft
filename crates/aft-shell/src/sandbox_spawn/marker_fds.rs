@@ -179,7 +179,7 @@ pub(super) fn open_descriptor_snapshot() -> std::io::Result<Vec<RawFd>> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn list_open_descriptors() -> std::io::Result<Vec<RawFd>> {
+pub(crate) fn list_open_descriptors() -> std::io::Result<Vec<RawFd>> {
     let directory = if cfg!(target_os = "linux") {
         "/proc/self/fd"
     } else {
@@ -199,7 +199,7 @@ fn list_open_descriptors() -> std::io::Result<Vec<RawFd>> {
 }
 
 #[cfg(target_os = "macos")]
-fn list_open_descriptors() -> std::io::Result<Vec<RawFd>> {
+pub(crate) fn list_open_descriptors() -> std::io::Result<Vec<RawFd>> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct ProcFdInfo {

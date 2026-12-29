@@ -711,12 +711,19 @@ impl BgTaskRegistry {
         }
         let guard = task.completion_secrets.lock().ok()?;
         let empty = crate::log_redact::SecretValues::default();
+        let secrets = self.with_chat_output_masks(
+            session_id,
+            guard
+                .as_ref()
+                .or_else(|| restart_safe.then_some(&empty))?
+                .clone(),
+        );
         Self::mask_window_with_values(
             bytes,
             range,
             starts_capture,
             ends_capture,
-            guard.as_ref().or_else(|| restart_safe.then_some(&empty))?,
+            &secrets,
             ticket_digest.as_deref(),
         )
         .ok()
@@ -757,7 +764,8 @@ impl BgTaskRegistry {
         let result = metadata
             .ok_or_else(|| UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD))
             .and_then(|metadata| {
-                let values = super::agent_output::agent_secret_values(&metadata, task.as_deref())?;
+                let values =
+                    super::agent_output::agent_secret_values(self, &metadata, task.as_deref())?;
                 if !watch_starts_after_cut_fragment(
                     capture_offset,
                     bytes,
@@ -827,12 +835,13 @@ impl BgTaskRegistry {
             }
             &empty
         };
+        let secrets = self.with_chat_output_masks(&task.session_id, secrets.clone());
         let rendered = Self::mask_window_with_values(
             bytes,
             range,
             starts_capture,
             ends_capture,
-            secrets,
+            &secrets,
             ticket_digest.as_deref(),
         )?;
         drop(guard);
@@ -1065,10 +1074,11 @@ impl BgTaskRegistry {
             let (text, truncated, _) = withheld_preview(reason, cache);
             (text, truncated)
         };
-        let secrets = match super::agent_output::agent_secret_values(metadata, task.as_deref()) {
-            Ok(values) => values,
-            Err(error) => return withhold(error.reason),
-        };
+        let secrets =
+            match super::agent_output::agent_secret_values(self, metadata, task.as_deref()) {
+                Ok(values) => values,
+                Err(error) => return withhold(error.reason),
+            };
         let Some(paths) = task.as_ref().map(|task| &task.paths).or(paths) else {
             return withhold(TRUNCATED_PREVIEW_WITHHELD);
         };
@@ -1098,6 +1108,7 @@ impl BgTaskRegistry {
         let Some(secrets) = secrets else {
             return withheld_preview(RESTART_PREVIEW_WITHHELD, cache);
         };
+        let secrets = &self.with_chat_output_masks(&metadata.session_id, secrets.clone());
         if cache.output_preview.is_empty() {
             let blob_lines =
                 matches!(cache.kind, TerminalOutputKind::PlainBlob { .. }).then_some(0);
@@ -1331,11 +1342,13 @@ impl BgTaskRegistry {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        let masked = match guard.as_deref().and_then(Option::as_ref) {
-            Some(secrets) => secrets.redact(text),
-            None if metadata.has_safe_completion_redaction_after_restart() => aft_redactor(text),
+        let values = match guard.as_deref().and_then(Option::as_ref) {
+            Some(secrets) => secrets.clone(),
+            None if metadata.has_safe_completion_redaction_after_restart() => Default::default(),
             None => return crate::log_redact::SECRET_PLACEHOLDER.into(),
         };
+        let values = self.with_chat_output_masks(&metadata.session_id, values);
+        let masked = values.redact(text);
         crate::log_redact::redact_ticket_digest(
             &masked,
             metadata.completion_ticket_digest.as_deref(),
@@ -1356,10 +1369,16 @@ impl BgTaskRegistry {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        let masked = match guard.as_deref().and_then(Option::as_ref) {
-            Some(secrets) => secrets.redact(text),
-            None => aft_redactor(text),
-        };
+        let values = guard
+            .as_deref()
+            .and_then(Option::as_ref)
+            .cloned()
+            .unwrap_or_default();
+        let values = task.as_ref().map_or_else(
+            || values.clone(),
+            |task| self.with_chat_output_masks(&task.session_id, values.clone()),
+        );
+        let masked = values.redact(text);
         let secret_redaction_changed = matches!(&masked, Cow::Owned(_));
         let Ok(masked) = crate::log_redact::redact_ticket_digest(&masked, ticket_digest.as_deref())
         else {

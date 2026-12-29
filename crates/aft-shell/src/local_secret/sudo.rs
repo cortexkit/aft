@@ -1943,6 +1943,92 @@ os.write(1, b'root custody accepted\n')
     }
 
     #[test]
+    fn output_reader_sudo_card_masks_its_own_output_without_a_prior_mask() {
+        use crate::bash_background::{persistence, BgTaskStatus, HardKill};
+        use crate::sandbox_spawn::SpawnPlan;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("sudo");
+        std::fs::write(
+            &executable,
+            concat!(
+                "#!/bin/sh\n",
+                "printf '%s' \"$SUDO_PROMPT\" >&2\n",
+                "IFS= read -r password || exit 9\n",
+                "printf 'out: %s\\n' \"$password\"\n",
+                "printf 'err: %s\\n' \"$password\" >&2\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let argv = fake_argv();
+        let command = crate::local_secret::statement::quote_argv(&argv).unwrap();
+        let password = b"stand-in-sudo-password";
+        let (launch, _, _owner) = handoff(password, argv);
+        let registry = launch.registry.clone();
+        let observer: Arc<dyn ProcessObserver> =
+            Arc::new(FakeObserver(Mutex::new(Some(observation()))));
+        let task = execution::with_test_process(executable, observer, || {
+            with_handoff(launch, || {
+                registry.spawn(
+                    SpawnPlan::Unsandboxed,
+                    &command,
+                    "fake-session".into(),
+                    root.path().to_owned(),
+                    Default::default(),
+                    HardKill::After(Duration::from_secs(30)),
+                    None,
+                    root.path().to_owned(),
+                    4,
+                    true,
+                    false,
+                    Some(root.path().to_owned()),
+                )
+            })
+        })
+        .unwrap()
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = registry
+                .status(
+                    &task,
+                    "fake-session",
+                    Some(root.path()),
+                    Some(root.path()),
+                    8192,
+                )
+                .unwrap();
+            if status.info.status.is_terminal() {
+                assert_eq!(status.info.status, BgTaskStatus::Completed);
+                assert!(!status.output_incomplete);
+                assert!(!status.output_preview.contains("stand-in-sudo-password"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "stand-in sudo did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let session = persistence::session_tasks_dir(root.path(), "fake-session");
+        let paths = persistence::resolve_task_layout(&session, &task)
+            .unwrap()
+            .paths;
+        assert!(!paths.control_dir.join("output-reader").exists());
+        for (path, prefix) in [(paths.stdout, b"out: "), (paths.stderr, b"err: ")] {
+            let bytes = std::fs::read(path).unwrap();
+            assert!(bytes.starts_with(prefix));
+            assert!(bytes
+                .windows(b"{{ck-secret:local-".len())
+                .any(|window| window == b"{{ck-secret:local-"));
+            assert!(!bytes
+                .windows(password.len())
+                .any(|window| window == password));
+        }
+        registry.shutdown();
+    }
+
+    #[test]
     fn fake_sudo_receives_exact_short_and_empty_passwords_with_agent_lifetime_masks() {
         use std::os::unix::fs::PermissionsExt;
         for password in [b"short".as_slice(), b"".as_slice()] {

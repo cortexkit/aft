@@ -43,7 +43,7 @@ impl BgTaskRegistry {
             full_output_path: None,
             full_output_error: None,
         };
-        let secrets = match agent_secret_values(&metadata, Some(&task)) {
+        let secrets = match agent_secret_values(self, &metadata, Some(&task)) {
             Ok(values) => values,
             Err(error) => return Some(omitted(error.reason.into())),
         };

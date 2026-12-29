@@ -975,9 +975,7 @@ impl BgTaskRegistry {
         match plan {
             KillSignalPlan::Nothing => {}
             KillSignalPlan::DrainPipes(marker) => {
-                self.inner
-                    .local_secret_masks
-                    .finish_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE);
+                self.finish_task_pipe_drain(&task);
                 self.finalize_from_marker(&task, marker, None)?;
             }
             #[cfg(any(windows, test, feature = "test-support"))]
@@ -1110,10 +1108,7 @@ impl BgTaskRegistry {
                 let child_exit_observed = verified_kill::reap_within(&mut child);
                 #[cfg(unix)]
                 let sudo_refusal = child_pid.and_then(crate::local_secret::sudo::finish_capture);
-                let pipe_drain = self
-                    .inner
-                    .local_secret_masks
-                    .finish_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE);
+                let (pipe_drain, output_withheld) = self.finish_task_pipe_drain(&task);
                 #[cfg(feature = "test-timing-hooks")]
                 if scope_diagnostic {
                     crate::slog_info!("scope diagnostic phase=child_reaped task={task_id} observed={child_exit_observed} natural_marker={natural_exit_before_signal:?} elapsed_ms={}", diagnostic_start.elapsed().as_millis());
@@ -1133,6 +1128,7 @@ impl BgTaskRegistry {
                 }
                 state.kill_in_flight = false;
                 state.child_exit_observed |= child_exit_observed;
+                state.metadata.output_withheld |= output_withheld;
                 #[cfg(unix)]
                 if let Some(refusal) = sudo_refusal {
                     state.metadata.sudo_refusal = Some(refusal);

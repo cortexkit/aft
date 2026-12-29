@@ -665,6 +665,8 @@ pub struct PersistedTask {
     /// Capture did not finish cleanly; independent of the command's exit status.
     #[serde(default, skip_serializing_if = "is_false")]
     pub output_incomplete: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) detached_output: bool,
     /// Who started the task and the key they gave the call. Absent on records
     /// written before AFT recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -897,6 +899,7 @@ impl PersistedTask {
             sandbox_temp_delete_at: None,
             status_reason: None,
             output_incomplete: false,
+            detached_output: false,
             call_key,
             schema_pin: super::current_schema_pin(),
             display: crate::bash_background::frames::current_task(),
@@ -1129,6 +1132,7 @@ impl From<BashTaskRow> for PersistedTask {
             sandbox_temp_delete_at: None,
             status_reason: None,
             output_incomplete: false,
+            detached_output: false,
             call_key: None,
             schema_pin: None,
             display: None,

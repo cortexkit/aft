@@ -124,7 +124,7 @@ fn task_scope_placement_never_retries_a_released_gate() {
     child.stdin.take().unwrap().write_all(b"run\n").unwrap();
     child.wait().unwrap();
     let r = BgTaskRegistry::default();
-    let result = r.place_task_scope(&mut child, &launch, &Default::default());
+    let result = r.place_task_scope(&mut child, &launch, &Default::default(), None);
     assert!(
         result.unwrap_err().contains("exited before placement"),
         "released gate allowed a payload retry"
@@ -146,7 +146,14 @@ fn task_scope_placement_refuses_a_live_unplaced_child() {
     let observed = stopped.clone();
     let result = super::super::task_scope::with_stop_observer_for_test(
         move |unit| observed.borrow_mut().push(unit.to_owned()),
-        || BgTaskRegistry::default().place_task_scope(&mut child, &launch, &Default::default()),
+        || {
+            BgTaskRegistry::default().place_task_scope(
+                &mut child,
+                &launch,
+                &Default::default(),
+                None,
+            )
+        },
     );
     assert!(result
         .as_ref()

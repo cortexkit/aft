@@ -12,6 +12,7 @@ use std::borrow::Cow;
 mod tests;
 
 pub(super) fn agent_secret_values(
+    registry: &BgTaskRegistry,
     metadata: &PersistedTask,
     live: Option<&BgTask>,
 ) -> Result<SecretValues, UnavailablePreview> {
@@ -21,7 +22,7 @@ pub(super) fn agent_secret_values(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }) {
-        return Ok(values);
+        return Ok(registry.with_chat_output_masks(&metadata.session_id, values));
     }
     if metadata.completion_has_secret_placeholders == Some(true)
         || secret_rules::placeholder::contains_placeholder_prefix_loose(&metadata.command)
@@ -43,10 +44,13 @@ pub(super) fn agent_secret_values(
                 && (metadata.remote.is_none() || !crate::exec_remote::denied_environment_name(name))
         })
         .collect();
-    Ok(SecretValues::from_environment(
-        environment
-            .iter()
-            .map(|(key, value)| (key.as_os_str(), value.as_os_str())),
+    Ok(registry.with_chat_output_masks(
+        &metadata.session_id,
+        SecretValues::from_environment(
+            environment
+                .iter()
+                .map(|(key, value)| (key.as_os_str(), value.as_os_str())),
+        ),
     ))
 }
 
@@ -96,6 +100,20 @@ pub(super) fn capture_prefixes(buffer: &BgBuffer) -> [u64; 2] {
 }
 
 impl BgTaskRegistry {
+    pub(super) fn with_chat_output_masks(
+        &self,
+        session: &str,
+        values: SecretValues,
+    ) -> SecretValues {
+        #[cfg(unix)]
+        return values.with_local_output_masks(self.inner.local_secret_masks.reply_masks(session));
+        #[cfg(not(unix))]
+        {
+            let _ = session;
+            values
+        }
+    }
+
     #[doc(hidden)]
     pub fn agent_pty_screen(
         &self,
@@ -123,7 +141,7 @@ impl BgTaskRegistry {
         let Some(metadata) = metadata else {
             return TRUNCATED_PREVIEW_WITHHELD.into();
         };
-        match agent_secret_values(&metadata, task.as_deref()) {
+        match agent_secret_values(self, &metadata, task.as_deref()) {
             Ok(values) => {
                 // A key's BEGIN line may be above the visible rows, or on an
                 // earlier page of a full-screen program.

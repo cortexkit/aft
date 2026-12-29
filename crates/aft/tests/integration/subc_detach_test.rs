@@ -49,7 +49,7 @@ fn background_bash_survives_restart(database_open_delay_ms: Option<u64>) {
         let conn_dir = tempfile::tempdir().expect("connection tempdir");
         let config_home = tempfile::tempdir().expect("config home tempdir");
         let data_home = tempfile::tempdir().expect("data home tempdir");
-        write_user_config(config_home.path(), storage.path());
+        write_user_config_with_local_secrets(config_home.path(), storage.path(), true);
 
         let listener = write_connection_file(conn_dir.path()).await;
         let conn_path = conn_dir.path().join("subc-connection.json");
@@ -59,7 +59,11 @@ fn background_bash_survives_restart(database_open_delay_ms: Option<u64>) {
         // Declare after all TempDirs: Rust drops locals in reverse declaration
         // order, so this guard writes the sentinel before any TempDir removes its directory.
         let _stop_guard = ReleaseOnDrop::new(stop.clone());
-        let command = sentinel_command(&ready, &stop);
+        let command = format!(
+            "set -e; touch {ready}; for ((i=0; i<300; i++)); do if [ -f {stop} ]; then printf 'sentinel-stopped\\n'; exit 0; fi; printf 'sentinel-tick %s\\n' \"$i\"; printf '.' >> {ready}; sleep 0.2; done; exit 1",
+            ready = shell_quote(&ready),
+            stop = shell_quote(&stop),
+        );
 
         let mut first_module = ModuleProcess::spawn(&conn_path, config_home.path(), data_home.path());
         let mut stream = accept_module(&listener).await;
@@ -99,6 +103,12 @@ fn background_bash_survives_restart(database_open_delay_ms: Option<u64>) {
         );
         drop(stream);
         assert_process_alive(child_pid, "background child after module process-group SIGTERM");
+        let gap_start = std::fs::metadata(&ready).unwrap().len();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::metadata(&ready).unwrap().len() <= gap_start {
+            assert!(Instant::now() < deadline, "command stopped printing while AFT was away");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
         let mut second_module = ModuleProcess::spawn_with_database_open_delay(
             &conn_path, config_home.path(), data_home.path(), database_open_delay_ms,
@@ -988,6 +998,10 @@ fn assert_lsp_shutdown_phase_recorded(events: &str) {
 }
 
 pub(super) fn write_user_config(config_home: &Path, storage: &Path) {
+    write_user_config_with_local_secrets(config_home, storage, false);
+}
+
+fn write_user_config_with_local_secrets(config_home: &Path, storage: &Path, enabled: bool) {
     let config_dir = config_home.join("cortexkit");
     std::fs::create_dir_all(&config_dir).expect("create user config dir");
     std::fs::write(
@@ -995,6 +1009,7 @@ pub(super) fn write_user_config(config_home: &Path, storage: &Path) {
         serde_json::to_string(&json!({
             "storage_dir": storage,
             "bash": { "background": true },
+            "secrets": { "local": { "enabled": enabled } },
             "indexes": { "trigram": false, "semantic": false, "callgraph": false },
         }))
         .expect("serialize user config"),
