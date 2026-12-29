@@ -148,6 +148,7 @@ fn personal_subagent_gets_the_main_catalog_and_role_under_each_preset() {
     let (_dir, root) = test_support::test_root("personal-presets");
     let ctx = test_support::test_ctx();
     let executor = Executor::new();
+    assert!(executor.register_actor(root.clone(), Arc::clone(&ctx)));
     let main = chat_route(&root, "main", ScopeKind::Head, true);
     let child = chat_route(&root, "child", ScopeKind::Worker, true);
     let worker = chat_route(&root, "worker", ScopeKind::Worker, false);
