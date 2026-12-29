@@ -219,6 +219,13 @@ pub(super) fn allowed_arguments(name: &str, arguments: &Value) -> bool {
     tool(name).is_some()
 }
 
+pub(super) fn is_file_tool(name: &str) -> bool {
+    matches!(
+        tool(name),
+        Some(Tool::Read | Tool::Edit | Tool::Arguments | Tool::Observe)
+    )
+}
+
 pub(super) fn unoffered_argument(key: &str) -> bool {
     matches!(
         key,

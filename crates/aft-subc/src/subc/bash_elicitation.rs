@@ -37,7 +37,10 @@ pub struct PendingBashAsk {
     pub(super) grants: Vec<String>,
     /// The call as the repeat breaker counts it, observed once the ask is
     /// allowed and the command answers.
-    pub(super) repeat: Option<crate::run_tool_call::RepeatObservation>,
+    pub(super) repeat: Option<(
+        std::sync::Weak<AppContext>,
+        crate::run_tool_call::RepeatObservation,
+    )>,
     /// The caller is a delegated worker session (the call body's flag).
     pub(super) worker_session: bool,
     /// The call selected the catalog's worker preset rather than a plugin flag.
@@ -284,7 +287,10 @@ async fn settle_pending_bash_ask_denied(
         }
         personal_permissions::declined(&pending.request_id, "run", &personal.command)
     });
-    let completion = bash::bash_permission_denied_completion(
+    let repeat = pending
+        .repeat
+        .filter(|_| routes.contains_key(&pending.route) || pending.custody_identity.is_some());
+    let completion = bash::bash_permission_terminal_completion(
         pending.route,
         pending.tool_corr,
         pending.tool_flags,
@@ -293,6 +299,7 @@ async fn settle_pending_bash_ask_denied(
         pending.request_id,
         pending.format_context,
         response,
+        repeat.and_then(|(ctx, repeat)| ctx.upgrade().map(|ctx| (ctx, repeat))),
     );
     bash::handle_bash_deferred_completion(
         tx,
@@ -514,7 +521,12 @@ pub(super) async fn handle_bash_elicitation_reply(
     // Only results returned through LedgerEdge::ready can set authorization_failed;
     // consumer-sent elicitation errors still take the ordinary denial path.
     if authorization_failed {
-        let completion = bash::bash_authorization_failed_completion(
+        let response = Response::error(
+            &pending.request_id,
+            "database_unavailable",
+            tool_provider::AUTHORIZATION_FAILURE_MESSAGE,
+        );
+        let completion = bash::bash_permission_terminal_completion(
             pending.route,
             pending.tool_corr,
             pending.tool_flags,
@@ -522,6 +534,8 @@ pub(super) async fn handle_bash_elicitation_reply(
             pending.root,
             pending.request_id,
             pending.format_context,
+            Some(response),
+            None,
         );
         return bash::handle_bash_deferred_completion(
             tx,
@@ -626,7 +640,7 @@ pub(super) async fn handle_bash_elicitation_reply(
                 // pending ask; only the direct production caller passes one.
                 None,
                 Some(pending.grants),
-                pending.repeat,
+                pending.repeat.map(|(_, repeat)| repeat),
                 pending.worker_session,
                 pending.worker_preset,
                 access_grants::alfonso_worker(identity),

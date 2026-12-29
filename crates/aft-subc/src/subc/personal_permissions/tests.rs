@@ -13,19 +13,24 @@ fn stamp(kind: &str, owner: &str, agent: Option<&str>, authorized: bool) -> Scop
 fn personal_trial_requires_every_authenticated_bind_fact() {
     let capability = [CAPABILITY.to_owned()];
     let caps = Some(capability.as_slice());
-    let own = stamp("head", "thalamus-harness", None, true);
-    assert!(for_bind(Some(&own), caps));
-    let child = stamp("worker", "thalamus-harness", None, true);
-    assert!(for_bind(Some(&child), caps));
+    // The service lists the harness module among the owners of personal scopes,
+    // not among those that `owner_authorized` speaks of.
+    for authorized in [false, true] {
+        for kind in ["head", "worker"] {
+            let own = stamp(kind, "thalamus-harness", None, authorized);
+            assert!(for_bind(Some(&own), caps), "{own:?}");
+        }
+    }
+    let own = stamp("head", "thalamus-harness", None, false);
+    let child = stamp("worker", "thalamus-harness", None, false);
     let other_capability = ["asks_person/v2".into()];
     assert!(!for_bind(Some(&child), Some(&other_capability)));
     assert!(!for_bind(Some(&child), None));
-    for (owner, agent, verified) in [
-        ("prefrontal-core", None, true),
-        ("thalamus-harness", Some("agent-1"), true),
-        ("thalamus-harness", None, false),
+    for (owner, agent) in [
+        ("prefrontal-core", None),
+        ("thalamus-harness", Some("agent-1")),
     ] {
-        let unproven = stamp("worker", owner, agent, verified);
+        let unproven = stamp("worker", owner, agent, true);
         assert!(marked(Some(&unproven)) && !for_bind(Some(&unproven), caps));
     }
     let mut unknown: Value = serde_json::to_value(&child).unwrap();
@@ -49,7 +54,6 @@ fn personal_trial_requires_every_authenticated_bind_fact() {
             caps,
         ),
         (Some(stamp("head", "prefrontal-core", None, true)), caps),
-        (Some(stamp("head", "thalamus-harness", None, false)), caps),
         (Some(own), None),
         (None, caps),
     ] {

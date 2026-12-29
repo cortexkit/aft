@@ -70,6 +70,106 @@ fn dispatch_read_rules_probe(req: RawRequest, ctx: &AppContext) -> Response {
     }
 }
 
+fn dispatch_only_deferred_probe(req: RawRequest, ctx: &AppContext) -> Response {
+    match req.command.as_str() {
+        "semantic_search" | "inspect" => Response::error(
+            req.id,
+            "sync_dispatch",
+            "this fixture must use the deferred handler",
+        ),
+        _ => real_configure_bridge_dispatch(req, ctx),
+    }
+}
+
+#[test]
+fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
+    run_subc_bridge_production_test_with_dispatch(
+        "personal_read_rules_survive_the_deferred_service_search_and_inspect",
+        Duration::from_secs(90),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream,
+                root1,
+                executor,
+                ..
+            } = open_fake_daemon_session(input).await;
+            let root = root1.canonicalize().unwrap();
+            let hold = aft_index::data_layer::runtime::hold_builds_for_test(&root);
+            std::fs::write(
+                root1.join("open.rs"),
+                "pub fn paired_probe() {}\n// TODO: open deferred rule probe\n",
+            )
+            .unwrap();
+            std::fs::write(
+                root1.join("closed.rs"),
+                "pub fn paired_probe() {}\n// TODO: closed deferred rule probe\n",
+            )
+            .unwrap();
+            bind_chat_configured(
+                &mut stream,
+                &root1,
+                CH,
+                410,
+                "opencode",
+                "head",
+                "personal-test",
+                json!({"indexes":{"trigram":true,"semantic":false,"callgraph":false}}),
+            )
+            .await;
+            let actor = executor
+                .actor_context(&ProjectRootId::from_path(&root1).unwrap())
+                .unwrap();
+            assert!(
+                aft::commands::semantic_search::first_text_index_wait_needed(&actor),
+                "the initial text index must be cold"
+            );
+
+            let list = rules(&[("closed.rs", "deny")]);
+            submit(
+                &mut stream,
+                CH,
+                480,
+                "search",
+                json!({"query":"paired_probe"}),
+                Some(list.clone()),
+            )
+            .await;
+            let (replies, _) = answers(&mut stream, &[480]).await;
+            let text = tool_result_text(&replies[0]);
+            assert!(!tool_result_is_error(&replies[0]), "{text}");
+            assert!(
+                text.contains("open.rs") && !text.contains("closed.rs"),
+                "{text}"
+            );
+            assert!(text.contains("1 file left out by read rules."), "{text}");
+            drop(hold);
+
+            submit(
+                &mut stream,
+                CH,
+                481,
+                "inspect",
+                json!({"scope":[".","open.rs"],"sections":["todos"]}),
+                Some(list),
+            )
+            .await;
+            let (replies, asks) = answers(&mut stream, &[481]).await;
+            assert!(asks.iter().any(|ask| ask["permission"] == "read" && ask["patterns"] == json!(["open.rs"])), "{asks:?}");
+            let text = tool_result_text(&replies[0]);
+            assert!(!tool_result_is_error(&replies[0]), "{text}");
+            assert!(
+                text.contains("open deferred rule probe")
+                    && !text.contains("closed deferred rule probe"),
+                "{text}"
+            );
+            assert!(text.contains("1 file left out by read rules."), "{text}");
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+        dispatch_only_deferred_probe,
+    );
+}
+
 #[test]
 fn personal_read_rules_isolate_two_callers_of_the_same_project() {
     run_subc_bridge_production_test_with_dispatch(

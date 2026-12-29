@@ -3883,6 +3883,9 @@ fn apply_resolved_config(
     {
         config.file_access.outside_project = value;
     }
+    if let Some(value) = raw.pi.as_ref().and_then(|pi| pi.external_access_ask) {
+        config.pi_external_access_ask = value;
+    }
     config.memory = raw.memory;
     if let Some(value) = raw.url_fetch_allow_private {
         config.url_fetch_allow_private = value;

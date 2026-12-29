@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct ToolCallCompletion {
     pub(super) text: String,
+    pub(super) repeat_text: Option<String>,
     pub(super) phase_trace: PhaseTrace,
 }
 

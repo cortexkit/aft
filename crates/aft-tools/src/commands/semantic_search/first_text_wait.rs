@@ -57,6 +57,7 @@ pub fn handle_first_index_search_deferred(
     let fence = crate::context::confinement::active().then(crate::context::confinement::capture);
     let force_restrict = force_restrict || fence.is_some();
     let judged = crate::context::confinement::judged_call();
+    let read_deny = crate::context::confinement::read_deny::current();
     #[cfg(test)]
     let before_wait = test_signals::BEFORE_WAIT.take();
     std::thread::spawn(move || {
@@ -67,6 +68,7 @@ pub fn handle_first_index_search_deferred(
         let _owner = aft_base::spend_usage::enter_owner(owner);
         let _io = crate::bounded_io::enter(io_budget);
         let _judged = crate::context::confinement::carry_judged_call(judged);
+        let _read_deny = crate::context::confinement::carry_read_deny(read_deny);
         let _ask_route = ask_route.install();
         let _grant_scope = crate::access_policy::scope_guard(grant_scope);
         let _config_pin = ctx.pin_config_to(admitted_config);

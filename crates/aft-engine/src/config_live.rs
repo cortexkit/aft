@@ -1504,6 +1504,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     // Tool surface and path restriction.
     live!("dev.text_overrides", text_overrides);
     live!("file_access.outside_project", file_access.outside_project);
+    live!("pi.external_access_ask", pi_external_access_ask);
     live!("url_fetch_allow_private", url_fetch_allow_private);
     // Indexes, views, callgraph, standing roots.
     live!("memory", memory);
@@ -1682,6 +1683,7 @@ fn classification_is_exhaustive(config: &Config) {
         formatter: _,
         checker: _,
         file_access: _,
+        pi_external_access_ask: _,
         indexes,
         index: _,
         memory: _,

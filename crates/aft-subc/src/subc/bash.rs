@@ -1540,7 +1540,14 @@ pub(super) fn finalized_bash_result(
         crate::subc_format::format_response_with_context("bash", &response, format_context);
     // Observe before finalizing: the status bar the finalizer appends carries
     // moving counts that would make identical results hash differently.
-    if let Some(repeat) = repeat {
+    let question = matches!(
+        response.data["code"].as_str(),
+        Some(
+            crate::protocol::ERROR_PERMISSION_REQUIRED
+                | aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
+        )
+    );
+    if let Some(repeat) = repeat.filter(|_| !question) {
         repeat.observe(ctx, &mut response, &mut text);
     }
     crate::response_finalize::finalize_redisplayed_bash_response(
@@ -5205,7 +5212,7 @@ pub async fn handle_bash_deferred_completion(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn bash_permission_denied_completion(
+pub(super) fn bash_permission_terminal_completion(
     route: RouteChannel,
     corr: u64,
     flags: Flags,
@@ -5214,38 +5221,13 @@ pub(super) fn bash_permission_denied_completion(
     request_id: String,
     format_context: crate::subc_format::FormatContext,
     response: Option<Response>,
+    repeat: Option<(Arc<AppContext>, crate::run_tool_call::RepeatObservation)>,
 ) -> BashDeferredCompletion {
     let response = response.unwrap_or_else(|| bash_denied_untrusted_response(request_id.clone()));
-    BashDeferredCompletion {
-        route,
-        corr,
-        flags,
-        ver,
-        root,
-        request_id,
-        result: Some(bash_result_from_response(response, &format_context)),
-        fatal: false,
-        settles_hold: true,
-        held_frame: None,
-        display_handoff: None,
+    let mut result = bash_result_from_response(response, &format_context);
+    if let Some((ctx, repeat)) = repeat {
+        repeat.observe_shell_refusal(&ctx, &mut result.response, &mut result.text);
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn bash_authorization_failed_completion(
-    route: RouteChannel,
-    corr: u64,
-    flags: Flags,
-    ver: u8,
-    root: ProjectRootId,
-    request_id: String,
-    format_context: crate::subc_format::FormatContext,
-) -> BashDeferredCompletion {
-    let response = Response::error(
-        &request_id,
-        "database_unavailable",
-        super::tool_provider::AUTHORIZATION_FAILURE_MESSAGE,
-    );
     BashDeferredCompletion {
         route,
         corr,
@@ -5253,7 +5235,7 @@ pub(super) fn bash_authorization_failed_completion(
         ver,
         root,
         request_id,
-        result: Some(bash_result_from_response(response, &format_context)),
+        result: Some(result),
         fatal: false,
         settles_hold: true,
         held_frame: None,
