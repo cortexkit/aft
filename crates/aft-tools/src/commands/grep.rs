@@ -2539,7 +2539,7 @@ mod tests {
 
     #[test]
     fn zero_gap_grep_matches_the_same_rows_with_or_without_the_index() {
-        use aft_engine::test_bridge::display_data::{data_layer::runtime, surfaces};
+        use aft_engine::test_bridge::display_data::data_layer::{runtime, surfaces};
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
