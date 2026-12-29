@@ -129,12 +129,36 @@ fn read_record(path: &Path) -> io::Result<ReadRecord> {
 }
 
 fn write_record(path: &Path, record: Record) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    if FAIL_WRITE.get() {
+        return Err(io::Error::other(
+            "injected local history boundary write failure",
+        ));
+    }
     crate::production_storage::refuse_write(path)?;
     atomic_write(
         path,
         &serde_json::to_vec(&record)?,
         AtomicWriteDurability::FileAndDirectory,
     )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static FAIL_WRITE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_history_boundary_write_failure_for_test<R>(run: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FAIL_WRITE.set(self.0);
+        }
+    }
+    let _reset = Reset(FAIL_WRITE.replace(true));
+    run()
 }
 
 /// Immutable policy pinned before entering the store. Offloads re-enter the

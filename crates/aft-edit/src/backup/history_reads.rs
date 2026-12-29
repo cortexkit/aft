@@ -3,13 +3,6 @@
 use super::*;
 
 impl BackupStore {
-    /// Temporary compatibility for daemon tests. Remove when the chat transfer
-    /// tests and other daemon callers handle errors from `try_history` directly.
-    #[doc(hidden)]
-    pub fn history(&self, session: &str, path: &Path) -> Vec<BackupEntry> {
-        self.try_history(session, path).unwrap_or_default()
-    }
-
     /// Return eligible backup history for `(session, path)` (oldest first).
     pub fn try_history(&self, session: &str, path: &Path) -> Result<Vec<BackupEntry>, AftError> {
         let generation = self.history_admission().require_generation()?;

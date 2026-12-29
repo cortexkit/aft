@@ -8,7 +8,7 @@ use super::super::{
     send_provider_error, send_reliable_writer_frame, App, DispatchPathMetrics, Frame, FrameType,
     ResponseTaskGuard, SubcError, WriterSender,
 };
-use crate::agent_data::copy_session::{copy, Error};
+use crate::agent_data::copy_session::{copy, Error, Request};
 use crate::agent_data::native::NativeStores;
 use crate::agent_data::transport::EntorhinalRegistry;
 use crate::subc::app_causes;
@@ -28,7 +28,7 @@ fn handle(
     let request = body
         .and_then(|mut body| body.get_mut("params").map(Value::take))
         .unwrap_or(Value::Null);
-    let request = serde_json::from_value(request).map_err(|error| {
+    let request: Request = serde_json::from_value(request).map_err(|error| {
         let body = ErrorBody::new(
             "invalid_params",
             "Expected request_key, from, to, and folder.",
@@ -41,6 +41,7 @@ fn handle(
         );
         body
     })?;
+    request.validate().map_err(refusal)?;
     let done = stores()
         .and_then(|stores| copy(&stores, request))
         .map_err(refusal)?;
@@ -184,11 +185,13 @@ pub(in crate::subc) fn spawn(
                 let connection = app.subc_connection_file().ok_or_else(|| {
                     Error::UnavailableBeforeCopy("missing daemon connection".into())
                 })?;
-                Ok(NativeStores {
-                    storage_root,
-                    registry: Arc::new(EntorhinalRegistry::for_aft(connection)),
-                    database: app.db(),
-                })
+                Ok(NativeStores::new(
+                    storage_root.clone(),
+                    Arc::new(EntorhinalRegistry::for_aft(connection)),
+                    app.db(),
+                    app.history_boundary_for_transfer(&storage_root),
+                    move |from, to| app.admit_history_transfer(&storage_root, from, to),
+                ))
             })
         })
         .await

@@ -18,7 +18,10 @@ use super::native::NativeStores;
 use super::participant::ResolvedSession;
 use super::registry;
 use super::{DropCounts, SessionSnapshot, SnapshotGroup};
+use crate::backup::boundary::{with_history_admission, HistoryGeneration};
+use crate::backup::namespace::{Namespace, AGENT_SEGMENT};
 use crate::backup::BackupStore;
+use crate::error::AftError;
 use crate::harness::Harness;
 
 pub const OPERATION: &str = "agent_data.copy_session";
@@ -30,6 +33,23 @@ pub struct Request {
     from: Session,
     to: Session,
     folder: String,
+}
+
+impl Request {
+    /// Validate the request envelope without opening any stores or receipts.
+    pub fn validate(&self) -> Result<(), Error> {
+        self.validated_harnesses().map(|_| ())
+    }
+
+    fn validated_harnesses(&self) -> Result<(Harness, Harness), Error> {
+        if self.request_key.trim().is_empty() || self.request_key.contains('\0') {
+            return Err(Error::Invalid("A request key is required."));
+        }
+        if !Path::new(&self.folder).is_absolute() {
+            return Err(Error::Invalid("Folder must be an absolute path."));
+        }
+        Ok((self.from.storage_harness()?, self.to.storage_harness()?))
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -68,6 +88,14 @@ pub struct Done {
     pub checkpoints: usize,
     pub dropped: DropCounts,
     pub already_done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted: Option<Omission>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Omission {
+    HistoryOff,
 }
 
 #[derive(Debug)]
@@ -147,9 +175,7 @@ fn copy_inner(
     request: &Request,
     report: &mut CopyReport,
 ) -> Result<Done, Error> {
-    if request.request_key.trim().is_empty() || request.request_key.contains('\0') {
-        return Err(Error::Invalid("A request key is required."));
-    }
+    let (from_harness, to_harness) = request.validated_harnesses()?;
     let serialized =
         serde_json::to_vec(request).map_err(|error| Error::Unavailable(error.to_string()))?;
     let mut receipt = receipts::open(&stores.storage_root, &request.request_key, &serialized)?;
@@ -160,56 +186,96 @@ fn copy_inner(
         });
     }
 
-    let folder = Path::new(&request.folder);
-    if !folder.is_absolute() {
-        return Err(Error::Invalid("Folder must be an absolute path."));
-    }
-    let from_harness = request.from.storage_harness()?;
-    let to_harness = request.to.storage_harness()?;
-    if from_harness == to_harness && request.from.session == request.to.session {
-        let native =
-            crate::backup::namespace::Namespace::native(&from_harness, &request.from.session);
-        if stores.resolve_native(native)?.segment != crate::backup::namespace::AGENT_SEGMENT {
-            return Err(Error::Invalid(
-                "Source and target must be different sessions.",
-            ));
-        }
-    }
-    let folder = folder
+    let folder = Path::new(&request.folder)
         .canonicalize()
         .map_err(|_| Error::Invalid("Folder does not exist."))?;
     if !folder.is_dir() {
         return Err(Error::Invalid("Folder must be a directory."));
     }
-    let mut from = request.from.resolve(from_harness, folder.clone());
-    let mut to = request.to.resolve(to_harness, folder.clone());
+    let from = request.from.resolve(from_harness, folder.clone());
+    let to = request.to.resolve(to_harness, folder);
     let source = stores.resolve(&from)?;
     let target = stores.resolve(&to)?;
-    use crate::backup::namespace::AGENT_SEGMENT;
-    if source.segment == AGENT_SEGMENT || target.segment == AGENT_SEGMENT {
-        // An agent's history belongs to the agent, so its next session finds it
-        // without a copy. That session is registered at its first edit; until
-        // then nobody owns it. Only another agent's session, or history that
-        // this would leave behind, is a boundary. This comes before the project
-        // lookup because an agent's own folder isn't in a registered project.
-        let same_history = source == target
-            || target.segment != AGENT_SEGMENT
-            || (source.segment != AGENT_SEGMENT
-                && !stores.holds_files(&source).map_err(Error::Unavailable)?);
-        if !same_history {
-            return Err(Error::AgentBoundary);
+    match (
+        source.segment == AGENT_SEGMENT,
+        target.segment == AGENT_SEGMENT,
+    ) {
+        (true, true) if source != target => return Err(Error::AgentBoundary),
+        (true, _) => return finish_without_copy(&receipt, true, None),
+        (false, _) if source == target => {
+            return Err(Error::Invalid(
+                "Source and target must be different sessions.",
+            ));
         }
-        // Aliases never change owner. A no-op needs no lease on the history.
-        let done = Done {
-            already_done: true,
-            ..Done::default()
-        };
-        receipt.save_done(&done)?;
-        return Ok(done);
+        _ => {}
     }
+
+    let admission = stores
+        .history_admission(&from, Some(&to))
+        .for_running_copy();
+    let generation = match admission.require_generation() {
+        Ok(generation) => generation,
+        Err(AftError::BackupsDisabled) => {
+            return finish_without_copy(&receipt, false, Some(Omission::HistoryOff));
+        }
+        Err(error) => return Err(Error::UnavailableBeforeCopy(error.to_string())),
+    };
+    if receipt.pending
+        && receipt
+            .plan
+            .as_ref()
+            .map_or_else(HistoryGeneration::default, |plan| plan.history_generation)
+            != generation
+    {
+        return finish_without_copy(&receipt, false, Some(Omission::HistoryOff));
+    }
+    with_history_admission(admission, || {
+        if target.segment == AGENT_SEGMENT {
+            // An unowned session with history cannot cross into an agent's
+            // namespace. The session-to-agent mapping suffices for transfers
+            // whose source already belongs to an agent.
+            if stores.holds_files(&source).map_err(Error::Unavailable)? {
+                return Err(Error::AgentBoundary);
+            }
+            return finish_without_copy(&receipt, true, None);
+        }
+        copy_admitted(
+            stores,
+            (from, source),
+            (to, target),
+            &receipt,
+            generation,
+            report,
+        )
+    })
+}
+
+fn finish_without_copy(
+    receipt: &receipts::Receipt,
+    already_done: bool,
+    omitted: Option<Omission>,
+) -> Result<Done, Error> {
+    let done = Done {
+        already_done,
+        omitted,
+        ..Done::default()
+    };
+    receipt.save_done(&done)?;
+    Ok(done)
+}
+
+fn copy_admitted(
+    stores: &NativeStores,
+    (mut from, source): (ResolvedSession, Namespace),
+    (mut to, target): (ResolvedSession, Namespace),
+    receipt: &receipts::Receipt,
+    generation: HistoryGeneration,
+    report: &mut CopyReport,
+) -> Result<Done, Error> {
+    let folder = &from.project_root;
     let project = stores
         .registry
-        .resolve(&folder)
+        .resolve(folder)
         .map_err(Error::Unavailable)?;
     let root = match &project.root_records {
         Presence::Present(records) if !project.gone && !project.project_id.is_empty() => records
@@ -224,9 +290,7 @@ fn copy_inner(
     };
     let Some((root, keyless)) = root else {
         if !receipt.pending && !stores.holds_files(&source).map_err(Error::Unavailable)? {
-            let done = Done::default();
-            receipt.save_done(&done)?;
-            return Ok(done);
+            return finish_without_copy(receipt, false, None);
         }
         return Err(Error::Invalid("Folder is not in a registered project."));
     };
@@ -238,11 +302,6 @@ fn copy_inner(
         .map_err(Error::Unavailable)?;
     if stores.resolve(&from)? != source || stores.resolve(&to)? != target {
         return Err(Error::Busy);
-    }
-    if source == target {
-        return Err(Error::Invalid(
-            "Source and target must be different sessions.",
-        ));
     }
     let mut locked = stores
         .try_copy(&from, &to, source, target)?
@@ -295,9 +354,11 @@ fn copy_inner(
     done.undo_files = undo_files.len();
     if !projection.is_empty() {
         if receipt.plan.is_none() {
-            let plan = plan::Plan::new(&projection, done.dropped.clone(), local)
+            let plan = plan::Plan::new(&projection, done.dropped.clone(), local, generation)
                 .map_err(Error::Unavailable)?;
             receipt.save_pending(&plan)?;
+            #[cfg(test)]
+            tests::after_pending_receipt();
         }
         locked.publish(&projection).map_err(Error::Unavailable)?;
         // A failed publish can leave partial history; count only confirmed publication.

@@ -10,16 +10,22 @@ use super::copy_session::plan::{Plan, Projection};
 use super::copy_session::Error as CopyError;
 use super::participant::{ResolvedSession, SessionStores};
 use super::{DropCounts, ExpectedState, GroupKey, ProjectRegistry, SessionSnapshot, SnapshotGroup};
+use crate::backup::boundary::{with_history_admission, HistoryAdmission, HistoryBoundary};
 use crate::backup::namespace::{self, AgentHistory, Namespace, AGENT_SEGMENT};
 use crate::backup::portable::CopyBackupFence;
 use crate::backup::BackupStore;
 use crate::checkpoint::CheckpointStore;
+use crate::harness::Harness;
+
+type HistoryPolicy = dyn Fn(&Harness, Option<&Harness>) -> HistoryAdmission + Send + Sync;
 
 pub struct NativeStores {
     pub storage_root: PathBuf,
     pub registry: Arc<dyn ProjectRegistry>,
     /// Supplied by the process that owns aft.db; this adapter never opens it.
     pub database: Option<Arc<crate::db::DbMutex>>,
+    boundary: Arc<HistoryBoundary>,
+    history_policy: Box<HistoryPolicy>,
 }
 
 #[derive(Debug)]
@@ -40,6 +46,56 @@ impl std::fmt::Display for ResolveError {
 }
 
 impl NativeStores {
+    pub fn new(
+        storage_root: PathBuf,
+        registry: Arc<dyn ProjectRegistry>,
+        database: Option<Arc<crate::db::DbMutex>>,
+        boundary: Arc<HistoryBoundary>,
+        history_policy: impl Fn(&Harness, Option<&Harness>) -> HistoryAdmission + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            storage_root,
+            registry,
+            database,
+            boundary,
+            history_policy: Box::new(history_policy),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_history_on(
+        storage_root: PathBuf,
+        registry: Arc<dyn ProjectRegistry>,
+        database: Option<Arc<crate::db::DbMutex>>,
+    ) -> Self {
+        Self::new(storage_root, registry, database, Arc::default(), |_, _| {
+            HistoryAdmission::legacy(true)
+        })
+    }
+
+    pub(super) fn history_admission(
+        &self,
+        from: &ResolvedSession,
+        to: Option<&ResolvedSession>,
+    ) -> HistoryAdmission {
+        (self.history_policy)(
+            &from.storage_harness,
+            to.map(|session| &session.storage_harness),
+        )
+    }
+
+    fn with_session_history<T>(
+        &self,
+        session: &ResolvedSession,
+        run: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let admission = self.history_admission(session, None);
+        admission
+            .require_generation()
+            .map_err(|error| error.to_string())?;
+        with_history_admission(admission, run)
+    }
+
     pub(super) fn lock_native_sessions(
         &self,
         sessions: &[&ResolvedSession],
@@ -109,8 +165,7 @@ impl NativeStores {
             .map_or(native, |agent| Namespace::agent(&agent)))
     }
 
-    /// Whether the history folders of `ns` hold anything but their own
-    /// bookkeeping.
+    /// Whether the history folders or the native DB mirror hold saved history.
     pub(super) fn holds_files(&self, ns: &Namespace) -> Result<bool, String> {
         let session = crate::backup::hash_session(&ns.session);
         for domain in std::iter::once("backups").chain(crate::checkpoint::CHECKPOINT_DIRS) {
@@ -128,11 +183,25 @@ impl NativeStores {
                 }
             }
         }
-        Ok(false)
+        Self::has_mirrored_undo(self.database.as_deref(), ns)
+    }
+
+    fn has_mirrored_undo(db: Option<&crate::db::DbMutex>, ns: &Namespace) -> Result<bool, String> {
+        let Some(db) = db.filter(|_| ns.segment != AGENT_SEGMENT) else {
+            return Ok(false);
+        };
+        let conn = db.lock().map_err(|error| error.to_string())?;
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM backups WHERE harness = ?1 AND session_id = ?2)",
+            rusqlite::params![ns.segment, ns.session],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn stores(&self, session: &ResolvedSession, ns: &Namespace) -> (BackupStore, CheckpointStore) {
         let mut backups = BackupStore::for_history_namespace(&self.storage_root, &ns.segment);
+        backups.use_history_boundary(self.boundary.clone());
         backups.set_portable_registry(self.registry.clone());
         if let Some(database) = &self.database {
             backups.set_db_pool(database.clone());
@@ -142,6 +211,7 @@ impl NativeStores {
         }
         let mut checkpoints =
             CheckpointStore::for_portable_history(self.storage_root.clone(), &ns.segment);
+        checkpoints.use_history_boundary(self.boundary.clone());
         checkpoints.set_portable_registry(self.registry.clone());
         (backups, checkpoints)
     }
@@ -179,6 +249,7 @@ impl NativeStores {
             source_checkpoints,
             target_undo,
             target_checkpoints,
+            database: self.database.clone(),
             undo_fence,
             _checkpoint_fence: checkpoint_fence,
         }))
@@ -192,6 +263,7 @@ pub(super) struct CopyStores {
     source_checkpoints: CheckpointStore,
     target_undo: BackupStore,
     target_checkpoints: CheckpointStore,
+    database: Option<Arc<crate::db::DbMutex>>,
     undo_fence: CopyBackupFence,
     _checkpoint_fence: crate::fs_lock::LockGuard,
 }
@@ -252,10 +324,10 @@ impl CopyStores {
                 .target_checkpoints
                 .hydrated_portable_checkpoint_paths(session)
                 .is_empty()
-                && self
-                    .target_undo
-                    .held_undo_paths_locked(session, keys)?
-                    .is_empty())
+                // Fenced entries are not selectable, but replacing the target
+                // stack would still erase saved history from a different copy.
+                && keys.is_empty()
+                && !NativeStores::has_mirrored_undo(self.database.as_deref(), &self.to)?)
         }
     }
 
@@ -295,6 +367,54 @@ fn held_paths(
 
 impl SessionStores for NativeStores {
     fn generation(&self, session: &ResolvedSession) -> Result<String, String> {
+        self.with_session_history(session, || self.session_generation(session))
+    }
+
+    fn snapshot(
+        &self,
+        session: &ResolvedSession,
+        drops: &mut DropCounts,
+    ) -> Result<SessionSnapshot, String> {
+        self.with_session_history(session, || {
+            if matches!(session.session.as_str(), "" | "__default__" | "unbound") {
+                return Err("session ownership is not bound".into());
+            }
+            let (ns, _agent, _native) = self.pinned(session, false)?;
+            let (mut backups, mut checkpoints) = self.stores(session, &ns);
+            let mut paths = super::registry::ExportPaths::new(self.registry.as_ref());
+            let mut groups =
+                backups.export_portable_undo_with_paths(&ns.session, &mut paths, drops)?;
+            groups.extend(checkpoints.export_portable_checkpoints_with_paths(
+                &ns.session,
+                &mut paths,
+                drops,
+            )?);
+            Ok(SessionSnapshot { groups })
+        })
+    }
+
+    fn held_paths(&self, session: &ResolvedSession) -> Result<HeldPaths, String> {
+        self.with_session_history(session, || {
+            let (ns, _agent, _native) = self.pinned(session, false)?;
+            let (mut backups, mut checkpoints) = self.stores(session, &ns);
+            Ok(held_paths(
+                backups.held_undo_paths(&ns.session)?,
+                checkpoints.held_checkpoint_paths(&ns.session)?,
+            ))
+        })
+    }
+
+    fn publish(
+        &self,
+        session: &ResolvedSession,
+        projection: &[(SnapshotGroup, Vec<PathBuf>)],
+    ) -> Result<(), String> {
+        self.with_session_history(session, || self.publish_session(session, projection))
+    }
+}
+
+impl NativeStores {
+    fn session_generation(&self, session: &ResolvedSession) -> Result<String, String> {
         use sha2::{Digest, Sha256};
         use std::io::Read;
         let mut hash = Sha256::new();
@@ -372,39 +492,7 @@ impl SessionStores for NativeStores {
         Ok(format!("{:x}", hash.finalize()))
     }
 
-    fn snapshot(
-        &self,
-        session: &ResolvedSession,
-        drops: &mut DropCounts,
-    ) -> Result<SessionSnapshot, String> {
-        if matches!(session.session.as_str(), "" | "__default__" | "unbound") {
-            return Err("session ownership is not bound".into());
-        }
-        let (ns, _agent, _native) = self.pinned(session, false)?;
-        let (mut backups, mut checkpoints) = self.stores(session, &ns);
-        let mut paths = super::registry::ExportPaths::new(self.registry.as_ref());
-        let mut groups = backups.export_portable_undo_with_paths(&ns.session, &mut paths, drops)?;
-        groups.extend(checkpoints.export_portable_checkpoints_with_paths(
-            &ns.session,
-            &mut paths,
-            drops,
-        )?);
-        Ok(SessionSnapshot { groups })
-    }
-
-    fn held_paths(
-        &self,
-        session: &ResolvedSession,
-    ) -> Result<BTreeMap<GroupKey, BTreeSet<PathBuf>>, String> {
-        let (ns, _agent, _native) = self.pinned(session, false)?;
-        let (mut backups, mut checkpoints) = self.stores(session, &ns);
-        Ok(held_paths(
-            backups.held_undo_paths(&ns.session)?,
-            checkpoints.held_checkpoint_paths(&ns.session)?,
-        ))
-    }
-
-    fn publish(
+    fn publish_session(
         &self,
         session: &ResolvedSession,
         projection: &[(SnapshotGroup, Vec<PathBuf>)],
@@ -430,14 +518,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn participant_store_methods_refuse_off_before_opening_history() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path().join("not-opened");
+        let stores = NativeStores::new(
+            storage.clone(),
+            Arc::new(super::super::tests::Registry { roots: vec![] }),
+            None,
+            Arc::default(),
+            |harness, _| HistoryAdmission::legacy(*harness != Harness::Pi),
+        );
+        let session = ResolvedSession {
+            registered_ref: String::new(),
+            project_root: root.path().to_owned(),
+            harness: "pi".into(),
+            session: "native".into(),
+            storage_harness: Harness::Pi,
+            agent_id: None,
+        };
+        let assert_off =
+            |error: String| assert_eq!(error, crate::error::AftError::BackupsDisabled.to_string());
+        assert_off(stores.generation(&session).unwrap_err());
+        assert_off(
+            stores
+                .snapshot(&session, &mut DropCounts::default())
+                .err()
+                .unwrap(),
+        );
+        assert_off(stores.held_paths(&session).unwrap_err());
+        assert_off(stores.publish(&session, &[]).unwrap_err());
+        assert!(!storage.exists());
+    }
+
+    #[test]
     fn portable_checkpoint_fence_uses_the_explicit_storage_root() {
         let root = tempfile::tempdir().unwrap();
         let registry = Arc::new(super::super::tests::Registry { roots: vec![] });
-        let stores = NativeStores {
-            storage_root: root.path().to_owned(),
-            registry,
-            database: None,
-        };
+        let stores = NativeStores::with_history_on(root.path().to_owned(), registry, None);
         let session = ResolvedSession {
             registered_ref: String::new(),
             project_root: root.path().to_owned(),
@@ -448,8 +565,10 @@ mod tests {
         };
         let ns = stores.resolve(&session).unwrap();
         let (_, checkpoints) = stores.stores(&session, &ns);
-        let fence = checkpoints
-            .try_copy_checkpoint_fence(&ns.session)
+        let fence = stores
+            .with_session_history(&session, || {
+                checkpoints.try_copy_checkpoint_fence(&ns.session)
+            })
             .unwrap()
             .unwrap();
         assert!(

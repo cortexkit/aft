@@ -5,6 +5,8 @@ use aft_engine::checkpoint::CheckpointStore;
 use cortexkit_project_identity::{EnumerateReply, ResolveReply};
 
 use super::*;
+
+mod history_policy;
 use crate::agent_data::native::NativeStores;
 use crate::agent_data::ProjectRegistry;
 use crate::backup::{hash_session, BackupStore};
@@ -59,6 +61,8 @@ struct Fixture {
     _temp: tempfile::TempDir,
     storage: PathBuf,
     registry: Arc<Registry>,
+    ctx: aft_engine::context::AppContext,
+    user: crate::subc_config::ApprovedUser,
 }
 
 impl Fixture {
@@ -70,10 +74,26 @@ impl Fixture {
         fs::create_dir(&project).unwrap();
         fs::create_dir(project.join("subfolder")).unwrap();
         fs::create_dir(&outside).unwrap();
+        let storage = root.join("storage");
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                storage_dir: Some(storage.clone()),
+                ..Default::default()
+            },
+        );
+        let user = crate::subc_config::ApprovedUser::new(crate::config_resolve::ConfigTier {
+            tier: "user".into(),
+            source: "synthetic settings".into(),
+            doc: "{}".into(),
+        });
+        crate::config_live::commit_daemon_history(&ctx, &user, false).unwrap();
         Self {
             _temp: temp,
-            storage: root.join("storage"),
+            storage,
             registry: Arc::new(Registry { project, outside }),
+            ctx,
+            user,
         }
     }
 
@@ -122,11 +142,15 @@ impl Fixture {
             request["params"]["folder"] = json!(self.registry.project.join("subfolder"));
         }
         handle(principal, Some(request), || {
-            Ok(NativeStores {
-                storage_root: self.storage.clone(),
-                registry: self.registry.clone(),
-                database: None,
-            })
+            let app = self.ctx.app();
+            let storage = self.storage.clone();
+            Ok(NativeStores::new(
+                storage.clone(),
+                self.registry.clone(),
+                self.ctx.db(),
+                app.history_boundary_for_transfer(&storage),
+                move |from, to| app.admit_history_transfer(&storage, from, to),
+            ))
         })
     }
 }
@@ -294,7 +318,12 @@ fn copy_session_decode_categories_include_names_without_values() {
 
 fn session_bytes(root: &Path, harness: &str, session: &str) -> Vec<(PathBuf, Vec<u8>)> {
     fn collect(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
-        for item in fs::read_dir(dir).unwrap() {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("{}: {error}", dir.display()),
+        };
+        for item in entries {
             let item = item.unwrap();
             if item.file_type().unwrap().is_dir() {
                 collect(&item.path(), out);
@@ -523,7 +552,7 @@ fn copy_session_preserves_deep_undo_history_with_or_without_retry() {
             f.send(Some(&prefrontal()), req).unwrap()["done"]["already_done"],
             true
         );
-        let history = target.history("new-chat", &file);
+        let history = target.try_history("new-chat", &file).unwrap();
         assert_eq!(history.len(), ENTRIES);
         for (edit, entry) in history.iter().enumerate() {
             assert_eq!(entry.content().unwrap(), edit.to_string());

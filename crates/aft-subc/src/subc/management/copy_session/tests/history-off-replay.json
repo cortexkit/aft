@@ -1,0 +1,20 @@
+{
+  "stored_done": {
+    "undo_files": 0,
+    "undo_entries": 0,
+    "checkpoints": 0,
+    "dropped": {},
+    "already_done": false,
+    "omitted": "history_off"
+  },
+  "replay": {
+    "done": {
+      "undo_files": 0,
+      "undo_entries": 0,
+      "checkpoints": 0,
+      "dropped": {},
+      "already_done": true,
+      "omitted": "history_off"
+    }
+  }
+}
