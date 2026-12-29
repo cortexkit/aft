@@ -201,6 +201,33 @@ impl RouteIdentity {
         self.5.is_some()
     }
 
+    /// The catalog role is not the scope's lifecycle kind. A personal
+    /// subagent gets the same tool rules as the chat that started it.
+    pub(super) fn tool_scope_kind(&self) -> Option<subc_protocol::scope::ScopeKind> {
+        self.scope.as_ref().map(|stamp| {
+            if self.personal_permissions() {
+                subc_protocol::scope::ScopeKind::Head
+            } else {
+                stamp.kind
+            }
+        })
+    }
+
+    pub(super) fn tool_preset<'a>(&self, preset: Option<&'a str>) -> Option<&'a str> {
+        if self.personal_permissions() && preset == Some("worker") {
+            Some("head")
+        } else {
+            preset
+        }
+    }
+
+    pub(super) fn normalize_tool_preset(&self, preset: &mut Option<String>) {
+        let effective = self.tool_preset(preset.as_deref());
+        if effective != preset.as_deref() {
+            *preset = effective.map(str::to_owned);
+        }
+    }
+
     pub(super) fn personal_route_closed(&self) -> Option<&PersistentCancelSignal> {
         self.5.as_ref()
     }
@@ -393,7 +420,7 @@ pub(super) fn status_unbound(route: &RouteIdentity) {
 fn opens_meaning_root(route: &RouteIdentity) -> bool {
     crate::semantic_admission::opens_root(
         route.harness.parse().ok().as_ref(),
-        route.scope.as_ref().map(|stamp| stamp.kind),
+        route.tool_scope_kind(),
     )
 }
 
@@ -429,17 +456,14 @@ pub(super) fn configure_for_bind(
     route: &RouteIdentity,
     prepared: Option<&Arc<crate::subc_config::PreparedBindConfig>>,
 ) -> Response {
-    crate::semantic_admission::with_daemon_bind_scope(
-        route.scope.as_ref().map(|stamp| stamp.kind),
-        || match prepared {
-            Some(snapshot) => {
-                crate::subc_config::with_prepared_bind_config(Arc::clone(snapshot), || {
-                    dispatch(request.clone(), ctx)
-                })
-            }
-            None => dispatch(request.clone(), ctx),
-        },
-    )
+    crate::semantic_admission::with_daemon_bind_scope(route.tool_scope_kind(), || match prepared {
+        Some(snapshot) => {
+            crate::subc_config::with_prepared_bind_config(Arc::clone(snapshot), || {
+                dispatch(request.clone(), ctx)
+            })
+        }
+        None => dispatch(request.clone(), ctx),
+    })
 }
 
 /// Start independent work only after the bind reply is out. Configure follow-up

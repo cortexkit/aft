@@ -135,10 +135,9 @@ fn indexed_worker_only(
 /// that is a reason has a route of its own beside its runs' routes.
 fn leaves_call_graph_alone(route: &RouteIdentity) -> bool {
     use subc_protocol::scope::ScopeKind;
-    route
-        .scope
-        .as_ref()
-        .is_some_and(|scope| matches!(scope.kind, ScopeKind::Worker | ScopeKind::Ephemeral))
+    route.scope.as_ref().is_some_and(|scope| {
+        aft_base::scope_policy::is_coding_worker(scope) || scope.kind == ScopeKind::Ephemeral
+    })
 }
 
 /// Reclamation can discard routes from several indexes. Reconcile policy

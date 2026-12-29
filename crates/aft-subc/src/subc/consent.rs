@@ -2318,7 +2318,7 @@ pub fn prepare(
     let worker = identity
         .scope
         .as_ref()
-        .is_some_and(|stamp| stamp.kind == subc_protocol::scope::ScopeKind::Worker);
+        .is_some_and(aft_base::scope_policy::is_coding_worker);
     with_head_policy(
         db,
         ctx,
@@ -3158,7 +3158,7 @@ pub async fn hold(
                 identity
                     .scope
                     .as_ref()
-                    .is_some_and(|stamp| stamp.kind == subc_protocol::scope::ScopeKind::Worker),
+                    .is_some_and(aft_base::scope_policy::is_coding_worker),
             )
             .await,
         ),

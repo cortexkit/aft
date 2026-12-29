@@ -146,10 +146,7 @@ fn head_session(identity: &RouteIdentity) -> Option<&str> {
     };
     (matches!(session.trust, BindTrust::FirstParty)
         && !carrier_read_only::restricted(session)
-        && session
-            .scope
-            .as_ref()
-            .is_some_and(|stamp| stamp.kind == ScopeKind::Head)
+        && session.tool_scope_kind() == Some(ScopeKind::Head)
         && access_grants::scope_grants_denial(session).is_none())
     .then_some(session.session.as_str())
 }

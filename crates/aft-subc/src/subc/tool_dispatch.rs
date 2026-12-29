@@ -1135,7 +1135,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         return Ok(());
     }
 
-    let RouteRequest::ToolCall(call) = route_request else {
+    let RouteRequest::ToolCall(mut call) = route_request else {
         unreachable!("background event subscription returned above")
     };
     if let Err(error) = validate_opaque_call_fields(&call) {
@@ -1143,7 +1143,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
         return send_reliable_writer_frame(tx, metrics, refusal, "invalid_request refusal").await;
     }
     note_route_tool_call(&identity, metrics);
-    let route_scope = identity.scope.as_ref().map(|stamp| stamp.kind);
+    let route_scope = identity.tool_scope_kind();
+    identity.normalize_tool_preset(&mut call.preset);
     // The preset rule covers the model's tool calls, the names the catalog
     // serves. A legacy route's management op (`op` + `params`) and the
     // plugins' own plumbing commands are not model calls and name no preset.

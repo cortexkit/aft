@@ -15,6 +15,26 @@ fn personal_trial_requires_every_authenticated_bind_fact() {
     let caps = Some(capability.as_slice());
     let own = stamp("head", "thalamus-harness", None, true);
     assert!(for_bind(Some(&own), caps));
+    let child = stamp("worker", "thalamus-harness", None, true);
+    assert!(for_bind(Some(&child), caps));
+    let other_capability = ["asks_person/v2".into()];
+    assert!(!for_bind(Some(&child), Some(&other_capability)));
+    assert!(!for_bind(Some(&child), None));
+    for (owner, agent, verified) in [
+        ("prefrontal-core", None, true),
+        ("thalamus-harness", Some("agent-1"), true),
+        ("thalamus-harness", None, false),
+    ] {
+        let unproven = stamp("worker", owner, agent, verified);
+        assert!(marked(Some(&unproven)) && !for_bind(Some(&unproven), caps));
+    }
+    let mut unknown: Value = serde_json::to_value(&child).unwrap();
+    unknown["attributes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("personal");
+    unknown["attributes"]["personal_v2"] = json!(true);
+    assert!(serde_json::from_value::<ScopeStamp>(unknown).is_err());
     let mut managed = own.clone();
     managed.attributes.personal = None;
     assert!(marked(Some(&own)) && !marked(Some(&managed)) && !marked(None));
@@ -24,7 +44,10 @@ fn personal_trial_requires_every_authenticated_bind_fact() {
             Some(stamp("head", "thalamus-harness", Some("agent-1"), true)),
             caps,
         ),
-        (Some(stamp("worker", "thalamus-harness", None, true)), caps),
+        (
+            Some(stamp("ephemeral", "thalamus-harness", None, true)),
+            caps,
+        ),
         (Some(stamp("head", "prefrontal-core", None, true)), caps),
         (Some(stamp("head", "thalamus-harness", None, false)), caps),
         (Some(own), None),

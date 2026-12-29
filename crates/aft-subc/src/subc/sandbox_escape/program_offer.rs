@@ -122,7 +122,7 @@ pub(super) async fn save_offer(
     };
     let key = prep.key.clone();
     let agent_id = agent_of(stamp);
-    let holder = if stamp.kind == ScopeKind::Worker {
+    let holder = if aft_base::scope_policy::is_coding_worker(stamp) {
         GrantHolder::Worker {
             scope_ref: key.scope.scope_ref.clone(),
             agent_id,

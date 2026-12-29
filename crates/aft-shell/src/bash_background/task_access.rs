@@ -539,7 +539,7 @@ impl BgTaskRegistry {
         let Some(scope) = record.metadata.scope.as_ref() else {
             return false;
         };
-        if !scope.owner_authorized || scope.kind != subc_protocol::scope::ScopeKind::Worker {
+        if !scope.owner_authorized || !aft_base::scope_policy::is_coding_worker(scope) {
             return false;
         }
         let Some(parent) = scope.parent.as_ref() else {

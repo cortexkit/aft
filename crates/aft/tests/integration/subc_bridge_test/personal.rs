@@ -13,30 +13,43 @@ async fn bind_at(
     channel: u16,
     corr: u64,
 ) {
+    bind_chat(stream, root, channel, corr, "head", "personal-test").await;
+}
+
+async fn bind_chat(
+    stream: &mut tokio::net::TcpStream,
+    root: &std::path::Path,
+    channel: u16,
+    corr: u64,
+    kind: &str,
+    session: &str,
+) {
     let mut config = minimal_bind_doc();
     config["file_access"] = json!({"outside_project":"ask"});
     write_bind_project_config(root, &config);
     let host = Principal::Reserved {
         module_id: "thalamus-harness".into(),
     };
+    let mut stamp = json!({
+        "kind":kind, "ref":session, "scope_epoch":1,
+        "owner":host, "owner_authorized":true, "project_id":"ignored-personal-project",
+        "attributes":{"personal":true},
+    });
+    if kind == "worker" {
+        stamp["parent"] = json!({"owner":host,"ref":"personal-test","scope_epoch":1});
+        stamp["parent_state"] = json!("linked");
+    }
     let mut body = serde_json::to_value(ModuleControlRequest::RouteBind {
         route_channel: channel,
         epoch: 1,
         target: RouteTarget::ToolProvider {
             module_id: "aft".into(),
         },
-        identity: BindIdentity::new("opencode", "personal-test"),
+        identity: BindIdentity::new("opencode", session),
         principal: Some(host.clone()),
         consumer_capabilities: Some(vec!["asks_person/v1".into()]),
         admission_facts: Default::default(),
-        scope: Some(
-            serde_json::from_value(json!({
-                "kind":"head", "ref":"personal-test", "scope_epoch":1,
-                "owner": host, "owner_authorized":true, "project_id":"ignored-personal-project",
-                "attributes": {"personal": true},
-            }))
-            .unwrap(),
-        ),
+        scope: Some(serde_json::from_value(stamp).unwrap()),
         role_versions: Some(std::collections::BTreeMap::from([(
             "tool-provider".into(),
             "v1".into(),
@@ -59,6 +72,59 @@ async fn bind_at(
     )
     .await;
     expect_route_bind_ack(stream, corr).await;
+}
+
+#[test]
+fn personal_subagent_reads_and_asks_before_editing() {
+    run_subc_bridge_test(
+        "personal_subagent_reads_and_asks_before_editing",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind_at(&mut stream, &root1, CH + 1, 410).await;
+            bind_chat(&mut stream, &root1, CH, 411, "worker", "personal-subagent").await;
+            let file = root1.join("story.txt");
+            std::fs::write(&file, "first draft\n").unwrap();
+
+            send_envelope(
+                &mut stream,
+                412,
+                json!({
+                    "name":"read", "arguments":{"path":"story.txt"}, "call_key":"child-read",
+                }),
+            )
+            .await;
+            let (ask, read) = question(&mut stream).await;
+            assert_eq!(read["permission"], "read");
+            assert_eq!(read["in_reply_to"], 412);
+            assert_eq!(read["call_key"], "child-read");
+            allow(&mut stream, ask).await;
+            assert!(tool_result_text(&terminal(&mut stream, 412).await).contains("first draft"));
+
+            send_envelope(&mut stream, 413, json!({
+                "name":"edit", "preset":"worker", "call_key":"child-edit",
+                "arguments":{"path":"story.txt", "edits":[{"oldString":"first draft","newString":"final draft"}]},
+            })).await;
+            let (ask, edit) = question(&mut stream).await;
+            assert_eq!(edit["permission"], "edit");
+            assert_eq!(edit["patterns"], json!(["story.txt"]));
+            assert_eq!(edit["in_reply_to"], 413);
+            assert_eq!(edit["call_key"], "child-edit");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "first draft\n");
+            allow(&mut stream, ask).await;
+            let response = terminal(&mut stream, 413).await;
+            assert!(
+                !tool_result_is_error(&response),
+                "{}",
+                tool_result_text(&response)
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "final draft\n");
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
 }
 
 async fn send(

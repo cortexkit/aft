@@ -182,6 +182,8 @@ pub mod read_policy;
 #[doc(hidden)]
 pub mod remote_shell_marker;
 pub mod runner_status_state;
+#[doc(hidden)]
+pub mod scope_policy;
 pub mod scope_watch_events;
 #[doc(hidden)]
 pub mod semantic_status;

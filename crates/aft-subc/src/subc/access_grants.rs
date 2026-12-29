@@ -508,9 +508,8 @@ pub fn alfonso_worker(identity: &RouteIdentity) -> bool {
     identity.scope.as_ref().is_some_and(|stamp| {
         alfonso(stamp)
             && match stamp.kind {
-                subc_protocol::scope::ScopeKind::Worker => true,
                 subc_protocol::scope::ScopeKind::Ephemeral => stamp.parent.is_some(),
-                _ => false,
+                _ => aft_base::scope_policy::is_coding_worker(stamp),
             }
     })
 }
@@ -537,10 +536,15 @@ pub fn rust_analyzer_session(
         .as_ref()
         .map_or(identity, |owner| &owner.owner_route);
     match owner.scope.as_ref() {
-        Some(stamp) if stamp.kind == ScopeKind::Head && stamp.owner_authorized => {
+        Some(stamp)
+            if (stamp.kind == ScopeKind::Head && stamp.owner_authorized)
+                || aft_base::scope_policy::is_personal_chat(stamp) =>
+        {
             Some(RustAnalyzerSession::Head)
         }
-        Some(stamp) if stamp.kind == ScopeKind::Worker => Some(RustAnalyzerSession::Worker),
+        Some(stamp) if aft_base::scope_policy::is_coding_worker(stamp) => {
+            Some(RustAnalyzerSession::Worker)
+        }
         None if plugin_worker => Some(RustAnalyzerSession::Worker),
         _ if role.is_worker() => Some(RustAnalyzerSession::Worker),
         None if owner.role == RouteRole::Legacy && role == CallerRole::Head => {
@@ -651,7 +655,7 @@ pub fn launch_key(
     identity
         .scope
         .as_ref()
-        .filter(|s| alfonso(s) && s.kind == subc_protocol::scope::ScopeKind::Worker)?;
+        .filter(|s| alfonso(s) && aft_base::scope_policy::is_coding_worker(s))?;
     remote_policy::key(identity, Some(preset))
 }
 

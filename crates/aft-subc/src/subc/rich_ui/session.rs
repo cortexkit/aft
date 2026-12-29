@@ -61,7 +61,8 @@ pub(super) fn resolve(
             && route.scope.as_ref().is_some_and(|s| same_scope(scope, s))
     });
     let mut qualified = Vec::new();
-    match scope.kind {
+    let policy_kind = carrier.tool_scope_kind().expect("carrier has a scope");
+    match policy_kind {
         ScopeKind::Head => {
             qualified.extend(
                 candidates
@@ -126,7 +127,7 @@ pub(super) fn resolve(
         return Err(refusal("session_preset_ambiguous"));
     }
     let proven = scope.owner_authorized && scope.expires_at_ms.is_none() && capabilities.call_modes;
-    let role = match scope.kind {
+    let role = match policy_kind {
         ScopeKind::Head
             if proven
                 && capabilities.on_behalf_of
