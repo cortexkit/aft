@@ -1330,7 +1330,7 @@ impl BgTaskRegistry {
 
     pub(crate) fn completion_snapshot_for_task(&self, task: &Arc<BgTask>) -> Option<BgCompletion> {
         // Completion notices do not carry the full display text used by status replies.
-        let snapshot = self.snapshot_with_terminal_cache_using(task, || {
+        let snapshot = self.snapshot_with_terminal_cache_using(task, None, || {
             task.snapshot_with_display(RUNNING_OUTPUT_PREVIEW_BYTES, false)
         });
         if !snapshot.info.status.is_terminal() {

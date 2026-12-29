@@ -625,7 +625,10 @@ fn unreadable_recovery(include_stderr_path: bool, prefix_bytes: u64) -> Recovery
         offset_hint_eligible: false,
         offset_start_line: None,
         byte_truncated: true,
-        disk_truncated_prefix_bytes: prefix_bytes,
+        disk_truncation: DiskTruncation {
+            stdout_prefix_bytes: prefix_bytes,
+            ..DiskTruncation::default()
+        },
         output_path: None,
         stderr_path: None,
         include_stderr_path,
@@ -647,7 +650,10 @@ fn recovery_marker_reports_disk_prefix_truncation_as_retained_output() {
         offset_hint_eligible: false,
         offset_start_line: None,
         byte_truncated: false,
-        disk_truncated_prefix_bytes: 4096,
+        disk_truncation: DiskTruncation {
+            stdout_prefix_bytes: 4096,
+            ..DiskTruncation::default()
+        },
         output_path: Some("/tmp/stdout".to_string()),
         stderr_path: None,
         include_stderr_path: false,
@@ -827,14 +833,22 @@ fn unknown_bash_result_withholds_output_when_restart_secrets_are_unavailable() {
         &registry,
         &dir,
         "printf output",
-        "opaque-deploy-credential\n",
+        "opaque-deploy-credential\nghp_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\n",
         "",
         false,
     );
     *task.completion_secrets.lock().unwrap() = None;
-    let frame = registry.unknown_bash_result_for_task(&id, "session");
-    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
-    let text = body["content"][0]["text"].as_str().unwrap();
+    let reply = || {
+        let frame = registry.unknown_bash_result_for_task(&id, "session");
+        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        body["content"][0]["text"].as_str().unwrap().to_owned()
+    };
+    let known_values_only = reply();
+    assert!(known_values_only.contains("opaque-deploy-credential"));
+    assert!(known_values_only.contains(crate::log_redact::SECRET_PLACEHOLDER));
+    assert!(!known_values_only.contains("ghp_"));
+    task.lock_state().unwrap().metadata.completion_has_secret_placeholders = Some(true);
+    let text = reply();
     assert!(
         text.contains(super::completion_preview::RESTART_PREVIEW_WITHHELD),
         "{text}"
@@ -1710,8 +1724,9 @@ fn cargo_verdict_fixture_layer_diagnosis() {
 /// A command no compressor recognises gets only the reply byte cap, which
 /// keeps a 6 KiB head and at most twenty tail lines. The compressor-level
 /// failure rescue never runs for it, so for a failed command the cap itself
-/// keeps the failure lines it cuts from the middle, under the same label,
-/// before the final line. A successful command's reply is unchanged.
+/// puts the failure lines that it would cut from the middle first, each with
+/// the lines before it, under the label. A successful command's reply is
+/// unchanged.
 #[test]
 fn reply_cap_keeps_failure_lines_from_the_middle_of_unrecognised_output() {
     let stdout: String = (1..=3000)
@@ -1739,12 +1754,16 @@ fn reply_cap_keeps_failure_lines_from_the_middle_of_unrecognised_output() {
         );
     }
     assert!(
-            foreground.contains(&format!(
-                "{}\nFAILED: step 1500 could not open fixture\nERROR: step 2200 lost its connection\nstep 3000 processed\n",
-                crate::compress::PRESERVED_FAILURES_LABEL
-            )),
-            "{foreground}"
-        );
+        foreground.starts_with(&format!(
+            "{}\nstep 1498 processed\nstep 1499 processed\n\
+             FAILED: step 1500 could not open fixture\n\
+             step 2198 processed\nstep 2199 processed\n\
+             ERROR: step 2200 lost its connection\nstep 0001 processed\n",
+            crate::compress::PRESERVED_FAILURES_LABEL
+        )),
+        "{foreground}"
+    );
+    assert!(foreground.contains("step 3000 processed"), "{foreground}");
     let (succeeded, _completion) =
         cargo_verdict_agent_text("./scripts/run-steps.sh", &stdout, "", 0);
     assert!(

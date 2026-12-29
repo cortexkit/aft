@@ -2,6 +2,7 @@
 use super::access_grant_rows::{self, GrantHolder, Revoke};
 use super::access_grants::ScopeKey;
 use super::grant_ids;
+use aft_base::project_permission::{registered_id, ProjectLookup};
 use rusqlite::{params, Connection};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -19,12 +20,30 @@ CREATE TABLE IF NOT EXISTS program_grants (
     scope_epoch TEXT NOT NULL,
     worker INTEGER NOT NULL CHECK (worker IN (0,1)),
     agent_id TEXT,
-    source TEXT NOT NULL DEFAULT 'person' CHECK (source = 'person')
+    source TEXT NOT NULL DEFAULT 'person' CHECK (source = 'person'),
+    project_id TEXT
 );";
 
 pub(super) fn install(conn: &Connection) -> rusqlite::Result<()> {
-    // Older builds still open schema 29 and leave these grants untouched.
-    conn.execute_batch(DDL)
+    // Older builds still open schema 29 and use only the original columns.
+    conn.execute_batch(DDL)?;
+    if !has_project_id(conn)? {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        if !has_project_id(&tx)? {
+            tx.execute_batch("ALTER TABLE program_grants ADD COLUMN project_id TEXT")?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn has_project_id(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('program_grants') WHERE name='project_id')",
+        [],
+        |r| r.get(0),
+    )
 }
 
 fn present(conn: &Connection) -> rusqlite::Result<bool> {
@@ -52,6 +71,7 @@ pub fn exists(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
 pub struct NewGrant<'a> {
     /// Canonical paths captured in the approved card; do not resolve them again at save time.
     pub project_root: &'a Path,
+    pub project_id: Option<&'a str>,
     pub worktrees: &'a [PathBuf],
     pub programs: &'a [PathBuf],
     pub card_ref: &'a str,
@@ -63,6 +83,7 @@ pub struct NewGrant<'a> {
 pub struct Row {
     pub id: String,
     pub project_root: PathBuf,
+    pub project_id: Option<String>,
     pub worktrees: Vec<PathBuf>,
     pub programs: Vec<PathBuf>,
     pub granted_at_ms: i64,
@@ -109,8 +130,8 @@ pub fn insert(conn: &Connection, grant: &NewGrant<'_>) -> rusqlite::Result<Strin
         conn.execute(
             "INSERT INTO program_grants
              (id, project_root, worktrees, programs, granted_at_ms, card_ref,
-              scope_owner, scope_ref, scope_epoch, worker, agent_id)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+              scope_owner, scope_ref, scope_epoch, worker, agent_id, project_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![
                 id,
                 project_root,
@@ -122,7 +143,8 @@ pub fn insert(conn: &Connection, grant: &NewGrant<'_>) -> rusqlite::Result<Strin
                 grant.scope.scope_ref,
                 grant.scope.epoch.to_string(),
                 worker,
-                grant.holder.agent_id()
+                grant.holder.agent_id(),
+                registered_id(grant.project_id)
             ],
         )?;
         Ok(id)
@@ -145,11 +167,16 @@ pub fn list(conn: &Connection, agent_id: Option<&str>) -> rusqlite::Result<Vec<R
     if !present(conn)? {
         return Ok(Vec::new());
     }
-    conn.prepare(
+    let project_id = if has_project_id(conn)? {
+        "project_id"
+    } else {
+        "NULL"
+    };
+    conn.prepare(&format!(
         "SELECT id, project_root, worktrees, programs, granted_at_ms, card_ref,
-                scope_owner, scope_ref, scope_epoch, worker, agent_id
+                scope_owner, scope_ref, scope_epoch, worker, agent_id, {project_id}
          FROM program_grants WHERE ?1 IS NULL OR agent_id=?1 ORDER BY rowid",
-    )?
+    ))?
     .query_map([agent_id], |r| {
         let scope = ScopeKey {
             owner: r.get(6)?,
@@ -174,6 +201,7 @@ pub fn list(conn: &Connection, agent_id: Option<&str>) -> rusqlite::Result<Vec<R
         Ok(Row {
             id: r.get(0)?,
             project_root: PathBuf::from(r.get::<_, String>(1)?),
+            project_id: r.get(11)?,
             worktrees: decode_paths(r, 2)?,
             programs: decode_paths(r, 3)?,
             granted_at_ms: r.get(4)?,
@@ -192,19 +220,34 @@ pub fn list(conn: &Connection, agent_id: Option<&str>) -> rusqlite::Result<Vec<R
 pub fn covers(
     conn: &Connection,
     session_root: &Path,
+    project: &ProjectLookup,
     programs: &[PathBuf],
-    is_registered_worktree_of: impl FnMut(&Path) -> bool,
+    mut is_registered_worktree_of: impl FnMut(&Path) -> bool,
 ) -> rusqlite::Result<bool> {
     if programs.is_empty() || !writable_store(conn)? {
         return Ok(false);
     }
     let rows = list(conn, None)?;
+    for row in &rows {
+        if let Some(id) = project.legacy_binding(&row.project_root, row.project_id.as_deref()) {
+            bind_legacy(conn, row, id)?;
+        }
+    }
     Ok(rows_cover(
         &rows,
         session_root,
+        project,
         programs,
-        is_registered_worktree_of,
+        &mut is_registered_worktree_of,
     ))
+}
+
+pub fn bind_legacy(conn: &Connection, row: &Row, id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE program_grants SET project_id=?1 WHERE id=?2 AND project_id IS ?3",
+        params![id, row.id, row.project_id],
+    )?;
+    Ok(())
 }
 
 /// The relation check of [`covers`] over rows read earlier. It holds only for
@@ -213,6 +256,7 @@ pub fn covers(
 pub fn rows_cover(
     rows: &[Row],
     session_root: &Path,
+    project: &ProjectLookup,
     programs: &[PathBuf],
     mut is_registered_worktree_of: impl FnMut(&Path) -> bool,
 ) -> bool {
@@ -221,9 +265,16 @@ pub fn rows_cover(
     }
     let mut remaining: HashSet<&Path> = programs.iter().map(PathBuf::as_path).collect();
     for row in rows {
+        if !project.permits(&row.project_root, row.project_id.as_deref()) {
+            continue;
+        }
+        let source_root = project.worktree_of();
+        let registered_root = project.names_root(&row.project_root);
         if row.project_root == session_root
+            || (source_root.is_none() && registered_root)
             || (row.worktrees.iter().any(|tree| tree == session_root)
-                && is_registered_worktree_of(&row.project_root))
+                && (project.id().is_none() || (registered_root && source_root.is_some()))
+                && is_registered_worktree_of(source_root.unwrap_or(&row.project_root)))
         {
             for program in &row.programs {
                 remaining.remove(program.as_path());

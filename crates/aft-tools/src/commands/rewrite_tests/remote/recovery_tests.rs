@@ -1087,8 +1087,7 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
     })
     .await;
     assert_completion(replayed);
-    let mut replayed_watch = restarted.observed_status(task_id, "session", 4096).unwrap();
-    restarted.apply_terminal_watch_preview("session", &mut replayed_watch);
+    let replayed_watch = restarted.observed_status(task_id, "session", 4096).unwrap();
     assert_one_refusal("replayed watch preview", &replayed_watch.output_preview);
     assert!(!marker.exists(), "a refused runon must never spawn locally");
     assert!(

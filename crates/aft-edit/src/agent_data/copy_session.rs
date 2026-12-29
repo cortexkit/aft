@@ -181,26 +181,8 @@ fn copy_inner(
     if !folder.is_dir() {
         return Err(Error::Invalid("Folder must be a directory."));
     }
-    let project = stores
-        .registry
-        .resolve(&folder)
-        .map_err(Error::Unavailable)?;
-    let root = match &project.root_records {
-        Presence::Present(records) if !project.gone && !project.project_id.is_empty() => records
-            .iter()
-            .filter(|record| registry::usable_for_copy(record))
-            .map(|record| (Path::new(&record.root), record.root_key.is_none()))
-            .filter(|(root, _)| {
-                folder.starts_with(root) && root.canonicalize().is_ok_and(|path| path == *root)
-            })
-            .max_by_key(|(root, _)| root.components().count()),
-        _ => None,
-    }
-    .ok_or(Error::Invalid("Folder is not in a registered project."))?;
-
-    let (root, keyless) = root;
-    let from = request.from.resolve(from_harness, root.to_path_buf());
-    let to = request.to.resolve(to_harness, root.to_path_buf());
+    let mut from = request.from.resolve(from_harness, folder.clone());
+    let mut to = request.to.resolve(to_harness, folder.clone());
     let source = stores.resolve(&from)?;
     let target = stores.resolve(&to)?;
     use crate::backup::namespace::AGENT_SEGMENT;
@@ -208,7 +190,8 @@ fn copy_inner(
         // An agent's history belongs to the agent, so its next session finds it
         // without a copy. That session is registered at its first edit; until
         // then nobody owns it. Only another agent's session, or history that
-        // this would leave behind, is a boundary.
+        // this would leave behind, is a boundary. This comes before the project
+        // lookup because an agent's own folder isn't in a registered project.
         let same_history = source == target
             || target.segment != AGENT_SEGMENT
             || (source.segment != AGENT_SEGMENT
@@ -224,6 +207,32 @@ fn copy_inner(
         receipt.save_done(&done)?;
         return Ok(done);
     }
+    let project = stores
+        .registry
+        .resolve(&folder)
+        .map_err(Error::Unavailable)?;
+    let root = match &project.root_records {
+        Presence::Present(records) if !project.gone && !project.project_id.is_empty() => records
+            .iter()
+            .filter(|record| registry::usable_for_copy(record))
+            .map(|record| (Path::new(&record.root), record.root_key.is_none()))
+            .filter(|(root, _)| {
+                folder.starts_with(root) && root.canonicalize().is_ok_and(|path| path == *root)
+            })
+            .max_by_key(|(root, _)| root.components().count()),
+        _ => None,
+    };
+    let Some((root, keyless)) = root else {
+        if !receipt.pending && !stores.holds_files(&source).map_err(Error::Unavailable)? {
+            let done = Done::default();
+            receipt.save_done(&done)?;
+            return Ok(done);
+        }
+        return Err(Error::Invalid("Folder is not in a registered project."));
+    };
+    from.project_root = root.to_path_buf();
+    to.project_root = root.to_path_buf();
+
     let _native = stores
         .lock_native_sessions(&[&from, &to])
         .map_err(Error::Unavailable)?;

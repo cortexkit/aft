@@ -1,5 +1,6 @@
 //! Background task registry and shared task state.
 
+mod agent_output;
 mod artifact_access;
 mod child_exit;
 mod compact_tasks;
@@ -172,6 +173,7 @@ pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, Se
 #[path = "../secret_custody.rs"]
 mod secret_custody;
 mod terminal_preview;
+mod terminal_reply;
 #[path = "../terminal_transition.rs"]
 mod terminal_transition;
 use saved_delivery::list_delivery_gaps;
@@ -941,7 +943,7 @@ struct RecoveryContext {
     offset_hint_eligible: bool,
     offset_start_line: Option<usize>,
     byte_truncated: bool,
-    disk_truncated_prefix_bytes: u64,
+    disk_truncation: DiskTruncation,
     output_path: Option<String>,
     stderr_path: Option<String>,
     include_stderr_path: bool,
@@ -998,9 +1000,12 @@ fn completion_estimated_bytes(completion: &BgCompletion) -> u64 {
 }
 
 impl RecoveryContext {
+    fn disk_truncated_prefix_bytes(&self) -> u64 {
+        self.disk_truncation.total_prefix_bytes()
+    }
     fn has_visible_drop(&self) -> bool {
         self.byte_truncated
-            || self.disk_truncated_prefix_bytes > 0
+            || self.disk_truncated_prefix_bytes() > 0
             || self.had_inner_drop
             || !self.dropped_by_class.is_empty()
     }
@@ -2571,6 +2576,7 @@ mod tests {
         lifecycle_running_fixture, KillTasksOnDrop,
     };
     use super::*;
+
     use crate::bash_background::output::FINAL_OUTPUT_CAP_BYTES;
     use crate::bash_background::persistence::{
         create_task_layout, read_task, task_paths, write_task, write_task_at,

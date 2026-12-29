@@ -2905,13 +2905,13 @@ async fn exercise_catalog_remote_bash(
     };
     let bind = identity(root.path(), "one", 7, true);
     let root_id = bind.root.clone();
+    // Only through the settings: with a module connection, the output filters
+    // would also ask this stand-in which project the folder belongs to.
     let ctx = context(
         root.path(),
         storage.path(),
         Some(daemon.connection().clone()),
     );
-    ctx.app()
-        .set_subc_connection_file(daemon.connection().clone());
     let executor = Arc::new(Executor::new());
     assert!(executor.register_actor(root_id.clone(), Arc::new(ctx)));
     let (writer, mut replies) = mpsc::channel(8);
@@ -2940,9 +2940,11 @@ async fn exercise_catalog_remote_bash(
     // Simulate losing every in-memory route/context. The new call route opens
     // no catalog fetch; only the original persisted policy can route it.
     drop(executor);
-    let ctx = context(root.path(), storage.path(), None);
-    ctx.app()
-        .set_subc_connection_file(daemon.connection().clone());
+    let ctx = context(
+        root.path(),
+        storage.path(),
+        Some(daemon.connection().clone()),
+    );
     let executor = Arc::new(Executor::new());
     assert!(executor.register_actor(root_id.clone(), Arc::new(ctx)));
     let routes = HashMap::from([(route_key(42, 1), bind)]);

@@ -1,4 +1,5 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
+pub use vt100::Screen as ParsedScreen;
 
 const FALLBACK_TAIL_BYTES: usize = 16 * 1024;
 
@@ -17,28 +18,86 @@ fn render_screen_inner(raw: &[u8], rows: u16, cols: u16) -> String {
 /// shows it: one line per row with trailing blanks and blank last rows
 /// removed.
 pub fn render_parsed_screen(screen: &vt100::Screen, rows: u16, cols: u16) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for y in 0..rows {
-        let mut text = String::new();
-        for x in 0..cols {
-            let cell = screen.cell(y, x);
-            // A wide glyph already occupies its continuation column.
-            if cell.is_some_and(vt100::Cell::is_wide_continuation) {
-                continue;
-            }
-            let c = cell.map(|cell| cell.contents()).unwrap_or_default();
-            if c.is_empty() {
-                text.push(' ');
-            } else {
-                text.push_str(c);
-            }
-        }
-        lines.push(text.trim_end().to_string());
-    }
+    screen_lines(screen, rows, cols).join("\n")
+}
+
+fn screen_lines(screen: &vt100::Screen, rows: u16, cols: u16) -> Vec<String> {
+    let mut lines: Vec<_> = (0..rows)
+        .map(|row| screen_line(screen, row, cols).trim_end().to_owned())
+        .collect();
     while lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
     }
-    lines.join("\n")
+    lines
+}
+
+fn screen_line(screen: &vt100::Screen, row: u16, cols: u16) -> String {
+    let mut text = String::new();
+    for col in 0..cols {
+        let cell = screen.cell(row, col);
+        // A wide glyph already occupies its continuation column.
+        if cell.is_some_and(vt100::Cell::is_wide_continuation) {
+            continue;
+        }
+        let c = cell.map(|cell| cell.contents()).unwrap_or_default();
+        if c.is_empty() {
+            text.push(' ');
+        } else {
+            text.push_str(c);
+        }
+    }
+    text
+}
+
+/// A wrapped group is one logical line. Keep its original row breaks when
+/// projection does not change it, but never project separate pieces of a word.
+pub fn render_projected_screen(
+    screen: &mut ParsedScreen,
+    rows: u16,
+    cols: u16,
+    project: impl Fn(&str) -> String,
+) -> String {
+    screen.set_scrollback(1);
+    let starts_mid_line = screen.scrollback() != 0 && screen.row_wrapped(0);
+    screen.set_scrollback(0);
+    let rows = screen_lines(screen, rows, cols);
+    // The top of a screen can be a continuation of a line that has scrolled
+    // out of view. Its visible suffix alone cannot establish what it contains.
+    let first = if starts_mid_line {
+        (0..rows.len())
+            .find(|row| !screen.row_wrapped(*row as u16))
+            .map_or(rows.len(), |row| row + 1)
+    } else {
+        0
+    };
+    let mut logical = String::new();
+    for (row, line) in rows.iter().enumerate().skip(first) {
+        if row + 1 < rows.len() && screen.row_wrapped(row as u16) {
+            // A printed space at the wrap is part of the logical line, even
+            // though trailing spaces are trimmed in the displayed screen.
+            logical.push_str(&screen_line(screen, row as u16, cols));
+        } else {
+            logical.push_str(line);
+            if row + 1 < rows.len() {
+                logical.push('\n');
+            }
+        }
+    }
+    let projected = project(&logical);
+    let visible = if logical == projected {
+        rows[first..].join("\n")
+    } else {
+        projected
+    };
+    if first == 0 {
+        visible
+    } else {
+        let bytes = rows[..first]
+            .iter()
+            .map(|line| line.len() + 1)
+            .sum::<usize>();
+        format!("...<truncated {bytes} bytes>...\n{visible}")
+    }
 }
 
 pub fn render_raw_fallback(raw: &[u8]) -> String {

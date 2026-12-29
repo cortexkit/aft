@@ -163,6 +163,7 @@ fn grant_revoke_bus_obeys_timestamps_and_replays_for_every_store() {
             &conn,
             &program_grants::NewGrant {
                 project_root: &folder,
+                project_id: None,
                 worktrees: &[],
                 programs: &[folder.join("tool")],
                 card_ref: "el_escape",
@@ -362,6 +363,7 @@ fn permissions_program_rows_have_card_provenance_and_revoke_without_stopping() {
             &conn,
             &program_grants::NewGrant {
                 project_root: &root,
+                project_id: None,
                 worktrees: std::slice::from_ref(&tree),
                 programs: std::slice::from_ref(&tool),
                 card_ref: "el_escape",
@@ -456,6 +458,7 @@ fn permissions_program_table_is_optional_for_readonly_listing() {
         &conn,
         &program_grants::NewGrant {
             project_root: dir.path(),
+            project_id: None,
             worktrees: &[],
             programs: &[dir.path().join("tool")],
             card_ref: "el_head",
@@ -478,6 +481,33 @@ fn permissions_program_table_is_optional_for_readonly_listing() {
     );
     assert!(found[2].get("agent_id").is_none());
     assert!(found[2].get("ends_with_holder").is_none());
+}
+
+#[test]
+fn permissions_list_keeps_the_program_grant_id_and_shows_the_relocated_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+    let old = dir.path().join("old");
+    let moved = dir.path().join("moved");
+    let id = program_grants::insert(
+        &conn,
+        &program_grants::NewGrant {
+            project_root: &old,
+            project_id: Some("pj-first"),
+            worktrees: &[],
+            programs: &[dir.path().join("tool")],
+            card_ref: "card",
+            scope: &head(),
+            holder: &GrantHolder::Agent { agent_id: None },
+        },
+    )
+    .unwrap();
+    let mut projects = ProjectIndex::default();
+    projects.add_root("pj-first", moved.clone(), vec![old.clone()]);
+    projects.add_root("pj-later", old, vec![]);
+    let result = list_with_projects(&conn, None, &[], Some(&projects)).unwrap();
+    assert_eq!(result["grants"][0]["id"], id);
+    assert_eq!(result["grants"][0]["holder"]["project_root"], json!(moved));
 }
 
 /// The fields a `permissions/v1` row may carry, and those it must.
@@ -1003,6 +1033,7 @@ fn permissions_list_matches_the_published_sample() {
                 &conn,
                 &program_grants::NewGrant {
                     project_root: &project_root,
+                    project_id: None,
                     worktrees: checkouts,
                     programs: &programs,
                     card_ref,

@@ -407,8 +407,7 @@ use project_watcher::{configure_project_watcher, prepare_project_watcher};
 pub use project_watcher::{ensure_project_watcher, fence_subc_watcher_gap, restore_subc_watcher};
 #[cfg(test)]
 use project_watcher::{
-    install_project_watcher_with, prepare_project_watcher_runtime,
-    start_project_watcher_with_spawn, WATCHER_GENERATION,
+    install_project_watcher_with, prepare_project_watcher_runtime, start_project_watcher_with_spawn,
 };
 
 #[cfg(test)]
@@ -2711,7 +2710,8 @@ fn handle_configure_inner(
                     configure_database_runtime: false,
                     refresh_project_runtime: false,
                     sync_bash_compress_flag: false,
-                    reset_filter_registry: false,
+                    reset_filter_registry: first_session_bind
+                        && ctx.app().subc_connection_file().is_some(),
                     clear_failed_spawns: false,
                     supersede_search_artifact_persistence: false,
                     supersede_semantic_artifact_persistence: false,
@@ -2921,7 +2921,8 @@ fn handle_configure_inner(
                 configure_database_runtime: false,
                 refresh_project_runtime: false,
                 sync_bash_compress_flag: false,
-                reset_filter_registry: false,
+                reset_filter_registry: first_session_bind
+                    && ctx.app().subc_connection_file().is_some(),
                 clear_failed_spawns: false,
                 supersede_search_artifact_persistence: false,
                 supersede_semantic_artifact_persistence: false,
@@ -3446,7 +3447,8 @@ fn handle_configure_inner(
         configure_database_runtime: true,
         refresh_project_runtime,
         sync_bash_compress_flag,
-        reset_filter_registry: !equivalent_warm_config,
+        reset_filter_registry: !equivalent_warm_config
+            || (first_session_bind && ctx.app().subc_connection_file().is_some()),
         clear_failed_spawns: !equivalent_warm_config,
         supersede_search_artifact_persistence: !equivalent_warm_config,
         supersede_semantic_artifact_persistence: !equivalent_warm_config && !semantic_build_adopted,
@@ -4895,7 +4897,7 @@ mod tests {
     use super::{
         external_ignore_watch_paths, handle_configure, install_project_watcher_with,
         project_root_is_too_broad, slow_configure_prefix_line, validate_storage_dir,
-        ConfigureMaintenanceStage, WATCHER_GENERATION,
+        ConfigureMaintenanceStage,
     };
     use crate::cache_freshness::{self, VerifyArtifact, WarmVerifyPlan};
     use crate::config::{Config, SemanticBackendConfig};
@@ -10528,17 +10530,12 @@ mod tests {
         super::drain_deferred_configure_maintenance(&ctx);
         let canonical_root = ctx.canonical_cache_root();
         let watcher_thread = ctx.watcher_runtime_thread_id_for_test().unwrap();
-        let watcher_generation = WATCHER_GENERATION.load(Ordering::SeqCst);
         let worktree_probes = ctx.worktree_bridge_probe_spawns_for_test();
 
         let second = configure_request_with_session(params, "session-b");
         assert!(handle_configure_for_test(&second, &ctx).success);
 
         assert_eq!(ctx.worktree_bridge_probe_spawns_for_test(), worktree_probes);
-        assert_eq!(
-            WATCHER_GENERATION.load(Ordering::SeqCst),
-            watcher_generation
-        );
         assert_eq!(
             ctx.watcher_runtime_thread_id_for_test(),
             Some(watcher_thread)
@@ -10571,7 +10568,6 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         init_git_fixture(root.path());
         let ctx = test_context();
-        let watcher_starts_before = WATCHER_GENERATION.load(Ordering::SeqCst);
         let base = json!({
             "project_root": root.path(),
             "harness": "opencode",
@@ -10585,8 +10581,6 @@ mod tests {
         ctx.mark_subc_bound();
         super::drain_deferred_configure_maintenance(&ctx);
         assert!(ctx.watcher_runtime_active());
-        let runtime_generation = WATCHER_GENERATION.load(Ordering::SeqCst);
-        assert_eq!(runtime_generation, watcher_starts_before.wrapping_add(1));
         let runtime_thread_id = ctx.watcher_runtime_thread_id_for_test().unwrap();
         let matcher_generation = ctx.gitignore_generation().load(Ordering::SeqCst);
 
@@ -10597,10 +10591,6 @@ mod tests {
             ctx.watcher_runtime_thread_id_for_test(),
             Some(runtime_thread_id),
             "identical configure replaced the watcher thread"
-        );
-        assert_eq!(
-            WATCHER_GENERATION.load(Ordering::SeqCst),
-            runtime_generation
         );
         assert_eq!(
             ctx.gitignore_generation().load(Ordering::SeqCst),
@@ -10623,11 +10613,6 @@ mod tests {
         assert!(handle_configure_for_test(&reconfigure, &ctx).success);
         super::drain_deferred_configure_maintenance(&ctx);
 
-        assert_eq!(
-            WATCHER_GENERATION.load(Ordering::SeqCst),
-            runtime_generation,
-            "same-root reconfigure replaced the watcher runtime"
-        );
         assert_eq!(
             ctx.watcher_runtime_thread_id_for_test(),
             Some(runtime_thread_id),

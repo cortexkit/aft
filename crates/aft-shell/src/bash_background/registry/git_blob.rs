@@ -101,7 +101,7 @@ pub(super) fn render(
         offset_hint_eligible: false,
         offset_start_line: None,
         byte_truncated: raw.truncated,
-        disk_truncated_prefix_bytes: disk_truncation.total_prefix_bytes(),
+        disk_truncation,
         output_path: output_path.clone(),
         stderr_path: stderr_path.clone(),
         include_stderr_path: buffer.stream_len(StreamKind::Stderr) > 0,

@@ -229,13 +229,23 @@ impl Escape<'_> {
                 return Ok(Match::NotCovered);
             };
             let programs = analysis.programs.iter().cloned().collect::<Vec<_>>();
+            if saved.programs.is_empty() {
+                return Ok(Match::NotCovered);
+            }
+            let project = self.ctx.project_permission_lookup(self.root);
             // Several saved rows can name one project; ask Git's files once.
             let mut registered = BTreeMap::new();
-            if !program_grants::rows_cover(&saved.programs, self.root, &programs, |root| {
-                *registered
-                    .entry(root.to_path_buf())
-                    .or_insert_with(|| sandbox_escape::is_registered_worktree_of(root, self.root))
-            }) {
+            if !program_grants::rows_cover(
+                &saved.programs,
+                self.root,
+                &project,
+                &programs,
+                |root| {
+                    *registered.entry(root.to_path_buf()).or_insert_with(|| {
+                        sandbox_escape::is_registered_worktree_of(root, self.root)
+                    })
+                },
+            ) {
                 return Ok(Match::NotCovered);
             }
             if gate.programs_ready() {
@@ -278,7 +288,7 @@ impl Escape<'_> {
                 {
                     return Ok(Match::Stale);
                 }
-                if !program_grants::covers(&conn, self.root, &programs, |root| {
+                if !program_grants::covers(&conn, self.root, &project, &programs, |root| {
                     registered.get(root) == Some(&true)
                 })
                 .unwrap_or(false)

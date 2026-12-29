@@ -5,6 +5,7 @@ pub mod copy_session;
 pub mod door;
 pub mod native;
 pub mod participant;
+pub mod permission_projects;
 pub mod registry;
 pub(crate) mod snapshot;
 pub mod transport;

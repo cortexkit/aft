@@ -213,12 +213,6 @@ fn readers() -> Vec<Reader> {
                 .unwrap();
             format!("{snapshot:#?} {paths:#?}")
         }),
-        reader("watch preview", |f, id| {
-            let mut snapshot = f.registry.observed_status(id, SESSION, 4096).unwrap();
-            f.registry
-                .apply_terminal_watch_preview(SESSION, &mut snapshot);
-            format!("{snapshot:#?}")
-        }),
         reader("whole output", |f, id| {
             format!(
                 "{:?} {:?} {:?}",

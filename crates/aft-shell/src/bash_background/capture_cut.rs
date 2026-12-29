@@ -108,7 +108,8 @@ pub(super) fn record_cut(
     randomized_atomic_replace(&resolved.dirs.io, &name, record.encode().as_bytes())
 }
 
-pub(super) fn sample_with_cut(
+#[doc(hidden)]
+pub fn sample_with_cut(
     paths: &TaskPaths,
     artifact: TaskArtifact,
 ) -> io::Result<(ValidatedArtifact, u64, u64)> {

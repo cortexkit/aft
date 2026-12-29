@@ -589,10 +589,7 @@ mod tests {
         assert_eq!(record["outputStart"], 7);
         assert_eq!(record["outputEnd"], output.len());
         assert!(record.get("stderrStart").is_none());
-        assert!(reply.data["pty_raw"]
-            .as_str()
-            .unwrap()
-            .contains("page-only-secret-value"));
+        assert_eq!(reply.data["pty_raw"], detail["pty"]);
         assert!(detail.get("pty_raw").is_none());
         assert!(detail.get("output_chunk_base64").is_none());
         assert!(!detail
@@ -679,6 +676,7 @@ mod tests {
         let layout = fixture.seed(BgMode::Pipes, false);
         fixture.change(&layout, |task| {
             task.completion_has_env_secrets = None;
+            task.completion_has_secret_placeholders = Some(true);
             task.shell_call = Some(description("Unproven description"));
         });
         fixture.replay(SESSION);

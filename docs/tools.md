@@ -376,8 +376,9 @@ finished it auto-promotes to a background task and returns a `taskId` while the 
 running under the 30-minute (or explicit `timeout`) kill cap. `bash({ timeout: 2000 })` polls
 briefly then hard-kills at 2s. `background: true` skips polling entirely.
 
-Completion previews in notices and wakes have common credential formats and secret-named child environment values masked; stdout/stderr files and `bash_status` tool results remain unchanged.
-After a daemon restart, a masked preview saved before the restart is replayed unchanged. A preview not yet saved is built from the output files only when the task was recorded as having no secret-named environment values; otherwise its preview is withheld because the secret values are no longer in memory to mask it, and `bash_status` reads the output. A watch match or `each_line` row withheld this way names the output file it was found in, since `bash_status` shows no output while the task runs. A substring watch always reports its own pattern as the matched text, and its `each_line` rows show the pattern even where it is part of a masked credential (the rest of the credential stays masked).
+Command output in tool replies, including structured results for scripts, and in completion previews masks known credential formats and secret-named child environment values. Saved output files are unchanged: `read` and `grep` still see their original contents.
+The host fallback runs without AFT after explicit approval and does not apply this masking.
+After a daemon restart, direct replies use the environment the command would inherit now and still mask known formats; output stays withheld for commands that use a saved-key placeholder such as `{{ck-secret:example}}`. An opaque credential supplied only by an environment provider or a per-call override may not be recognized in output from a command that was already running when AFT restarted. Completion notices replay saved masked previews unchanged, and withhold a new preview if the original secret values are unavailable. A substring watch always reports its own pattern as the matched text, and its `each_line` rows show the pattern even where it is part of a masked credential (the rest of the credential stays masked).
 
 **Foreground example:**
 
@@ -601,11 +602,11 @@ briefly exceed the limit.
 
 **`bash_status`** — snapshot of a background or PTY task's current state and output.
 Never waits. For PTY tasks, `outputMode` selects `screen` (vt100-rendered), `raw` (byte stream),
-or `both`.
+or `both`; both views are masked.
 For running piped tasks, output is hidden by default. Explicit `outputMode: "raw"` without byte
 offsets shows up to the latest 8 KiB of masked output, when available. This works for both local
 and build-server jobs.
-Optional `outputOffset` / `stderrOffset` (`output_offset` / `stderr_offset` in Pi) read masked stdout/PTY or stderr pages from a byte offset and return the next offset.
+Optional `outputOffset` / `stderrOffset` (`output_offset` / `stderr_offset` in Pi) read masked stdout/PTY or stderr pages from a byte offset and return the next raw byte offset. The base64 fields carry the masked page bytes, not the original capture.
 `extend_timeout`: Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.
 
 **`bash_watch`** — block on or register for a background task's output. In a main session sync

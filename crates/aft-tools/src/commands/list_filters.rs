@@ -40,15 +40,16 @@ pub fn handle_list_filters(req: &RawRequest, ctx: &AppContext) -> Response {
     let project_dir = project_root
         .as_ref()
         .map(|root| crate::compress::project_filter_dir(root));
-    let project_trusted = match (&storage_dir, &project_root) {
+    let (project_trusted, project_env_trusted) = match (&storage_dir, &project_root) {
         (Some(storage), Some(root)) => {
-            crate::compress::trust::is_project_trusted(Some(storage), root)
+            let project = ctx.project_permission_lookup(root);
+            (
+                crate::compress::trust::is_project_trusted_for(Some(storage), root, &project),
+                crate::compress::trust::is_project_env_trusted_for(storage, root, None, &project),
+            )
         }
-        _ => false,
+        _ => (false, false),
     };
-    let project_env_trusted = project_root.as_ref().is_some_and(|root| {
-        crate::compress::trust::is_project_env_trusted(storage_dir.as_deref(), root)
-    });
 
     let mut filters = Vec::new();
     for (name, content) in crate::compress::builtin_filters::ALL {

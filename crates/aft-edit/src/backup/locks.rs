@@ -192,6 +192,11 @@ pub(super) fn session_gc_gate(
 }
 
 impl BackupStore {
+    #[cfg(test)]
+    pub(crate) fn session_gate_path_for_tests(&self, session: &str) -> PathBuf {
+        session_gc_lock_path(&self.session_dir(session).unwrap())
+    }
+
     fn agent_stack_namespace(&self) -> bool {
         self.effective_storage_harness().as_deref() == Some(namespace::AGENT_SEGMENT)
     }

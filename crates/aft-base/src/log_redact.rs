@@ -87,8 +87,48 @@ static JWT: LazyLock<Regex> =
     LazyLock::new(|| compile(r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"));
 static AWS_ACCESS_KEY_ID: LazyLock<Regex> =
     LazyLock::new(|| compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[A-Z0-9]{16}\b"));
-static URL_USERINFO: LazyLock<Regex> =
-    LazyLock::new(|| compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^@\s/?#]+@"));
+/// The user name of a URL. Quotes and brackets end it, so an address in quoted
+/// text doesn't reach the `@` of a later word.
+macro_rules! url_user {
+    () => {
+        r#"[^@\s/?#"'<>|\\:]"#
+    };
+}
+/// The password of a URL. An apostrophe may be part of it, except where it
+/// looks like the end of a quoted address (`'https://host:443','me@host'`).
+macro_rules! url_password {
+    () => {
+        r#"(?:[^@\s/?#"'<>|\\]|'+[^@\s/?#"'<>|\\,;:)\]}])*'*"#
+    };
+}
+static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+    compile(concat!(
+        r"(?i)\b([a-z][a-z0-9+.-]*://)(?:",
+        url_user!(),
+        "+(?::",
+        url_password!(),
+        ")?|:",
+        url_password!(),
+        ")@"
+    ))
+});
+static URL_USERINFO_WITH_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+    compile(concat!(
+        r"(?i)\b([a-z][a-z0-9+.-]*://)",
+        url_user!(),
+        "*:",
+        url_password!(),
+        "@"
+    ))
+});
+
+fn url_userinfo_pattern(is_output: bool) -> &'static Regex {
+    if is_output {
+        &URL_USERINFO_WITH_PASSWORD
+    } else {
+        &URL_USERINFO
+    }
+}
 /// Query parameters whose name alone says the value is a credential. The value
 /// stops at the next parameter, fragment, whitespace, quote or angle bracket;
 /// excluding `<` keeps an already-masked value from matching again.
@@ -113,7 +153,12 @@ static SHORT_PASSWORD_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
 /// Mask credentials in `text`. Returns the input unchanged (borrowed) when it
 /// contains nothing to mask, so the common case allocates nothing.
 pub fn aft_redactor(text: &str) -> Cow<'_, str> {
-    redact_with_range(text, None, RangeMapping::Watch)
+    redact_with_range(text, None, RangeMapping::Watch, false)
+}
+
+/// Mask command output without treating counters or URL usernames as passwords.
+pub fn redact_output(text: &str) -> Cow<'_, str> {
+    redact_with_range(text, None, RangeMapping::Watch, true)
 }
 
 const KEY_TOKEN_PREFIXES: &[&str] = &[
@@ -157,13 +202,20 @@ const SHELL_FORMAT_TRIGGERS: &[&str] = &[
     "pass=",
 ];
 
+static SHELL_FORMAT_TRIGGER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    let alternatives: Vec<_> = SHELL_FORMAT_TRIGGERS
+        .iter()
+        .chain(KEY_TOKEN_PREFIXES)
+        .map(|trigger| regex::escape(trigger))
+        .collect();
+    let pattern = format!("(?i-u:{})", alternatives.join("|"));
+    compile(&pattern)
+});
+
 /// A conservative prefilter, not a second masker. A complete capture with no
 /// trigger cannot contain any format recognized by `redact_with_range`.
 pub fn shells_may_need_format_context(text: &str) -> bool {
-    SHELL_FORMAT_TRIGGERS
-        .iter()
-        .chain(KEY_TOKEN_PREFIXES)
-        .any(|trigger| contains_ignore_ascii_case(text, trigger))
+    SHELL_FORMAT_TRIGGER_PATTERN.is_match(text)
 }
 
 pub fn shells_format_scan_overlap() -> usize {
@@ -1083,8 +1135,20 @@ fn redact_with_range<'a>(
     text: &'a str,
     mut range: Option<&mut std::ops::Range<usize>>,
     mapping: RangeMapping,
+    is_output: bool,
 ) -> Cow<'a, str> {
     let mut out = Cow::Borrowed(text);
+    if text.contains("://") {
+        // Check before replacing known tokens, since their placeholder is not
+        // a valid URL character and could split a user/password pair.
+        out = replace_in(
+            out,
+            range.as_deref_mut(),
+            url_userinfo_pattern(is_output),
+            |caps: &Captures<'_>| format!("{}{URL_CREDENTIAL_PLACEHOLDER}@", &caps[1]),
+            mapping,
+        );
+    }
     if text.contains("PRIVATE KEY-----") {
         out = replace_in(
             out,
@@ -1190,15 +1254,6 @@ fn redact_with_range<'a>(
             mapping,
         );
     }
-    if text.contains("://") {
-        out = replace_in(
-            out,
-            range.as_deref_mut(),
-            &URL_USERINFO,
-            |caps: &Captures<'_>| format!("{}{URL_CREDENTIAL_PLACEHOLDER}@", &caps[1]),
-            mapping,
-        );
-    }
     if text.contains('=') && (text.contains('?') || text.contains('&')) {
         out = replace_in(
             out,
@@ -1229,7 +1284,10 @@ fn redact_with_range<'a>(
             |caps: &Captures<'_>| {
                 let raw = &caps[3];
                 let value = raw.trim_matches(['\'', '"']);
-                if is_short_password_name(&caps[2]) && !value.starts_with(['$', '<']) {
+                if is_short_password_name(&caps[2])
+                    && !value.starts_with(['$', '<'])
+                    && !(is_output && value.bytes().all(|byte| byte.is_ascii_digit()))
+                {
                     masked_assignment(caps)
                 } else {
                     caps[0].to_string()
@@ -1258,9 +1316,9 @@ fn is_short_password_name(key: &str) -> bool {
 
 /// A command's credential values, retained only with its live in-memory task.
 /// Deliberately has no Debug or serialization implementation.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SecretValues {
-    values: Vec<String>,
+    values: std::sync::Arc<Vec<String>>,
     generation: u64,
 }
 
@@ -1392,7 +1450,10 @@ impl SecretValues {
                 next.checked_add(1)
             })
             .expect("secret values generation exhausted");
-        Self { values, generation }
+        Self {
+            values: values.into(),
+            generation,
+        }
     }
 
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -1404,7 +1465,19 @@ impl SecretValues {
         text: &'a str,
         range: Option<&mut std::ops::Range<usize>>,
     ) -> Cow<'a, str> {
-        self.redact_range_with_mapping(text, range, RangeMapping::Watch)
+        self.redact_range_with_mapping(text, range, RangeMapping::Watch, false)
+    }
+
+    pub fn redact_output<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.redact_output_range(text, None)
+    }
+
+    pub fn redact_output_range<'a>(
+        &self,
+        text: &'a str,
+        range: Option<&mut std::ops::Range<usize>>,
+    ) -> Cow<'a, str> {
+        self.redact_range_with_mapping(text, range, RangeMapping::Watch, true)
     }
 
     pub fn redact_stream_range<'a>(
@@ -1412,7 +1485,7 @@ impl SecretValues {
         text: &'a str,
         range: &mut std::ops::Range<usize>,
     ) -> Cow<'a, str> {
-        self.redact_range_with_mapping(text, Some(range), RangeMapping::Stream)
+        self.redact_range_with_mapping(text, Some(range), RangeMapping::Stream, true)
     }
 
     fn redact_range_with_mapping<'a>(
@@ -1420,11 +1493,12 @@ impl SecretValues {
         text: &'a str,
         mut range: Option<&mut std::ops::Range<usize>>,
         mapping: RangeMapping,
+        is_output: bool,
     ) -> Cow<'a, str> {
         // Exact matches run first: a format-based replacement inside an opaque
         // value must not leave the rest of that value visible.
         let mut spans = Vec::new();
-        for value in &self.values {
+        for value in self.values.iter() {
             let mut start = 0;
             while let Some(offset) = text[start..].find(value) {
                 let from = start + offset;
@@ -1435,6 +1509,22 @@ impl SecretValues {
         let out = if spans.is_empty() {
             Cow::Borrowed(text)
         } else {
+            // An exact replacement can invalidate the userinfo syntax. Cover
+            // the rest of the credential when an exact match overlaps it.
+            if text.contains("://") {
+                let url_spans: Vec<_> = url_userinfo_pattern(is_output)
+                    .captures_iter(text)
+                    .filter_map(|caps| {
+                        let start = caps.get(1)?.end();
+                        let end = caps.get(0)?.end() - 1;
+                        spans
+                            .iter()
+                            .any(|&(from, to)| from < end && to > start)
+                            .then_some((start, end))
+                    })
+                    .collect();
+                spans.extend(url_spans);
+            }
             spans.sort_unstable();
             let mut masked = String::new();
             let mut copied = 0;
@@ -1466,7 +1556,7 @@ impl SecretValues {
             masked.push_str(&text[copied..]);
             Cow::Owned(masked)
         };
-        match redact_with_range(&out, range, mapping) {
+        match redact_with_range(&out, range, mapping, is_output) {
             Cow::Borrowed(_) => out,
             Cow::Owned(masked) => Cow::Owned(masked),
         }
@@ -1548,6 +1638,73 @@ pub fn json_secret_value_open_at_end(text: &str, before: usize) -> bool {
 
 /// The first JSON secret field whose value remains open at the end of `text`.
 pub fn open_json_secret_value_start(text: &str, before: usize) -> Option<usize> {
+    open_json_secret_opening(text, before).map(|opening| opening.start)
+}
+
+/// Mask a JSON secret value that has no closing quote, through the end of
+/// `text`: output can stop inside it, and no rule for a whole field matches.
+pub fn mask_open_json_secret_value(text: &str) -> Cow<'_, str> {
+    match open_json_secret_opening(text, text.len()) {
+        Some(opening) if opening.end < text.len() => {
+            Cow::Owned(format!("{}{SECRET_PLACEHOLDER}", &text[..opening.end]))
+        }
+        _ => Cow::Borrowed(text),
+    }
+}
+
+/// Mask what can be the rest of a private key whose BEGIN line isn't in `text`,
+/// for example because it scrolled off a terminal screen. That is a run of
+/// base64 lines with a [key-shaped line](looks_like_private_key_body) in it or
+/// a private key's END line after it. A run right after another BEGIN line,
+/// such as a certificate's, stays.
+pub fn mask_private_key_rest(text: &str) -> Cow<'_, str> {
+    let is_base64 = |line: &str| {
+        let line = line.trim();
+        !line.is_empty()
+            && line.len() <= 76
+            && line
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    };
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut masked = false;
+    let mut next = 0;
+    while next < lines.len() {
+        let run = lines[next..]
+            .iter()
+            .take_while(|line| is_base64(line))
+            .count();
+        if run == 0 {
+            out.push(lines[next]);
+            next += 1;
+            continue;
+        }
+        let end = next + run;
+        let follows_begin = next > 0 && lines[next - 1].contains("-----BEGIN ");
+        let ends_key = lines
+            .get(end)
+            .is_some_and(|line| line.contains("-----END ") && has_private_key_marker(line));
+        let is_key = ends_key
+            || lines[next..end]
+                .iter()
+                .any(|line| looks_like_private_key_body(line.trim()));
+        if is_key && !follows_begin {
+            out.push(SECRET_PLACEHOLDER);
+            masked = true;
+        } else {
+            out.extend(&lines[next..end]);
+        }
+        next = end;
+    }
+    if masked {
+        Cow::Owned(out.join("\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn open_json_secret_opening(text: &str, before: usize) -> Option<std::ops::Range<usize>> {
     if !text.contains('"') {
         return None;
     }
@@ -1560,10 +1717,10 @@ pub fn open_json_secret_value_start(text: &str, before: usize) -> Option<usize> 
             let mut chars = text[opening.end()..].chars();
             loop {
                 match chars.next() {
-                    None => return Some(opening.start()),
+                    None => return Some(opening.range()),
                     Some('"') => return None,
                     Some('\\') => match chars.next() {
-                        None => return Some(opening.start()),
+                        None => return Some(opening.range()),
                         Some('\n') => return None,
                         Some(_) => {}
                     },
@@ -1975,6 +2132,7 @@ mod tests {
     struct Fixture {
         masked: Vec<MaskedCase>,
         untouched: Vec<String>,
+        output: Vec<MaskedCase>,
         command_masked: Vec<MaskedCase>,
         command_untouched: Vec<String>,
     }
@@ -2468,6 +2626,20 @@ mod tests {
     }
 
     #[test]
+    fn shared_fixture_output_rules_keep_counters_and_url_users_readable() {
+        let fixture = fixture();
+        assert!(!fixture.output.is_empty());
+        for case in fixture.output {
+            let output = super::redact_output(&case.input);
+            assert_eq!(output, case.expected, "input: {}", case.input);
+            assert_eq!(super::redact_output(&output), output);
+        }
+        for input in fixture.untouched {
+            assert_eq!(super::redact_output(&input), input);
+        }
+    }
+
+    #[test]
     fn a_key_word_attached_to_its_name_counts_as_unfinished() {
         for text in [
             "GITHUB_TOKEN=ghp_synthetic",
@@ -2479,6 +2651,36 @@ mod tests {
         }
         for text in ["GITHUB_TOKEN=", "ghp_synthetic\n", "ghp_synthetic done", ""] {
             assert!(!super::unfinished_key_word_at_end(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_open_json_secret_value_is_masked_to_the_end() {
+        assert_eq!(
+            super::mask_open_json_secret_value(r#"{"user":"a","password":"opaque-sec"#),
+            format!(r#"{{"user":"a","password":"{SECRET_PLACEHOLDER}"#)
+        );
+        for text in [r#"{"password":"x"}"#, r#"{"password":""#, r#"{"user":"ali"#] {
+            assert_eq!(super::mask_open_json_secret_value(text), text);
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_private_key_without_its_begin_line_is_masked() {
+        let body = "Ab1".repeat(21) + "Z";
+        assert_eq!(
+            super::mask_private_key_rest(&format!("{body}\n{body}\nShort9==\nall done")),
+            format!("{SECRET_PLACEHOLDER}\nall done")
+        );
+        assert_eq!(
+            super::mask_private_key_rest("Short9==\n-----END PRIVATE KEY-----\n$ "),
+            format!("{SECRET_PLACEHOLDER}\n-----END PRIVATE KEY-----\n$ ")
+        );
+        for text in [
+            format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----"),
+            "done\nready\n$ ".to_string(),
+        ] {
+            assert_eq!(super::mask_private_key_rest(&text), text);
         }
     }
 

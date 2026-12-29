@@ -1,3 +1,4 @@
+use super::agent_output::agent_secret_values;
 use super::completion_preview::{
     UnavailablePreview, TRUNCATED_PREVIEW_WITHHELD, WATCH_PREVIEW_SOURCE_BYTES,
 };
@@ -19,16 +20,23 @@ impl BgTaskRegistry {
         observed_paths: Option<&TaskPaths>,
         capture_is_live: bool,
     ) -> Result<(String, u64), &'static str> {
-        self.pipe_tail(task_id, session_id, observed_paths, capture_is_live)
-            .map_err(|error| error.reason)
+        self.pipe_tail(
+            task_id,
+            session_id,
+            observed_paths,
+            capture_is_live,
+            RUNNING_OUTPUT_PREVIEW_BYTES,
+        )
+        .map_err(|error| error.reason)
     }
 
-    fn pipe_tail(
+    pub(super) fn pipe_tail(
         &self,
         task_id: &str,
         session_id: &str,
         observed_paths: Option<&TaskPaths>,
         capture_is_live: bool,
+        preview_bytes: usize,
     ) -> Result<(String, u64), UnavailablePreview> {
         let unavailable = || UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD);
         let task = self.task_for_session(task_id, session_id);
@@ -39,28 +47,24 @@ impl BgTaskRegistry {
             (None, Some(paths)) => paths,
             _ => return Err(unavailable()),
         };
-        let sample = |artifact| sample_with_cut(paths, artifact).map_err(|_| unavailable());
-        let (stdout, stdout_len, stdout_cut) = sample(TaskArtifact::Stdout)?;
-        let (stderr, stderr_len, stderr_cut) = sample(TaskArtifact::Stderr)?;
-        if stdout_len == 0 && stderr_len == 0 {
+        #[cfg(test)]
+        buffer::bump_tail_read_count_for_path(&paths.stdout);
+        let stdout = sample_with_cut(paths, TaskArtifact::Stdout);
+        let stderr = sample_with_cut(paths, TaskArtifact::Stderr);
+        let stdout_len = stdout.as_ref().map_or(0, |(_, len, _)| *len);
+        let stderr_len = stderr.as_ref().map_or(0, |(_, len, _)| *len);
+        if stdout.is_ok() && stderr.is_ok() && stdout_len == 0 && stderr_len == 0 {
             return Ok((String::new(), 0));
         }
         let separator = usize::from(stdout_len != 0 && stderr_len != 0);
         let (stdout_budget, stderr_budget) = buffer::split_stream_budget(
             stdout_len,
             stderr_len,
-            RUNNING_OUTPUT_PREVIEW_BYTES - separator,
+            preview_bytes.saturating_sub(separator),
         );
-        let stdout = TailWindow::read(stdout, stdout_len, stdout_cut, stdout_budget)?;
-        let stderr = TailWindow::read(stderr, stderr_len, stderr_cut, stderr_budget)?;
-
-        // Capture reads above hold neither the task state nor its secrets.
-        let (safe_after_restart, digest) = if let Some(task) = &task {
+        let metadata = if let Some(task) = &task {
             let state = task.lock_state().map_err(|_| unavailable())?;
-            (
-                state.metadata.has_safe_completion_redaction_after_restart(),
-                state.metadata.completion_ticket_digest.clone(),
-            )
+            state.metadata.clone()
         } else {
             let resolved =
                 resolve_task_layout(&paths.session_dir, task_id).map_err(|_| unavailable())?;
@@ -71,26 +75,53 @@ impl BgTaskRegistry {
             {
                 return Err(unavailable());
             }
-            (
-                metadata.has_safe_completion_redaction_after_restart(),
-                metadata.completion_ticket_digest,
-            )
+            metadata
         };
-        let live_values = task
-            .as_ref()
-            .and_then(|task| task.completion_secrets.lock().ok());
-        let empty_values = SecretValues::default();
-        let values = live_values
-            .as_deref()
-            .and_then(Option::as_ref)
-            .or_else(|| safe_after_restart.then_some(&empty_values))
-            .ok_or_else(UnavailablePreview::restart)?;
-        let (stdout, stdout_omitted) = stdout.render(values, digest.as_deref(), capture_is_live)?;
-        let (stderr, stderr_omitted) = stderr.render(values, digest.as_deref(), capture_is_live)?;
-        Ok((
-            buffer::combine_streams(&stdout, &stderr),
-            stdout_omitted.saturating_add(stderr_omitted),
-        ))
+        let values = agent_secret_values(&metadata, task.as_deref())?;
+        let digest = metadata.completion_ticket_digest.as_deref();
+        let mut gaps = Vec::new();
+        let mut render = |sample: std::io::Result<_>,
+                          budget: usize,
+                          label,
+                          preserve_header|
+         -> Result<_, UnavailablePreview> {
+            let (mut file, len, cut): (ValidatedArtifact, u64, u64) = match sample {
+                Ok(sample) => sample,
+                Err(error) => {
+                    gaps.push(buffer::read_gap(label, &error));
+                    return Ok((String::new(), 0));
+                }
+            };
+            let header = if preserve_header && cut == 0 && len > budget as u64 {
+                use super::super::escape_output::{header_len, MAX_HEADER_BYTES};
+                let bytes = file
+                    .read_range(0, len.min(MAX_HEADER_BYTES))
+                    .unwrap_or_default();
+                String::from_utf8_lossy(&bytes[..header_len(&bytes)]).into_owned()
+            } else {
+                String::new()
+            };
+            let window = match TailWindow::read(file, len, cut, budget.saturating_sub(header.len()))
+            {
+                Ok(window) => window,
+                Err(error) => {
+                    gaps.push(buffer::read_gap(label, &error));
+                    return Ok((String::new(), 0));
+                }
+            };
+            let (mut text, mut omitted) = window.render(&values, digest, capture_is_live)?;
+            if !header.is_empty() && omitted >= header.len() as u64 {
+                let masked = super::agent_output::mask_text(&header, &values, digest)?;
+                text.insert_str(0, &masked);
+                omitted -= header.len() as u64;
+            }
+            Ok((text, omitted))
+        };
+        let (stdout, stdout_omitted) = render(stdout, stdout_budget, "stdout", true)?;
+        let (stderr, stderr_omitted) = render(stderr, stderr_budget, "stderr", false)?;
+        let mut text = buffer::combine_streams(&stdout, &stderr);
+        buffer::push_read_gaps(&mut text, &gaps);
+        Ok((text, stdout_omitted.saturating_add(stderr_omitted)))
     }
 }
 
@@ -98,6 +129,7 @@ struct TailWindow {
     bytes: Vec<u8>,
     source_start: u64,
     budget: usize,
+    cut: u64,
 }
 
 impl TailWindow {
@@ -106,19 +138,17 @@ impl TailWindow {
         len: u64,
         removed: u64,
         budget: usize,
-    ) -> Result<Self, UnavailablePreview> {
-        let unavailable = || UnavailablePreview::context(TRUNCATED_PREVIEW_WITHHELD);
+    ) -> std::io::Result<Self> {
         let source_start = len.saturating_sub(WATCH_PREVIEW_SOURCE_BYTES as u64);
-        let bytes = file
-            .read_range(source_start, len - source_start)
-            .map_err(|_| unavailable())?;
+        let bytes = file.read_range(source_start, len - source_start)?;
         if bytes.len() as u64 != len - source_start {
-            return Err(unavailable());
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
         Ok(Self {
             bytes,
             source_start: removed.saturating_add(source_start),
             budget,
+            cut: removed,
         })
     }
 
@@ -139,8 +169,23 @@ impl TailWindow {
         if end == 0 {
             return Ok((String::new(), 0));
         }
+        let whole_start = if self.cut != 0 && self.source_start == self.cut {
+            let cap = end.min(super::completion_preview::WATCH_PREVIEW_LINE_CAP_BYTES);
+            self.bytes[..cap]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(cap, |index| index + 1)
+        } else if self.source_start > self.cut {
+            // The bounded tail has no earlier context for its first line.
+            self.bytes[..end]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(end, |index| index + 1)
+        } else {
+            0
+        };
         let raw = &self.bytes[..end];
-        let mut start = tail_start(raw, self.budget, self.source_start == 0);
+        let mut start = tail_start(raw, self.budget, self.source_start == 0).max(whole_start);
         let render = |start| {
             if start == end {
                 return Ok(String::new());
@@ -148,7 +193,7 @@ impl TailWindow {
             BgTaskRegistry::mask_bounded_preview(
                 &self.bytes,
                 start..end,
-                (self.source_start == 0, true),
+                (self.source_start == self.cut, true),
                 values,
                 digest,
                 WATCH_PREVIEW_SOURCE_BYTES,
@@ -176,7 +221,9 @@ impl TailWindow {
     }
 }
 
-fn ready_end(bytes: &[u8], values: &SecretValues) -> usize {
+/// Where a growing capture stops being safe to show: the start of the line that
+/// ends in an unfinished credential, or the capture's end.
+pub(super) fn ready_end(bytes: &[u8], values: &SecretValues) -> usize {
     let text = String::from_utf8_lossy(bytes);
     let open_json = open_json_secret_value_start(&text, text.len()).map(|start| {
         // Offsets from a lossy decode don't necessarily map to the capture.
@@ -202,12 +249,16 @@ fn ready_end(bytes: &[u8], values: &SecretValues) -> usize {
 }
 
 /// An address that ends inside its password, before the `@` that the masking
-/// rule looks for. Up to five digits after the colon are a port.
+/// rule looks for. Up to five digits after the colon are a port, and `[` starts
+/// an IPv6 address.
 fn unfinished_url_password_at_end(text: &str) -> bool {
     let word = text.rsplit(char::is_whitespace).next().unwrap_or_default();
     let Some((_, authority)) = word.rsplit_once("://") else {
         return false;
     };
+    if authority.starts_with('[') {
+        return false;
+    }
     let Some((user, password)) = authority.split_once(':') else {
         return false;
     };
@@ -374,11 +425,27 @@ mod tests {
     }
 
     #[test]
-    fn running_raw_preview_tells_a_port_from_a_password_of_digits() {
+    fn ready_end_holds_long_numeric_url_passwords_but_keeps_ports() {
         let values = SecretValues::default();
+        let password = b"ready\nhttps://user:123456";
         let port = b"ready\nhttp://localhost:65535";
+        assert_eq!(ready_end(password, &values), b"ready\n".len());
         assert_eq!(ready_end(port, &values), port.len());
-        assert_eq!(ready_end(b"ready\nhttps://user:123456", &values), 6);
+    }
+
+    #[test]
+    fn ready_end_keeps_bracketed_ipv6_authorities() {
+        let values = SecretValues::default();
+        for complete in [
+            b"ready\nhttp://[::1]:8080".as_slice(),
+            b"ready\nhttps://user:pass@[::1]".as_slice(),
+        ] {
+            assert_eq!(ready_end(complete, &values), complete.len());
+        }
+        assert_eq!(
+            ready_end(b"ready\nhttps://user:secret", &values),
+            b"ready\n".len()
+        );
     }
 
     #[test]
@@ -388,6 +455,7 @@ mod tests {
             bytes,
             source_start: 0,
             budget: RUNNING_OUTPUT_PREVIEW_BYTES,
+            cut: 0,
         }
         .render(&SecretValues::default(), None, false)
         .unwrap();

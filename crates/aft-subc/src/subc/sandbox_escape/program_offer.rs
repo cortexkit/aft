@@ -41,7 +41,10 @@ pub(super) fn draft(
     Ok([Some(permission), saved.as_ref()]
         .into_iter()
         .flatten()
-        .filter_map(|grant| host::draft_program_offer(ctx, token(grant)?))
+        .filter_map(|grant| {
+            host::draft_program_offer(ctx, token(grant)?)?
+                .identify(|root| ctx.project_permission_lookup(root))
+        })
         .collect())
 }
 
@@ -64,6 +67,18 @@ pub(super) fn freeze(
 
 pub(super) fn existing(ctx: &AppContext, grant: &Permission) -> Option<Arc<host::ProgramOffer>> {
     host::program_offer(ctx, token(grant)?)
+}
+
+pub(super) fn retain_project_id(stored: &mut Value, ctx: Option<&AppContext>, grant: &Permission) {
+    let Some(fields) = stored
+        .get_mut(LIVE_ESCAPE_ONLY)
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    if let Some(offer) = ctx.and_then(|ctx| existing(ctx, grant)) {
+        fields.insert("project_id".into(), json!(offer.project_id));
+    }
 }
 
 pub(super) fn refuse(ctx: &AppContext, grant: &Permission) {
@@ -128,7 +143,15 @@ pub(super) async fn save_offer(
                 }
                 let save = || -> rusqlite::Result<()> {
                     let tx = conn.unchecked_transaction()?;
-                    save_member(&tx, &offer.member, include, &card_ref, &key.scope, &holder)?;
+                    save_member(
+                        &tx,
+                        &offer.member,
+                        offer.project_id.as_deref(),
+                        include,
+                        &card_ref,
+                        &key.scope,
+                        &holder,
+                    )?;
                     forget_saved_offer(&tx, &key, &call_key, &card_ref)?;
                     tx.commit()
                 };
@@ -175,6 +198,7 @@ fn forget_saved_offer(
 fn save_member(
     conn: &rusqlite::Connection,
     member: &AlwaysPrograms,
+    project_id: Option<&str>,
     include: bool,
     card_ref: &str,
     scope: &ScopeKey,
@@ -199,6 +223,7 @@ fn save_member(
         conn,
         &program_grants::NewGrant {
             project_root: Path::new(&member.project_root),
+            project_id,
             worktrees: &worktrees,
             programs: &programs,
             card_ref,
@@ -218,6 +243,7 @@ pub(in crate::subc) fn save_recovered(
     #[derive(serde::Deserialize)]
     struct Offer {
         member: AlwaysPrograms,
+        project_id: Option<String>,
         worker: bool,
         agent_id: Option<String>,
     }
@@ -259,6 +285,7 @@ pub(in crate::subc) fn save_recovered(
     save_member(
         conn,
         &offer.member,
+        offer.project_id.as_deref(),
         include,
         card_ref,
         &ask.key.scope,

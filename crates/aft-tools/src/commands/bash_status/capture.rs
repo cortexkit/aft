@@ -69,18 +69,14 @@ impl<'a> Pages<'a> {
         artifact: TaskArtifact,
         start: u64,
         bytes: &[u8],
-    ) -> (String, Option<String>) {
+    ) -> (String, Option<String>, String) {
         ctx.bash_background().masked_status_page_with_display(
             self.task,
             artifact,
             start,
             bytes,
-            self.slot.as_ref().map(|_| {
-                (
-                    self.session,
-                    self.disk_paths.map(|paths| paths.dir.as_path()),
-                )
-            }),
+            Some((self.session, self.disk_paths)),
+            self.slot.is_some(),
         )
     }
 

@@ -24,6 +24,7 @@
 //! |---|---|---|
 //! | `aft.db` | `aft/db` | device-local page-db, `read-transaction-live` |
 //! | `trusted-filter-projects.json` | `aft/trusted-filter-projects` | device-local filetree (one file) |
+//! | `trusted-filter-project-ids.json` | `aft/trusted-filter-project-ids` | device-local filetree (one file) |
 //! | `<harness>/backups` | `aft/backups-<label>` | [`UNDO_BACKUPS_CLASS`] filetree |
 //! | `<harness>/backups.parked-<suffix>` | `aft/backups-<label>-parked`, later ones `aft/backups-<label>-parked-<suffix>` | [`UNDO_BACKUPS_CLASS`] filetree |
 //! | `<harness>/checkpoints` | `aft/checkpoints-<label>` | excluded filetree |
@@ -51,6 +52,7 @@ use serde::{Deserialize, Serialize};
 use aft_base::durability::{self, AtomicWriteDurability};
 pub use aft_base::harness::harness_label;
 use aft_base::harness::is_safe_name_part;
+use aft_compress::compress::trust::PROJECT_IDS_FILE;
 
 /// File name ENGRAM looks for in each module's data directory.
 pub const CATALOG_FILENAME: &str = "engram-catalog.json";
@@ -300,14 +302,15 @@ fn collect_candidates(storage_root: &Path) -> io::Result<Vec<Candidate>> {
             }
             continue;
         }
-        if name == TRUSTED_FILTER_PROJECTS_FILE {
+        if let Some((id, file)) = match name.as_str() {
+            TRUSTED_FILTER_PROJECTS_FILE => {
+                Some(("aft/trusted-filter-projects", TRUSTED_FILTER_PROJECTS_FILE))
+            }
+            PROJECT_IDS_FILE => Some(("aft/trusted-filter-project-ids", PROJECT_IDS_FILE)),
+            _ => None,
+        } {
             if is_real_file(&path) {
-                candidates.push(Candidate::fixed(
-                    "aft/trusted-filter-projects",
-                    TRUSTED_FILTER_PROJECTS_FILE,
-                    "device-local",
-                    "filetree",
-                ));
+                candidates.push(Candidate::fixed(id, file, "device-local", "filetree"));
             }
             continue;
         }
@@ -893,6 +896,7 @@ pub mod tests {
             "aft.db-wal",
             "aft.db-shm",
             "trusted-filter-projects.json",
+            PROJECT_IDS_FILE,
             "saved-task-scan.bin",
             "last-update-check.json",
             // They describe the files of this storage root, so a copy in
@@ -931,6 +935,12 @@ pub mod tests {
                 "device-local",
                 "filetree",
                 "trusted-filter-projects.json",
+            ),
+            (
+                "aft/trusted-filter-project-ids",
+                "device-local",
+                "filetree",
+                PROJECT_IDS_FILE,
             ),
             (
                 "aft/backups-opencode",
