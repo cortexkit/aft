@@ -3,7 +3,7 @@ use crate::sandbox_spawn::sandbox_escape::has_forbidden_command_character;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
-const MAX_SHOWN_CHARACTERS: usize = 2_000;
+pub(super) const MAX_SHOWN_CHARACTERS: usize = 2_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShowError {

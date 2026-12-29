@@ -7,6 +7,7 @@ mod display;
 mod environment;
 mod launch;
 pub mod queue;
+pub mod results;
 mod search_path;
 mod shim_policy;
 mod shim_script;
@@ -38,6 +39,7 @@ pub use launch::with_decision_for_test;
 pub(crate) use launch::DoorLaunch;
 pub use shim_policy::should_ask;
 pub use shims::{dispatch_managed_gh, dispatch_shim};
+pub(crate) use supervisor::Receipt;
 pub use supervisor::{run_supervisor, PreparedStart, SUPERVISOR_ARG};
 pub use target::{check_directory, FileIdentity, ProgramIdentity};
 pub use wire::{
@@ -135,6 +137,7 @@ pub struct Start {
 #[derive(Clone)]
 pub struct LaunchTarget {
     pub executable: PathBuf,
+    pub(crate) result_storage: Arc<PathBuf>,
     pub task_id: Arc<str>,
     pub session_id: Arc<str>,
     pub scopes: Arc<CallScopes>,
@@ -144,6 +147,7 @@ pub struct LaunchTarget {
 
 struct LaunchInventory {
     programs: BTreeMap<String, PathBuf>,
+    result_storage: Arc<PathBuf>,
     policies: BTreeMap<String, aft_base::config::SandboxProgramPolicy>,
     task_id: Arc<str>,
     session_id: Arc<str>,
@@ -211,6 +215,7 @@ async fn receive(
         }
         Some(LaunchTarget {
             executable: executable.clone(),
+            result_storage: launch.result_storage.clone(),
             task_id: launch.task_id.clone(),
             session_id: launch.session_id.clone(),
             scopes: launch.scopes.clone(),

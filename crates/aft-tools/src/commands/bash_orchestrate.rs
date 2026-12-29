@@ -1518,6 +1518,12 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
             push_line(&mut output, &task_line);
             (output, None)
         };
+    if let Some(note) = snapshot.program_door_result_note.as_deref() {
+        let trailer = foreground_envelope
+            .as_ref()
+            .map(crate::list_surfaces::bash::envelope_trailer);
+        crate::local_secret::refusal::append_ending_line(&mut output, note, trailer.as_deref());
+    }
     if snapshot.settings_protection_notice {
         let trailer = foreground_envelope
             .as_ref()
@@ -2047,6 +2053,7 @@ mod tests {
         exit_code: Option<i64>,
     ) -> BgTaskSnapshot {
         BgTaskSnapshot {
+            program_door_result_note: None,
             execution_mode: None,
             sudo_refusal: None,
             app_launch_blocked: false,

@@ -11,6 +11,7 @@ use aft_db::asked_programs::Broad;
 use aft_db::local_secret::cards::{self, AuthorizationStamp, CardDb, PendingCard, Withdrawal};
 use aft_engine::local_secret::program_door::decision::{Card, CardAnswer, NegativeAnswer};
 use aft_engine::local_secret::program_door::queue::{Ask, CardSlot};
+use aft_engine::local_secret::program_door::results::{OnceReport, StartOutcome};
 use aft_engine::sandbox_spawn::sandbox_escape::EXPIRES_IN_MS;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -230,11 +231,25 @@ impl QueuedDoorCards {
             if !reply.is_closed() && slot.filed() {
                 let answer = tokio::select! {
                     biased;
-                    _ = reply.closed() => None,
                     answer = wait_for_answer(&cards, filed, record.expires_at_ms) => answer.ok(),
+                    _ = reply.closed() => None,
                 };
-                if let Some(answer) = answer {
+                if let Some(mut answer) = answer {
                     slot.settled();
+                    if let CardAnswer::RunOnce {
+                        elicitation_id,
+                        report,
+                    } = &mut answer
+                    {
+                        let owner = self.clone();
+                        let id = elicitation_id.clone();
+                        *report = Some(OnceReport::new(move |outcome| {
+                            owner
+                                .runtime
+                                .clone()
+                                .spawn(owner.report_execution(id, outcome));
+                        }));
+                    }
                     let id = record.elicitation_id.clone();
                     let _ = on_db(self.db.clone(), move |conn| cards::settle(conn, &id)).await;
                     let _ = reply.send(answer);
@@ -261,6 +276,29 @@ impl QueuedDoorCards {
             }
         }
         slot.settled();
+    }
+
+    async fn report_execution(self: Arc<Self>, id: String, outcome: StartOutcome) {
+        let cards = DoorCards {
+            transport: self.transport.as_ref(),
+            scope: self.scope.selector(),
+            project_root: self.project_root.clone(),
+            session: self.session.clone(),
+        };
+        let mut params = json!({"elicitation_id": id, "execution": outcome.as_str()});
+        if outcome == StartOutcome::ApprovedNotExecuted {
+            params["reason"] = json!("refused_at_dispatch");
+        }
+        // A report is an observation, not a new grant. Do not retry it or
+        // journal it for a later AFT process.
+        if cards
+            .transport
+            .call(cards.call("consent.report_execution", params, UNARY_TIMEOUT))
+            .await
+            .is_err()
+        {
+            log::warn!("program door execution report failed");
+        }
     }
 }
 
@@ -442,6 +480,7 @@ fn decode(card: &FiledCard, record: Value) -> Result<Option<CardAnswer>, Consent
                 Some("decline") if flag.is_none() => CardAnswer::Negative(NegativeAnswer::Declined),
                 Some("run_once") if flag.is_none() => CardAnswer::RunOnce {
                     elicitation_id: card.id.clone(),
+                    report: None,
                 },
                 Some("always_programs") => {
                     let offer = card.fields.always_programs.as_ref().ok_or_else(invalid)?;

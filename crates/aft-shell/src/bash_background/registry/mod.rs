@@ -728,6 +728,8 @@ struct CachedRunonLaunchState {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BgTaskSnapshot {
+    #[serde(skip)]
+    pub program_door_result_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

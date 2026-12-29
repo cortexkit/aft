@@ -453,6 +453,15 @@ pub(super) fn sandbox_marker_present(paths: &TaskPaths) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedTask {
+    /// Starts AFT allowed before handoff, with outcomes learned from the supervisor.
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_door_results: Option<Vec<crate::local_secret::program_door::results::StartResult>>,
+    /// The AFT process that receives supervisor outcomes. The shell's launch
+    /// owner clears when the shell starts, but AFT still owns these receipts.
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_door_result_owner: Option<ProcessIdentity>,
     /// Absent in older task files. Approved sudo is direct host execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<String>,
@@ -817,6 +826,10 @@ impl PersistedTask {
         let completion_has_secret_placeholders = Some(!super::secrets::labels(&command).is_empty());
         let metadata = Self {
             schema_version: SCHEMA_VERSION,
+            #[cfg(unix)]
+            program_door_results: None,
+            #[cfg(unix)]
+            program_door_result_owner: None,
             shell_call,
             shell_revision: 0,
             shell_fingerprint: None,
@@ -1054,6 +1067,10 @@ impl From<BashTaskRow> for PersistedTask {
         let finished_at = row.completed_at.and_then(|value| u64::try_from(value).ok());
         Self {
             schema_version: SCHEMA_VERSION,
+            #[cfg(unix)]
+            program_door_results: None,
+            #[cfg(unix)]
+            program_door_result_owner: None,
             harness: Some(row.harness.clone()),
             shell_call: None,
             shell_revision: 0,

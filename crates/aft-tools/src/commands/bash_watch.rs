@@ -1393,6 +1393,10 @@ impl WatchJob {
                 .apply_terminal_watch_preview(&self.session, &mut snapshot);
         }
         let mut text = self.render(&snapshot, waited);
+        if let Some(note) = snapshot.program_door_result_note.as_deref() {
+            text.push('\n');
+            text.push_str(note);
+        }
         if matches!(waited.reason, WaitReason::Timeout)
             && !snapshot.info.status.is_terminal()
             && !self.observation_only

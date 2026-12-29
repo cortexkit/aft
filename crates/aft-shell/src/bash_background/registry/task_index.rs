@@ -194,6 +194,13 @@ impl BgTask {
             (None, None)
         };
         BgTaskSnapshot {
+            #[cfg(unix)]
+            program_door_result_note: metadata
+                .is_terminal()
+                .then(|| super::program_starts::rendered_door_results(metadata, Some(&self.paths)))
+                .flatten(),
+            #[cfg(not(unix))]
+            program_door_result_note: None,
             execution_mode: metadata.execution_mode.clone(),
             sudo_refusal: metadata.sudo_refusal.clone(),
             app_launch_blocked: metadata.app_launch_blocked,

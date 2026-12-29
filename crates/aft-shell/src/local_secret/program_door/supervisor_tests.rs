@@ -45,6 +45,7 @@ impl Fixture {
             environment: [("PATH".into(), "/usr/bin:/bin".into())].into(),
             shown: "vercel deploy".into(),
             gh_owners,
+            result: None,
         };
         let descriptors = Descriptors {
             stdin: File::open(self.root.path().join("stdin")).unwrap().into(),
@@ -67,6 +68,7 @@ impl Fixture {
             call,
             descriptors,
             omitted: vec![],
+            result_storage: None,
         }
         .stage_stream(supervisor, command)
         .unwrap();

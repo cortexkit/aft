@@ -1301,6 +1301,12 @@ impl BgTaskRegistry {
                 }
             }
         }
+        #[cfg(unix)]
+        if super::program_starts::restore_door_results(&mut metadata, &paths) {
+            if let Err(error) = self.persist_task(&paths, &metadata) {
+                crate::slog_warn!("program door: could not checkpoint recovered results: {error}");
+            }
+        }
         if metadata.remote.is_some() && metadata.is_terminal() {
             remote::persist_terminal_artifacts(&paths, &mut metadata);
             self.persist_task(&paths, &metadata)

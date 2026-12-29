@@ -1534,6 +1534,7 @@ pub fn spawn_with_secrets(
             eligible,
             decision,
             policies: config.sandbox.programs.clone(),
+            result_storage: child_storage_root.clone(),
         })
     });
     let sandbox_requirement = crate::sandbox_spawn::SandboxRequirement::for_command(command);

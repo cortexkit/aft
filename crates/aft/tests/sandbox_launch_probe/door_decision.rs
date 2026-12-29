@@ -7,6 +7,9 @@ use aft::local_secret::program_door::decision::{
     Execution, NegativeAnswer, Resolution,
 };
 use aft::local_secret::program_door::queue;
+use aft::local_secret::program_door::results::{
+    read_results, OnceReport, ResultSlot, StartOutcome, StartResult, Visibility,
+};
 use aft_base::project_permission::ProjectLookup;
 use std::collections::HashMap;
 
@@ -141,7 +144,7 @@ fn decision(
                     }
                     door::send_reply(&mut connection, &reply).await
                 }
-                Resolution::HandedOff { .. } => Ok(()),
+                Resolution::HandedOff => Ok(()),
             }
         })
     })
@@ -162,6 +165,7 @@ fn fixture() -> Fixture {
 fn once(_: &Card) -> CardAnswer {
     CardAnswer::RunOnce {
         elicitation_id: "el_once".into(),
+        report: None,
     }
 }
 
@@ -237,7 +241,9 @@ fn native_program_door_queue_always_starts_eight_clients_with_one_card() {
     let closed = shell_path(&f._root.path().join("closed"));
     f.executable(
         "added-cli",
-        &format!("/bin/cat {closed} && printf ':outside\\n'"),
+        &format!(
+            "/bin/cat {closed} && printf ':outside\\n'; while [ ! -e go ]; do /bin/sleep .02; done"
+        ),
     );
     let (decision, pending, arrivals) = queued_decision(&f, &HashMap::new());
     let (id, _) = f.launch(
@@ -266,10 +272,270 @@ fn native_program_door_queue_always_starts_eight_clients_with_one_card() {
         })
         .ok()
         .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while read_results(&f.storage, &id).len() != 8 {
+        assert!(
+            Instant::now() < deadline,
+            "eight starts did not return launch evidence"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(f.project.join("go"), "").unwrap();
     let output = f.finish(&id);
     assert_eq!(output.matches(":outside").count(), 8, "{output}");
     assert_eq!(output.matches("login fixture").count(), 8, "{output}");
     assert!(pending.try_recv().is_err());
+    let recovered = aft::bash_background::BgTaskRegistry::default();
+    let task = recovered
+        .terminal_status_from_disk(&id, SESSION, Some(&f.project), &f.storage)
+        .unwrap()
+        .0;
+    let reply = aft_tools::commands::bash_orchestrate::foreground_result_response("eight", task);
+    assert_eq!(
+        reply.data["output"]
+            .as_str()
+            .unwrap()
+            .matches("Ran outside the sandbox: `added-cli deploy`.")
+            .count(),
+        8
+    );
+}
+
+#[test]
+fn native_program_door_queue_reports_each_run_once_not_the_shell_exit() {
+    skip_if_landlock_absent!();
+    let f = fixture();
+    f.executable("added-cli", "printf 'outside:%s\\n' \"$1\"; exit 23");
+    let (decision, pending, _) = queued_decision(&f, &HashMap::new());
+    let (id, _) = f.launch(
+        "added-cli one; added-cli two; added-cli three; true",
+        Some(decision),
+    );
+    let (reports, outcomes) = std::sync::mpsc::channel();
+    for (argument, replaced) in [("one", false), ("two", true), ("three", false)] {
+        let (card, answer) = pending.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(card.command, format!("added-cli {argument}"));
+        if replaced {
+            f.executable("added-cli", "printf 'new-outside:%s\\n' \"$1\"; while [ ! -e go ]; do /bin/sleep .02; done; exit 31");
+        }
+        let reports = reports.clone();
+        answer
+            .send(CardAnswer::RunOnce {
+                elicitation_id: format!("el_{argument}"),
+                report: Some(OnceReport::new(move |outcome| {
+                    reports.send((argument, outcome)).unwrap()
+                })),
+            })
+            .ok()
+            .unwrap();
+    }
+    drop(reports);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut third = loop {
+        if let Some(result) = read_results(&f.storage, &id)
+            .into_iter()
+            .find(|r| r.shown_call == "added-cli three")
+        {
+            break result;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "third supervisor didn't publish a result"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The supervisor hasn't exited, so AFT has not yet sent its report. An
+    // altered disk result still cannot change what the supervisor tells AFT.
+    third.outcome = StartOutcome::ApprovedNotExecuted;
+    fs::write(
+        f.storage
+            .join("door-results")
+            .join(&id)
+            .join(&third.start_id),
+        serde_json::to_vec(&third).unwrap(),
+    )
+    .unwrap();
+    fs::write(f.project.join("go"), "").unwrap();
+    let output = f.finish(&id);
+    assert!(
+        output.contains("outside:one") && output.contains("new-outside:three"),
+        "{output}"
+    );
+    assert!(!output.contains("outside:two"), "{output}");
+    let mut seen: Vec<_> = (0..3)
+        .map(|_| outcomes.recv_timeout(Duration::from_secs(5)).unwrap())
+        .collect();
+    seen.sort_unstable_by_key(|(name, _)| *name);
+    assert_eq!(
+        seen,
+        [
+            ("one", StartOutcome::Executed),
+            ("three", StartOutcome::Executed),
+            ("two", StartOutcome::ApprovedNotExecuted),
+        ]
+    );
+    assert!(matches!(
+        outcomes.recv_timeout(Duration::from_secs(1)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert_eq!(read_results(&f.storage, &id).len(), 3);
+    let snapshot = f
+        .ctx
+        .bash_background()
+        .status(&id, SESSION, Some(&f.project), Some(&f.storage), 16384)
+        .unwrap();
+    let note = snapshot.program_door_result_note.unwrap();
+    assert!(
+        note.contains("Ran outside the sandbox: `added-cli three`."),
+        "{note}"
+    );
+}
+
+#[test]
+fn native_program_door_results_follow_the_backend_fence_with_and_without_a_door() {
+    skip_if_landlock_absent!();
+    let f = fixture();
+    f.executable("added-cli", "printf 'outside ran\\n'");
+    let task = "bash-0123456789abcdef";
+    let start = "0123456789abcdef";
+    ResultSlot::new(&f.storage, task, start, Visibility::OutsideSandbox)
+        .unwrap()
+        .write("added-cli old", StartOutcome::Executed)
+        .unwrap();
+    let dir = f
+        .storage
+        .canonicalize()
+        .unwrap()
+        .join("door-results")
+        .join(task);
+    let symlink = f.project.join("result-link");
+    std::os::unix::fs::symlink(&dir, &symlink).unwrap();
+    fs::write(f.project.join("replacement"), "not a result").unwrap();
+    let dirs = [shell_path(&dir), shell_path(&symlink)];
+    #[cfg(target_os = "linux")]
+    let dirs = [
+        dirs[0].clone(),
+        dirs[1].clone(),
+        format!("/proc/self/root{}", dirs[0]),
+    ];
+    #[cfg(target_os = "linux")]
+    let direct_landlock = {
+        let output = Command::new(&f.binary)
+            .args(["sandbox-launch", "--support"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let support: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        support["backend"] == "landlock"
+    };
+    #[cfg(not(target_os = "linux"))]
+    let direct_landlock = false;
+    let original = fs::read(dir.join(start)).unwrap();
+    for level in [
+        SandboxMode::Credentials,
+        SandboxMode::Standard,
+        SandboxMode::Strict,
+    ] {
+        // Without bubblewrap, the two permissive Landlock profiles give broad
+        // writes. Both still deny reading these results.
+        let writable = usize::from(direct_landlock && level != SandboxMode::Strict);
+        let probe = format!(
+        "i=0; for dir in {}; do \
+          if /bin/cat \"$dir/{start}\" >/dev/null 2>&1; then exit 31; fi; \
+          i=$((i + 1)); if [ {writable} -eq 1 ] && [ \"$i\" -ne 1 ]; then continue; fi; \
+          r=0; (printf modified >> \"$dir/{start}\") 2>/dev/null && r=1; [ \"$r\" -eq {writable} ] || exit 32; \
+          r=0; (printf new > \"$dir/new\") 2>/dev/null && r=1; [ \"$r\" -eq {writable} ] || exit 33; \
+          /bin/cp replacement probe-copy || exit 35; \
+          r=0; /bin/mv -f probe-copy \"$dir/{start}\" 2>/dev/null && r=1; [ \"$r\" -eq {writable} ] || exit 34; \
+          r=0; /bin/rm \"$dir/{start}\" 2>/dev/null && r=1; [ \"$r\" -eq {writable} ] || exit 36; \
+        done; printf 'result fence checked\\n'",
+        dirs.join(" ")
+        );
+        f.ctx.update_config(|cfg| cfg.sandbox.profile.head = level);
+        let (id, _) = f.launch(&probe, None);
+        assert!(f.finish(&id).contains("result fence checked"), "{level:?}");
+        fs::write(dir.join(start), &original).unwrap();
+        let state = State::new(&f);
+        let handler = decision(&f, state, SandboxEscape::Allow, Default::default(), |_| {
+            panic!("allow filed a card")
+        });
+        let (id, _) = f.launch(&format!("added-cli probe && {{ {probe}; }}"), Some(handler));
+        assert!(f.finish(&id).contains("result fence checked"), "{level:?}");
+        let results = read_results(&f.storage, &id);
+        assert_eq!(results.len(), 1, "{level:?}");
+        assert_eq!(results[0].outcome, StartOutcome::Executed);
+        fs::write(dir.join(start), &original).unwrap();
+    }
+    assert_eq!(
+        read_results(&f.storage, task)[0].shown_call,
+        "added-cli old"
+    );
+    if direct_landlock {
+        check_landlock_result_recovery(&f);
+    }
+}
+
+fn check_landlock_result_recovery(f: &Fixture) {
+    use bash_background::persistence::{allocate_task_layout, write_task_at, PersistedTask};
+    let task = allocate_task_layout(&f.storage, SESSION).unwrap();
+    let id = &task.paths.task_id;
+    let mut metadata = PersistedTask::starting(
+        id.clone(),
+        SESSION.into(),
+        "true".into(),
+        f.project.clone(),
+        Some(f.project.clone()),
+        None,
+        false,
+        false,
+    );
+    metadata.mark_terminal(bash_background::BgTaskStatus::Completed, Some(0), None);
+    let row = |start: &str, shown: &str| StartResult {
+        task_id: id.clone(),
+        start_id: start.into(),
+        shown_call: shown.into(),
+        outcome: StartOutcome::Executed,
+        visibility: Visibility::OutsideSandbox,
+    };
+    let keep = row("0000000000000001", "added-cli keep");
+    let remove = row("0000000000000002", "added-cli removed");
+    let garble = row("0000000000000003", "added-cli garbled");
+    let extra = row("0000000000000004", "added-cli forged");
+    for record in [&keep, &remove, &garble] {
+        ResultSlot::new(&f.storage, id, &record.start_id, record.visibility)
+            .unwrap()
+            .write(&record.shown_call, record.outcome)
+            .unwrap();
+    }
+    metadata.program_door_results = Some(vec![keep, remove.clone(), garble.clone()]);
+    write_task_at(&task, &metadata).unwrap();
+    fs::write(
+        f.project.join("forged-result"),
+        serde_json::to_vec(&extra).unwrap(),
+    )
+    .unwrap();
+    let dir = f.storage.join("door-results").join(id);
+    let script = format!(
+        "/bin/rm {} && printf '{{' > {} && /bin/cp forged-result {}",
+        shell_path(&dir.join(remove.start_id)),
+        shell_path(&dir.join(garble.start_id)),
+        shell_path(&dir.join(extra.start_id))
+    );
+    f.ctx
+        .update_config(|cfg| cfg.sandbox.profile.head = SandboxMode::Credentials);
+    let (writer, _) = f.launch(&script, None);
+    f.finish(&writer);
+    let recovered = aft::bash_background::BgTaskRegistry::default();
+    let snapshot = recovered
+        .terminal_status_from_disk(id, SESSION, Some(&f.project), &f.storage)
+        .unwrap()
+        .0;
+    let note = snapshot.program_door_result_note.unwrap();
+    assert_eq!(note, concat!(
+        "Ran outside the sandbox: `added-cli keep`.\n",
+        "AFT lost contact with `added-cli removed`. Its result isn't known, and it may still run.\n",
+        "AFT lost contact with `added-cli garbled`. Its result isn't known, and it may still run."
+    ));
 }
 
 #[test]
@@ -385,7 +651,8 @@ fn native_program_door_queue_discards_a_late_yes_after_client_disappears() {
     assert_eq!(card.command, "added-cli next");
     assert!(late
         .send(CardAnswer::RunOnce {
-            elicitation_id: "late".into()
+            elicitation_id: "late".into(),
+            report: None,
         })
         .is_err());
     next.send(CardAnswer::Negative(NegativeAnswer::Declined))
@@ -663,17 +930,18 @@ fn native_program_door_decision_hides_values_in_refusals_and_remembers_expiry() 
             CardAnswer::Unavailable,
             CardAnswer::RunOnce {
                 elicitation_id: "el_good".into(),
+                report: None,
             },
         ]
         .into_iter(),
     );
-    let output = run(&f, decision(&f, state.clone(), SandboxEscape::Ask, Default::default(), move |card| {
+    let (id, _) = f.launch("for key in one one two three; do \
+        VERCEL_SCOPE=\"https://user:pass-$key@example.org\" vercel deploy; printf 'status=%s\\n' \"$?\"; \
+     done", Some(decision(&f, state.clone(), SandboxEscape::Ask, Default::default(), move |card| {
         assert_eq!(card.command, "VERCEL_SCOPE=(hidden) vercel deploy");
         answers.lock().unwrap().next().expect("only three questions")
-    }),
-    "for key in one one two three; do \
-        VERCEL_SCOPE=\"https://user:pass-$key@example.org\" vercel deploy; printf 'status=%s\\n' \"$?\"; \
-     done", Default::default());
+    })));
+    let output = f.finish(&id);
     assert_eq!(
         output.matches("Nobody answered the question").count(),
         2,
@@ -697,6 +965,9 @@ fn native_program_door_decision_hides_values_in_refusals_and_remembers_expiry() 
         state.take_seen(),
         ["VERCEL_SCOPE=(hidden) vercel deploy"; 3]
     );
+    let results = read_results(&f.storage, &id);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].shown_call, "VERCEL_SCOPE=(hidden) vercel deploy");
 }
 
 #[cfg(target_os = "macos")]

@@ -523,6 +523,8 @@ fn handle_projected(
                     {
                         data["program_door_wait_note"] = json!(wait.line);
                     }
+                } else if let Some(note) = snapshot.program_door_result_note.as_deref() {
+                    data["program_door_result_note"] = json!(note);
                 }
                 pages.finish(&mut snapshot, same_session);
                 let mut response = Response::success(&req.id, data);

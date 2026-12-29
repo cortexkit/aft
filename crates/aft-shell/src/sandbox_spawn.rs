@@ -115,7 +115,7 @@ mod credential_floor;
 use aft_db::login_files::operator_ssh_agent;
 #[cfg(all(test, unix))]
 use aft_db::login_files::{credential_floor_paths, relaxed_credential_paths};
-#[cfg(any(unix, windows))]
+#[cfg(windows)]
 use credential_floor::add_credential_floor;
 #[cfg(target_os = "linux")]
 use credential_floor::add_credential_floor_with_account_home;
@@ -1548,9 +1548,12 @@ fn build_native_profile(
                 linux_mount_policy::permissive(&mut profile, ctx, &home, &project_roots)?;
             }
             enter_profile_step(ProfileStep::Credentials);
-            add_credential_floor(&mut profile, &env_home, &project_roots)?;
-            #[cfg(target_os = "macos")]
-            deny_macos_operator_ssh_agent(&mut profile);
+            credential_floor::add_local_credential_floor(
+                &mut profile,
+                &env_home,
+                &project_roots,
+                ctx.storage_dir(),
+            )?;
             enter_profile_step(ProfileStep::Canonicalize);
             let profile = profile
                 .canonicalize_for_launch()
@@ -1759,10 +1762,14 @@ fn build_native_profile(
             )?;
         }
         enter_profile_step(ProfileStep::Credentials);
-        add_credential_floor(&mut profile, &env_home, &project_roots)?;
+        credential_floor::add_local_credential_floor(
+            &mut profile,
+            &env_home,
+            &project_roots,
+            ctx.storage_dir(),
+        )?;
         #[cfg(target_os = "macos")]
         {
-            deny_macos_operator_ssh_agent(&mut profile);
             // Seatbelt can deny writes to configured read-deny paths inside
             // a writable subtree. Landlock cannot subtract paths that way.
             let denies = configured_shell_read_denies(ctx, &env_home)?;
@@ -1888,13 +1895,6 @@ fn verify_worker_gh_fence(profile: &SandboxProfile) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn deny_macos_operator_ssh_agent(profile: &mut SandboxProfile) {
-    // Take only the daemon's inherited socket, not sockets set up for a call.
-    // Add it before the final canonicalization, which retains both spellings.
-    profile.socket_deny.extend(operator_ssh_agent());
 }
 
 /// Mark only authenticated, sandboxed workers for credential-service isolation.
