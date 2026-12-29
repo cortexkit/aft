@@ -2402,10 +2402,17 @@ impl SearchMatcher {
         let visit = |start, end| !matches!(visit(lines, start, end), MatchVisit::Stop);
         match self {
             SearchMatcher::Literal(literal) => {
-                literal.for_each_line_match(content, stop, visit);
+                if !literal.needle.contains(&0) {
+                    literal.for_each_line_match(content, stop, visit);
+                }
             }
             SearchMatcher::Regex(regex) => {
-                regex.for_each_line_match(content, stop, visit);
+                regex.for_each_text_match(
+                    content,
+                    memchr::memchr(0, content).is_some(),
+                    stop,
+                    visit,
+                );
             }
         }
     }
@@ -2516,13 +2523,9 @@ fn search_candidate_file(
     };
     crate::large_read::record_whole(crate::large_read::Site::GrepIndexed, content.len());
     bytes_verified.fetch_add(content.len(), Ordering::Relaxed);
-    // Defense in depth: even though indexing tries to filter binaries via
-    // The index classifies bytes at ingestion; we double-check at
-    // query time. content_inspector is fast (~bytes-per-cycle on a small
-    // preview) and this guarantees we never surface matches inside binary
-    // files even if the indexer somehow let one through (e.g. file changed
-    // between indexing and query).
-    if is_binary_bytes(&content) {
+    // Unindexed files are candidates too. Verify their bytes with the same
+    // gap rule as the walk, regardless of how the index classified them.
+    if crate::zero_gaps::binary(&content) {
         return Vec::new();
     }
     files_searched.fetch_add(1, Ordering::Relaxed);
@@ -2576,6 +2579,7 @@ struct CandidateScan {
     // one per occurrence.
     reported_line_end: usize,
     matched_this_file: bool,
+    counted: usize,
 }
 
 impl CandidateScan {
@@ -2586,6 +2590,7 @@ impl CandidateScan {
             matches: Vec::new(),
             reported_line_end: 0,
             matched_this_file: false,
+            counted: 0,
         }
     }
 
@@ -2623,6 +2628,7 @@ impl CandidateScan {
         self.reported_line_end = next_line_start;
 
         self.matched_this_file = true;
+        self.counted += 1;
         let match_number = total_matches.fetch_add(1, Ordering::Relaxed) + 1;
         if match_number > max_results {
             truncated.store(true, Ordering::Relaxed);
@@ -2695,6 +2701,7 @@ fn search_candidate_file_streamed(
     let size = large.reader.size_at_open();
     let mut state = CandidateScan::new(file, kept_text);
     let mut read = 0u64;
+    let mut gaps = crate::zero_gaps::Check::default();
     let scan = crate::large_read::scan_lines(
         crate::large_read::Site::GrepIndexed,
         &file.path,
@@ -2705,6 +2712,10 @@ fn search_candidate_file_streamed(
         false,
         |bytes| {
             read += bytes.len() as u64;
+            gaps.push(bytes, |_| {});
+            if gaps.binary(false) {
+                return Some(crate::large_read::ScanEnd::Stopped);
+            }
             if let Some(interrupted) = cancelled(job_cancellation) {
                 return Some(crate::large_read::ScanEnd::Interrupted(interrupted));
             }
@@ -2741,9 +2752,30 @@ fn search_candidate_file_streamed(
             )
         },
     );
+    let scan = match scan {
+        Ok(crate::large_read::ScanEnd::Stopped) => crate::grep_executor::validate_rest(
+            &mut large.reader,
+            size.saturating_sub(read),
+            &mut gaps,
+            deadline.read_at,
+            job_cancellation,
+            &mut read,
+        )
+        .map(|end| {
+            end.map_or(
+                crate::large_read::ScanEnd::Stopped,
+                crate::large_read::ScanEnd::Interrupted,
+            )
+        }),
+        other => other,
+    };
     crate::large_read::record(crate::large_read::Site::GrepIndexed, size, read);
     let failure = match scan {
         Ok(end @ (crate::large_read::ScanEnd::Finished | crate::large_read::ScanEnd::Stopped)) => {
+            if gaps.binary(true) {
+                total_matches.fetch_sub(state.counted, Ordering::Relaxed);
+                return Ok(Vec::new());
+            }
             if end == crate::large_read::ScanEnd::Finished && deadline.passed() {
                 engine_capped.store(true, Ordering::Relaxed);
             }
@@ -2761,14 +2793,15 @@ fn search_candidate_file_streamed(
         Err(error) if crate::large_read::is_ceiling_error(&error) => {
             // Earlier complete lines participated, but the unread tail is not
             // byte-verified and is disclosed separately as a coverage gap.
-            files_searched.fetch_add(1, Ordering::Relaxed);
-            return Ok(state.finish(files_with_matches));
+            if !gaps.saw_zeros() {
+                files_searched.fetch_add(1, Ordering::Relaxed);
+                return Ok(state.finish(files_with_matches));
+            }
+            None
         }
         Err(error) => Some(error),
     };
-    // Every match counted for this file was recorded: a count past the cap
-    // stops the scan, which then ends as `Stopped`.
-    total_matches.fetch_sub(state.matches.len(), Ordering::Relaxed);
+    total_matches.fetch_sub(state.counted, Ordering::Relaxed);
     match failure {
         Some(error) => Err(error),
         None => Ok(Vec::new()),
@@ -3816,7 +3849,7 @@ fn open_grep_file_after_open(
     after_open();
     let sniff_bytes = reader.size_at_open().min(1024) as usize;
     let prefix = reader.chunk(Vec::new(), sniff_bytes)?;
-    if is_binary_bytes(&prefix) {
+    if crate::zero_gaps::binary_prefix(&prefix, prefix.len() as u64 == reader.size_at_open()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             BinaryGrepInput,
@@ -5164,6 +5197,26 @@ pub(crate) fn bounded_grep_line_text(line: &str) -> String {
 #[doc(hidden)]
 pub fn bounded_grep_line_text_bytes(line: &[u8]) -> String {
     const PREFIX_BYTES: usize = GREP_MAX_LINE_CHARS * 5 + 4;
+    if memchr::memchr(0, line).is_some() {
+        use crate::zero_gaps::{marker, Check, Part};
+
+        let mut prefix = Vec::new();
+        let mut gaps = Check::default();
+        let mut push = |part: Part<'_>| {
+            if prefix.len() >= PREFIX_BYTES {
+                return;
+            }
+            match part {
+                Part::Text(text) => {
+                    prefix.extend_from_slice(&text[..text.len().min(PREFIX_BYTES - prefix.len())])
+                }
+                Part::Gap(len) => prefix.extend_from_slice(marker(len).as_bytes()),
+            }
+        };
+        gaps.push(line, &mut push);
+        gaps.finish(push);
+        return bounded_grep_line_text(&String::from_utf8_lossy(&prefix));
+    }
     let prefix = &line[..line.len().min(PREFIX_BYTES)];
     bounded_grep_line_text(&String::from_utf8_lossy(prefix))
 }

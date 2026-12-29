@@ -44,3 +44,5 @@ pub mod url_fetch;
 #[doc(hidden)]
 pub mod watcher_backend;
 pub mod watcher_filter;
+#[doc(hidden)]
+pub mod zero_gaps;

@@ -2029,16 +2029,26 @@ fn line_windows_from(
             let end = newline.unwrap_or(buffer.len());
             if let Some(&(next, (column, match_bytes))) = wanted.peek() {
                 if line == next {
-                    let active = window.get_or_insert_with(|| LineWindow::new(column, match_bytes));
-                    pending.extend_from_slice(&buffer[start..end]);
-                    push_window_bytes(active, &mut pending, eof || newline.is_some());
-                    if active.ready() || eof || newline.is_some() {
-                        windows.insert(line, window.take().unwrap().finish());
+                    let piece = &buffer[start..end];
+                    if memchr::memchr(0, piece).is_some() {
+                        // The stored prefix already marks gaps. A centered
+                        // window uses physical columns, which a mark would shift.
+                        window = None;
                         wanted.next();
                         pending.clear();
-                        if wanted.peek().is_none() {
-                            return Ok(windows);
+                    } else {
+                        let active =
+                            window.get_or_insert_with(|| LineWindow::new(column, match_bytes));
+                        pending.extend_from_slice(piece);
+                        push_window_bytes(active, &mut pending, eof || newline.is_some());
+                        if active.ready() || eof || newline.is_some() {
+                            windows.insert(line, window.take().unwrap().finish());
+                            wanted.next();
+                            pending.clear();
                         }
+                    }
+                    if wanted.peek().is_none() {
+                        return Ok(windows);
                     }
                 }
             }
@@ -2525,6 +2535,62 @@ mod tests {
         drop(hold);
         aft_engine::test_bridge::display_data::data_layer::surfaces::serve_text_only_for_test(&ctx);
         assert_rendering("ready", "");
+    }
+
+    #[test]
+    fn zero_gap_grep_matches_the_same_rows_with_or_without_the_index() {
+        use aft_engine::test_bridge::display_data::{data_layer::runtime, surfaces};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("output.log");
+        let mut bytes = vec![0; 1_503];
+        bytes.extend_from_slice("é ready\nlater ".as_bytes());
+        bytes.extend([0; 16]);
+        bytes.extend_from_slice(b"ready\n");
+        std::fs::write(&log, &bytes).unwrap();
+        bytes.extend_from_slice(b"other\0binary\n");
+        std::fs::write(root.join("binary.log"), &bytes).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let grep = |path, pattern| {
+            let request = serde_json::from_value(json!({
+                "id":"zero-gap", "command":"grep", "path":path, "pattern":pattern,
+            }))
+            .unwrap();
+            let reply = handle_grep(&request, &ctx);
+            assert!(reply.success, "{reply:?}");
+            assert_eq!(reply.data["complete"], true, "{reply:?}");
+            reply.data
+        };
+
+        let hold = runtime::hold_builds_for_test(&root);
+        surfaces::bind_for_test(&ctx);
+        let walked = grep(json!(root), "ready");
+        assert_eq!(walked["index_status"], "Building");
+        let rows = walked["matches"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["line"], 1);
+        assert_eq!(rows[0]["column"], 1506);
+        assert_eq!(rows[0]["line_text"], "[1,503 zero bytes]é ready");
+        assert_eq!(rows[1]["line"], 2);
+        assert_eq!(rows[1]["column"], 23);
+        assert_eq!(rows[1]["line_text"], "later [16 zero bytes]ready");
+        assert_eq!(grep(json!(log), "ready")["matches"], walked["matches"]);
+        assert_eq!(grep(json!(root), "later .*ready")["total_matches"], 0);
+        drop(hold);
+        surfaces::serve_text_only_for_test(&ctx);
+
+        let indexed = grep(json!(root), "ready");
+        assert_eq!(indexed["index_status"], "Ready");
+        assert_eq!(indexed["matches"], walked["matches"]);
+        assert_eq!(grep(json!(root), "later .*ready")["total_matches"], 0);
     }
 
     /// Bytes read from each of `files` to name its kind, so far.

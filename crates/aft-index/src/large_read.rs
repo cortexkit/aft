@@ -937,6 +937,9 @@ fn scan_region(
             },
             Some(finder),
         ) => {
+            if needle.contains(&0) {
+                return true;
+            }
             let haystack: &[u8] = if *case_insensitive_ascii {
                 lowered.clear();
                 lowered.extend(region.iter().map(u8::to_ascii_lowercase));
@@ -963,6 +966,24 @@ fn scan_region(
             }
         }
         (LineMatcher::Regex(regex), _) => {
+            if memchr::memchr(0, region).is_some() {
+                use crate::zero_gaps::{parts, Part};
+
+                return parts(region).all(|(at, part)| match part {
+                    Part::Text(text) => regex.find_iter(text).all(|matched| {
+                        (at + matched.start() == region.len() && !last)
+                            || !matches!(
+                                visit(
+                                    lines,
+                                    base + at + matched.start(),
+                                    base + at + matched.end()
+                                ),
+                                MatchVisit::Stop
+                            )
+                    }),
+                    Part::Gap(_) => true,
+                });
+            }
             for matched in regex.find_iter(region) {
                 if !last && matched.start() == region.len() {
                     continue;

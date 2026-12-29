@@ -1,0 +1,1 @@
+- Read and grep now mark gaps in text logs when a power loss saves the file's length but not its latest text. Line numbers stay the same.
