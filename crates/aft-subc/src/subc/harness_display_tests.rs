@@ -54,7 +54,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
                 if request.command == "configure" {
                     crate::commands::configure::handle_configure(&request, ctx)
                 } else {
-                    Response::success("same-id", json!({"text": "note", "raw_text": "note"}))
+                    Response::success("same-id", json!({"content": "note", "raw_text": "note"}))
                 }
             },
             Some(test_support::bind_config_without_indexes(&module_root)),
@@ -174,7 +174,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
     );
     assert_eq!(
         values[2]["_meta"][KEY],
-        json!({"details": {"id":"same-id","text":"note","success":true}})
+        json!({"details": {"id":"same-id","text":"note","success":true,"content":"note"}})
     );
     assert_eq!(replies[3].body, replies[4].body);
     assert!(values[5].get("_meta").is_none());

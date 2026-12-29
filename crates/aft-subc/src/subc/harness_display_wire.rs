@@ -84,3 +84,9 @@ pub(super) fn take(body: &mut Vec<u8>) -> Option<Value> {
     body.push(b'}');
     Some(value)
 }
+
+pub(super) fn take_from_frame(frame: &mut subc_protocol::Frame) -> Option<Value> {
+    let value = take(&mut frame.body)?;
+    frame.header.len = u32::try_from(frame.body.len()).expect("the frame body only shrank");
+    Some(value)
+}

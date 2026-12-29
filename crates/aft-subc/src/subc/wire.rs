@@ -592,7 +592,7 @@ impl WriterFrame {
         frame: &mut Frame,
         policy: &ToolResponsePolicy,
     ) -> Option<(Box<Value>, usize)> {
-        let display = super::harness_display_wire::take(&mut frame.body)?;
+        let display = super::harness_display_wire::take_from_frame(frame)?;
         (policy.harness_display.is_some()
             && policy.harness_display == super::harness_display_wire::format(&display))
         .then_some((Box::new(display), CLIENT_REPLY_BODY_LIMIT))

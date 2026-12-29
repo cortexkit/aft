@@ -45,6 +45,13 @@ add("edit", "preview-diff", edit, {
   diff: { additions: 1, deletions: 1, truncated: true },
   preview_diff: "Index: note.txt\n--- note.txt\n+++ note.txt\n@@ -1 +1 @@\n-old\n+new\n",
 });
+add("edit", "diff-preview-omitted", edit, {
+  diff: { additions: 16000, deletions: 16000, truncated: true },
+  diff_preview_omitted: true,
+});
+const contextLines = Array.from({ length: 28 }, (_, i) => `Line ${i + 1} 🌱\n`);
+const changedContext = contextLines.map((line, i) => i === 6 || i === 20 ? `Changed ${i + 1}\n` : line);
+add("edit", "distant-hunks", edit, mutation(contextLines.join(""), changedContext.join("")));
 add("write", "created-empty", { path: "empty.txt", content: "" }, {
   created: true, diff: { before: "", after: "", additions: 0, deletions: 0 },
 });

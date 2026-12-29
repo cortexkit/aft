@@ -2,6 +2,7 @@
 //! The caller gets the same observed post-format contents as the native diff,
 //! not the speculative pre-format contents of an earlier preview.
 
+use serde_json::Value;
 use std::cell::RefCell;
 
 thread_local! {
@@ -14,7 +15,7 @@ struct Capture {
 }
 
 pub struct Input {
-    pub diff: serde_json::Value,
+    pub diff: Option<Value>,
     pub preview: Option<String>,
 }
 
@@ -39,20 +40,28 @@ impl Drop for Guard {
     }
 }
 
-pub(super) fn record(file: &str, before: &str, after: &str) {
+pub(super) fn active() -> bool {
+    ACTIVE.with(|active| active.borrow().is_some())
+}
+
+pub(super) fn record(info: &Value, before: &str, after: &str, patch: Option<&str>) {
     ACTIVE.with(|active| {
         let mut active = active.borrow_mut();
         let Some(capture) = active.as_mut() else {
             return;
         };
-        let diff = super::compute_diff_info(before, after);
-        // A full pair is copied only up to the native full-diff ceiling. For
-        // anything bigger, render the already-bounded native preview in place.
-        let preview = if capture.preview && diff["truncated"] == true {
-            super::DiffBudget::new(1).render(file, before, after)
+        // Do not copy the before/after texts if the native reply carries them.
+        let diff = if patch.is_none() {
+            Some(serde_json::json!({"additions": info["additions"], "deletions": info["deletions"], "truncated": true}))
         } else {
-            None
+            (info.get("before").is_none() && info["truncated"] != true).then(|| {
+            super::diff_info_from_counts(before, after, info["additions"].as_u64().unwrap_or(0) as usize, info["deletions"].as_u64().unwrap_or(0) as usize, true)
+            })
         };
+        // The separate preview reserves two copies of the patch. Reuse the
+        // mutation's rendering if it would have fit that existing allowance.
+        let truncated = diff.as_ref().unwrap_or(info)["truncated"] == true;
+        let preview = patch.filter(|text| capture.preview && truncated && text.len() <= super::DIFF_RESPONSE_BUDGET / 2).map(str::to_owned);
         capture.input = Some(Input { diff, preview });
     });
 }
