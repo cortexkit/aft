@@ -1,0 +1,41 @@
+{
+  "name": "outside-no-second",
+  "tool": "read",
+  "app": "opencode",
+  "args": {
+    "path": "/harness-outside/note.txt"
+  },
+  "outsideProject": "ask",
+  "reject": 2,
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "read",
+      "patterns": [
+        "/harness-outside/note.txt"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {}
+    },
+    {
+      "permission": "external_directory",
+      "patterns": [
+        "/harness-outside/*"
+      ],
+      "always": [
+        "/harness-outside/*"
+      ],
+      "metadata": {
+        "filepath": "/harness-outside/note.txt",
+        "parentDir": "/harness-outside"
+      }
+    }
+  ],
+  "refused": "The user rejected permission to use this specific tool call."
+}

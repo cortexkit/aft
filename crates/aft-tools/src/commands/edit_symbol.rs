@@ -256,6 +256,9 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             return Response::error(&req.id, "file_not_found", format!("{}: {}", file, e));
         }
     };
+    if let Err(response) = super::edit_approval::observe(&req.id, &path, &observation) {
+        return response;
+    }
 
     let symbol_end_byte =
         edit::line_col_to_byte(&source, target.range.end_line, target.range.end_col);
@@ -378,7 +381,13 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         if source == new_source {
             result["no_op"] = serde_json::json!(true);
         }
-        edit::attach_preview_diff(&mut result, &req.params, file, &source, &new_source);
+        super::edit_approval::attach_preview_diff(
+            &mut result,
+            &req.params,
+            file,
+            &source,
+            &new_source,
+        );
         return Response::success(&req.id, result);
     }
 

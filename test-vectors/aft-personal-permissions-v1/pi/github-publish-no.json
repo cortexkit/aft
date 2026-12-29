@@ -1,0 +1,21 @@
+{
+  "name": "github-publish-no",
+  "tool": "write",
+  "args": {
+    "path": "issue://1",
+    "content": "Proposed comment"
+  },
+  "reject": 1,
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "title": "Publish GitHub comment?",
+      "message": "Proposed comment"
+    }
+  ],
+  "refused": "Permission denied: GitHub comment was not published."
+}

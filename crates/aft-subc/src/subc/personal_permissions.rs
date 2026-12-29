@@ -4,6 +4,7 @@ use super::*;
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 pub(super) mod file;
+mod questions;
 #[cfg(test)]
 mod tests;
 
@@ -15,16 +16,22 @@ pub(super) const QUESTION_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) enum Tool {
     Read,
     Edit,
+    Arguments,
     Bash,
     Observe,
+    Companion,
 }
 
 pub(super) fn tool(name: &str) -> Option<Tool> {
     Some(match name {
         "read" => Tool::Read,
-        "write" | "edit" => Tool::Edit,
-        "bash" => Tool::Bash,
-        "conflicts" | "ast_search" => Tool::Observe,
+        "write" | "edit" | "patch" | "safety" => Tool::Edit,
+        "grep" | "glob" | "search" | "delete" | "move" | "ast_replace" | "bash_write" => {
+            Tool::Arguments
+        }
+        "bash" | "powershell" => Tool::Bash,
+        "outline" | "zoom" | "callgraph" | "inspect" | "conflicts" | "ast_search" => Tool::Observe,
+        "bash_status" | "bash_watch" | "bash_kill" => Tool::Companion,
         _ => return None,
     })
 }
@@ -52,6 +59,9 @@ pub(super) struct Question {
     metadata: Value,
     message: String,
     exception: bool,
+    title: Option<&'static str>,
+    rules_only: bool,
+    terminal_text: bool,
 }
 
 impl Question {
@@ -83,7 +93,20 @@ impl Question {
         if let Some(key) = call_key {
             body["params"]["_meta"][META]["call_key"] = key.into();
         }
+        if let Some(title) = self.title {
+            body["params"]["_meta"][META]["title"] = title.into();
+        }
+        if self.rules_only {
+            body["params"]["_meta"][META]["rules_only"] = true.into();
+        }
+        if self.terminal_text {
+            body["params"]["_meta"][META]["terminal_text"] = true.into();
+        }
         body
+    }
+
+    pub(super) fn allow_without_screen(&self, harness: &str) -> bool {
+        harness == "pi" && self.permission == "external_directory"
     }
 }
 
@@ -99,14 +122,35 @@ pub(super) fn reply_is_allow(body: &[u8]) -> bool {
         && meta["outcome"] == "allowed"
 }
 
-pub(super) fn outside_question(grant: &AccessGrant) -> Question {
+pub(super) fn outside_reply_is_allow_on_pi(body: &[u8]) -> bool {
+    reply_is_allow(body)
+        || serde_json::from_slice::<Value>(body).is_ok_and(|value| {
+            let result = &value["result"];
+            let meta = &result["_meta"][META];
+            result["action"] == "cancel" && meta["version"] == 1 && meta["outcome"] == "unavailable"
+        })
+}
+
+fn reply_is_rule_denial(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|value| {
+        let result = &value["result"];
+        let meta = &result["_meta"][META];
+        result["action"] == "decline" && meta["version"] == 1 && meta["outcome"] == "denied_by_rule"
+    })
+}
+
+pub(super) fn outside_question(grant: &AccessGrant, harness: &str, rules_only: bool) -> Question {
     let path = grant.path.as_path();
     let parent = if grant.kind == GrantKind::Subtree {
         path
     } else {
         path.parent().unwrap_or(path)
     };
-    let offered = crate::access_policy::directory_scope(grant);
+    let offered = if rules_only {
+        grant.clone()
+    } else {
+        crate::access_policy::directory_scope(grant)
+    };
     let pattern = match offered.kind {
         GrantKind::File => offered.path,
         GrantKind::Subtree => offered.path.join("*"),
@@ -121,13 +165,21 @@ pub(super) fn outside_question(grant: &AccessGrant) -> Question {
         AccessOperation::Read => "Read",
         AccessOperation::Write => "Write",
     };
+    let pi = harness == "pi";
     Question {
         permission: "external_directory",
         patterns: vec![pattern.clone()],
         always,
         metadata: json!({"filepath": path, "parentDir": parent}),
-        message: format!("{operation} a file outside the project: {}", path.display()),
+        message: if pi {
+            format!("{}: {}", operation.to_ascii_lowercase(), path.display())
+        } else {
+            format!("{operation} a file outside the project: {}", path.display())
+        },
         exception: true,
+        title: pi.then_some("Allow outside access?"),
+        rules_only,
+        terminal_text: false,
     }
 }
 
@@ -153,47 +205,38 @@ pub(super) fn file_question(root: &Path, path: &Path, diff: Option<&str>) -> Que
         metadata: diff.map_or_else(|| json!({}), |diff| json!({"filepath": path, "diff": diff})),
         message: format!("Allow {permission} of {}?", path.display()),
         exception: false,
+        title: None,
+        rules_only: false,
+        terminal_text: false,
     }
 }
 
 pub(super) fn allowed_arguments(name: &str, arguments: &Value) -> bool {
-    match tool(name) {
-        Some(Tool::Edit) if name == "edit" => {
-            arguments
-                .get("path")
-                .and_then(Value::as_str)
-                .is_some_and(|path| !path.contains(['*', '?', '[', '{']))
-                && arguments
-                    .get("edits")
-                    .and_then(Value::as_array)
-                    .is_some_and(|edits| {
-                        !edits.is_empty()
-                            && edits.iter().all(|edit| {
-                                edit.get("oldString").is_some_and(Value::is_string)
-                                    && ["startLine", "endLine", "content", "line_start", "line_end"]
-                                        .iter()
-                                        .all(|key| edit.get(key).is_none())
-                            })
-                    })
-                && ["symbol", "patch", "appendContent", "content", "oldString"]
-                    .iter()
-                    .all(|key| arguments.get(key).is_none())
-        }
-        Some(Tool::Bash) => [
-            "sudo",
-            "runon",
-            "pty",
-            "escape_sandbox",
-            "escapeSandbox",
-            "permissions_granted",
-            "permissions_requested",
-            "local_secrets",
-        ]
-        .iter()
-        .all(|key| arguments.get(key).is_none()),
-        Some(_) => true,
-        None => false,
+    if arguments
+        .as_object()
+        .is_some_and(|args| args.keys().any(|key| unoffered_argument(key)))
+    {
+        return false;
     }
+    tool(name).is_some()
+}
+
+pub(super) fn unoffered_argument(key: &str) -> bool {
+    matches!(
+        key,
+        "sudo"
+            | "runon"
+            | "return_paths"
+            | "returnPaths"
+            | "escape_sandbox"
+            | "escapeSandbox"
+            | "permissions_granted"
+            | "permissions_requested"
+            | "local_secrets"
+            | "localSecrets"
+            | "host_fallback"
+            | "hostFallback"
+    )
 }
 
 pub(super) fn bash_questions(plan: &bash::BashElicitationPlan) -> VecDeque<Question> {
@@ -211,6 +254,9 @@ pub(super) fn bash_questions(plan: &bash::BashElicitationPlan) -> VecDeque<Quest
                     metadata: json!({}),
                     message: format!("Allow bash command `{}`?", plan.command),
                     exception: false,
+                    title: None,
+                    rules_only: false,
+                    terminal_text: false,
                 });
                 result.len() - 1
             });
@@ -250,6 +296,9 @@ pub(super) fn bash_questions(plan: &bash::BashElicitationPlan) -> VecDeque<Quest
             metadata,
             message: format!("Allow bash command `{}`?", plan.command),
             exception: external || ask.unreadable,
+            title: None,
+            rules_only: false,
+            terminal_text: false,
         });
     }
     // The host must not see the command's ordinary question before any of
@@ -258,6 +307,59 @@ pub(super) fn bash_questions(plan: &bash::BashElicitationPlan) -> VecDeque<Quest
         .make_contiguous()
         .sort_by_key(|question| question.permission != "external_directory");
     result
+}
+
+pub(super) fn shell_questions(
+    plan: &bash::BashElicitationPlan,
+    harness: &str,
+    shell: &str,
+    outside: crate::access_policy::OutsideRoots,
+) -> VecDeque<Question> {
+    use crate::access_policy::OutsideRoots;
+    let mut questions = bash_questions(plan);
+    if outside == OutsideRoots::Allow && harness == "pi" {
+        questions.retain(|question| question.permission != "external_directory");
+    }
+    for question in &mut questions {
+        if question.permission == "external_directory" {
+            question.rules_only = outside == OutsideRoots::Allow;
+            if harness == "pi" {
+                question.title = Some("Allow outside access?");
+                question.message = format!("access: {}", question.patterns.join(", "));
+            }
+        } else if shell == "powershell" {
+            question.exception = true;
+            question.title = Some("Allow PowerShell command?");
+            if harness == "pi" {
+                question.message = format!("PowerShell commands are conservatively approved one at a time because AFT's POSIX shell scanner cannot safely interpret PowerShell syntax.\n\nExact command:\n{}", plan.command);
+            }
+        }
+        if question.permission == "bash" && matches!(harness, "opencode" | "opencode2") {
+            question.permission = "shell";
+        }
+    }
+    questions
+}
+
+pub(super) fn shell_floor_refusal(
+    ctx: &AppContext,
+    id: &str,
+    plan: &bash::BashElicitationPlan,
+) -> Result<(), Response> {
+    let policy = ctx.access_policy(id)?;
+    for grant in plan.asks.iter().flat_map(|ask| &ask.targets) {
+        if policy
+            .capability_floor(grant.operation, grant.kind, &grant.path)
+            .is_some()
+        {
+            return Err(Response::error(
+                id,
+                "denied_floor",
+                policy.floor_denial_message(grant.operation, &grant.path, &grant.path, false),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The daemon's word that the scope belongs to a chat in a person's own app.

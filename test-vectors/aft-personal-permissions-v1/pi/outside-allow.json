@@ -1,0 +1,14 @@
+{
+  "name": "outside-allow",
+  "tool": "read",
+  "args": {
+    "path": "/harness-outside/note.txt"
+  },
+  "outsideProject": "allow",
+  "settings": {
+    "outside_project": "allow",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}

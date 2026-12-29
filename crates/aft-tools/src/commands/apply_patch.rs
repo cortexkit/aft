@@ -45,7 +45,7 @@ struct PatchAdmission {
 }
 
 impl PatchAdmission {
-    fn acquire(resolved: &[ResolvedHunk]) -> Result<Self, AftError> {
+    fn acquire(req: &RawRequest, resolved: &[ResolvedHunk]) -> Result<Self, Response> {
         let mut last = HashMap::new();
         let mut last_removal = HashMap::new();
         for (index, hunk) in resolved.iter().enumerate() {
@@ -68,8 +68,11 @@ impl PatchAdmission {
         }
         let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
         let locks = edit::mutation::lock_files(&refs);
+        super::edit_approval::versions(&req.id, refs.iter().copied().zip(&versions))?;
         for (path, version) in paths.iter().zip(versions) {
-            version.check(path)?;
+            version
+                .check(path)
+                .map_err(|error| Response::error(&req.id, error.code(), error.to_string()))?;
         }
         Ok(Self {
             locks: std::cell::RefCell::new(paths.into_iter().zip(locks).collect()),
@@ -771,6 +774,16 @@ fn build_preview_response(
     affected_rel: Vec<String>,
 ) -> Response {
     let mut virtual_files: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let permission_files = super::edit_approval::active().then(|| {
+        resolved
+            .iter()
+            .flat_map(|hunk| {
+                std::iter::once(hunk.source.abs.as_path())
+                    .chain(hunk.move_dest.iter().map(|dest| dest.abs.as_path()))
+            })
+            .map(|path| (path, edit::mutation::Version::read(path)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    });
     let mut patches = Vec::new();
     let mut budget = edit::DiffBudget::new(1);
     let filepath = affected_rel
@@ -870,6 +883,19 @@ fn build_preview_response(
         "filepath": filepath,
     });
     budget.finish(&mut result);
+    if let Some(files) = permission_files {
+        for (&path, version) in &files {
+            if version.check(path).is_err() {
+                return super::edit_approval::stale(&req.id);
+            }
+        }
+        if let Err(response) = super::edit_approval::versions(
+            &req.id,
+            files.iter().map(|(&path, version)| (path, version)),
+        ) {
+            return response;
+        }
+    }
     Response::success(&req.id, result)
 }
 
@@ -1630,9 +1656,9 @@ fn apply_patch(
     resolved: &[ResolvedHunk],
     mutation: &mut Option<crate::runtime_drain::FileMutationGuard<'_>>,
 ) -> Response {
-    let admission = match PatchAdmission::acquire(resolved) {
+    let admission = match PatchAdmission::acquire(req, resolved) {
         Ok(admission) => admission,
-        Err(error) => return Response::error(&req.id, error.code(), error.to_string()),
+        Err(response) => return response,
     };
     if let Err(message) = validate_move_destinations(resolved) {
         return Response::error(&req.id, "invalid_request", message);

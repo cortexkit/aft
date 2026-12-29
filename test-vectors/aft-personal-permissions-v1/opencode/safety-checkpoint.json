@@ -1,0 +1,18 @@
+{
+  "name": "safety-checkpoint",
+  "tool": "aft_safety",
+  "args": {
+    "op": "checkpoint",
+    "name": "before",
+    "files": [
+      "hello.ts",
+      "other.txt"
+    ]
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}

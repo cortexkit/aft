@@ -1,0 +1,26 @@
+{
+  "name": "github-edit-no",
+  "tool": "edit",
+  "args": {
+    "path": "issue://1/comments/1",
+    "edits": [
+      {
+        "oldString": "Previous",
+        "newString": "Proposed"
+      }
+    ]
+  },
+  "reject": 1,
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "title": "Edit GitHub comment?",
+      "message": "Proposed comment"
+    }
+  ],
+  "refused": "Permission denied: GitHub comment was not edited."
+}

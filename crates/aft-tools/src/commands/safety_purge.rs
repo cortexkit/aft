@@ -165,6 +165,19 @@ fn handle_safety_purge_impl(req: &RawRequest, ctx: &AppContext) -> Result<Respon
     let (path, target) = purge_target(req, ctx)?;
     let session = req.session();
 
+    if super::edit_approval::active() {
+        let preview = handle_safety_purge_paths_impl(req, ctx)?;
+        super::edit_approval::check_paths(
+            &req.id,
+            preview.data["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|path| path.as_str())
+                .map(PathBuf::from),
+        )?;
+    }
+
     // Load checkpoints before deleting undo history. A later I/O failure still
     // produces a partial report, since undo removals cannot be rolled back.
     let (_, unknown) = classify_checkpoint_copies(req, ctx, &target)?;

@@ -85,7 +85,7 @@ fn personal_trial_permission_resources_match_host_shapes() {
         operation: AccessOperation::Read,
         kind: GrantKind::File,
     };
-    let body = outside_question(&grant).body(41, None);
+    let body = outside_question(&grant, "opencode", false).body(41, None);
     assert_eq!(
         body["params"]["_meta"][META],
         json!({
@@ -102,34 +102,107 @@ fn personal_trial_catalog_has_no_implicit_permission_fallback() {
         panic!("tool provider")
     };
     for entry in tools {
-        let expected = match entry.name.as_str() {
-            "read" => Some(Tool::Read),
-            "edit" | "write" => Some(Tool::Edit),
-            "bash" => Some(Tool::Bash),
-            "conflicts" | "ast_search" => Some(Tool::Observe),
-            _ => None,
-        };
-        assert_eq!(tool(&entry.name), expected, "{}", entry.name);
-        if expected.is_none() {
-            assert!(
-                !allowed_arguments(&entry.name, &json!({})),
-                "{}",
-                entry.name
-            );
-        }
+        assert!(tool(&entry.name).is_some(), "{}", entry.name);
     }
-    for rejected in [
+    assert_eq!(tool("bash_watch"), Some(Tool::Companion));
+    for edit in [
         json!({"patch":"hashline grammar"}),
         json!({"path":"*.rs","edits":[{"oldString":"x"}]}),
         json!({"path":"a.rs","symbol":"x","content":"y"}),
         json!({"path":"a.rs","edits":[{"startLine":1,"endLine":2,"content":"x"}]}),
     ] {
-        assert!(!allowed_arguments("edit", &rejected), "{rejected}");
+        assert!(allowed_arguments("edit", &edit), "{edit}");
     }
     assert!(allowed_arguments(
         "edit",
         &json!({"path":"a.rs","edits":[{"oldString":"x","newString":"y"}]})
     ));
+    for key in [
+        "sudo",
+        "runon",
+        "escape_sandbox",
+        "local_secrets",
+        "return_paths",
+    ] {
+        assert!(!allowed_arguments("bash", &json!({(key): "not offered"})));
+    }
+}
+
+#[test]
+fn personal_trial_argument_question_names_all_delete_paths() {
+    let root = Path::new(".");
+    let args = json!({"files":["a.txt","b.txt"]});
+    let request = RawRequest {
+        id: "delete".into(),
+        command: "delete_file".into(),
+        session_id: None,
+        lsp_hints: None,
+        params: args.clone(),
+    };
+    let question = questions::from_arguments("delete", &args, &request, root).unwrap();
+    assert_eq!(question.permission, "edit");
+    assert_eq!(question.patterns, ["a.txt", "b.txt"]);
+    assert_eq!(question.metadata, json!({"action":"delete","count":2}));
+}
+
+#[test]
+fn personal_trial_only_the_pi_outside_question_can_use_unavailable() {
+    let no_screen = serde_json::to_vec(&json!({"result":{"action":"cancel","_meta":{(META):{
+        "version":1,"outcome":"unavailable"
+    }}}}))
+    .unwrap();
+    let bad_answer = serde_json::to_vec(
+        &json!({"result":{"action":"accept","content":{"decision":"allow"},"_meta":{(META):{
+            "version":1,"outcome":"unavailable"
+        }}}}),
+    )
+    .unwrap();
+    assert!(!reply_is_allow(&no_screen));
+    assert!(outside_reply_is_allow_on_pi(&no_screen));
+    assert!(!outside_reply_is_allow_on_pi(&bad_answer));
+    let root = Path::new(".");
+    let grant = AccessGrant {
+        path: root.join("elsewhere"),
+        operation: AccessOperation::Read,
+        kind: GrantKind::File,
+    };
+    let outside = outside_question(&grant, "pi", false);
+    assert!(outside.allow_without_screen("pi"));
+    assert!(!outside.allow_without_screen("opencode"));
+    assert!(!file_question(root, root, None).allow_without_screen("pi"));
+    let body = outside.body(41, None);
+    assert_eq!(
+        body["params"]["_meta"][META]["title"],
+        "Allow outside access?"
+    );
+}
+
+#[test]
+fn personal_trial_terminal_text_cannot_look_like_a_shell_command() {
+    let request = RawRequest {
+        id: "terminal".into(),
+        command: "bash_write".into(),
+        session_id: None,
+        lsp_hints: None,
+        params: json!({"task_id":"test-terminal"}),
+    };
+    let text = json!({"input":["text\u{202e}",{"key":"enter"}]});
+    let q = questions::terminal_text("opencode2", &request, &text).unwrap();
+    let shape = &q.body(41, None)["params"]["_meta"][META];
+    assert_eq!(shape["permission"], "shell");
+    assert_eq!(
+        shape["patterns"],
+        json!(["bash_write test-terminal text\\u{202e}<enter>"])
+    );
+    assert_eq!(shape["always"], json!(["bash_write test-terminal *"]));
+    assert_eq!(shape["terminal_text"], true);
+    assert!(questions::terminal_text("pi", &request, &text).is_none());
+    assert!(questions::terminal_text(
+        "opencode2",
+        &request,
+        &json!({"input":["\r",{"key":"ctrl-c"}]})
+    )
+    .is_none());
 }
 
 #[test]

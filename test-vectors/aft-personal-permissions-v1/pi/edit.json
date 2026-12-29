@@ -1,0 +1,19 @@
+{
+  "name": "edit",
+  "tool": "edit",
+  "args": {
+    "path": "hello.ts",
+    "edits": [
+      {
+        "oldString": "hello",
+        "newString": "world"
+      }
+    ]
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}

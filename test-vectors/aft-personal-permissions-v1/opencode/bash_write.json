@@ -1,0 +1,28 @@
+{
+  "name": "bash_write",
+  "tool": "bash_write",
+  "args": {
+    "taskId": "no-task",
+    "task_id": "no-task",
+    "input": "test"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "shell",
+      "patterns": [
+        "bash_write no-task test"
+      ],
+      "always": [
+        "bash_write no-task *"
+      ],
+      "metadata": {},
+      "terminal_text": true
+    }
+  ],
+  "refused": "background task not found: no-task. To run a command, use `bash`; `bash_write` only types into a task that `bash` started."
+}

@@ -5,9 +5,16 @@ use std::sync::{atomic::AtomicU64, LazyLock, Mutex};
 
 type Allows = fn(&[u8]) -> bool;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::subc) enum Answer {
+    Allowed,
+    DeniedByRule,
+    Refused,
+}
+
 struct Pending {
     writer: WriterSender,
-    answer: oneshot::Sender<bool>,
+    answer: oneshot::Sender<Answer>,
     allows: Allows,
     personal_call: Option<PersonalCall>,
 }
@@ -16,6 +23,7 @@ pub(in crate::subc) struct PersonalCall {
     pub(in crate::subc) corr: u64,
     pub(in crate::subc) final_question: Option<ActiveToolCalls>,
     pub(in crate::subc) expires_at: tokio::time::Instant,
+    pub(in crate::subc) denied_by_rule: Allows,
 }
 
 // The frame-loop bash questions allocate upwards from 1. Task-owned questions
@@ -39,7 +47,7 @@ pub(in crate::subc) fn register(
     route: RouteChannel,
     allows: Allows,
     personal_call: Option<PersonalCall>,
-) -> (Registration, oneshot::Receiver<bool>) {
+) -> (Registration, oneshot::Receiver<Answer>) {
     let key = ReverseCorrKey {
         route,
         corr: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -78,8 +86,20 @@ pub(in crate::subc) fn reply(writer: &WriterSender, frame: &Frame) -> bool {
         return true;
     }
     let pending = pending.remove(&key).expect("checked under the same lock");
-    let allowed = frame.header.ty == FrameType::Response && (pending.allows)(&frame.body);
-    if allowed {
+    let response = frame.header.ty == FrameType::Response;
+    let answer = if response && (pending.allows)(&frame.body) {
+        Answer::Allowed
+    } else if response
+        && pending
+            .personal_call
+            .as_ref()
+            .is_some_and(|call| (call.denied_by_rule)(&frame.body))
+    {
+        Answer::DeniedByRule
+    } else {
+        Answer::Refused
+    };
+    if answer == Answer::Allowed {
         if let Some(call) = pending.personal_call {
             if let Some(active) = call.final_question {
                 let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
@@ -89,7 +109,7 @@ pub(in crate::subc) fn reply(writer: &WriterSender, frame: &Frame) -> bool {
             }
         }
     }
-    let _ = pending.answer.send(allowed);
+    let _ = pending.answer.send(answer);
     true
 }
 

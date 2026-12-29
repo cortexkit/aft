@@ -788,6 +788,13 @@ pub(super) async fn handle_control_request(
                 }
             }
 
+            // Both labels name the same personal OpenCode 2 host. Use the
+            // plugin's established storage namespace for its history and tasks.
+            let mut identity = identity;
+            if personal_permissions && identity.harness == "opencode2" {
+                identity.harness = "opencode".into();
+            }
+
             let reply_custody = cortexkit_role_tool_provider::reply_custody::route_opts_in(
                 consumer_capabilities.as_deref(),
             );

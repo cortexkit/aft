@@ -1,0 +1,30 @@
+{
+  "name": "purge",
+  "tool": "aft_safety",
+  "args": {
+    "op": "purge",
+    "path": "src"
+  },
+  "setup": "purge",
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "edit",
+      "patterns": [
+        "src",
+        "src/*"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {
+        "filepath": "/harness-fixture/src",
+        "operation": "purge"
+      }
+    }
+  ]
+}

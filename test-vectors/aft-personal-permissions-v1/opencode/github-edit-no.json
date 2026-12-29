@@ -1,0 +1,36 @@
+{
+  "name": "github-edit-no",
+  "tool": "edit",
+  "args": {
+    "path": "issue://1/comments/1",
+    "edits": [
+      {
+        "oldString": "Previous",
+        "newString": "Proposed"
+      }
+    ]
+  },
+  "reject": 1,
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "edit",
+      "patterns": [
+        "issue://1/comments/1"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {
+        "filepath": "issue://1/comments/1",
+        "diff": "Proposed comment",
+        "content": "Proposed comment"
+      }
+    }
+  ],
+  "refused": "The user rejected permission to use this specific tool call."
+}

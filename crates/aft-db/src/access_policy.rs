@@ -347,20 +347,24 @@ pub mod temp;
 
 /// The ask route of a call and whether it runs for a head, taken along to a
 /// thread that finishes the call.
-pub struct CapturedAskRoute(AskRoute, linked_worktree::CapturedHeadScope);
+pub struct CapturedAskRoute(AskRoute, linked_worktree::CapturedHeadScope, bool);
 pub struct InstalledAskRoute {
     _guard: AskRouteGuard,
     _head: linked_worktree::HeadScopeGuard,
 }
 
 pub fn capture_ask_route() -> CapturedAskRoute {
-    CapturedAskRoute(current_ask_route(), linked_worktree::capture_head_scope())
+    CapturedAskRoute(
+        current_ask_route(),
+        linked_worktree::capture_head_scope(),
+        ASK_ON_CONFIGURED_ALLOW.get(),
+    )
 }
 
 impl CapturedAskRoute {
     pub fn install(self) -> InstalledAskRoute {
         InstalledAskRoute {
-            _guard: ask_route_guard(Some(self.0)),
+            _guard: install_ask_route(Some(self.0), self.2),
             _head: self.1.install(),
         }
     }
@@ -441,9 +445,10 @@ pub fn closes_path(response: &crate::protocol::Response) -> bool {
 thread_local! {
     static ASK_ROUTE: std::cell::RefCell<Option<AskRoute>> = const { std::cell::RefCell::new(None) };
     static ASK_ROUTE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ASK_ON_CONFIGURED_ALLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub struct AskRouteGuard(Option<AskRoute>, std::marker::PhantomData<*const ()>);
+pub struct AskRouteGuard(Option<AskRoute>, bool, std::marker::PhantomData<*const ()>);
 
 impl Drop for AskRouteGuard {
     fn drop(&mut self) {
@@ -451,13 +456,26 @@ impl Drop for AskRouteGuard {
         ASK_ROUTE.with(|slot| {
             slot.replace(self.0.take());
         });
+        ASK_ON_CONFIGURED_ALLOW.set(self.1);
     }
 }
 
 pub fn ask_route_guard(route: Option<AskRoute>) -> AskRouteGuard {
+    install_ask_route(route, false)
+}
+
+/// A personal OpenCode call must consult the host's rules even where the AFT
+/// setting allows outside access. Use the same path gate and one-call grants
+/// as for an explicit outside ask; a configured or hard denial still wins.
+pub fn personal_opencode_ask_route(once: Vec<AccessGrant>) -> AskRouteGuard {
+    install_ask_route(Some(AskRoute::Elicitation { once }), true)
+}
+
+fn install_ask_route(route: Option<AskRoute>, ask_on_configured_allow: bool) -> AskRouteGuard {
     ASK_ROUTE_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
     AskRouteGuard(
         ASK_ROUTE.with(|slot| slot.replace(route)),
+        ASK_ON_CONFIGURED_ALLOW.replace(ask_on_configured_allow),
         std::marker::PhantomData,
     )
 }
@@ -573,6 +591,7 @@ impl OutsideRoots {
     /// Map the user setting to the policy used by path checks.
     pub fn from_config(config: &Config) -> Self {
         match config.file_access.outside_project {
+            OutsideProject::Allow if ASK_ON_CONFIGURED_ALLOW.get() => Self::Ask,
             OutsideProject::Allow => Self::Allow,
             OutsideProject::Ask => Self::Ask,
             OutsideProject::Refuse => Self::Deny,
@@ -2232,6 +2251,62 @@ impl crate::read_policy::StoragePathPolicy for StoragePaths {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn personal_opencode_consults_rules_only_in_the_allow_setting() {
+        use super::*;
+
+        let route = std::sync::Arc::new(());
+        let other_routes = [
+            AskRoute::Missing,
+            AskRoute::Lowered,
+            AskRoute::Deny,
+            AskRoute::Unavailable,
+            AskRoute::Fork {
+                tool: "read".into(),
+            },
+            AskRoute::Plugin {
+                scope: plugin::Scope::new(&route, "plugin"),
+                once: Vec::new(),
+            },
+            AskRoute::Consent {
+                once: Vec::new(),
+                launch: None,
+            },
+            AskRoute::Elicitation { once: Vec::new() },
+        ];
+        let mut config = Config::default();
+        for (setting, normal, personal) in [
+            (
+                OutsideProject::Allow,
+                OutsideRoots::Allow,
+                OutsideRoots::Ask,
+            ),
+            (OutsideProject::Ask, OutsideRoots::Ask, OutsideRoots::Ask),
+            (
+                OutsideProject::Refuse,
+                OutsideRoots::Deny,
+                OutsideRoots::Deny,
+            ),
+        ] {
+            config.file_access.outside_project = setting;
+            {
+                let _route = personal_opencode_ask_route(Vec::new());
+                assert_eq!(OutsideRoots::for_request(&config, false), personal);
+                assert_eq!(OutsideRoots::for_request(&config, true), OutsideRoots::Deny);
+                for route in &other_routes {
+                    let _nested = ask_route_guard(Some(route.clone()));
+                    assert_eq!(
+                        OutsideRoots::for_request(&config, false),
+                        normal,
+                        "{route:?}"
+                    );
+                }
+                assert_eq!(OutsideRoots::for_request(&config, false), personal);
+            }
+            assert_eq!(OutsideRoots::for_request(&config, false), normal);
+        }
+    }
+
     #[test]
     fn outside_project_allow_does_not_create_delegable_capabilities() {
         use super::*;

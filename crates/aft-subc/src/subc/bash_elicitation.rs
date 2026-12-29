@@ -49,6 +49,9 @@ pub struct PendingBashAsk {
 
 pub(super) struct PersonalBashAsk {
     pub(super) command: String,
+    pub(super) harness: String,
+    pub(super) shell: String,
+    pub(super) headless_outside: bool,
     pub(super) current: u64,
     pub(super) remaining: VecDeque<(u64, personal_permissions::Question)>,
     pub(super) answered: bool,
@@ -268,6 +271,17 @@ async fn settle_pending_bash_ask_denied(
 ) -> Result<(), SubcError> {
     withdraw_personal_bash_question(tx, metrics, &pending).await;
     let response = pending.personal.as_ref().map(|personal| {
+        if personal.harness == "pi" {
+            if personal.headless_outside {
+                return Response::error(&pending.request_id, "permission_denied", "Permission denied: outside access was denied.");
+            }
+            if personal.shell == "powershell" {
+                return Response::error(&pending.request_id, "permission_denied", format!(
+                    "Permission denied for this shell command: one or more of these parts was denied: `{}` (Permission denied: PowerShell command was denied). The parts are checked together, so one denied part denies the whole command; run the allowed parts in a separate call.",
+                    personal.command,
+                ));
+            }
+        }
         personal_permissions::declined(&pending.request_id, "run", &personal.command)
     });
     let completion = bash::bash_permission_denied_completion(
@@ -524,7 +538,11 @@ pub(super) async fn handle_bash_elicitation_reply(
     let mut allowed = frame.header.ty == FrameType::Response;
     if let Some(personal) = &mut pending.personal {
         allowed &= Instant::now() < pending.expires_at
-            && personal_permissions::reply_is_allow(&frame.body);
+            && if personal.headless_outside {
+                personal_permissions::outside_reply_is_allow_on_pi(&frame.body)
+            } else {
+                personal_permissions::reply_is_allow(&frame.body)
+            };
         personal.answered = Instant::now() < pending.expires_at;
         if allowed {
             let now = Instant::now();
@@ -534,6 +552,7 @@ pub(super) async fn handle_bash_elicitation_reply(
             if let Some((corr, question)) = personal.remaining.pop_front() {
                 personal.current = corr;
                 personal.answered = false;
+                personal.headless_outside = question.allow_without_screen(&personal.harness);
                 pending.asked_at = now;
                 pending.expires_at = now + personal_permissions::QUESTION_LIMIT;
                 let ask = build_request_frame(

@@ -81,11 +81,18 @@ fn handle_restore_checkpoint_impl(
         ctx,
         restore_paths.iter().map(|path| path.as_path()),
     );
-    match ctx
-        .checkpoint()
-        .lock()
-        .restore_validated(req.session(), name, &restore_paths)
-    {
+    let restored = {
+        let mut checkpoint = ctx.checkpoint().lock();
+        if super::edit_approval::active() {
+            let current = checkpoint.file_paths(req.session(), name);
+            if !current.is_ok_and(|paths| paths == checkpoint_paths) {
+                return Err(super::edit_approval::stale(&req.id));
+            }
+            super::edit_approval::check_paths(&req.id, restore_paths.iter().cloned())?;
+        }
+        checkpoint.restore_validated(req.session(), name, &restore_paths)
+    };
+    match restored {
         Ok(info) => {
             let storage_path = info
                 .storage_path

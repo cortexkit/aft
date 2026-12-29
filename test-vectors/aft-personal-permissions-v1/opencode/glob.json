@@ -1,0 +1,29 @@
+{
+  "name": "glob",
+  "tool": "glob",
+  "app": "opencode",
+  "args": {
+    "pattern": "*.ts",
+    "path": "."
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "glob",
+      "patterns": [
+        "*.ts"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {
+        "pattern": "*.ts",
+        "path": "/harness-fixture"
+      }
+    }
+  ]
+}

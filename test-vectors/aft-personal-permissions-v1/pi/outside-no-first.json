@@ -1,0 +1,21 @@
+{
+  "name": "outside-no-first",
+  "tool": "read",
+  "args": {
+    "path": "/harness-outside/note.txt"
+  },
+  "outsideProject": "ask",
+  "reject": 1,
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "title": "Allow outside access?",
+      "message": "read: /harness-outside/note.txt"
+    }
+  ],
+  "refused": "Permission denied: outside access was denied."
+}

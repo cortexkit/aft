@@ -227,6 +227,21 @@ fn handle_append_with_open(
         } else {
             String::new()
         };
+        if super::edit_approval::active() {
+            let version = if existed {
+                edit::mutation::Version::existing(
+                    &path,
+                    std::sync::Arc::from(before_content.as_bytes()),
+                )
+            } else {
+                edit::mutation::Version::missing(&path)
+            };
+            if let Err(response) =
+                super::edit_approval::versions(&req.id, [(path.as_path(), &version)])
+            {
+                return response;
+            }
+        }
         let append_content = &*appended_with_file_endings(&before_content, append_content);
         let final_content = format!("{}{}", before_content, append_content);
         let mut result = serde_json::json!({
@@ -239,7 +254,7 @@ fn handle_append_with_open(
         if existed && before_content == final_content {
             result["no_op"] = serde_json::json!(true);
         }
-        edit::attach_preview_diff(
+        super::edit_approval::attach_preview_diff(
             &mut result,
             &req.params,
             file,
@@ -257,6 +272,9 @@ fn handle_append_with_open(
     let existed = version.exists();
     edit::mutation::before_check(path.as_path());
     let file_locks = edit::mutation::lock_files(&[path.as_path()]);
+    if let Err(response) = super::edit_approval::versions(&req.id, [(path.as_path(), &version)]) {
+        return response;
+    }
     if let Err(error) = version.check(path.as_path()) {
         return Response::error(&req.id, error.code(), error.to_string());
     }
@@ -1134,6 +1152,15 @@ fn handle_glob_edit_match_inner(
                 pattern
             ),
         );
+    }
+
+    if let Err(response) = super::edit_approval::versions(
+        &req.id,
+        pending
+            .iter()
+            .map(|edit| (edit.path.as_path(), &edit.version)),
+    ) {
+        return response;
     }
 
     if edit::wants_preview(&req.params) {
@@ -2061,6 +2088,9 @@ fn handle_single_file_edit_match(
             return Response::error(&req.id, "file_not_found", format!("{}: {}", file, e));
         }
     };
+    if let Err(response) = super::edit_approval::observe(&req.id, &path, &observation) {
+        return response;
+    }
 
     // Find all positions using progressive fuzzy matching:
     // Pass 1: exact, Pass 2: rstrip, Pass 3: trim, Pass 4: normalized Unicode
@@ -2230,7 +2260,13 @@ fn handle_single_file_edit_match(
             result["fuzzy_match"] =
                 crate::fuzzy_match::replacement_detail(&source, match_str, selected);
         }
-        edit::attach_preview_diff(&mut result, &req.params, file, &source, &new_source);
+        super::edit_approval::attach_preview_diff(
+            &mut result,
+            &req.params,
+            file,
+            &source,
+            &new_source,
+        );
         return Response::success(&req.id, result);
     }
 

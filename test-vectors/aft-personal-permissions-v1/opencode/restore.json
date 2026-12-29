@@ -1,0 +1,29 @@
+{
+  "name": "restore",
+  "tool": "aft_safety",
+  "args": {
+    "op": "restore",
+    "name": "before"
+  },
+  "setup": "checkpoint",
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "edit",
+      "patterns": [
+        "hello.ts",
+        "other.txt"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {
+        "checkpoint": "before"
+      }
+    }
+  ]
+}

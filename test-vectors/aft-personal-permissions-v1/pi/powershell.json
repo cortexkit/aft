@@ -1,0 +1,21 @@
+{
+  "name": "powershell",
+  "tool": "powershell",
+  "app": "pi",
+  "args": {
+    "command": "Write-Output 'hello'"
+  },
+  "reject": 1,
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "title": "Allow PowerShell command?",
+      "message": "PowerShell commands are conservatively approved one at a time because AFT's POSIX shell scanner cannot safely interpret PowerShell syntax.\n\nExact command:\nWrite-Output 'hello'"
+    }
+  ],
+  "refused": "Permission denied for this shell command: one or more of these parts was denied: `Write-Output 'hello'` (Permission denied: PowerShell command was denied). The parts are checked together, so one denied part denies the whole command; run the allowed parts in a separate call."
+}

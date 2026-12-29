@@ -1,0 +1,14 @@
+{
+  "name": "bash-several-parts",
+  "tool": "bash",
+  "args": {
+    "command": "printf hello; printf world"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [],
+  "refused": "Permission denied for this shell command: one or more of these parts was denied: `printf hello`, `printf world` (Permission ask reached Pi adapter — this is a bug). The parts are checked together, so one denied part denies the whole command; run the allowed parts in a separate call."
+}

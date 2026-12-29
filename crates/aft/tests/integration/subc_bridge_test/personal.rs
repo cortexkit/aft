@@ -3,6 +3,10 @@ use super::super::*;
 const META: &str = "cortexkit/harness-permission";
 const CH: u16 = 21;
 
+#[cfg(unix)]
+#[path = "personal/vectors.rs"]
+mod vectors;
+
 async fn bind(stream: &mut tokio::net::TcpStream, root: &std::path::Path) {
     bind_at(stream, root, CH, 410).await;
 }
@@ -13,9 +17,17 @@ async fn bind_at(
     channel: u16,
     corr: u64,
 ) {
-    let mut config = minimal_bind_doc();
-    config["file_access"] = json!({"outside_project":"ask"});
-    write_bind_project_config(root, &config);
+    bind_personal(stream, root, channel, corr, "opencode").await;
+}
+
+async fn bind_personal(
+    stream: &mut tokio::net::TcpStream,
+    root: &std::path::Path,
+    channel: u16,
+    corr: u64,
+    harness: &str,
+) {
+    write_bind_project_config(root, &minimal_bind_doc());
     let host = Principal::Reserved {
         module_id: "thalamus-harness".into(),
     };
@@ -25,7 +37,7 @@ async fn bind_at(
         target: RouteTarget::ToolProvider {
             module_id: "aft".into(),
         },
-        identity: BindIdentity::new("opencode", "personal-test"),
+        identity: BindIdentity::new(harness, "personal-test"),
         principal: Some(host.clone()),
         consumer_capabilities: Some(vec!["asks_person/v1".into()]),
         admission_facts: Default::default(),
@@ -59,6 +71,236 @@ async fn bind_at(
     )
     .await;
     expect_route_bind_ack(stream, corr).await;
+}
+
+#[test]
+fn personal_trial_opencode_allow_checks_host_rules_before_reading() {
+    run_subc_bridge_test(
+        "personal_trial_opencode_allow_checks_host_rules_before_reading",
+        Duration::from_secs(60),
+        |input| async move {
+            std::fs::write(
+                &input.user_config_path,
+                r#"{"file_access":{"outside_project":"allow"}}"#,
+            )
+            .unwrap();
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind_personal(&mut stream, &root1, CH, 410, "opencode").await;
+            let outside = root1.parent().unwrap().join("rules-only.txt");
+            std::fs::write(&outside, "outside permission proof\n").unwrap();
+            send(&mut stream, 411, "read", json!({"path":outside}), None).await;
+            let (external, request) = question(&mut stream).await;
+            assert_eq!(request["permission"], "external_directory");
+            assert_eq!(request["patterns"], json!([outside]));
+            assert_eq!(request["rules_only"], true);
+            send_bash_elicitation_reply(
+                &mut stream,
+                CH,
+                external,
+                answer("decline", "denied_by_rule", "deny"),
+            )
+            .await;
+            let result = terminal(&mut stream, 411).await;
+            assert!(tool_result_is_error(&result));
+            assert!(!tool_result_text(&result).contains("outside permission proof"));
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn personal_trial_pi_headless_only_allows_outside_questions() {
+    run_subc_bridge_test(
+        "personal_trial_pi_headless_only_allows_outside_questions",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind_personal(&mut stream, &root1, CH, 410, "pi").await;
+            let outside = root1.parent().unwrap().join("headless.txt");
+            std::fs::write(&outside, "outside permission proof\n").unwrap();
+            let no_screen = answer("cancel", "unavailable", "deny");
+            send(&mut stream, 411, "read", json!({"path":outside}), None).await;
+            let (external, request) = question(&mut stream).await;
+            assert_eq!(request["title"], "Allow outside access?");
+            assert_eq!(request["permission"], "external_directory");
+            send_bash_elicitation_reply(&mut stream, CH, external, no_screen.clone()).await;
+            let (read, request) = question(&mut stream).await;
+            assert_eq!(request["permission"], "read");
+            allow(&mut stream, read).await;
+            assert!(tool_result_text(&terminal(&mut stream, 411).await)
+                .contains("outside permission proof"));
+
+            send(
+                &mut stream,
+                412,
+                "write",
+                json!({"path":"must-not-write.txt","content":"not approved"}),
+                None,
+            )
+            .await;
+            let (write, request) = question(&mut stream).await;
+            assert_eq!(request["permission"], "edit");
+            send_bash_elicitation_reply(&mut stream, CH, write, no_screen).await;
+            assert!(tool_result_is_error(&terminal(&mut stream, 412).await));
+            assert!(!root1.join("must-not-write.txt").exists());
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn personal_trial_patch_rechecks_every_file_before_the_first_write() {
+    run_subc_bridge_test(
+        "personal_trial_patch_rechecks_every_file_before_the_first_write",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            let first = root1.join("first.txt");
+            let second = root1.join("second.txt");
+            std::fs::write(&second, "before\ncontext\n").unwrap();
+            let patch = "*** Begin Patch\n*** Add File: first.txt\n+new file\n*** Update File: second.txt\n@@\n-before\n+after\n*** End Patch";
+            send(&mut stream, 411, "patch", json!({"patchText":patch}), None).await;
+            let (approval, request) = question(&mut stream).await;
+            assert_eq!(request["permission"], "edit");
+            assert_eq!(request["patterns"], json!(["first.txt", "second.txt"]));
+            std::fs::write(&second, "before\nchanged context\n").unwrap();
+            allow(&mut stream, approval).await;
+            let (retry, request) = question(&mut stream).await;
+            assert_ne!(retry, approval);
+            assert_eq!(request["in_reply_to"], 411);
+            assert!(
+                !first.exists(),
+                "adding another file was not authorized by the new preview yet"
+            );
+            allow(&mut stream, retry).await;
+            assert!(!tool_result_is_error(&terminal(&mut stream, 411).await));
+            assert_eq!(std::fs::read_to_string(first).unwrap(), "new file\n");
+            assert_eq!(
+                std::fs::read_to_string(second).unwrap(),
+                "after\nchanged context\n"
+            );
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+fn shell_rule_denial_for_harness(name: &'static str, harness: &'static str) {
+    run_subc_bridge_test(
+        name,
+        Duration::from_secs(60),
+        move |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind_personal(&mut stream, &root1, CH, 410, harness).await;
+            let command = "printf denied > must-not-run.txt";
+            send(&mut stream, 411, "bash", json!({"command":command}), None).await;
+            let (approval, request) = question(&mut stream).await;
+            assert_eq!(
+                request["permission"], "shell",
+                "the existing shell rule would not match an action named bash"
+            );
+            assert_eq!(request["patterns"], json!([command]));
+            send_bash_elicitation_reply(
+                &mut stream,
+                CH,
+                approval,
+                answer("decline", "denied_by_rule", "deny"),
+            )
+            .await;
+            assert!(tool_result_is_error(&terminal(&mut stream, 411).await));
+            assert!(!root1.join("must-not-run.txt").exists());
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn personal_trial_opencode_applies_the_shell_deny_rule() {
+    shell_rule_denial_for_harness(
+        "personal_trial_opencode_applies_the_shell_deny_rule",
+        "opencode",
+    );
+}
+
+#[test]
+fn personal_trial_opencode2_applies_the_shell_deny_rule() {
+    shell_rule_denial_for_harness(
+        "personal_trial_opencode2_applies_the_shell_deny_rule",
+        "opencode2",
+    );
+}
+
+#[test]
+fn personal_trial_outline_omits_a_source_denied_by_read_rules() {
+    run_subc_bridge_test(
+        "personal_trial_outline_omits_a_source_denied_by_read_rules",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            let target = root1.join("sources");
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(
+                target.join("allowed.ts"),
+                "export function allowedOutlineSymbol() {}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                target.join("denied.ts"),
+                "export function deniedOutlineSymbol() {}\n",
+            )
+            .unwrap();
+            send(
+                &mut stream,
+                411,
+                "outline",
+                json!({"target":"sources"}),
+                None,
+            )
+            .await;
+            let mut denied = false;
+            for _ in 0..2 {
+                let (corr, request) = question(&mut stream).await;
+                assert_eq!(request["permission"], "read");
+                if request["patterns"] == json!(["sources/denied.ts"]) {
+                    denied = true;
+                    send_bash_elicitation_reply(
+                        &mut stream,
+                        CH,
+                        corr,
+                        answer("decline", "denied_by_rule", "deny"),
+                    )
+                    .await;
+                } else {
+                    assert_eq!(request["patterns"], json!(["sources/allowed.ts"]));
+                    allow(&mut stream, corr).await;
+                }
+            }
+            let result = terminal(&mut stream, 411).await;
+            assert!(denied);
+            assert!(!tool_result_is_error(&result));
+            let text = tool_result_text(&result);
+            assert!(text.contains("allowedOutlineSymbol"));
+            assert!(!text.contains("deniedOutlineSymbol"));
+            assert!(text.contains("1 files left out by read rules."));
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
 }
 
 async fn send(
@@ -123,6 +365,21 @@ fn personal_trial_two_writes_from_one_step_can_ask_before_either_is_allowed() {
                 let step = ask["in_reply_to"].as_u64().unwrap() - 480;
                 assert_eq!(ask["call_key"], format!("step-{step}"));
             }
+            assert!(!first.exists() && !second.exists());
+            let third = root1.join("third.txt");
+            send(
+                &mut stream,
+                482,
+                "write",
+                json!({"path":"third.txt","content":"independent\n"}),
+                None,
+            )
+            .await;
+            let (reverse, ask) = question(&mut stream).await;
+            assert_eq!(ask["in_reply_to"], 482);
+            allow(&mut stream, reverse).await;
+            assert!(!tool_result_is_error(&terminal(&mut stream, 482).await));
+            assert_eq!(std::fs::read_to_string(third).unwrap(), "independent\n");
             assert!(!first.exists() && !second.exists());
             for (reverse, ask) in [second_ask, first_ask] {
                 allow(&mut stream, reverse).await;
@@ -201,8 +458,12 @@ fn personal_trial_routes_read_outside_read_and_guarded_write() {
             assert_eq!(ordinary["in_reply_to"], 411);
             assert_eq!(ordinary["call_key"], "personal-411");
             send(&mut stream, 412, "read", json!({"path":outside}), None).await;
-            let (second, external) = question(&mut stream).await;
+            let (second, ordinary) = question(&mut stream).await;
             assert_ne!(first, second);
+            assert_eq!(ordinary["permission"], "read");
+            assert_eq!(ordinary["patterns"], json!([outside]));
+            allow(&mut stream, second).await;
+            let (third, external) = question(&mut stream).await;
             assert_eq!(external["permission"], "external_directory");
             let patterns = &external["patterns"];
             assert!(
@@ -217,9 +478,6 @@ fn personal_trial_routes_read_outside_read_and_guarded_write() {
             );
             allow(&mut stream, first).await;
             assert!(tool_result_text(&terminal(&mut stream, 411).await).contains("inside before"));
-            allow(&mut stream, second).await;
-            let (third, ordinary) = question(&mut stream).await;
-            assert_eq!(ordinary["patterns"], json!([outside]));
             allow(&mut stream, third).await;
             assert!(tool_result_text(&terminal(&mut stream, 412).await).contains("outside proof"));
 
@@ -255,13 +513,18 @@ fn personal_trial_routes_read_outside_read_and_guarded_write() {
                 .contains("+approved text"));
             std::fs::write(&inside, "changed while asking\n").unwrap();
             allow(&mut stream, ask).await;
-            let response = terminal(&mut stream, 414).await;
-            assert!(tool_result_is_error(&response));
-            assert!(tool_result_text(&response).contains("changed on disk after this call read it"));
+            let (retry, edit) = question(&mut stream).await;
+            assert_ne!(retry, ask);
+            assert_eq!(edit["in_reply_to"], 414);
+            let diff = edit["metadata"]["diff"].as_str().unwrap();
+            assert!(diff.contains("-changed while asking") && diff.contains("+approved text"));
             assert_eq!(
                 std::fs::read_to_string(&inside).unwrap(),
                 "changed while asking\n"
             );
+            allow(&mut stream, retry).await;
+            assert!(!tool_result_is_error(&terminal(&mut stream, 414).await));
+            assert_eq!(std::fs::read_to_string(&inside).unwrap(), "approved text\n");
             send_connection_goodbye(&mut stream).await;
         },
         |_, _, _| {},
@@ -398,7 +661,7 @@ fn personal_trial_bash_permission_wait_does_not_consume_command_or_reply_time() 
             )
             .await;
             let (corr, ask) = question(&mut stream).await;
-            assert_eq!(ask["permission"], "bash");
+            assert_eq!(ask["permission"], "shell");
             assert_eq!(ask["in_reply_to"], 440);
             assert!(
                 ask["always"].as_array().unwrap().contains(&json!("echo *")),
@@ -423,7 +686,7 @@ fn personal_trial_bash_permission_wait_does_not_consume_command_or_reply_time() 
             )
             .await;
             let (corr, ask) = question(&mut stream).await;
-            assert_eq!(ask["permission"], "bash");
+            assert_eq!(ask["permission"], "shell");
             tokio::time::sleep(Duration::from_millis(3300)).await;
             assert!(!path.exists());
             allow(&mut stream, corr).await;
@@ -588,7 +851,9 @@ fn personal_trial_large_diff_keeps_a_utf8_prefix_and_marks_the_cut() {
             let diff = question["metadata"]["diff"]
                 .as_str()
                 .expect("approval must not omit the patch");
-            assert!(diff.starts_with("--- ") && diff.contains("+ééé"));
+            assert!(
+                diff.starts_with("Index: ") && diff.contains("\n--- ") && diff.contains("+ééé")
+            );
             assert!(diff.ends_with("(diff truncated)"));
             assert!(((256 * 1024 - 1)..=(256 * 1024)).contains(&diff.len()));
             assert!(!file.exists());

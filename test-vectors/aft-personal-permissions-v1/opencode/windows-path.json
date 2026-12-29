@@ -1,0 +1,25 @@
+{
+  "name": "windows-path",
+  "tool": "read",
+  "args": {
+    "path": "src\\hello.ts"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "read",
+      "patterns": [
+        "src\\hello.ts"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {}
+    }
+  ],
+  "refused": "read: file not found: /harness-fixture/src\\hello.ts. The nearest folder that exists is `/harness-fixture`; similar names there: `hello.ts`. If a different call or agent writes this file, wait for its result."
+}

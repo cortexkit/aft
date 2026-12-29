@@ -1,0 +1,38 @@
+{
+  "name": "outside-allow",
+  "tool": "read",
+  "args": {
+    "path": "/harness-outside/note.txt"
+  },
+  "outsideProject": "allow",
+  "settings": {
+    "outside_project": "allow",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "external_directory",
+      "patterns": [
+        "/harness-outside/note.txt"
+      ],
+      "always": [
+        "/harness-outside/note.txt"
+      ],
+      "metadata": {
+        "filepath": "/harness-outside/note.txt",
+        "parentDir": "/harness-outside"
+      }
+    },
+    {
+      "permission": "read",
+      "patterns": [
+        "/harness-outside/note.txt"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {}
+    }
+  ]
+}

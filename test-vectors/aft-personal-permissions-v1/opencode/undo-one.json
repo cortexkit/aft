@@ -1,0 +1,16 @@
+{
+  "name": "undo-one",
+  "tool": "aft_safety",
+  "args": {
+    "op": "undo",
+    "path": "hello.ts"
+  },
+  "setup": "undo",
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [],
+  "refused": "no undo history for: /harness-fixture/hello.ts"
+}

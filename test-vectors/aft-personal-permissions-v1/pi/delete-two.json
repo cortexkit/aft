@@ -1,0 +1,16 @@
+{
+  "name": "delete-two",
+  "tool": "aft_delete",
+  "args": {
+    "files": [
+      "hello.ts",
+      "other.txt"
+    ]
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}

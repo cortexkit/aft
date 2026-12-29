@@ -4,15 +4,21 @@ use crate::edit::{mutation::Version, EditObservation};
 use crate::protocol::Response;
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     fmt::{self, Write},
     path::{Path, PathBuf},
 };
 
 const DIFF_LIMIT: usize = 256 * 1024;
 const TRUNCATED: &str = "\n... (diff truncated)";
+pub const STALE_APPROVAL: &str = "personal_approval_stale";
 
 #[derive(Clone)]
-pub struct Baseline(PathBuf, Version);
+pub enum Baseline {
+    Files(BTreeMap<PathBuf, Version>),
+    Paths(Vec<PathBuf>),
+    Comment(String, String),
+}
 
 enum Stage {
     Preview(Option<Baseline>),
@@ -46,15 +52,29 @@ pub fn approved<T>(baseline: Baseline, run: impl FnOnce() -> T) -> T {
 }
 
 impl Baseline {
-    pub fn path(&self) -> &Path {
-        &self.0
+    pub fn paths(&self) -> Vec<&Path> {
+        match self {
+            Self::Files(files) => files.keys().map(PathBuf::as_path).collect(),
+            Self::Paths(paths) => paths.iter().map(PathBuf::as_path).collect(),
+            Self::Comment(_, _) => Vec::new(),
+        }
     }
+}
 
-    pub fn check(&self, request_id: &str) -> Result<(), Response> {
-        self.1
-            .check(&self.0)
-            .map_err(|error| Response::error(request_id, error.code(), error.to_string()))
-    }
+pub(super) fn comment(request_id: &str, address: &str, body: &str) -> Result<(), Response> {
+    STAGE.with_borrow_mut(|stage| match stage {
+        Some(Stage::Preview(saved)) => {
+            *saved = Some(Baseline::Comment(address.into(), body.into()));
+            Ok(())
+        }
+        Some(Stage::Approved(Baseline::Comment(approved_address, approved_body)))
+            if approved_address == address && approved_body == body =>
+        {
+            Ok(())
+        }
+        Some(Stage::Approved(_)) => Err(stale(request_id)),
+        None => Ok(()),
+    })
 }
 
 /// Compare the file the handler actually opened, not a separate read before
@@ -64,19 +84,64 @@ pub(super) fn observe(
     path: &Path,
     observed: &EditObservation,
 ) -> Result<(), Response> {
-    STAGE.with_borrow_mut(|stage| match stage {
-        Some(Stage::Preview(saved)) => {
-            *saved = Some(Baseline(path.to_owned(), observed.seen().clone()));
-            Ok(())
+    versions(request_id, [(path, observed.seen())])
+}
+
+pub(super) fn active() -> bool {
+    STAGE.with_borrow(Option::is_some)
+}
+
+/// Capture or compare all the file observations made by one edit plan before
+/// it touches any file. The writer still checks the same versions under lock.
+pub(super) fn versions<'a>(
+    request_id: &str,
+    versions: impl IntoIterator<Item = (&'a Path, &'a Version)>,
+) -> Result<(), Response> {
+    STAGE.with_borrow_mut(|stage| {
+        let files = || {
+            versions
+                .into_iter()
+                .map(|(path, version)| (path.to_owned(), version.clone()))
+                .collect()
+        };
+        match stage {
+            Some(Stage::Preview(saved)) => {
+                *saved = Some(Baseline::Files(files()));
+                Ok(())
+            }
+            Some(Stage::Approved(Baseline::Files(approved))) if *approved == files() => Ok(()),
+            Some(Stage::Approved(_)) => Err(stale(request_id)),
+            None => Ok(()),
         }
-        Some(Stage::Approved(Baseline(approved_path, approved_version)))
-            if approved_path != path || approved_version != observed.seen() =>
-        {
-            let error = crate::edit::mutation::changed_since_read(path);
-            Err(Response::error(request_id, error.code(), error.to_string()))
+    })
+}
+
+pub(super) fn check_paths(
+    request_id: &str,
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> Result<(), Response> {
+    STAGE.with_borrow(|stage| match stage {
+        Some(Stage::Approved(Baseline::Paths(approved))) => {
+            let mut observed = paths.into_iter().collect::<Vec<_>>();
+            observed.sort();
+            observed.dedup();
+            if *approved == observed {
+                Ok(())
+            } else {
+                Err(stale(request_id))
+            }
         }
+        Some(Stage::Approved(_)) => Err(stale(request_id)),
         _ => Ok(()),
     })
+}
+
+pub(super) fn stale(request_id: &str) -> Response {
+    Response::error(
+        request_id,
+        STALE_APPROVAL,
+        "The change no longer matches the permission preview.",
+    )
 }
 
 pub(super) fn attach_preview_diff(
@@ -93,17 +158,23 @@ pub(super) fn attach_preview_diff(
     // Permission questions carry a single diff. Ordinary tool responses have a
     // shared budget for multiple copies and omit the entire diff at that limit.
     let mut diff = DiffPrefix(String::new());
-    let rendered = if before == after {
-        write!(diff, "--- {file}\n+++ {file}\n")
-    } else {
-        write!(
-            diff,
-            "{}",
-            crate::edit::construct_diff(before, after)
-                .unified_diff()
-                .header(file, file)
-        )
-    };
+    let rendered = write!(
+        diff,
+        "Index: {file}\n===================================================================\n"
+    )
+    .and_then(|()| {
+        if before == after {
+            write!(diff, "--- {file}\n+++ {file}\n")
+        } else {
+            write!(
+                diff,
+                "{}",
+                crate::edit::construct_diff(before, after)
+                    .unified_diff()
+                    .header(file, file)
+            )
+        }
+    });
     if rendered.is_err() {
         diff.0
             .truncate(diff.0.floor_char_boundary(DIFF_LIMIT - TRUNCATED.len()));

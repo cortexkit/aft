@@ -1,0 +1,29 @@
+{
+  "name": "patch",
+  "tool": "apply_patch",
+  "app": "opencode",
+  "args": {
+    "patchText": "*** Begin Patch\n*** Update File: hello.ts\n@@\n-export const greeting = 'hello';\n+export const greeting = 'world';\n*** Add File: new.txt\n+fresh\n*** End Patch"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "edit",
+      "patterns": [
+        "hello.ts",
+        "new.txt"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {
+        "diff": "Index: /harness-fixture/hello.ts\n===================================================================\n--- /harness-fixture/hello.ts\n+++ /harness-fixture/hello.ts\n@@ -1 +1 @@\n-export const greeting = 'hello';\n+export const greeting = 'world';\n\nIndex: /harness-fixture/new.txt\n===================================================================\n--- /harness-fixture/new.txt\n+++ /harness-fixture/new.txt\n@@ -0,0 +1 @@\n+fresh\n",
+        "filepath": "hello.ts"
+      }
+    }
+  ]
+}

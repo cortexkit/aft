@@ -1,0 +1,29 @@
+{
+  "name": "terminal-exact",
+  "tool": "bash_write",
+  "app": "opencode",
+  "args": {
+    "taskId": "terminal",
+    "input": "echo hello"
+  },
+  "terminalRules": "exact",
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "shell",
+      "patterns": [
+        "bash_write terminal echo hello"
+      ],
+      "always": [
+        "bash_write terminal *"
+      ],
+      "metadata": {},
+      "terminal_text": true
+    }
+  ],
+  "refused": "background task not found: terminal. To run a command, use `bash`; `bash_write` only types into a task that `bash` started."
+}

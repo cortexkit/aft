@@ -1,0 +1,15 @@
+{
+  "name": "outside-refuse",
+  "tool": "read",
+  "args": {
+    "path": "/harness-outside/note.txt"
+  },
+  "outsideProject": "refuse",
+  "settings": {
+    "outside_project": "refuse",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [],
+  "refused": "Blocked: '/harness-outside/note.txt' is outside the project. This call cannot ask for access."
+}
