@@ -13,15 +13,23 @@ struct Transport {
     read: Notify,
     withdrawn: Notify,
     withdrawals: AtomicUsize,
+    lose_first_reply: bool,
+    payloads: Mutex<Vec<Value>>,
 }
 
 impl ConsentTransport for Transport {
     fn call(&self, call: ConsentCall) -> ConsentFuture {
         match call.method {
             "consent.request" => {
+                let mut payloads = self.payloads.lock().unwrap();
+                payloads.push(call.params);
+                let lost = self.lose_first_reply && payloads.len() == 1;
                 self.requested.notify_one();
                 let receipt = self.receipt.clone();
                 Box::pin(async move {
+                    if lost {
+                        return Err(ConsentError::Unavailable("first receipt lost".into()));
+                    }
                     receipt.notified().await;
                     Ok(json!({"elicitation_id":"pending-door"}))
                 })
@@ -68,7 +76,7 @@ fn card(cwd: PathBuf) -> Card {
 
 #[tokio::test]
 async fn program_door_card_cancellation_withdraws_even_before_the_receipt() {
-    for cancel_during_filing in [false, true] {
+    for (cancel_during_filing, lose_first_reply) in [(false, false), (true, false), (false, true)] {
         tokio::time::timeout(Duration::from_secs(8), async {
             let registry = BgTaskRegistry::default();
             let dir = tempfile::tempdir().unwrap();
@@ -93,7 +101,10 @@ async fn program_door_card_cancellation_withdraws_even_before_the_receipt() {
             let db = Arc::new(aft_db::db::DbMutex::new(
                 aft_db::db::open(&root.join("card.db")).unwrap(),
             ));
-            let transport = Arc::new(Transport::default());
+            let transport = Arc::new(Transport {
+                lose_first_reply,
+                ..Transport::default()
+            });
             let ask = QueuedDoorCards {
                 transport: transport.clone(),
                 scope: scope(),
@@ -129,6 +140,11 @@ async fn program_door_card_cancellation_withdraws_even_before_the_receipt() {
             assert!(registry.program_door_wait(&id, "door-lifetime").is_none());
             assert!(!cards::has_pending(&db.lock().unwrap()).unwrap());
             assert_eq!(transport.withdrawals.load(Ordering::SeqCst), 1);
+            let payloads = transport.payloads.lock().unwrap();
+            assert_eq!(payloads.len(), if lose_first_reply { 2 } else { 1 });
+            if lose_first_reply {
+                assert_eq!(payloads[0], payloads[1]);
+            }
             registry.kill(&id, "door-lifetime").unwrap();
         })
         .await

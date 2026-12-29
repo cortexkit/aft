@@ -33,6 +33,11 @@ pub struct FiledCard {
     fields: CardFields,
 }
 
+struct PreparedCard {
+    params: Value,
+    fields: CardFields,
+}
+
 impl FiledCard {
     pub fn elicitation_id(&self) -> &str {
         &self.id
@@ -44,14 +49,10 @@ impl DoorCards<'_> {
     /// so the open card can be withdrawn if the client leaves. Errors settle the
     /// start as unavailable, not as refusal by the person or as run-inside.
     pub async fn file(&self, card: &Card) -> Result<FiledCard, ConsentError> {
-        self.file_owned(card, None).await
+        self.file_prepared(&self.prepare(card).await?, None).await
     }
 
-    async fn file_owned(
-        &self,
-        card: &Card,
-        journal: Option<Journal>,
-    ) -> Result<FiledCard, ConsentError> {
+    async fn prepare(&self, card: &Card) -> Result<PreparedCard, ConsentError> {
         let mut key = [0; 16];
         getrandom::fill(&mut key).map_err(|_| malformed("could not generate a door card key"))?;
         let key = format!("program-door-{:032x}", u128::from_be_bytes(key));
@@ -60,9 +61,20 @@ impl DoorCards<'_> {
         let request = request(card, key, with_note, with_always)?;
         let params = serde_json::to_value(&request)
             .map_err(|_| malformed("could not encode the door card"))?;
-        let call = self.call("consent.request", params.clone(), UNARY_TIMEOUT);
+        Ok(PreparedCard {
+            params,
+            fields: request.sandbox_escape,
+        })
+    }
+
+    async fn file_prepared(
+        &self,
+        card: &PreparedCard,
+        journal: Option<Journal>,
+    ) -> Result<FiledCard, ConsentError> {
+        let call = self.call("consent.request", card.params.clone(), UNARY_TIMEOUT);
         let filed = if let Some(journal) = journal {
-            let expected = params.clone();
+            let expected = card.params.clone();
             self.transport
                 .call_with_receipt(
                     call,
@@ -79,8 +91,8 @@ impl DoorCards<'_> {
             self.transport.call(call).await?
         };
         Ok(FiledCard {
-            id: sandbox_escape::decode_elicitation_id(&params, &filed)?,
-            fields: request.sandbox_escape,
+            id: sandbox_escape::decode_elicitation_id(&card.params, &filed)?,
+            fields: card.fields.clone(),
         })
     }
 
@@ -117,6 +129,7 @@ impl DoorCards<'_> {
     }
 }
 
+#[derive(Clone)]
 struct Journal {
     db: CardDb,
     scope: AuthorizationStamp,
@@ -174,6 +187,13 @@ impl QueuedDoorCards {
             project_root: self.project_root.clone(),
             session: self.session.clone(),
         };
+        let Ok(request) = cards.prepare(&card).await else {
+            let _ = reply.send(CardAnswer::Unavailable);
+            return;
+        };
+        if reply.is_closed() {
+            return;
+        }
         let known = Arc::new(Mutex::new(None));
         let journal = Journal {
             db: self.db.clone(),
@@ -183,7 +203,22 @@ impl QueuedDoorCards {
         // Don't cancel filing in flight: if the client leaves, we still need the
         // ID to withdraw. A hard crash before receipt leaves only a card that
         // expires on its own; without this waiter a late yes cannot start anything.
-        let filed = cards.file_owned(&card, Some(journal)).await;
+        let mut filed = cards.file_prepared(&request, Some(journal.clone())).await;
+        let unknown = known.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        if unknown && matches!(filed, Err(ConsentError::Unavailable(_))) && !reply.is_closed() {
+            // A request without a reply may already have filed the card. Try
+            // the same key once while its answer is still useful; if both
+            // receipts are lost, a late yes cannot start this program.
+            tokio::select! {
+                biased;
+                _ = reply.closed() => {},
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    if !reply.is_closed() {
+                        filed = cards.file_prepared(&request, Some(journal)).await;
+                    }
+                }
+            }
+        }
         let record = known.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let (Ok(filed), Some(record)) = (&filed, &record) {
             if !reply.is_closed() && slot.filed() {
