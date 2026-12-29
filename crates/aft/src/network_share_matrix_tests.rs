@@ -1037,6 +1037,27 @@ const REPOSITORIES: &[(&str, RepositoryFiles)] = &[
             ),
         ]
     }),
+    ("rust include", |s| {
+        vec![
+            ("Cargo.toml", CARGO.into()),
+            (
+                "src/lib.rs",
+                format!("include!(\"{s}/a.rs\");\npub fn gamma() {{ beta(); }}\n"),
+            ),
+        ]
+    }),
+    ("rust conditional path attribute", |s| {
+        vec![
+            ("Cargo.toml", CARGO.into()),
+            ("src/m.rs", "pub fn beta() {}\n".into()),
+            (
+                "src/lib.rs",
+                format!(
+                    "#[cfg_attr(windows, path = \"{s}/a.rs\")]\nmod m;\npub fn alpha() {{ m::beta(); }}\n"
+                ),
+            ),
+        ]
+    }),
     ("c include", |s| {
         vec![(
             "a.c",

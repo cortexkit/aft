@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{canonical, expired};
+use aft_base::network_share::join_from_file;
 use serde::{Deserialize, Serialize};
 
 mod modules;
@@ -147,7 +148,9 @@ fn include_path(
     resolved: &mut HashMap<PathBuf, PathBuf>,
 ) -> Option<PathBuf> {
     expired(deadline)?;
-    let joined = source.parent()?.join(relative);
+    // A source file must not lead AFT to a server: on Windows, a look at a
+    // network folder already signs in there.
+    let joined = join_from_file(source.parent()?, relative)?;
     if let Some(path) = resolved.get(&joined) {
         return Some(path.clone());
     }
@@ -885,7 +888,11 @@ impl SourceInputs {
                     Module::Path { scope, paths } => {
                         let mut found = false;
                         for path in paths {
-                            for candidate in modules::explicit_paths(source, scope, path) {
+                            let Some(candidates) = modules::explicit_paths(source, scope, path)
+                            else {
+                                return FileFacts::refuse(source, false, unresolved);
+                            };
+                            for candidate in candidates {
                                 found |= visit(&candidate)?;
                             }
                         }
@@ -895,9 +902,12 @@ impl SourceInputs {
                     }
                     Module::Conditional { default, paths } => {
                         for path in paths {
-                            for candidate in
+                            let Some(candidates) =
                                 modules::explicit_paths(source, default.parent()?, path)
-                            {
+                            else {
+                                return FileFacts::refuse(source, false, unresolved);
+                            };
+                            for candidate in candidates {
                                 visit(&candidate)?;
                             }
                         }
@@ -1126,5 +1136,35 @@ mod tests {
             "{}: {tokens:?}",
             left.to_sexp()
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod network_folder_tests {
+    use super::*;
+    use aft_base::network_share::Allowance;
+    use std::time::Duration;
+
+    /// The file is there, so only the check of the written path refuses it.
+    #[test]
+    fn a_source_file_never_leads_to_a_network_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("lib.rs");
+        fs::write(root.join("a.rs"), "pub fn alpha() {}\n").unwrap();
+        let network = format!("/{}/a.rs", root.display());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let included = |path: &str| {
+            let (mut checked, mut resolved) = (HashSet::new(), HashMap::new());
+            include_path(&root, &source, path, deadline, &mut checked, &mut resolved)
+        };
+        let _rule = aft_db::read_fence::allow_network_shares(Allowance::for_test([]));
+        assert_eq!(included("a.rs"), Some(root.join("a.rs")));
+        assert_eq!(included(&network), None);
+        for scope in ["", "outer"] {
+            let candidates = |path| modules::explicit_paths(&source, Path::new(scope), path);
+            assert!(candidates("a.rs").is_some());
+            assert_eq!(candidates(&network), None);
+        }
     }
 }

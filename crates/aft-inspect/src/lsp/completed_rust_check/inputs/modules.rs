@@ -1,4 +1,5 @@
 use super::{arguments, expired, tokens, Token};
+use aft_base::network_share::join_from_file;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -150,16 +151,17 @@ fn module_dirs(source: &Path) -> impl Iterator<Item = PathBuf> {
     )
 }
 
-pub(super) fn explicit_paths(source: &Path, scope: &Path, path: &str) -> Vec<PathBuf> {
+/// `None` when the written path leads to a network folder that nobody chose.
+pub(super) fn explicit_paths(source: &Path, scope: &Path, path: &str) -> Option<Vec<PathBuf>> {
     if scope.as_os_str().is_empty() {
         return source
             .parent()
-            .map(|parent| parent.join(path))
+            .map(|parent| join_from_file(parent, path))
             .into_iter()
             .collect();
     }
     module_dirs(source)
-        .map(|dir| dir.join(scope).join(path))
+        .map(|dir| join_from_file(&dir.join(scope), path))
         .collect()
 }
 
