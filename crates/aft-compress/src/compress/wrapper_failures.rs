@@ -107,7 +107,8 @@ fn is_runner_boundary(line: &str) -> bool {
 }
 
 /// Successful status lines cannot explain a later failure, even when their
-/// description contains the word "fail".
+/// description contains the word "fail". The same goes for a line that only
+/// announces a check.
 pub fn is_passing_line(line: &str) -> bool {
     let (_, line) = without_banner(line);
     line.starts_with(['✓', '✔', '√'])
@@ -125,6 +126,7 @@ pub fn is_passing_line(line: &str) -> bool {
             "--- PASS:",
             "(pass) ",
             "SELF-TEST PASSED:",
+            "RUN: ",
         ]
         .iter()
         .any(|prefix| line.starts_with(prefix))
@@ -317,7 +319,12 @@ mod tests {
         ] {
             assert!(!is_passing_line(failed), "{failed}");
         }
-        for passed in ["lint: ok", "0 errors, 0 failed", "0 failed, 5 tests passed"] {
+        for passed in [
+            "lint: ok",
+            "0 errors, 0 failed",
+            "0 failed, 5 tests passed",
+            "==> RUN: scripts fail closed on EXIT",
+        ] {
             assert!(is_passing_line(passed), "{passed}");
         }
     }
