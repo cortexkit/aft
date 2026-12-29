@@ -41,8 +41,8 @@ fn directory(tail: &[u8], total: u64) -> io::Result<Directory> {
             let start = u64::from(le32(end, 16));
             if (offset >= ZIP64_LOCATOR && le32(tail, offset - ZIP64_LOCATOR) == 0x0706_4b50)
                 || entries == u16::MAX
-                || len == u32::MAX.into()
-                || start == u32::MAX.into()
+                || len == u64::from(u32::MAX)
+                || start == u64::from(u32::MAX)
             {
                 return Err(invalid("ZIP64 packages are not supported"));
             }

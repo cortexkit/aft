@@ -54,7 +54,7 @@ pub(super) async fn install(
         // The next owner removes this abandoned staging directory. Do not
         // wait on a filesystem cleanup during a module restart.
         staging.keep();
-        return check_cancel(&cancelled).map(|()| None);
+        return Err(io::ErrorKind::Interrupted.into());
     }
     let bytes = result?;
     guard.ensure_owned()?;

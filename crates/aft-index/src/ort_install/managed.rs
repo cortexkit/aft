@@ -83,20 +83,17 @@ pub(crate) const WAITING_FOR_RUNTIME: &str = "waiting for the ONNX Runtime downl
 /// `<storage_dir>/onnxruntime/` and holds the owner's pid on its first line.
 pub(crate) const ONNX_INSTALL_LOCK_FILE: &str = super::LOCK_NAME;
 
-/// Longest a lock file is believed after it was written. The downloader bounds
-/// its own work (a 300 s fetch timeout plus a 120 s extraction timeout), so a
-/// lock older than this belongs to an install that hung or whose owner's pid was
-/// reused; waiting on it would hold the index in "building" for nothing.
+/// Stop reporting old locks as downloads: the installer may have hung or its
+/// PID may have been reused. This is a status cutoff, not permission to take
+/// over a lock that still names a live process.
 pub(crate) const ONNX_INSTALL_LOCK_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
-/// True while a plugin process is installing ONNX Runtime into this storage
+/// True while an installer is installing ONNX Runtime into this storage
 /// directory: the install lock exists, its owner is still running, and it is
 /// younger than `ONNX_INSTALL_LOCK_MAX_AGE`.
 ///
-/// This is the one signal every host shares. OpenCode 1, the OpenCode 2
-/// background service and Pi all download through the same aft-bridge
-/// installer, which takes this lock before its first await, so a bridge started
-/// during the download sees it no matter which process spawned the bridge.
+/// The service and the bridge use the same lock, so a process can detect a
+/// download whether AFT or a plugin started it.
 pub fn onnx_runtime_download_in_progress(storage_dir: &Path) -> bool {
     let lock_path = storage_dir.join("onnxruntime").join(ONNX_INSTALL_LOCK_FILE);
     let Ok(contents) = fs::read_to_string(&lock_path) else {

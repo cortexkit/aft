@@ -29,7 +29,9 @@ impl InstallLock {
         let mut contents = Vec::new();
         (&mut file).take(256).read_to_end(&mut contents)?;
         let owner = owner_pid(&contents);
-        if owner.is_some_and(crate::fs_lock::process_alive)
+        if owner
+            .and_then(|pid| u32::try_from(pid).ok())
+            .is_some_and(crate::fs_lock::process_alive)
             || (owner.is_none() && age(modified) < STALE_AGE)
         {
             return Ok(None);
@@ -132,7 +134,7 @@ fn is_same_at(path: &Path, identity: FileIdentity, modified: Option<SystemTime>)
         })
 }
 
-fn owner_pid(raw: &[u8]) -> Option<u32> {
+fn owner_pid(raw: &[u8]) -> Option<u64> {
     let mut lines = std::str::from_utf8(raw)
         .ok()?
         .strip_suffix('\n')?
@@ -148,7 +150,12 @@ fn owner_pid(raw: &[u8]) -> Option<u32> {
     {
         return None;
     }
-    first.parse::<u32>().ok().filter(|pid| *pid != 0)
+    // Match the TypeScript installer's positive JavaScript safe integer check.
+    // A number beyond the OS PID range is still a dead owner, not a partial write.
+    first
+        .parse::<u64>()
+        .ok()
+        .filter(|pid| (1..=(1 << 53) - 1).contains(pid))
 }
 
 pub(super) fn age(modified: SystemTime) -> Duration {
