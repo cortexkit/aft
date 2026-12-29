@@ -10,8 +10,8 @@ pub const DOOR_OWNERS_CHANGED: &str = crate::gh_shim::manifest_guard::POLICY_CHA
 #[derive(Deserialize, Serialize)]
 pub struct DoorOwners {
     root: PathBuf,
-    basis: [u8; 32],
-    published: bool,
+    published_basis: [u8; 32],
+    daemon_basis: Option<[u8; 32]>,
 }
 
 impl DoorOwners {
@@ -20,35 +20,46 @@ impl DoorOwners {
     }
 
     fn from_root(root: PathBuf) -> Option<Self> {
-        let basis = read_basis(&root)?;
-        in_memory_is_published(&root).then_some(Self {
+        let published_basis = read_basis(&root)?;
+        let daemon_basis = published_daemon_basis(&root)?;
+        Some(Self {
             root,
-            basis,
-            published: true,
+            published_basis,
+            daemon_basis: Some(daemon_basis),
         })
     }
 
-    /// Catch updates that this daemon knows but hasn't been able to publish
-    /// yet. The supervisor independently checks the published files at exec.
-    pub fn check_for_unpublished_update(&mut self) {
-        self.published = in_memory_is_published(&self.root);
+    /// Catch a change to this daemon's owners before handing the start over.
+    /// The supervisor independently checks the published files at exec.
+    pub fn check_daemon_view(&mut self) {
+        self.daemon_basis = self
+            .daemon_basis
+            .filter(|&before| published_daemon_basis(&self.root) == Some(before));
     }
 
     pub fn is_current(&self) -> bool {
-        self.published && read_basis(&self.root) == Some(self.basis)
+        self.daemon_basis.is_some() && read_basis(&self.root) == Some(self.published_basis)
     }
 }
 
-fn in_memory_is_published(root: &Path) -> bool {
+fn published_daemon_basis(root: &Path) -> Option<[u8; 32]> {
     let daemon = for_root(root);
     let state = daemon.state();
     let (view, known) = known::of_files(&state.disk);
-    let memory = basis(&state.view, &state.known);
-    memory.is_some() && memory == basis(&view, &known)
+    let memory = basis(&state.view, &state.known)?;
+    // Compare with the last files observed by this daemon, not with the files
+    // on disk now: another daemon may have published a newer list there.
+    (basis(&view, &known) == Some(memory)).then_some(memory)
 }
 
 fn read_basis(root: &Path) -> Option<[u8; 32]> {
-    let (view, known) = known::of_files(&files::Disk::load(root));
+    let disk = files::Disk::load(root);
+    let (view, known) = known::of_files(&disk);
+    // The usual reader treats an unknown file version as undecided. A door
+    // must not take that for a known absence, even with a readable older list.
+    if matches!(view, OwnerView::Undecided) && disk.owners != files::Content::Absent {
+        return None;
+    }
     basis(&view, &known)
 }
 
@@ -101,8 +112,24 @@ mod tests {
         assert!(!before.is_current());
         let current = DoorOwners::from_root(root.path().to_owned()).unwrap();
         assert!(current.is_current());
+        std::fs::write(&live, r#"{"format_version":999}"#).unwrap();
+        assert!(DoorOwners::from_root(root.path().to_owned()).is_none());
+        std::fs::write(&live, list(2, "example/live")).unwrap();
         std::fs::write(&known, "not readable as an owner list").unwrap();
         assert!(!current.is_current());
         assert!(DoorOwners::from_root(root.path().to_owned()).is_none());
+    }
+
+    #[test]
+    fn gh_door_owner_snapshot_does_not_ignore_an_unpublished_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let mut snapshot = DoorOwners::from_root(root.path().to_owned()).unwrap();
+        let daemon = for_root(root.path());
+        daemon.state().view = OwnerView::decode(
+            br#"{"format_version":1,"generation":1,"repositories":{"example/project":"owner"}}"#,
+        );
+        assert!(DoorOwners::from_root(root.path().to_owned()).is_none());
+        snapshot.check_daemon_view();
+        assert!(!snapshot.is_current());
     }
 }

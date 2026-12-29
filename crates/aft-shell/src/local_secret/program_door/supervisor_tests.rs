@@ -77,13 +77,12 @@ impl Fixture {
 #[test]
 fn gh_owner_change_after_handoff_refuses_before_upstream_starts() {
     let fixture = Fixture::new(": > did-run");
-    let _env = aft_base::test_env::process_env_lock();
-    let _state =
-        aft_base::test_env::ScopedEnvVar::set("AFT_GH_SHIM_STATE_DIR", fixture.root.path());
+    let _state = aft_base::test_env::gh_shim_state_guard();
+    let root = std::path::PathBuf::from(std::env::var_os("AFT_GH_SHIM_STATE_DIR").unwrap());
     let owners = DoorOwners::capture().unwrap();
     let (mut staged, client) = fixture.stage_with_owners(Some(owners));
     fs::write(
-        fixture.root.path().join("gh-live-owners.json"),
+        root.join("gh-live-owners.json"),
         r#"{"format_version":1,"generation":1,"repositories":{"example/project":"agent"}}"#,
     )
     .unwrap();

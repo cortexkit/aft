@@ -245,7 +245,11 @@ fn execute_gh(real_gh: PathBuf, args: &[OsString], isolate_config: bool) -> i32 
     // The operator bypass needs an alias-free config, and secret input must
     // keep the existing stream suppression. Neither uses the generic door.
     if !isolate_config && !quiet {
-        if let Some(status) = PROGRAM_DOOR.get().and_then(|client| client(args)) {
+        if let Some(status) = PROGRAM_DOOR
+            .get()
+            .filter(|_| !is_local_program_door_call(args))
+            .and_then(|client| client(args))
+        {
             return status;
         }
     }
@@ -289,6 +293,39 @@ fn execute_gh(real_gh: PathBuf, args: &[OsString], isolate_config: bool) -> i32 
             RefusalCode::NoRealGh,
             "unable to start upstream gh for environment secret set",
         ),
+    }
+}
+
+fn is_local_program_door_call(args: &[OsString]) -> bool {
+    (local_text::is_exact(args) || unbound_safe::help_requested(args))
+        && !automatic::may_be_an_alias(args)
+}
+
+#[cfg(test)]
+mod door_tests {
+    use super::*;
+    use crate::gh_shim::v22_tests::EnvGuard;
+
+    #[test]
+    fn gh_door_keeps_builtin_help_inside_but_not_alias_or_extension() {
+        let _lock = aft_base::test_env::process_env_lock();
+        let config = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set("GH_CONFIG_DIR", config.path().to_str());
+        let local = |args: &[&str]| {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            is_local_program_door_call(&args)
+        };
+        assert!(local(&["pr", "--help"]));
+        assert!(local(&["--help", "pr"]));
+        assert!(local(&["help", "pr"]));
+        assert!(!local(&["extension", "exec", "help", "--help"]));
+        assert!(!local(&["unknown-extension", "--help"]));
+        fs::write(
+            config.path().join("config.yml"),
+            "aliases:\n  'help pr': '!true'\n",
+        )
+        .unwrap();
+        assert!(!local(&["help", "pr"]));
     }
 }
 

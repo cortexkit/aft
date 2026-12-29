@@ -123,7 +123,7 @@ impl PreparedStart {
             ],
         )?;
         if let Some(owners) = &mut self.call.gh_owners {
-            owners.check_for_unpublished_update();
+            owners.check_daemon_view();
         }
         let payload = serde_json::to_vec(&self.call)?;
         let length = u32::try_from(payload.len()).map_err(|_| io::ErrorKind::FileTooLarge)?;

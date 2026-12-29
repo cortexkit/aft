@@ -4,11 +4,12 @@ use super::*;
 fn native_program_door_managed_gh_routes_before_asking() {
     skip_if_landlock_absent!();
     let fixture = Fixture::new();
-    let _env = aft_base::test_env::process_env_lock();
-    let state = fixture.project.join("gh-state");
-    fs::create_dir(&state).unwrap();
+    let _state = aft_base::test_env::gh_shim_state_guard();
+    let state = PathBuf::from(std::env::var_os("AFT_GH_SHIM_STATE_DIR").unwrap());
     let owners = state.join("gh-live-owners.json");
-    let _state = aft_base::test_env::ScopedEnvVar::set("AFT_GH_SHIM_STATE_DIR", &state);
+    fixture
+        .ctx
+        .update_config(|config| config.sandbox.write_allow.push(state));
     fs::write(&owners, r#"{"format_version":1,"generation":1,"repositories":{"example/bot":"owner"},"unusable":{"example/bot":"disabled"}}"#).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let decision: Decision = {
@@ -53,11 +54,15 @@ fn native_program_door_managed_gh_routes_before_asking() {
         let (id, _) = fixture.launch(script, Some(decision.clone()));
         fixture.finish(&id)
     };
-    let out = run("command -v gh; gh --shim-version; gh --version; \
+    let out = run(
+        "command -v gh; gh --shim-version; gh --version; gh pr --help; gh help pr; \
         gh variable delete X -R example/project; printf 'refusal=%s\\n' \"$?\"; \
-        gh variable list -R EXAMPLE/PROJECT --env prod");
+        gh variable list -R EXAMPLE/PROJECT --env prod",
+    );
     assert!(out.contains("startup-image/shims/gh"), "{out}");
     assert!(out.contains("upstream <--version>"), "{out}");
+    assert!(out.contains("upstream <pr --help>"), "{out}");
+    assert!(out.contains("upstream <help pr>"), "{out}");
     assert!(out.contains("refusal=86"), "{out}");
     assert!(
         out.contains("upstream <variable list --repo github.com/example/project --env prod>"),
