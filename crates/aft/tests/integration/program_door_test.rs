@@ -195,7 +195,7 @@ impl Module {
         let login = if cfg!(target_os = "macos") {
             root.join("home/Library/Application Support/com.vercel.cli/auth.json")
         } else {
-            root.join("data/com.vercel.cli/auth.json")
+            root.join("home/.local/share/com.vercel.cli/auth.json")
         };
         fs::create_dir_all(login.parent().unwrap()).unwrap();
         fs::write(&login, format!("{SECRET}\n")).unwrap();
@@ -217,7 +217,6 @@ impl Module {
         .unwrap();
         fs::write(root.join("config/cortexkit/aft.jsonc"), json!({
             "sandbox":{"profile":{"head":"credentials", "worker":"credentials"}, "escape":"ask"},
-            "bash":{"foreground_wait_window_ms": 6000},
             "indexes":{"trigram":false,"semantic":false,"callgraph":false},
         }).to_string()).unwrap();
 

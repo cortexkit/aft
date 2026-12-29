@@ -161,24 +161,41 @@ fn closed_reads(plan: &SpawnPlan) -> Arc<dyn Fn(&Path) -> bool + Send + Sync> {
         .changed_files_read_profile()
         .filter(|profile| profile.mode != SandboxMode::Off);
     let mut denied = Vec::new();
+    let mut prefixes = Vec::new();
+    let mut data = crate::sandbox_profile::SandboxDataPolicy::default();
     if let Some(profile) = profile {
         denied.extend(
             profile
                 .read_deny
                 .iter()
                 .chain(&profile.socket_deny)
+                .chain(&profile.keychain_deny)
                 .cloned(),
         );
+        prefixes.clone_from(&profile.deny_prefixes);
+        data.clone_from(&profile.data_policy);
         #[cfg(target_os = "linux")]
         if let Some(mounts) = &profile.linux_mounts {
             denied.extend(mounts.read_masks.iter().cloned());
         }
     }
     Arc::new(move |path| {
-        let resolved = aft_base::policy_path::canonicalize_lenient(path);
-        denied.iter().any(|deny| {
-            path.starts_with(deny) || resolved.as_ref().is_some_and(|path| path.starts_with(deny))
-        })
+        let closed = |path: &Path| {
+            denied.iter().any(|deny| path.starts_with(deny))
+                || prefixes.iter().any(|prefix| {
+                    path.as_os_str()
+                        .as_encoded_bytes()
+                        .starts_with(prefix.as_os_str().as_encoded_bytes())
+                })
+                || (data.deny.iter().any(|deny| path.starts_with(deny))
+                    && !data.read_allow.iter().any(|allow| path.starts_with(allow))
+                    && !data.read_files.iter().any(|allow| path == allow))
+        };
+        // A deny can name a symlink location or its resolved target.
+        closed(path)
+            || aft_base::policy_path::resolve_read_path(path).is_ok_and(|resolved| {
+                closed(&resolved.target) || resolved.links.iter().any(|link| closed(link))
+            })
     })
 }
 

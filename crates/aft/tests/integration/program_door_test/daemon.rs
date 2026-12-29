@@ -62,7 +62,9 @@ async fn consumer(
                     let modules = if approvals.is_some() {
                         json!([{
                             "module_id":"cingulate", "module_version":"0.94.0", "state":"running",
-                            "roles":[], "control_ops":[], "capabilities":{"provides":["sandbox-escape-command-note/v1"]}
+                            "roles":[{"role":"management_surface", "operations":[{"name":"consent.request", "kind":"mutate"}],
+                                "config_schema":{"type":"object"}, "observability":[], "identity_scope":[]}],
+                            "control_ops":[], "capabilities":{"provides":["sandbox-escape-command-note/v1"]}
                         }])
                     } else {
                         json!([])

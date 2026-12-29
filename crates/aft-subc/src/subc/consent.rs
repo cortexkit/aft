@@ -977,10 +977,16 @@ impl ConsentTransport for SharedSubcConsent {
     fn offers_sandbox_escape(&self) -> presence::CapabilityFuture {
         let transport = self.0.clone();
         Box::pin(async move {
-            transport
-                .cingulate()
-                .await
-                .is_some_and(|listed| listed.iter().any(|entry| entry.is_running()))
+            use subc_protocol::manifest::ProviderRole;
+            transport.cingulate().await.is_some_and(|listed| {
+                listed.iter().any(|entry| {
+                    aft_base::protocol::catalog_presence::is_present(entry)
+                        && entry.roles.iter().any(|role| {
+                            matches!(role, ProviderRole::ManagementSurface { operations, .. }
+                                if operations.iter().any(|operation| operation.name == "consent.request"))
+                        })
+                })
+            })
         })
     }
 
