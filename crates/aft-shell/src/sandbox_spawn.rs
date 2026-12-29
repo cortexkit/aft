@@ -4768,7 +4768,7 @@ pub(crate) fn with_spawn_plan_for_test<R>(plan: SpawnPlan, run: impl FnOnce() ->
 }
 
 #[cfg(unix)]
-mod marker_fds;
+pub(crate) mod marker_fds;
 #[cfg(unix)]
 pub(crate) use marker_fds::*;
 

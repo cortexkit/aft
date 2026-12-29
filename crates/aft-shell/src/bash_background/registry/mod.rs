@@ -2477,6 +2477,8 @@ impl BgTaskRegistry {
         self.save_all_live_secret_lines();
         self.inner.detached.store(true, Ordering::SeqCst);
         self.inner.shutdown.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        self.inner.local_secret_masks.forget_detached_readers();
         {
             let proxies = std::mem::take(
                 &mut *self

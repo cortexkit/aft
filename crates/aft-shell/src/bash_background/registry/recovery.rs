@@ -1326,7 +1326,21 @@ impl BgTaskRegistry {
         wait_on_kill_signal_gate_for_test(&format!("{}:before-exit-probe", metadata.task_id));
         let (marker, process_alive, memory_reason) =
             self.replay_exit_observation(&mut metadata, &paths, process_is_alive);
+        #[cfg(unix)]
+        let awaiting_reader = !metadata.is_terminal()
+            && !super::super::detached_output::replay_status(&mut metadata, &paths);
+        #[cfg(not(unix))]
+        let awaiting_reader = false;
         match metadata.status {
+            // While output is still arriving, keep the task in the watchdog
+            // even if its exit marker is already on disk.
+            BgTaskStatus::Starting | BgTaskStatus::Running | BgTaskStatus::Killing
+                if memory_reason.is_none()
+                    && ((metadata.detached_output && marker.is_some())
+                        || (awaiting_reader && !process_alive)) =>
+            {
+                self.insert_rehydrated_task(metadata, paths, true)?;
+            }
             BgTaskStatus::Starting => {
                 let completion_was_delivered = metadata.completion_delivered;
                 metadata = scope_runtime::replay_starting_metadata(

@@ -563,7 +563,16 @@ impl BgTaskRegistry {
             return None;
         }
         if !metadata.is_terminal() {
-            if let Some(marker) = read_exit_marker(&resolved.paths).ok().flatten() {
+            #[cfg(unix)]
+            let drained =
+                super::super::detached_output::replay_status(&mut metadata, &resolved.paths);
+            #[cfg(not(unix))]
+            let drained = true;
+            if let Some(marker) = read_exit_marker(&resolved.paths)
+                .ok()
+                .flatten()
+                .filter(|_| drained)
+            {
                 metadata = terminal_metadata_from_marker(metadata, marker, None);
             }
         }
@@ -721,6 +730,10 @@ impl BgTaskRegistry {
             return None;
         }
         if !metadata.is_terminal() {
+            #[cfg(unix)]
+            if !super::super::detached_output::replay_status(&mut metadata, &resolved.paths) {
+                return None;
+            }
             let remote_proof = remote::terminal_metadata_from_proof(&mut metadata).is_some();
             if !remote_proof {
                 let marker = read_exit_marker(&resolved.paths).ok()??;
