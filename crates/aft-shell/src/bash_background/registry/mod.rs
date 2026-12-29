@@ -1153,6 +1153,7 @@ pub struct ScopeKillReport {
 
 mod cancelled_notices;
 mod completion_listener;
+pub use remote::stream_wait::CommandEnd;
 mod promotion;
 pub use completion_listener::BgCompletion;
 #[path = "../poll_artifacts.rs"]

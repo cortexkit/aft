@@ -1,5 +1,5 @@
-//! A `bash_watch` call whose route closes while it waits, on the real frame
-//! loop: a runner restart puts the watch on hold and closes its routes.
+//! Shell calls and watches whose route can close while they wait, on the real
+//! frame loop. A runner restart hands calls back before closing their routes.
 
 use super::*;
 use crate::commands::bash_watch::restart::watch_is_held;
@@ -54,8 +54,7 @@ impl Watching {
         this
     }
 
-    /// The bound route and the running command, before the watch is sent.
-    async fn prepare(name: &str, end: End) -> Self {
+    async fn bound(name: &str) -> Self {
         let (dir, root) = test_support::test_root(name);
         let ctx = test_support::test_ctx();
         let daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
@@ -81,6 +80,12 @@ impl Watching {
             config.sandbox.profile.head = crate::config::SandboxMode::Off;
             config.sandbox.profile.worker = crate::config::SandboxMode::Off;
         });
+        this
+    }
+
+    /// The bound route and the running command, before the watch is sent.
+    async fn prepare(name: &str, end: End) -> Self {
+        let mut this = Self::bound(name).await;
         this.launch();
         let (timeout, pattern) = match end {
             End::TaskExit => (60_000, None),
@@ -492,6 +497,140 @@ async fn held_watch_whose_route_closed_does_not_hold_back_its_step() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after-needle\n");
     watching.assert_unsettled();
     watching.finish().await;
+}
+
+/// These tests exercise ordering, not the sandbox launcher.
+fn plain_launcher(watching: &Watching) -> impl Drop {
+    use std::os::unix::fs::PermissionsExt as _;
+    let launcher = watching.dir.path().join("launcher");
+    std::fs::write(
+        &launcher,
+        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    aft_engine::test_bridge::bash_remote::sandbox_spawn::install_sandbox_launcher_for_test(
+        watching.root.as_path(),
+        launcher,
+    )
+}
+
+async fn start_step_writer(watching: &mut Watching) {
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+    let root = watching.root.as_path();
+    std::fs::write(root.join("answer.txt"), "before-command\n").unwrap();
+    let call = step_body(
+        json!({"name":"bash","call_key":watching.key.call_key,"preset":"head","arguments":{
+            "command":"touch started; while [ ! -f release ]; do sleep .02; done; echo after-command > answer.txt",
+            "timeout":60000,"wait":true}}),
+        &CallStep::new("msg", 0, vec![], vec![]),
+    )
+    .unwrap();
+    watching
+        .daemon
+        .send(FrameType::Request, 1, WATCH, call)
+        .await;
+    until("the command starts", || root.join("started").exists()).await;
+}
+
+async fn send_step_reader(watching: &mut Watching, route: u16, keyed: bool) {
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+    let mut read = json!({"name":"read","preset":"head","arguments":{"path":"answer.txt"}});
+    if keyed {
+        read["call_key"] = json!("read-after-shell");
+    }
+    let read = step_body(read, &CallStep::new("msg", 1, vec![0], vec![])).unwrap();
+    watching
+        .daemon
+        .send(FrameType::Request, route, 20, read)
+        .await;
+    let order = watching.daemon.metrics.step_order.clone();
+    until("the read waits for the command", || {
+        order.is_waiting(route_key(route, 1), 20)
+    })
+    .await;
+}
+
+async fn reader_after_route_closed(hand_back: bool) {
+    let mut watching = Watching::bound("reader-after-shell-route-close").await;
+    let _launcher = plain_launcher(&watching);
+    start_step_writer(&mut watching).await;
+    if hand_back {
+        let held = watching.hand_back("runner_restart").await;
+        assert_eq!(held["held"]["yielded"], true, "{held}");
+    }
+    assert!(watching.close_route().await.is_empty());
+    watching.bind(2).await;
+    send_step_reader(&mut watching, 2, true).await;
+
+    // The read already waits on the replacement route. Only the command's
+    // write and exit can release it, not the original route closing.
+    std::fs::write(watching.root.as_path().join("release"), "").unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(10), watching.daemon.reply(2, 20)).await;
+    watching.finish().await;
+    let reply = reply.expect("the read did not end after the command finished");
+    assert_eq!(reply.header.ty, FrameType::Response);
+    let body = String::from_utf8_lossy(&reply.body);
+    assert!(body.contains("after-command"), "{body}");
+    assert!(!body.contains("before-command"), "{body}");
+}
+
+#[tokio::test]
+async fn step_reader_sees_the_command_write_after_a_runner_restart() {
+    reader_after_route_closed(true).await;
+}
+
+#[tokio::test]
+async fn step_reader_sees_the_command_write_after_an_abrupt_route_close() {
+    reader_after_route_closed(false).await;
+}
+
+#[tokio::test]
+async fn step_reader_waiting_on_purpose_does_not_warn_but_a_slow_read_does() {
+    for keyed in [false, true] {
+        let mut watching = Watching::bound("step-reader-warning").await;
+        let _launcher = plain_launcher(&watching);
+        start_step_writer(&mut watching).await;
+        send_step_reader(&mut watching, 1, keyed).await;
+
+        // This keyed call is slow for a different reason: ledger admission
+        // cannot start until the lane is free. It has no step to wait for.
+        let release = hold_lane(&watching.daemon.executor, &watching.root, Lane::CallLedger).await;
+        let read = json!({"name":"read","call_key":"slow-read","preset":"head","arguments":{"path":"answer.txt"}});
+        watching.daemon.send(FrameType::Request, 1, 21, read).await;
+        until("the unrelated read queues for ledger admission", || {
+            watching
+                .daemon
+                .executor
+                .queued_lane_for_test(&watching.root, "ledger-1-21")
+                == Some(Lane::CallLedger)
+        })
+        .await;
+
+        let warnings = std::sync::Mutex::new(Vec::new());
+        watching
+            .daemon
+            .metrics
+            .warn_unanswered_tools_with(Instant::now() + Duration::from_secs(29), &|line| {
+                warnings.lock().unwrap().push(line.to_owned())
+            });
+        drop(release);
+        watching.daemon.reply(1, 21).await;
+        std::fs::write(watching.root.as_path().join("release"), "").unwrap();
+        watching.daemon.reply(1, 20).await;
+        watching.finish().await;
+        let warnings = warnings.into_inner().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|line| line.contains("name=read") && line.contains("corr=21 ")),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings.iter().any(|line| line.contains("corr=20 ")),
+            "keyed={keyed}: {warnings:?}"
+        );
+    }
 }
 
 /// Another process's write lock on aft.db.

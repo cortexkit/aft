@@ -81,6 +81,7 @@ fn owner_census_step_order_counts_active_maps_and_custody_payload() {
             background_shell: false,
             job: false,
             local_task: None,
+            shell: None,
             handoff: Handoff::default(),
             gate_checked: true,
         },

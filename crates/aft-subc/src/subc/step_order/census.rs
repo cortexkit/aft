@@ -38,6 +38,7 @@ pub(super) fn registry_memory(r: &Registry) -> MemoryEstimate {
     let bytes = slots(&r.steps)
         + slots(&r.recent)
         + slots(&r.calls)
+        + r.closed_shells.capacity() * size_of::<Request>()
         + slots(&r.unrecorded)
         + slots(&r.waiters)
         + slots(&r.writers)
