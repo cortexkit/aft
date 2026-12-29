@@ -328,6 +328,11 @@ impl ConsentCall {
 pub trait ConsentTransport: Send + Sync {
     fn call(&self, call: ConsentCall) -> ConsentFuture;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn offers_sandbox_escape(&self) -> presence::CapabilityFuture {
+        Box::pin(async { false })
+    }
+
     fn supports_card_presence(&self, _timeout: Duration) -> presence::CapabilityFuture {
         Box::pin(async { false })
     }
@@ -966,6 +971,17 @@ impl SharedSubcConsent {
 impl ConsentTransport for SharedSubcConsent {
     fn call(&self, call: ConsentCall) -> ConsentFuture {
         Box::pin(Arc::clone(&self.0).send(call))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn offers_sandbox_escape(&self) -> presence::CapabilityFuture {
+        let transport = self.0.clone();
+        Box::pin(async move {
+            transport
+                .cingulate()
+                .await
+                .is_some_and(|listed| listed.iter().any(|entry| entry.is_running()))
+        })
     }
 
     fn supports_card_presence(&self, timeout: Duration) -> presence::CapabilityFuture {

@@ -637,6 +637,8 @@ pub struct DispatchPathMetrics {
     pub(super) maintenance_queued: AtomicUsize,
     pub(super) bash_deferred_queued: AtomicUsize,
     pub(super) bash_poll_touch_queued: AtomicUsize,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) program_door_unavailable_logged: AtomicBool,
     pub(super) deferred_bash_waits_in_flight: AtomicUsize,
     /// Bash calls whose route request is still waiting for a terminal frame.
     pub held_bash_calls: super::drain::HeldBashCalls,
@@ -704,6 +706,8 @@ impl DispatchPathMetrics {
             maintenance_queued: AtomicUsize::new(0),
             bash_deferred_queued: AtomicUsize::new(0),
             bash_poll_touch_queued: AtomicUsize::new(0),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            program_door_unavailable_logged: AtomicBool::new(false),
             deferred_bash_waits_in_flight: AtomicUsize::new(0),
             held_bash_calls: super::drain::HeldBashCalls::default(),
             step_order: super::step_order::StepOrder::tracked(),

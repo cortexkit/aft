@@ -5,6 +5,8 @@ use crate::bash_background::{BashHintNames, TaskIdentityAuth};
 mod admission;
 pub use admission::submit_deferred_bash;
 mod harness_display;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod program_door;
 
 #[cfg(all(test, unix))]
 #[path = "bash_keepalive_tests.rs"]
@@ -2626,9 +2628,22 @@ fn submit_admitted_bash(
     let identity_for_reply = task_identity.clone();
     let step_order = Arc::clone(&metrics.step_order);
     let step_background_shell = super::step_order::shell_starts_in_background(raw_args);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let (door_ctx, door_cancel, door_metrics) =
+        (spawn_ctx.clone(), cancel.clone(), metrics.clone());
     // Even submission can wait for a scheduler lock. The reply timer below
     // lives on the frame runtime; submission and every spawn syscall do not.
     let spawn_submission = tokio::task::spawn_blocking(move || {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let door = program_door::Admission::discover(
+            &door_ctx,
+            secret_identity.as_ref(),
+            &bind_trust,
+            worker_session || worker_jail,
+            &arguments,
+            &door_cancel,
+            &door_metrics,
+        );
         submit_executor.submit_tool_call_with_cancellation_async(
             root_for_spawn,
             Lane::Mutating,
@@ -2770,13 +2785,9 @@ fn submit_admitted_bash(
                         }
                     }
                     let settings = bash_settings_from_translated(&translated.args);
-                    // The scope a command is recorded under decides which scope's
-                    // confirmed end stops it. A codemode program usually returns
-                    // right after starting a background command, and its run
-                    // scope ends with it, so a background command belongs to the
-                    // agent the program ran for: the owner route's scope, whose
-                    // own end still stops it. A foreground command stays under
-                    // the run, which is waiting for it.
+                    // A program can exit after launching a background command.
+                    // That command follows the owner's scope; a foreground
+                    // command follows the run that waits for it.
                     let task_scope = match &program_owner_scope {
                         Some(owner_scope) if settings.background => Some(owner_scope.clone()),
                         _ => scope_stamp.clone(),
@@ -2815,12 +2826,15 @@ fn submit_admitted_bash(
                             let _awaited = awaited_for_spawn.as_ref().map(|item| item.prepare(ctx.bash_background()));
                             let _can_ask = super::consent::sandbox_escape::offered_scope(ctx, secret_identity.as_ref());
                             let _head_default = super::consent::sandbox_escape::head_launch_scope(ctx, secret_identity.as_ref(), worker_jail);
-                            // Declared first so its test-only drop check runs after
-                            // both guards restore this exact executor thread.
+                            // Check restoration after both guards drop.
                             #[cfg(test)]
                             let _secret_restored = super::secret_consent::SecretContextRestoreCheck::new();
                             let _secret_identity = super::secret_consent::SecretIdentityGuard::install_optional(secret_identity);
                             let _secret_scopes = super::secret_consent::SecretScopeGuard::install(secret_scopes);
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            let _program_door = aft_engine::local_secret::program_door::scope(
+                                door.and_then(|door| door.bind(ctx, &project_root_for_spawn, &door_metrics)),
+                            );
                             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
                             let _grants = crate::access_policy::scope_grants_guard(grant_denial);
                             let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));

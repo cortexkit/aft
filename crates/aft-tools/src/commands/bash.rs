@@ -198,8 +198,7 @@ fn handle_with_preflight(
             .permissions_granted
             .iter()
             .any(|grant| grant.starts_with("esc_"))
-        && crate::bash_background::SpawnHost::program_door_decision(ctx).is_some()
-        && crate::local_secret::program_door::EligibleDoor::for_call(
+        && crate::local_secret::program_door::EligibleDoor::for_scoped_call(
             crate::sandbox_spawn::effective_sandbox_mode(
                 ctx,
                 &crate::sandbox_spawn::current_authenticated_principal(),
@@ -400,6 +399,8 @@ fn handle_with_preflight(
             tier: configured.tier,
         });
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::local_secret::program_door::note_environment(&request_env, &applied_env);
     if local_secret_call.eligible().is_some() {
         // Mask the daemon's upstream socket until exec-time injection replaces
         // it with the listener created for this call.

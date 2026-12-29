@@ -513,7 +513,17 @@ impl BgTaskRegistry {
         let spawn_log_root = project_root.as_deref().unwrap_or(&workdir).to_path_buf();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let door = door
-            .map(|door| door.prepare(&mut spawn_plan, &task_layout, &session_id, &workdir, &env))
+            .map(|door| {
+                door.prepare(
+                    self,
+                    &mut spawn_plan,
+                    &task_layout,
+                    &session_id,
+                    &workdir,
+                    &shell_path,
+                    &env,
+                )
+            })
             .transpose()
             .map_err(|error| error.to_string())?
             .flatten();

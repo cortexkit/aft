@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 const NEEDS_PASSWORD: &str = "`sudo` needs a password here, and AFT can't ask for it. The person can turn on \"Sign-in cards\" in the settings of Agent Foundational Toolkit.";
 
+#[derive(Clone)]
 pub struct SudoOptions {
     sign_in: bool,
     fingerprint: bool,
