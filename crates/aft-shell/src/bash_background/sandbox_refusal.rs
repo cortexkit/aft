@@ -137,7 +137,7 @@ impl Found {
             .closed_logins
             .as_ref()
             .is_some_and(|closed| closed.places.is_some());
-        let saved_key_write = metadata.sandbox_confines_saved_keys;
+        let saved_key_write = metadata.sandbox_saved_key_raised;
         let failed = exit_code.is_some_and(|code| code != 0);
         let macos_exec =
             cfg!(target_os = "macos") && metadata.sandbox_native && metadata.app_launch_denied;

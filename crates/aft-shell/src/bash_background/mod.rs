@@ -1638,9 +1638,10 @@ pub fn spawn_with_secrets(
                 &shell_path,
                 &environment,
             ) {
-                Ok(prepared) => {
+                Ok(mut prepared) => {
                     if let Some(launch) = secret_launch.as_ref() {
                         prepared.set_secret_runtime(launch.runtime.clone());
+                        prepared.set_key_raised_sandbox(launch.preflight.key_raised_sandbox);
                     }
                     (plan.with_prepared_task(prepared), Some(task))
                 }

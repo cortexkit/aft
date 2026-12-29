@@ -1,0 +1,1 @@
+- Failed saved-key commands explain their sandbox, and a refused folder for a worker suggests what to do when no permission card appears.

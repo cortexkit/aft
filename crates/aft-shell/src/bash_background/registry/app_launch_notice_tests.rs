@@ -90,15 +90,29 @@ fn a_terminal_screen_and_a_restarted_daemon_show_the_same_refusal() {
 
 #[test]
 fn saved_key_write_notice_is_saved_and_shown_once_for_a_refused_write() {
-    const LINE: &str = "This command names a saved key, so it ran in a closed sandbox that may write in fewer places than other commands: mainly the project's folder and its own temporary folder.";
+    const LINE: &str = "This command ran in the closed sandbox, because its text names a saved key ({{ck-secret:…}}). There it can't read saved logins, and it can write only in the project, $TMPDIR and other allowed places.";
     for (confined, code, output, expected) in [
         (true, 1, "touch: /outside/file: Permission denied\n", true),
+        (
+            true,
+            1,
+            "cat: /outside/file: Operation not permitted\n",
+            true,
+        ),
+        (true, 1, "C:\\outside\\file: Access is denied.\n", true),
         (
             true,
             1,
             "ssh: connect to host host.test port 22: Permission denied\n",
             false,
         ),
+        (
+            true,
+            1,
+            "git@example.test: Permission denied (publickey).\n",
+            true,
+        ),
+        (true, 1, "file not found\n", false),
         (true, 0, "touch: /outside/file: Permission denied\n", false),
         (false, 1, "touch: /outside/file: Permission denied\n", false),
     ] {
@@ -108,7 +122,8 @@ fn saved_key_write_notice_is_saved_and_shown_once_for_a_refused_write() {
         std::fs::write(&task.paths.stderr, output).unwrap();
         {
             let mut state = task.lock_state().unwrap();
-            state.metadata.sandbox_confines_saved_keys = confined;
+            state.metadata.sandbox_confines_saved_keys = true;
+            state.metadata.sandbox_saved_key_raised = confined;
             state.metadata.notify_on_completion = true;
             write_task(&task.paths.json, &state.metadata).unwrap();
         }
