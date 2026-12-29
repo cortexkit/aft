@@ -67,6 +67,15 @@ fn early_script_failure_survives_when_every_cargo_step_passed() {
     let (full, preview) = render(&raw);
     for output in [full, preview] {
         assert!(output.text.contains(REASON_AND_VERDICT), "{}", output.text);
+        assert_eq!(
+            output
+                .text
+                .matches(crate::compress::PRESERVED_FAILURES_LABEL)
+                .count(),
+            1,
+            "{}",
+            output.text
+        );
         assert!(output.text.ends_with(FINAL));
         let failure = output.text.find("==> FAIL: nounset").unwrap();
         if let Some(pass) = output.text.find("==> PASS: Windows release CRT imports") {

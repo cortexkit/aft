@@ -536,6 +536,9 @@ fn cap_test_verdict(
     let essentials_budget = threshold.saturating_sub(marker.len() + 2);
     let crowded_failure = failed_test && required_bytes - 1 > essentials_budget;
     let mut wrapper_lines = Vec::new();
+    // Failures of the script itself move to the top, out of their order, so
+    // they get the label of the other rescued lines.
+    let label_bytes = crate::compress::PRESERVED_FAILURES_LABEL.len() + 1;
     let chosen = if wrapper_failures.is_empty() {
         ((successful_test || failed_test) && required_bytes - 1 > essentials_budget).then(|| {
             let room = (essentials_budget + 1).saturating_sub(empty_bytes);
@@ -548,7 +551,7 @@ fn cap_test_verdict(
             }
         })
     } else {
-        let room = (essentials_budget + 1).saturating_sub(empty_bytes);
+        let room = (essentials_budget + 1).saturating_sub(empty_bytes + label_bytes);
         let selection =
             TestLineSelection::reserve_closings(&lines, &required, &closing_lines, room);
         let (selection, selected_lines) = select_wrapper_failures(
@@ -603,6 +606,12 @@ fn cap_test_verdict(
                 counted_empty = true;
             }
         } else if !required[index] && !crowded_failure {
+            // A second cut writes the label again above the same lines.
+            if *line == crate::compress::PRESERVED_FAILURES_LABEL
+                && wrapper_lines.peek() == Some(&(index + 1))
+            {
+                continue;
+            }
             if context_lines > 0 {
                 context.insert("\n");
             }
@@ -618,9 +627,14 @@ fn cap_test_verdict(
     // Keep the failure block first in the preview, but budget the closing
     // verdicts first so a long failure list cannot crowd out the totals.
     let (leading, essentials) = essentials.split_at(leading_count);
-    let preferred_bytes: usize = preferred.iter().map(|(_, _, limit)| limit + 1).sum();
+    let line_bytes: usize = preferred.iter().map(|(_, _, limit)| limit + 1).sum();
+    let preferred_bytes = if preferred.is_empty() {
+        0
+    } else {
+        line_bytes + label_bytes
+    };
     let budget = budget.saturating_sub(preferred_bytes);
-    let preferred = cap_leading_required_lines(input, &preferred, preferred_bytes);
+    let preferred = cap_leading_required_lines(input, &preferred, line_bytes);
     let leading_reserve = if failed_test {
         // The whole-line selection already budgeted these bytes. Reserving
         // an arbitrary minimum here can cut a line that fit the selection.
@@ -705,6 +719,8 @@ fn cap_test_verdict(
         if !output.text.is_empty() {
             output.insert("\n");
         }
+        output.insert(crate::compress::PRESERVED_FAILURES_LABEL);
+        output.insert("\n");
         output.append(preferred);
     }
     if !output.text.is_empty() {

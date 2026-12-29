@@ -1724,8 +1724,9 @@ fn cargo_verdict_fixture_layer_diagnosis() {
 /// A command no compressor recognises gets only the reply byte cap, which
 /// keeps a 6 KiB head and at most twenty tail lines. The compressor-level
 /// failure rescue never runs for it, so for a failed command the cap itself
-/// keeps the failure lines it cuts from the middle, under the same label,
-/// before the final line. A successful command's reply is unchanged.
+/// puts the failure lines that it would cut from the middle first, each with
+/// the lines before it, under the label. A successful command's reply is
+/// unchanged.
 #[test]
 fn reply_cap_keeps_failure_lines_from_the_middle_of_unrecognised_output() {
     let stdout: String = (1..=3000)
@@ -1753,12 +1754,16 @@ fn reply_cap_keeps_failure_lines_from_the_middle_of_unrecognised_output() {
         );
     }
     assert!(
-            foreground.contains(&format!(
-                "{}\nFAILED: step 1500 could not open fixture\nERROR: step 2200 lost its connection\nstep 3000 processed\n",
-                crate::compress::PRESERVED_FAILURES_LABEL
-            )),
-            "{foreground}"
-        );
+        foreground.starts_with(&format!(
+            "{}\nstep 1498 processed\nstep 1499 processed\n\
+             FAILED: step 1500 could not open fixture\n\
+             step 2198 processed\nstep 2199 processed\n\
+             ERROR: step 2200 lost its connection\nstep 0001 processed\n",
+            crate::compress::PRESERVED_FAILURES_LABEL
+        )),
+        "{foreground}"
+    );
+    assert!(foreground.contains("step 3000 processed"), "{foreground}");
     let (succeeded, _completion) =
         cargo_verdict_agent_text("./scripts/run-steps.sh", &stdout, "", 0);
     assert!(
