@@ -214,6 +214,91 @@ process.stdin.on("data", (chunk) => {
     });
   });
 
+  test("a rotated owner keeps root events, edit release and binary replacement local to its pool", async () => {
+    const root = "/fixture/same-root";
+    const pools = new Map<string, FakePool>();
+    const callbacks = new Map<string, AftTransportFactoryOptions["poolOptions"]>();
+    const events = new Map<string, { activate(): void; evict(): void }>();
+    const replaces: string[] = [];
+    const registrations: Array<[string, unknown]> = [];
+    const createPool = async (received: AftTransportFactoryOptions) => {
+      const path = received.binaryPath;
+      if (path === null) throw new Error("fixture expected a standalone path");
+      let activate: ((root: string) => void) | undefined;
+      let evict: ((root: string) => void) | undefined;
+      const pool = Object.assign(new FakePool(), {
+        subscribeBridgeActivations: (listener: (root: string) => void) => {
+          activate = listener;
+          return () => {
+            activate = undefined;
+          };
+        },
+        subscribeBridgeEvictions: (listener: (root: string) => void) => {
+          evict = listener;
+          return () => {
+            evict = undefined;
+          };
+        },
+      });
+      pool.bridge.send = async (command, params) => {
+        if (command === "release_edit_registration") registrations.push([path, params?.lease]);
+        return { runtime: { live_watchers: 1 } };
+      };
+      pool.replaceBinary = async (replacement) => {
+        replaces.push(`${path}->${replacement}`);
+        return replacement;
+      };
+      pools.set(path, pool);
+      callbacks.set(path, received.poolOptions);
+      events.set(path, { activate: () => activate?.(root), evict: () => evict?.(root) });
+      return pool;
+    };
+    const leases: AftTransportPool[] = [];
+    async function acquire(path: string) {
+      const lease: AftTransportPool = await acquireBridge(
+        root,
+        {
+          ...options(),
+          binaryPath: path,
+          poolOptions: { onVersionMismatch: () => lease.replaceBinary(`${path}-compatible`) },
+        },
+        { createPool },
+      );
+      leases.push(lease);
+      return lease;
+    }
+    try {
+      const first = await acquire("old");
+      const stillOld = await acquire("old");
+      const current = await acquire("new");
+      const seen: string[] = [];
+      stillOld.subscribeBridgeActivations?.((root) => seen.push(`old active ${root}`));
+      stillOld.subscribeBridgeEvictions?.((root) => seen.push(`old evicted ${root}`));
+      current.subscribeBridgeActivations?.((root) => seen.push(`new active ${root}`));
+      current.subscribeBridgeEvictions?.((root) => seen.push(`new evicted ${root}`));
+      events.get("old")?.activate();
+      events.get("new")?.evict();
+      expect(seen).toEqual([`old active ${root}`, `new evicted ${root}`]);
+      expect(await sampleBridgeLifecycleCensus({ settleMs: 0 })).toMatchObject({
+        daemonProcesses: 2,
+        watchers: 2,
+      });
+
+      const registration = captureEditRegistration(first, false);
+      await releaseBridge(first);
+      expect(registrations).toEqual([["old", registration?.lease]]);
+      expect(pools.get("old")?.shutdownCalls).toBe(0);
+      await callbacks.get("old")?.onVersionMismatch?.("0.1.0", "0.2.0");
+      await callbacks.get("new")?.onVersionMismatch?.("0.1.0", "0.2.0");
+      expect(replaces).toEqual(["old->old-compatible", "new->new-compatible"]);
+      await releaseBridge(stillOld);
+      expect(pools.get("old")?.shutdownCalls).toBe(1);
+      expect(pools.get("new")?.shutdownCalls).toBe(0);
+    } finally {
+      await Promise.all(leases.map(releaseBridge));
+    }
+  });
+
   test("duplicate release is idempotent and cannot retire a sibling Location", async () => {
     const pool = new FakePool();
     const createPool = async () => pool;

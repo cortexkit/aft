@@ -16,6 +16,9 @@ import { type AftTransportFactoryOptions, createAftTransportPool } from "./trans
 const LIFECYCLE_STATE: unique symbol = Symbol.for(
   "@cortexkit/aft-bridge/location-lifecycle/v1",
 ) as never;
+const STANDALONE_REGISTRY: unique symbol = Symbol.for(
+  "@cortexkit/aft-bridge/standalone-owners",
+) as never;
 const RELEASE_LOCATION: unique symbol = Symbol.for(
   "@cortexkit/aft-bridge/location-release/v1",
 ) as never;
@@ -32,7 +35,7 @@ export interface AcquireBridgeDependencies {
 }
 
 export interface BridgeLifecycleTopology {
-  /** Live standalone daemon processes held by this JavaScript process (zero or one). */
+  /** Live standalone daemon processes held by this JavaScript process. */
   daemonProcesses: number;
   /** Location-scoped routes. A route exists for every acquired Location lease. */
   routes: number;
@@ -56,45 +59,82 @@ export interface BridgeLifecycleCensusOptions {
   abortSignal?: AbortSignal;
 }
 
-interface StandaloneOwner {
+interface LegacyStandaloneOwner {
   readonly pool: AftTransportPool;
+  references: number;
+}
+
+interface StandaloneOwner extends LegacyStandaloneOwner {
+  binaryPath: string;
+  readonly identity: object;
   readonly configByRoot: Map<string, Record<string, unknown>>;
   /**
    * Each live Location's own version-mismatch handler, in acquisition order.
    * The pool is built once with the first Location's options, but that
    * handler closes over the first Location's lease, which throws once that
    * Location is released while others still use the pool. The pool therefore
-   * calls a live Location's handler instead (see `acquireBridge`). Absent on
-   * an owner created by an older copy of this package loaded in the same
-   * process, since the owner lives on `globalThis`.
+   * calls a live Location's handler instead (see `acquireBridge`).
    */
-  readonly versionMismatchHandlers?: Map<LocationBridgeLease, VersionMismatchCallback>;
+  readonly versionMismatchHandlers: Map<LocationBridgeLease, VersionMismatchCallback>;
   readonly referencesByRoot: Map<string, number>;
-  references: number;
 }
 
 interface LifecycleState {
-  standalone: StandaloneOwner | null;
+  // An older module releases its leases only while this still points to the exact
+  // owner it acquired. Leave the slot to that module; it has no binary-path key.
+  standalone: LegacyStandaloneOwner | null;
   readonly subcLeases: Set<LocationBridgeLease>;
   readonly locks: Map<string, Promise<void>>;
 }
 
+interface StandaloneRegistry {
+  readonly version: 1;
+  current: StandaloneOwner | null;
+  readonly draining: Set<StandaloneOwner>;
+}
+
 type LifecycleGlobal = typeof globalThis & {
   [LIFECYCLE_STATE]?: LifecycleState;
+  [STANDALONE_REGISTRY]?: StandaloneRegistry | { version: number };
 };
 
 interface ReleasableLocationPool extends AftTransportPool {
+  readonly standaloneOwner?: object;
   captureEditRegistration(hashline: boolean): EditRegistration | undefined;
   [RELEASE_LOCATION](): Promise<void>;
 }
 
 function lifecycleState(): LifecycleState {
   const host = globalThis as LifecycleGlobal;
-  return (host[LIFECYCLE_STATE] ??= {
+  host[LIFECYCLE_STATE] ??= {
     standalone: null,
     subcLeases: new Set(),
     locks: new Map(),
-  });
+  };
+  return host[LIFECYCLE_STATE];
+}
+
+function newStandaloneRegistry(): StandaloneRegistry {
+  return { version: 1, current: null, draining: new Set() };
+}
+
+let localStandaloneRegistry: StandaloneRegistry | undefined;
+
+function standaloneRegistry(): StandaloneRegistry {
+  const host = globalThis as LifecycleGlobal;
+  host[STANDALONE_REGISTRY] ??= newStandaloneRegistry();
+  const registry = host[STANDALONE_REGISTRY];
+  if (registry.version === 1 && "draining" in registry) return registry;
+  // A module that sees a shape it doesn't understand must use its own owner,
+  // never replace the registry or release another module's owners.
+  localStandaloneRegistry ??= newStandaloneRegistry();
+  return localStandaloneRegistry;
+}
+
+function standaloneOwners(): LegacyStandaloneOwner[] {
+  const { current, draining } = standaloneRegistry();
+  const legacy = lifecycleState().standalone;
+  return [...draining, ...(current ? [current] : []), ...(legacy ? [legacy] : [])];
 }
 
 function modeFor(options: AftTransportFactoryOptions): TransportMode {
@@ -144,7 +184,12 @@ class LocationBridgeLease implements ReleasableLocationPool {
     readonly mode: TransportMode,
     private readonly pool: AftTransportPool,
     private readonly releaseOwner: () => Promise<void>,
+    private readonly owner?: StandaloneOwner,
   ) {}
+
+  get standaloneOwner(): object | undefined {
+    return this.owner?.identity;
+  }
 
   getBridge(projectRoot: string): AftProjectTransport {
     assertLive(this.released);
@@ -235,7 +280,13 @@ class LocationBridgeLease implements ReleasableLocationPool {
 
   replaceBinary(path: string): Promise<string> {
     assertLive(this.released);
-    return this.pool.replaceBinary(path);
+    const replaced = this.pool.replaceBinary(path);
+    const owner = this.owner;
+    if (!owner) return replaced;
+    return replaced.then((binaryPath) => {
+      owner.binaryPath = binaryPath;
+      return binaryPath;
+    });
   }
 
   closeSession(projectRoot: string, session: string): Promise<void> {
@@ -293,10 +344,9 @@ function releaseEditRegistration(
 }
 
 /**
- * Acquire the transport resources for one host Location. Standalone Locations
- * share one process-global owner; subc Locations each own one client while the
- * daemon remains externally supervised. Acquisition and disposal for identical
- * canonical directories pass through the same process-global lock.
+ * Acquire the transport resources for one host Location. A different standalone
+ * path starts a new owner; existing leases keep the pool they acquired. Subc
+ * Locations each own one client while the daemon remains externally supervised.
  */
 export async function acquireBridge(
   locationDirectory: string,
@@ -322,9 +372,15 @@ export async function acquireBridge(
     }
 
     return withLock(OWNER_LOCK, async () => {
-      const state = lifecycleState();
-      let owner = state.standalone;
-      if (!owner) {
+      const { binaryPath } = options;
+      if (binaryPath === null) {
+        throw new Error(
+          "the standalone AFT bridge needs a resolved aft binary, but none was provided",
+        );
+      }
+      const registry = standaloneRegistry();
+      let owner = registry.current;
+      if (owner?.binaryPath !== binaryPath) {
         const configByRoot = new Map<string, Record<string, unknown>>();
         const versionMismatchHandlers = new Map<LocationBridgeLease, VersionMismatchCallback>();
         const configuredLoader = options.poolOptions.projectConfigLoader;
@@ -348,13 +404,16 @@ export async function acquireBridge(
           },
         });
         owner = {
+          binaryPath,
+          identity: {},
           pool,
           configByRoot,
           versionMismatchHandlers,
           referencesByRoot: new Map(),
           references: 0,
         };
-        state.standalone = owner;
+        if (registry.current) registry.draining.add(registry.current);
+        registry.current = owner;
       }
 
       owner.references += 1;
@@ -368,31 +427,36 @@ export async function acquireBridge(
         async () => {
           await withLock(directory, () =>
             withLock(OWNER_LOCK, async () => {
-              const current = lifecycleState().standalone;
-              if (current !== acquiredOwner) return;
-              current.versionMismatchHandlers?.delete(lease);
-              current.references -= 1;
-              const rootReferences = (current.referencesByRoot.get(directory) ?? 1) - 1;
-              if (rootReferences > 0) current.referencesByRoot.set(directory, rootReferences);
+              acquiredOwner.versionMismatchHandlers.delete(lease);
+              acquiredOwner.references -= 1;
+              const rootReferences = (acquiredOwner.referencesByRoot.get(directory) ?? 1) - 1;
+              if (rootReferences > 0) acquiredOwner.referencesByRoot.set(directory, rootReferences);
               else {
-                current.referencesByRoot.delete(directory);
-                current.configByRoot.delete(directory);
+                acquiredOwner.referencesByRoot.delete(directory);
+                acquiredOwner.configByRoot.delete(directory);
               }
-              if (current.references > 0) {
-                releaseEditRegistration(current.pool, directory, lease.editRegistration);
+              if (acquiredOwner.references > 0) {
+                releaseEditRegistration(acquiredOwner.pool, directory, lease.editRegistration);
                 return;
               }
-              lifecycleState().standalone = null;
-              await current.pool.shutdown();
+              if (registry.current === acquiredOwner) registry.current = null;
+              registry.draining.delete(acquiredOwner);
+              await acquiredOwner.pool.shutdown();
             }),
           );
         },
+        owner,
       );
       const onVersionMismatch = options.poolOptions.onVersionMismatch;
-      if (onVersionMismatch) owner.versionMismatchHandlers?.set(lease, onVersionMismatch);
+      if (onVersionMismatch) owner.versionMismatchHandlers.set(lease, onVersionMismatch);
       return lease;
     });
   });
+}
+
+/** Identity shared by the standalone Locations that use one owner, not by folder. */
+export function getStandaloneBridgeOwner(pool: AftTransportPool): object | undefined {
+  return (pool as Partial<ReleasableLocationPool>).standaloneOwner;
 }
 
 /**
@@ -447,15 +511,25 @@ export async function sampleBridgeLifecycleCensus(
   const settleMs = options.settleMs ?? 2_000;
   if (settleMs > 0) await new Promise((resolve) => setTimeout(resolve, settleMs));
 
-  const state = lifecycleState();
-  const bridges = new Set<AftProjectTransport>(state.standalone?.pool.activeBridges() ?? []);
-  for (const lease of state.subcLeases) {
-    for (const bridge of lease.healthBridges()) bridges.add(bridge);
+  const bridges = new Map<AftProjectTransport, boolean>();
+  for (const owner of standaloneOwners()) {
+    for (const bridge of owner.pool.activeBridges()) bridges.set(bridge, true);
+  }
+  for (const lease of lifecycleState().subcLeases) {
+    for (const bridge of lease.healthBridges()) bridges.set(bridge, false);
   }
   const responses = await Promise.allSettled(
-    [...bridges].map((bridge) =>
-      bridge.send("status", {}, { abortSignal: options.abortSignal, keepBridgeOnTimeout: true }),
-    ),
+    [...bridges].map(async ([bridge, standalone]) => ({
+      standalone,
+      status: await bridge.send(
+        "status",
+        {},
+        {
+          abortSignal: options.abortSignal,
+          keepBridgeOnTimeout: true,
+        },
+      ),
+    })),
   );
   const status = responses.flatMap((result) =>
     result.status === "fulfilled" ? [result.value] : [],
@@ -463,19 +537,18 @@ export async function sampleBridgeLifecycleCensus(
   if (bridges.size > 0 && status.length === 0) {
     throw new Error("AFT lifecycle census could not read any live daemon health surface");
   }
+  const standalone = status.filter((entry) => entry.standalone).map((entry) => entry.status);
+  const subc = status.filter((entry) => !entry.standalone).map((entry) => entry.status);
+  // Standalone bridges have separate processes, while multiple subc clients
+  // sample the same externally supervised daemon.
+  const count = (read: (value: Record<string, unknown>) => unknown) =>
+    standalone.reduce((sum, value) => sum + numericField(read(value)), maxField(subc, read));
 
   return {
-    watchers: maxField(
-      status,
-      (value) => (value.runtime as Record<string, unknown>)?.live_watchers,
-    ),
-    listenPorts: maxField(
-      status,
-      (value) => (value.runtime as Record<string, unknown>)?.listen_ports,
-    ),
-    routes: maxField(status, (value) => (value.runtime as Record<string, unknown>)?.open_routes),
-    lspChildren: maxField(
-      status,
+    watchers: count((value) => (value.runtime as Record<string, unknown>)?.live_watchers),
+    listenPorts: count((value) => (value.runtime as Record<string, unknown>)?.listen_ports),
+    routes: count((value) => (value.runtime as Record<string, unknown>)?.open_routes),
+    lspChildren: count(
       (value) => (value.lsp as Record<string, unknown>)?.children_total ?? value.lsp_servers,
     ),
     daemonProcesses: getBridgeLifecycleTopology().daemonProcesses,
@@ -484,12 +557,10 @@ export async function sampleBridgeLifecycleCensus(
 
 /** Process-local topology used by lifecycle probes; it never starts a daemon. */
 export function getBridgeLifecycleTopology(): BridgeLifecycleTopology {
-  const state = lifecycleState();
-  const standaloneLocations = state.standalone?.references ?? 0;
-  const subcLocations = state.subcLeases.size;
-  const daemonProcesses = state.standalone
-    ? Math.min(1, state.standalone.pool.activeBridges().length)
-    : 0;
+  const owners = standaloneOwners();
+  const standaloneLocations = owners.reduce((sum, owner) => sum + owner.references, 0);
+  const subcLocations = lifecycleState().subcLeases.size;
+  const daemonProcesses = owners.reduce((sum, owner) => sum + owner.pool.activeBridges().length, 0);
   return {
     daemonProcesses,
     routes: standaloneLocations + subcLocations,

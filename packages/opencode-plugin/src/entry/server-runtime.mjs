@@ -1,4 +1,4 @@
-import { acquireBridge, captureEditRegistration, releaseBridge } from "@cortexkit/aft-bridge";
+import { acquireBridge, captureEditRegistration, getStandaloneBridgeOwner, releaseBridge } from "@cortexkit/aft-bridge";
 import { Cause, Effect } from "effect";
 
 import {
@@ -46,9 +46,9 @@ const defaults = {
   registerWorkflowHints: registerV2WorkflowHints,
   // `getConfig` returns the Location's current config, which a live reload
   // replaces; the wake consumer reads it when a completion arrives.
-  toolConsumers: (context, config, getConfig = () => config, getBridge) => ({
+  toolConsumers: (context, config, getConfig = () => config, getBridge, getStandaloneOwner) => ({
     ...hoistedV2ToolConsumers(context),
-    ...createV2RuntimeConsumer(context, getConfig, getBridge),
+    ...createV2RuntimeConsumer(context, getConfig, getBridge, { getStandaloneOwner }),
   }),
   acquireBridge,
   releaseBridge,
@@ -87,11 +87,14 @@ async function bootLocation(context, location, dependencies) {
     dependencies,
   );
   let liveConfig = config;
+  // The callbacks run only after the Location acquires its lease.
+  let pool;
   const consumers = dependencies.toolConsumers(
     context,
     config,
     () => liveConfig,
     (root = directory) => pool.getBridge(root),
+    () => getStandaloneBridgeOwner(pool),
   );
   // Only a rejected configuration keeps AFT out of a project; there is no
   // config switch that turns it off.
@@ -99,8 +102,6 @@ async function bootLocation(context, location, dependencies) {
   const subcWakes = config.subc?.connection_file?.trim()
     ? consumers.subcWakes?.(() => pool, directory)
     : undefined;
-  // getPool is only called on a version mismatch, after the pool exists.
-  let pool;
   let liveConfigReload;
   try {
   pool = await dependencies.acquireBridge(directory, {
