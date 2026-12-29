@@ -408,6 +408,10 @@ assert input() == 'armed'
 folder = os.open('.', os.O_RDONLY)
 fds = [0, 1, 2, folder]
 
+def sudo(args=[b'deploy']):
+    # At the level Open, the caller says whether sudo needs a password.
+    return dict(request('sudo', args), open_sudo='needed')
+
 def bad(body, count=4):
     with connect(sys.argv[1]) as conn, conn.makefile('rb') as reader:
         # A separate socket lets the caller check that every received copy of
@@ -424,14 +428,15 @@ def bad(body, count=4):
                 assert count != 4
             assert peer.recv(1) == b''
 
-bad(dict(request('sudo'), version=2))
-bad(dict(request('sudo'), unexpected=True))
-extra = request('sudo')
+bad(dict(sudo(), version=2))
+bad(dict(sudo(), unexpected=True))
+extra = sudo()
 extra['environment'][0]['unexpected'] = True
 bad(extra)
-bad(request('sudo'), 3)
-bad(request('sudo'), 5)
-bad(request('sudo'), 40)
+bad(sudo(), 3)
+bad(sudo(), 5)
+bad(sudo(), 40)
+bad(request('sudo'))
 bad(request('vercel'))
 
 with connect(sys.argv[1]) as conn, conn.makefile('rb') as reader:
@@ -443,13 +448,13 @@ with connect(sys.argv[1]) as conn, conn.makefile('rb') as reader:
 with connect(sys.argv[1]) as half, half.makefile('rb') as half_reader:
     half.sendmsg([b'\0'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', fds))])
     with connect(sys.argv[1]) as conn, conn.makefile('rb') as reader:
-        send(conn, request('sudo', [b'\xff']), fds)
+        send(conn, sudo([b'\xff']), fds)
         assert reply(reader)['type'] == 'received'
         assert reply(reader)['reason']['line'] == "`sudo` didn't start: its arguments hold characters that can't be shown to the person."
 
     for length in [1995, 1996]:
         with connect(sys.argv[1]) as conn, conn.makefile('rb') as reader:
-            send(conn, request('sudo', [b'x' * length]), fds)
+            send(conn, sudo([b'x' * length]), fds)
             assert reply(reader)['type'] == 'received'
             if length == 1995:
                 conn.sendall(b'!')
