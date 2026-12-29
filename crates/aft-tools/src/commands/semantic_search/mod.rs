@@ -1076,7 +1076,7 @@ fn split_semantic_results(
         Err(()) => return SplitSemantic::from_gap(semantic_artifacts_busy_gap()),
     };
     if !loaded {
-        return SplitSemantic::from_gap(semantic_not_loaded_gap(ctx));
+        return SplitSemantic::from_gap(semantic_not_loaded_gap());
     }
     let query_vector = match embed_query(prose, ctx) {
         Ok(vector) => vector,
@@ -1148,7 +1148,7 @@ fn split_semantic_from_data(
         return SplitSemantic::not_ready(ctx, status);
     }
     let Some(meaning) = meaning else {
-        return SplitSemantic::from_gap(semantic_not_loaded_gap(ctx));
+        return SplitSemantic::from_gap(semantic_not_loaded_gap());
     };
     let query_vector = match embed_query_for_data(prose, ctx, &meaning) {
         Ok(vector) => vector,
@@ -5806,7 +5806,7 @@ fn handle_semantic_or_hybrid_search(
         SemanticIndexStatus::Disabled
         | SemanticIndexStatus::Off(_)
         | SemanticIndexStatus::Failed(_) => {
-            let gap = semantic_status_gap(ctx, &status)
+            let gap = semantic_status_gap(&status)
                 .expect("a disabled, off or failed semantic index always has a gap");
             return semantic_unavailable_or_fallback_response(
                 req,
@@ -5919,7 +5919,7 @@ fn handle_semantic_or_hybrid_search(
     };
     let data_meaning = data_meaning.flatten();
     if !semantic_loaded {
-        let gap = semantic_not_loaded_gap(ctx);
+        let gap = semantic_not_loaded_gap();
         return semantic_unavailable_or_fallback_response(
             req,
             ctx,
