@@ -3467,17 +3467,17 @@ impl BackupStore {
         if check_backup_meta_format(&marker, None).is_err() {
             return;
         }
-        let json = serde_json::json!({
+        if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::json!({
             "schema_version": ORDINARY_SCHEMA_VERSION,
             "session_id": session,
             "last_accessed": last_accessed,
-        });
-        if let Ok(s) = serde_json::to_string_pretty(&json) {
-            let _ = crate::durability::atomic_write(
-                &marker,
-                s.as_bytes(),
-                crate::durability::AtomicWriteDurability::None,
-            );
+        })) {
+            use crate::durability::{atomic_write, AtomicWriteDurability};
+            use crate::write_ledger::{credit_file_write, Domain};
+
+            let _ = credit_file_write(Domain::Backups, &marker, bytes.len(), || {
+                atomic_write(&marker, &bytes, AtomicWriteDurability::None)
+            });
         }
     }
 

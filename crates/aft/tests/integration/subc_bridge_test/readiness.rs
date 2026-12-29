@@ -67,6 +67,147 @@ async fn open_fake_daemon_with_user_view(
 }
 
 #[test]
+fn subc_local_history_transfer_replays_detached_omission_after_reenable() {
+    super::run_subc_bridge_production_test(
+        "subc_local_history_transfer_replays_detached_omission_after_reenable",
+        Duration::from_secs(60),
+        drive_local_history_transfer,
+        |_, _, _| {},
+    );
+}
+
+async fn drive_local_history_transfer(input: FakeDaemonInput) {
+    use super::{
+        expect_error_frame, expect_route_bind_ack, send_management_request,
+        send_management_route_bind,
+    };
+    use subc_protocol::Principal;
+
+    let storage = input.user_config_path.parent().unwrap().to_path_buf();
+    let mut effective = json!({
+        "backup": {"enabled": false},
+        "indexes": {"trigram": false, "semantic": false, "callgraph": false},
+        "inspect": {"enabled": false},
+    });
+    let FakeDaemonSession {
+        mut stream,
+        root1,
+        executor,
+        app,
+        ..
+    } = open_fake_daemon_with_user_view(input, effective.clone()).await;
+    let source = storage
+        .join("opencode/backups")
+        .join(aft::backup::hash_session("old-chat"));
+    let target = storage
+        .join("runner/backups")
+        .join(aft::backup::hash_session("new-chat"));
+    for (name, dir) in [("source", &source), ("target", &target)] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("sentinel"), name).unwrap();
+    }
+    send_management_route_bind(
+        &mut stream,
+        2,
+        20,
+        &root1,
+        Some(Principal::Reserved {
+            module_id: "prefrontal".into(),
+        }),
+    )
+    .await;
+    expect_route_bind_ack(&mut stream, 20).await;
+    assert_eq!(
+        executor.actor_count(),
+        0,
+        "management call must stay detached"
+    );
+    let copy = json!({"op":"agent_data.copy_session","params":{
+        "request_key":"detached-local-history",
+        "from":{"harness":"opencode", "session":"old-chat"},
+        "to":{"harness":"runner", "session":"new-chat"},
+        "folder":root1,
+    }});
+    let mut expected = json!({"done":{
+        "undo_files":0, "undo_entries":0, "checkpoints":0,
+        "dropped":{}, "already_done":false, "omitted":"history_off",
+    }});
+    send_management_request(&mut stream, 2, 21, copy.clone()).await;
+    assert_eq!(
+        local_history_transfer_response(&mut stream, 21).await,
+        expected
+    );
+
+    effective["backup"]["enabled"] = json!(true);
+    send_frame(
+        &mut stream,
+        Frame::build(
+            FrameType::Push,
+            control_flags(),
+            0,
+            0,
+            0,
+            serde_json::to_vec(
+                &json!({"op":"config.changed", "generation":2, "fields":["/backup/enabled"]}),
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .await;
+    let active = ConfigView::new(
+        2,
+        effective,
+        Default::default(),
+        vec![],
+        ConfigStatus::Active,
+    );
+    reply_to_settings(
+        &mut stream,
+        "config.get",
+        json!(ConfigGetReply::new(Some(active), None)),
+    )
+    .await;
+
+    use aft::harness::Harness;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while app
+            .admit_history_transfer(&storage, &Harness::Opencode, Some(&Harness::Runner))
+            .require_generation()
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("detached enable committed and published");
+    send_management_request(&mut stream, 2, 22, copy.clone()).await;
+    expected["done"]["already_done"] = json!(true);
+    assert_eq!(
+        local_history_transfer_response(&mut stream, 22).await,
+        expected
+    );
+
+    let mut conflict = copy;
+    conflict["params"]["to"]["session"] = json!("other-chat");
+    send_management_request(&mut stream, 2, 23, conflict).await;
+    expect_error_frame(&mut stream, 2, 23, "request_key_conflict").await;
+    for (name, dir) in [("source", &source), ("target", &target)] {
+        assert_eq!(std::fs::read_to_string(dir.join("sentinel")).unwrap(), name);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+    assert_eq!(executor.actor_count(), 0);
+    send_connection_goodbye(&mut stream).await;
+}
+
+async fn local_history_transfer_response(stream: &mut TcpStream, corr: u64) -> Value {
+    let frame = super::read_frame_timeout(stream, "copy session reply").await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    assert_eq!((frame.header.channel, frame.header.corr), (2, corr));
+    serde_json::from_slice(&frame.body).unwrap()
+}
+
+#[test]
 fn subc_standing_managed_user_view_builds_and_retires_without_a_bind() {
     super::run_subc_bridge_production_test(
         "subc_standing_managed_user_view_builds_and_retires_without_a_bind",
