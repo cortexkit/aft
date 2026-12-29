@@ -23,17 +23,12 @@ pub(super) fn present(body: &[u8]) -> bool {
 }
 
 pub(super) fn strip_unless(result: &mut Value, form: Option<Harness>) {
-    let Some(meta) = result.get_mut("_meta").and_then(Value::as_object_mut) else {
-        return;
-    };
-    if meta.get(KEY).and_then(format) != form || form.is_none() {
-        meta.remove(KEY);
-    }
-    if meta.is_empty() {
-        result
-            .as_object_mut()
-            .expect("metadata belongs to an object")
-            .remove("_meta");
+    if form.is_none()
+        || result["_meta"]
+            .get(KEY)
+            .is_some_and(|value| format(value) != form)
+    {
+        aft_base::protocol::remove_harness_display(result);
     }
 }
 

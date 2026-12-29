@@ -15,7 +15,7 @@ mod tests;
 
 use serde_json::{json, Map, Value};
 
-pub const KEY: &str = "cortexkit/harness-display";
+pub use aft_base::protocol::HARNESS_DISPLAY_META_KEY as KEY;
 pub const CAPABILITY: &str = "harness-display/v1";
 const MAX_BYTES: usize = 256 * 1024;
 

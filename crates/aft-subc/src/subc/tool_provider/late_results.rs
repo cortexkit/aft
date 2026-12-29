@@ -73,6 +73,7 @@ pub(in crate::subc) fn project_free_custody(
     custodian: String,
     model_only: bool,
     held_updates: bool,
+    harness_display: Option<aft_tools::harness_display::Harness>,
 ) {
     let request = frame.clone();
     let writer = writer.clone();
@@ -106,6 +107,7 @@ pub(in crate::subc) fn project_free_custody(
         let result = result.and_then(|body| {
             let mut policy = subc::wire::ToolResponsePolicy::for_retention();
             policy.model_only = model_only;
+            policy.harness_display = harness_display;
             policy.project_custody_body(body).map_err(|_| {
                 ErrorBody::new("internal_error", "retained tool reply could not be decoded")
             })

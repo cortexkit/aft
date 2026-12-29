@@ -913,6 +913,14 @@ pub(super) async fn handle_control_request(
                         held_updates: cortexkit_role_tool_provider::consumer_reads_held_update_v1(
                             consumer_capabilities.as_deref(),
                         ),
+                        harness_display: (bind_trust == BindTrust::FirstParty)
+                            .then(|| {
+                                aft_tools::harness_display::Harness::from_bind(
+                                    &identity.harness,
+                                    consumer_capabilities.as_deref(),
+                                )
+                            })
+                            .flatten(),
                     }
                 } else if metadata_route::is_occipital(principal.as_ref()) {
                     ManagementAdmission::Occipital
