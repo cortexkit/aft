@@ -353,7 +353,7 @@ fn mxc_policy_cwd_ancestors_deny_their_other_children_instead_of_themselves() {
         &[checkout.join(".mcp.json"), store.join("command.ps1")],
         &[store.clone(), unrelated.clone()],
     );
-    open_denied_cwd_ancestors(&mut policy, &checkout.join("sub"), &[]).unwrap();
+    open_denied_ancestors(&mut policy, &checkout.join("sub"), &[]).unwrap();
     let denied: BTreeSet<PathBuf> = serde_json::from_value(policy["deniedPaths"].clone()).unwrap();
     // Everything beside the path down to the checkout stays denied, including
     // the task directory whose own grant sits beneath its deny, as before.
@@ -405,7 +405,7 @@ fn mxc_policy_nested_linked_worktree_keeps_its_shared_git_exceptions() {
     profile.data_policy.read_allow.push(config.clone());
     profile.write_deny.push(config.clone());
     let mut policy = compile(&profile, Egress::Allow).unwrap().unwrap();
-    open_denied_cwd_ancestors(
+    open_denied_ancestors(
         &mut policy["filesystem"],
         &checkout,
         &profile.writable_roots,
@@ -429,6 +429,35 @@ fn mxc_policy_nested_linked_worktree_keeps_its_shared_git_exceptions() {
     );
 }
 
+/// Git looks at every folder on the way to its shared store, and a denied one
+/// ends it. The main checkout lies elsewhere than the worker's own.
+#[test]
+fn mxc_policy_opens_the_way_to_the_shared_git_store_of_another_folder() {
+    let fixture = tempfile::tempdir().unwrap();
+    let main = fixture.path().join("Projekt Äpfel & Öl");
+    let common = main.join(".git");
+    let own = common.join("worktrees/task");
+    let checkout = fixture.path().join("agents/task");
+    let writable = [checkout.clone(), common.join("objects"), own.clone()];
+    for dir in writable.iter().chain([&main.join("src")]) {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let source = main.join("source.txt");
+    let index = common.join("index");
+    let head = common.join("HEAD");
+    for file in [&source, &index, &head] {
+        std::fs::write(file, "fixture").unwrap();
+    }
+    let mut policy = filesystem(
+        &writable,
+        std::slice::from_ref(&head),
+        std::slice::from_ref(&main),
+    );
+    open_denied_ancestors(&mut policy, &checkout, &writable).unwrap();
+    let denied: BTreeSet<PathBuf> = serde_json::from_value(policy["deniedPaths"].clone()).unwrap();
+    assert_eq!(denied, BTreeSet::from([main.join("src"), source, index]));
+}
+
 #[test]
 fn mxc_policy_cwd_ancestors_stay_denied_when_the_rewrite_would_expose_them() {
     let (_root, store, checkout) = denied_store_fixture();
@@ -443,7 +472,7 @@ fn mxc_policy_cwd_ancestors_stay_denied_when_the_rewrite_would_expose_them() {
     ] {
         let original = filesystem(&rw, &[], &[store.clone()]);
         let mut policy = original.clone();
-        open_denied_cwd_ancestors(&mut policy, &cwd, &[]).unwrap();
+        open_denied_ancestors(&mut policy, &cwd, &[]).unwrap();
         assert_eq!(policy, original, "{}", cwd.display());
     }
 }
