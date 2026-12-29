@@ -122,6 +122,17 @@ impl Fixture {
 const PYTHON: &str = "python3 -c \"open('SETTINGS/aft.jsonc', 'w').write('python')\"";
 
 #[test]
+fn settings_watch_reports_creation_of_module_files() {
+    let f = Fixture::new();
+    for name in ["aft.module.jsonc", "magic-context.module.jsonc"] {
+        let path = f.settings.join(name);
+        assert!(!path.exists());
+        let command = format!("printf '{{}}' > '{}'", path.display());
+        assert_eq!(f.notes_of(&command, json!({})), [name]);
+    }
+}
+
+#[test]
 fn settings_watch_reports_protection_in_shell_results_but_not_raw_output() {
     let f = Fixture::new();
     f.notes.1.store(true, Ordering::Release);

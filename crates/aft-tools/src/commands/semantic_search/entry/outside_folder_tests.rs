@@ -111,6 +111,37 @@ fn allow_decides_the_files_of_another_checkout_by_name() {
     assert!(live.policies < FILES, "{live:?}");
 }
 
+#[test]
+fn grep_repairs_the_same_pattern_as_search_over_an_external_folder() {
+    let mut f = fixture(|_| {});
+    f.req.params["pattern"] = serde_json::json!("outside_witness_7(");
+    let (search, _) = f.search(OutsideProject::Allow, Vec::new());
+    assert_eq!(search.data["result_count"], 1, "{search:?}");
+    assert!(search.data["results"][0]["file"]
+        .as_str()
+        .unwrap()
+        .ends_with("file_7.rs"));
+
+    let mut req = f.req;
+    req.command = "grep".into();
+    req.params["path"] = serde_json::json!([
+        f.external.join("src/file_7.rs"),
+        f.external.join("src/file_8.rs"),
+    ]);
+    let grep = crate::tools_test_support::with_generous_scan_budgets(|| {
+        crate::commands::grep::handle_grep(&req, &f.ctx)
+    });
+    assert!(grep.success, "{grep:?}");
+    assert_eq!(grep.data["total_matches"], 1, "{grep:?}");
+    for data in [&grep.data, &search.data] {
+        assert_eq!(data["pattern_used"], r"outside_witness_7\(");
+        assert!(data["text"]
+            .as_str()
+            .unwrap()
+            .contains("Read `(` as a plain character"));
+    }
+}
+
 /// A session of OpenCode or Pi, whose host asks about outside folders itself.
 #[test]
 fn a_plugin_session_searches_another_checkout_under_allow_or_after_approval() {

@@ -348,6 +348,8 @@ A build-server job's time limit can't be changed. It counts from the job's start
 - **What AFT changes.** Before launch, AFT removes the daemon's credentials. When the GitHub shim is enabled it puts its `gh` shim first on `PATH`, and when git co-author attribution is enabled it points Git at its managed hooks.
 - **Remote `runon` jobs.** The command text, including any `NAME=value` prefix, is sent unchanged. Forwarded variables are filtered by name, case-insensitively: names containing `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PRIVATE_KEY`, `API_KEY` or `CREDENTIAL`; names starting with `AWS_`, `GH_`, `AFT_`, `CORTEXKIT_`, `CORTEX_`, `CK_` or `SUBC_`; and `SSH_AUTH_SOCK`, `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` are never sent.
 
+AFT sets `CORTEXKIT_MANAGED_CHAT=1` on local commands from CortexKit-managed chats, including agents, workers, code mode, and flows. It lets a nested OpenCode or Pi session keep the person's CortexKit plugin from answering permission questions meant for the managed chat. AFT controls the value, not the call's `env` or the project settings. Standalone and unscoped calls do not inherit it, and AFT does not add it to build-server jobs. This is a safeguard against accidental plugin activation, not a security boundary.
+
 **Timeout model:** `timeout` is a hard-kill cap, never a polling parameter, and starts after
 process spawn (setup time does not count). Expiry sends SIGTERM to the Unix process group, then
 SIGKILL after up to 2 seconds (on Windows AFT ends the command's Job Object, or uses

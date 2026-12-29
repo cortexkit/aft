@@ -1,0 +1,49 @@
+{
+  "tool": "zoom",
+  "name": "one-windows-target",
+  "args": {
+    "batch": [
+      {
+        "target": "src\\mod.rs",
+        "symbols": [
+          "hello",
+          "world"
+        ]
+      }
+    ],
+    "contextLines": 5,
+    "callgraph": true
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "content_files": [],
+    "complete": true,
+    "symbols": [
+      {
+        "name": "hello",
+        "success": true,
+        "content": "fn hello() {}"
+      }
+    ]
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "details": {
+      "id": "fixture",
+      "success": true,
+      "text": "Fixture reply",
+      "content_files": [],
+      "complete": true,
+      "symbols": [
+        {
+          "name": "hello",
+          "success": true,
+          "content": "fn hello() {}"
+        }
+      ]
+    }
+  }
+}

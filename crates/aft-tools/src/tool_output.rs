@@ -241,8 +241,13 @@ fn cap_read(response: &Response, text: &mut String) -> Option<()> {
     let content = data.get("content")?.as_str()?;
     let start = text.find(content)?;
     let after_content = start + content.len();
-    let paging = crate::subc_format::format_read_footer(false, data);
-    let has_paging = !paging.is_empty() && text[after_content..].starts_with(&paging);
+    // Only the reply knows if the agent gave a range: take the footer that it has.
+    let (ranged, paging) = [false, true]
+        .map(|ranged| (ranged, crate::subc_format::format_read_footer(ranged, data)))
+        .into_iter()
+        .find(|(_, paging)| !paging.is_empty() && text[after_content..].starts_with(paging))
+        .unwrap_or_default();
+    let has_paging = !paging.is_empty();
     let after_paging = after_content + if has_paging { paging.len() } else { 0 };
     if data["read_output_frozen"] == true || data.get("hashline_tag").is_some() {
         // Hashline publishes exactly the rendered rows, and has already
@@ -339,11 +344,12 @@ fn cap_read(response: &Response, text: &mut String) -> Option<()> {
             1,
         );
     }
-    if add_footer {
+    // The second fit can drop a long notice and keep all rows again.
+    if add_footer && end < body.len() {
         tail.push_str(&read_cut_footer(data, kept)?);
     } else if has_paging {
         tail.push_str(&crate::subc_format::format_read_footer(
-            false,
+            ranged,
             &visible_data,
         ));
     }
@@ -1168,6 +1174,79 @@ mod tests {
         );
         assert!(!text.contains("[output cut"));
         assert!(ctx.output_files().files_are_empty());
+    }
+
+    #[test]
+    fn tool_output_cap_read_names_the_end_of_the_file_only_when_it_is_shown() {
+        // The range of 300 lines is below the size at which a whole read names its end.
+        for (ranged, lines) in [(false, 900), (true, 900), (true, 300)] {
+            let temp = tempfile::tempdir().unwrap();
+            let ctx = context(temp.path(), &temp.path().join("store"));
+            let path = temp.path().join("complete.txt");
+            let source: String = (1..=lines)
+                .map(|line| format!("line-{line}-{}\n", "x".repeat(30)))
+                .collect();
+            std::fs::write(&path, source).unwrap();
+            let mut params = json!({"file":path});
+            if ranged {
+                params["start_line"] = 1.into();
+                params["end_line"] = lines.into();
+            }
+            let request = crate::protocol::RawRequest {
+                id: "read-end".into(),
+                command: "read".into(),
+                lsp_hints: None,
+                session_id: Some("owner".into()),
+                params,
+            };
+            let response = crate::commands::read::handle_read(&request, &ctx);
+            assert_eq!(response.data["truncated"], false, "{response:?}");
+            let native = crate::subc_format::format_response("read", &response, ranged);
+            let end = format!("\n(End of file - total {lines} lines)");
+            assert!(native.ends_with(&end), "{native}");
+
+            let mut short = format!("{native}\nstatus bar");
+            cap(&ctx, "owner", "read", &response, &mut short);
+            assert!(short.ends_with(&format!("{end}\nstatus bar")), "{short}");
+
+            let reminder = format!("{}\n", "long completion reminder ".repeat(8));
+            let count = (TEXT_LIMIT - native.len() / 2) / reminder.len();
+            let notices = format!("\n{}status bar", reminder.repeat(count));
+            let mut cut = format!("{native}{notices}");
+            assert!(cut.len() > TEXT_LIMIT);
+            cap(&ctx, "owner", "read", &response, &mut cut);
+            assert!(cut.len() <= TEXT_LIMIT && cut.ends_with(&notices));
+            assert!(!cut.contains(&format!("line-{lines}-")), "{cut}");
+            assert!(!cut.contains("End of file"), "rows were cut: {cut}");
+            assert!(cut.contains("\n(Showing lines 1-"), "{cut}");
+        }
+    }
+
+    #[test]
+    fn tool_output_cap_read_keeps_the_end_note_when_only_a_notice_is_cut() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = context(temp.path(), &temp.path().join("store"));
+        let path = temp.path().join("two.txt");
+        std::fs::write(&path, "a\nb\n").unwrap();
+        let request = crate::protocol::RawRequest {
+            id: "read-end".into(),
+            command: "read".into(),
+            lsp_hints: None,
+            session_id: Some("owner".into()),
+            params: json!({"file":path, "start_line":1, "end_line":2}),
+        };
+        let response = crate::commands::read::handle_read(&request, &ctx);
+        let native = crate::subc_format::format_response("read", &response, true);
+        let end = "\n(End of file - total 2 lines)";
+        assert!(native.ends_with(end), "{native}");
+
+        // One byte too many: the first fit drops the last row, the second the notice.
+        let notice = "n".repeat(TEXT_LIMIT + 1 - native.len() - "\n\nstatus".len());
+        let mut text = format!("{native}\n{notice}\nstatus");
+        assert_eq!(text.len(), TEXT_LIMIT + 1);
+        cap(&ctx, "owner", "read", &response, &mut text);
+        assert!(text.starts_with(&native), "{text}");
+        assert!(text.ends_with("status") && text.len() < 200, "{text}");
     }
 
     #[test]

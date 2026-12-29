@@ -2556,8 +2556,8 @@ fn walk_resolver_config_files(project_root: &Path) -> BTreeSet<PathBuf> {
     #[cfg(any(test, feature = "test-support"))]
     let _profile = super::walk_profile::Walk::start("resolver_config_walk");
     // Prevent a disappearing child mount from making ReadDir::drop abort on ENXIO.
-    let mut builder = ignore::WalkBuilder::new(project_root);
-    builder.same_file_system(true).hidden(true);
+    let mut builder = crate::project_walk::GuardedWalkBuilder::new(project_root);
+    builder.as_mut().same_file_system(true).hidden(true);
     // Resolver configs inside a nested linked worktree of this repository
     // belong to that checkout's own scope, not this one.
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(project_root);

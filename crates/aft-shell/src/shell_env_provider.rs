@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::agent_child_env::gradle_home::{task_gradle_home, GRADLE_USER_HOME};
+use crate::agent_child_env::managed_chat;
 use crate::config::{ShellEnvProvider, ShellEnvProviderKind};
 use crate::sandbox_spawn::SpawnPlan;
 
@@ -298,6 +299,10 @@ pub(crate) fn apply_mxc(
 fn apply_export(export: Export, plan: &mut SpawnPlan, environment: &mut HashMap<String, String>) {
     let mut removed = Vec::new();
     for (name, value) in export {
+        // A provider can neither supply nor remove the route's launch mark.
+        if managed_chat::is_name(&name) {
+            continue;
+        }
         #[cfg(windows)]
         let name = if name.eq_ignore_ascii_case("PATH") {
             "PATH".to_owned()
@@ -318,6 +323,24 @@ fn apply_export(export: Export, plan: &mut SpawnPlan, environment: &mut HashMap<
     }
     encode_removals(environment, removed);
     crate::sandbox_spawn::allow_provider_path(plan, environment.get("PATH").map(String::as_str));
+}
+
+#[cfg(test)]
+#[test]
+fn managed_chat_ignores_environment_provider_values_and_removals() {
+    let name = managed_chat::ENV.to_owned();
+    let mut env = HashMap::new();
+    let mut plan = SpawnPlan::Unsandboxed;
+    apply_export(
+        BTreeMap::from([(name.clone(), Some("fake".into()))]),
+        &mut plan,
+        &mut env,
+    );
+    assert!(!env.contains_key(&name));
+    env.insert(name.clone(), "1".into());
+    apply_export(BTreeMap::from([(name.clone(), None)]), &mut plan, &mut env);
+    assert_eq!(env[&name], "1");
+    assert!(!env.contains_key(REMOVALS_ENV));
 }
 
 fn base_environment(
@@ -777,6 +800,8 @@ mod tests {
             profile,
             launcher_path: project.join("missing-launcher.exe"),
             task_launcher: None,
+            #[cfg(windows)]
+            project_root: project.into(),
             #[cfg(unix)]
             test_trust_anchor: None,
         }

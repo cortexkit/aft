@@ -72,6 +72,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'merge_group' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') }}
 
 env:
+  # A fetch that stands still for a minute fails, and the checkout tries it again.
+  # GitHub's servers have let one hang until the job's time limit.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
   CARGO_INCREMENTAL: "0"
   # Artifact names are shared across the caller's run, not scoped to each call.
   AFT_CI_ARTIFACT_PREFIX: ${{ inputs.soak_lane && format('{0}-', inputs.soak_lane) || '' }}

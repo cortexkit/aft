@@ -4,6 +4,7 @@ use crate::bash_background::{BashHintNames, TaskIdentityAuth};
 
 mod admission;
 pub use admission::submit_deferred_bash;
+mod harness_display;
 
 #[cfg(all(test, unix))]
 #[path = "bash_keepalive_tests.rs"]
@@ -33,6 +34,8 @@ use self::held_wait::{
     DeferredWaitObservation,
 };
 use self::wait_limit::{unread_wait_limit_message, BlockingCapHandoff};
+#[cfg(all(test, unix))]
+mod managed_chat_tests;
 #[cfg(all(test, unix))]
 mod step_order_tests;
 
@@ -2216,8 +2219,16 @@ fn submit_admitted_bash(
     let spawn_timing_for_test = timing_for_test.clone();
     let run_scope = cancel.run_scope.clone();
     let scope_stamp = cancel.scope.clone();
+    let managed_chat = super::route_bind::is_managed_chat_scope(scope_stamp.as_ref());
     let speech_seed = cancel.speech_seed.clone();
     let secret_identity = super::secret_consent::current_identity();
+    let display_tx = harness_display::forward(
+        secret_identity.as_ref(),
+        &spawn_ctx,
+        completion_tx,
+        &arguments,
+    );
+    let completion_tx = display_tx.as_ref().unwrap_or(completion_tx);
     let log_issuer = secret_identity
         .as_ref()
         .map(|identity| identity.harness.clone())
@@ -2892,6 +2903,7 @@ fn submit_admitted_bash(
                                                                     };
                                                                     let run_dispatch = || crate::bash_permissions::with_no_shell_permission_responder(no_shell_permission_responder, run_dispatch);
                                                                     let run_dispatch = || crate::backup::boundary::with_history_admission(history_admission, run_dispatch);
+                                                                    let run_dispatch = || aft_engine::agent_child_env::managed_chat::with_route(managed_chat, run_dispatch);
                                                                    #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
                                                                    let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);
                                                                    #[cfg(any(test, all(unix, feature = "test-hooks")))]

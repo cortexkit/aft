@@ -5269,7 +5269,7 @@ mod tests {
             }
         }
         let _restore = RestorePermissions(blocked.clone());
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(
             fs::read_dir(&blocked).unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied,

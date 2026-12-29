@@ -276,12 +276,15 @@ pub(crate) fn typescript_dependency_declared(
             directory = parent;
         }
     }
-    let mut builder = ignore::WalkBuilder::new(server_root);
-    builder.same_file_system(true).standard_filters(true);
+    let mut builder = crate::project_walk::GuardedWalkBuilder::new(server_root);
+    builder
+        .as_mut()
+        .same_file_system(true)
+        .standard_filters(true);
     if crate::project_walk::may_read_ignore_files(server_root) {
-        builder.add_custom_ignore_filename(".aftignore");
+        builder.as_mut().add_custom_ignore_filename(".aftignore");
     } else {
-        builder.standard_filters(false).hidden(true);
+        builder.as_mut().standard_filters(false).hidden(true);
     }
     let walker = builder
         .filter_entry(|entry| {

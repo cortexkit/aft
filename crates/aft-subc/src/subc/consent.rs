@@ -356,6 +356,10 @@ pub trait ConsentTransport: Send + Sync {
         Box::pin(async { false })
     }
 
+    fn sandbox_escape_command_note(&self) -> presence::CapabilityFuture {
+        Box::pin(async { false })
+    }
+
     /// Apply a reply before asynchronous transport cleanup can release or
     /// delay the held call. Simple transports have no separate cleanup phase.
     fn call_with_receipt(&self, call: ConsentCall, receipt: ConsentReceipt) -> ConsentFuture {
@@ -926,6 +930,20 @@ pub fn decode_result(bytes: &[u8]) -> Result<Value, ConsentError> {
 struct SharedSubcConsent(Arc<SubcConsentTransport>);
 
 impl SharedSubcConsent {
+    fn sandbox_escape_claim(&self, capability: &'static str) -> presence::CapabilityFuture {
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            transport.cingulate().await.is_some_and(|listed| {
+                listed.iter().any(|module| {
+                    module.is_running()
+                        && module.capabilities.as_ref().is_some_and(|caps| {
+                            caps.provides.iter().any(|claim| claim == capability)
+                        })
+                })
+            })
+        })
+    }
+
     fn claims(
         &self,
         claim: &'static presence::Claim,
@@ -996,35 +1014,15 @@ impl ConsentTransport for SharedSubcConsent {
 
     #[cfg(unix)]
     fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
-        let transport = Arc::clone(&self.0);
-        Box::pin(async move {
-            transport.cingulate().await.is_some_and(|listed| {
-                listed.iter().any(|module| {
-                    module.is_running()
-                        && module.capabilities.as_ref().is_some_and(|caps| {
-                            caps.provides
-                                .iter()
-                                .any(|claim| claim == sandbox_escape::ALWAYS_CAPABILITY)
-                        })
-                })
-            })
-        })
+        self.sandbox_escape_claim(sandbox_escape::ALWAYS_CAPABILITY)
     }
 
     fn sandbox_escape_partly_read(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
-        let transport = Arc::clone(&self.0);
-        Box::pin(async move {
-            transport.cingulate().await.is_some_and(|listed| {
-                listed.iter().any(|module| {
-                    module.is_running()
-                        && module.capabilities.as_ref().is_some_and(|caps| {
-                            caps.provides
-                                .iter()
-                                .any(|claim| claim == sandbox_escape::PARTLY_READ_CAPABILITY)
-                        })
-                })
-            })
-        })
+        self.sandbox_escape_claim(sandbox_escape::PARTLY_READ_CAPABILITY)
+    }
+
+    fn sandbox_escape_command_note(&self) -> presence::CapabilityFuture {
+        self.sandbox_escape_claim(sandbox_escape::COMMAND_NOTE_CAPABILITY)
     }
 
     fn withdraw_idle(&self, id: String, timeout: Duration) -> ConsentFuture {
@@ -2894,7 +2892,7 @@ pub fn refused_answer(
             None => format!("Permission to {target} was declined."),
         },
         "access_no_head" | "access_head_gone" => {
-            format!("Outside access denied ({code}): there is no head to ask for permission to {target}.")
+            format!("Nobody can be asked here for permission to {target}, so it stays closed. Go on without it, and say in your answer that you couldn't open it.")
         }
         "access_not_placed" => {
             format!("Outside access denied: the request for permission to {target} could not be placed.")
@@ -3162,9 +3160,7 @@ pub async fn hold(
     #[cfg(unix)]
     let advertised_always = if sandbox_escape::is_escape(&asked) {
         if let Some(transport) = sandbox_escape::card_transport() {
-            tokio::time::timeout(UNARY_TIMEOUT, transport.sandbox_escape_always())
-                .await
-                .unwrap_or(false)
+            sandbox_escape::supports_optional_member(transport.sandbox_escape_always()).await
         } else {
             false
         }
@@ -3173,16 +3169,23 @@ pub async fn hold(
     };
     #[cfg(not(unix))]
     let advertised_always = false;
-    let advertised_partly_read = if sandbox_escape::is_escape(&asked) {
+    let (advertised_partly_read, advertised_command_note) = if sandbox_escape::is_escape(&asked) {
         if let Some(transport) = sandbox_escape::card_transport() {
-            tokio::time::timeout(UNARY_TIMEOUT, transport.sandbox_escape_partly_read())
-                .await
-                .unwrap_or(false)
+            tokio::join!(
+                sandbox_escape::supports_optional_member(transport.sandbox_escape_partly_read()),
+                async {
+                    advertised_always
+                        && sandbox_escape::supports_optional_member(
+                            transport.sandbox_escape_command_note(),
+                        )
+                        .await
+                },
+            )
         } else {
-            false
+            (false, false)
         }
     } else {
-        false
+        (false, false)
     };
     let prepared = with_db_handle(call, move |db, ctx| match &asked {
         Permission::File(grant) => prepare(
@@ -3206,6 +3209,7 @@ pub async fn hold(
             everyday,
             Some((ctx, advertised_always)),
             advertised_partly_read,
+            advertised_command_note,
         ),
         Permission::Shell { .. } => {
             let conn = db.lock().map_err(|error| error.to_string())?;

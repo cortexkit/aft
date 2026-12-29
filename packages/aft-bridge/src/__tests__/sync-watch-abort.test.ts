@@ -50,6 +50,21 @@ describe("sync-watch-abort", () => {
     expect(isSyncWatchAborted("session-2")).toBe(false);
   });
 
+  test("a listener hears the signals of its session until it is removed", () => {
+    const { isSyncWatchAborted, onSyncWatchAbort, signalSyncWatchAbort } =
+      createSyncWatchAbortStore();
+    const heard: boolean[] = [];
+    const remove = onSyncWatchAbort("session-1", () => heard.push(isSyncWatchAborted("session-1")));
+    signalSyncWatchAbort("session-2");
+    expect(heard).toEqual([]);
+    // The flag is set before the listener runs.
+    signalSyncWatchAbort("session-1");
+    expect(heard).toEqual([true]);
+    remove();
+    signalSyncWatchAbort("session-1");
+    expect(heard).toEqual([true]);
+  });
+
   test("stores isolate overlapping session IDs", () => {
     const first = createSyncWatchAbortStore();
     const second = createSyncWatchAbortStore();

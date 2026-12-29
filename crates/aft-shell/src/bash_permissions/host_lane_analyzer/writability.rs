@@ -31,24 +31,22 @@ pub fn analyze_for_project(
         .join(aft_base::gh_shim_paths::SHIMS_DIR_NAME);
     let storage = project.storage_root;
     let managed = project.managed_path;
-    let policy = host_lane_bounds::derive(project)
-        .and_then(|bounds| {
-            let managed = match managed {
-                Some((entries, task_io, _)) if bounds.managed_paths_protected => {
-                    entries.retained(storage, task_io, environment)?
-                }
-                Some(_) => return Err(io::Error::other("managed PATH writes are not confined")),
-                None => Vec::new(),
-            };
-            ProgramPolicy::new(bounds, managed)
-        })
-        .and_then(|mut policy| {
-            // Standalone hosts can install their managed shim without an
-            // initialized startup pin; that layout is also one-shot only.
-            policy.pin.insert(&legacy_shims, true)?;
-            Ok(policy)
-        })
-        .map_err(|_| NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable))?;
+    let policy = (|| {
+        let bounds = host_lane_bounds::derive(project)?;
+        let managed = match managed {
+            Some((entries, task_io, _)) if bounds.managed_paths_protected => {
+                entries.retained(storage, task_io, environment)?
+            }
+            Some(_) => return Err(ProgramRefusal::PolicyUnavailable),
+            None => Vec::new(),
+        };
+        let mut policy = ProgramPolicy::new(bounds, managed)?;
+        // Standalone hosts can install their managed shim without an
+        // initialized startup pin. Allow it only on a run-once card.
+        policy.pin.insert(&legacy_shims, true)?;
+        Ok(policy)
+    })()
+    .map_err(NotProvable::ProgramPolicy)?;
     super::analyze(
         command,
         shell,
@@ -75,8 +73,14 @@ struct ProgramPolicy {
     managed: Vec<ManagedPathEntry>,
 }
 
+impl From<io::Error> for ProgramRefusal {
+    fn from(_: io::Error) -> Self {
+        Self::PolicyUnavailable
+    }
+}
+
 impl ProgramPolicy {
-    fn new(bounds: WriteBounds, managed: Vec<ManagedPathEntry>) -> io::Result<Self> {
+    fn new(bounds: WriteBounds, managed: Vec<ManagedPathEntry>) -> Result<Self, ProgramRefusal> {
         let mut policy = Self {
             broad: bounds.broad,
             write: PathSet::default(),
@@ -101,9 +105,7 @@ impl ProgramPolicy {
                         .covers(&resolved, &resolved.symlink_metadata()?)?
                     || policy.write.names_below(path)
                 {
-                    return Err(io::Error::other(
-                        "managed PATH overlaps an agent write grant",
-                    ));
+                    return Err(ProgramRefusal::AgentWritable);
                 }
             }
         }
@@ -122,18 +124,14 @@ impl ProgramPolicy {
             let mut chain = Chain::new(self, Walk::Program);
             let mut resolved = PathBuf::new();
             chain.walk(path, &mut resolved)?;
-            let resolved = resolved
-                .symlink_metadata()
-                .map_err(|_| ProgramRefusal::AgentWritable)?;
-            let expected = canonical
-                .symlink_metadata()
-                .map_err(|_| ProgramRefusal::AgentWritable)?;
+            let resolved = resolved.symlink_metadata()?;
+            let expected = canonical.symlink_metadata()?;
             if !resolved.is_file() || identity(&resolved) != identity(&expected) {
-                return Err(ProgramRefusal::AgentWritable);
+                return Err(ProgramRefusal::PolicyUnavailable);
             }
             // A writable inode can be reached through a second name inside a
             // bound even if every ancestor of this name is protected.
-            if expected.nlink() > 1 && can_change(canonical, &expected) {
+            if expected.nlink() > 1 && can_change(canonical, &expected)? {
                 return Err(ProgramRefusal::AgentWritable);
             }
             Ok(())
@@ -161,7 +159,9 @@ impl ProgramPolicy {
                 .find(|managed| managed.path.as_os_str() == entry.as_os_str())
             {
                 if !managed.same_directory() {
-                    return Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable));
+                    return Err(NotProvable::ProgramPolicy(
+                        ProgramRefusal::PolicyUnavailable,
+                    ));
                 }
                 self.check_folder_links(&entry, managed.launcher.as_deref())
                     .map_err(NotProvable::ProgramPolicy)?;
@@ -191,20 +191,19 @@ impl ProgramPolicy {
         task_launcher: Option<&Path>,
     ) -> Result<(), ProgramRefusal> {
         const ENTRY_LIMIT: usize = 10_000;
-        let refused = |_| ProgramRefusal::AgentWritable;
         // Bash skips a PATH entry that is not a folder.
-        if !fs::metadata(folder).map_err(refused)?.is_dir() {
+        if !fs::metadata(folder)?.is_dir() {
             return Ok(());
         }
-        for (index, entry) in fs::read_dir(folder).map_err(refused)?.enumerate() {
+        for (index, entry) in fs::read_dir(folder)?.enumerate() {
             if index >= ENTRY_LIMIT {
-                return Err(ProgramRefusal::AgentWritable);
+                return Err(ProgramRefusal::PolicyUnavailable);
             }
-            let entry = entry.map_err(refused)?;
-            if !entry.file_type().map_err(refused)?.is_symlink() {
+            let entry = entry?;
+            if !entry.file_type()?.is_symlink() {
                 continue;
             }
-            let target = fs::read_link(entry.path()).map_err(refused)?;
+            let target = fs::read_link(entry.path())?;
             // This one link was installed and checked while retaining the task
             // image. Other links still go through the ordinary write bounds.
             if entry.file_name() == "gh" && task_launcher == Some(target.as_path()) {
@@ -247,7 +246,7 @@ impl<'a> Chain<'a> {
 
     fn walk(&mut self, spelling: &Path, resolved: &mut PathBuf) -> Result<(), ProgramRefusal> {
         if resolved.as_os_str().is_empty() && !spelling.is_absolute() {
-            return Err(ProgramRefusal::AgentWritable);
+            return Err(ProgramRefusal::PolicyUnavailable);
         }
         for component in spelling.components() {
             match component {
@@ -257,7 +256,7 @@ impl<'a> Chain<'a> {
                     continue;
                 }
                 Component::CurDir => continue,
-                Component::Prefix(_) => return Err(ProgramRefusal::AgentWritable),
+                Component::Prefix(_) => return Err(ProgramRefusal::PolicyUnavailable),
             }
             let meta = match resolved.symlink_metadata() {
                 Ok(meta) => meta,
@@ -279,12 +278,9 @@ impl<'a> Chain<'a> {
                     self.missing = true;
                     return Ok(());
                 }
-                Err(_) => return Err(ProgramRefusal::AgentWritable),
+                Err(error) => return Err(error.into()),
             };
-            let covers = |set: &PathSet| {
-                set.covers(resolved, &meta)
-                    .map_err(|_| ProgramRefusal::AgentWritable)
-            };
+            let covers = |set: &PathSet| set.covers(resolved, &meta);
             if self.kind == Walk::Program
                 && ((resolved
                     .file_name()
@@ -294,15 +290,15 @@ impl<'a> Chain<'a> {
             {
                 return Err(ProgramRefusal::PinOrTaskImage);
             }
-            if (self.policy.broad || covers(&self.policy.write)?) && can_change(resolved, &meta) {
+            if (self.policy.broad || covers(&self.policy.write)?) && can_change(resolved, &meta)? {
                 return Err(ProgramRefusal::AgentWritable);
             }
             if meta.is_symlink() {
                 self.link_hops += 1;
                 if self.link_hops > 40 {
-                    return Err(ProgramRefusal::AgentWritable);
+                    return Err(ProgramRefusal::PolicyUnavailable);
                 }
-                let target = fs::read_link(&resolved).map_err(|_| ProgramRefusal::AgentWritable)?;
+                let target = fs::read_link(&resolved)?;
                 resolved.pop();
                 self.walk(&target, resolved)?;
                 if self.missing {
@@ -314,9 +310,10 @@ impl<'a> Chain<'a> {
     }
 }
 
-fn can_change(path: &Path, metadata: &Metadata) -> bool {
-    CString::new(path.as_os_str().as_bytes())
-        .map_or(true, |path| authority::may_change(&path, metadata))
+fn can_change(path: &Path, metadata: &Metadata) -> Result<bool, ProgramRefusal> {
+    let path =
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| ProgramRefusal::PolicyUnavailable)?;
+    authority::may_change(&path, metadata).map_err(ProgramRefusal::from)
 }
 
 type Identity = (u64, u64);

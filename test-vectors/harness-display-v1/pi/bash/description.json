@@ -1,0 +1,41 @@
+{
+  "tool": "bash",
+  "name": "description",
+  "args": {
+    "command": "  printf   hello  ",
+    "description": "Print hello"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "status": "completed",
+    "output": "Grüße 🌱\n",
+    "exit_code": 0,
+    "duration_ms": 3,
+    "task_id": "bash-fixture",
+    "truncated": false,
+    "_bash_changed_files": {
+      "files": [
+        "note.txt"
+      ],
+      "text": "note.txt"
+    }
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "details": {
+      "exit_code": 0,
+      "duration_ms": 3,
+      "truncated": false,
+      "task_id": "bash-fixture",
+      "_bash_changed_files": {
+        "files": [
+          "note.txt"
+        ],
+        "text": "note.txt"
+      }
+    }
+  }
+}

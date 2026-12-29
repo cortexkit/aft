@@ -354,8 +354,6 @@ fn walk_root(
     limit: usize,
     skipped: &SkippedFolders,
 ) -> Result<Vec<PathBuf>, ignore::Error> {
-    use ignore::WalkBuilder;
-
     let filter_root = if root.path.starts_with(project_root) {
         project_root
     } else {
@@ -366,9 +364,9 @@ fn walk_root(
     let skipped = Arc::clone(skipped);
     let read_deny = crate::context::confinement::read_deny::current()
         .filter(|deny| !deny.below(&root.path).is_empty());
-    let mut builder = WalkBuilder::new(&root.path);
+    let mut builder = crate::project_walk::GuardedWalkBuilder::new(&root.path);
     // Prevent a disappearing child mount from making ReadDir::drop abort on ENXIO.
-    builder.same_file_system(true).hidden(true);
+    builder.as_mut().same_file_system(true).hidden(true);
     crate::context::apply_project_ignore_rules(
         &mut builder,
         &root.path,
@@ -408,7 +406,7 @@ fn walk_root(
     });
 
     if let Some(overrides) = overrides {
-        builder.overrides(overrides);
+        builder.as_mut().overrides(overrides);
     }
 
     let mut files = Vec::new();

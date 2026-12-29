@@ -114,7 +114,16 @@ fn inspect_with_managed_typescript(
 ) -> Value {
     let mut aft = crate::helpers::AftProcess::spawn_with_env(&[("TMPDIR", temp_root.as_os_str())]);
     configure_managed_typescript(&mut aft, modules, root);
-    inspect_managed_typescript(&mut aft, scope)
+    // A loaded machine can be too slow for the server's first answers. The
+    // reply then asks for another try, so give it one.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let response = inspect_managed_typescript(&mut aft, &scope);
+        if !response.to_string().contains("typescript_sync_timeout") || Instant::now() >= deadline {
+            return response;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 #[cfg(unix)]

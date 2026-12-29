@@ -1479,7 +1479,7 @@ fn watchdog_cost_unreadable_session_does_not_hide_remaining_tasks() {
     let restore = RestorePermissions(unreadable.session_dir.clone());
     fs::set_permissions(
         &unreadable.session_dir,
-        std::os::unix::fs::PermissionsExt::from_mode(0),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
     )
     .unwrap();
 
@@ -1543,7 +1543,7 @@ fn watchdog_cost_unreadable_session_prunes_stale_readable_memo() {
     let restore = RestorePermissions(unreadable.session_dir.clone());
     fs::set_permissions(
         &unreadable.session_dir,
-        std::os::unix::fs::PermissionsExt::from_mode(0),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
     )
     .unwrap();
 

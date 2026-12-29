@@ -1082,11 +1082,11 @@ impl std::fmt::Write for PanicText {
     }
 }
 
-/// Render `now` as `YYYY-MM-DDTHH:MM:SSZ` without a date-time dependency.
+/// Render the current UTC time with milliseconds, in ISO 8601 format.
 ///
 /// Civil-date math uses the days-from-epoch algorithm (Howard Hinnant's
 /// `civil_from_days`); u64 seconds keep it valid far past 2100.
-fn format_utc_timestamp() -> String {
+pub fn format_utc_timestamp() -> String {
     let since_epoch = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();

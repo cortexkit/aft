@@ -209,6 +209,7 @@ mod tests {
                 tool_result_body: negotiated,
                 model_only: false,
                 codemode: false,
+                harness_display: None,
             },
         )
         .unwrap();

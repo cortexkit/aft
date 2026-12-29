@@ -66,19 +66,31 @@ pub(super) async fn check_route(harness: &str, worker: bool) {
             .await,
         )
     };
-    let search = request(
-        &consumer,
-        &route,
-        json!({
-            "op": "tool.call",
-            "name": if worker { "search" } else { "aft_search" },
-            "preset": if worker { "worker" } else { "head" },
-            "arguments": {"query": QUESTION},
-        }),
-    )
-    .await
-    .expect("search through the daemon route");
-    let search = String::from_utf8(search).expect("search reply is text or JSON");
+    // A database that is busy at the bind keeps every index off until AFT
+    // retries, and a search then calls meaning search disabled.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let search = loop {
+        let search = request(
+            &consumer,
+            &route,
+            json!({
+                "op": "tool.call",
+                "name": if worker { "search" } else { "aft_search" },
+                "preset": if worker { "worker" } else { "head" },
+                "arguments": {"query": QUESTION},
+            }),
+        )
+        .await
+        .expect("search through the daemon route");
+        let search = String::from_utf8(search).expect("search reply is text or JSON");
+        if !worker
+            || search.contains("semantic: unavailable")
+            || tokio::time::Instant::now() >= deadline
+        {
+            break search;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     if worker {
         assert!(
             search.contains(

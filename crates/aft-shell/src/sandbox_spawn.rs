@@ -168,6 +168,8 @@ pub mod windows_mxc;
 mod worker_reads;
 
 pub(crate) use requirement::resolve_command_sandbox_spawn;
+#[cfg(unix)]
+pub(crate) use requirement::resolve_command_sandbox_spawn_with_raise;
 
 pub use requirement::SandboxRequirement;
 
@@ -377,7 +379,7 @@ struct PreparedTaskInner {
 #[cfg(unix)]
 #[derive(Clone)]
 #[doc(hidden)]
-pub struct PreparedTask(Arc<PreparedTaskInner>, LauncherWireMode);
+pub struct PreparedTask(Arc<PreparedTaskInner>, LauncherWireMode, bool);
 
 #[cfg(unix)]
 impl std::fmt::Debug for PreparedTask {
@@ -397,6 +399,7 @@ impl PartialEq for PreparedTask {
             && self.0.paths.session_dir == other.0.paths.session_dir
             && self.0.digest == other.0.digest
             && self.1 == other.1
+            && self.2 == other.2
     }
 }
 
@@ -419,24 +422,6 @@ impl PreparedTask {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-    }
-    pub(crate) fn set_secret_runtime(
-        &self,
-        runtime: crate::bash_background::secrets::SharedRuntime,
-    ) {
-        *self
-            .0
-            .secret_runtime
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(runtime);
-    }
-
-    pub(crate) fn secret_runtime(&self) -> Option<crate::bash_background::secrets::SharedRuntime> {
-        self.0
-            .secret_runtime
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
     }
     #[cfg(test)]
     pub(crate) fn paths(&self) -> &crate::bash_background::persistence::TaskPaths {
@@ -1082,6 +1067,7 @@ fn verify_payload(
             _environment_file: Arc::new(environment_file),
         }),
         LauncherWireMode::Current,
+        false,
     ))
 }
 
@@ -5117,7 +5103,7 @@ pub(crate) fn pty_command_for_plan(
     for arg in args {
         command.arg(arg);
     }
-    crate::agent_child_env::scrub_pty_command(&mut command);
+    crate::agent_child_env::scrub_pty_command(&mut command, None);
     command.cwd(workdir.as_os_str());
     if let Some(environment) = isolated_environment_for_plan(plan, env) {
         command.env_clear();
@@ -5152,7 +5138,7 @@ pub(crate) fn pty_command_for_plan(
     }
     // Scrub credentials after explicit overrides too; only the command's own
     // governance paths and ticket may be restored from the trusted spawn map.
-    crate::agent_child_env::scrub_pty_command(&mut command);
+    crate::agent_child_env::scrub_pty_command(&mut command, Some(env));
     for key in crate::gh_shim_worker_broker::CHILD_KEYS {
         if let Some(value) = env.get(key) {
             command.env(key, value);

@@ -3162,6 +3162,8 @@ mod tests {
         }
         let inner = SynapseRuntime::new().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
+        // The task has to outlive this block, so its handle is the result.
+        #[allow(clippy::async_yields_async)]
         let task = inner.block_on(async {
             let guard = NotifyDrop(tx);
             let task = tokio::spawn(async move {

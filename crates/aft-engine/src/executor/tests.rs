@@ -1378,6 +1378,39 @@ fn worker_panic_completes_keeps_capacity_and_marks_mutating_actor_fatal() {
         .expect("blocker completion response");
 }
 
+/// One read of a command's output that panicked once ended AFT for everybody.
+#[test]
+fn a_panicking_read_ends_its_call_and_only_repeated_ones_are_fatal() {
+    let executor = test_executor(2, 1, 1, 2);
+    let (_dir, root) = test_root("panic-read");
+    executor.register_actor(root.clone(), test_ctx());
+    let run = |lane, id: &str, job: ExecutorJob<AppContext>| {
+        executor
+            .submit(root.clone(), lane, id.to_string(), job)
+            .recv_timeout(Duration::from_secs(30))
+            .expect("completion response")
+    };
+
+    for (lane, id) in [(Lane::PureRead, "read"), (Lane::WarmSearch, "search")] {
+        let response = run(lane, id, Box::new(|_| panic!("read panic sentinel")));
+        assert!(!response.success);
+        assert_eq!(response.data["code"], "internal_error", "{response:?}");
+        assert!(response.data["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("read panic sentinel")));
+        assert!(run(Lane::PureRead, "next", Box::new(|_| ok("next"))).success);
+        assert!(run(Lane::Mutating, "write", Box::new(|_| ok("write"))).success);
+    }
+
+    // A lock that the panics left poisoned would fail every later call.
+    let third = run(
+        Lane::PureRead,
+        "third",
+        Box::new(|_| panic!("third panic sentinel")),
+    );
+    assert_eq!(third.data["code"], "actor_fatal", "{third:?}");
+}
+
 #[test]
 fn unregistered_actor_error_uses_submitted_request_id() {
     let executor = test_executor(2, 1, 1, 2);

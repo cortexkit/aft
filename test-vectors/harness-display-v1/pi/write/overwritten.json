@@ -1,0 +1,32 @@
+{
+  "tool": "write",
+  "name": "overwritten",
+  "args": {
+    "path": "note.txt",
+    "content": "erste\r\nneuere 🪴\r\nEnde ohne Newline"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "created": false,
+    "diff": {
+      "before": "erste\r\nältere 🌱\r\nEnde ohne Newline",
+      "after": "erste\r\nneuere 🪴\r\nEnde ohne Newline",
+      "additions": 1,
+      "deletions": 1
+    },
+    "formatted": false
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "details": {
+      "diff": " 1 erste\n-2 ältere 🌱\n+2 neuere 🪴\n 3 Ende ohne Newline",
+      "firstChangedLine": 2,
+      "additions": 1,
+      "deletions": 1,
+      "formatted": false
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "file": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "background": false,
+        "call_key": "sample-command-note",
+        "command": "/bin/pwd",
+        "command_note": {
+          "text": "You're asked each time, because a Fonso could change a program that this command may start.",
+          "words": {
+            "code": "sandbox_escape_agent_writable"
+          }
+        },
+        "cwd": "/example/orchard",
+        "escapes_level": "strict",
+        "expires_in_ms": 600000,
+        "reason": "Read this file with the person's login.",
+        "shell": "/bin/bash"
+      }
+    },
+    "reply": {
+      "result": {
+        "elicitation_id": "el_1"
+      }
+    }
+  }
+}

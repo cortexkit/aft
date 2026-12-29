@@ -58,6 +58,10 @@ on:
         value: ${{ jobs.unit-windows-results.outputs.checks }}
 
 env:
+  # A fetch that stands still for a minute fails, and the checkout tries it again.
+  # GitHub's servers have let one hang until the job's time limit.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_INCREMENTAL: "0"
   AFT_CI_CACHE_READ_ONLY: ${{ !inputs.cache_write }}
@@ -904,17 +908,21 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@1.92
+        with:
+          components: clippy
 
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
 
       # Library and binaries as shipped (no test hooks), then every target
-      # with the hooks the test suites need.
+      # with the hooks the test suites need. The second check is Clippy with
+      # only its correctness rules: they stop a contributor's own Clippy run
+      # at the first crate, so no new finding may reach main.
       - name: Cargo check (locked, MSRV floor)
         run: |
           cargo check --features wasm-grammars --workspace --lib --bins --locked
-          cargo check --features wasm-grammars --workspace --all-targets --features test-hooks --locked
+          cargo clippy --features wasm-grammars --workspace --all-targets --features test-hooks --locked -- -A clippy::all -D clippy::correctness
 
   # Compile Windows GNU test targets without linking or running test binaries.
   unit-linux-windows-gnu-check:

@@ -47,8 +47,10 @@ impl<C: ExecutorContext> Executor<C> {
             .expect("spawn AFT executor scheduler");
 
         let mut worker_handles = Vec::with_capacity(effective.total_workers());
+        let contained_panics = Arc::new(ContainedPanics::new());
         for worker_id in 0..effective.total_workers() {
             let worker_rx = run_rx.clone();
+            let contained_panics = Arc::clone(&contained_panics);
             // Workers run every tool call, including tree-sitter walks over
             // whatever a URL or file turns out to contain. The standalone loop
             // runs those on the 8 MiB main thread; the 2 MiB default for spawned
@@ -57,7 +59,7 @@ impl<C: ExecutorContext> Executor<C> {
             let handle = thread::Builder::new()
                 .name(format!("aft-executor-worker-{worker_id}"))
                 .stack_size(EXECUTOR_WORKER_STACK_BYTES)
-                .spawn(move || worker_loop(worker_rx))
+                .spawn(move || worker_loop(worker_rx, &contained_panics))
                 .expect("spawn AFT executor worker");
             worker_handles.push(handle);
         }

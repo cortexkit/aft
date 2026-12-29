@@ -21,6 +21,10 @@ const ONNX_RUNTIME_PIN_SOURCE = join(
   import.meta.dir,
   "../../../../../crates/aft-index/src/ort_pin.rs",
 );
+const ONNX_RUNTIME_INSTALL_SOURCE = join(
+  import.meta.dir,
+  "../../../../../crates/aft-index/src/ort_install/managed.rs",
+);
 
 function readDaemonSource(): string {
   const source = readFileSync(DAEMON_SEMANTIC_INDEX_SOURCE, "utf8");
@@ -62,16 +66,19 @@ export function daemonMissingRuntimePrefix(): string {
 
 /** Build stage the daemon reports while it waits for the ONNX Runtime download. */
 export function daemonWaitingForOnnxDownloadStage(): string {
-  return daemonStageConstant("WAITING_FOR_ONNX_RUNTIME_DOWNLOAD_STAGE");
+  return stageConstant(
+    readFileSync(ONNX_RUNTIME_INSTALL_SOURCE, "utf8"),
+    "WAITING_FOR_ONNX_RUNTIME_DOWNLOAD_STAGE",
+  );
 }
 
 /** Stage the daemon reports while it checks a remote embedding backend. */
 export function daemonCheckingBackendStage(): string {
-  return daemonStageConstant("CHECKING_EMBEDDING_BACKEND_STAGE");
+  return stageConstant(readDaemonSource(), "CHECKING_EMBEDDING_BACKEND_STAGE");
 }
 
-function daemonStageConstant(name: string): string {
-  const match = readDaemonSource().match(new RegExp(`${name}: &str = "([^"]+)"`));
+function stageConstant(source: string, name: string): string {
+  const match = source.match(new RegExp(`${name}: &str = "([^"]+)"`));
   if (!match) {
     throw new Error(`${name} not found in the daemon source`);
   }

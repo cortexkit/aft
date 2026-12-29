@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aft_engine::bash_permissions::host_lane_analyzer::{
-    analyze_for_project, Analysis, ManagedPathBackend, ProjectInputs,
+    analyze_for_project, Analysis, ManagedPathBackend, NotProvable, ProgramRefusal, ProjectInputs,
 };
 use aft_engine::config_live::TierSource;
 
@@ -12,7 +12,7 @@ use super::{AppContext, BashParams, Response};
 use crate::agent_child_env::HostPathEntries;
 use crate::bash_background::BashShell;
 use crate::config_resolve::{ConfigMode, ConfigTier};
-use crate::sandbox_spawn::sandbox_escape::{self, EscapePayload};
+use crate::sandbox_spawn::sandbox_escape::{self, EscapePayload, ProgramOfferRefusal};
 use crate::sandbox_spawn::{self, AuthenticatedPrincipal, ProviderApprovalSnapshot};
 use aft_engine::db::program_grants;
 use aft_engine::db::saved_authority::SavedAuthority;
@@ -80,6 +80,7 @@ pub(super) fn prepare_environment(
     let list_environment = agent_names_are_inert(input, &overrides);
     let managed_path =
         HostPathEntries::inject(ctx.config().as_ref(), storage, worker, &mut overrides)?;
+    crate::agent_child_env::managed_chat::apply_local(&mut overrides);
     let backend = (!managed_path.is_empty())
         .then(managed_path_backend)
         .flatten();
@@ -225,7 +226,7 @@ impl Escape<'_> {
             let Some(saved) = read_saved(db).filter(|saved| saved.program_store_writable) else {
                 return Ok(Match::NotCovered);
             };
-            let Some(analysis) = self.analyze(&saved, &payload, prepared, &known_roots) else {
+            let Some(Ok(analysis)) = self.analyze(&saved, &payload, prepared, &known_roots) else {
                 return Ok(Match::NotCovered);
             };
             let programs = analysis.programs.iter().cloned().collect::<Vec<_>>();
@@ -430,7 +431,13 @@ impl Escape<'_> {
                 let known_roots = bound_roots(self.ctx)?;
                 let db = db.as_deref()?;
                 let saved = Arc::new(read_saved(db)?);
-                let analysis = self.analyze(&saved, &payload, prepared, &known_roots)?;
+                let analysis = match self.analyze(&saved, &payload, prepared, &known_roots)? {
+                    Ok(analysis) => Ok(analysis),
+                    Err(NotProvable::ProgramPolicy(ProgramRefusal::AgentWritable)) => {
+                        Err(ProgramOfferRefusal::AgentWritable)
+                    }
+                    Err(_) => return None,
+                };
                 Some((db, saved, analysis))
             })();
             if temporary_image {
@@ -485,7 +492,7 @@ impl Escape<'_> {
         payload: &EscapePayload,
         prepared: &Prepared,
         known_roots: &[PathBuf],
-    ) -> Option<Analysis> {
+    ) -> Option<Result<Analysis, NotProvable>> {
         if !self.can_analyze() {
             return None;
         }
@@ -525,7 +532,7 @@ fn analyze_project(
     env: &BTreeMap<OsString, OsString>,
     known_roots: &[PathBuf],
     managed_path: Option<(&HostPathEntries, &Path, ManagedPathBackend)>,
-) -> Option<Analysis> {
+) -> Option<Result<Analysis, NotProvable>> {
     let ctx = escape.ctx;
     let sources = ctx.config_live().sources()?;
     let sources = [&sources.user, &sources.project];
@@ -575,16 +582,15 @@ fn analyze_project(
                 managed_path,
             },
         )
-        .ok()
     };
-    let result = analyze(&current)?;
+    let result = analyze(&current);
     // An on-disk change may not have reached every live session yet. Keep the
     // old authority bound as well until the active configuration catches up.
     if tiers
         .iter()
         .map(|t| (&t.tier, &t.doc))
         .ne(current.iter().map(|t| (&t.tier, &t.doc)))
-        && analyze(&tiers)? != result
+        && analyze(&tiers) != result
     {
         return None;
     }

@@ -1,0 +1,25 @@
+{
+  "tool": "bash",
+  "name": "failed-command",
+  "args": {
+    "command": "exit 7"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "status": "failed",
+    "output": "Grüße 🌱\n",
+    "exit_code": 7,
+    "duration_ms": 3
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "output": "Grüße 🌱\n",
+      "exit": 7,
+      "title": "exit 7"
+    }
+  }
+}

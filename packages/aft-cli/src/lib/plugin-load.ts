@@ -49,6 +49,7 @@ export interface PluginLoadEvaluation {
   /** Configured artifact location, before native startup tests writability. */
   cacheDir?: string;
   blockers: PluginLoadBlocker[];
+  usesSubc: boolean;
   /** Whether the semantic index resolves on. */
   semanticIndex: boolean;
   /** The effective `semantic.backend` (`fastembed` when unset). */
@@ -144,7 +145,8 @@ export function evaluatePluginLoad(input: PluginLoadInput): PluginLoadEvaluation
   // subc selection is user-tier only; a project file can never set it.
   const subc = loaded.user && isRecord(loaded.user.subc) ? loaded.user.subc : null;
   const raw = typeof subc?.connection_file === "string" ? subc.connection_file.trim() : "";
-  if (raw.length > 0) {
+  const usesSubc = raw.length > 0;
+  if (usesSubc) {
     const resolved = resolveSubcConnectionPath(raw, input.home);
     if (!existsSync(resolved)) {
       const toolCallError = formatConfigErrorMessage(
@@ -183,6 +185,7 @@ export function evaluatePluginLoad(input: PluginLoadInput): PluginLoadEvaluation
   return {
     ...(isAbsolute(expanded) ? { cacheDir: normalize(expanded) } : {}),
     blockers,
+    usesSubc,
     semanticIndex,
     semanticBackend,
     onnxRequired: semanticIndex && semanticBackend === "fastembed",

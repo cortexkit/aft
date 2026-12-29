@@ -1003,6 +1003,13 @@ pub(super) fn write_user_config(config_home: &Path, storage: &Path) {
 }
 
 pub(super) async fn write_raw_connection_file(conn_dir: &Path) -> TcpListener {
+    write_raw_connection_file_with_version(conn_dir, "subc-detach-test").await
+}
+
+pub(super) async fn write_raw_connection_file_with_version(
+    conn_dir: &Path,
+    daemon_version: &str,
+) -> TcpListener {
     // The connection-file contract rejects writable shared parents, even
     // when a permissive runner umask gives its temporary directories 0775.
     #[cfg(unix)]
@@ -1026,7 +1033,7 @@ pub(super) async fn write_raw_connection_file(conn_dir: &Path) -> TcpListener {
         key: vec![0x42; subc_transport::KEY_LEN],
         daemon_id: [0x24; subc_transport::DAEMON_ID_LEN],
         pid: std::process::id(),
-        daemon_ver: "subc-detach-test".to_string(),
+        daemon_ver: daemon_version.to_string(),
     };
     connection_file::write_atomic(&conn_path, &conn).expect("write connection file");
     TcpListener::from_std(std_listener).expect("tokio listener")

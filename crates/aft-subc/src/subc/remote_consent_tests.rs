@@ -175,10 +175,11 @@ impl Fixture {
 
     async fn request(&mut self, call: Preflight) -> oneshot::Receiver<Decision> {
         let registry = self.registry.clone();
+        // Only the request belongs into the scope; the caller waits for its answer.
+        #[allow(clippy::async_yields_async)]
+        let request = async { self.auth.request(call) };
         TEST_REGISTRY
-            .scope(Arc::new(move || registry.lock().unwrap().clone()), async {
-                self.auth.request(call)
-            })
+            .scope(Arc::new(move || registry.lock().unwrap().clone()), request)
             .await
     }
 
@@ -567,10 +568,10 @@ async fn approved_worker_run_retains_remote_probe_only_until_grant_ends() {
     assert!(lifetime.wait_for_live().await);
 
     let registry = f.registry.clone();
+    #[allow(clippy::async_yields_async)]
+    let request = async { f.auth.request_with_lifetime(call, true, lifetime) };
     let decision = TEST_REGISTRY
-        .scope(Arc::new(move || registry.lock().unwrap().clone()), async {
-            f.auth.request_with_lifetime(call, true, lifetime)
-        })
+        .scope(Arc::new(move || registry.lock().unwrap().clone()), request)
         .await;
     let (_, answer) = f.card().await;
     allow(answer, false);

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 pub(crate) const NO_FILES_IN_SCOPE_NOTE: &str =
     "(No files were found after default directory skips (.git, node_modules, target, etc.); nothing was searched.)";
 
+#[cfg(test)]
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 
@@ -1376,7 +1377,9 @@ fn execute_root_profiled(
     }
     let filters = &root.path_filters(filters, false);
 
-    if crate::data_layer::read_fence::active() {
+    if crate::data_layer::read_fence::active()
+        || aft_base::project_walk::WalkGuard::for_root(&root.search_root).is_active()
+    {
         let mut counts = ScopeFileCounts::default();
         let result = fallback_for_root(
             ctx,
@@ -1822,7 +1825,7 @@ pub fn fallback_project_walk_builder(
     search_root: &Path,
     coverage: WalkCoverage,
     filters: &PathFilters,
-) -> WalkBuilder {
+) -> aft_base::project_walk::GuardedWalkBuilder {
     target_walk_builder(
         search_root,
         coverage,
@@ -1861,7 +1864,7 @@ fn fallback_target_walk_builder(
     ignore_ancestors: bool,
     paths: WalkPaths<'_>,
     filters: &PathFilters,
-) -> Option<WalkBuilder> {
+) -> Option<aft_base::project_walk::GuardedWalkBuilder> {
     if !crate::data_layer::read_fence::admits_walk_root(search_root) {
         return None;
     }
@@ -1941,10 +1944,10 @@ fn target_walk_builder(
     paths: WalkPaths<'_>,
     max_depth: Option<usize>,
     filters: &PathFilters,
-) -> WalkBuilder {
+) -> aft_base::project_walk::GuardedWalkBuilder {
     #[cfg(test)]
     TARGET_WALK_BUILDERS.with(|count| count.set(count.get() + 1));
-    let mut builder = WalkBuilder::new(search_root);
+    let mut builder = aft_base::project_walk::GuardedWalkBuilder::new(search_root);
     let boundary = crate::walk_boundary::DeviceBoundary::for_root(search_root)
         .inspect_err(|error| coverage.record_error(search_root, error))
         .ok();
@@ -1970,6 +1973,7 @@ fn target_walk_builder(
     // A disappearing child mount can make ReadDir::drop panic on ENXIO and abort
     // the daemon, so never open directories outside this walk root's filesystem.
     builder
+        .as_mut()
         .same_file_system(true)
         .hidden(false)
         .max_depth(max_depth);
@@ -1993,15 +1997,15 @@ fn target_walk_builder(
         }
     }
     crate::data_layer::ignore_rules::apply_project_ignore_rules(
-        &mut builder,
+        builder.as_mut(),
         search_root,
         if active {
             crate::project_walk::IgnoreFileAccess::Fenced
         } else {
             crate::project_walk::IgnoreFileAccess::Allowed
         },
-    )
-    .filter_entry(move |entry| {
+    );
+    builder.filter_entry(move |entry| {
         let file_type = entry.file_type();
         let is_dir = file_type.as_ref().is_some_and(std::fs::FileType::is_dir);
         if !filters.admits_walk_entry(entry.path(), is_dir)
@@ -2110,12 +2114,16 @@ fn target_walk_builder(
         // without stopping at a nested repository's boundary, even inside a
         // Git work tree. The crate never filters depth zero, but still applies
         // its own precedence and pruning to every descendant.
-        builder.require_git(false);
+        builder.as_mut().require_git(false);
     }
     if ignore_ancestors {
         // Naming an ignored folder overrides rules above it, not ignore files
         // inside it or the walker's built-in content and directory exclusions.
-        builder.parents(false).git_global(false).git_exclude(false);
+        builder
+            .as_mut()
+            .parents(false)
+            .git_global(false)
+            .git_exclude(false);
     }
     builder
 }
@@ -2386,6 +2394,7 @@ fn ignored_entries_in_folder(
         return None;
     }
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(search_root);
+    let guard = aft_base::project_walk::WalkGuard::for_root(search_root);
     let mut result = IgnoredScopeEntries::default();
     for (visited, entry) in compared_directory_entries(search_root, &accepted)
         .ok()?
@@ -2399,7 +2408,7 @@ fn ignored_entries_in_folder(
             break;
         }
         let (entry, admitted) = entry.ok()?;
-        if admitted {
+        if admitted || guard.prunes(&entry.path()) {
             continue;
         }
         let kind = entry.file_type().ok()?;
@@ -3692,7 +3701,7 @@ fn fallback_search_file(
         }
     };
     crate::large_read::record_whole(crate::large_read::Site::GrepFallback, bytes.len());
-    if crate::search_index::is_binary_bytes(&bytes) {
+    if crate::zero_gaps::binary(&bytes) {
         return Vec::new();
     }
     let content = bytes;
@@ -3731,10 +3740,20 @@ fn fallback_search_file(
     };
     match pattern {
         CompiledPattern::Literal(literal) => {
-            literal.for_each_line_match(&content, stop, visit);
+            literal.for_each_text_match(
+                &content,
+                crate::zero_gaps::match_gap_min(&content),
+                stop,
+                visit,
+            );
         }
         CompiledPattern::Regex { compiled, .. } => {
-            compiled.for_each_line_match(&content, stop, visit);
+            compiled.for_each_text_match(
+                &content,
+                crate::zero_gaps::match_gap_min(&content),
+                stop,
+                visit,
+            );
         }
     }
     if let Some(kinds) = held_kinds.filter(|_| state.matched_this_file) {
@@ -3925,8 +3944,7 @@ fn fallback_search_file_streamed(
     };
     let size = large.reader.size_at_open();
     let mut read = 0u64;
-    let mut utf8 = crate::large_read::Utf8Check::default();
-    let mut valid_utf8 = true;
+    let mut gaps = crate::zero_gaps::Check::new(&large.head);
     let mut held: Vec<HeldMatch> = Vec::new();
     let mut same_line = 0usize;
     let mut reported_line_end = 0usize;
@@ -3940,8 +3958,9 @@ fn fallback_search_file_streamed(
         true,
         |bytes| {
             read += bytes.len() as u64;
-            if valid_utf8 {
-                valid_utf8 = utf8.feed(bytes, |_| {});
+            gaps.push(bytes, |_| {});
+            if gaps.binary(false) {
+                return Some(crate::large_read::ScanEnd::Stopped);
             }
             if deadline.passed() {
                 return Some(crate::large_read::ScanEnd::Interrupted(
@@ -3987,8 +4006,7 @@ fn fallback_search_file_streamed(
             validate_rest(
                 &mut large.reader,
                 remaining,
-                &mut utf8,
-                &mut valid_utf8,
+                &mut gaps,
                 deadline.read_at,
                 job_cancellation,
                 &mut read,
@@ -4026,7 +4044,10 @@ fn fallback_search_file_streamed(
             return Vec::new();
         }
     }
-    let valid_utf8 = valid_utf8 && utf8.finish();
+    if gaps.binary(true) {
+        return Vec::new();
+    }
+    let valid_utf8 = gaps.valid_utf8(true);
     // Counted where a whole read counts it: after the read, before the scan.
     files_searched.fetch_add(1, Ordering::Relaxed);
 
@@ -4084,21 +4105,20 @@ fn fallback_search_file_streamed(
 }
 
 /// Read the rest of a streamed file, `remaining` bytes up to its size at
-/// open, only to finish its UTF-8 check; stops as soon as the bytes are
-/// known invalid. `Some` when the deadline or cancellation stopped it. Adds
+/// open, to validate the text and all zero runs before publishing rows.
+/// Stops early for a known binary. `Some` when interrupted. Adds
 /// the bytes it reads to `read`.
-fn validate_rest(
+pub(crate) fn validate_rest(
     reader: &mut crate::bounded_io::Reader,
     remaining: u64,
-    utf8: &mut crate::large_read::Utf8Check,
-    valid_utf8: &mut bool,
+    gaps: &mut crate::zero_gaps::Check,
     deadline: Option<Instant>,
     job_cancellation: Option<&crate::executor::JobCancellation>,
     read: &mut u64,
 ) -> std::io::Result<Option<crate::large_read::Interrupted>> {
     let mut steps = crate::large_read::Steps::new(reader, remaining);
     let mut step = Vec::new();
-    while *valid_utf8 {
+    while !gaps.binary(false) {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(Some(crate::large_read::Interrupted::Deadline));
         }
@@ -4111,7 +4131,7 @@ fn validate_rest(
         if count == 0 {
             break;
         }
-        *valid_utf8 = utf8.feed(&step, |_| {});
+        gaps.push(&step, |_| {});
     }
     Ok(None)
 }
@@ -5965,6 +5985,59 @@ mod streamed_fallback_tests {
 
     const STEPS: [usize; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 13, 300];
 
+    #[test]
+    fn legacy_nul_compatibility_streamed() {
+        legacy_nul_streamed(false);
+    }
+
+    #[test]
+    fn legacy_nul_compatibility_streamed_with_a_later_gap() {
+        legacy_nul_streamed(true);
+    }
+
+    fn legacy_nul_streamed(with_gap: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("output.log");
+        let mut bytes = vec![b'x'; 1_995];
+        bytes.extend_from_slice(b"\nleft\0right\n");
+        if with_gap {
+            bytes.extend_from_slice(b"lost");
+            bytes.extend([0; 1_500]);
+            bytes.extend_from_slice(b"resume\n");
+        }
+        std::fs::write(&path, bytes).unwrap();
+        for needle in ["left.right", "left\0right"] {
+            let crate::pattern_compile::CompileResult::Ok(pattern) =
+                crate::pattern_compile::compile(needle, Default::default())
+            else {
+                panic!("pattern compiles");
+            };
+            assert!(fallback_line_matcher(&pattern).is_some());
+            let (rows, counts, _) =
+                crate::large_read::with_test_steps(4, 0, || scan(&path, &pattern, 100));
+            assert_eq!(counts, [1, 1, 1]);
+            assert_eq!((rows[0].line, rows[0].column), (2, 1));
+            assert_eq!(rows[0].line_text, "left\0right");
+            assert_eq!(rows[0].match_text, "left\0right");
+        }
+        if with_gap {
+            for (needle, count) in [("resume", 1), ("lost.*resume", 0)] {
+                let crate::pattern_compile::CompileResult::Ok(pattern) =
+                    crate::pattern_compile::compile(needle, Default::default())
+                else {
+                    panic!("pattern compiles");
+                };
+                let (rows, counts, _) =
+                    crate::large_read::with_test_steps(4, 0, || scan(&path, &pattern, 100));
+                assert_eq!(counts, [count, 1, count]);
+                if count == 1 {
+                    assert_eq!((rows[0].line, rows[0].column), (3, 1_505));
+                    assert_eq!(rows[0].line_text, "lost[1,500 zero bytes]resume");
+                }
+            }
+        }
+    }
+
     fn patterns() -> Vec<CompiledPattern> {
         let mut patterns = Vec::new();
         for (pattern, literal, case_insensitive) in [
@@ -6115,6 +6188,14 @@ mod streamed_fallback_tests {
         files.push([valid.as_slice(), &[0xFF]].concat());
         files.push([&[0xFF], valid.as_slice()].concat());
         files.push(valid);
+        // The first gap spans the header sniff and the second splits a line.
+        // A short zero run in the tail invalidates even matches before it.
+        let mut gapped = [vec![0; 1_503], b"foo one\nfoo ".to_vec()].concat();
+        gapped.extend([0; 16]);
+        gapped.extend_from_slice(b"two\nfoo three\n");
+        files.push(gapped.clone());
+        gapped.extend_from_slice(b"short\0run\n");
+        files.push(gapped);
         for (index, bytes) in files.into_iter().enumerate() {
             let path = directory.path().join(format!("file{index}.txt"));
             std::fs::write(&path, &bytes).unwrap();

@@ -55,6 +55,11 @@ import { compareSemver } from "./semver.js";
 const ONNX_CACHE_PIN_MISMATCH = `ONNX Runtime in AFT's cache doesn't match the pinned ${ONNX_RUNTIME_VERSION} build; AFT won't load it.`;
 const ONNX_CACHE_PIN_REMEDIATION = `Run: ${CLI} doctor --fix`;
 export const ONNX_CACHE_PIN_WARNING = `${ONNX_CACHE_PIN_MISMATCH} ${ONNX_CACHE_PIN_REMEDIATION}`;
+const ONNX_MANAGED_REMEDIATION = `Run \`${CLI} doctor --fix\` to download the AFT-managed ONNX Runtime.`;
+const SUBC_SYSTEM_ONNX_MESSAGE = (library: string) =>
+  `ONNX Runtime is installed at ${library}, but AFT running under CortexKit won't load it unless ORT_DYLIB_PATH names it when AFT starts.`;
+const SUBC_SYSTEM_ONNX_REMEDIATION = (library: string) =>
+  `Set ORT_DYLIB_PATH to ${library} in AFT's launch environment, then restart AFT.`;
 
 export interface DiagnosticReport {
   timestamp: string;
@@ -297,6 +302,30 @@ async function diagnoseHarness(adapter: HarnessAdapter): Promise<HarnessDiagnost
       sizeKb: existsSync(logPath) ? Math.round(statSync(logPath).size / 1024) : 0,
     },
     pluginLoad,
+  };
+}
+
+export function subcSystemOnnxIssue(harness: HarnessDiagnostic): DiagnosticIssue | null {
+  const runtime = harness.onnxRuntime;
+  if (
+    !harness.pluginLoad?.usesSubc ||
+    !harness.aftConfig.enabled ||
+    !runtime.required ||
+    !runtime.systemPath ||
+    runtime.cachedPath
+  ) {
+    return null;
+  }
+  // Finding a system library doesn't prove AFT was started with ORT_DYLIB_PATH.
+  const library = join(runtime.systemPath, getOnnxLibraryName());
+  return {
+    code: "onnx_missing",
+    severity: "medium",
+    scope: harness.displayName,
+    message: SUBC_SYSTEM_ONNX_MESSAGE(library),
+    remediation: runtime.autoDownloadable
+      ? ONNX_MANAGED_REMEDIATION
+      : SUBC_SYSTEM_ONNX_REMEDIATION(library),
   };
 }
 
@@ -587,7 +616,10 @@ export function collectDiagnosticIssues(report: DiagnosticReport): DiagnosticIss
     if (skewIssue) issues.push(skewIssue);
 
     if (h.aftConfig.enabled && h.onnxRuntime.required) {
-      if (!h.onnxRuntime.cachedPath && !h.onnxRuntime.systemPath) {
+      const subcSystem = subcSystemOnnxIssue(h);
+      if (subcSystem) {
+        issues.push(subcSystem);
+      } else if (!h.onnxRuntime.cachedPath && !h.onnxRuntime.systemPath) {
         issues.push({
           code: "onnx_missing",
           severity: "medium",
@@ -601,7 +633,7 @@ export function collectDiagnosticIssues(report: DiagnosticReport): DiagnosticIss
           // install beside the sentence that says AFT does it automatically
           // contradicts itself.
           remediation: h.onnxRuntime.autoDownloadable
-            ? `Run \`${CLI} doctor --fix\` to download the AFT-managed ONNX Runtime.`
+            ? ONNX_MANAGED_REMEDIATION
             : `Install ONNX Runtime manually (${h.onnxRuntime.installHint}); AFT has no ONNX Runtime download for ${h.onnxRuntime.platform}.`,
         });
       }
@@ -618,7 +650,7 @@ export function collectDiagnosticIssues(report: DiagnosticReport): DiagnosticIss
             : `Run \`${CLI} doctor --fix\` to refresh AFT-managed ONNX Runtime state.`,
         });
       }
-      if (h.onnxRuntime.systemCompatible === false) {
+      if (!subcSystem && h.onnxRuntime.systemCompatible === false) {
         issues.push({
           code: "onnx_incompatible",
           severity: "medium",

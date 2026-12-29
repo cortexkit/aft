@@ -488,7 +488,7 @@ mod tests {
         let writable = parent.join("writable");
         std::fs::create_dir_all(&writable).unwrap();
         let permissions = std::fs::metadata(&parent).unwrap().permissions();
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
         let resolution = writable.canonicalize();
         let result = verify_path(&path, uid(), &[writable], PROGRAM);
         std::fs::set_permissions(&parent, permissions).unwrap();

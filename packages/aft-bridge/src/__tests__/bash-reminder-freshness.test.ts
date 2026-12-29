@@ -30,3 +30,17 @@ test("bash reminder freshness remembers terminal status returned by the daemon",
   expect(await freshness.retainCurrent([reminder], "session", () => ({ send }))).toEqual([]);
   expect(send).toHaveBeenCalledTimes(1);
 });
+
+test("bash reminder freshness tells the listeners of a task about its end until they are removed", () => {
+  const freshness = new BashReminderFreshness();
+  const removed = mock(() => {});
+  const kept = mock(() => {});
+  const remove = freshness.onTerminal("bash-finished", removed);
+  freshness.onTerminal("bash-finished", kept);
+  remove();
+  freshness.rememberTerminal("bash-other");
+  expect(kept).toHaveBeenCalledTimes(0);
+  freshness.rememberTerminal("bash-finished");
+  expect(kept).toHaveBeenCalledTimes(1);
+  expect(removed).toHaveBeenCalledTimes(0);
+});

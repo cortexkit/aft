@@ -585,18 +585,19 @@ fn handle_semantic_search_with_disk_fallback(
     let extensions = crate::commands::semantic_search::planner::install_defaults();
     let import_building = false;
     let allow_disk_fallback = allow_disk_fallback || import_building;
-    if let Some((pattern_text, compiled)) = pattern {
-        return handle_pattern_request(
+    if let Some((original, pattern)) = pattern {
+        let response = handle_pattern_request(
             req,
             ctx,
             page_request,
             extensions,
             (!query.trim().is_empty()).then_some(query),
-            pattern_text,
-            &compiled,
+            pattern.text(original),
+            &pattern.compiled,
             external_root.as_deref(),
             pattern_page,
         );
+        return entry::disclose_pattern(response, original, &pattern);
     }
     if let Some(reason) = ctx
         .cache_unavailable_reason()
@@ -849,7 +850,7 @@ fn handle_pattern_request(
                 page_request,
                 extensions,
                 &plan,
-                true,
+                Some(compiled),
                 None,
                 pattern_page,
             );
@@ -1076,7 +1077,7 @@ fn split_semantic_results(
         Err(()) => return SplitSemantic::from_gap(semantic_artifacts_busy_gap()),
     };
     if !loaded {
-        return SplitSemantic::from_gap(semantic_not_loaded_gap(ctx));
+        return SplitSemantic::from_gap(semantic_not_loaded_gap());
     }
     let query_vector = match embed_query(prose, ctx) {
         Ok(vector) => vector,
@@ -1148,7 +1149,7 @@ fn split_semantic_from_data(
         return SplitSemantic::not_ready(ctx, status);
     }
     let Some(meaning) = meaning else {
-        return SplitSemantic::from_gap(semantic_not_loaded_gap(ctx));
+        return SplitSemantic::from_gap(semantic_not_loaded_gap());
     };
     let query_vector = match embed_query_for_data(prose, ctx, &meaning) {
         Ok(vector) => vector,
@@ -2083,7 +2084,7 @@ fn handle_semantic_search_inner(
                 page_request,
                 extensions,
                 engine_plan,
-                false,
+                None,
                 None,
                 None,
             ),
@@ -2434,13 +2435,14 @@ fn handle_grep_search(
     page_request: paging::ValidatedPageRequest,
     extensions: &dyn extensions::SearchExtensions,
     engine_plan: &extensions::LanePlan<'_>,
-    explicit_pattern: bool,
+    explicit: Option<&pattern_compile::CompiledPattern>,
     external: Option<&external_pattern::Corpus<'_>>,
     pattern_page: Option<&mut Option<ChildPatternPage>>,
 ) -> Response {
     // An explicit `pattern` is the agent's regex: it is never re-read as a
     // literal, and a pattern that matches nothing is reported as such rather
     // than re-run as prose.
+    let explicit_pattern = explicit.is_some();
     let auto_regex = mode == SearchMode::Regex && !explicit_pattern;
     let mut effective_mode = mode;
     let compile_literal_fallback = || -> Result<_, Response> {
@@ -2469,13 +2471,7 @@ fn handle_grep_search(
         }
     };
 
-    let compiled = match pattern_compile::compile(
-        query,
-        CompileOpts {
-            literal: mode == SearchMode::Literal,
-            ..CompileOpts::default()
-        },
-    ) {
+    let compiled = match entry::grep_search_pattern(query, mode, explicit) {
         CompileResult::Ok(compiled) => compiled,
         CompileResult::InvalidPattern { message, .. } => {
             if auto_regex {
@@ -5806,7 +5802,7 @@ fn handle_semantic_or_hybrid_search(
         SemanticIndexStatus::Disabled
         | SemanticIndexStatus::Off(_)
         | SemanticIndexStatus::Failed(_) => {
-            let gap = semantic_status_gap(ctx, &status)
+            let gap = semantic_status_gap(&status)
                 .expect("a disabled, off or failed semantic index always has a gap");
             return semantic_unavailable_or_fallback_response(
                 req,
@@ -5850,7 +5846,7 @@ fn handle_semantic_or_hybrid_search(
                     page_request,
                     extensions,
                     engine_plan,
-                    false,
+                    None,
                     None,
                     None,
                 );
@@ -5919,7 +5915,7 @@ fn handle_semantic_or_hybrid_search(
     };
     let data_meaning = data_meaning.flatten();
     if !semantic_loaded {
-        let gap = semantic_not_loaded_gap(ctx);
+        let gap = semantic_not_loaded_gap();
         return semantic_unavailable_or_fallback_response(
             req,
             ctx,
@@ -7455,8 +7451,8 @@ fn collect_degraded_grep_files(
     let permission_root = project_root.to_path_buf();
     let filters = folder_scope::filters();
     let fence = crate::context::confinement::capture();
-    let mut builder = ignore::WalkBuilder::new(project_root);
-    builder.same_file_system(true).hidden(false);
+    let mut builder = crate::project_walk::GuardedWalkBuilder::new(project_root);
+    builder.as_mut().same_file_system(true).hidden(false);
     let walker = crate::context::apply_project_ignore_rules(
         &mut builder,
         project_root,
@@ -9899,7 +9895,7 @@ mod tests {
         install_ready_search_index(&ctx, &root);
         search_status_building(&ctx);
         let req = search_status_request(STATUS_PATTERN, 1, Some(STATUS_PROSE));
-        let (_, Some((pattern, compiled))) = entry::SearchInput::parse(&req)
+        let (_, Some((pattern, prepared))) = entry::SearchInput::parse(&req)
             .map(|input| (input.query, input.pattern))
             .unwrap()
         else {
@@ -9921,7 +9917,7 @@ mod tests {
             &root,
             STATUS_PROSE,
             pattern,
-            &compiled,
+            &prepared.compiled,
             false,
             None,
             None,
@@ -16331,15 +16327,15 @@ mod split_request_tests {
 
     /// An uncompilable pattern is refused with grep's `invalid_pattern` code and
     /// grep's error text, whether or not `query` is also given. Benchmark
-    /// harnesses send `pattern: "["` and rely on this code to detect that the
-    /// engine supports `pattern`.
+    /// harnesses send an invalid escape and rely on this code to detect that
+    /// the engine supports `pattern`.
     #[test]
     fn invalid_pattern_is_refused_with_the_invalid_pattern_code() {
         let (_dir, root) = project();
         let ctx = context(&root);
         for params in [
-            serde_json::json!({ "pattern": "[" }),
-            serde_json::json!({ "query": "how is config loaded", "pattern": "[" }),
+            serde_json::json!({ "pattern": r"\q" }),
+            serde_json::json!({ "query": "how is config loaded", "pattern": r"\q" }),
         ] {
             let response = search(&ctx, params);
             assert_eq!(response["success"], false, "{response}");

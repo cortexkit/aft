@@ -98,7 +98,9 @@ pub(crate) fn project_held_ledger_result(
     source: Option<&[u8]>,
     include_structured: bool,
 ) -> Result<crate::db::call_ledger::RecordedFrame, String> {
-    let frame = Frame::build(frame.ty, control_flags(), 1, 1, 1, frame.body.clone())
+    let mut body = frame.body.clone();
+    let display = super::harness_display_wire::take(&mut body);
+    let frame = Frame::build(frame.ty, control_flags(), 1, 1, 1, body)
         .map_err(|error| error.to_string())?;
     let mut outgoing = WriterFrame::retained_tool_response_with_source(
         frame,
@@ -118,8 +120,16 @@ pub(crate) fn project_held_ledger_result(
     outgoing
         .project_tool_result()
         .map_err(|error| error.to_string())?;
+    let mut body = outgoing.frame.body;
+    if let Some(display) = display {
+        super::harness_display_wire::append(
+            &mut body,
+            &display,
+            super::result_body::MAX_RESULT_BYTES - 1,
+        );
+    }
     Ok(crate::db::call_ledger::RecordedFrame {
-        ty: outgoing.header.ty,
-        body: outgoing.frame.body,
+        ty: outgoing.frame.header.ty,
+        body,
     })
 }

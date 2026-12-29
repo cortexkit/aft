@@ -1,0 +1,48 @@
+{
+  "tool": "edit",
+  "name": "crlf-emoji",
+  "args": {
+    "path": "note.txt",
+    "oldString": "ältere",
+    "newString": "neuere"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "created": false,
+    "diff": {
+      "before": "erste\r\nältere 🌱\r\nEnde ohne Newline",
+      "after": "erste\r\nneuere 🪴\r\nEnde ohne Newline",
+      "additions": 1,
+      "deletions": 1
+    },
+    "formatted": false,
+    "replacements": 1,
+    "edits_applied": 1
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "diff": "Index: /harness-fixture/note.txt\n===================================================================\n--- /harness-fixture/note.txt\n+++ /harness-fixture/note.txt\n@@ -1,3 +1,3 @@\n erste\r\n+neuere 🪴\r\n-ältere 🌱\r\n Ende ohne Newline\n",
+      "filediff": {
+        "file": "/harness-fixture/note.txt",
+        "patch": "Index: /harness-fixture/note.txt\n===================================================================\n--- /harness-fixture/note.txt\n+++ /harness-fixture/note.txt\n@@ -1,3 +1,3 @@\n erste\r\n+neuere 🪴\r\n-ältere 🌱\r\n Ende ohne Newline\n",
+        "additions": 1,
+        "deletions": 1
+      },
+      "files": [
+        {
+          "file": "/harness-fixture/note.txt",
+          "patch": "Index: /harness-fixture/note.txt\n===================================================================\n--- /harness-fixture/note.txt\n+++ /harness-fixture/note.txt\n@@ -1,3 +1,3 @@\n erste\r\n+neuere 🪴\r\n-ältere 🌱\r\n Ende ohne Newline\n",
+          "additions": 1,
+          "deletions": 1,
+          "status": "modified"
+        }
+      ],
+      "diagnostics": {},
+      "title": "note.txt"
+    }
+  }
+}

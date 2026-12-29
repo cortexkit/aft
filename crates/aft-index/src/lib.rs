@@ -16,6 +16,7 @@ use aft_edit::imports;
 use aft_edit::{edit, format};
 use aft_parse::{callgraph, callgraph_extractor, parser};
 
+pub mod agent_pattern;
 pub mod callgraph_store;
 pub mod calls;
 pub mod data_layer;
@@ -31,6 +32,7 @@ pub mod local_embed;
 pub mod luau;
 pub mod memory_census;
 mod model_download;
+mod ort_install;
 pub mod ort_pin;
 pub mod query_shape;
 pub mod search_b2;
@@ -43,3 +45,5 @@ pub mod url_fetch;
 #[doc(hidden)]
 pub mod watcher_backend;
 pub mod watcher_filter;
+#[doc(hidden)]
+pub mod zero_gaps;

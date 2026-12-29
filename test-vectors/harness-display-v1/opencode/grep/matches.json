@@ -1,0 +1,34 @@
+{
+  "tool": "grep",
+  "name": "matches",
+  "args": {
+    "pattern": "Grüße"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "matches": [
+      {
+        "file": "note.txt",
+        "line": 1,
+        "content": "Grüße"
+      }
+    ],
+    "total_matches": 1,
+    "rendered_matches": 1,
+    "complete": true,
+    "truncated": false
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "matches": 1,
+      "total_matches": 1,
+      "rendered_matches": 1,
+      "complete": true,
+      "truncated": false
+    }
+  }
+}

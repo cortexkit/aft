@@ -425,6 +425,10 @@ fn run_entry() -> std::process::ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
+    #[cfg(target_os = "macos")]
+    if args.first().is_some_and(|arg| arg == "--guarded-search") {
+        return cli::sandbox_launch::guarded_search::run(&args[1..]);
+    }
     // sudo askpass receives only the prompt as an argument, so it selects the
     // helper by executable name instead of the explicit helper-mode token.
     // Check before argument parsing, which would reject the prompt as a command.
@@ -441,11 +445,11 @@ fn run_entry() -> std::process::ExitCode {
             std::process::exit(code);
         }
         if invocation.version_requested() {
-            println!("aft {}", env!("CARGO_PKG_VERSION"));
+            cortexkit_cli_output::outln!("aft {}", env!("CARGO_PKG_VERSION"));
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--causes" {
-            print!("{}", doctor::cause_list().to_json());
+            print_document(&doctor::cause_list().to_json());
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--manifest" {
@@ -453,10 +457,8 @@ fn run_entry() -> std::process::ExitCode {
                 option_env!("AFT_BUILD_GIT_SHA"),
                 option_env!("AFT_BUILD_GIT_SHA_ABSENCE_REASON"),
             );
-            println!(
-                "{}",
-                serde_json::to_string(&manifest).expect("serialize AFT manifest")
-            );
+            let manifest = serde_json::to_string(&manifest).expect("serialize AFT manifest");
+            print_document(&format!("{manifest}\n"));
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.is_doctor() {
@@ -481,6 +483,15 @@ fn run_cache_command(path: &str, argv: Vec<std::ffi::OsString>) -> i32 {
             cli::help::print_usage("cache");
             0
         }
+    }
+}
+
+/// Print a document that another program reads. It exits with an error if the
+/// document can't be handed over.
+fn print_document(document: &str) {
+    if let Err(error) = cortexkit_cli_output::write_all(document.as_bytes()) {
+        cortexkit_cli_output::errln!("aft: could not write the output: {error}");
+        std::process::exit(1);
     }
 }
 
@@ -598,7 +609,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // floor, so it must stay side-effect free: no storage, no logging, no
     // PATH probe.
     if invocation.path() == "--formats" {
-        println!("{}", aft::persisted_format::formats_json());
+        print_document(&format!("{}\n", aft::persisted_format::formats_json()));
         return;
     }
 
@@ -827,9 +838,9 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         // Nothing is known yet about settings approval, so leave the user's
         // settings file as it is until the service has said that it is off.
         aft_base::settings_approval::expect_service();
-        // Pass the user file path to Subconscious in the settings declaration.
-        // Only a daemon that does not advertise config.gate uses the legacy file read.
-        let user_config_path = aft::subc_config::startup_cortexkit_user_config_path();
+        // Keep the selected user file for the lifetime of the module, including
+        // local reads when a service cannot supply its settings.
+        let user_config_path = aft::subc_config::startup_module_user_config_path();
         // AFT_TEST_HOLD_ORT_SECTION holds an ORT section open during shutdown,
         // without loading ORT or relying on inference speed. Release builds
         // ignore the environment variable.
@@ -5460,7 +5471,8 @@ mod policy_environment_startup_tests {
         for (call, expected_count) in [
             ("aft::subc::AdoptedRegistration::adopt(", 1),
             ("cli::fix_config::run(", 1),
-            ("aft::subc_config::startup_cortexkit_user_config_path(", 2),
+            ("aft::subc_config::startup_cortexkit_user_config_path(", 1),
+            ("aft::subc_config::startup_module_user_config_path(", 1),
             ("AppContext::from_app(", 2),
             ("Config::default(", 2),
         ] {

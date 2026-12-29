@@ -256,7 +256,7 @@ pub(super) fn handle(
             page_request,
             extensions,
             &plan,
-            true,
+            Some(compiled),
             Some(&corpus),
             None,
         );

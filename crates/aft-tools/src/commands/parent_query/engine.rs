@@ -396,12 +396,14 @@ pub(super) fn search(req: &RawRequest, ctx: &AppContext, session: &ParentSession
 }
 
 fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSession) -> Response {
-    let semantic_search::entry::SearchInput { query, pattern } =
-        match semantic_search::entry::SearchInput::parse(req) {
-            Ok(input) => input,
-            Err(response) => return response,
-        };
-    let pattern = pattern.map(|(text, _)| text);
+    let semantic_search::entry::SearchInput {
+        query,
+        pattern: prepared,
+    } = match semantic_search::entry::SearchInput::parse(req) {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    let pattern = prepared.as_ref().map(|(text, pattern)| pattern.text(text));
     let query_for_embedding = (!query.trim().is_empty()).then_some(query);
     let top_k = req
         .params
@@ -567,6 +569,9 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         }
         params.insert("top_k".into(), json!(merge_limit));
         params.insert("include_tests".into(), json!(include_tests));
+        if let Some(pattern) = pattern {
+            params.insert("pattern".into(), json!(pattern));
+        }
         if scope != session.root() && scope.starts_with(&child.root) {
             params.insert("path".into(), json!(scope));
         }
@@ -817,6 +822,12 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     );
     if let Some(off) = meaning_off {
         semantic_search::end_with_meaning_off(&mut body, req.session(), off);
+    }
+    if searched {
+        let repair = prepared
+            .as_ref()
+            .and_then(|(_, pattern)| pattern.repair.as_ref());
+        crate::commands::grep::disclose_pattern_repair(&mut body, repair);
     }
     Response::success(&req.id, body)
 }

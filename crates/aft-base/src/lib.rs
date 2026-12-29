@@ -100,6 +100,7 @@ pub mod git_root_resolution;
 pub mod github_address;
 pub mod give_way;
 pub mod grammar_state;
+pub mod guarded_search;
 pub mod harness;
 pub mod harness_partition_guard;
 pub mod held_entry;

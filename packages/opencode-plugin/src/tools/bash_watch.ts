@@ -13,6 +13,7 @@ import {
   isTerminalStatus,
   maxWatchTimeoutMs,
   parseBashWaitPattern,
+  pauseForWatchNews,
   renderDescription,
   resolveBashTaskId,
   resolveWatchTimeoutMs,
@@ -34,6 +35,7 @@ import type { ToolContext, ToolDefinition } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
 import {
   consumeBgCompletion,
+  existingBgReminderFreshness,
   markBgCompletionDelivered,
   markExplicitControl,
   markTaskWaiting,
@@ -43,7 +45,7 @@ import {
 import { resolveBashConfig } from "../config.js";
 import { markLostTask, withMessageTask } from "../message-calls.js";
 import { resolveSubagentStatus } from "../shared/subagent-detect.js";
-import { clearSyncWatchAbort, isSyncWatchAborted } from "../sync-watch-abort.js";
+import { clearSyncWatchAbort, isSyncWatchAborted, onSyncWatchAbort } from "../sync-watch-abort.js";
 import type { PluginContext } from "../types.js";
 import {
   allowV2WatchWake,
@@ -499,6 +501,11 @@ export async function waitForBashStatus(
   // Clear any stale abort flag from a previous turn so it doesn't insta-abort
   // this new wait. A substituted task continues a wait that already did this.
   if (!keepAbortFlag) clearSyncWatchAbort(runtime.sessionID);
+  // Another wait of this session can clear the flag before this wait reads it.
+  let messageHeard = isSyncWatchAborted(runtime.sessionID);
+  const stopHearing = onSyncWatchAbort(runtime.sessionID, () => {
+    messageHeard = true;
+  });
   markTaskWaiting(runtime.sessionID, taskId);
   let sawTerminal = false;
   let lastData: Record<string, unknown> | undefined;
@@ -530,7 +537,7 @@ export async function waitForBashStatus(
           throw err;
         }
         busySince ??= watchClock.now();
-        if (isSyncWatchAborted(runtime.sessionID)) {
+        if (messageHeard || isSyncWatchAborted(runtime.sessionID)) {
           return withWaited(lastData ?? unavailableSnapshot(), waited("user_message"));
         }
         // A wait with no deadline still gives up on a bridge that has not
@@ -582,7 +589,7 @@ export async function waitForBashStatus(
       // turn ends promptly. The match/exit checks above win over abort —
       // if the task already matched or exited in this iteration, we return
       // that result instead of aborting.
-      if (isSyncWatchAborted(runtime.sessionID)) {
+      if (messageHeard || isSyncWatchAborted(runtime.sessionID)) {
         return withWaited(data, waited("user_message"));
       }
       const waitPastDeadline =
@@ -593,9 +600,21 @@ export async function waitForBashStatus(
         return withWaited(data, waited("timeout", scan?.incomplete(false)));
       }
       if (outputPending) continue;
-      await pause(waitPastDeadline);
+      if (scan || waitPastDeadline) {
+        await pause(waitPastDeadline);
+        continue;
+      }
+      await pauseForWatchNews(elapsedMs(), deadline - watchClock.now(), {
+        taskId,
+        sessionID: runtime.sessionID,
+        // markTaskWaiting made the state of this session.
+        ends: existingBgReminderFreshness(runtime.sessionID),
+        messages: { isSyncWatchAborted, onSyncWatchAbort },
+        signal: abortSignal,
+      });
     }
   } finally {
+    stopHearing();
     if (!sawTerminal) unmarkTaskWaiting(runtime.sessionID, taskId);
   }
 }

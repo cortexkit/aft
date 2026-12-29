@@ -106,7 +106,7 @@ fn a_file_that_cannot_be_read_is_named() {
             ),
         ],
         |root| {
-            let locked = std::fs::Permissions::from_mode(0);
+            let locked = std::fs::Permissions::from_mode(0o000);
             std::fs::set_permissions(root.join("caller.c"), locked).unwrap();
         },
     );

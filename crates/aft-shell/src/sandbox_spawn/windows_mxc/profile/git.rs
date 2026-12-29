@@ -72,9 +72,10 @@ pub(super) fn add(
             .last()
             .map(|(_, value)| value)
     };
-    if setting("extensions.worktreeconfig")
-        .is_some_and(|value| ["true", "yes", "on", "1"].contains(&&*value.to_ascii_lowercase()))
-    {
+    // Git also counts every number but 0 as true.
+    if setting("extensions.worktreeconfig").is_some_and(|value| {
+        !["false", "no", "off", "0", ""].contains(&&*value.to_ascii_lowercase())
+    }) {
         // Git now reads this file. Closing an absent name makes Windows answer
         // "access denied" instead of "not found", which ends every Git command.
         // An empty file means the same to Git and can be made read-only.

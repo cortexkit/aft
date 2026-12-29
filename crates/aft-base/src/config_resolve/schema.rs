@@ -93,7 +93,7 @@ pub fn editor_schema() -> Value {
     let sandbox = fields.get_mut("sandbox").expect("sandbox schema");
     sandbox["title"] = json!("Command sandbox");
     let head = &mut sandbox["properties"]["profile"]["properties"]["head"];
-    head["description"] = json!("Choose how strictly AFT limits a main agent's shell commands. Without the CortexKit service, the default is `off`.");
+    head["description"] = json!("Choose how strictly AFT limits a main agent's shell commands.");
     head["default"] = json!(crate::config::SandboxRoles::SERVICE_HEAD_DEFAULT);
     let close_data = &mut sandbox["properties"]["close_cortexkit_data"];
     close_data["title"] = json!("Keep file tools out of the CortexKit data folder");
@@ -312,6 +312,10 @@ mod tests {
                 || key.0.ends_with(".sandbox.write_allow")
                 || key.0.ends_with(".api_key_env")
             {
+                continue;
+            }
+            // The old text named folders that the settings file no longer has.
+            if key == (String::new(), "description") {
                 continue;
             }
             // The index of an idle checkout leaves the disk now, too. The others

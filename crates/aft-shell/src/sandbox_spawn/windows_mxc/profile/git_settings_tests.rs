@@ -200,8 +200,21 @@ fn mxc_profile_makes_the_worktree_settings_readable_once_git_asks_for_them() {
     assert!(has(&before.write_deny, &own));
     assert!(!own.exists(), "Git doesn't read the file yet");
 
-    let set = ["config", "extensions.worktreeConfig", "true"];
-    assert!(git(&base, &root, &set).status.success());
+    let set = |value| {
+        let args = ["config", "extensions.worktreeConfig", value];
+        assert!(git(&base, &root, &args).status.success());
+    };
+    for off in ["false", "0"] {
+        set(off);
+        build();
+        assert!(!own.exists(), "{off}");
+    }
+    // Any other number means true to Git, like the word.
+    set("2");
+    build();
+    assert!(own.exists());
+    fs::remove_file(&own).unwrap();
+    set("true");
     let after = build();
     assert_eq!(fs::read(&own).unwrap(), b"");
     assert!(has(&after.write_deny, &own));

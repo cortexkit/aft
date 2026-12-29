@@ -38,10 +38,35 @@ pub(super) fn is_file_refusal(error: &readiness::ControlError) -> bool {
     ))
 }
 
+pub(super) fn is_module_path_refusal(error: &readiness::ControlError, file: &str) -> bool {
+    Path::new(file).file_name() == Some(aft_base::subc_config::MODULE_USER_CONFIG_NAME.as_ref())
+        && matches!(error, readiness::ControlError::Refused { code, .. } if code == "path_invalid")
+}
+
 pub(super) enum Recovery {
     /// Old names in the file now have their current ones; ask the service again.
     Rewritten,
     Own(Box<OwnView>),
+}
+
+/// A service that refused the path cannot reread it after a rewrite. Parse the
+/// selected file as it stands, without treating it as approved.
+pub(super) async fn recover_undeclared(
+    approval: Option<bool>,
+    file: &str,
+    schema: &Arc<Schema>,
+) -> (ConfigView, Option<FileNotice>) {
+    match recover(approval, file, schema, false).await {
+        Recovery::Own(own) => {
+            let notice = (!matches!(
+                own.notice.skipped,
+                Some(cortexkit_causes::Value::Names { total: 0, .. })
+            ))
+            .then_some(own.notice);
+            (own.view, notice)
+        }
+        Recovery::Rewritten => unreachable!("recovery did not request a rewrite"),
+    }
 }
 
 pub(super) struct OwnView {

@@ -44,6 +44,9 @@ const WAIT_MARKERS: &[&str] = &[
     "semaphore_wait_trap",
     "semaphore_timedwait_trap",
     "__psynch_cvwait",
+    // `sample` sometimes ends the stack of a sleeping thread one frame above
+    // the system call.
+    "_pthread_cond_wait",
     "kevent",
     "__semwait_signal",
     "mach_msg2_trap",
@@ -75,25 +78,21 @@ pub fn run(args: Vec<OsString>) -> Result<(), ProfileError> {
             Ok(census) => census,
             Err(_) => {
                 if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({"error": "AFT memory census unavailable: no daemon is connected."})
-                    );
+                    print_json(
+                        &serde_json::json!({"error": "AFT memory census unavailable: no daemon is connected."}),
+                    )?;
                 } else {
-                    println!("AFT memory census unavailable: no daemon is connected.");
+                    cortexkit_cli_output::outln!(
+                        "AFT memory census unavailable: no daemon is connected."
+                    );
                 }
                 return Ok(());
             }
         };
         if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&census).map_err(|error| {
-                    ProfileError::runtime(format!("could not render memory census JSON: {error}"))
-                })?
-            );
+            print_json(&census)?;
         } else {
-            print!("{}", render_memory_census_human(&census));
+            cortexkit_cli_output::out!("{}", render_memory_census_human(&census));
         }
         return Ok(());
     }
@@ -126,14 +125,9 @@ pub fn run(args: Vec<OsString>) -> Result<(), ProfileError> {
             before
         };
         if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&census).map_err(|error| {
-                    ProfileError::runtime(format!("could not render write census JSON: {error}"))
-                })?
-            );
+            print_json(&census)?;
         } else {
-            print!("{}", render_writes_census_human(&census));
+            cortexkit_cli_output::out!("{}", render_writes_census_human(&census));
         }
         return Ok(());
     }
@@ -213,12 +207,7 @@ pub fn run(args: Vec<OsString>) -> Result<(), ProfileError> {
         report.raw_sample = Some(captured.raw);
     }
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|error| ProfileError::runtime(
-                format!("could not render JSON: {error}")
-            ))?
-        );
+        print_json(&report)?;
     } else {
         print_human(&report);
     }
@@ -3068,8 +3057,17 @@ fn census_signed_bytes(value: &serde_json::Value) -> String {
     )
 }
 
+/// For another program, so a reader that is gone is an error.
+fn print_json(report: &impl serde::Serialize) -> Result<(), ProfileError> {
+    let mut text = serde_json::to_string_pretty(report)
+        .map_err(|error| ProfileError::runtime(format!("could not render JSON: {error}")))?;
+    text.push('\n');
+    cortexkit_cli_output::write_all(text.as_bytes())
+        .map_err(|error| ProfileError::runtime(format!("could not write the JSON: {error}")))
+}
+
 fn print_human(report: &ProfileReport) {
-    print!("{}", render_human(report));
+    cortexkit_cli_output::out!("{}", render_human(report));
 }
 
 fn render_human(report: &ProfileReport) -> String {
@@ -4535,6 +4533,16 @@ mod tests {
         let report = thread_report(&thread);
         assert_eq!(report.running_samples, 0);
         assert_eq!(report.waiting_samples, 12);
+    }
+
+    #[test]
+    fn a_wait_without_its_system_call_frame_is_not_running() {
+        assert!(is_wait_frame(
+            "_pthread_cond_wait (in libsystem_pthread.dylib) + 992"
+        ));
+        assert!(!is_wait_frame(
+            "_pthread_cond_signal (in libsystem_pthread.dylib) + 12"
+        ));
     }
 
     #[test]

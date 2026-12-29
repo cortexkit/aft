@@ -335,7 +335,7 @@ fn finish(
             );
         }
     };
-    let result = finish_tool_call_response(
+    let mut result = finish_tool_call_response(
         &entry.bare_name,
         &entry.format_context,
         response,
@@ -343,6 +343,16 @@ fn finish(
         Some(&finalizer),
         Some(&mut entry.phase_trace),
     );
+    if let Some(ctx) = &ctx {
+        tool_dispatch::harness_display::attach(
+            tool_dispatch::harness_display::enabled(ctx, identity),
+            &entry.bare_name,
+            &Value::Null,
+            &mut result,
+            &identity.project_root,
+            None,
+        );
+    }
     // A call is deferred only on its first run, so there is no earlier error
     // for a success to replace, and settlement ignores a saved success.
     if let (Some(_), Some(key), false) = (&ctx, entry.ledger_key, result.response.success) {

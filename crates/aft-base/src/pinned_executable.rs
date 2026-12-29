@@ -21,6 +21,8 @@ pub use app_folder::fixture as app_fixture;
 mod linux_image;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub use linux_image::prepare_fixture_pin;
+#[cfg(target_os = "linux")]
+pub use linux_image::ImageCleanup;
 
 #[rustfmt::skip]
 test_support_visibility! {
@@ -36,9 +38,8 @@ struct PinnedExecutable {
     /// The pinned app folder, held open, when the program lies in one.
     #[cfg(target_os = "macos")]
     app: Option<app_folder::AppFolder>,
-    /// Held shared while a task takes a lease on the app, and exclusively
-    /// while the exiting daemon decides whether the pin may go.
-    #[cfg(target_os = "macos")]
+    /// Keep the daemon's reference in place while a task takes its own lease.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     leases: std::sync::RwLock<()>,
     state: Mutex<PinState>,
 }
@@ -79,11 +80,10 @@ struct TaskImage {
 }
 
 const OWNER_LOCK: &str = "owner.lock";
-/// An empty file in the folder of a pinned app. Every task that uses the pin
-/// holds a hard link to it, so the pin is in use while it has several names.
+/// An empty file beside a pin with a hard link for each task using the pin.
 /// Files of the app itself must never get a second name: macOS can then take a
 /// running program for the other name and find its signature broken.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const TASK_LEASE: &str = "task.lease";
 /// The daemon's own second name for the program it was started from.
 #[cfg(windows)]
@@ -270,7 +270,7 @@ fn prepare_from(
         #[cfg(not(target_os = "linux"))]
         let owner = owner_lock(&directory)?;
         #[cfg(target_os = "linux")]
-        let (executable, pin_identity) = image_key.pin(&run, &source_file)?;
+        let (executable, pin_identity) = image_key.pin(&run, &source_file, &directory)?;
         #[cfg(target_os = "macos")]
         let (executable, app) = {
             let (executable, app) = match &source.app {
@@ -308,7 +308,7 @@ fn prepare_from(
             directory: directory.clone(),
             #[cfg(target_os = "macos")]
             app,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             leases: std::sync::RwLock::new(()),
             state: Mutex::new(PinState {
                 owner: Some(owner),
@@ -409,33 +409,50 @@ fn cleanup(run: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 enum TaskLease {
-    /// The pin has no lease file: it holds a bare program, of which every
-    /// task has a copy or a link of its own.
+    /// The pin predates Linux leases or holds a bare macOS program.
     None,
     Free,
     InUse,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn task_lease(pin: &Path) -> TaskLease {
     use std::os::unix::fs::MetadataExt;
     match pin.join(TASK_LEASE).symlink_metadata() {
-        Ok(metadata) if metadata.nlink() == 1 => TaskLease::Free,
+        Ok(metadata) if metadata.is_file() && metadata.nlink() == 1 => TaskLease::Free,
         Err(error) if error.kind() == io::ErrorKind::NotFound => TaskLease::None,
         // What can't be read is not proof that no task uses the pin.
         Ok(_) | Err(_) => TaskLease::InUse,
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn create_task_lease(pin: &Path) -> io::Result<()> {
     crate::private_storage::options()
         .write(true)
         .create_new(true)
         .open(pin.join(TASK_LEASE))
         .map(drop)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn link_task_lease(
+    pin: &Path,
+    task: &Path,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    link(&pin.join(TASK_LEASE), &task.join(TASK_LEASE))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_linked_image(task: &Path, has_image: bool) -> io::Result<bool> {
+    if has_image {
+        return Ok(true);
+    }
+    std::fs::remove_file(task.join(TASK_LEASE))?;
+    Ok(false)
 }
 
 /// The daemon pins its program before its log is open, so these lines wait
@@ -552,6 +569,7 @@ impl PinnedExecutable {
             (_, state.pin_identity) = state.image_key.pin(
                 self.directory.parent().expect("pin owner directory in run"),
                 &state.source,
+                &self.directory,
             )?;
         }
         #[cfg(target_os = "macos")]
@@ -584,12 +602,12 @@ impl PinnedExecutable {
 
     fn cleanup_at_exit(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let _leases = self.leases.write().unwrap_or_else(|e| e.into_inner());
         state.owner.take();
-        // A later start removes the pin when its last task is gone.
         #[cfg(target_os = "macos")]
         if matches!(task_lease(&self.directory), TaskLease::InUse) {
+            // A later start removes the pin when its last task is gone.
             return;
         }
         let _ = std::fs::remove_dir_all(&self.directory);
@@ -613,7 +631,7 @@ impl PinnedExecutable {
         #[cfg(unix)]
         {
             #[cfg(target_os = "linux")]
-            std::os::unix::fs::symlink(&executable, &destination)?;
+            self.retain_linux_task(&executable, &directory, &destination)?;
             let entry = self.directory.join("shims/gh");
             let retained = directory.join("shims/gh");
             match std::fs::symlink_metadata(&entry) {
@@ -652,6 +670,42 @@ impl PinnedExecutable {
             #[cfg(not(target_os = "linux"))]
             program,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retain_linux_task(&self, executable: &Path, task: &Path, link: &Path) -> io::Result<()> {
+        let _leases = self.leases.read().unwrap_or_else(|e| e.into_inner());
+        let pin = executable
+            .parent()
+            .expect("Linux executable in image directory");
+        // A legacy pin must stay unleased: existing tasks can reference it
+        // without lease links. Cleanup checks their running commands instead.
+        if !matches!(task_lease(pin), TaskLease::None) {
+            // Link from the daemon's reference so a completed shutdown cannot
+            // hand out a lease while another daemon is clearing the image.
+            match link_task_lease(&self.directory, task, |from, to| {
+                std::fs::hard_link(from, to)
+            }) {
+                Ok(()) => {
+                    if !check_linked_image(
+                        task,
+                        executable
+                            .symlink_metadata()
+                            .is_ok_and(|meta| meta.is_file()),
+                    )? {
+                        return Err(io::Error::other(
+                            "the pinned executable disappeared while taking a lease",
+                        ));
+                    }
+                }
+                // Task storage can be on another filesystem. Keep the symlink;
+                // cleanup checks whether a running command's gh path uses it.
+                Err(error) => {
+                    tracing::debug!(error = %error, "keeping a command's program copy without a lease");
+                }
+            }
+        }
+        std::os::unix::fs::symlink(executable, link)
     }
 
     /// Put the program into the task's folder and return the path from which
@@ -694,16 +748,18 @@ impl PinnedExecutable {
         mut enter: impl FnMut(TaskImageStep),
         link: impl Fn(&Path, &Path) -> io::Result<()>,
     ) -> io::Result<PathBuf> {
-        let lease = directory.join(TASK_LEASE);
         for _ in 0..3 {
             let program = self.path_observed(&mut enter)?;
             enter(TaskImageStep::Retain);
             let _leases = self.leases.read().unwrap_or_else(|e| e.into_inner());
-            match link(&self.directory.join(TASK_LEASE), &lease) {
+            match link_task_lease(&self.directory, directory, &link) {
                 // From here on nobody removes the pin. Somebody may have done
                 // so just before, and then it is repaired once more.
-                Ok(()) if self.has_image() => return Ok(program),
-                Ok(()) => std::fs::remove_file(&lease)?,
+                Ok(()) => {
+                    if check_linked_image(directory, self.has_image())? {
+                        return Ok(program);
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
                     crate::slog_warn!("copying the pinned app for a task: no lease: {error}");
@@ -1394,6 +1450,18 @@ pub mod tests {
         let image = pin.task_image(task.path(), |_| {}).unwrap().directory;
         pin.cleanup_at_exit();
         assert!(!pin.directory.exists());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let daemon_lease = pin
+                .executable
+                .with_file_name(TASK_LEASE)
+                .metadata()
+                .unwrap();
+            let task_lease = image.join(TASK_LEASE).metadata().unwrap();
+            assert_eq!(daemon_lease.nlink(), 2);
+            assert_eq!(task_lease.ino(), daemon_lease.ino());
+        }
         assert_eq!(
             std::fs::read_link(image.join("shims/gh")).unwrap(),
             image.join("aft")

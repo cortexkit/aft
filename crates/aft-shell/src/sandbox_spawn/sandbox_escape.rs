@@ -182,8 +182,14 @@ impl ProgramOffer {
 #[cfg(unix)]
 #[derive(Clone, Debug)]
 pub(super) struct OfferBasis {
-    programs: std::collections::BTreeSet<PathBuf>,
+    programs: Result<std::collections::BTreeSet<PathBuf>, ProgramOfferRefusal>,
     saved: std::sync::Arc<SavedAuthority>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramOfferRefusal {
+    AgentWritable,
 }
 
 #[cfg(any(unix, windows))]
@@ -249,7 +255,8 @@ pub fn program_offer(
 #[cfg(unix)]
 pub struct ProgramOfferDraft {
     grant_id: String,
-    member: AlwaysPrograms,
+    root: PathBuf,
+    member: Result<AlwaysPrograms, ProgramOfferRefusal>,
     saved: std::sync::Arc<SavedAuthority>,
     project_id: Option<String>,
 }
@@ -266,9 +273,18 @@ pub fn draft_program_offer(
         let grant = store.grants.get(grant_id)?;
         (grant.root.clone(), grant.escape_card.programs.clone()?)
     };
+    let member = match basis.programs {
+        Ok(programs) => Ok(AlwaysPrograms::for_project(&root, &programs)?),
+        Err(reason) => {
+            root.to_str()
+                .filter(|s| AlwaysPrograms::path_is_representable(s))?;
+            Err(reason)
+        }
+    };
     Some(ProgramOfferDraft {
         grant_id: grant_id.to_owned(),
-        member: AlwaysPrograms::for_project(&root, &basis.programs)?,
+        root,
+        member,
         saved: basis.saved,
         project_id: None,
     })
@@ -280,7 +296,7 @@ impl ProgramOfferDraft {
         mut self,
         lookup: impl FnOnce(&Path) -> aft_base::project_permission::ProjectLookup,
     ) -> Option<Self> {
-        let project = lookup(Path::new(&self.member.project_root));
+        let project = lookup(&self.root);
         if matches!(
             project,
             aft_base::project_permission::ProjectLookup::Unavailable
@@ -295,15 +311,14 @@ impl ProgramOfferDraft {
         &self.grant_id
     }
 
-    /// Freeze the offered member once, when filing the card for this token.
-    /// `current` must be read under the database lock that files the card. If
-    /// it differs from what the programs were proved against, the card offers
-    /// nothing to save.
-    pub fn offer(
+    /// Resolve the offer when filing the card. If the saved authority has
+    /// changed, neither an offer nor an explanation based on it is current.
+    /// `current` must be read under the database lock that files the card.
+    pub fn resolve(
         self,
         ctx: &dyn super::SandboxHost,
         current: &SavedAuthority,
-    ) -> Option<std::sync::Arc<ProgramOffer>> {
+    ) -> Option<Result<std::sync::Arc<ProgramOffer>, ProgramOfferRefusal>> {
         if !current.program_store_writable || *self.saved != *current {
             return None;
         }
@@ -312,15 +327,22 @@ impl ProgramOfferDraft {
         if grant.consumed || std::time::Instant::now() >= grant.expires_at {
             return None;
         }
+        // A refusal may still be needed if the worker has to ask its head
+        // again before filing. Only a program offer consumes the draft basis.
+        grant.escape_card.programs.as_ref()?;
+        let member = match self.member {
+            Ok(member) => member,
+            Err(reason) => return Some(Err(reason)),
+        };
         grant.escape_card.programs.take()?;
         let offer = std::sync::Arc::new(ProgramOffer {
-            member: self.member,
+            member,
             project_id: self.project_id,
             save: Default::default(),
             watch: Default::default(),
         });
         grant.escape_card.offer = Some(offer.clone());
-        Some(offer)
+        Some(Ok(offer))
     }
 }
 

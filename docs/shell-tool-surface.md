@@ -30,6 +30,8 @@ background is on, so stale arguments never produce an error.
 
 ## Tools
 
+In local POSIX shell commands, `cd $DIR` fails instead of going home if the unquoted expansion supplies no folder, unless the command text also contains a literal bare `cd` or defines its own `cd` function.
+
 | Tool | Registered when |
 |---|---|
 | `bash` | not in `disabled_tools` (`bash.enabled: false` keeps it; the engine answers `bash_disabled`) |

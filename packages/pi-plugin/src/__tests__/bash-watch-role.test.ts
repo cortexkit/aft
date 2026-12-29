@@ -6,6 +6,7 @@ import { __resetSyncWatchAbortForTests, signalSyncWatchAbort } from "../sync-wat
 import { resolveSessionId } from "../tools/_shared.js";
 import { registerBashTool, watchCallerRole } from "../tools/bash.js";
 import type { PluginContext } from "../types.js";
+import { useFakeWatchClock } from "./tool-test-utils.js";
 
 // bash_watch words its timeout reply, and picks its default deadline, by the
 // caller's role. Pi has no parent-session link, so a headless context
@@ -91,27 +92,6 @@ async function watch(
   })) as ToolResult;
 }
 
-/**
- * Replaces the bash_watch clock with simulated time: each sleep advances the
- * clock by its duration and returns at once, so minutes of waiting run in
- * milliseconds. Call `restore` when done.
- */
-function useFakeWatchClock(): { now: () => number; restore: () => void } {
-  const real = { now: watchClock.now, sleep: watchClock.sleep };
-  let nowMs = 0;
-  watchClock.now = () => nowMs;
-  watchClock.sleep = async (ms: number) => {
-    nowMs += ms;
-  };
-  return {
-    now: () => nowMs,
-    restore: () => {
-      watchClock.now = real.now;
-      watchClock.sleep = real.sleep;
-    },
-  };
-}
-
 describe("Pi bash_watch caller role", () => {
   test("Pi bash_watch cap includes suspend at the first wake observation", async () => {
     const real = { source: watchClock.source, sleep: watchClock.sleep };
@@ -124,8 +104,10 @@ describe("Pi bash_watch caller role", () => {
     );
     watchClock.source = clock;
     watchClock.sleep = async (ms) => {
-      awake += ms;
-      wall += ms;
+      // The suspend starts at 250 s, and the wake ends the sleep.
+      const slice = slept ? ms : Math.min(ms, 250_000 - awake);
+      awake += slice;
+      wall += slice;
       if (awake >= 250_000 && !slept) {
         slept = true;
         wall += 2_000_000;
@@ -380,13 +362,13 @@ describe("Pi bash_watch caller role", () => {
 
   test("a new message ends a worker's watch before its limit", async () => {
     __resetSyncWatchAbortForTests();
-    const clock = useFakeWatchClock();
     const sessionId = resolveSessionId({ cwd: process.cwd(), hasUI: false } as never);
+    const clock = useFakeWatchClock({
+      ms: 200_000,
+      run: () => signalSyncWatchAbort(sessionId),
+    });
     try {
-      const tool = watchTool(() => {
-        if (clock.now() >= 200_000) signalSyncWatchAbort(sessionId);
-        return { success: true, status: "running", mode: "pipes" };
-      });
+      const tool = watchTool(() => ({ success: true, status: "running", mode: "pipes" }));
       const text = (await watch(tool, { task_id: "bash-worker-message" }, false)).content[0].text;
       expect(text).toContain("interrupted because you sent a message");
       expect(text).toContain("Call bash_watch again to keep waiting");
@@ -400,13 +382,10 @@ describe("Pi bash_watch caller role", () => {
 
   test("an aborted tool call ends a worker's watch before its limit", async () => {
     __resetSyncWatchAbortForTests();
-    const clock = useFakeWatchClock();
     const controller = new AbortController();
+    const clock = useFakeWatchClock({ ms: 300_000, run: () => controller.abort() });
     try {
-      const tool = watchTool(() => {
-        if (clock.now() >= 300_000) controller.abort();
-        return { success: true, status: "running" };
-      });
+      const tool = watchTool(() => ({ success: true, status: "running" }));
       const text = (await watch(tool, { task_id: "bash-worker-abort" }, false, controller.signal))
         .content[0].text;
       expect(text).toContain("the watch was cancelled");

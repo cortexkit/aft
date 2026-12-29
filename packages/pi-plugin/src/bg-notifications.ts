@@ -236,6 +236,10 @@ export function consumeBgCompletion(sessionID: string | undefined, taskId: strin
   const state = stateFor(sessionID);
   state.reminderFreshness.rememberTerminal(taskId);
   state.pendingCompletions = state.pendingCompletions.filter((c) => c.task_id !== taskId);
+  state.pendingLongRunning = state.pendingLongRunning.filter((item) => item.task_id !== taskId);
+  state.pendingPatternMatches = state.pendingPatternMatches.filter(
+    (item) => item.task_id !== taskId,
+  );
   state.wakeDeferredTaskIds.delete(taskId);
   if (!state.consumedTaskIds.has(taskId)) {
     state.consumedTaskIds.add(taskId);
@@ -472,6 +476,12 @@ export async function handlePushedBgLongRunning(
 ): Promise<void> {
   stateFor(drainContext.sessionID).pendingLongRunning.push(reminder);
   await triggerWakeIfPending(drainContext, true);
+}
+
+export function existingBgReminderFreshness(
+  sessionID: string | undefined,
+): BashReminderFreshness | undefined {
+  return sessionBgStates.get(normalizeSessionID(sessionID))?.reminderFreshness;
 }
 
 export async function appendToolResultBgCompletions(

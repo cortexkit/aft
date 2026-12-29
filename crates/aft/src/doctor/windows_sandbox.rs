@@ -46,10 +46,10 @@ enum Level {
 }
 
 #[cfg(windows)]
-pub(super) fn check(config_home: Option<&std::path::Path>) -> Vec<Finding> {
+pub(super) fn check(user_path: Option<&std::path::Path>) -> Vec<Finding> {
     use aft::sandbox_spawn::windows_mxc::{support, Support};
-    let settings = config_home.and_then(|home| {
-        let file = std::fs::File::open(home.join("cortexkit/aft.jsonc")).ok()?;
+    let settings = user_path.and_then(|path| {
+        let file = aft_base::config::open_config_file(path).ok()?;
         aft_base::subc_config::read_bounded_config(file, 1024 * 1024).ok()
     });
     let level = selected_level(settings.as_deref());

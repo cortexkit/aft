@@ -211,6 +211,10 @@ pub fn optional_rules(
 ) -> Result<native::SandboxOptionalRules, String> {
     let mut rules = native::SandboxOptionalRules::default();
     rules.deny_app_launch = true;
+    // Seatbelt can't start a setuid program, so `ps` runs outside. It shows
+    // nothing that the command couldn't read itself: macOS gives every process
+    // the arguments and environment of its user's other processes.
+    rules.allow_ps = backend == NativeBackend::Seatbelt;
     if backend == NativeBackend::Linux {
         rules.local_sockets = Some(local_sockets::reachable(profile));
         // Over this channel AFT's SSH agent learns who connects to it.

@@ -628,6 +628,13 @@ pub fn build_bash_outcome_with_wake(
             {
                 keys.get_or_insert_with(Vec::new).push(failure);
             }
+            #[cfg(target_os = "macos")]
+            if let Some(notice) = data
+                .remove("_bash_search_notice")
+                .and_then(|value| value.as_str().map(str::to_owned))
+            {
+                keys.get_or_insert_with(Vec::new).push(notice);
+            }
             (warning, keys)
         })
         .unwrap_or_default();
@@ -2201,7 +2208,7 @@ mod tests {
 
     #[test]
     fn saved_key_write_notice_renders_once_in_foreground_and_status() {
-        const LINE: &str = "This command names a saved key, so it ran in a closed sandbox that may write in fewer places than other commands: mainly the project's folder and its own temporary folder.";
+        const LINE: &str = "This command ran in the closed sandbox, because its text names a saved key ({{ck-secret:…}}). There it can't read saved logins, and it can write only in the project, $TMPDIR and other allowed places.";
         let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
         snapshot.saved_key_write_refused = true;
         let foreground = foreground_result_response("refused", snapshot.clone());

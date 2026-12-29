@@ -462,7 +462,7 @@ def _response_exhausted(response: Mapping[str, Any], result_count: int, top_k: i
 def probe_pattern_capability(client: Any) -> JsonObject:
     """Use an invalid regex to distinguish parsing from silently ignored input."""
     response = client.call("tool_call", {"session_id": "aft-search-capability", "name": "search", "arguments": {
-        "query": PROBE_TEXT, "pattern": "[", "topK": 1, "includeTests": False,
+        "query": PROBE_TEXT, "pattern": r"\q", "topK": 1, "includeTests": False,
     }})
     error = response.get("error", {})
     code = response.get("code", response.get("error_code"))

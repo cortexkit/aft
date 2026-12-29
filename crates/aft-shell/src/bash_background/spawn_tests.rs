@@ -63,6 +63,91 @@ fn wait_done(registry: &BgTaskRegistry, id: &str) {
     }
 }
 
+#[test]
+fn empty_cd_is_guarded_in_local_pipes_and_pty_without_changing_the_task_record() {
+    use super::super::{BashShell, HardKill, TaskSlot};
+
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().canonicalize().unwrap();
+    let home = work.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let env = HashMap::from([("HOME".to_owned(), home.to_str().unwrap().to_owned())]);
+    let registry = BgTaskRegistry::default();
+    let shell = PathBuf::from("/bin/bash");
+    let command = "D=; cd $D; result=$?; pwd; exit \"$result\"";
+    let expected_err = format!(
+        "cd: the folder's name is empty, so this command stays in {}. (AFT keeps a cd without a name from going to the home folder.)\n",
+        work.display()
+    );
+    let expected_out = format!("{}\n", work.display());
+
+    for (slot, pty) in [
+        (TaskSlot::Foreground, false),
+        (TaskSlot::Background { max: 4 }, false),
+        (TaskSlot::Background { max: 4 }, true),
+    ] {
+        let id = if pty {
+            registry.spawn_pty_with_shell(
+                SpawnPlan::Unsandboxed,
+                command,
+                BashShell::Bash,
+                shell.clone(),
+                "cd-guard".into(),
+                work.clone(),
+                env.clone(),
+                HardKill::Default,
+                None,
+                work.clone(),
+                4,
+                false,
+                false,
+                Some(work.clone()),
+                24,
+                80,
+            )
+        } else {
+            registry.spawn_with_shell_in_slot(
+                SpawnPlan::Unsandboxed,
+                command,
+                BashShell::Bash,
+                shell.clone(),
+                "cd-guard".into(),
+                work.clone(),
+                env.clone(),
+                HardKill::Default,
+                None,
+                work.clone(),
+                slot,
+                false,
+                false,
+                Some(work.clone()),
+            )
+        }
+        .unwrap();
+        wait_done(&registry, &id);
+        let task = registry.task(&id).unwrap();
+        let record = super::super::persistence::read_task(&task.paths.json).unwrap();
+        assert_eq!(record.command, command);
+        assert_eq!(record.exit_code, Some(1));
+        if pty {
+            let output = std::fs::read_to_string(&task.paths.pty).unwrap();
+            assert_eq!(
+                output.replace("\r\n", "\n"),
+                format!("{expected_err}{expected_out}")
+            );
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(&task.paths.stderr).unwrap(),
+                expected_err
+            );
+            assert_eq!(
+                std::fs::read_to_string(&task.paths.stdout).unwrap(),
+                expected_out
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_oom_priority_local_pipes_and_pty_raise_children_not_aft() {

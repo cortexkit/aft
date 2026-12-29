@@ -1,0 +1,46 @@
+{
+  "tool": "edit",
+  "name": "repeated-lines",
+  "args": {
+    "path": "note.txt",
+    "oldString": "ältere",
+    "newString": "neuere"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "created": false,
+    "diff": {
+      "before": "a\nb\na\na\nb\n",
+      "after": "b\na\nb\na\n",
+      "additions": 1,
+      "deletions": 1
+    },
+    "formatted": false
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "diff": "Index: /harness-fixture/note.txt\n===================================================================\n--- /harness-fixture/note.txt\n+++ /harness-fixture/note.txt\n@@ -1,6 +1,5 @@\n+b\n a\n b\n-a\n a\n-b\n \n",
+      "filediff": {
+        "file": "/harness-fixture/note.txt",
+        "patch": "Index: /harness-fixture/note.txt\n===================================================================\n--- /harness-fixture/note.txt\n+++ /harness-fixture/note.txt\n@@ -1,6 +1,5 @@\n+b\n a\n b\n-a\n a\n-b\n \n",
+        "additions": 1,
+        "deletions": 1
+      },
+      "files": [
+        {
+          "file": "/harness-fixture/note.txt",
+          "patch": "Index: /harness-fixture/note.txt\n===================================================================\n--- /harness-fixture/note.txt\n+++ /harness-fixture/note.txt\n@@ -1,6 +1,5 @@\n+b\n a\n b\n-a\n a\n-b\n \n",
+          "additions": 1,
+          "deletions": 1,
+          "status": "modified"
+        }
+      ],
+      "diagnostics": {},
+      "title": "note.txt"
+    }
+  }
+}

@@ -779,7 +779,7 @@ impl ScanLines for RegionLines<'_> {
         (
             line_index as u32 + 1,
             column(&self.bytes[line_start..offset - self.base]),
-            crate::search_index::bounded_grep_line_text_bytes(line),
+            bounded_grep_line_text_bytes(line),
             next_line_start,
         )
     }
@@ -791,6 +791,62 @@ impl ScanLines for RegionLines<'_> {
     fn kept_match(&self, start: usize, end: usize, kept: MatchTextKept) -> (String, Option<usize>) {
         kept_match_text(&self.bytes[start - self.base..end - self.base], kept)
     }
+}
+
+/// Keep at most one display window, without copying a whole minified line.
+pub(crate) fn bounded_grep_line_text(line: &str) -> String {
+    use crate::search_index::{GREP_LINE_TRUNCATED_MARKER, GREP_MAX_LINE_CHARS};
+
+    match line.char_indices().nth(GREP_MAX_LINE_CHARS) {
+        None => line.to_string(),
+        Some((cut, _)) => {
+            let end = aft_base::text_boundary::preserve_token_boundaries(
+                line.as_bytes(),
+                0..cut,
+                GREP_MAX_LINE_CHARS,
+            )
+            .end;
+            format!("{}{}", &line[..end], GREP_LINE_TRUNCATED_MARKER)
+        }
+    }
+}
+
+/// Render a bounded prefix of a matching line. Leave enough text past the
+/// display cut to tell whether a token crossing it has a bounded length.
+#[doc(hidden)]
+pub fn bounded_grep_line_text_bytes(line: &[u8]) -> String {
+    use crate::search_index::GREP_MAX_LINE_CHARS;
+    use crate::zero_gaps::{has_gaps, marker, MIN_GAP};
+    use aft_base::pattern_compile::zero_gap_text_spans;
+
+    const PREFIX_BYTES: usize = GREP_MAX_LINE_CHARS * 5 + 4;
+    if !has_gaps(line) {
+        let prefix = &line[..line.len().min(PREFIX_BYTES)];
+        return bounded_grep_line_text(&String::from_utf8_lossy(prefix));
+    }
+    let mut prefix = Vec::new();
+    let mut end = 0;
+    for span in zero_gap_text_spans(line, MIN_GAP) {
+        let mut text = &line[span.clone()];
+        if span.start > end {
+            prefix.extend_from_slice(marker(span.start - end).as_bytes());
+            let continuation = text.iter().take_while(|&&byte| byte & 0xc0 == 0x80).count();
+            if (1..=3).contains(&continuation) {
+                prefix.extend_from_slice("�".as_bytes());
+                text = &text[continuation..];
+            }
+        }
+        prefix
+            .extend_from_slice(&text[..text.len().min(PREFIX_BYTES.saturating_sub(prefix.len()))]);
+        end = span.end;
+        if prefix.len() >= PREFIX_BYTES {
+            break;
+        }
+    }
+    if prefix.len() < PREFIX_BYTES && end < line.len() {
+        prefix.extend_from_slice(marker(line.len() - end).as_bytes());
+    }
+    bounded_grep_line_text(&String::from_utf8_lossy(&prefix))
 }
 
 /// A pattern a scan may run over a file read in steps.
@@ -929,6 +985,31 @@ fn scan_region(
 ) -> bool {
     let region = lines.bytes;
     let base = lines.base;
+    aft_base::pattern_compile::zero_gap_text_spans(region, crate::zero_gaps::MIN_GAP).all(|span| {
+        scan_region_piece(
+            lines,
+            &region[span.clone()],
+            base + span.start,
+            last || span.end < region.len(),
+            matcher,
+            finder,
+            lowered,
+            visit,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_region_piece(
+    lines: &mut RegionLines<'_>,
+    region: &[u8],
+    base: usize,
+    last: bool,
+    matcher: &LineMatcher<'_>,
+    finder: Option<&memchr::memmem::Finder<'_>>,
+    lowered: &mut Vec<u8>,
+    visit: &mut impl FnMut(&mut RegionLines<'_>, usize, usize) -> MatchVisit,
+) -> bool {
     match (matcher, finder) {
         (
             LineMatcher::Literal {

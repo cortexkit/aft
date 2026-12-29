@@ -356,7 +356,7 @@ fn wait_until_ready(
         }
         if snapshot.is_terminal() {
             if !quiet {
-                println!("aft warmup: ready");
+                cortexkit_cli_output::outln!("aft warmup: ready");
             }
             return Ok(());
         }
@@ -510,7 +510,7 @@ impl WarmupLabels {
 
 fn print_transition(name: &str, current: &str, previous: &mut String) {
     if previous != current {
-        println!("aft warmup: {name} {current}");
+        cortexkit_cli_output::outln!("aft warmup: {name} {current}");
         *previous = current.to_string();
     }
 }

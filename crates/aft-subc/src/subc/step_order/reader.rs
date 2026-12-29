@@ -48,14 +48,22 @@ impl Registry {
             };
         }
         let mut missing = false;
+        let mut writing = false;
         for &index in earlier {
             match self.reader_position(key, index) {
                 ReaderPosition::Ready => {}
                 ReaderPosition::Missing => missing = true,
-                ReaderPosition::Writer => return None,
+                ReaderPosition::Writer => writing = true,
             }
         }
-        if missing {
+        if writing {
+            // An answer with the file as it is now helps the caller more than
+            // a call that its caller gives up.
+            limits
+                .reader
+                .is_some_and(|limit| now >= limit)
+                .then_some(Reason::Deadline)
+        } else if missing {
             (now >= limits.other).then_some(Reason::MissingEarlier)
         } else {
             Some(Reason::Ready)

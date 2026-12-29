@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(super) mod harness_display;
+
 pub(super) fn dispatch_bash_status(
     identity: &RouteIdentity,
     request: &RawRequest,
@@ -166,7 +168,9 @@ impl PlainToolRun {
                 _ => None,
             };
             let io_budget = if let Some(window) = approved_io_window {
-                let budget = crate::bounded_io::Budget::after(window).capped(reply_deadline);
+                let budget = crate::bounded_io::Budget::after(window)
+                    .capped(reply_deadline)
+                    .without_waits_until(reply_deadline);
                 #[cfg(feature = "test-hooks")]
                 let budget = budget.with_access_budget(io_budget.access_budget_for_test());
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -216,6 +220,18 @@ impl PlainToolRun {
             log_ctx::with_context(Some(identity_for_run.log_session()), || {
                 // Both the tool's run and the reply's finishing use the trace.
                 let phase_trace = std::cell::RefCell::new(Some(phase_trace));
+                let display = (!tool_call_context.preview)
+                    .then(|| harness_display::enabled(ctx, &identity_for_run))
+                    .flatten();
+                let capture = display
+                    .filter(|_| matches!(bare_name.as_str(), "edit" | "write"))
+                    .map(|form| {
+                        crate::edit::display_diff::capture(
+                            form == aft_tools::harness_display::Harness::OpenCode,
+                        )
+                    });
+                let display_args =
+                    display.map(|_| harness_display::arguments(&bare_name, &arguments));
                 let finalizer = |response: &mut Response, text: &mut String, agent_visible| {
                     // A UI copy must leave completions and cancellation notices
                     // available to the session that actually owns the command.
@@ -309,6 +325,18 @@ impl PlainToolRun {
                     });
                     match outcome {
                         ToolCallOutcome::Unary(mut result) => {
+                            if let Some(args) = display_args.as_ref() {
+                                harness_display::attach(
+                                    display,
+                                    &bare_name,
+                                    args,
+                                    &mut result,
+                                    &tool_call_context.project_root,
+                                    capture
+                                        .as_ref()
+                                        .and_then(crate::edit::display_diff::Guard::take),
+                                );
+                            }
                             if tool_call_context.preview
                                 || result.response.data["code"] == "permission_required"
                                 || matches!(
@@ -873,6 +901,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 .await
             }
         };
+        if let Err(error) =
+            tool_provider::admit_host_catalog(&identity.harness, call.preset.as_deref(), &call.name)
+        {
+            return send_provider_error(tx, metrics, frame, error).await;
+        }
         if call.name == "bash_ack_completions" && runner_notices::runner_route(&identity) {
             return send_provider_error(
                 tx,
@@ -1109,7 +1142,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         return send_reliable_writer_frame(tx, metrics, refusal, "invalid_request refusal").await;
     }
     note_route_tool_call(&identity, metrics);
-    let scoped_route = identity.scope.is_some();
+    let route_scope = identity.scope.as_ref().map(|stamp| stamp.kind);
     // The preset rule covers the model's tool calls, the names the catalog
     // serves. A legacy route's management op (`op` + `params`) and the
     // plugins' own plumbing commands are not model calls and name no preset.
@@ -1117,10 +1150,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
     // The call's preset decides its role. A v1 call was refused at admission
     // already; a legacy call is refused here, before anything runs, with the
     // same error frame a v1 refusal gets.
-    let role = match call.caller_role(scoped_route && agent_tool) {
+    let tool_scope = route_scope.filter(|_| agent_tool);
+    let role = match call.caller_role(tool_scope) {
         Ok(role) => role,
         Err(error) => {
-            if scoped_route && agent_tool && call.preset.is_none() {
+            if route_scope.is_some() && agent_tool && call.preset.is_none() {
                 tool_provider::log_scoped_preset_refusal(
                     &identity.session,
                     &identity.project_root,
@@ -1131,8 +1165,18 @@ pub(super) async fn handle_tool_call_with_capabilities(
             return send_provider_error(tx, metrics, frame, error).await;
         }
     };
-    let worker_preset = role.is_worker() && call.preset.as_deref() == Some("worker");
-    if agent_tool && call.preset.is_none() && !scoped_route {
+    if identity.role != tool_provider::RouteRole::ToolProviderV1 && agent_tool {
+        if let Err(error) =
+            tool_provider::admit_host_catalog(&identity.harness, call.preset.as_deref(), &call.name)
+        {
+            return send_provider_error(tx, metrics, frame, error).await;
+        }
+    }
+    // The unscoped plugin's worker flag keeps its legacy shell behavior; it
+    // does not select a catalog or a frozen worker plan.
+    let uses_catalog = call.preset.is_some() || tool_scope.is_some();
+    let worker_preset = uses_catalog && role.is_worker();
+    if agent_tool && call.preset.is_none() && route_scope.is_none() {
         metrics.record_presetless_tool_call(&identity.harness);
     }
     if role == tool_provider::CallerRole::Reader
@@ -1210,8 +1254,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         &arguments,
         identity.project_root.as_path(),
     );
-    format_context.reply_tool_names =
-        tool_provider::reply_tool_names(identity.role, call.preset.as_deref());
+    format_context.reply_tool_names = tool_provider::reply_tool_names(identity.role, uses_catalog);
     format_context.argument_notes.ignored = call.ignored_arguments;
     format_context.worker_session = role.is_worker();
     format_context.bash_hint_names =
@@ -1629,7 +1672,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             worker_preset,
             access_grants::alfonso_worker(&identity),
             identity.role == tool_provider::RouteRole::ToolProviderV1,
-            remote_policy::source(&identity, call.preset.as_deref()),
+            remote_policy::source(&identity, uses_catalog.then(|| role.preset().name())),
             reply_budget,
         );
         return Ok(());
@@ -1723,7 +1766,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
             bind_trust,
             request_id: request_id.clone(),
             ledger_key: ledger_key.clone(),
-            io_budget: tool_call_io_budget(plain_run_io_budget(frame.header.corr)),
+            // Waiting for an index that is being built isn't reading.
+            io_budget: tool_call_io_budget(plain_run_io_budget(frame.header.corr))
+                .without_waits_until(reply_budget.deadline),
             approved_io_window: None,
             reply_deadline: reply_budget.deadline,
         });
@@ -1733,7 +1778,10 @@ pub(super) async fn handle_tool_call_with_capabilities(
         let io_budget = consent_run
             .as_ref()
             .map(|run| run.io_budget.clone())
-            .unwrap_or_else(|| tool_call_io_budget(Duration::from_secs(25)));
+            .unwrap_or_else(|| {
+                tool_call_io_budget(Duration::from_secs(25))
+                    .without_waits_until(reply_budget.deadline)
+            });
         phase_trace.mark_executor_submitted();
         // The vault scopes are read once per submitted call, outside the job,
         // from the same identity the job runs with. A launch inside the job
@@ -1942,13 +1990,21 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                             && !crate::context::confinement::active(),
                                     );
                                 };
-                                let result = finish_tool_call_response(
+                                let mut result = finish_tool_call_response(
                                     &bare_name_for_run,
                                     &reply.format_context,
                                     response,
                                     surface_downgraded,
                                     Some(&finalizer),
                                     Some(&mut phase_trace),
+                                );
+                                harness_display::attach(
+                                    harness_display::enabled(ctx, &identity_for_run),
+                                    &bare_name_for_run,
+                                    &Value::Null,
+                                    &mut result,
+                                    &tool_call_context.project_root,
+                                    None,
                                 );
                                 tool_provider::note_native_outcome(
                                     ctx,
@@ -2235,7 +2291,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
         bind_trust,
         request_id: request_id.clone(),
         ledger_key,
-        io_budget: tool_call_io_budget(plain_run_io_budget(frame.header.corr)),
+        io_budget: tool_call_io_budget(plain_run_io_budget(frame.header.corr))
+            .without_waits_until(reply_budget.deadline),
         approved_io_window: None,
         reply_deadline: reply_budget.deadline,
     };
