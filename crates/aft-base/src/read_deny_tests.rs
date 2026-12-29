@@ -197,6 +197,44 @@ fn a_link_is_judged_by_where_it_leads_and_a_linked_root_by_its_place() {
     assert!(!through.holds(&tree.root.join("denied/other.txt")));
 }
 
+#[cfg(unix)]
+#[test]
+fn read_rules_judge_a_link_by_its_absolute_target_and_keep_folder_exceptions() {
+    use crate::read_rules::RuleList;
+    use serde_json::value::RawValue;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("project");
+    let vault = root.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let outside = base.join("other.txt");
+    std::fs::write(&outside, "outside note").unwrap();
+    let alias = root.join("open.txt");
+    std::os::unix::fs::symlink(&outside, &alias).unwrap();
+    let encoded = RawValue::from_string(
+        serde_json::json!({"version":1,"rules":[
+            {"resource":outside,"effect":"deny"},
+            {"resource":"vault*","effect":"deny"},
+            {"resource":"vault/example.txt","effect":"allow"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let RuleList::Known(compiled) = RuleList::parse(&encoded).unwrap() else {
+        unreachable!()
+    };
+    let rules = RuleFilter::new(compiled, &root, &root, false);
+    let deny = ReadDeny::with_rule_filter(&[], &root, rules.clone());
+    assert!(deny.holds(&vault));
+    assert!(!deny.leaves_out_walk_entry(&vault, true));
+    assert!(deny.leaves_out(&vault.join("closed.txt")));
+    assert!(!deny.holds(&vault.join("example.txt")));
+    assert!(!deny.holds(&alias));
+    assert!(deny.leaves_out_target(&alias));
+    assert_eq!(rules.counts(), (2, 0));
+}
+
 /// macOS reaches the same files through the data volume's own folder.
 #[cfg(target_os = "macos")]
 #[test]

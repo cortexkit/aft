@@ -75,7 +75,18 @@ impl RuleFilter {
     }
 
     pub fn fingerprint(&self) -> blake3::Hash {
-        self.compiled.fingerprint()
+        if self.allowed.is_empty() {
+            return self.compiled.fingerprint();
+        }
+        let mut allowed = self.allowed.iter().collect::<Vec<_>>();
+        allowed.sort();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.compiled.fingerprint().as_bytes());
+        for path in allowed {
+            hasher.update(path.as_os_str().as_encoded_bytes());
+            hasher.update(b"\0");
+        }
+        hasher.finalize()
     }
 
     pub fn effect(&self, path: &Path) -> Effect {

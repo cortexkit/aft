@@ -402,7 +402,7 @@ pub fn denied_below(
             .filter(|record| record.kind != PathKind::Symlink && in_scope(&record.path))
             .filter(|record| denied.entry_of_member(&record.path).is_none())
             .filter(|record| deny.leaves_out_rule_member(view.root(), &record.path))
-            .map(|record| record.path.clone())
+            .map(|record| record.path.as_slice().to_vec())
             .collect::<std::collections::BTreeSet<_>>()
     } else {
         Default::default()

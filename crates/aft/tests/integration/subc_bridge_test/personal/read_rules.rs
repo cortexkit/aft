@@ -297,3 +297,220 @@ fn personal_read_rules_glob_lists_ask_but_grep_does_not_read_it() {
         |_, _, _| {},
     );
 }
+
+#[test]
+fn personal_read_rules_outline_asks_only_about_rendered_ask_sources() {
+    run_subc_bridge_test(
+        "personal_read_rules_outline_asks_only_about_rendered_ask_sources",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            let sources = root1.join("sources");
+            std::fs::create_dir(&sources).unwrap();
+            for (name, symbol) in [
+                ("ask", "readRuleAsk"),
+                ("excluded", "readRuleDenied"),
+                ("open", "readRuleOpen"),
+            ] {
+                std::fs::write(
+                    sources.join(format!("{name}.ts")),
+                    format!("export function {symbol}() {{}}\n"),
+                )
+                .unwrap();
+            }
+            bind(&mut stream, &root1).await;
+            submit(
+                &mut stream,
+                CH,
+                460,
+                "outline",
+                json!({"target":"sources"}),
+                Some(rules(&[
+                    ("sources/ask.ts", "ask"),
+                    ("sources/excluded.ts", "deny"),
+                ])),
+            )
+            .await;
+            let (corr, ask) = question(&mut stream).await;
+            assert_eq!(ask["patterns"], json!(["sources/ask.ts"]));
+            assert_eq!(ask["permission"], "read");
+            allow(&mut stream, corr).await;
+            let frame = terminal(&mut stream, 460).await;
+            let body = tool_result_body(&frame);
+            assert_eq!(body["isError"], false, "{body}");
+            let text = tool_result_text(&frame);
+            assert!(
+                text.contains("readRuleAsk") && text.contains("readRuleOpen"),
+                "{text}"
+            );
+            assert!(
+                !body.to_string().contains("readRuleDenied")
+                    && !body.to_string().contains("excluded.ts"),
+                "{body}"
+            );
+            assert_eq!(
+                body["structuredContent"]["read_rules"],
+                json!({"omitted":1,"ask":0})
+            );
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn personal_read_rules_hide_zoom_sources_and_conflicted_files() {
+    run_subc_bridge_test(
+        "personal_read_rules_hide_zoom_sources_and_conflicted_files",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            std::fs::write(
+                root1.join("entry.ts"),
+                "export { readRuleTarget } from './protected';\n",
+            )
+            .unwrap();
+            std::fs::write(
+                root1.join("protected.ts"),
+                "export function readRuleTarget() { return 'CLOSED_ZOOM_BODY'; }\n",
+            )
+            .unwrap();
+            for file in ["open-conflict.txt", "protected-conflict.txt"] {
+                std::fs::write(
+                    root1.join(file),
+                    "<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\n",
+                )
+                .unwrap();
+            }
+            for args in [&["init", "--quiet"][..], &["add", "--all"]] {
+                assert!(std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&root1)
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            bind(&mut stream, &root1).await;
+            let list = rules(&[("protected*", "deny")]);
+            for (index, (tool, args, closed, control)) in [
+                (
+                    "zoom",
+                    json!({"batch":[{"target":"entry.ts","symbols":"readRuleTarget"}]}),
+                    "protected.ts",
+                    "CLOSED_ZOOM_BODY",
+                ),
+                (
+                    "conflicts",
+                    json!({}),
+                    "protected-conflict.txt",
+                    "open-conflict.txt",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let corr = 470 + (index as u64) * 2;
+                submit(&mut stream, CH, corr, tool, args.clone(), None).await;
+                let (replies, _) = answers(&mut stream, &[corr]).await;
+                let original = tool_result_body(&replies[0]).to_string();
+                assert!(
+                    original.contains(closed) && original.contains(control),
+                    "{original}"
+                );
+                submit(&mut stream, CH, corr + 1, tool, args, Some(list.clone())).await;
+                let (replies, asks) = answers(&mut stream, &[corr + 1]).await;
+                let filtered = tool_result_body(&replies[0]).to_string();
+                assert!(!filtered.contains(closed), "{filtered}");
+                assert!(!filtered.contains("CLOSED_ZOOM_BODY"), "{filtered}");
+                assert!(
+                    asks.iter().all(|ask| !ask.to_string().contains(closed)),
+                    "{asks:?}"
+                );
+                if tool == "conflicts" {
+                    assert!(filtered.contains(control), "{filtered}");
+                }
+            }
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+#[ignore = "manual search timing measurement; no timing assertions"]
+fn measure_personal_read_rules_search_cost() {
+    run_subc_bridge_test(
+        "measure_personal_read_rules_search_cost",
+        Duration::from_secs(180),
+        |input| async move {
+            use std::time::Instant;
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            for directory in 0..20 {
+                let folder = root1.join(format!("src-{directory}"));
+                std::fs::create_dir(&folder).unwrap();
+                for file in 0..1000 {
+                    std::fs::write(
+                        folder.join(format!("note-{file}.txt")),
+                        if file == 0 {
+                            "timing probe result\n"
+                        } else {
+                            "ordinary text\n"
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+            bind(&mut stream, &root1).await;
+            let list = json!({"version":1,"rules":(0..200).map(|i| json!({"resource":format!("src-{}/private-{i}*.txt", i % 20),"effect":"deny"})).collect::<Vec<_>>()});
+            let mut baseline = Vec::new();
+            let mut filtered = Vec::new();
+            // Alternate the order to avoid giving either case all the warm runs.
+            for i in 0..6 {
+                let mut replies = Vec::new();
+                for j in 0..2 {
+                    let with_rules = (i + j) % 2 == 1;
+                    let pattern = format!("timing probe resul[t]|absent probe {i}");
+                    let corr = 500 + i * 2 + j;
+                    let start = Instant::now();
+                    submit(
+                        &mut stream,
+                        CH,
+                        corr,
+                        "grep",
+                        json!({"pattern":pattern}),
+                        with_rules.then(|| list.clone()),
+                    )
+                    .await;
+                    let (frames, _) = answers(&mut stream, &[corr]).await;
+                    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                    assert!(
+                        !tool_result_is_error(&frames[0]),
+                        "{}",
+                        tool_result_text(&frames[0])
+                    );
+                    replies.push(tool_result_text(&frames[0]));
+                    if i > 0 {
+                        if with_rules {
+                            filtered.push(elapsed);
+                        } else {
+                            baseline.push(elapsed);
+                        }
+                    }
+                }
+                assert_eq!(replies[0], replies[1]);
+                assert!(replies[0].contains("note-0.txt"));
+            }
+            baseline.sort_by(f64::total_cmp);
+            filtered.sort_by(f64::total_cmp);
+            eprintln!("20,000 files, 200 rules: baseline {baseline:?} ms; filtered {filtered:?} ms; median ratio {:.3}", filtered[2] / baseline[2]);
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
