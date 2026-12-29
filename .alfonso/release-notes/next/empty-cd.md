@@ -1,0 +1,1 @@
+- In local shell commands, `cd $DIR` now fails and stays in the current folder when the unquoted name is empty, instead of going to your home folder.
