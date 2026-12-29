@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Ssh,
@@ -453,4 +455,3 @@ mod tests {
         }
     }
 }
-use std::ffi::OsString;
