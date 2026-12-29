@@ -2792,7 +2792,7 @@ mod tests {
         let (_dir, job, _) = approved_terminal_watch_fixture();
         let watch = || job.wait(&crate::executor::JobCancellation::new()).unwrap();
         let control = watch();
-        assert_eq!(control.matched.as_ref().unwrap().1, LAST_PAGE_MATCH);
+        assert_eq!(control.matched.as_ref().unwrap().1, PAGE as u64 - 2);
         let session =
             crate::bash_background::persistence::session_tasks_dir(&job.storage_dir, SESSION);
         let layout =
