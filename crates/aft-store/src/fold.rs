@@ -75,6 +75,7 @@ pub(crate) fn write_postings(
     let mut lookup = LookupTableBuilder::new();
     writer.begin_section(postings_spec)?;
     while let Some(Reverse((term, _))) = next.peek().copied() {
+        writer.checkpoint()?;
         let mut readers = Vec::new();
         while let Some(Reverse((same, index))) = next.peek().copied() {
             if same != term {

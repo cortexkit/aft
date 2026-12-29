@@ -113,6 +113,30 @@ const COPY_CACHE: usize = 16 << 20;
 /// the segment holding it, and its ordinal there.
 type Holder = (usize, u32);
 
+/// Writes selected units from their original ordinals, including the status
+/// of text stored without postings.
+pub(super) fn write_units(
+    writer: &mut SegmentWriter,
+    segments: &[Arc<Segment>],
+    units: impl IntoIterator<Item = (ReadUnit, Holder)>,
+) -> Result<(), SegmentError> {
+    let mut plan = Plan::default();
+    for (unit, from) in units {
+        match unit {
+            ReadUnit::Text(key) => {
+                plan.text.insert(key, TextFrom::Stored(from));
+            }
+            ReadUnit::Record(key) => {
+                plan.records.insert(key, from);
+            }
+            ReadUnit::Fragment(key) => {
+                plan.fragments.insert(key, from);
+            }
+        }
+    }
+    write(writer, segments, &plan)
+}
+
 /// Every unit a published state reads, each from the newest segment that
 /// holds it, as readers take it.
 #[derive(Default)]
@@ -653,11 +677,19 @@ impl Checkout {
         snapshot: Snapshot,
         started: &Arc<Published>,
     ) -> Result<(), DataError> {
+        let folded = self
+            .open_published(snapshot)?
+            .ok_or_else(|| DataError::Store("the published state is missing".to_string()))?;
+        self.serve_reopened_fold(folded, started)
+    }
+
+    pub(super) fn serve_reopened_fold(
+        &self,
+        folded: Published,
+        started: &Arc<Published>,
+    ) -> Result<(), DataError> {
         self.touch_memory();
-        let folded = Arc::new(
-            self.open_published(snapshot)?
-                .ok_or_else(|| DataError::Store("the published state is missing".to_string()))?,
-        );
+        let folded = Arc::new(folded);
         {
             let mut live = self.write_live();
             if !live

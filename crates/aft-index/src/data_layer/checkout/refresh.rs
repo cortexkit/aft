@@ -303,6 +303,16 @@ impl Checkout {
         if self.is_building() && !by_build {
             return Ok(RefreshEnd::Nothing);
         }
+        if !self
+            .live
+            .read()
+            .expect("no panics while holding it")
+            .published
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &published))
+        {
+            return Ok(RefreshEnd::Nothing);
+        }
         let parsed = slot.as_ref().map_or_else(
             || published.graph.parsed_files().count(),
             |engine| engine.live.inputs.parses.len(),
@@ -390,10 +400,6 @@ impl Checkout {
                     engine.census_bytes()
                 })
         });
-        drop(slot);
-        if let Some(bytes) = kept {
-            self.layer.engines.kept(&self.engine, bytes);
-        }
         let mut live = self.write_live();
         if live
             .published
@@ -449,6 +455,13 @@ impl Checkout {
                     .cloned()
                     .collect(),
             );
+        }
+        // An idle adoption must see the engine and its served overlay from
+        // the same refresh. Release the engine only once both are installed.
+        drop(live);
+        drop(slot);
+        if let Some(bytes) = kept {
+            self.layer.engines.kept(&self.engine, bytes);
         }
         Ok(stats.map_or(RefreshEnd::Nothing, RefreshEnd::Applied))
     }

@@ -100,7 +100,7 @@ impl Published {
             graph_built,
             only_graph_differs,
             unparsed,
-            dead_code: DeadCodeMemo::new(memory_epoch),
+            dead_code: Arc::new(DeadCodeMemo::new(memory_epoch)),
             path_texts,
             lease: RwLock::new(Arc::new(snapshot)),
         })

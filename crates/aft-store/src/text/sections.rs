@@ -427,6 +427,14 @@ impl<'s> TextSegment<'s> {
             .collect()
     }
 
+    /// The ordinal of `key`, including text stored without postings.
+    pub fn find(&self, key: ContentKey) -> Result<Option<u32>, SegmentError> {
+        Ok(self
+            .units
+            .get(key.digest().as_bytes())?
+            .map(|(ordinal, _)| ordinal))
+    }
+
     /// What the segment records about the content at `ordinal`.
     ///
     /// # Errors

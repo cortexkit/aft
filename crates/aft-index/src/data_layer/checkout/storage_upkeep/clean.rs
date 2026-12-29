@@ -1,0 +1,338 @@
+//! Rewrites the live part of mostly unread immutable segments. It does not
+//! publish checkout states, and a reader of the previous generation retains
+//! its lease until it stops using those files.
+
+use super::*;
+use aft_store::ids::Generation;
+use aft_store::segment::ErrorKind;
+
+mod units;
+use units::{Needed, Sections};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    pub min_segment: u64,
+    pub min_freed: u64,
+    pub max_written: u64,
+    pub grace: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            min_segment: 16 << 20,
+            min_freed: 64 << 20,
+            max_written: 64 << 20,
+            grace: Duration::from_secs(600),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NoCleaning {
+    pub generation: Generation,
+    // A generation can become eligible solely because a segment gets older.
+    pub retry_at: Option<u64>,
+}
+
+impl NoCleaning {
+    pub(super) fn holds(self, generation: Generation, now: SystemTime) -> bool {
+        self.generation == generation && self.retry_at.is_none_or(|at| unix_ms(now) < at)
+    }
+}
+
+pub(super) enum Survey {
+    Ready(Plan),
+    Empty(Option<u64>),
+    Stopped,
+}
+
+#[derive(Debug)]
+pub(super) struct Plan {
+    cache: Arc<BlockCache>,
+    segments: Vec<Arc<Segment>>,
+    victims: Vec<Victim>,
+    needed: Needed,
+    pub bytes_before: u64,
+    min_freed: u64,
+    max_written: u64,
+}
+
+#[derive(Debug)]
+struct Victim {
+    place: usize,
+    len: u64,
+    live: u64,
+}
+
+impl Victim {
+    fn freed(&self) -> u64 {
+        self.len.saturating_sub(self.live)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Cleaned {
+    pub victims: Vec<SegmentId>,
+    pub bytes_before: u64,
+    pub bytes_written: u64,
+    pub bytes_after: u64,
+    pub reclaimed: u64,
+    pub generation: Generation,
+}
+
+pub(super) enum Written {
+    Cleaned(Cleaned),
+    Busy,
+    Stopped,
+    TooLarge,
+}
+
+fn unix_ms(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+pub(super) fn survey(
+    snapshot: &Snapshot,
+    limits: Limits,
+    now: SystemTime,
+    stop: &dyn Fn() -> bool,
+) -> Result<Survey, DataError> {
+    let entries = snapshot.manifest().segments();
+    if entries
+        .iter()
+        .filter(|entry| entry.len >= limits.min_segment)
+        .map(|entry| entry.len)
+        .sum::<u64>()
+        < limits.min_freed
+    {
+        return Ok(Survey::Empty(None));
+    }
+
+    let known = known_sections();
+    let cache = Arc::new(BlockCache::new(PASS_CACHE));
+    let open = |id| {
+        snapshot
+            .open_shared_segment(id, &known, &cache)
+            .map_err(DataError::store)
+    };
+    let now = unix_ms(now);
+    let grace = u64::try_from(limits.grace.as_millis()).unwrap_or(u64::MAX);
+    let mut retry_at = None;
+    let mut segments = vec![None; entries.len()];
+    let mut candidates = Vec::new();
+    for (place, entry) in entries.iter().enumerate() {
+        if stop() {
+            return Ok(Survey::Stopped);
+        }
+        if entry.len < limits.min_segment {
+            continue;
+        }
+        let segment = open(entry.id)?;
+        if units::can_rewrite(&segment) {
+            let eligible = segment.created_unix_ms().saturating_add(grace);
+            if now >= eligible {
+                candidates.push((place, entry.len));
+            } else {
+                retry_at = Some(retry_at.map_or(eligible, |at: u64| at.min(eligible)));
+            }
+        }
+        segments[place] = Some(segment);
+    }
+    if candidates.iter().map(|(_, len)| len).sum::<u64>() < limits.min_freed {
+        return Ok(Survey::Empty(retry_at));
+    }
+
+    let mut opened = Vec::with_capacity(entries.len());
+    for (entry, segment) in entries.iter().zip(segments) {
+        if stop() {
+            return Ok(Survey::Stopped);
+        }
+        opened.push(match segment {
+            Some(segment) => segment,
+            None => open(entry.id)?,
+        });
+    }
+    let sections = opened
+        .iter()
+        .map(|segment| Sections::open(segment))
+        .collect::<Result<Vec<_>, _>>()?;
+    let Some(needed) = Needed::read(snapshot, &sections, stop)? else {
+        return Ok(Survey::Stopped);
+    };
+    let mut victims = Vec::new();
+    for (place, len) in candidates {
+        let live = sections[place].estimate(needed.counts(place));
+        if u128::from(live) * 10 < u128::from(len) {
+            victims.push(Victim { place, len, live });
+        }
+    }
+    victims.sort_unstable_by_key(|victim| (std::cmp::Reverse(victim.freed()), victim.place));
+    let mut copied = 0;
+    let mut freed = 0;
+    let mut selected = Vec::new();
+    for victim in victims {
+        if victim.live > limits.max_written.saturating_sub(copied) {
+            break;
+        }
+        copied += victim.live;
+        freed += victim.freed();
+        selected.push(victim);
+    }
+    if freed < limits.min_freed {
+        return Ok(Survey::Empty(retry_at));
+    }
+    // Check even the unread blocks of a victim. Do not repair corruption by
+    // guessing which of its bytes are safe to remove. The snapshot pins the
+    // verified files without the writer lock.
+    for victim in &selected {
+        if !opened[victim.place]
+            .verify_while(|| !stop())
+            .map_err(DataError::store)?
+        {
+            return Ok(Survey::Stopped);
+        }
+    }
+    Ok(Survey::Ready(Plan {
+        cache,
+        segments: opened,
+        victims: selected,
+        needed,
+        bytes_before: entries.iter().map(|entry| entry.len).sum(),
+        min_freed: limits.min_freed,
+        max_written: limits.max_written,
+    }))
+}
+
+pub(super) fn build_running(layer: &DataLayer, dir: &Path) -> bool {
+    layer
+        .bound_in(dir)
+        .iter()
+        .any(|live| live.try_read().map_or(true, |live| live.building))
+}
+
+impl Plan {
+    pub(super) fn publish(
+        self,
+        family: &Family,
+        snapshot: Snapshot,
+        layer: &DataLayer,
+        deadline: Instant,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Written, DataError> {
+        if stop() {
+            return Ok(Written::Stopped);
+        }
+        if build_running(layer, family.dir()) {
+            return Ok(Written::Busy);
+        }
+        let expected = snapshot.generation();
+        let result = disk_retry::family_write_attempt(family, |attempt| {
+            let Some(mut writer) = family.try_write().map_err(DataError::store)? else {
+                return Ok(Written::Busy);
+            };
+            if writer.base().generation() != expected
+                || writer.has_live_build().map_err(DataError::store)?
+                || build_running(layer, family.dir())
+            {
+                return Ok(Written::Busy);
+            }
+            if stop() {
+                return Ok(Written::Stopped);
+            }
+            let victims: HashSet<_> = self.victims.iter().map(|victim| victim.place).collect();
+            let mut pending = writer.create_segment().map_err(DataError::store)?;
+            pending.writer().limit_len(self.max_written);
+            pending
+                .writer()
+                .stop_when(move || Instant::now() >= deadline || checkpoint().is_err());
+            if let Err(error) = fold::write_units(
+                pending.writer(),
+                &self.segments,
+                self.needed.moved(&victims),
+            ) {
+                return match error.kind() {
+                    ErrorKind::TooLarge { .. } => Ok(Written::TooLarge),
+                    ErrorKind::WriteStopped => Ok(Written::Stopped),
+                    _ => Err(DataError::store(error)),
+                };
+            }
+            if stop() {
+                return Ok(Written::Stopped);
+            }
+            let id = match writer.finish_segment(pending) {
+                Ok(id) => id,
+                Err(aft_store::family::FamilyError::Segment(error))
+                    if matches!(error.kind(), ErrorKind::TooLarge { .. }) =>
+                {
+                    return Ok(Written::TooLarge);
+                }
+                Err(aft_store::family::FamilyError::Segment(error))
+                    if matches!(error.kind(), ErrorKind::WriteStopped) =>
+                {
+                    return Ok(Written::Stopped);
+                }
+                Err(error) => return Err(DataError::store(error)),
+            };
+            let (staged, bytes_written) = writer
+                .open_staged_segment(id, &known_sections(), Arc::clone(&self.cache))
+                .map_err(DataError::store)?;
+            let removed: u64 = self.victims.iter().map(|victim| victim.len).sum();
+            if removed.saturating_sub(bytes_written) < self.min_freed {
+                return Ok(Written::TooLarge);
+            }
+            if !self
+                .needed
+                .verify_replacement(&staged, &self.segments, &victims, stop)?
+                || stop()
+            {
+                return Ok(Written::Stopped);
+            }
+            // Close the pending file before the writer renames it. The
+            // source files stay open until the old snapshot is released.
+            drop(staged);
+            #[cfg(test)]
+            if std::env::var_os("AFT_CLEANING_CRASH_COPY").as_deref()
+                == Some(family.dir().as_os_str())
+            {
+                std::process::exit(73);
+            }
+            let victims: Vec<_> = self
+                .victims
+                .iter()
+                .map(|victim| self.segments[victim.place].id())
+                .collect();
+            let generation = attempt.publish(
+                &mut writer,
+                &Publication {
+                    add_segments: vec![id],
+                    remove_segments: victims.clone(),
+                    ..Publication::default()
+                },
+            )?;
+            drop(self.segments);
+            drop(snapshot);
+            crate::data_layer::runtime::release_older_generations(family.dir(), generation);
+            let reclaimed = if attempt.next_phase().is_ok() {
+                writer.reclaim().map_or(0, |report| report.freed_bytes)
+            } else {
+                0
+            };
+            Ok(Written::Cleaned(Cleaned {
+                victims,
+                bytes_before: self.bytes_before,
+                bytes_written,
+                bytes_after: self.bytes_before - removed + bytes_written,
+                reclaimed,
+                generation,
+            }))
+        });
+        match result {
+            Err(DataError::DiskFullWaiting) => Ok(Written::Busy),
+            result => result,
+        }
+    }
+}

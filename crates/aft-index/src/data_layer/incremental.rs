@@ -536,6 +536,22 @@ struct StaleAnswers {
 }
 
 impl LiveCheckout {
+    /// Keeps the latest resolution and its in-memory reverse indexes. Only
+    /// the backing for files unchanged since the publication moves.
+    pub(crate) fn move_stored_base(&mut self, from: &Arc<StoredSlices>, to: &Arc<StoredSlices>) {
+        self.inputs.parses.move_stored_base(from, to);
+        self.resolved.move_stored_base(from, to);
+        self.calls.move_stored_base(from, to);
+        if self
+            .reverse
+            .stored
+            .as_ref()
+            .is_some_and(|stored| Arc::ptr_eq(stored, from))
+        {
+            self.reverse.stored = Some(Arc::clone(to));
+        }
+    }
+
     /// Files resolved now whose terms stored in the publication this engine
     /// started from no longer apply: re-resolved, bound again, or whose
     /// recorded reads now consult other paths. Publishing what changed
