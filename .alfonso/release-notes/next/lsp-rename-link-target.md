@@ -1,0 +1,1 @@
+- Renaming a symbol stops if a source link now points to a different file than the language server saw.

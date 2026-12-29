@@ -115,23 +115,33 @@ where
 pub struct SentTexts {
     /// Version and content hash of each document open in the server.
     documents: HashMap<PathBuf, (i32, Option<[u8; 32]>)>,
+    targets: HashMap<PathBuf, PathBuf>,
     sent_at: SystemTime,
 }
 
 impl SentTexts {
     fn of(lsp: &LspManager, key: &ServerKey) -> Self {
+        let mut targets = HashMap::new();
         let documents = lsp.documents.get(key).map(|store| {
             store
                 .open_documents()
                 .into_iter()
                 .filter_map(|path| {
                     let entry = store.entry(path)?;
+                    // The document name is not necessarily the file whose text
+                    // was sent. Decode it without resolving today's link.
+                    let name = store
+                        .alias_uri(path)
+                        .and_then(super::super::position::uri_named_path)
+                        .unwrap_or_else(|| path.clone());
+                    targets.insert(crate::path_identity::normalize_path(&name), path.clone());
                     Some((path.clone(), (entry.version, entry.content_hash)))
                 })
                 .collect()
         });
         Self {
             documents: documents.unwrap_or_default(),
+            targets,
             sent_at: SystemTime::now(),
         }
     }
@@ -141,8 +151,19 @@ impl SentTexts {
     pub fn from_disk_now() -> Self {
         Self {
             documents: HashMap::new(),
+            targets: HashMap::new(),
             sent_at: SystemTime::now(),
         }
+    }
+
+    /// An unopened URI has no stored target; its text is checked separately.
+    pub fn has_target(&self, uri: &lsp_types::Uri, target: &Path) -> bool {
+        super::super::position::uri_named_path(uri)
+            .and_then(|name| {
+                self.targets
+                    .get(&crate::path_identity::normalize_path(&name))
+            })
+            .is_none_or(|sent| sent == &crate::path_identity::normalize_path(target))
     }
 
     /// Whether the reply's edits of `path` are for the text the server had.

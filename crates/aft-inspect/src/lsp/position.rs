@@ -113,6 +113,17 @@ pub fn path_to_uri(path: &Path) -> Result<Url, LspError> {
 /// `Url::to_file_path` and then receive the same lookup normalization used by
 /// the diagnostics store.
 pub fn url_to_path(url: &Url) -> Result<PathBuf, LspError> {
+    let path = url_to_named_path(url)?;
+    lookup_path(url, &path)
+}
+
+/// Decode the name in a URI without following links.
+pub(super) fn uri_named_path(uri: &lsp_types::Uri) -> Option<PathBuf> {
+    let url = Url::parse(uri.as_str()).ok()?;
+    url_to_named_path(&url).ok()
+}
+
+fn url_to_named_path(url: &Url) -> Result<PathBuf, LspError> {
     if url.scheme() != "file" {
         return Err(LspError::NotFound(format!(
             "expected file URI, got '{}'",
@@ -130,7 +141,7 @@ pub fn url_to_path(url: &Url) -> Result<PathBuf, LspError> {
             path.push('\\');
             path.push_str(&decode_uri_segment(segment)?);
         }
-        return lookup_path(url, &PathBuf::from(path));
+        return Ok(PathBuf::from(path));
     }
 
     let path = url.path();
@@ -143,12 +154,10 @@ pub fn url_to_path(url: &Url) -> Result<PathBuf, LspError> {
             .map(decode_uri_segment)
             .collect::<Result<Vec<_>, _>>()?
             .join("\\");
-        return lookup_path(url, &PathBuf::from(decoded));
+        return Ok(PathBuf::from(decoded));
     }
 
-    url.to_file_path()
-        .map_err(|_| not_a_path(url))
-        .and_then(|path| lookup_path(url, &path))
+    url.to_file_path().map_err(|_| not_a_path(url))
 }
 
 fn not_a_path(url: &Url) -> LspError {
