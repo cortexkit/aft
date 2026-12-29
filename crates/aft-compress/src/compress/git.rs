@@ -137,12 +137,9 @@ fn compress_add(output: &str) -> String {
         .map(|line| line.trim_end().to_string())
         .collect();
     if lines.len() > GIT_ADD_KEEP_PATHS {
-        result.push(format!(
-            "... ({} more files added)",
-            lines.len() - GIT_ADD_KEEP_PATHS
-        ));
+        result.push(format!("... and {} more", lines.len() - GIT_ADD_KEEP_PATHS));
     }
-    cap_git_lines(result, "files added", GIT_WRITE_KEEP_LINES)
+    cap_git_lines(result, "lines", GIT_WRITE_KEEP_LINES)
 }
 
 fn compress_commit(output: &str) -> String {
@@ -885,8 +882,19 @@ mod tests {
         let compressed = compress("git add --verbose .", raw);
         assert!(compressed.contains("add 'src/a.rs'"));
         assert!(compressed.contains("add 'src/e.rs'"));
-        assert!(compressed.contains("... (2 more files added)"));
+        assert!(compressed.contains("... and 2 more"));
         assert!(!compressed.contains("add 'src/g.rs'"));
+    }
+
+    #[test]
+    fn git_add_dry_run_counts_list_entries_without_claiming_they_were_staged() {
+        let raw: String = (1..=15).map(|i| format!("add 'part-{i:02}'\n")).collect();
+        for command in ["git add --dry-run .", "git add -n ."] {
+            let reply = compress(command, &raw);
+            assert!(reply.contains("add 'part-01'"));
+            assert!(reply.contains("... and 10 more"));
+            assert!(!reply.contains("files added"));
+        }
     }
     #[test]
     fn test_add_error_passthrough() {

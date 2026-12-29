@@ -298,7 +298,16 @@ fn eviction_context(root: &std::path::Path) -> impl FnOnce() -> bool {
         crate::config::Config::default(),
     );
     ctx.set_canonical_cache_root(root.to_path_buf());
-    move || ctx.try_evict_idle_artifacts()
+    // An eviction gives up instead of waiting for a lock, and the reaper tries
+    // again later. Another test can hold the tables that all roots share.
+    move || {
+        (0..500).any(|_| {
+            ctx.try_evict_idle_artifacts() || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        })
+    }
 }
 
 #[test]

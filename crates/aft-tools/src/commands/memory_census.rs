@@ -6,6 +6,7 @@ use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
 mod owners;
+pub(crate) use owners::COUNTED_ON_ROOTS;
 pub use owners::{attribute_owner, insert_memory_owner};
 
 pub const MEMORY_CENSUS_OPERATION: &str = "memory.census";
@@ -383,6 +384,30 @@ mod tests {
             zero,
         );
         crate::memory_census::snapshot("ready", BTreeMap::from([("/repo".to_string(), root)]))
+    }
+
+    #[test]
+    fn memory_census_labels_attributed_and_overlapping_owner_bytes() {
+        let mut data = render_memory_census(&row_cache_fixture(), None);
+        let before = data["process"]["total_attributed_bytes"].as_u64().unwrap();
+        let size = 64 * 1024 * 1024;
+        attribute_owner(&mut data, "sample", MemoryEstimate::estimated(size));
+        let after = data["process"]["total_attributed_bytes"].as_u64().unwrap();
+        assert_eq!(after - before, size);
+
+        let human = crate::cli::profile::render_memory_census_human(&data);
+        let included = data["process"]["owners_attributed_bytes"].as_u64().unwrap();
+        assert!(human.contains(&format!(
+            "Owner estimates (partial; {included} bytes already included in total attributed):"
+        )));
+        assert!(human.contains("  sample: estimated_bytes=67108864"));
+        for owner in [
+            "live_checkouts",
+            "live_checkout_engines",
+            "live_generations",
+        ] {
+            assert!(human.contains(&format!("  {owner}: (overlaps root rows)")));
+        }
     }
 
     #[test]

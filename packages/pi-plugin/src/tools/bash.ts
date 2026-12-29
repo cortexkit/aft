@@ -484,7 +484,7 @@ const BashStatusParams = Type.Object({
   output_mode: Type.Optional(
     Type.Union([Type.Literal("screen"), Type.Literal("raw"), Type.Literal("both")], {
       description:
-        "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+        "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
     }),
   ),
 });

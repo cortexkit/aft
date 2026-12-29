@@ -1,6 +1,6 @@
 {
   "name": "@cortexkit/aft-darwin-x64",
-  "version": "0.77.4",
+  "version": "0.77.5",
   "description": "AFT binary for macOS x64 (Intel)",
   "os": [
     "darwin"

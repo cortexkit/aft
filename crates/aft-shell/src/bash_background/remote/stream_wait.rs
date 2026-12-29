@@ -18,25 +18,54 @@
 use super::*;
 use tokio::sync::watch;
 
+/// What the registry knows about the command's end, independent of reply delivery.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum CommandEnd {
+    #[default]
+    Pending,
+    Finished,
+    Unconfirmed,
+}
+
+impl CommandEnd {
+    fn of(status: &BgTaskStatus) -> Self {
+        match status {
+            BgTaskStatus::FateUnknown => Self::Unconfirmed,
+            status if status.is_terminal() => Self::Finished,
+            _ => Self::Pending,
+        }
+    }
+}
+
 /// Upper bound on how long the loop sleeps without looking at the task, in
 /// case some path changes its state without signalling.
 const SAFETY_RECHECK: Duration = Duration::from_secs(1);
 
-/// Signals that a task's cancel or stop state changed. Only the output loop
-/// waits on it, so a signal cannot be used up by another waiter, as one sent
-/// with `remote_cancel_notify.notify_one` can. It carries a version, so a
-/// change made while the loop is busy ends its next wait at once.
+/// Signals that a task's cancel, stop or terminal state changed. The output
+/// loop only needs the wake; waiting step calls also need the terminal value.
 #[derive(Default)]
-pub(in crate::bash_background::registry) struct ControlChanges(watch::Sender<()>);
+pub(in crate::bash_background::registry) struct ControlChanges(watch::Sender<CommandEnd>);
 
 impl ControlChanges {
+    pub(in crate::bash_background::registry) fn for_status(status: &BgTaskStatus) -> Self {
+        Self(watch::Sender::new(CommandEnd::of(status)))
+    }
+
     pub(in crate::bash_background::registry) fn signal(&self) {
-        self.0.send_replace(());
+        self.0.send_modify(|_| {});
+    }
+
+    pub(in crate::bash_background::registry) fn command_ended(&self, status: &BgTaskStatus) {
+        self.0.send_replace(CommandEnd::of(status));
+    }
+
+    pub(in crate::bash_background::registry) fn subscribe(&self) -> watch::Receiver<CommandEnd> {
+        self.0.subscribe()
     }
 }
 
 /// The output loop's side of [`ControlChanges`].
-pub(super) struct ControlWait(watch::Receiver<()>);
+pub(super) struct ControlWait(watch::Receiver<CommandEnd>);
 
 impl ControlWait {
     pub(super) fn new(changes: &ControlChanges) -> Self {

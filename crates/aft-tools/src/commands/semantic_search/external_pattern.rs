@@ -1,6 +1,6 @@
 //! Explicit patterns against another Git project with no checkout in the index
 //! store use the same ranking engines as the current project. The pattern is
-//! scanned over the files a bounded walk of the requested scope finds, and the
+//! scanned in the named file or over the files a bounded walk finds, and the
 //! query is ranked over an in-memory index of as many of them as time allows.
 
 use super::*;
@@ -188,14 +188,13 @@ pub(super) fn handle(
     if readiness.cancelled() || search_cancellation_requested() {
         return cancelled_search_response(req);
     }
-    let include_tests = req
-        .params
-        .get("include_tests")
-        .or_else(|| req.params.get("includeTests"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    // A bounded, ignore-aware walk finds the project's files; nothing is
-    // saved to the other project's storage.
+    let include_tests = folder_scope::file().is_some()
+        || req
+            .params
+            .get("include_tests")
+            .or_else(|| req.params.get("includeTests"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
     let can_read = ctx.external_grep_member_check(&req.id, req.session(), Some(root));
     let checked = external_disk_check::collect_bounded_corpus(
         root,

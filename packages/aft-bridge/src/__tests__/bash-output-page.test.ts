@@ -63,6 +63,9 @@ describe("watch sentences shared with the engine", () => {
   });
 
   test("the mid-drain timeout sentence is the engine's", () => {
-    expect(engineWatch).toContain(`{waited_text}; ${TERMINAL_SCAN_INCOMPLETE_TEXT}`);
+    const found = /const TERMINAL_SCAN_INCOMPLETE: &str = "([^"]*)";/.exec(engineWatch);
+    const start = "watch limit reached while scanning captured output. ";
+    expect(engineWatch).toContain(`{waited_text}; ${start}{TERMINAL_SCAN_INCOMPLETE}`);
+    expect(start + found?.[1]).toBe(TERMINAL_SCAN_INCOMPLETE_TEXT);
   });
 });

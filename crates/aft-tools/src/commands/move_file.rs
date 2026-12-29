@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use aft_base::held_entry::HeldEntry;
 use lsp_types::FileChangeType;
 
+use super::delete_tree::EntryVersion;
 use crate::context::AppContext;
 use crate::edit;
 use crate::edit::case_rename::is_case_only_alias;
@@ -91,7 +92,7 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
         return Response::error(
             &req.id,
             "invalid_request",
-            format!("move_file: '{}' is a directory, not a file", file),
+            format!("'{}' is a folder, and this tool moves single files only. Rename a folder with `mv` in the shell. AFT can't undo that.", file),
         );
     }
 
@@ -105,6 +106,7 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let _mutation =
         crate::runtime_drain::record_file_mutation(ctx, [src_path.as_path(), dst_path.as_path()]);
+    let seen = EntryVersion::observed(&src_path, &source_metadata);
 
     // Backup source before moving
     let backup_id = match edit::auto_backup(
@@ -161,6 +163,16 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     // Move the file
+    edit::mutation::before_check(&src_path);
+    if !seen.still_at(&src_path) {
+        ctx.backup()
+            .lock()
+            .discard_operation_entries(req.session(), &op_id);
+        let error = crate::error::AftError::FileChangedSinceRead {
+            path: src_path.display().to_string(),
+        };
+        return Response::error(&req.id, error.code(), error.to_string());
+    }
     let move_outcome = match if case_only {
         ctx.backup()
             .lock()
@@ -349,6 +361,78 @@ mod tests {
     use std::io::{Error, ErrorKind};
     #[cfg(unix)]
     use std::path::Path;
+
+    #[test]
+    fn move_refuses_named_folder_with_shell_guidance() {
+        use super::*;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let source = root.join("named-folder");
+        fs::create_dir(&source).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(root.join("storage")),
+                ..Default::default()
+            },
+        );
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "move", "command": "move_file", "file": "named-folder", "destination": "renamed",
+        }))
+        .unwrap();
+        let result = handle_move_file(&req, &ctx);
+        assert!(!result.success, "{result:?}");
+        assert_eq!(result.data["code"], "invalid_request");
+        assert_eq!(result.data["message"], "'named-folder' is a folder, and this tool moves single files only. Rename a folder with `mv` in the shell. AFT can't undo that.");
+        assert!(source.is_dir());
+        assert!(!root.join("renamed").exists());
+    }
+
+    #[test]
+    fn move_preserves_a_save_after_backup() {
+        use super::*;
+        use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+        use std::sync::Arc;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(root.join("storage")),
+                ..Default::default()
+            },
+        );
+        ctx.backup().lock().permit_temp_path_snapshots_for_test();
+        let source = root.join("source.txt");
+        let destination = root.join("destination.txt");
+        fs::write(&source, "before").unwrap();
+        let saved = source.clone();
+        edit::mutation::set_before_check(
+            &source,
+            Some(Arc::new(move || {
+                fs::write(&saved, "a later save").unwrap();
+            })),
+        );
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "move", "command": "move_file", "file": source, "destination": destination,
+        }))
+        .unwrap();
+        let result = handle_move_file(&req, &ctx);
+        edit::mutation::set_before_check(&source, None);
+        assert!(!result.success, "{result:?}");
+        assert_eq!(result.data["code"], "file_changed_since_read");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "a later save");
+        assert!(!destination.exists());
+        assert!(ctx
+            .backup()
+            .lock()
+            .restore_last_operation(crate::protocol::DEFAULT_SESSION_ID)
+            .is_err());
+    }
 
     #[test]
     fn copied_but_source_delete_failed_shape_marks_partial_success() {

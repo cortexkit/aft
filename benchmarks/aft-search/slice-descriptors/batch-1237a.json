@@ -1,0 +1,15 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-tools/src/commands/semantic_search/external_disk_check.rs",
+    "crates/aft-tools/src/commands/semantic_search/external_pattern.rs",
+    "crates/aft-tools/src/commands/semantic_search/folder_scope.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs"
+  ],
+  "note": "Repairs from a review: saves that happen beside a restore or delete, shortened output, value tracing, inspection, and search with one named file or a skipped disk outside the project. Candidates, scoring and rendering of project searches don't change; ranked rows must stay byte-identical to the committed reference."
+}

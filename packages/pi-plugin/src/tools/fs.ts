@@ -248,7 +248,7 @@ export function registerFsTools(pi: ExtensionAPI, ctx: PluginContext, surface: F
         name: "aft_move",
         label: "move",
         description:
-          "Move or rename a file. " +
+          "Move or rename a single file. " +
           (backupsDisabled
             ? "Backup capture is disabled by user config. "
             : "Creates an undo backup before moving. ") +

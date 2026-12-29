@@ -22,6 +22,37 @@ const CAMEL_CASE_KEY_WORD = /[a-z0-9]Key(?:$|[A-Z_.-])/;
 const SHORT_PASSWORD_NAME = /(?:^|_)(?:pw|pass)$/i;
 const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g;
 const AWS_ACCESS_KEY_ID_PATTERN = /\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[A-Z0-9]{16}\b/g;
+// Match the service key shapes in crates/aft-base/src/log_redact.rs.
+const SERVICE_KEY_PATTERNS = [
+  String.raw`glpat-(?:[A-Za-z0-9_-]{27,300}\.[a-z0-9]{9}|[A-Za-z0-9_-]{20})`,
+  "glptt-[a-f0-9]{40}",
+  "gldt-[A-Za-z0-9_-]{20}",
+  "npm_[A-Za-z0-9]{36}",
+  "hf_[A-Za-z0-9]{34}",
+  "(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}",
+  "AIza[A-Za-z0-9_-]{35}",
+  String.raw`hvs\.(?:[A-Za-z0-9_-]{90,300}|[A-Za-z0-9]{24})`,
+  String.raw`hvb\.[A-Za-z0-9_-]{138,300}`,
+  "dckr_(?:pat|oat)_[A-Za-z0-9]{27}",
+  // The services don't publish lengths for these keys. The cutoffs keep
+  // ordinary names with these prefixes readable.
+  "gsk_[A-Za-z0-9]{40,}",
+  "xai-[A-Za-z0-9]{60,}",
+  "whsec_[A-Za-z0-9+/]{24,}={0,2}",
+  "pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,1000}",
+  "do[op]_v1_[a-f0-9]{64}",
+  "shpat_[A-Fa-f0-9]{32}",
+  String.raw`SG\.[A-Za-z0-9=_.-]{66}`,
+  "lin_api_[A-Za-z0-9]{40}",
+  "ntn_[0-9]{11}[A-Za-z0-9]{35}",
+  "sbp_(?:oauth_|v0_)?[a-f0-9]{40}",
+  "nvapi-[A-Za-z0-9_-]{60,}",
+  "AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}",
+];
+const SERVICE_KEY_PATTERN = new RegExp(
+  String.raw`\b(?:${SERVICE_KEY_PATTERNS.join("|")})(?![A-Za-z0-9_-])`,
+  "g",
+);
 // Credential query parameters inside a URL. The generic key/value passes below
 // cannot see these: they match the URL scheme (`https:`) as the key and swallow
 // the rest of the URL as its value. Kept identical to the Rust log redactor
@@ -31,6 +62,7 @@ const CREDENTIAL_QUERY_PATTERN =
   /([?&](?:[a-z0-9_-]*token|api[_-]?key|apikey|[a-z0-9_-]*secret|password|passwd|pwd)=)[^&\s#"'<>]+/gi;
 // `key=` is too generic to mask on its name alone; see looksLikeSecret.
 const KEY_QUERY_PATTERN = /([?&]key=)([^&\s#"'<>]+)/gi;
+const BASH_SPAWN_LOG = /^([^\r\n]*\bbash spawned task=[^\r\n]*? cmd=)([^\r\n]*)/gm;
 
 /**
  * A `key=` query value counts as a secret when it is long, uses only
@@ -132,6 +164,115 @@ function redactAssignments(content: string, commandContext: boolean): string {
   return sanitized;
 }
 
+function unquoteShellWord(word: string): string {
+  return word.replace(
+    /\\(.)|'([^']*)'|"((?:[^"\\]|\\.)*)"/g,
+    (_match, escaped, single, double) => escaped ?? single ?? double.replace(/\\(.)/g, "$1"),
+  );
+}
+
+function maskHeaderValue(word: string): string | undefined {
+  const first = word[0];
+  const quote = (first === '"' || first === "'") && word.endsWith(first) ? first : "";
+  const body = quote ? word.slice(1, -1) : word;
+  const colon = body.indexOf(":");
+  if (colon < 0) return;
+  const name = body.slice(0, colon);
+  const header = unquoteShellWord(name);
+  if (!/^[\w!#$%&'*+.^`|~-]+$/.test(header) || !/token|api-key|secret/i.test(header)) return;
+  const value = body.slice(colon + 1);
+  if (!value.trim() || value.trim() === SECRET_PLACEHOLDER) return;
+  const padding = /^[ \t]*/.exec(value)?.[0] ?? "";
+  return `${quote}${name}:${padding}${SECRET_PLACEHOLDER}${quote}`;
+}
+
+function maskDockerPassword(word: string): string | undefined {
+  const value = word.replace(/^['"]+|['"]+$/g, "");
+  return value && !/^[$<-]/.test(value) ? SECRET_PLACEHOLDER : undefined;
+}
+
+// Scan only recorded command lines; a header value can contain several words
+// inside one quoted argument. The regex below keeps those words together.
+function redactLoggedCommandOptions(command: string): string {
+  if (!/curl|wget|gh|docker/.test(command)) return command;
+  const words = /[;&|()<>]|(?:[^\s;&|()<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+/g;
+  let expectSubcommand = "";
+  let afterOption = false;
+  let headerOptions: "short-and-long" | "long" | undefined;
+  let dockerLogin = false;
+  let maskNext: ((word: string) => string | undefined) | undefined;
+  let output = "";
+  let copied = 0;
+  for (const match of command.matchAll(words)) {
+    const raw = match[0];
+    if (/^[;&|()<>]$/.test(raw)) {
+      expectSubcommand = "";
+      headerOptions = undefined;
+      dockerLogin = false;
+      maskNext = undefined;
+      continue;
+    }
+    const word = unquoteShellWord(raw);
+    let masked = maskNext?.(raw);
+    if (maskNext) {
+      maskNext = undefined;
+    } else {
+      if (expectSubcommand === "docker" && word === "login") {
+        dockerLogin = true;
+        expectSubcommand = "";
+      } else if (expectSubcommand === "gh" && word === "api") {
+        headerOptions = "short-and-long";
+        expectSubcommand = "";
+      } else if (word.startsWith("-")) {
+        // The program's own options stand before its subcommand. The word after
+        // one can be its value: `docker --context prod login`.
+        afterOption = true;
+      } else if (afterOption) {
+        afterOption = false;
+      } else {
+        expectSubcommand = "";
+      }
+      const shortHeader = headerOptions === "short-and-long" && word.startsWith("-H");
+      if (word === "--") {
+        headerOptions = undefined;
+        dockerLogin = false;
+      } else if (headerOptions && (word === "--header" || (shortHeader && word === "-H"))) {
+        maskNext = maskHeaderValue;
+      } else if (dockerLogin && word === "-p") {
+        maskNext = maskDockerPassword;
+      } else if (
+        (headerOptions && (word.startsWith("--header=") || shortHeader)) ||
+        (dockerLogin && word.startsWith("-p"))
+      ) {
+        const prefix = word.startsWith("--header=") ? "--header=" : word.slice(0, 2);
+        const mask = prefix === "-p" ? maskDockerPassword : maskHeaderValue;
+        if (raw.startsWith(prefix)) {
+          const value = mask(raw.slice(prefix.length));
+          if (value) masked = prefix + value;
+        } else if (mask(word.slice(prefix.length))) {
+          masked = SECRET_PLACEHOLDER;
+        }
+      } else {
+        const program = word
+          .split("/")
+          .at(-1)
+          ?.replace(/\.exe$/, "");
+        if (program === "curl") headerOptions = "short-and-long";
+        if (program === "wget") headerOptions = "long";
+        if (program === "docker" || program === "gh") {
+          expectSubcommand = program;
+          afterOption = false;
+        }
+      }
+    }
+    if (masked) {
+      output += command.slice(copied, match.index) + masked;
+      copied = match.index + raw.length;
+    }
+  }
+  return output + command.slice(copied);
+}
+
 // The same rule as in AFT's log: quotes and brackets end a user name, and an
 // apostrophe may be part of a password, except where it looks like the end of
 // a quoted address (`'https://host:443','me@host'`).
@@ -148,7 +289,16 @@ const URL_USERINFO = new RegExp(
  * username passes on top.
  */
 export function redactSecrets(content: string): string {
-  let sanitized = content.replace(URL_USERINFO, `$1${URL_CREDENTIAL_PLACEHOLDER}@`);
+  let sanitized = content;
+  const hasLoggedCommand = content.includes("bash spawned task=");
+  if (hasLoggedCommand) {
+    sanitized = content.replace(
+      BASH_SPAWN_LOG,
+      (_match: string, prefix: string, command: string) =>
+        `${prefix}${redactLoggedCommandOptions(command)}`,
+    );
+  }
+  sanitized = sanitized.replace(URL_USERINFO, `$1${URL_CREDENTIAL_PLACEHOLDER}@`);
 
   sanitized = sanitized.replace(
     /\b((?:Proxy-)?Authorization[^\S\r\n]*:[^\S\r\n]*(?:Bearer|Basic)[^\S\r\n]+)[A-Za-z0-9._~+/-]+=*/gi,
@@ -163,6 +313,7 @@ export function redactSecrets(content: string): string {
   );
   sanitized = sanitized.replace(JWT_PATTERN, SECRET_PLACEHOLDER);
   sanitized = sanitized.replace(AWS_ACCESS_KEY_ID_PATTERN, SECRET_PLACEHOLDER);
+  sanitized = sanitized.replace(SERVICE_KEY_PATTERN, SECRET_PLACEHOLDER);
   sanitized = sanitized.replace(CREDENTIAL_QUERY_PATTERN, `$1${SECRET_PLACEHOLDER}`);
   sanitized = sanitized.replace(
     KEY_QUERY_PATTERN,
@@ -181,11 +332,13 @@ export function redactSecrets(content: string): string {
 
   // Session and request IDs often look like tokens. Only the shell command
   // after cmd= is eligible for value-shape masking, not the log metadata.
-  sanitized = sanitized.replace(
-    /^([^\r\n]*\bbash spawned task=[^\r\n]*? cmd=)([^\r\n]*)/gm,
-    (_match: string, prefix: string, command: string) =>
-      `${prefix}${redactAssignments(command, true)}`,
-  );
+  if (hasLoggedCommand) {
+    sanitized = sanitized.replace(
+      BASH_SPAWN_LOG,
+      (_match: string, prefix: string, command: string) =>
+        `${prefix}${redactAssignments(command, true)}`,
+    );
+  }
 
   return sanitized;
 }

@@ -267,6 +267,7 @@ fn fake_census() -> Value {
             "allocator_slack_bytes": 8 * MIB,
             "sqlite_bytes": MIB,
             "total_attributed_bytes": 22 * MIB,
+            "owners_attributed_bytes": 4096,
             "unattributed_bytes": 42 * MIB,
             "unattributed_in_use_bytes": 10 * MIB,
             "malloc_default_zone": {
@@ -360,7 +361,9 @@ fn profile_memory_renders_fake_management_surface_census() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("Owner estimates (partial; not added to attributed bytes):\n"),
+        stdout.contains(
+            "Owner estimates (partial; 4096 bytes already included in total attributed):\n"
+        ),
         "{stdout}"
     );
     let root_commit_owner = stdout

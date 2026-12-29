@@ -146,7 +146,24 @@ fn compress_json(value: &Value) -> Option<String> {
     }
 
     if grouped.is_empty() {
-        return Some("biome: no diagnostics".to_string());
+        // The reporter can limit the detailed diagnostics without changing
+        // the summary counts.
+        let alternate_empty = ["diagnostics", "errors"].iter().all(|key| {
+            value
+                .get(key)
+                .is_none_or(|entries| entries.as_array().is_some_and(Vec::is_empty))
+        });
+        let summary_empty = value.get("summary").is_none_or(|summary| {
+            summary.is_object()
+                && ["errors", "warnings", "infos", "skippedDiagnostics"]
+                    .iter()
+                    .all(|key| {
+                        summary
+                            .get(key)
+                            .is_none_or(|count| count.as_u64() == Some(0))
+                    })
+        });
+        return (alternate_empty && summary_empty).then(|| "biome: no diagnostics".to_string());
     }
 
     let total = grouped.values().map(Vec::len).sum::<usize>();
@@ -351,6 +368,12 @@ fn finish(input: &str) -> CompressionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_details_do_not_hide_reported_diagnostics() {
+        let output = r#"{"summary":{"errors":1,"skippedDiagnostics":1},"diagnostics":[]}"#;
+        assert!(compress_biome(output).contains("\"errors\":1"));
+    }
     use crate::compress;
 
     #[test]

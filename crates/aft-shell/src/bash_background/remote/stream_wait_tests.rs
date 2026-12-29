@@ -162,6 +162,25 @@ async fn cancel_during_the_wait_wakes_the_loop() {
     job.ends_as_killed().await;
 }
 
+#[tokio::test]
+async fn remote_command_end_is_not_announced_until_the_runner_confirms_its_stop() {
+    let job = QuietJob::new().await;
+    let mut end = job
+        .registry
+        .command_end(&job.task.task_id, &job.task.session_id)
+        .unwrap();
+    assert!(job.registry.record_remote_cancel(&job.task).unwrap());
+    job.cancel_is_sent().await;
+    assert!(*end.borrow() == CommandEnd::Pending);
+
+    job.daemon.completion_gate.notify_one();
+    let end = tokio::time::timeout(TEST_LIMIT, end.wait_for(|end| *end != CommandEnd::Pending))
+        .await
+        .expect("the runner's proof did not announce the command's end")
+        .unwrap();
+    assert!(*end == CommandEnd::Finished);
+}
+
 /// An owner's pause records its intent with a single `notify_one`, which any
 /// other waiter on the task can take. The loop must still see it.
 #[tokio::test]

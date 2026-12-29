@@ -299,7 +299,7 @@ pub(super) const RESTART_PREVIEW_WITHHELD: &str =
 pub(super) const RESTART_WATCH_PREVIEW_WITHHELD: &str =
     "Output preview withheld: this task's secret values aren't available after the daemon restarted.";
 pub(super) const TRUNCATED_PREVIEW_WITHHELD: &str =
-    "Output preview withheld because intact output is unavailable for credential masking; use bash_status.";
+    "Part of the output is left out here, because it could show part of a password or key. Read it again when the command has written more or has ended.";
 
 /// Prefer whole lines for masking. At a cut, this much surrounding context
 /// covers the bounded formats and exact values, including JSON secret values.
@@ -1878,6 +1878,31 @@ fn mask_rendered_ticket_preview(
 #[cfg(test)]
 mod shells_stream_tests {
     use super::*;
+
+    #[test]
+    fn shells_v1_service_key_crossing_a_chunk_cut_is_masked_once() {
+        let token = format!("npm_{}", "Ab2c".repeat(9));
+        let raw = format!("before {token} after\n");
+        let cut = raw.find(&token).unwrap() + 16;
+        let values = crate::log_redact::SecretValues::default();
+        let render = |range| {
+            BgTaskRegistry::shell_mask_window_with_values(
+                raw.as_bytes(),
+                range,
+                true,
+                true,
+                false,
+                (false, false),
+                &values,
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            render(0..cut) + &render(cut..raw.len()),
+            format!("before {} after\n", crate::log_redact::SECRET_PLACEHOLDER),
+        );
+    }
 
     #[test]
     fn shells_v1_generic_header_replacement_is_owned_by_one_raw_chunk() {

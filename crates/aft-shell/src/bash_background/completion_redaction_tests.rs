@@ -242,7 +242,7 @@ fn bash_background_ticket_budget_withholds_previews_and_keeps_pointers() {
         Some(blake3::hash(TICKET.as_bytes()).to_hex().to_string());
     let (matched, context) = registry.render_watch_preview(&id, output.as_bytes(), 0..output.len());
     assert_eq!(matched, SECRET_PLACEHOLDER);
-    assert!(context.starts_with(completion_preview::TRUNCATED_PREVIEW_WITHHELD));
+    assert!(context.starts_with("Part of the output is left out here, because it could show part of a password or key. Read it again when the command has written more or has ended."));
     let completion = registry.completion_snapshot_for_task(&task).unwrap();
     assert!(completion.output_truncated);
     // A completion notice no longer carries a whole over-budget ordinary line:
@@ -295,7 +295,8 @@ fn bash_background_completion_ticket_tail_uses_intact_halo() {
             .output_preview;
         crate::log_redact::TICKET_HASH_PROBE.with(|probe| *probe.borrow_mut() = None);
         assert!(
-            !preview.contains("withheld"),
+            !preview.contains("withheld")
+                && !preview.contains(completion_preview::TRUNCATED_PREVIEW_WITHHELD),
             "bounded tail was withheld (compressed={compressed}): {preview}"
         );
         assert!(preview.contains(MD5));
@@ -417,6 +418,7 @@ fn bash_background_ticket_budget_preserves_long_masked_classifier_line() {
     assert!(preview.contains(SECRET_PLACEHOLDER));
     assert!(!preview.contains(&"Z".repeat(64)));
     assert!(!preview.contains("withheld"));
+    assert!(!preview.contains(completion_preview::TRUNCATED_PREVIEW_WITHHELD));
 }
 
 fn fixture_preview(input: &str, compressed: bool, failed: bool) -> String {
@@ -647,27 +649,29 @@ fn bash_background_completion_masks_all_common_formats() {
 
 #[test]
 fn bash_background_completion_masks_before_every_preview_cut() {
-    let token = format!("ghp_{}", "Q".repeat(36));
-    for compressed in [false, true] {
-        for prefix in [500, 6 * 1024 - 10, 20 * 1024 - 10] {
-            let input = format!(
-                "{} {token} {}\nTAIL\n",
-                "x".repeat(prefix),
-                "y".repeat(60 * 1024)
-            );
-            let preview = fixture_preview(&input, compressed, true);
-            assert!(
-                !preview.contains("ghp_"),
-                "prefix at cut {prefix}: {preview}"
-            );
-            assert!(
-                !preview.contains("QQQQ"),
-                "suffix at cut {prefix}: {preview}"
-            );
+    for key_prefix in ["ghp_", "npm_"] {
+        let token = format!("{key_prefix}{}", "Q".repeat(36));
+        for compressed in [false, true] {
+            for prefix in [500, 6 * 1024 - 10, 20 * 1024 - 10] {
+                let input = format!(
+                    "{} {token} {}\nTAIL\n",
+                    "x".repeat(prefix),
+                    "y".repeat(60 * 1024)
+                );
+                let preview = fixture_preview(&input, compressed, true);
+                assert!(
+                    !preview.contains(key_prefix),
+                    "prefix at cut {prefix}: {preview}"
+                );
+                assert!(
+                    !preview.contains("QQQQ"),
+                    "suffix at cut {prefix}: {preview}"
+                );
+            }
+            let input = format!("{} {token} {}\n", "x".repeat(30_000), "z".repeat(590));
+            let preview = fixture_preview(&input, compressed, false);
+            assert!(!preview.contains("QQQQ"), "tail cut: {preview}");
         }
-        let input = format!("{} {token} {}\n", "x".repeat(30_000), "z".repeat(590));
-        let preview = fixture_preview(&input, compressed, false);
-        assert!(!preview.contains("QQQQ"), "tail cut: {preview}");
     }
 }
 
@@ -1332,7 +1336,10 @@ fn bash_background_restart_watch_previews_a_task_launched_without_secrets() {
         matched.context
     );
     assert!(
-        !matched.context.contains("withheld"),
+        !matched.context.contains("withheld")
+            && !matched
+                .context
+                .contains(completion_preview::TRUNCATED_PREVIEW_WITHHELD),
         "{:?}",
         matched.context
     );
@@ -1427,4 +1434,7 @@ fn bash_background_restart_ssh_agent_socket_keeps_status_watch_and_completion_pr
         .output_preview
         .contains(RESTART_WATCH_LINE.trim_end()));
     assert!(!completion.output_preview.contains("withheld"));
+    assert!(!completion
+        .output_preview
+        .contains(completion_preview::TRUNCATED_PREVIEW_WITHHELD));
 }

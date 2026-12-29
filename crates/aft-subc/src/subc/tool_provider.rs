@@ -143,7 +143,7 @@ pub(super) fn begin_approved_call(
             .lock()
             .map_err(|_| "Call ledger database mutex is poisoned".to_owned())?;
         let Some(stamp) = identity.scope.as_ref() else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let begin = || {
             if identity
@@ -151,9 +151,10 @@ pub(super) fn begin_approved_call(
                 .get()
                 .is_some_and(|scope| scope.revoked())
             {
-                return Ok(false);
+                return Ok((false, None));
             }
-            crate::db::call_ledger::begin_approved(&conn, key).map_err(|error| error.to_string())
+            crate::db::call_ledger::begin_approved_committed(&conn, key)
+                .map_err(|error| error.to_string())
         };
         let live_begin = || match identity.run_scope.get() {
             Some(run) => run.with_live_authority(begin),
@@ -162,10 +163,13 @@ pub(super) fn begin_approved_call(
         ctx.bash_background()
             .with_live_scope(stamp, live_begin)
             .flatten()
-            .unwrap_or(Ok(false))
+            .unwrap_or(Ok((false, None)))
     })();
     match started {
-        Ok(true) => Ok(()),
+        Ok((true, journal)) => {
+            crate::db::store_journal::append(journal);
+            Ok(())
+        }
         result => Err(crate::protocol::Response::error(
             request_id,
             "database_unavailable",

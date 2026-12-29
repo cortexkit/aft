@@ -1,6 +1,6 @@
 {
-  "generation": "9c1c744ee5ca80664f043fecfa939384621a53a08e80e789ffa9b70bd53bfd52",
-  "catalog_digest": "9c1c744ee5ca80664f043fecfa939384621a53a08e80e789ffa9b70bd53bfd52",
+  "generation": "5d625cb1cb67c21fac2f0003d46ca8613f58b0385e97e97178822baf70c5ac0c",
+  "catalog_digest": "5d625cb1cb67c21fac2f0003d46ca8613f58b0385e97e97178822baf70c5ac0c",
   "tools": [
     {
       "remote": true,
@@ -316,7 +316,7 @@
             "type": "string"
           },
           "offset": {
-            "description": "Rows of shown results to skip; follow the next offset the reply names.",
+            "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
             "type": "integer",
             "minimum": 0,
             "maximum": 100000
@@ -917,7 +917,7 @@
       "capabilities": [
         "code.edit/v1"
       ],
-      "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+      "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -1029,7 +1029,7 @@
             "maximum": 9007199254740991
           },
           "outputMode": {
-            "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+            "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
             "type": "string",
             "enum": [
               "screen",

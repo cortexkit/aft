@@ -157,9 +157,13 @@ fn compress_json(command: &str, value: &Value) -> Option<CompressionResult> {
     if !looks_like_jest_json_value(value) {
         return None;
     }
-    let total = number_field(value, "numTotalTests").unwrap_or(0);
-    let passed = number_field(value, "numPassedTests").unwrap_or(0);
-    let failed = number_field(value, "numFailedTests").unwrap_or(0);
+    value.get("testResults")?.as_array()?;
+    let total = number_field(value, "numTotalTests")?;
+    let passed = number_field(value, "numPassedTests")?;
+    let failed = number_field(value, "numFailedTests")?;
+    if failed == 0 && value.get("success").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
     let failures = json_failures(value);
     let runner = runner_name(command);
 
@@ -393,6 +397,16 @@ mod tests {
 
     fn compress_test_runner(command: &str, output: &str) -> CompressionResult {
         VitestCompressor.compress(command, output)
+    }
+
+    #[test]
+    fn jest_json_without_complete_counts_does_not_claim_zero_failures() {
+        for output in [
+            r#"{"numTotalTests":0,"testResults":[],"diagnostic":"runner inactive"}"#,
+            r#"{"numTotalTests":0,"numPassedTests":0,"numFailedTests":0,"testResults":[],"success":false,"diagnostic":"runner inactive"}"#,
+        ] {
+            assert!(compress_test_runner("jest --json", output).contains("runner inactive"));
+        }
     }
 
     #[test]

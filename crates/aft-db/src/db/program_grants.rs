@@ -349,8 +349,8 @@ pub fn revoke_through(
     id: &str,
     _requested_at_ms: Option<i64>,
 ) -> rusqlite::Result<Revoke<()>> {
-    let (result, journal) = revoke_committed(conn, id)?;
-    super::store_journal::append(journal);
+    let (result, compaction) = revoke_committed(conn, id)?;
+    super::store_journal::finish_revocation(compaction);
     Ok(result)
 }
 

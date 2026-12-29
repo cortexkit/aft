@@ -58,6 +58,99 @@ fn unreadable_piped_capture_is_named_not_rendered_as_empty() {
 pub(crate) use super::test_support::insert_terminal_piped_task;
 
 #[test]
+fn status_page_masks_the_same_capture_that_supplied_its_offset() {
+    use crate::bash_background::persistence::{allocate_task_layout, replace_artifact_with_tail};
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!("old 001\nold 002\nnew 001\nnew 002\n{}", "other line\n".repeat(5000));
+    let layout = allocate_task_layout(dir.path(), "session").unwrap();
+    let id = layout.paths.task_id.clone();
+    let mut record = PersistedTask::starting(
+        id.clone(), "session".into(), "build".into(), dir.path().into(), None, None, false, false,
+    );
+    record.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+    crate::bash_background::persistence::write_task_at(&layout, &record).unwrap();
+    fs::write(&layout.paths.stdout, &source).unwrap();
+    fs::write(&layout.paths.stderr, "").unwrap();
+    registry
+        .insert_rehydrated_task(record, layout.paths.clone(), true)
+        .unwrap();
+    let stdout = TaskArtifact::Stdout;
+    ARTIFACT_RANGE_AFTER_STAT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|paths| {
+            let len = fs::metadata(&paths.stdout).unwrap().len();
+            assert_eq!(
+                replace_artifact_with_tail(paths, TaskArtifact::Stdout, len - 16).unwrap(),
+                16
+            );
+        }));
+    });
+    let mut sampled = registry
+        .read_artifact_page_context(&id, "session", stdout, 8)
+        .unwrap();
+    let page = &sampled.page;
+    let start = page.next_offset - page.bytes.len() as u64;
+    assert_eq!((page.removed_prefix, start), (0, 8));
+    assert!(page.bytes.starts_with(b"old 002\n"));
+    let fresh = registry
+        .read_artifact_page_context(&id, "session", stdout, 8)
+        .unwrap();
+    assert_eq!(fresh.page.removed_prefix, 16);
+    let (shown, display, content) = registry.masked_status_page_with_display(
+        &id,
+        stdout,
+        (start, &page.bytes[..4096]),
+        Some(("session", None)),
+        true,
+        Some(&mut sampled.source),
+    );
+    for text in [shown.as_str(), display.as_deref().unwrap(), content.as_str()] {
+        assert!(
+            text.starts_with("old 002\n"),
+            "first line: {:?}",
+            text.lines().next()
+        );
+    }
+}
+
+#[test]
+fn status_page_does_not_treat_a_growing_sample_as_terminal_for_masking() {
+    use std::io::Write;
+
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let partial = "ready\nhttps://user:unfinished-value";
+    let (id, task) = insert_terminal_piped_task(&registry, &dir, "true", partial, "", false);
+    let stdout = TaskArtifact::Stdout;
+    let mut sampled = registry
+        .read_artifact_page_context(&id, "session", stdout, 0)
+        .unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&task.paths.stdout)
+        .unwrap()
+        .write_all(b"-suffix@example.test\n")
+        .unwrap();
+
+    assert_eq!(sampled.page.next_offset, partial.len() as u64);
+    let (shown, display, content) = registry.masked_status_page_with_display(
+        &id,
+        stdout,
+        (0, &sampled.page.bytes),
+        Some(("session", None)),
+        true,
+        Some(&mut sampled.source),
+    );
+    assert!(
+        shown.contains("ready") && shown.contains(completion_preview::TRUNCATED_PREVIEW_WITHHELD),
+        "{shown}"
+    );
+    for text in [shown.as_str(), display.as_deref().unwrap(), content.as_str()] {
+        assert!(!text.contains("unfinished-value"), "{text}");
+    }
+}
+
+#[test]
 fn approved_artifact_range_pages_without_skipping_bytes() {
     let registry = BgTaskRegistry::default();
     let dir = tempfile::tempdir().unwrap();

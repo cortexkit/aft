@@ -1,5 +1,6 @@
 use super::{AppContext, BgMode, BgTaskSnapshot};
 use crate::{
+    bash_background::capture_cut::ArtifactPageSource,
     bash_background::persistence::{TaskArtifact, TaskPaths},
     capture::{self, Facts, Slot},
     protocol::BgTaskStatus,
@@ -69,14 +70,15 @@ impl<'a> Pages<'a> {
         artifact: TaskArtifact,
         start: u64,
         bytes: &[u8],
+        source: &mut ArtifactPageSource,
     ) -> (String, Option<String>, String) {
         ctx.bash_background().masked_status_page_with_display(
             self.task,
             artifact,
-            start,
-            bytes,
+            (start, bytes),
             Some((self.session, self.disk_paths)),
             self.slot.is_some(),
+            Some(source),
         )
     }
 
