@@ -129,7 +129,7 @@ fn fast_scripts_only_start_the_client_for_possible_asking_words() {
         let entry = asked_programs::lookup(program).unwrap();
         executable(
             &wrapper,
-            &shim_script::script(entry, suppressed, &real, &client),
+            &shim_script::script(entry, suppressed, &real, &shim_script::exec(&client, &[])),
         );
         let out = Command::new(&wrapper).args(args).output().unwrap();
         assert!(out.status.success(), "{program} {args:?}: {out:?}");
@@ -191,13 +191,20 @@ fn fast_scripts_only_start_the_client_for_possible_asking_words() {
 }
 
 #[test]
-fn shim_links_keep_the_task_image_when_the_original_aft_is_replaced() {
+fn shims_keep_the_task_image_when_the_original_aft_is_replaced() {
     let root = tempfile::tempdir().unwrap();
     let task_io = root.path().join("io");
     let original = root.path().join("original");
     let update = root.path().join("update");
     executable(&original, b"#!/bin/sh\nprintf old\n");
     executable(&update, b"#!/bin/sh\nprintf new\n");
+    #[cfg(target_os = "macos")]
+    {
+        // The normal launch retains the task executable before installing scripts.
+        let image = task_executable(&task_io);
+        fs::create_dir_all(image.parent().unwrap()).unwrap();
+        executable(&image, b"#!/bin/sh\nprintf old\n");
+    }
     let targets = ["cargo", "vercel"]
         .into_iter()
         .map(|name| (name.into(), PathBuf::from("/bin/true")))

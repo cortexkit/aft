@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 
 const SESSION: &str = "native-program-door-shims";
 
+#[path = "door_decision.rs"]
+mod door_decision;
 #[path = "managed_gh.rs"]
 mod managed_gh;
 
@@ -73,6 +75,15 @@ impl Fixture {
     }
 
     fn launch(&self, script: &str, decision: Option<Decision>) -> (String, Duration) {
+        self.launch_with_env(script, decision, Default::default())
+    }
+
+    fn launch_with_env(
+        &self,
+        script: &str,
+        decision: Option<Decision>,
+        mut env: std::collections::HashMap<String, String>,
+    ) -> (String, Duration) {
         let stamp = serde_json::from_value(serde_json::json!({
             "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
             "ref": SESSION, "scope_epoch": 1, "kind": "head", "owner_authorized": true
@@ -88,6 +99,7 @@ impl Fixture {
         ))));
         let _launcher = install_sandbox_launcher_for_test(&self.project, self.binary.clone());
         let now = Instant::now();
+        env.insert("PATH".into(), self.path.to_string_lossy().into_owned());
         let result = door::with_decision_for_test(decision, || {
             bash_background::spawn(
                 "shim-probe",
@@ -96,7 +108,7 @@ impl Fixture {
                 BashShell::Bash,
                 "/bin/bash".into(),
                 Some(self.project.clone()),
-                Some([("PATH".into(), self.path.to_string_lossy().into_owned())].into()),
+                Some(env),
                 HardKill::After(Duration::from_secs(8)),
                 &self.ctx,
                 false,
@@ -249,12 +261,15 @@ fn native_program_door_shims_warm_launch_cost() {
         fixture.finish(&id);
         elapsed
     };
-    let (id, _) = fixture.launch("command -v gh; command -v sudo", Some(decision.clone()));
+    let (id, _) = fixture.launch(
+        "command -v gh; command -v sudo || :",
+        Some(decision.clone()),
+    );
     let initial = fixture.finish(&id);
     assert!(initial.contains("startup-image/shims/gh"), "{initial}");
     assert!(
-        initial.contains("startup-image/shims/sudo"),
-        "measurement needs the trusted sudo shim: {initial}"
+        !initial.contains("startup-image/shims/sudo"),
+        "no sudo shim before its decision handler is installed: {initial}"
     );
     fn median(mut observations: Vec<Duration>) -> f64 {
         observations.sort_unstable();
@@ -289,7 +304,7 @@ fn native_program_door_shims_warm_launch_cost() {
         let plain = median(plain);
         let enabled = median(enabled);
         let overhead = enabled - plain;
-        eprintln!("{count} installed names plus sudo, 100 warm launches per arm: baseline {plain:.3} ms, door {enabled:.3} ms, delta {overhead:.3} ms");
+        eprintln!("{count} installed names, 100 warm launches per arm: baseline {plain:.3} ms, door {enabled:.3} ms, delta {overhead:.3} ms");
         assert!(
             overhead < 2.0,
             "{count} installed programs: warm launch added {overhead:.3} ms"

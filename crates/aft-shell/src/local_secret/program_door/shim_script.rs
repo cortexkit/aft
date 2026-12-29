@@ -7,7 +7,7 @@ pub(super) fn script(
     rule: ProgramEntry,
     suppressed: Option<&str>,
     real: &Path,
-    client: &Path,
+    client: &[u8],
 ) -> Vec<u8> {
     let mut out = b"#!/bin/sh\n".to_vec();
     match rule.invocation.calls {
@@ -30,22 +30,22 @@ pub(super) fn script(
                 }
             }
             out.extend(b") ");
-            exec(&mut out, client);
+            out.extend(client);
             out.extend(b"    ;;\n  esac\ndone\n");
         }
         CallRule::Only(Only::CodesignWithIdentity) => {
             out.extend(CODESIGN_SCAN.as_bytes());
-            exec(&mut out, client);
+            out.extend(client);
             out.extend(b"fi\n");
         }
         _ => {
             return {
-                exec(&mut out, client);
+                out.extend(client);
                 out
             }
         }
     }
-    exec(&mut out, real);
+    out.extend(exec(real, &[]));
     out
 }
 
@@ -70,13 +70,18 @@ done
 if [ \"$seen\" != 0 ] && { [ \"$seen\" != 1 ] || [ \"$pending\" = 1 ] || [ \"$identity\" != - ]; }; then
 ";
 
-fn exec(out: &mut Vec<u8>, executable: &Path) {
-    out.extend(b"exec ");
-    quote(out, executable.as_os_str());
+pub(super) fn exec(executable: &Path, leading_args: &[&OsStr]) -> Vec<u8> {
+    let mut out = b"exec ".to_vec();
+    quote(&mut out, executable.as_os_str());
+    for arg in leading_args {
+        out.push(b' ');
+        quote(&mut out, arg);
+    }
     out.extend(b" \"$@\"\n");
+    out
 }
 
-fn quote(out: &mut Vec<u8>, value: &OsStr) {
+pub(super) fn quote(out: &mut Vec<u8>, value: &OsStr) {
     out.push(b'\'');
     for &byte in value.as_bytes() {
         if byte == b'\'' {

@@ -356,6 +356,11 @@ pub trait ConsentTransport: Send + Sync {
         Box::pin(async { false })
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn sandbox_escape_command_note(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        Box::pin(async { false })
+    }
+
     /// Apply a reply before asynchronous transport cleanup can release or
     /// delay the held call. Simple transports have no separate cleanup phase.
     fn call_with_receipt(&self, call: ConsentCall, receipt: ConsentReceipt) -> ConsentFuture {
@@ -1021,6 +1026,23 @@ impl ConsentTransport for SharedSubcConsent {
                             caps.provides
                                 .iter()
                                 .any(|claim| claim == sandbox_escape::PARTLY_READ_CAPABILITY)
+                        })
+                })
+            })
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn sandbox_escape_command_note(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            transport.cingulate().await.is_some_and(|listed| {
+                listed.iter().any(|module| {
+                    module.is_running()
+                        && module.capabilities.as_ref().is_some_and(|caps| {
+                            caps.provides.iter().any(|claim| {
+                                claim == super::program_door_cards::COMMAND_NOTE_CAPABILITY
+                            })
                         })
                 })
             })
@@ -2767,7 +2789,7 @@ pub enum Settlement {
     Refused(String),
 }
 
-fn malformed(what: &str) -> ConsentError {
+pub(super) fn malformed(what: &str) -> ConsentError {
     ConsentError::Unavailable(format!("cingulate's reply is not understood: {what}"))
 }
 

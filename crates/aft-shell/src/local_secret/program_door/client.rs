@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-const REFUSED: i32 = 126;
+pub(super) const REFUSED: i32 = 126;
 pub(super) const FORWARDED: [libc::c_int; 4] =
     [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 
@@ -37,6 +37,7 @@ pub fn run_client(launch: &ClientLaunch, arguments: Vec<OsString>) -> i32 {
         launch.initial.keys(),
         |name, value| launch.initial.get(name).is_some_and(|v| v == value),
         None,
+        false,
         |launch, args| Some(exec_inside(launch, args)),
     )
     .unwrap_or(REFUSED)
@@ -48,6 +49,7 @@ pub(super) fn run<'a>(
     initial_names: impl Iterator<Item = &'a OsString>,
     same_value: impl Fn(&OsStr, &OsStr) -> bool,
     suppressed: Option<&str>,
+    from_shell: bool,
     inside: impl Fn(&ClientLaunch, &[OsString]) -> Option<i32>,
 ) -> Option<i32> {
     let rule = asked_programs::lookup(&launch.program);
@@ -63,7 +65,17 @@ pub(super) fn run<'a>(
     ) {
         return inside(launch, &arguments);
     }
-    let current: Environment = std::env::vars_os().collect();
+    // The shim's exec shell supplies these names, not the command that called it.
+    let from_command = |name: &OsStr| {
+        !from_shell
+            || !matches!(
+                name.to_str(),
+                Some("_" | "SHLVL" | "PWD" | "OLDPWD" | super::shims::GH_MANIFEST_ENV)
+            )
+    };
+    let current: Environment = std::env::vars_os()
+        .filter(|(name, _)| from_command(name))
+        .collect();
     let fallback = || {
         if may_fall_back_with(launch, rule, &words, &current, &same_value) {
             inside(launch, &arguments)
@@ -90,7 +102,7 @@ pub(super) fn run<'a>(
         launch.program.clone(),
         arguments.clone(),
         cwd.into_os_string(),
-        initial_names,
+        initial_names.filter(|name| from_command(name)),
         &current,
         &same_value,
     );

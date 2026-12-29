@@ -88,6 +88,9 @@ local_secret_undoable_unknown = The Fonso doesn't know
 # The Fonso says the command can be undone.
 local_secret_undoable_yes = Yes
 
+# First line of the note under the command on a sandbox escape card for one program.
+only_this_program_runs_outside = Only this program runs outside the sandbox. The rest of the command stays inside.
+
 # Reason for permission to run a shell command.
 permission_bash = This command needs your permission.
 
@@ -111,3 +114,15 @@ permission_write_file = Covers reading and changing this file only.
 
 # Reason for permission to read and change a folder tree.
 permission_write_tree = Covers reading and changing everything in this folder and the folders in it. Places that are always closed, such as saved logins, stay closed.
+
+# Warning in the note under the command on a sandbox escape card for a program with all of the person's login privileges.
+program_door_can_change_whole_login = `{ $program }` can change everything that your login can change.
+
+# Warning in the note under the command on a sandbox escape card for a program that can open any folder.
+program_door_can_open_any_folder = `{ $program }` can open any folder on this computer for a command.
+
+# Last line of the note on a sandbox escape card when a previously allowed program has changed.
+program_door_pin_changed = `{ $program }` has changed since you allowed it.
+
+# Warning in the note under the command on a sandbox escape card for a program that can run project code.
+program_door_runs_project_code = `{ $program }` runs files from this project. With "Always allow", a Fonso can run anything outside the sandbox through it.
