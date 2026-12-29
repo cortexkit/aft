@@ -177,9 +177,10 @@ describe("OpenCode V2 tool surface", () => {
       ...directBase.sha256,
       // Pin reviewed schema and description changes separately from the frozen baseline.
       aft_inspect: "df2669d92c1bbf5374f93f883c32503ab2c523a031a0fa6b2de6928aeb7e3eb9",
+      aft_move: "c81cb506288036a8cc0fa3041e39ee634ccf54e813daf2cc9e637e344e846cde",
       aft_search: "1c16d12600c7f01d53d239f56b0793504ff09db3a987a723d77444a4f4a2491d",
       aft_conflicts: "3ece160b5ff9deb3348ba49db83947d783422ebd45af048acf06aa977439ae99",
-      bash_status: "9d08898e0c2171fc549db36837ce8b9501fe4735969fbce57bcb3ab85ee76339",
+      bash_status: "ae8005e70bfeeb7f8936d5ee23b291201c01877bf420d5ef90f7c26017bf23c5",
       aft_safety: "ec794d6e444030c6a0f176bf4a19c1c053a33db31d0d78d6cc48087a0f0966d8",
       ast_grep_replace: "54132b956c9fb37e41e5e16f10acf4ee4dc675c921263fa322b222d8144a6844",
       ast_grep_search: "7ccb784841ca0353cc6d6e85c9eb39560c24eef73085200b48b1cac6f94d0280",
@@ -188,7 +189,7 @@ describe("OpenCode V2 tool surface", () => {
       edit: "a011e75fdddd5d89679cc9973fa906636913a9f9882323c135acaa76a1051fa8",
       aft_zoom: "3605f04d538af4f6d16a44c91eabd908eb907bfa4443ccca44d1edf9f64ae86d",
       glob: "098f21a9e94659652e72a51dd8d900c886aeb4ca48d3b641bf5934b69d89d836",
-      grep: "4cf3e1b4f5a4dc6e494857e5c5eb613117e35e717b5b24c340e79206ebf272e4",
+      grep: "dc0f6e013fd55d258bb59dc5a258c1d9727b1a854180d4e6a8453f22fe264d4a",
       patch: "690476f9e9c552b04a4ebb778f137710990b8f87ce996bc74557680abf990f1c",
       shell: "4cdd21b05835ba2c39f100e18fcc09d589c71e446b195c9794746075092750b3",
     });
