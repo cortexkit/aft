@@ -1,1 +1,0 @@
-- `grep` and `search` run a pattern with a forgotten backslash before a bracket, such as `fn open(`, and say how they read it. Before, they refused it.

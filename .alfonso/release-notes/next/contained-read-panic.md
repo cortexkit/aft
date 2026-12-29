@@ -1,1 +1,0 @@
-- A fault while AFT reads, searches or inspects something ends only that call. Before, AFT restarted, and every agent's tools failed for some seconds.

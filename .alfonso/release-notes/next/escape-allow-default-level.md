@@ -1,1 +1,0 @@
-- `sandbox.escape: "allow"` works also when no sandbox level is written in the settings (#2360, thanks @elmagow). Before, every such command was refused.

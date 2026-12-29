@@ -1,1 +1,0 @@
-- Linux: old copies of the AFT program, about 180 MB for each version that ever ran, are removed once nothing uses them.

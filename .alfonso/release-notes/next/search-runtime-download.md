@@ -1,1 +1,0 @@
-- Under the CortexKit service, AFT now downloads the library that its own search model needs (ONNX Runtime) by itself. Before, only the OpenCode and Pi plugins did, and search by meaning stayed off without them.

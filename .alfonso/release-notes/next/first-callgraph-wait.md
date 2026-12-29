@@ -1,1 +1,0 @@
-- The first "who calls this?" in a new checkout is answered after AFT has read the project. Before, a large project used up the call's time while it was being read, and the answer was "filesystem deadline elapsed".

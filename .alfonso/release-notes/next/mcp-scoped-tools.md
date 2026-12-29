@@ -1,1 +1,0 @@
-- Claude Code and other MCP hosts can now call AFT tools without naming a preset, and Claude Code sees only the tools it does not already have (#1649, thanks @randomvariable).

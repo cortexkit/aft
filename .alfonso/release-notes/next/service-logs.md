@@ -1,1 +1,0 @@
-- `read` and `grep` open the text logs of the CortexKit service, so a Fonso can look for a fault there. Before, only a shell command could.

@@ -1,1 +1,0 @@
-- OpenCode 2 and Pi: a new CortexKit plugin is coming that replaces this one. When you move to it later, this plugin stops by itself, so the two never run side by side.

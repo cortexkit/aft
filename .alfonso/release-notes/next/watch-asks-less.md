@@ -1,1 +1,0 @@
-- OpenCode and Pi: `bash_watch` without a pattern waits for the end of the command and asks AFT for its state far less often (#2356, thanks @iceteaSA).

@@ -1,1 +1,0 @@
-- macOS: `ps` works in sandboxed commands, and so do programs that need it, such as `prlctl`.
