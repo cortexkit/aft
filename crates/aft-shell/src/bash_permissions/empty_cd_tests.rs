@@ -64,7 +64,7 @@ fn empty_cd_in_real_shells_fails_without_changing_folder() {
         "D=; cd $D",
         "D=; cd ${D}",
         "cd $(printf '')",
-        "cd `printf ''`",
+        "cd `true`",
         "A= B=; cd $A$B",
         "D=; cd -P -- $D",
         "set -u; cd ${AFT_CD_UNSET-}",
