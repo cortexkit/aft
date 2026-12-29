@@ -170,9 +170,9 @@ fn door_grants_revoke_survives_restoring_the_database() {
     )
     .unwrap();
     fs::copy(&path, &backup).unwrap();
-    let (result, journal) = door_grants::revoke_committed(&open(&path), &id).unwrap();
+    let (result, compaction) = door_grants::revoke_committed(&open(&path), &id).unwrap();
     assert!(matches!(result, db::access_grant_rows::Revoke::Revoked(())));
-    append(journal);
+    finish_revocation(compaction);
 
     fs::copy(&backup, &path).unwrap();
     assert!(door_grants::exists(&open(&path), &id).unwrap());

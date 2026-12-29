@@ -553,13 +553,11 @@ mod tests {
         // Without the choice "Always allow", the note doesn't speak of it.
         let plain = request(&card, "key".into(), true, false).unwrap();
         let note = plain.sandbox_escape.command_note.unwrap();
+        let words = json!(note.words);
         assert!(note
             .text
             .contains("`terraform` runs files from this project. `terraform` has"));
-        assert_eq!(
-            note.words["of"][2]["code"],
-            "program_door_runs_project_files"
-        );
+        assert_eq!(words["of"][2]["code"], "program_door_runs_project_files");
         card.always = Some(AlwaysPrograms {
             project_root: "/example/project".into(),
             programs: vec!["/usr/bin/terraform".into()],
@@ -568,15 +566,16 @@ mod tests {
         let request = request(&card, "key".into(), true, true).unwrap();
         let fields = request.sandbox_escape;
         let note = fields.command_note.as_ref().unwrap();
+        let words = json!(note.words);
         assert_eq!(note.text, concat!(
             "Only this program runs outside the sandbox. The rest of the command stays inside. ",
             "`terraform` can change everything that your login can change. ",
             "`terraform` runs files from this project. With \"Always allow\", a Fonso can run anything outside the sandbox through it. ",
             "`terraform` has changed since you allowed it."
         ));
-        assert_eq!(note.words["join"], "sentences");
+        assert_eq!(words["join"], "sentences");
         assert_eq!(
-            note.words["of"][0],
+            words["of"][0],
             json!({"code": "only_this_program_runs_outside"})
         );
         for (index, (code, english)) in [
@@ -584,7 +583,7 @@ mod tests {
             ("program_door_runs_project_code", "`terraform` runs files from this project. With \"Always allow\", a Fonso can run anything outside the sandbox through it."),
             ("program_door_pin_changed", "`terraform` has changed since you allowed it."),
         ].into_iter().enumerate() {
-            let phrase = &note.words["of"][index + 1];
+            let phrase = &words["of"][index + 1];
             assert_eq!(phrase["code"], code);
             super::super::card_words::tests::check_text(&json!(english), phrase);
         }

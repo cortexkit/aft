@@ -132,9 +132,10 @@ fn saved_door_grants_hold_both_gates_and_recheck_waiting_starts_after_revoke() {
             start
         });
         assert_eq!(first, Ok(1));
-        let (result, journal) = door_grants::revoke_committed(&f.db.lock().unwrap(), &id).unwrap();
+        let (result, compaction) =
+            door_grants::revoke_committed(&f.db.lock().unwrap(), &id).unwrap();
         assert!(matches!(result, Revoke::Revoked(())));
-        db::store_journal::append(journal);
+        db::store_journal::finish_revocation(compaction);
         front.send(()).unwrap();
         assert_eq!(queued_start.join().unwrap(), Err((Coverage::None, 2)));
         assert_eq!(
