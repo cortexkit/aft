@@ -127,6 +127,7 @@ impl SudoPlan {
                 computer,
                 expects: self.expects.clone(),
                 undoable: self.undoable,
+                door_display: None,
             },
         ))
     }

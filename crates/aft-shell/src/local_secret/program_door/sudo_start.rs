@@ -1,0 +1,576 @@
+//! A sudo start uses the door queue but never an escape setting or saved grant.
+
+use super::super::decision::{closed_argument, one_line};
+use super::super::{
+    check_directory,
+    results::{StartAudit, StartOutcome, StartReason, Visibility},
+    shims::trusted_sudo,
+    shown_call,
+    sudo_check::{self, Password},
+    End, LaunchTarget, PreparedStart, ProgramIdentity,
+};
+use super::*;
+use crate::local_secret::approval::{Approved, SudoDoorDisplay};
+use crate::local_secret::cards::CardDb;
+use crate::local_secret::refusal::{Program, Refusal};
+use crate::local_secret::{sudo, sudo_approval, sudo_shape};
+use crate::secret::vault::Material;
+use std::ffi::OsString;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::process::ExitStatusExt;
+use std::time::{Duration, Instant};
+
+const NEEDS_PASSWORD: &str = "`sudo` needs a password here, and AFT can't ask for it. The person can turn on \"Sign-in cards\" in the settings of Agent Foundational Toolkit.";
+
+pub struct SudoOptions {
+    sign_in: bool,
+    fingerprint: bool,
+    context: Option<(PathBuf, String)>,
+    project_root: Option<PathBuf>,
+    db: Option<CardDb>,
+}
+
+impl SudoOptions {
+    /// Capture the approval identity while the admitted tool call is on the
+    /// current thread; the door's socket handlers run on another runtime.
+    pub fn for_call(sign_in: bool, project_root: Option<PathBuf>, db: Option<CardDb>) -> Self {
+        Self {
+            sign_in,
+            fingerprint: sudo_check::fingerprint_available(),
+            context: crate::secret::call_context::current_secret_consent_context(),
+            project_root,
+            db,
+        }
+    }
+}
+
+enum Next {
+    Local,
+    Consent { fingerprint: bool },
+    Password,
+    Refuse,
+}
+
+fn next(check: Password, open: bool, options: &SudoOptions) -> Next {
+    match (check, open) {
+        (Password::NotNeeded, true) => Next::Local,
+        (Password::NotNeeded, false) => Next::Consent { fingerprint: false },
+        _ if options.sign_in => Next::Password,
+        _ if options.fingerprint => Next::Consent { fingerprint: true },
+        // With no card available at Open, let sudo decide once without prompting.
+        (Password::PlainListingWorked, true) => Next::Local,
+        _ => Next::Refuse,
+    }
+}
+
+pub(super) async fn adjudicate(
+    registry: BgTaskRegistry,
+    inputs: Arc<Inputs>,
+    ask: Ask,
+    options: Arc<SudoOptions>,
+    start: Start,
+    mut connection: Connection,
+) -> super::super::Result<()> {
+    let received_at = Instant::now();
+    let (Some(task), Some(target)) = (task_for_start(&registry, &start), start.target.clone())
+    else {
+        return protocol(&mut connection).await;
+    };
+    let open = inputs.level == SandboxMode::Off;
+    let pwd_check = start.request.open_sudo();
+    let outside = inputs.environment.outside(&start, false);
+    let checked = {
+        let inputs = inputs.clone();
+        let target = target.clone();
+        tokio::task::spawn_blocking(move || {
+            let request = &start.request;
+            let executable = trusted_sudo(&target.session_id).ok_or(Stop::Protocol)?;
+            let identity = ProgramIdentity::inspect(&executable).map_err(|_| Stop::Protocol)?;
+            let raw: Vec<_> = request.arguments().map(OsString::from).collect();
+            let key = CallKey::checked(
+                request,
+                start.descriptors.working_directory.as_fd(),
+                outside.assignments(),
+            )?;
+            // Only Open accepts a supplied probe, and only for a local -k -n
+            // start which it could already run itself. A sandbox never trusts it.
+            let check = pwd_check.unwrap_or_else(|| {
+                sudo_check::probe(
+                    &executable,
+                    &raw,
+                    request.working_directory(),
+                    Some(&outside.values),
+                )
+            });
+            let shown = shown_call(request, outside.assignments())
+                .map_err(|error| error.reason(request))?;
+            let protected = closed_argument(request, &inputs.closed_to_escapes);
+            Ok::<_, Stop>((start, outside, identity, raw, key, check, shown, protected))
+        })
+        .await
+    };
+    let (start, outside, identity, raw, key, check, shown, protected) = match checked {
+        Ok(Ok(value)) => value,
+        Ok(Err(reason)) => return send_reply(&mut connection, &Reply::Refused { reason }).await,
+        Err(_) => return protocol(&mut connection).await,
+    };
+    let next = next(check, open, &options);
+    if matches!(next, Next::Local) {
+        return send_reply(&mut connection, &Reply::RunOpenSudo).await;
+    }
+    if let Some(reason) = protected {
+        return send_reply(&mut connection, &Reply::Refused { reason }).await;
+    }
+    if matches!(next, Next::Refuse) {
+        return refuse(&mut connection, NEEDS_PASSWORD.to_owned()).await;
+    }
+    let args: Vec<_> = raw
+        .iter()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let command = match sudo_shape::parse_invocation(&args) {
+        Ok(command) => command,
+        Err(error) => return refuse(&mut connection, error.render_for(Program::Sudo)).await,
+    };
+    if let Err(error) = sudo::validate_account(&command) {
+        return refuse(&mut connection, error.render_for(Program::Sudo)).await;
+    }
+    if matches!(next, Next::Password)
+        && !password_start_has_no_input(start.descriptors.stdin.as_fd())
+    {
+        return protocol(&mut connection).await;
+    }
+    let Some(turn) = target.queue.enter().await else {
+        return refuse(&mut connection, QUEUE_FULL.to_owned()).await;
+    };
+    if let Some(answer) = turn.remembered(&key) {
+        return negative(&mut connection, answer, &shown).await;
+    }
+    let slot = turn.card(registry.clone(), task.clone(), shown.clone());
+    crate::slog_info!(
+        "program door: program=sudo decision=ask reason={} duration_ms={}",
+        if matches!(next, Next::Password) {
+            "password"
+        } else {
+            "sudo_consent"
+        },
+        received_at.elapsed().as_millis()
+    );
+    match next {
+        Next::Consent { fingerprint } => {
+            let card = Card {
+                command: shown.clone(),
+                cwd: start.request.working_directory().to_owned(),
+                shell: inputs.shell.clone(),
+                level: inputs.level,
+                background: inputs.background,
+                reason: inputs
+                    .description
+                    .as_deref()
+                    .map_or_else(String::new, |text| one_line(text, 160)),
+                program: "sudo".into(),
+                broad: &[],
+                pin_changed: false,
+                always: None,
+                sudo_fingerprint: Some(fingerprint),
+            };
+            match ask(card, slot).await {
+                CardAnswer::SudoConsent => {}
+                CardAnswer::Negative(answer) => {
+                    turn.remember(key, answer);
+                    return negative(&mut connection, answer, &shown).await;
+                }
+                _ => return unavailable(&mut connection, &shown).await,
+            }
+            let result = tokio::task::spawn_blocking(move || {
+                let result = (|| {
+                    let prepared = PreparedStart::new(start, identity, outside)?
+                        .sudo_arguments(!fingerprint, open);
+                    inputs
+                        .with_supervisor(|| {
+                            registry.start_door_program(
+                                &task,
+                                prepared,
+                                &connection,
+                                &turn.queue.omitted,
+                                StartAudit {
+                                    reason: StartReason::RunOnce,
+                                    received_at,
+                                    report: None,
+                                },
+                            )
+                        })
+                        .map_err(|_| Stop::Protocol)
+                })();
+                (connection, result)
+            })
+            .await
+            .map_err(|_| Refusal::SecretNotDelivered)?;
+            connection = result.0;
+            if let Err(reason) = result.1 {
+                return send_reply(&mut connection, &Reply::Refused { reason }).await;
+            }
+            Ok(())
+        }
+        Next::Password => {
+            let approved =
+                ask_password(&options, &inputs, &target, &start, command, &shown, slot).await;
+            let (argv, approval) = match approved {
+                Ok(approved) => approved,
+                Err(Refusal::SecretDeclined { .. }) => {
+                    turn.remember(key, NegativeAnswer::Declined);
+                    return negative(&mut connection, NegativeAnswer::Declined, &shown).await;
+                }
+                Err(Refusal::SecretApprovalExpired { .. }) => {
+                    turn.remember(key, NegativeAnswer::Expired);
+                    return negative(&mut connection, NegativeAnswer::Expired, &shown).await;
+                }
+                Err(
+                    error @ (Refusal::SecretRequestInvalid { .. } | Refusal::SecretCommandTooLong),
+                ) => {
+                    return refuse(&mut connection, error.render_for(Program::Sudo)).await;
+                }
+                Err(_) => return unavailable(&mut connection, &shown).await,
+            };
+            let notices = turn.queue.omitted.notices("sudo", outside.omitted());
+            drop(turn);
+            run_password(
+                registry,
+                task,
+                start,
+                target,
+                argv,
+                approval,
+                identity,
+                shown,
+                notices,
+                open,
+                received_at,
+                connection,
+            )
+            .await
+        }
+        Next::Local | Next::Refuse => unreachable!(),
+    }
+}
+
+async fn refuse(connection: &mut Connection, line: String) -> super::super::Result<()> {
+    send_reply(
+        connection,
+        &Reply::Refused {
+            reason: Stop::Line { line },
+        },
+    )
+    .await
+}
+
+async fn negative(
+    connection: &mut Connection,
+    answer: NegativeAnswer,
+    shown: &str,
+) -> super::super::Result<()> {
+    match answer {
+        NegativeAnswer::Declined => {
+            send_reply(
+                connection,
+                &Reply::Declined {
+                    line: format!("The person declined to run `{shown}`. It didn't start."),
+                },
+            )
+            .await
+        }
+        NegativeAnswer::Expired => {
+            refuse(
+                connection,
+                format!("Nobody answered the question about `{shown}` in time. It didn't start."),
+            )
+            .await
+        }
+    }
+}
+
+async fn unavailable(connection: &mut Connection, shown: &str) -> super::super::Result<()> {
+    refuse(
+        connection,
+        format!("AFT couldn't ask the person about `{shown}`. It didn't start."),
+    )
+    .await
+}
+
+/// A pending pipe is not EOF. Do not change the flags on the client's open
+/// file description, consume its bytes, or open a card for unsupported input.
+fn password_start_has_no_input(input: BorrowedFd<'_>) -> bool {
+    use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+    let Ok(input) = input.try_clone_to_owned().map(std::fs::File::from) else {
+        return false;
+    };
+    let Ok(meta) = input.metadata() else {
+        return false;
+    };
+    if meta.file_type().is_char_device() {
+        return std::fs::metadata("/dev/null").is_ok_and(|null| meta.rdev() == null.rdev());
+    }
+    let fd = input.as_raw_fd();
+    let mut byte = [0u8];
+    if meta.is_file() {
+        // SAFETY: SEEK_CUR with a zero displacement leaves the offset intact.
+        let offset = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
+        return offset >= 0 && matches!(input.read_at(&mut byte, offset as u64), Ok(0));
+    }
+    if meta.file_type().is_socket() {
+        // SAFETY: byte remains allocated and only this byte can be written.
+        return unsafe {
+            libc::recv(
+                fd,
+                byte.as_mut_ptr().cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        } == 0;
+    }
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll points to one initialized descriptor, and the wait is zero.
+    meta.file_type().is_fifo()
+        && unsafe { libc::poll(&mut poll, 1, 0) } > 0
+        && poll.revents == libc::POLLHUP
+}
+
+async fn ask_password(
+    options: &SudoOptions,
+    inputs: &Inputs,
+    target: &LaunchTarget,
+    start: &Start,
+    command: sudo_shape::SudoCommand,
+    shown: &str,
+    slot: CardSlot,
+) -> super::super::Result<(Vec<String>, Approved<Material>)> {
+    use crate::local_secret::statement::{Undoable, MAX_SUDO_TEXT_BYTES};
+    let db = options
+        .db
+        .clone()
+        .ok_or(Refusal::SecretApprovalUnavailable)?;
+    let authorization = target.scopes.authorization.stamp().clone();
+    let lifetime = target.scopes.lifetime.stamp().clone();
+    let cwd = start.request.working_directory();
+    let description = inputs
+        .description
+        .as_deref()
+        .map(|text| one_line(text, MAX_SUDO_TEXT_BYTES));
+    let purpose = description
+        .clone()
+        .unwrap_or_else(|| "No reason given.".into());
+    let mut end = purpose.len().min(MAX_SUDO_TEXT_BYTES);
+    while !purpose.is_char_boundary(end) {
+        end -= 1;
+    }
+    let plan = sudo_approval::SudoPlan {
+        authorization,
+        lifetime,
+        project_root: options
+            .project_root
+            .clone()
+            .unwrap_or_else(|| cwd.to_owned()),
+        session: target.session_id.to_string(),
+        argv: command.argv,
+        account: command.account,
+        workdir: cwd.to_string_lossy().into_owned(),
+        folder: None,
+        purpose: purpose[..end].to_owned(),
+        expects: "Not specified.".into(),
+        undoable: Undoable::Unknown,
+    };
+    let (mut broker, mut request) = {
+        let _identity =
+            crate::secret::call_context::install_identity(options.context.clone(), None);
+        plan.broker(db)?
+    };
+    let slot = Arc::new(Mutex::new(slot));
+    let filing = slot.clone();
+    broker.context.task_id = Some(target.task_id.to_string());
+    broker.context.approval_waits = Some(
+        aft_net::local_secret::approval_wait::ApprovalWaits::observing_sudo_filings(move || {
+            filing
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .filed();
+        }),
+    );
+    request.door_display = Some(SudoDoorDisplay {
+        command: shown.into(),
+        description: description.map(|text| text[..end].to_owned()),
+    });
+    let approval = broker.sudo(request).await;
+    slot.lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .settled();
+    Ok((plan.argv, approval?))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_password(
+    registry: BgTaskRegistry,
+    task: Arc<BgTask>,
+    start: Start,
+    target: LaunchTarget,
+    argv: Vec<String>,
+    approved: Approved<Material>,
+    identity: ProgramIdentity,
+    shown: String,
+    notices: Vec<String>,
+    open: bool,
+    received_at: Instant,
+    mut connection: Connection,
+) -> super::super::Result<()> {
+    let cwd = start.request.working_directory().to_owned();
+    let directory = match check_directory("sudo", &cwd, start.descriptors.working_directory.as_fd())
+    {
+        Ok(directory) => directory,
+        Err(reason) => return send_reply(&mut connection, &Reply::Refused { reason }).await,
+    };
+    if trusted_sudo(&target.session_id).is_none() || !identity.matches_current() {
+        return refuse(&mut connection, "`sudo` changed after the person was asked, so it didn't start. Start it again to ask again.".into()).await;
+    }
+    registry.set_local_secret_scrubbing(true);
+    let stream = connection.duplicate_door_stream()?;
+    let handoff = sudo::Handoff {
+        argv,
+        approved,
+        registry: registry.clone(),
+        session: target.session_id.to_string(),
+        mask_scope: target.scopes.authorization.stamp().clone(),
+    };
+    let audit = StartAudit {
+        reason: StartReason::RunOnce,
+        received_at,
+        report: None,
+    };
+    send_reply(
+        &mut connection,
+        &Reply::Started {
+            shown_call: Some(shown.clone()),
+            notices,
+        },
+    )
+    .await?;
+    let (mut connection, end) = tokio::task::spawn_blocking(move || {
+        let mut failure = None;
+        let result = registry.start_door_sudo(
+            &task,
+            &connection,
+            &target.result_storage,
+            &shown,
+            if open {
+                Visibility::Open
+            } else {
+                Visibility::OutsideSandbox
+            },
+            || {
+                if trusted_sudo(&target.session_id).is_none()
+                    || !identity.matches_current()
+                    || check_directory("sudo", &cwd, start.descriptors.working_directory.as_fd())
+                        .is_err()
+                {
+                    sudo::discard(handoff);
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                sudo::start_at_door(
+                    handoff,
+                    sudo::StartIo {
+                        workdir: &cwd,
+                        directory: Some(directory),
+                        stdout: start.descriptors.stdout.into(),
+                        stderr: start.descriptors.stderr.into(),
+                        give_way: false,
+                    },
+                )
+                .map_err(|error| {
+                    failure = Some(error.render_for(Program::Sudo));
+                    io::Error::other(error.code())
+                })
+            },
+        );
+        let end = match result {
+            Ok((mut child, finish)) => {
+                let pid = child.id();
+                let status = wait_for_sudo(&mut child, &stream);
+                finish(status.is_some());
+                if let Some(error) = sudo::finish_capture(pid) {
+                    failure = Some(error.render());
+                }
+                if status.is_none() {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                audit.settle("sudo", StartOutcome::Executed);
+                match status {
+                    Some(status) => status.signal().map_or_else(
+                        || End::Exit {
+                            code: status.code().unwrap_or(126),
+                        },
+                        |signal| End::Signal { signal },
+                    ),
+                    None => End::Exit { code: 126 },
+                }
+            }
+            Err(_) => {
+                audit.settle("sudo", StartOutcome::ApprovedNotExecuted);
+                End::Exit { code: 126 }
+            }
+        };
+        (
+            connection,
+            failure.map_or(end, |line| End::SudoRefused { line }),
+        )
+    })
+    .await
+    .map_err(|_| Refusal::SecretNotDelivered)?;
+    send_reply(&mut connection, &Reply::Ended { result: end }).await
+}
+
+fn wait_for_sudo(
+    child: &mut crate::posix_spawn::Child,
+    client: &std::os::unix::net::UnixStream,
+) -> Option<std::process::ExitStatus> {
+    let pid = child.id() as i32;
+    let mut stop = None;
+    loop {
+        if let Some(status) = child.try_wait().ok()? {
+            return Some(status);
+        }
+        let mut signal: u8 = 0;
+        // SAFETY: recv can write at most one byte to signal, without changing
+        // the connection's read flags. The child PID cannot be reused until reaped.
+        match unsafe {
+            libc::recv(
+                client.as_raw_fd(),
+                (&raw mut signal).cast(),
+                1,
+                libc::MSG_DONTWAIT,
+            )
+        } {
+            1 if super::super::client::FORWARDED.contains(&i32::from(signal)) => unsafe {
+                libc::kill(-pid, i32::from(signal));
+            },
+            0 if stop.is_none() => {
+                unsafe {
+                    libc::kill(-pid, libc::SIGTERM);
+                }
+                stop = Some(Instant::now());
+            }
+            _ => {}
+        }
+        if stop.is_some_and(|stop| stop.elapsed() >= Duration::from_secs(2)) {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            return child.try_wait().ok().flatten();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

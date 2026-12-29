@@ -12,6 +12,7 @@ mod search_path;
 mod shim_policy;
 mod shim_script;
 mod shims;
+mod sudo_check;
 mod supervisor;
 mod target;
 mod wire;
@@ -78,6 +79,10 @@ impl EligibleDoor {
 
     pub fn serves(&self, program: &str) -> bool {
         self.level != SandboxMode::Off || program == "sudo"
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.level == SandboxMode::Off
     }
 
     /// `start_environment` is the environment AFT prepared for this command,
@@ -189,7 +194,8 @@ async fn receive(
         }
     };
 
-    if !eligibility.serves(request.program()) {
+    let open_sudo = eligibility.level == SandboxMode::Off && request.program() == "sudo";
+    if !eligibility.serves(request.program()) || request.open_sudo().is_some() != open_sudo {
         return send_reply(
             &mut connection,
             &Reply::Refused {
@@ -210,7 +216,9 @@ async fn receive(
             .await;
         };
         let arguments: Vec<_> = request.arguments().map(OsStr::to_string_lossy).collect();
-        if !should_ask(request.program(), &arguments, &launch.policies) {
+        if request.program() != "sudo"
+            && !should_ask(request.program(), &arguments, &launch.policies)
+        {
             return send_reply(&mut connection, &Reply::RunInside).await;
         }
         Some(LaunchTarget {

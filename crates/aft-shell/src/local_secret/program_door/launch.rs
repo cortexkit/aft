@@ -41,7 +41,8 @@ impl DoorLaunch {
         let cwd = std::env::current_dir()?.join(cwd);
         let mut initial = crate::sandbox_spawn::isolated_environment_for_plan(plan, env)
             .unwrap_or_else(|| open_environment(env));
-        let programs = shims::discover(&self.eligible, &self.policies, &cwd, &initial);
+        let open = self.eligible.level == crate::config::SandboxMode::Off;
+        let programs = shims::discover(&self.eligible, session_id, &self.policies, &cwd, &initial);
         if programs.is_empty() {
             return Ok(None);
         }
@@ -71,6 +72,7 @@ impl DoorLaunch {
             &cwd,
             &initial,
             &command_names,
+            open,
         )?;
         plan.grant_program_door_image(
             &task

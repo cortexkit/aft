@@ -43,6 +43,7 @@ pub struct PreparedStart {
     descriptors: Descriptors,
     omitted: Vec<OsString>,
     result_storage: Option<std::sync::Arc<PathBuf>>,
+    visibility: Visibility,
 }
 
 impl PreparedStart {
@@ -73,7 +74,20 @@ impl PreparedStart {
             descriptors: start.descriptors,
             omitted,
             result_storage: start.target.map(|target| target.result_storage),
+            visibility: Visibility::OutsideSandbox,
         })
+    }
+
+    pub(super) fn sudo_arguments(mut self, non_interactive: bool, open: bool) -> Self {
+        // Change only the execution argv, not the text approved by the person.
+        self.call.arguments.insert(0, "-k".into());
+        if non_interactive {
+            self.call.arguments.insert(1, "-n".into());
+        }
+        if open {
+            self.visibility = Visibility::Open;
+        }
+        self
     }
 
     pub fn shown_call(&self) -> &str {
@@ -91,13 +105,13 @@ impl PreparedStart {
             .result_storage
             .as_ref()
             .ok_or(io::ErrorKind::NotFound)?;
-        let slot = ResultSlot::new(storage, task, start, Visibility::OutsideSandbox)?;
+        let slot = ResultSlot::new(storage, task, start, self.visibility)?;
         self.call.result = Some(slot);
         Ok(StartResult {
             task_id: task.into(),
             start_id: start.into(),
             shown_call: self.call.shown.clone(),
-            visibility: Visibility::OutsideSandbox,
+            visibility: self.visibility,
             outcome: StartOutcome::OutcomeUnknown,
         })
     }

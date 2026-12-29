@@ -1,6 +1,7 @@
 use super::{
     client, search_path, shim_policy, shim_script, ClientLaunch, EligibleDoor, Environment,
 };
+use crate::local_secret::sudo_shape::SUDO_PATH;
 use aft_base::config::SandboxProgramPolicy::{self, Ask, Inside};
 use aft_base::pinned_executable::{task_executable, TASK_IMAGE_DIR};
 use aft_db::asked_programs::{self, CallRule, Only};
@@ -32,6 +33,8 @@ struct Target {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     endpoint: Vec<u8>,
+    #[serde(default)]
+    open: bool,
     targets: BTreeMap<String, Target>,
     // The client needs to compare values, not recover them from disk. In
     // particular, values that contain credentials must not go into a request.
@@ -41,6 +44,7 @@ struct Manifest {
 
 pub(super) fn discover(
     door: &EligibleDoor,
+    session: &str,
     policies: &BTreeMap<String, SandboxProgramPolicy>,
     cwd: &Path,
     environment: &Environment,
@@ -91,6 +95,9 @@ pub(super) fn discover(
                 .is_ok_and(|target| target.ino() == own.ino() && target.dev() == own.dev())
         })
     });
+    if trusted_sudo(session).is_some() {
+        found.insert("sudo".into(), SUDO_PATH.into());
+    }
     if door.serves("gh") && policies.get("gh") != Some(&Inside) {
         if let Some(real) = environment
             .get(OsStr::new(crate::gh_shim_paths::GH_SHIMS_DIR_ENV))
@@ -104,6 +111,16 @@ pub(super) fn discover(
     found
 }
 
+pub(super) fn trusted_sudo(session: &str) -> Option<PathBuf> {
+    crate::local_secret::sudo_approval::verify_binary(session).ok()?;
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(executable) = crate::local_secret::sudo_approval::test_support::executable(session)
+    {
+        return Some(executable);
+    }
+    Some(SUDO_PATH.into())
+}
+
 pub(super) fn install(
     task_io: &Path,
     fallback_image: &Path,
@@ -113,6 +130,7 @@ pub(super) fn install(
     cwd: &Path,
     environment: &Environment,
     command_names: &BTreeSet<OsString>,
+    open: bool,
 ) -> io::Result<Vec<PathBuf>> {
     let image = task_executable(task_io);
     let root = image.parent().expect("task image has a parent");
@@ -232,6 +250,7 @@ pub(super) fn install(
     }
     let manifest = Manifest {
         endpoint: endpoint.as_os_str().as_bytes().to_vec(),
+        open,
         targets,
         initial: environment
             .iter()
@@ -458,6 +477,7 @@ fn dispatch_manifest(
             .collect(),
         inside: false,
         no_login: target.no_login,
+        open: manifest.open,
     };
     client::run(
         &launch,

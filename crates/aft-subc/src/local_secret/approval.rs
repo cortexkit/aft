@@ -1827,6 +1827,7 @@ mod tests {
 
     fn sudo() -> SudoRequest {
         SudoRequest {
+            door_display: None,
             target_user: "root".into(),
             invoking_user: "alice".into(),
             computer: "fake-computer".into(),

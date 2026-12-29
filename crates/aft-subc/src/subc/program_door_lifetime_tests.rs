@@ -124,6 +124,7 @@ fn card(cwd: PathBuf) -> Card {
         broad: &[],
         pin_changed: false,
         always: None,
+        sudo_fingerprint: None,
     }
 }
 

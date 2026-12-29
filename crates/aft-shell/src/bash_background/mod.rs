@@ -1537,6 +1537,16 @@ pub fn spawn_with_secrets(
             result_storage: child_storage_root.clone(),
         })
     });
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if door.as_ref().is_some_and(|door| door.eligible.is_open())
+        && crate::bash_permissions::synthetic_load::starts_absolute_sudo(command)
+    {
+        return start_error::reply(
+            request_id,
+            "sudo_shape_refused",
+            "Start `sudo` by its name, without a path, so that the person can be asked.",
+        );
+    }
     let sandbox_requirement = crate::sandbox_spawn::SandboxRequirement::for_command(command);
     let requested_tier = if host_escalation.is_some() {
         RequestedSandboxTier::Host

@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_protocol::scope::ScopeSelector;
 
+#[path = "program_door_sudo_consent.rs"]
+mod sudo_consent;
+
 pub(super) const COMMAND_NOTE_CAPABILITY: &str = "sandbox-escape-command-note/v1";
 
 /// Bind every request and read to the same authenticated command route.
@@ -31,12 +34,13 @@ pub struct DoorCards<'a> {
 
 pub struct FiledCard {
     id: String,
-    fields: CardFields,
+    fields: Option<CardFields>,
 }
 
 struct PreparedCard {
     params: Value,
-    fields: CardFields,
+    fields: Option<CardFields>,
+    expires_in_ms: u64,
 }
 
 impl FiledCard {
@@ -54,6 +58,14 @@ impl DoorCards<'_> {
     }
 
     async fn prepare(&self, card: &Card) -> Result<PreparedCard, ConsentError> {
+        if let Some(fingerprint) = card.sudo_fingerprint {
+            let params = sudo_consent::request(card, fingerprint)?;
+            return Ok(PreparedCard {
+                params,
+                fields: None,
+                expires_in_ms: sudo_consent::EXPIRES,
+            });
+        }
         let mut key = [0; 16];
         getrandom::fill(&mut key).map_err(|_| malformed("could not generate a door card key"))?;
         let key = format!("program-door-{:032x}", u128::from_be_bytes(key));
@@ -64,7 +76,8 @@ impl DoorCards<'_> {
             .map_err(|_| malformed("could not encode the door card"))?;
         Ok(PreparedCard {
             params,
-            fields: request.sandbox_escape,
+            fields: Some(request.sandbox_escape),
+            expires_in_ms: EXPIRES_IN_MS,
         })
     }
 
@@ -74,10 +87,10 @@ impl DoorCards<'_> {
         journal: Option<Journal>,
     ) -> Result<FiledCard, ConsentError> {
         let call = self.call("consent.request", card.params.clone(), UNARY_TIMEOUT);
-        let filed = if let Some(journal) = journal {
-            let expected = card.params.clone();
-            self.transport
-                .call_with_receipt(
+        let filed = words::file(self.transport, call, |call| {
+            if let Some(journal) = journal.clone() {
+                let expected = call.params.clone();
+                self.transport.call_with_receipt(
                     call,
                     Box::new(move |reply| {
                         Box::pin(async move {
@@ -87,10 +100,11 @@ impl DoorCards<'_> {
                         })
                     }),
                 )
-                .await?
-        } else {
-            self.transport.call(call).await?
-        };
+            } else {
+                self.transport.call(call)
+            }
+        })
+        .await?;
         Ok(FiledCard {
             id: sandbox_escape::decode_elicitation_id(&card.params, &filed)?,
             fields: card.fields.clone(),
@@ -141,6 +155,7 @@ struct Journal {
     db: CardDb,
     scope: AuthorizationStamp,
     known: Arc<Mutex<Option<PendingCard>>>,
+    expires_in_ms: u64,
 }
 
 impl Journal {
@@ -148,7 +163,7 @@ impl Journal {
         let record = PendingCard {
             scope: self.scope,
             elicitation_id,
-            expires_at_ms: now_ms().saturating_add(EXPIRES_IN_MS as i64),
+            expires_at_ms: now_ms().saturating_add(self.expires_in_ms as i64),
         };
         *self.known.lock().unwrap_or_else(|e| e.into_inner()) = Some(record.clone());
         on_db(self.db, move |conn| cards::record(conn, &record)).await
@@ -206,13 +221,18 @@ impl QueuedDoorCards {
             db: self.db.clone(),
             scope: self.scope.clone(),
             known: known.clone(),
+            expires_in_ms: request.expires_in_ms,
         };
         // Don't cancel filing in flight: if the client leaves, we still need the
         // ID to withdraw. A hard crash before receipt leaves only a card that
         // expires on its own; without this waiter a late yes cannot start anything.
         let mut filed = cards.file_prepared(&request, Some(journal.clone())).await;
         let unknown = known.lock().unwrap_or_else(|e| e.into_inner()).is_none();
-        if unknown && matches!(filed, Err(ConsentError::Unavailable(_))) && !reply.is_closed() {
+        if request.fields.is_some()
+            && unknown
+            && matches!(filed, Err(ConsentError::Unavailable(_)))
+            && !reply.is_closed()
+        {
             // A request without a reply may already have filed the card. Try
             // the same key once while its answer is still useful; if both
             // receipts are lost, a late yes cannot start this program.
@@ -462,12 +482,15 @@ fn command_note(card: &Card, offers_always: bool) -> Result<CommandNote, Consent
 }
 
 fn decode(card: &FiledCard, record: Value) -> Result<Option<CardAnswer>, ConsentError> {
+    let Some(fields) = &card.fields else {
+        return sudo_consent::decode(&card.id, &record);
+    };
     if record.get("elicitation_id").and_then(Value::as_str) != Some(card.id.as_str()) {
         return Err(malformed("door card answer has a different elicitation_id"));
     }
     let record: RequesterRecord = serde_json::from_value(record)
         .map_err(|_| malformed("the door card record is not understood"))?;
-    if record.sandbox_escape != card.fields {
+    if &record.sandbox_escape != fields {
         return Err(malformed("door card answer has different request fields"));
     }
     let invalid = || malformed("the door card answer is not understood");
@@ -483,7 +506,7 @@ fn decode(card: &FiledCard, record: Value) -> Result<Option<CardAnswer>, Consent
                     report: None,
                 },
                 Some("always_programs") => {
-                    let offer = card.fields.always_programs.as_ref().ok_or_else(invalid)?;
+                    let offer = fields.always_programs.as_ref().ok_or_else(invalid)?;
                     let include_worktrees = match (offer.worktrees.is_some(), flag) {
                         (true, Some(flag)) => flag.as_bool().ok_or_else(invalid)?,
                         (false, None) => false,
@@ -522,6 +545,7 @@ mod tests {
             broad: &[Broad::WholeLogin, Broad::RunsProjectCode],
             pin_changed: true,
             always: None,
+            sudo_fingerprint: None,
         }
     }
 
@@ -629,9 +653,13 @@ mod tests {
             let card = card();
             let first = cards.file(&card).await.unwrap();
             let second = cards.file(&card).await.unwrap();
-            assert_ne!(first.fields.call_key, second.fields.call_key);
-            assert_eq!(first.fields.reason, "");
-            assert_eq!(first.fields.command_note.is_some(), with_note);
+            let first_fields = first.fields.as_ref().unwrap();
+            assert_ne!(
+                first_fields.call_key,
+                second.fields.as_ref().unwrap().call_key
+            );
+            assert_eq!(first_fields.reason, "");
+            assert_eq!(first_fields.command_note.is_some(), with_note);
             assert!(matches!(
                 cards.read(&first, None).await.unwrap(),
                 Some(CardAnswer::Negative(NegativeAnswer::Expired))

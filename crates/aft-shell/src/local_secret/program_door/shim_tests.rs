@@ -93,6 +93,7 @@ fn only_installed_invocations_get_shims_and_open_serves_only_sudo() {
     let discover_with = |level, policies: &_| {
         discover(
             &EligibleDoor::for_call(level, false, false, false).unwrap(),
+            "shim-inventory-test",
             policies,
             root.path(),
             &env,
@@ -220,6 +221,7 @@ fn shims_keep_the_task_image_when_the_original_aft_is_replaced() {
         root.path(),
         &env,
         &BTreeSet::new(),
+        false,
     )
     .unwrap();
     fs::rename(update, &original).unwrap();

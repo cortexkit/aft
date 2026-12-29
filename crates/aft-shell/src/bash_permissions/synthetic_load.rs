@@ -18,6 +18,29 @@ pub fn is_synthetic_load(source: &str) -> bool {
     super::scan_limit::within(source, || runs_synthetic_load(source)).0
 }
 
+/// Like the shim itself, this only handles literal program starts. A path in
+/// an ordinary argument does not count as starting sudo by that path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn starts_absolute_sudo(source: &str) -> bool {
+    super::scan_limit::within(source, || {
+        let Some(tree) = parse_tree_best_effort(source) else {
+            return false;
+        };
+        let mut commands = Vec::new();
+        collect_commands(tree.root_node(), &mut commands);
+        commands.into_iter().any(|node| {
+            let words = command_words(source, node);
+            executable_words(&words, false).is_some_and(|(words, _)| {
+                words
+                    .first()
+                    .and_then(Option::as_deref)
+                    .is_some_and(|word| word.starts_with('/') && basename(word) == "sudo")
+            })
+        })
+    })
+    .0
+}
+
 fn runs_synthetic_load(source: &str) -> bool {
     let Some(tree) = parse_tree_best_effort(source) else {
         return false;
