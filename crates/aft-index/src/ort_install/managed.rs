@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use crate::{fs_lock, ort_pin, slog_info, slog_warn};
+use crate::{fs_lock, ort_pin, slog_info};
 
 use super::RuntimeStorage;
 
@@ -346,10 +346,7 @@ fn accepted_hash(path: &Path) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(path.to_owned())
     {
-        slog_warn!(
-            "Managed ONNX Runtime library hash not accepted (path={})",
-            path.display()
-        );
+        tracing::warn!(path = %path.display(), "Managed ONNX Runtime library hash not accepted");
     }
     false
 }
