@@ -1,0 +1,13 @@
+{
+  "name": "search",
+  "tool": "aft_search",
+  "args": {
+    "pattern": "hello"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}

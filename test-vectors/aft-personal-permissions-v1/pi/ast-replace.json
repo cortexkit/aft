@@ -1,0 +1,19 @@
+{
+  "name": "ast-replace",
+  "tool": "ast_grep_replace",
+  "args": {
+    "pattern": "const $NAME = $VALUE;",
+    "rewrite": "const $NAME = 'world';",
+    "lang": "typescript",
+    "paths": [
+      "hello.ts"
+    ],
+    "dryRun": false
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}

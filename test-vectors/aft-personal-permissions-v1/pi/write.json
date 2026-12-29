@@ -1,0 +1,14 @@
+{
+  "name": "write",
+  "tool": "write",
+  "args": {
+    "path": "hello.ts",
+    "content": "export const greeting = 'new';\n"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}

@@ -1,0 +1,24 @@
+{
+  "name": "outline",
+  "tool": "aft_outline",
+  "args": {
+    "target": "hello.ts"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "read",
+      "patterns": [
+        "hello.ts"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {}
+    }
+  ]
+}

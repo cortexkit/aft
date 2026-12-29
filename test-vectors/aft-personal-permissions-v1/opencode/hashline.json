@@ -1,0 +1,27 @@
+{
+  "name": "hashline",
+  "tool": "edit",
+  "args": {},
+  "hashline": true,
+  "setup": "hashline",
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "hashline"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "edit",
+      "patterns": [
+        "/harness-fixture/hello.ts",
+        "hello.ts"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {
+        "surface": "hashline"
+      }
+    }
+  ]
+}

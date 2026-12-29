@@ -38,17 +38,20 @@ pub fn with_tool_call_policy<T, R>(
     }
     let _settings_notes = settings::record_settings_edits(ctx, identity, trust);
     let _settings = settings_without_card(ctx, &ask_route, trust, tool, &arguments);
-    let ask_route = if identity.personal_permissions()
-        && ctx.request_outside_roots(request_id) == crate::access_policy::OutsideRoots::Allow
-    {
-        // Even when configuration allows outside access, OpenCode may have a
-        // rule against the path. Until we can consult those rules, deny access
-        // to an unasked outside path, including after a setting change.
-        crate::access_policy::AskRoute::Deny
-    } else {
-        ask_route
+    let _ask_route = match ask_route {
+        crate::access_policy::AskRoute::Elicitation { once }
+            if identity.personal_permissions()
+                && matches!(identity.harness.as_str(), "opencode" | "opencode2") =>
+        {
+            crate::access_policy::personal_opencode_ask_route(once)
+        }
+        crate::access_policy::AskRoute::Elicitation { once }
+            if identity.personal_permissions() && identity.harness == "pi" =>
+        {
+            crate::access_policy::personal_pi_ask_route(once)
+        }
+        route => crate::access_policy::ask_route_guard(Some(route)),
     };
-    let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
     let _read_deny = ctx.read_deny_guard();
     let _own_workspace = ctx.own_workspace_guard();
     let _grants =

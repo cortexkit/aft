@@ -1,0 +1,21 @@
+{
+  "name": "terminal-control-only",
+  "tool": "bash_write",
+  "app": "opencode",
+  "args": {
+    "taskId": "terminal",
+    "input": [
+      {
+        "key": "ctrl-c"
+      }
+    ]
+  },
+  "terminalRules": "broad",
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [],
+  "refused": "background task not found: terminal. To run a command, use `bash`; `bash_write` only types into a task that `bash` started."
+}

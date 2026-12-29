@@ -1,5 +1,6 @@
 //! Executor stages for personal file calls. No executor job waits for the host.
 
+use super::bash_elicitation::reverse::Answer;
 use super::*;
 use crate::access_policy::{AskRoute, OutsideRoots};
 use crate::commands::edit_approval::{self, Baseline};
@@ -33,23 +34,33 @@ impl Call {
     }
 
     async fn ask(&self, question: Question, final_question: bool) -> bool {
+        self.answer(question, final_question).await == Answer::Allowed
+    }
+
+    async fn answer(&self, question: Question, final_question: bool) -> Answer {
         let Some(closed) = self.identity.personal_route_closed() else {
-            return false;
+            return Answer::Refused;
         };
         let draining = self.drain.begun();
         let expires_at = tokio::time::Instant::now() + QUESTION_LIMIT;
+        let accepts = if question.allow_without_screen(&self.identity.harness) {
+            outside_reply_is_allow_on_pi
+        } else {
+            reply_is_allow
+        };
         let (registration, received) = bash_elicitation::reverse::register(
             &self.writer,
             self.route,
-            reply_is_allow,
+            accepts,
             Some(bash_elicitation::reverse::PersonalCall {
                 corr: self.corr,
                 final_question: final_question.then(|| Arc::clone(&self.active)),
                 expires_at,
+                denied_by_rule: reply_is_rule_denial,
             }),
         );
         if !self.live() {
-            return false;
+            return Answer::Refused;
         }
         let key = registration.0;
         let Ok(frame) = bash_elicitation::build_request_frame(
@@ -59,7 +70,7 @@ impl Call {
             self.request.flags,
             &question.body(self.corr, self.call_key.as_deref()),
         ) else {
-            return false;
+            return Answer::Refused;
         };
         if send_reliable_writer_frame(
             &self.writer,
@@ -70,7 +81,7 @@ impl Call {
         .await
         .is_err()
         {
-            return false;
+            return Answer::Refused;
         }
         let answer = tokio::select! {
             biased;
@@ -91,7 +102,7 @@ impl Call {
             )
             .await;
         }
-        answer == Some(true)
+        answer.unwrap_or(Answer::Refused)
     }
 
     fn extend_deadline(&mut self, elapsed: Duration) {
@@ -127,13 +138,25 @@ impl Call {
             job,
         )
     }
+
+    fn pending_again(&self) {
+        if let Some(active) = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&(self.route, self.corr))
+        {
+            active.detach_policy = RouteDetachPolicy::PersonalPending;
+        }
+    }
 }
 
 struct Preview {
-    path: PathBuf,
-    artifact: bool,
+    questions: Vec<Question>,
     baseline: Option<Baseline>,
 }
+
+const ASK_RULES_ONLY: &str = "_personal_rules_only";
 
 fn prepare(
     run: &PlainToolRun,
@@ -146,12 +169,9 @@ fn prepare(
         use crate::bash_background::task_identity_scope;
         let _task = task_identity_scope(Some(run.identity.task_identity()));
         let read = run.bare_name == "read";
-        let outside_allow = ctx.request_outside_roots(&run.request_id) == OutsideRoots::Allow;
-        let route = if outside_allow {
-            AskRoute::Deny
-        } else {
-            AskRoute::Elicitation { once: grants }
-        };
+        let rules_only = ctx.request_outside_roots(&run.request_id) == OutsideRoots::Allow
+            && matches!(run.identity.harness.as_str(), "opencode" | "opencode2");
+        let route = AskRoute::Elicitation { once: grants };
         let _budget = crate::bounded_io::enter(Some(tool_dispatch::tool_call_io_budget(
             tool_dispatch::plain_run_io_budget(0),
         )));
@@ -166,7 +186,7 @@ fn prepare(
             |args| {
                 let prepared = match prepare_tool_call(
                     &run.bare_name,
-                    args,
+                    args.clone(),
                     &run.format_context,
                     &run.tool_call_context,
                     ctx,
@@ -175,17 +195,130 @@ fn prepare(
                     Ok(prepared) => prepared,
                     Err(error) => return error.response,
                 };
-                let (request, _, _) = prepared.into_parts();
-                let Some(path) = request.params["file"]
-                    .as_str()
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                else {
-                    return unavailable(&run.request_id);
+                let (mut request, _, _) = prepared.into_parts();
+                let safety_preview = match request.command.as_str() {
+                    "undo" => Some("undo_preview"),
+                    "restore_checkpoint" => Some("checkpoint_paths"),
+                    "safety_purge" => Some("safety_purge_paths"),
+                    _ => None,
                 };
+                if matches!(tool(&run.bare_name), Some(Tool::Arguments | Tool::Observe))
+                    || (run.bare_name == "safety" && safety_preview.is_none())
+                {
+                    let mut outside = None;
+                    for target in questions::named_paths(&request) {
+                        let authorized = match request.command.as_str() {
+                            "delete_file" => ctx
+                                .authorize_delete_location(&request.id, target.as_ref())
+                                .map(|_| ()),
+                            "move_file" => ctx
+                                .validate_write_location(&request.id, target.as_ref())
+                                .map(|_| ()),
+                            _ => ctx
+                                .validate_read_path(
+                                    &request.id,
+                                    &run.identity.session,
+                                    target.as_ref(),
+                                )
+                                .map(|_| ()),
+                        };
+                        if let Err(error) = authorized {
+                            if consent::requested_ask(&error).is_none() {
+                                return error;
+                            }
+                            // A hard refusal on any named path wins over all
+                            // outside questions, even when it comes later.
+                            outside.get_or_insert(error);
+                        }
+                    }
+                    let mut questions = Vec::new();
+                    if matches!(run.identity.harness.as_str(), "opencode" | "opencode2") {
+                        let mut seen = Vec::new();
+                        for path in questions::read_rule_paths(&request) {
+                            let path = Path::new(path);
+                            if seen.contains(&path) {
+                                continue;
+                            }
+                            seen.push(path);
+                            if let Err(error) =
+                                ctx.validate_read_path(&request.id, &run.identity.session, path)
+                            {
+                                if rules_only || consent::requested_ask(&error).is_none() {
+                                    return error;
+                                }
+                            }
+                            if !matches!(request.command.as_str(), "inspect" | "outline")
+                                || !request.params["ref"].is_null()
+                                || aft_base::network_share::outside_allowance(path)
+                                || !path.is_dir()
+                            {
+                                questions.push(file_question(
+                                    &run.identity.project_root,
+                                    path,
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                    questions.extend(questions::from_arguments(
+                        &run.bare_name,
+                        &args,
+                        &request,
+                        &run.identity.project_root,
+                    ));
+                    if run.bare_name == "bash_write" {
+                        questions.extend(questions::terminal_text(
+                            &run.identity.harness,
+                            &request,
+                            &args,
+                        ));
+                    }
+                    use crate::context::WorkerSearchTool;
+                    let search_tool = match run.bare_name.as_str() {
+                        "grep" => Some(WorkerSearchTool::Grep),
+                        "glob" => Some(WorkerSearchTool::Glob),
+                        "search" => Some(WorkerSearchTool::AftSearch),
+                        _ => None,
+                    };
+                    if let Some(tool) = search_tool {
+                        for path in questions::search_paths(&request.params) {
+                            if let Err(error) = ctx.validate_search_path(
+                                &request.id,
+                                &run.identity.session,
+                                Path::new(path),
+                                tool,
+                            ) {
+                                if consent::requested_ask(&error).is_none() {
+                                    return error;
+                                }
+                                outside.get_or_insert(error);
+                            }
+                        }
+                    }
+                    let _ = sender.send(Preview {
+                        questions,
+                        baseline: None,
+                    });
+                    return outside
+                        .unwrap_or_else(|| Response::success(&run.request_id, json!({})));
+                }
                 if read {
-                    if request.command != "read" || request.params.get("revision_ref").is_some() {
+                    if request.command != "read" {
                         return unavailable(&run.request_id);
+                    }
+                    let Some(path) = request.params["file"].as_str().map(PathBuf::from) else {
+                        return unavailable(&run.request_id);
+                    };
+                    if !path.is_absolute() {
+                        let Some(question) = questions::resource_read(&path.to_string_lossy())
+                        else {
+                            return unavailable(&run.request_id);
+                        };
+                        let _ = sender.send(Preview {
+                            questions: vec![question],
+                            baseline: None,
+                        });
+                        return Response::success(&run.request_id, json!({}));
                     }
                     if let Err(error) =
                         ctx.validate_read_path(&request.id, &run.identity.session, &path)
@@ -196,26 +329,115 @@ fn prepare(
                         .bash_background()
                         .is_session_owned_artifact_path(&run.identity.session, &path);
                     let _ = sender.send(Preview {
-                        path,
-                        artifact,
+                        questions: (!artifact)
+                            .then(|| file_question(&run.identity.project_root, &path, None))
+                            .into_iter()
+                            .collect(),
                         baseline: None,
                     });
                     return Response::success(&run.request_id, json!({}));
                 }
-                if !matches!(request.command.as_str(), "write" | "batch") {
+                let command = request.command.clone();
+                let params = request.params.clone();
+                if let Some(preview) = safety_preview {
+                    request.command = preview.into();
+                } else if !matches!(
+                    command.as_str(),
+                    "write"
+                        | "batch"
+                        | "edit_match"
+                        | "edit_symbol"
+                        | "apply_patch"
+                        | "hashline_edit"
+                ) {
                     return unavailable(&run.request_id);
                 }
-                let (response, baseline) = edit_approval::capture(|| (run.dispatch)(request, ctx));
+                let preflight = if command == "hashline_edit" {
+                    let mut preflight = request.clone();
+                    preflight.command = "hashline_preflight".into();
+                    preflight
+                        .params
+                        .as_object_mut()
+                        .expect("translated hashline params")
+                        .remove("preview");
+                    let response = persistence::history::run_dispatch(
+                        &run.identity,
+                        ctx,
+                        preflight,
+                        &run.dispatch,
+                    );
+                    if !response.success {
+                        return response;
+                    }
+                    Some(response)
+                } else {
+                    None
+                };
+                let (response, baseline) = edit_approval::capture(|| {
+                    persistence::history::run_dispatch(&run.identity, ctx, request, &run.dispatch)
+                });
+                if !response.success {
+                    return response;
+                }
+                let subject = preflight
+                    .as_ref()
+                    .map_or(&response.data, |preflight| &preflight.data);
+                let remote = questions::github(
+                    &run.identity.harness,
+                    &command,
+                    &params,
+                    &response.data,
+                    subject,
+                );
+                let baseline = if safety_preview.is_some() {
+                    let mut paths = subject["paths"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(PathBuf::from)
+                        .collect::<Vec<_>>();
+                    for path in &paths {
+                        if let Err(error) = ctx.validate_write_location(&run.request_id, path) {
+                            return error;
+                        }
+                    }
+                    paths.sort();
+                    paths.dedup();
+                    Some(Baseline::Paths(paths))
+                } else {
+                    baseline
+                };
                 if let Some(baseline) = baseline {
-                    let _ = sender.send(Preview {
-                        path,
-                        artifact: false,
-                        baseline: Some(baseline),
+                    let question = remote.or_else(|| {
+                        questions::mutation(
+                            &run.identity.project_root,
+                            &command,
+                            &params,
+                            subject,
+                            &baseline,
+                        )
                     });
+                    if let Some(question) = question {
+                        let _ = sender.send(Preview {
+                            questions: vec![question],
+                            baseline: Some(baseline),
+                        });
+                    }
                 }
                 response
             },
-            |result| result.unwrap_or_else(|error| error),
+            |result| {
+                let mut response = result.unwrap_or_else(|error| error);
+                if rules_only
+                    && ctx.config().file_access.outside_project
+                        == crate::config::OutsideProject::Allow
+                    && consent::requested_ask(&response).is_some()
+                {
+                    response.data[ASK_RULES_ONLY] = json!(true);
+                }
+                response
+            },
         )
     });
     (job, receiver)
@@ -245,7 +467,7 @@ pub(in crate::subc) fn dispatch(
     tokio::spawn(async move {
         let _task = ResponseTaskGuard::new(&call.metrics);
         let mut final_text = None;
-        let response = run_file(
+        let mut response = run_file(
             &mut call,
             &mut run,
             lane,
@@ -255,6 +477,35 @@ pub(in crate::subc) fn dispatch(
             &mut final_text,
         )
         .await;
+        // A yes covers the preview, not a later edit to the file. Generate
+        // the next preview outside the lane that performs writes.
+        for _ in 0..3 {
+            if response.data["code"] != edit_approval::STALE_APPROVAL || !call.live() {
+                break;
+            }
+            final_text = None;
+            call.pending_again();
+            let (job, preview) = prepare(&run, Vec::new());
+            let rx = call.resubmit(&run, Lane::PureRead, job);
+            response = run_file(
+                &mut call,
+                &mut run,
+                lane,
+                PhaseTrace::new(Instant::now()),
+                rx,
+                preview,
+                &mut final_text,
+            )
+            .await;
+        }
+        if response.data["code"] == edit_approval::STALE_APPROVAL {
+            final_text = None;
+            response = Response::error(
+                &run.request_id,
+                "files_changed",
+                "The files kept changing while the question was open, so nothing was changed. Try again.",
+            );
+        }
         if !claim_active_tool_call(&call.active, call.route, call.corr) {
             return;
         }
@@ -314,32 +565,61 @@ async fn run_file(
         "write"
     };
     let mut response = await_executor_response(first, run.request_id.clone()).await;
-    let mut preview = first_preview.await;
+    let mut preview = first_preview.await.ok();
     let mut grants = Vec::new();
-    // A concrete path may need one outside-directory approval. If the approval no
-    // longer covers it on recheck, do not approve a different target implicitly.
-    if let Some(grant) = consent::requested_ask(&response) {
-        let for_host = grant.clone();
-        let Ok(question) = tokio::task::spawn_blocking(move || outside_question(&for_host)).await
-        else {
+    let mut arguments_asked = false;
+    if consent::requested_ask(&response).is_some()
+        && (matches!(run.bare_name.as_str(), "grep" | "glob" | "search")
+            || (response.data[ASK_RULES_ONLY] != true
+                && matches!(run.identity.harness.as_str(), "opencode" | "opencode2")
+                && matches!(run.bare_name.as_str(), "delete" | "move" | "ast_replace")))
+    {
+        let Some(first) = preview.take() else {
             return unavailable(&run.request_id);
         };
-        let started = Instant::now();
-        if !call.ask(question, false).await {
-            return declined(&run.request_id, operation, &grant.path.to_string_lossy());
+        for question in first.questions {
+            let subject = question.patterns.join(", ");
+            let started = Instant::now();
+            let operation = question.permission;
+            if !call.ask(question, false).await {
+                return declined(&run.request_id, operation, &subject);
+            }
+            call.extend_deadline(started.elapsed());
         }
-        call.extend_deadline(started.elapsed());
-        if !call.live() {
-            return unavailable(&run.request_id);
+        arguments_asked = true;
+    }
+    if run.bare_name == "read"
+        && matches!(run.identity.harness.as_str(), "opencode" | "opencode2")
+        && response.data[ASK_RULES_ONLY] != true
+    {
+        if let Some(grant) = consent::requested_ask(&response) {
+            let started = Instant::now();
+            if !call
+                .ask(
+                    file_question(&run.identity.project_root, &grant.path, None),
+                    false,
+                )
+                .await
+            {
+                return declined(&run.request_id, "read", &grant.path.to_string_lossy());
+            }
+            call.extend_deadline(started.elapsed());
+            arguments_asked = true;
         }
-        grants.push(grant);
+    }
+    while consent::requested_ask(&response).is_some() {
+        call.pending_again();
+        if let Err(error) = accept_outside(call, run, &response, &mut grants, arguments_asked).await
+        {
+            return error;
+        }
         let (job, observed) = prepare(run, grants.clone());
         response = await_executor_response(
             call.resubmit(run, Lane::PureRead, job),
             run.request_id.clone(),
         )
         .await;
-        preview = observed.await;
+        preview = observed.await.ok();
     }
     if !response.success {
         return if consent::requested_ask(&response).is_some() {
@@ -348,57 +628,277 @@ async fn run_file(
             response
         };
     }
-    let Ok(preview) = preview else {
+    let Some(preview) = preview else {
         return unavailable(&run.request_id);
     };
-    if !preview.artifact {
-        let diff = if operation == "read" {
-            None
-        } else {
-            let Some(diff) = response.data["preview_diff"].as_str() else {
-                return unavailable(&run.request_id);
-            };
-            Some(diff)
-        };
-        let started = Instant::now();
-        if !call
-            .ask(
-                file_question(&run.identity.project_root, &preview.path, diff),
-                true,
-            )
-            .await
-        {
-            return declined(&run.request_id, operation, &preview.path.to_string_lossy());
-        }
-        call.extend_deadline(started.elapsed());
-    } else if !call.live() {
+    let checks_sources = matches!(run.identity.harness.as_str(), "opencode" | "opencode2")
+        && matches!(run.bare_name.as_str(), "outline" | "zoom");
+    let mut read_patterns = std::collections::HashSet::new();
+    let mut excluded = Vec::new();
+    if preview.questions.is_empty() && !arguments_asked && !call.live() {
         return unavailable(&run.request_id);
     }
-    run.reply_deadline = call.request.deadline.map_or_else(
-        || Instant::now() + Duration::from_secs(60),
-        |deadline| deadline.at(),
-    );
-    run.io_budget =
-        tool_dispatch::tool_call_io_budget(tool_dispatch::plain_run_io_budget(call.corr));
-    let (done, details) = oneshot::channel();
-    let job = run.job(AskRoute::Elicitation { once: grants }, phase, done);
-    let (baseline, request_id) = (preview.baseline, run.request_id.clone());
-    let job = Box::new(move |ctx: &AppContext| {
-        if let Some(baseline) = baseline {
-            if let Err(error) = baseline.check(&request_id) {
-                return error;
+    let last = preview.questions.len().saturating_sub(1);
+    for (index, question) in preview
+        .questions
+        .into_iter()
+        .enumerate()
+        .filter(|_| !arguments_asked)
+    {
+        let subject = question.patterns.join(", ");
+        let title = question.title;
+        let started = Instant::now();
+        let is_read = question.permission == "read";
+        let result = call
+            .answer(question, index == last && !checks_sources)
+            .await;
+        if checks_sources && is_read && result == Answer::DeniedByRule && last > 0 {
+            let path = run.identity.project_root.join(&subject);
+            excluded.push(path.to_string_lossy().into_owned());
+            call.extend_deadline(started.elapsed());
+            continue;
+        }
+        if result != Answer::Allowed {
+            if call.identity.harness == "pi" {
+                let message = match title {
+                    Some("Publish GitHub comment?") => {
+                        Some("Permission denied: GitHub comment was not published.")
+                    }
+                    Some("Edit GitHub comment?") => {
+                        Some("Permission denied: GitHub comment was not edited.")
+                    }
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    return Response::error(&run.request_id, "permission_denied", message);
+                }
             }
+            return declined(&run.request_id, operation, &subject);
+        }
+        if checks_sources && is_read {
+            read_patterns.insert(subject);
+        }
+        call.extend_deadline(started.elapsed());
+    }
+    let mut phase = phase;
+    let mut read_round = 0;
+    loop {
+        run.reply_deadline = call.request.deadline.map_or_else(
+            || Instant::now() + Duration::from_secs(60),
+            |deadline| deadline.at(),
+        );
+        run.io_budget =
+            tool_dispatch::tool_call_io_budget(tool_dispatch::plain_run_io_budget(call.corr));
+        let (done, details) = oneshot::channel();
+        let mut render = run.clone();
+        if !excluded.is_empty() {
+            render.arguments["_exclude_read_paths"] = json!(excluded);
+        }
+        let job = render.job(
+            AskRoute::Elicitation {
+                once: grants.clone(),
+            },
+            phase,
+            done,
+        );
+        let baseline = preview.baseline.clone();
+        let job = with_observed_approval(job, baseline);
+        let job = if excluded.is_empty() {
+            job
+        } else {
+            Box::new(move |ctx: &AppContext| {
+                crate::commands::with_host_read_exclusions(|| job(ctx))
+            })
+        };
+        let response =
+            await_executor_response(call.resubmit(run, lane, job), run.request_id.clone()).await;
+        if consent::requested_ask(&response).is_none() {
+            if checks_sources && response.success {
+                read_round += 1;
+                let before = excluded.len();
+                if let Err(error) =
+                    check_rendered_sources(call, run, &response, &mut read_patterns, &mut excluded)
+                        .await
+                {
+                    return error;
+                }
+                if excluded.len() > before {
+                    if read_round == 8 {
+                        let (tool, hint) = if run.bare_name == "outline" {
+                            ("Outline", "target to a subdirectory")
+                        } else {
+                            ("Zoom", "batch")
+                        };
+                        return Response::error(&run.request_id, "permission_denied", format!("{tool} read authorization limit reached after 8 renders; narrow the {hint}."));
+                    }
+                    phase = PhaseTrace::new(Instant::now());
+                    continue;
+                }
+            }
+            *final_text = details.await.ok().map(|completion| completion.text);
+            if checks_sources && run.bare_name == "outline" && !excluded.is_empty() {
+                if let Some(text) = final_text {
+                    text.push_str(&format!(
+                        "\n{} files left out by read rules.",
+                        excluded.len()
+                    ));
+                }
+            }
+            return response;
+        }
+        // A delete batch that has already started cannot be replayed as if it
+        // were only a permission check. Preserve its partial result.
+        if response.data["deleted"]
+            .as_array()
+            .is_some_and(|paths| !paths.is_empty())
+        {
+            return response;
+        }
+        call.pending_again();
+        if let Err(error) = accept_outside(call, run, &response, &mut grants, true).await {
+            return error;
+        }
+        phase = PhaseTrace::new(Instant::now());
+    }
+}
+
+/// A symlink or re-export can make a result include a file the call never
+/// named. Keep the rendered text private until the host checks every source.
+async fn check_rendered_sources(
+    call: &mut Call,
+    run: &PlainToolRun,
+    response: &Response,
+    allowed: &mut std::collections::HashSet<String>,
+    excluded: &mut Vec<String>,
+) -> Result<(), Response> {
+    let manifest = &response.data["content_files"];
+    if run.bare_name == "outline"
+        && manifest.is_null()
+        && run.arguments["target"]
+            .as_str()
+            .is_some_and(|target| questions::resource_read(target).is_some())
+    {
+        return Ok(());
+    }
+    let missing = || {
+        Response::error(
+            &run.request_id,
+            "permission_denied",
+            "The tool did not provide its source files for read authorization.",
+        )
+    };
+    let files = manifest.as_array().ok_or_else(missing)?;
+    let mut distinct = std::collections::HashSet::new();
+    let mut denied = 0;
+    for file in files {
+        let file = file
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .ok_or_else(missing)?;
+        if !distinct.insert(file) {
+            continue;
+        }
+        if excluded.iter().any(|path| path == file) {
+            return Err(Response::error(
+                &run.request_id,
+                "permission_denied",
+                "The tool did not exclude a read-denied file.",
+            ));
+        }
+        let question = file_question(&run.identity.project_root, Path::new(file), None);
+        let pattern = question.patterns[0].clone();
+        if allowed.contains(&pattern) {
+            continue;
+        }
+        call.pending_again();
+        let started = Instant::now();
+        match call.answer(question, false).await {
+            Answer::Allowed => {
+                allowed.insert(pattern);
+            }
+            Answer::DeniedByRule => {
+                denied += 1;
+                excluded.push(file.to_owned());
+            }
+            Answer::Refused => return Err(declined(&run.request_id, "read", file)),
+        }
+        call.extend_deadline(started.elapsed());
+    }
+    if run.bare_name == "outline" && denied > 0 && denied == distinct.len() {
+        return Err(declined(&run.request_id, "read", "all source files"));
+    }
+    Ok(())
+}
+
+fn with_observed_approval(
+    job: crate::context::ExecutorJob,
+    baseline: Option<Baseline>,
+) -> crate::context::ExecutorJob {
+    Box::new(move |ctx: &AppContext| {
+        if let Some(baseline) = baseline {
             edit_approval::approved(baseline, || job(ctx))
         } else {
             job(ctx)
         }
-    });
-    let response =
-        await_executor_response(call.resubmit(run, lane, job), run.request_id.clone()).await;
-    if consent::requested_ask(&response).is_some() {
-        unavailable(&run.request_id)
-    } else {
-        *final_text = details.await.ok().map(|completion| completion.text);
-        response
+    })
+}
+
+async fn accept_outside(
+    call: &mut Call,
+    run: &PlainToolRun,
+    response: &Response,
+    grants: &mut Vec<AccessGrant>,
+    final_question: bool,
+) -> Result<(), Response> {
+    let grant = consent::requested_ask(response).ok_or_else(|| unavailable(&run.request_id))?;
+    // Bound the number of grants and stop when the engine repeats one the
+    // host already granted, rather than asking the same question indefinitely.
+    if grants.len() >= 256 || grants.contains(&grant) || !call.live() {
+        return Err(unavailable(&run.request_id));
     }
+    let for_host = grant.clone();
+    let harness = run.identity.harness.clone();
+    let rules_only = response.data[ASK_RULES_ONLY] == true;
+    let external_search =
+        run.bare_name == "search" && matches!(harness.as_str(), "opencode" | "opencode2");
+    let questions = tokio::task::spawn_blocking(move || {
+        let mut questions = Vec::new();
+        if external_search {
+            questions.push(questions::external_search(&for_host, rules_only));
+        }
+        if !external_search || !rules_only {
+            questions.push(outside_question(&for_host, &harness, rules_only));
+        }
+        questions
+    })
+    .await
+    .map_err(|_| unavailable(&run.request_id))?;
+    let last = questions.len() - 1;
+    for (index, question) in questions.into_iter().enumerate() {
+        let started = Instant::now();
+        if !call.ask(question, final_question && index == last).await {
+            if run.identity.harness == "pi" {
+                return Err(Response::error(
+                    &run.request_id,
+                    "permission_denied",
+                    "Permission denied: outside access was denied.",
+                ));
+            }
+            let operation = match grant.operation {
+                AccessOperation::Read => "read",
+                AccessOperation::Write => "write",
+            };
+            return Err(declined(
+                &run.request_id,
+                operation,
+                &grant.path.to_string_lossy(),
+            ));
+        }
+        call.extend_deadline(started.elapsed());
+    }
+    if !final_question && !call.live() {
+        return Err(unavailable(&run.request_id));
+    }
+    grants.push(grant);
+    Ok(())
 }

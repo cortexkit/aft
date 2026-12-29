@@ -30,12 +30,18 @@ impl super::AppContext {
         let scope_grants_denial = access_policy::scope_grants_denial();
         let cannot_ask = self.cannot_ask();
         let worker = access_policy::called_by_attested_worker();
+        let outside_route = access_policy::capture_outside_route_policy();
         crate::context::confinement::judged_call_guard(move || {
             let _grants = access_policy::scope_grants_guard(scope_grants_denial);
             let home = aft_base::read_deny::home_folder();
             let anywhere = root.is_none();
-            let mut policy =
-                AccessPolicy::from_config(&config, &storage, root.into_iter().collect(), &home);
+            let mut policy = AccessPolicy::from_config_for_route(
+                &config,
+                &storage,
+                root.into_iter().collect(),
+                &home,
+                outside_route,
+            );
             if worker {
                 policy.limit_to_worker();
             }

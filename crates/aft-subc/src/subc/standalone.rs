@@ -149,7 +149,7 @@ where
         }
         let allowed = loop {
             tokio::select! {
-                answer = &mut received => break answer.unwrap_or(false),
+                answer = &mut received => break answer.is_ok_and(|answer| answer == bash_elicitation::reverse::Answer::Allowed),
                 // Unanswered within the reply budget: the typed pending
                 // outcome, not a refusal and not a run that would miss its
                 // own deadline.

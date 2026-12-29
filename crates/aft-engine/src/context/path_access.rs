@@ -814,9 +814,11 @@ impl super::AppContext {
         let head_temp = in_head_scope
             && mode != access_policy::ApprovalMode::FullAccess
             && OutsideRoots::for_request(&config, force_restrict) == OutsideRoots::Ask;
+        let outside_route = access_policy::capture_outside_route_policy();
         let build = move || {
             let _grants = crate::access_policy::scope_grants_guard(scope_grants_denial);
-            let mut policy = AccessPolicy::from_config(&config, &storage, roots, &home);
+            let mut policy =
+                AccessPolicy::from_config_for_route(&config, &storage, roots, &home, outside_route);
             policy.standalone_main_roots = main_roots;
             policy.set_linked_worktrees(linked_worktrees);
             policy.set_project_folders(access_policy::project_folders::readable(
@@ -1556,6 +1558,49 @@ mod windows_place_tests {
 mod tests {
     use std::os::unix::fs::symlink;
     use std::path::Path;
+
+    #[test]
+    fn personal_outside_rules_survive_off_thread_policy_construction() {
+        use crate::access_policy::{self, AccessDecision, AccessOperation, ScopeGrantsDenial};
+        use crate::bounded_io::{self, Budget};
+        use crate::config::{Config, OutsideProject};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("project");
+        std::fs::create_dir(&root).unwrap();
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, "outside").unwrap();
+        let ctx = super::super::AppContext::new(
+            Box::new(crate::language::StubProvider),
+            Config {
+                project_root: Some(root),
+                storage_dir: Some(base.join("storage")),
+                ..Default::default()
+            },
+        );
+        ctx.update_config(|cfg| cfg.file_access.outside_project = OutsideProject::Allow);
+        let _io = bounded_io::enter(Some(Budget::after(Duration::from_secs(5))));
+        {
+            let _route = access_policy::personal_opencode_ask_route(Vec::new());
+            let policy = ctx.build_access_policy("opencode").unwrap();
+            assert_eq!(
+                policy.decide_resolved(AccessOperation::Read, &outside, false),
+                AccessDecision::Ask
+            );
+        }
+        {
+            let _denial =
+                access_policy::scope_grants_guard(Some(ScopeGrantsDenial::UnknownScopeKind));
+            let _route = access_policy::personal_pi_ask_route(Vec::new());
+            let policy = ctx.build_access_policy("pi").unwrap();
+            assert_eq!(
+                policy.decide_resolved(AccessOperation::Read, &outside, false),
+                AccessDecision::Allow
+            );
+        }
+    }
 
     #[test]
     fn shell_escape_target_check_refuses_recursive_copy_of_protected_descendants() {

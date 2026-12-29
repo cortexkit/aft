@@ -1,0 +1,30 @@
+{
+  "name": "grep",
+  "tool": "grep",
+  "args": {
+    "pattern": "hello",
+    "path": ".",
+    "include": "*.ts"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "grep",
+      "patterns": [
+        "hello"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {
+        "pattern": "hello",
+        "path": "/harness-fixture",
+        "include": "*.ts"
+      }
+    }
+  ]
+}

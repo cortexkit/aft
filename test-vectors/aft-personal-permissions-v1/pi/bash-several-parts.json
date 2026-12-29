@@ -1,0 +1,13 @@
+{
+  "name": "bash-several-parts",
+  "tool": "bash",
+  "args": {
+    "command": "printf hello; printf world"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}

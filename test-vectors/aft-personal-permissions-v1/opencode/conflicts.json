@@ -1,0 +1,11 @@
+{
+  "name": "conflicts",
+  "tool": "aft_conflicts",
+  "args": {},
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}

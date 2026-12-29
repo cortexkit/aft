@@ -1,0 +1,15 @@
+{
+  "name": "bash_status",
+  "tool": "bash_status",
+  "args": {
+    "taskId": "no-task",
+    "task_id": "no-task"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [],
+  "refused": "background task not found: no-task. This session has no record of it (a record can be lost across an AFT restart). To run a command, use `bash`."
+}

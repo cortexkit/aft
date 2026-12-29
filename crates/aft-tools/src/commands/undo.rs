@@ -446,6 +446,15 @@ fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Respon
         for _ in 0..MAX_UNDO_PLAN_ATTEMPTS {
             let plan = {
                 let mut backup = ctx.backup().lock();
+                if super::edit_approval::active() {
+                    let paths = match backup.preview_last_operation_paths(session) {
+                        Ok(paths) => paths,
+                        Err(_) => return super::edit_approval::stale(&req.id),
+                    };
+                    if let Err(response) = super::edit_approval::check_paths(&req.id, paths) {
+                        return response;
+                    }
+                }
                 backup
                     .plan_last_operation(session)
                     .and_then(|plan| backup.drop_link_steps(session, plan, &mut without_text))
@@ -510,6 +519,15 @@ fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Respon
     };
 
     let mut backup = ctx.backup().lock();
+    if super::edit_approval::active() {
+        let paths = match backup.preview_latest_path(session, &resolved) {
+            Ok(path) => vec![path],
+            Err(_) => return super::edit_approval::stale(&req.id),
+        };
+        if let Err(response) = super::edit_approval::check_paths(&req.id, paths) {
+            return response;
+        }
+    }
     if let Some(reason) =
         backup.take_latest_skipped_reason_for_undo(req.session(), Some(resolved.as_path()))
     {

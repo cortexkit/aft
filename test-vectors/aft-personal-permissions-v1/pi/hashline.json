@@ -1,0 +1,13 @@
+{
+  "name": "hashline",
+  "tool": "edit",
+  "args": {},
+  "hashline": true,
+  "setup": "hashline",
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "hashline"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}

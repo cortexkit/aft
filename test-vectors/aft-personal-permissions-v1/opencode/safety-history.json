@@ -1,0 +1,14 @@
+{
+  "name": "safety-history",
+  "tool": "aft_safety",
+  "args": {
+    "op": "history",
+    "path": "hello.ts"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}

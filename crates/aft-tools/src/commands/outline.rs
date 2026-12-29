@@ -597,7 +597,7 @@ fn excluded_read_paths(req: &RawRequest, ctx: &AppContext) -> HashSet<PathBuf> {
     for raw_path in req
         .params
         .get("_exclude_read_paths")
-        .filter(|_| crate::access_policy::called_by_plugin())
+        .filter(|_| super::read_manifest::accepts_host_exclusions())
         .and_then(|value| value.as_array())
         .into_iter()
         .flatten()

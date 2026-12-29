@@ -1,0 +1,27 @@
+{
+  "name": "outside-no-first",
+  "tool": "read",
+  "args": {
+    "path": "/harness-outside/note.txt"
+  },
+  "outsideProject": "ask",
+  "reject": 1,
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "read",
+      "patterns": [
+        "/harness-outside/note.txt"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {}
+    }
+  ],
+  "refused": "The user rejected permission to use this specific tool call."
+}

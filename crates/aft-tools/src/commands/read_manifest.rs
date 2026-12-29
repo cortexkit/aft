@@ -1,7 +1,29 @@
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::{cell::Cell, collections::BTreeSet};
 
 use crate::context::AppContext;
+
+thread_local! {
+    static HOST_EXCLUSIONS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A tool caller that asked the host to authorize each source enters this
+/// scope when rerendering without denied files. Passing `_exclude_read_paths`
+/// alone cannot enable host read exclusions.
+pub fn with_host_read_exclusions<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOST_EXCLUSIONS.set(self.0);
+        }
+    }
+    let _restore = Restore(HOST_EXCLUSIONS.replace(true));
+    run()
+}
+
+pub(crate) fn accepts_host_exclusions() -> bool {
+    HOST_EXCLUSIONS.get() || crate::access_policy::called_by_plugin()
+}
 
 /// Spells the files a read manifest names so a host's read rules match the
 /// file whose content was returned.

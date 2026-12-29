@@ -184,6 +184,10 @@ impl PlainToolRun {
             let _secret_scope = secret_consent::SecretScopeGuard::install(secret_scopes);
             let _identity = installed_routes::ToolIdentity::enter(&identity_for_run);
             let _saved_outputs = crate::saved_outputs::enter(identity_for_run.saved_output_route());
+            let personal_rules_only = identity_for_run.personal_permissions()
+                && matches!(identity_for_run.harness.as_str(), "opencode" | "opencode2")
+                && ctx.request_outside_roots(&request_id_for_force)
+                    == crate::access_policy::OutsideRoots::Allow;
             // Translation resolves tool paths before dispatch. Keep the agent's
             // spelling for messages about folders a walk could not read, without
             // changing the translated paths.
@@ -325,6 +329,15 @@ impl PlainToolRun {
                     });
                     match outcome {
                         ToolCallOutcome::Unary(mut result) => {
+                            let personal_outside_ask = identity_for_run.personal_permissions()
+                                && consent::requested_ask(&result.response).is_some();
+                            if personal_outside_ask
+                                && personal_rules_only
+                                && ctx.config().file_access.outside_project
+                                    == crate::config::OutsideProject::Allow
+                            {
+                                result.response.data["_personal_rules_only"] = json!(true);
+                            }
                             if let Some(args) = display_args.as_ref() {
                                 harness_display::attach(
                                     display,
@@ -373,13 +386,18 @@ impl PlainToolRun {
                                     });
                                 }
                             }
-                            tool_provider::note_native_outcome(
-                                ctx,
-                                ledger_key.as_ref(),
-                                &result.response,
-                                // Only an approved run follows one that asked.
-                                approved_io_window.is_some(),
-                            );
+                            if !personal_outside_ask
+                                && result.response.data["code"]
+                                    != crate::commands::edit_approval::STALE_APPROVAL
+                            {
+                                tool_provider::note_native_outcome(
+                                    ctx,
+                                    ledger_key.as_ref(),
+                                    &result.response,
+                                    // Only an approved run follows one that asked.
+                                    approved_io_window.is_some(),
+                                );
+                            }
                             let response = result.response;
                             rich_ui::display::handler_ready(ledger_key.as_ref(), &response);
                             let _ = done.send(ToolCallCompletion {
@@ -974,6 +992,18 @@ pub(super) async fn handle_tool_call_with_capabilities(
         if let Err(error) = rich_ui::admission::reject_non_carrier(&call.arguments) {
             return send_provider_error(tx, metrics, frame, error).await;
         }
+        if identity.personal_permissions() {
+            if let Some(key) = call.arguments.as_object().and_then(|args| {
+                args.keys()
+                    .find(|key| personal_permissions::unoffered_argument(key))
+            }) {
+                let error = subc_protocol::ErrorBody::new(
+                    "argument_not_available",
+                    format!("'{key}' isn't available here."),
+                );
+                return send_provider_error(tx, metrics, frame, error).await;
+            }
+        }
         let local_secrets = executor
             .actor_context(&identity.root)
             .is_some_and(|ctx| crate::local_secret::setting::enabled(&ctx.config()));
@@ -1533,18 +1563,49 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let reverse_corr =
                 allocate_reverse_corr(pending_bash_asks, route_id, next_bash_ask_corr);
             let (ask_frame, personal_ask) = if personal {
-                let mut questions = personal_permissions::bash_questions(&plan);
+                let outside = executor
+                    .actor_context(&identity.root)
+                    .map_or(crate::access_policy::OutsideRoots::Deny, |ctx| {
+                        ctx.request_outside_roots(&request_id)
+                    });
+                let mut questions = personal_permissions::shell_questions(
+                    &plan,
+                    &identity.harness,
+                    &bare_name,
+                    outside,
+                );
+                let refusal = executor.actor_context(&identity.root).and_then(|ctx| {
+                    personal_permissions::shell_floor_refusal(&ctx, &request_id, &plan).err()
+                });
                 let Some(question) = questions.pop_front().filter(|_| {
-                    executor.actor_context(&identity.root).is_some_and(|ctx| {
-                        ctx.request_outside_roots(&request_id) == crate::access_policy::OutsideRoots::Ask
-                            || !plan.asks.iter().any(|ask| ask.kind == crate::bash_permissions::PermissionKind::ExternalDirectory)
-                    })
+                    refusal.is_none() && (outside != crate::access_policy::OutsideRoots::Deny
+                        || !plan.asks.iter().any(|ask| {
+                            ask.kind == crate::bash_permissions::PermissionKind::ExternalDirectory
+                        }))
                 }) else {
-                    let response = personal_permissions::unavailable(&request_id);
-                    let text = crate::subc_format::format_response_with_context(&bare_name, &response, &format_context);
-                    let terminal = build_tool_response_frame_with_limit(frame.header.ver, route_id, frame.header.corr,
-                        frame.header.flags, &ToolCallResult { text, response }, identity.reply_policy(), tool_response_body_limit)?;
-                    return send_reliable_writer_frame(tx, metrics, terminal, "personal shell refusal").await;
+                    let response =
+                        refusal.unwrap_or_else(|| personal_permissions::unavailable(&request_id));
+                    let text = crate::subc_format::format_response_with_context(
+                        &bare_name,
+                        &response,
+                        &format_context,
+                    );
+                    let terminal = build_tool_response_frame_with_limit(
+                        frame.header.ver,
+                        route_id,
+                        frame.header.corr,
+                        frame.header.flags,
+                        &ToolCallResult { text, response },
+                        identity.reply_policy(),
+                        tool_response_body_limit,
+                    )?;
+                    return send_reliable_writer_frame(
+                        tx,
+                        metrics,
+                        terminal,
+                        "personal shell refusal",
+                    )
+                    .await;
                 };
                 let remaining = questions
                     .into_iter()
@@ -1565,6 +1626,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     )?,
                     Some(PersonalBashAsk {
                         command: plan.command.clone(),
+                        harness: identity.harness.clone(),
+                        shell: bare_name.clone(),
+                        headless_outside: question.allow_without_screen(&identity.harness),
                         current: reverse_corr,
                         remaining,
                         answered: false,
@@ -1777,7 +1841,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 crate::commands::semantic_search::first_text_index_wait_needed(&ctx)
             }))
         || crate::commands::lsp_navigation::is_lsp_navigation_command(&bare_name);
-    if uses_deferred_response_seam {
+    if uses_deferred_response_seam && (!personal || bare_name == "bash_watch") {
         let Some(deferred_ctx) = executor.actor_context(&identity.root) else {
             let response = Response::error(
                 &request_id,
@@ -2358,7 +2422,12 @@ pub(super) async fn handle_tool_call_with_capabilities(
     if personal
         && matches!(
             personal_permissions::tool(&plain_run.bare_name),
-            Some(personal_permissions::Tool::Read | personal_permissions::Tool::Edit)
+            Some(
+                personal_permissions::Tool::Read
+                    | personal_permissions::Tool::Edit
+                    | personal_permissions::Tool::Arguments
+                    | personal_permissions::Tool::Observe
+            )
         )
     {
         personal_permissions::file::dispatch(

@@ -347,20 +347,28 @@ pub mod temp;
 
 /// The ask route of a call and whether it runs for a head, taken along to a
 /// thread that finishes the call.
-pub struct CapturedAskRoute(AskRoute, linked_worktree::CapturedHeadScope);
+pub struct CapturedAskRoute(
+    AskRoute,
+    linked_worktree::CapturedHeadScope,
+    PersonalOutside,
+);
 pub struct InstalledAskRoute {
     _guard: AskRouteGuard,
     _head: linked_worktree::HeadScopeGuard,
 }
 
 pub fn capture_ask_route() -> CapturedAskRoute {
-    CapturedAskRoute(current_ask_route(), linked_worktree::capture_head_scope())
+    CapturedAskRoute(
+        current_ask_route(),
+        linked_worktree::capture_head_scope(),
+        PERSONAL_OUTSIDE.get(),
+    )
 }
 
 impl CapturedAskRoute {
     pub fn install(self) -> InstalledAskRoute {
         InstalledAskRoute {
-            _guard: ask_route_guard(Some(self.0)),
+            _guard: install_ask_route(Some(self.0), self.2),
             _head: self.1.install(),
         }
     }
@@ -438,12 +446,33 @@ pub fn closes_path(response: &crate::protocol::Response) -> bool {
         )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PersonalOutside {
+    None,
+    OpenCode,
+    Pi,
+}
+
+/// Route-specific outside behavior captured before sending a policy build to
+/// another thread. This does not carry grants or change the calling scope.
+#[derive(Clone, Copy)]
+pub struct OutsideRoutePolicy(PersonalOutside);
+
+pub fn capture_outside_route_policy() -> OutsideRoutePolicy {
+    OutsideRoutePolicy(PERSONAL_OUTSIDE.get())
+}
+
 thread_local! {
     static ASK_ROUTE: std::cell::RefCell<Option<AskRoute>> = const { std::cell::RefCell::new(None) };
     static ASK_ROUTE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PERSONAL_OUTSIDE: std::cell::Cell<PersonalOutside> = const { std::cell::Cell::new(PersonalOutside::None) };
 }
 
-pub struct AskRouteGuard(Option<AskRoute>, std::marker::PhantomData<*const ()>);
+pub struct AskRouteGuard(
+    Option<AskRoute>,
+    PersonalOutside,
+    std::marker::PhantomData<*const ()>,
+);
 
 impl Drop for AskRouteGuard {
     fn drop(&mut self) {
@@ -451,13 +480,35 @@ impl Drop for AskRouteGuard {
         ASK_ROUTE.with(|slot| {
             slot.replace(self.0.take());
         });
+        PERSONAL_OUTSIDE.set(self.1);
     }
 }
 
 pub fn ask_route_guard(route: Option<AskRoute>) -> AskRouteGuard {
+    install_ask_route(route, PersonalOutside::None)
+}
+
+/// A personal OpenCode call must consult the host's rules even where the AFT
+/// setting allows outside access. Use the same path gate and one-call grants
+/// as for an explicit outside ask; a configured or hard denial still wins.
+pub fn personal_opencode_ask_route(once: Vec<AccessGrant>) -> AskRouteGuard {
+    install_ask_route(
+        Some(AskRoute::Elicitation { once }),
+        PersonalOutside::OpenCode,
+    )
+}
+
+/// A personal Pi call can use the user's configured outside allowance without
+/// gaining access to saved permissions that belong to an Alfonso scope.
+pub fn personal_pi_ask_route(once: Vec<AccessGrant>) -> AskRouteGuard {
+    install_ask_route(Some(AskRoute::Elicitation { once }), PersonalOutside::Pi)
+}
+
+fn install_ask_route(route: Option<AskRoute>, personal_outside: PersonalOutside) -> AskRouteGuard {
     ASK_ROUTE_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
     AskRouteGuard(
         ASK_ROUTE.with(|slot| slot.replace(route)),
+        PERSONAL_OUTSIDE.replace(personal_outside),
         std::marker::PhantomData,
     )
 }
@@ -572,7 +623,12 @@ pub enum OutsideRoots {
 impl OutsideRoots {
     /// Map the user setting to the policy used by path checks.
     pub fn from_config(config: &Config) -> Self {
+        Self::for_route(config, capture_outside_route_policy())
+    }
+
+    fn for_route(config: &Config, route: OutsideRoutePolicy) -> Self {
         match config.file_access.outside_project {
+            OutsideProject::Allow if route.0 == PersonalOutside::OpenCode => Self::Ask,
             OutsideProject::Allow => Self::Allow,
             OutsideProject::Ask => Self::Ask,
             OutsideProject::Refuse => Self::Deny,
@@ -757,6 +813,7 @@ pub(crate) use crate::error::aft_storage_denial_message;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessPolicy {
+    personal_pi_outside: bool,
     pub roots: Vec<PathBuf>,
     pub mode: ApprovalMode,
     /// The rule for paths outside every root. `Allow` only ever comes from the
@@ -866,6 +923,18 @@ impl AccessPolicy {
     }
     /// Snapshot the route configuration before applying any request-specific restrictions.
     pub fn from_config(config: &Config, storage: &Path, roots: Vec<PathBuf>, home: &Path) -> Self {
+        Self::from_config_for_route(config, storage, roots, home, capture_outside_route_policy())
+    }
+
+    /// Build a policy using the requesting thread's outside rule, not the
+    /// background worker's default.
+    pub fn from_config_for_route(
+        config: &Config,
+        storage: &Path,
+        roots: Vec<PathBuf>,
+        home: &Path,
+        route: OutsideRoutePolicy,
+    ) -> Self {
         let mut floor_rules = Vec::new();
         let roots = roots
             .into_iter()
@@ -1004,6 +1073,7 @@ impl AccessPolicy {
                 .map(|path| resolved.resolve(&path)),
         );
         Self {
+            personal_pi_outside: route.0 == PersonalOutside::Pi,
             standalone_temp_roots: Vec::new(),
             standalone_temp_guard_roots: Vec::new(),
             standalone_managed_temp_roots: Vec::new(),
@@ -1023,7 +1093,7 @@ impl AccessPolicy {
                 session_task_read_dir: None,
             },
             roots,
-            outside: OutsideRoots::from_config(config).decision(config.project_root.is_some()),
+            outside: OutsideRoots::for_route(config, route).decision(config.project_root.is_some()),
             absolute_floor,
             logins,
             floor_rules,
@@ -1366,7 +1436,9 @@ impl AccessPolicy {
             // stand in for a capability to delegate. Callers denied saved
             // grants or unable to ask also keep their existing Ask behavior.
             let outside = if self.outside == AccessDecision::Allow
-                && (delegated || scope_denial.is_some() || route_requires_ask_refusal())
+                && (delegated
+                    || (scope_denial.is_some() && !self.personal_pi_outside)
+                    || route_requires_ask_refusal())
             {
                 AccessDecision::Ask
             } else {
@@ -2232,6 +2304,114 @@ impl crate::read_policy::StoragePathPolicy for StoragePaths {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn personal_opencode_consults_rules_only_in_the_allow_setting() {
+        use super::*;
+
+        let route = std::sync::Arc::new(());
+        let other_routes = [
+            AskRoute::Missing,
+            AskRoute::Lowered,
+            AskRoute::Deny,
+            AskRoute::Unavailable,
+            AskRoute::Fork {
+                tool: "read".into(),
+            },
+            AskRoute::Plugin {
+                scope: plugin::Scope::new(&route, "plugin"),
+                once: Vec::new(),
+            },
+            AskRoute::Consent {
+                once: Vec::new(),
+                launch: None,
+            },
+            AskRoute::Elicitation { once: Vec::new() },
+        ];
+        let mut config = Config::default();
+        for (setting, normal, personal) in [
+            (
+                OutsideProject::Allow,
+                OutsideRoots::Allow,
+                OutsideRoots::Ask,
+            ),
+            (OutsideProject::Ask, OutsideRoots::Ask, OutsideRoots::Ask),
+            (
+                OutsideProject::Refuse,
+                OutsideRoots::Deny,
+                OutsideRoots::Deny,
+            ),
+        ] {
+            config.file_access.outside_project = setting;
+            {
+                let _route = personal_opencode_ask_route(Vec::new());
+                assert_eq!(OutsideRoots::for_request(&config, false), personal);
+                assert_eq!(OutsideRoots::for_request(&config, true), OutsideRoots::Deny);
+                for route in &other_routes {
+                    let _nested = ask_route_guard(Some(route.clone()));
+                    assert_eq!(
+                        OutsideRoots::for_request(&config, false),
+                        normal,
+                        "{route:?}"
+                    );
+                }
+                assert_eq!(OutsideRoots::for_request(&config, false), personal);
+            }
+            assert_eq!(OutsideRoots::for_request(&config, false), normal);
+        }
+    }
+
+    #[test]
+    fn personal_pi_keeps_its_configured_allow_without_saved_grants() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = policy_path(dir.path());
+        let root = base.join("project");
+        let outside = base.join("outside.txt");
+        let mut config = Config {
+            project_root: Some(root.clone()),
+            ..Config::default()
+        };
+        let blocked = base.join("closed.txt");
+        config.sandbox.read_deny = vec![blocked.clone()];
+        let _denial = scope_grants_guard(Some(ScopeGrantsDenial::UnknownScopeKind));
+        let _route = personal_pi_ask_route(Vec::new());
+        for (setting, expected) in [
+            (OutsideProject::Allow, AccessDecision::Allow),
+            (OutsideProject::Ask, AccessDecision::Ask),
+            (
+                OutsideProject::Refuse,
+                AccessDecision::Deny(AccessDenial::ScopeGrants(
+                    ScopeGrantsDenial::UnknownScopeKind,
+                )),
+            ),
+        ] {
+            config.file_access.outside_project = setting;
+            let policy = AccessPolicy::from_config(
+                &config,
+                &base.join("store"),
+                vec![root.clone()],
+                &base.join("home"),
+            );
+            assert_eq!(
+                policy.decide_resolved(AccessOperation::Read, &outside, false),
+                expected
+            );
+            assert_eq!(
+                policy.decide_resolved(AccessOperation::Read, &blocked, false),
+                AccessDecision::Deny(AccessDenial::Floor)
+            );
+        }
+        let _managed = ask_route_guard(Some(AskRoute::Elicitation { once: Vec::new() }));
+        config.file_access.outside_project = OutsideProject::Allow;
+        let policy =
+            AccessPolicy::from_config(&config, &base.join("store"), vec![root], &base.join("home"));
+        assert_eq!(
+            policy.decide_resolved(AccessOperation::Read, &outside, false),
+            AccessDecision::Ask
+        );
+    }
+
     #[test]
     fn outside_project_allow_does_not_create_delegable_capabilities() {
         use super::*;

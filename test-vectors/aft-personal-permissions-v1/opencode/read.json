@@ -1,0 +1,24 @@
+{
+  "name": "read",
+  "tool": "read",
+  "args": {
+    "path": "hello.ts"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "read",
+      "patterns": [
+        "hello.ts"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {}
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "name": "safety-list",
+  "tool": "aft_safety",
+  "args": {
+    "op": "list"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}

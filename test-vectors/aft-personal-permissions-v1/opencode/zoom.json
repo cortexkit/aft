@@ -1,0 +1,29 @@
+{
+  "name": "zoom",
+  "tool": "aft_zoom",
+  "args": {
+    "batch": [
+      {
+        "target": "hello.ts",
+        "symbols": "greeting"
+      }
+    ]
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "read",
+      "patterns": [
+        "hello.ts"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {}
+    }
+  ]
+}

@@ -47,6 +47,9 @@ pub(crate) fn handle_comment_write(
         Ok(resource) => resource,
         Err(response) => return response,
     };
+    if let Err(response) = super::edit_approval::comment(&req.id, resource_spelling, body) {
+        return response;
+    }
     if crate::edit::wants_preview(&req.params) {
         return Response::success(
             &req.id,
@@ -247,6 +250,12 @@ impl CommentEditTarget {
             comment_id,
             working_directory,
         } = self;
+        if super::edit_approval::active() {
+            let identity = format!("{repository}/{comment_id}:{resource_spelling}");
+            if let Err(response) = super::edit_approval::comment(&req.id, &identity, &body) {
+                return response;
+            }
+        }
         if crate::edit::wants_preview(&req.params) {
             return Response::success(
                 &req.id,

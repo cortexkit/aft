@@ -233,6 +233,28 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             }
             crate::edit::mutation::lock_files(&paths)
         });
+        if super::edit_approval::active() {
+            let versions = paths
+                .clone()
+                .map(|path| {
+                    let version = baselines.get(path).map_or_else(
+                        || crate::edit::mutation::Version::read(path),
+                        |baseline| {
+                            crate::edit::mutation::Version::existing(
+                                path,
+                                std::sync::Arc::from(baseline.bytes.as_slice()),
+                            )
+                        },
+                    );
+                    (path, version)
+                })
+                .collect::<Vec<_>>();
+            super::edit_approval::versions(
+                &req.id,
+                versions.iter().map(|(path, version)| (*path, version)),
+            )
+            .map_err(EditFailure::Access)?;
+        }
         let mut backups = ctx.backup().lock();
         let mut execute = ExecuteContext {
             session: req.session(),

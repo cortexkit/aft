@@ -1,0 +1,14 @@
+{
+  "name": "move",
+  "tool": "aft_move",
+  "args": {
+    "path": "hello.ts",
+    "destination": "renamed.ts"
+  },
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": []
+}
