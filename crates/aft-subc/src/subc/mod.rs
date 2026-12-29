@@ -318,6 +318,7 @@ mod management_dispatch;
 #[cfg(test)]
 mod management_dispatch_tests;
 mod personal_permissions;
+mod personal_read_rules;
 #[cfg(test)]
 mod pong_priority_tests;
 mod push_subscriptions;

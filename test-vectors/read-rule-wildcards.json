@@ -1,0 +1,22 @@
+[
+  {"pattern":"secrets/*","path":"secrets/deep/token.txt","platform":"linux","matches":true},
+  {"pattern":"secrets/*","path":"secrets","platform":"linux","matches":false},
+  {"pattern":"secrets *","path":"secrets","platform":"linux","matches":true},
+  {"pattern":"secrets *","path":"secrets more deeper","platform":"linux","matches":true},
+  {"pattern":"secrets *","path":"secretsmore","platform":"linux","matches":false},
+  {"pattern":"src/?.rs","path":"src/é.rs","platform":"linux","matches":true},
+  {"pattern":"?.txt","path":"😀.txt","platform":"linux","matches":false},
+  {"pattern":"??.txt","path":"😀.txt","platform":"linux","matches":true},
+  {"pattern":"x?z","path":"x/z","platform":"linux","matches":true},
+  {"pattern":"x?z","path":"x\nz","platform":"linux","matches":true},
+  {"pattern":"x","path":"x\n","platform":"linux","matches":false},
+  {"pattern":"src/[a].(x)+$^|{y}","path":"src/[a].(x)+$^|{y}","platform":"linux","matches":true},
+  {"pattern":"src/[ab].txt","path":"src/a.txt","platform":"linux","matches":false},
+  {"pattern":"C:\\DATA\\*.TXT","path":"c:\\data\\deep\\other.txt","platform":"win32","matches":true},
+  {"pattern":"c:\\data\\*.txt","path":"C:/Data/other.txt","platform":"linux","matches":false},
+  {"pattern":"src\\*.rs","path":"src/a.rs","platform":"linux","matches":true},
+  {"pattern":"SRC/*.RS","path":"src/open.rs","platform":"darwin","matches":false},
+  {"pattern":"K","path":"K","platform":"win32","matches":false},
+  {"pattern":"µ","path":"Μ","platform":"win32","matches":true},
+  {"pattern":"*.env","path":"private/.env.example","platform":"linux","matches":false}
+]

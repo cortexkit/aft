@@ -392,7 +392,9 @@ pub(super) fn predicate() -> impl Fn(&Path) -> bool {
             }
         };
         in_scope
-            && !denied.as_ref().is_some_and(|denied| denied.holds(path))
+            && !denied
+                .as_ref()
+                .is_some_and(|denied| denied.leaves_out(path))
             && !fence.refuses(path)
     }
 }
@@ -400,15 +402,21 @@ pub(super) fn predicate() -> impl Fn(&Path) -> bool {
 /// Which files of the checkout at `root`, named relative to it, the call may
 /// read; `None` when it may read them all.
 pub(super) fn member_admission(root: &Path) -> Option<impl Fn(&str) -> bool> {
-    let denied = read_deny::current()
+    let policy = read_deny::current();
+    let denied = policy
+        .as_ref()
         .map(|deny| deny.below(root))
         .filter(|denied| !denied.is_empty());
+    let rules = policy.filter(|deny| deny.rule_filter().is_some());
     let fence = confinement::active().then(confinement::ReadCheck::current);
     let root = root.to_path_buf();
-    (denied.is_some() || fence.is_some()).then_some(move |path: &str| {
+    (denied.is_some() || fence.is_some() || rules.is_some()).then_some(move |path: &str| {
         denied
             .as_ref()
             .is_none_or(|denied| denied.entry_of_member(path.as_bytes()).is_none())
+            && !rules
+                .as_ref()
+                .is_some_and(|deny| deny.leaves_out_rule_member(&root, path.as_bytes()))
             && fence
                 .as_ref()
                 .is_none_or(|fence| !fence.refuses(&root.join(path)))
@@ -467,6 +475,9 @@ pub(super) fn memo_generation(generation: GenerationToken) -> GenerationToken {
             for path in denied.configured() {
                 hasher.update(path.as_os_str().as_encoded_bytes());
                 hasher.update(b"\0");
+            }
+            if let Some(rules) = denied.rule_filter() {
+                hasher.update(rules.fingerprint().as_bytes());
             }
             GenerationToken::new_with_str(&format!(
                 "{}|denied:{}",

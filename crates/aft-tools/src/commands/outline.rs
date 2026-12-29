@@ -1690,12 +1690,16 @@ impl OutlineIgnoreStack {
         ignored
     }
 
-    /// The confined read policy check for a walked entry; any other walk
-    /// leaves out only what `sandbox.read_deny` names.
+    /// File rules do not prune directories, because a rule can allow a file
+    /// inside a directory it would otherwise close.
     fn admits(&self, path: &Path) -> bool {
+        self.admits_kind(path, false)
+    }
+
+    fn admits_kind(&self, path: &Path, is_dir: bool) -> bool {
         match &self.confined {
-            Some(confined) => confined.admits(path),
-            None => !crate::context::confinement::read_deny::leaves_out(path),
+            Some(confined) => confined.admits_kind(path, is_dir),
+            None => !crate::context::confinement::read_deny::leaves_out_walk_entry(path, is_dir),
         }
     }
 }
@@ -3904,12 +3908,14 @@ where
                 return false;
             }
             if confined.is_none()
-                && crate::context::confinement::read_deny::leaves_out(entry.path())
+                && crate::context::confinement::read_deny::leaves_out_walk_entry(entry.path(), true)
             {
                 return false;
             }
             if let Some(confined) = &confined {
-                if confined.is_ignored(entry.path(), true) || !confined.admits(entry.path()) {
+                if confined.is_ignored(entry.path(), true)
+                    || !confined.admits_kind(entry.path(), true)
+                {
                     return false;
                 }
             }
@@ -4074,7 +4080,9 @@ fn collect_outline_files_breadth_first_with_device_lookup(
             if outline_walk_denied_data(&entry.path()) {
                 continue;
             }
-            if crate::context::confinement::read_deny::holds(&entry.path()) {
+            if crate::context::confinement::read_deny::current()
+                .is_some_and(|deny| deny.holds_walk_entry(&entry.path(), file_type.is_dir()))
+            {
                 // Counted for the reply only when the walk would otherwise
                 // list it, and never among the entries examined.
                 let path = entry.path();
@@ -4082,7 +4090,7 @@ fn collect_outline_files_breadth_first_with_device_lookup(
                 if !(is_dir && should_skip_directory(&path)
                     || ignore_stack.is_ignored(&path, is_dir))
                 {
-                    ignore_stack.admits(&path);
+                    ignore_stack.admits_kind(&path, is_dir);
                 }
                 entries_examined -= 1;
                 continue;
@@ -4120,7 +4128,7 @@ fn collect_outline_files_breadth_first_with_device_lookup(
                 *ignored_entries += 1;
                 continue;
             }
-            if !ignore_stack.admits(&path) {
+            if !ignore_stack.admits_kind(&path, true) {
                 continue;
             }
             match boundary.should_descend(&path) {

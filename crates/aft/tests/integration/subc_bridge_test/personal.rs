@@ -7,6 +7,9 @@ const CH: u16 = 21;
 #[path = "personal/vectors.rs"]
 mod vectors;
 
+#[path = "personal/read_rules.rs"]
+mod read_rules;
+
 async fn bind(stream: &mut tokio::net::TcpStream, root: &std::path::Path) {
     bind_at(stream, root, CH, 410).await;
 }

@@ -480,6 +480,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
                 crate::page_collect::CAPABILITY.to_string(),
                 super::permissions::CAPABILITY.to_string(),
+                super::personal_read_rules::CAPABILITY.to_string(),
                 super::shell_scan::CAPABILITY.to_string(),
                 super::shells::CAPABILITY.to_string(),
                 // Ask the daemon to name, at route bind, the person's own app that opened
@@ -1036,6 +1037,7 @@ mod tests {
                 "scope-workdir/v1".to_string(),
                 "page-collect/v1".to_string(),
                 "permissions/v1".to_string(),
+                "read-rules/v1".to_string(),
                 "shell-scan/v1".to_string(),
                 "shells/v1".to_string(),
                 "operator-app/v1".to_string(),
@@ -1066,6 +1068,7 @@ mod tests {
                 "scope-workdir/v1",
                 "page-collect/v1",
                 "permissions/v1",
+                "read-rules/v1",
                 "shell-scan/v1",
                 "shells/v1",
                 "operator-app/v1",

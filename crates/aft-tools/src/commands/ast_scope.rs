@@ -365,7 +365,7 @@ fn walk_root(
 
     let skipped = Arc::clone(skipped);
     let read_deny = crate::context::confinement::read_deny::current()
-        .filter(|deny| !deny.below(&root.path).is_empty());
+        .filter(|deny| deny.applies_below(&root.path));
     let mut builder = WalkBuilder::new(&root.path);
     // Prevent a disappearing child mount from making ReadDir::drop abort on ENXIO.
     builder.same_file_system(true).hidden(true);
@@ -382,10 +382,12 @@ fn walk_root(
         if entry.depth() == 0 {
             return true;
         }
-        if read_deny
-            .as_ref()
-            .is_some_and(|deny| deny.leaves_out(entry.path()))
-        {
+        if read_deny.as_ref().is_some_and(|deny| {
+            deny.leaves_out_walk_entry(
+                entry.path(),
+                entry.file_type().is_some_and(|kind| kind.is_dir()),
+            )
+        }) {
             return false;
         }
 

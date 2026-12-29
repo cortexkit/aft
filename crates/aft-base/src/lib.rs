@@ -179,6 +179,7 @@ pub mod provider_vault;
 pub mod pty_render;
 pub mod read_deny;
 pub mod read_policy;
+pub mod read_rules;
 #[doc(hidden)]
 pub mod remote_shell_marker;
 pub mod runner_status_state;

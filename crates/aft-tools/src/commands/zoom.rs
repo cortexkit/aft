@@ -978,6 +978,15 @@ fn finalize_zoom_read_data(
         }
     }
     let manifest_files = manifest_paths.map_set(files.iter());
+    if let Some(deny) = aft_base::read_deny::current().filter(|deny| deny.rule_filter().is_some()) {
+        if manifest_files.iter().any(|file| deny.leaves_out(file)) {
+            return Err(Response::error(
+                &req.id,
+                "access_declined",
+                "Permission denied.",
+            ));
+        }
+    }
     let excluded_manifest_files = manifest_paths.map_set(excluded.iter());
     if let Some(denied) = manifest_files
         .iter()
@@ -1868,7 +1877,7 @@ fn zoom_one_symbol_inner(
     };
 
     // LSP-enhanced disambiguation (S03)
-    let matches = if let Some(hints) = lsp_hints::parse_lsp_hints(req) {
+    let mut matches = if let Some(hints) = lsp_hints::parse_lsp_hints(req) {
         lsp_hints::apply_lsp_disambiguation(
             matches,
             &hints,
@@ -1877,6 +1886,13 @@ fn zoom_one_symbol_inner(
     } else {
         matches
     };
+
+    if let Some(deny) = aft_base::read_deny::current().filter(|deny| deny.rule_filter().is_some()) {
+        matches.retain(|candidate| {
+            Path::new(&candidate.file) == path
+                || !deny.leaves_out_target(Path::new(&candidate.file))
+        });
+    }
 
     content_files.extend(
         matches

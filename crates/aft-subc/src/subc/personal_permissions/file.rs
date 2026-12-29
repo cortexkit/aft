@@ -196,6 +196,17 @@ fn prepare(
                     Err(error) => return error.response,
                 };
                 let (mut request, _, _) = prepared.into_parts();
+                let rule_filter = run
+                    .read_rules
+                    .as_ref()
+                    .and_then(personal_read_rules::CallRules::filter);
+                if let Some(refusal) = run
+                    .read_rules
+                    .as_ref()
+                    .and_then(|rules| rules.check_named(&request))
+                {
+                    return refusal;
+                }
                 let safety_preview = match request.command.as_str() {
                     "undo" => Some("undo_preview"),
                     "restore_checkpoint" => Some("checkpoint_paths"),
@@ -251,6 +262,9 @@ fn prepare(
                                 || !request.params["ref"].is_null()
                                 || aft_base::network_share::outside_allowance(path)
                                 || !path.is_dir()
+                                || rule_filter.is_some_and(|rules| {
+                                    personal_read_rules::closes_named(rules, path)
+                                })
                             {
                                 questions.push(file_question(
                                     &run.identity.project_root,
@@ -634,6 +648,11 @@ async fn run_file(
     let checks_sources = matches!(run.identity.harness.as_str(), "opencode" | "opencode2")
         && matches!(run.bare_name.as_str(), "outline" | "zoom");
     let mut read_patterns = std::collections::HashSet::new();
+    let has_filter = run
+        .read_rules
+        .as_ref()
+        .is_some_and(|rules| rules.filter().is_some());
+    let mut resolved_asks = std::collections::HashSet::new();
     let mut excluded = Vec::new();
     if preview.questions.is_empty() && !arguments_asked && !call.live() {
         return unavailable(&run.request_id);
@@ -652,7 +671,7 @@ async fn run_file(
         let result = call
             .answer(question, index == last && !checks_sources)
             .await;
-        if checks_sources && is_read && result == Answer::DeniedByRule && last > 0 {
+        if !has_filter && checks_sources && is_read && result == Answer::DeniedByRule && last > 0 {
             let path = run.identity.project_root.join(&subject);
             excluded.push(path.to_string_lossy().into_owned());
             call.extend_deadline(started.elapsed());
@@ -673,10 +692,19 @@ async fn run_file(
                     return Response::error(&run.request_id, "permission_denied", message);
                 }
             }
-            return declined(&run.request_id, operation, &subject);
+            return if has_filter && is_read {
+                personal_read_rules::declined(&run.request_id)
+            } else {
+                declined(&run.request_id, operation, &subject)
+            };
         }
         if checks_sources && is_read {
-            read_patterns.insert(subject);
+            read_patterns.insert(subject.clone());
+        }
+        if is_read {
+            if let Some(personal_read_rules::CallRules::Known(rules)) = &mut run.read_rules {
+                rules.allow(run.identity.project_root.join(subject));
+            }
         }
         call.extend_deadline(started.elapsed());
     }
@@ -713,7 +741,35 @@ async fn run_file(
         let response =
             await_executor_response(call.resubmit(run, lane, job), run.request_id.clone()).await;
         if consent::requested_ask(&response).is_none() {
-            if checks_sources && response.success {
+            if checks_sources && has_filter && response.success {
+                if let Some(personal_read_rules::CallRules::Known(rules)) = &mut run.read_rules {
+                    let mut approved = false;
+                    for path in rules.ask_paths() {
+                        if !resolved_asks.insert(path.clone()) {
+                            continue;
+                        }
+                        call.pending_again();
+                        let started = Instant::now();
+                        let question = file_question(&run.identity.project_root, &path, None);
+                        match call.answer(question, false).await {
+                            Answer::Allowed => {
+                                rules.allow(path);
+                                approved = true;
+                            }
+                            Answer::DeniedByRule => {}
+                            Answer::Refused => {
+                                return personal_read_rules::declined(&run.request_id)
+                            }
+                        }
+                        call.extend_deadline(started.elapsed());
+                    }
+                    if approved {
+                        phase = PhaseTrace::new(Instant::now());
+                        continue;
+                    }
+                }
+            }
+            if checks_sources && !has_filter && response.success {
                 read_round += 1;
                 let before = excluded.len();
                 if let Err(error) =

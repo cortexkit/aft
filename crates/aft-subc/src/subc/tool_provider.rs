@@ -11831,6 +11831,7 @@ pub(in crate::subc) mod route_tests {
                 worker_mode
             };
             let run = PlainToolRun {
+                read_rules: None,
                 progress: None,
                 speech_seed: None,
                 bare_name: "write".into(),
@@ -11956,6 +11957,7 @@ pub(in crate::subc) mod route_tests {
         };
         let call = |content: &str, profile_reads: usize| -> Value {
             let run = PlainToolRun {
+                read_rules: None,
                 progress: None,
                 speech_seed: None,
                 bare_name: "write".into(),
