@@ -456,7 +456,10 @@ fn preflight(
     {
         return Some(Response::error(request_id, refusal.code, refusal.message));
     }
-    (!sandbox_active()).then(|| unavailable(request_id))
+    (!sandbox_active()).then(|| {
+        tracing::info!("a command asked to leave the sandbox, but no sandbox level is in force");
+        unavailable(request_id)
+    })
 }
 
 pub fn dispatch_with_setting(
@@ -499,9 +502,9 @@ pub fn dispatch_with_setting(
     if first.data[aft_engine::sandbox_spawn::sandbox_escape::CARD_COVERS_OUTSIDE] == true {
         return first;
     }
-    if let Some(refusal) = preflight(&identity, &request.id, &request.params, || {
-        settings.sandbox.head_enabled()
-    }) {
+    // The plan above exists only for a command that a sandbox would hold, so
+    // the level needs no second look.
+    if let Some(refusal) = preflight(&identity, &request.id, &request.params, || true) {
         return refusal;
     }
     let Ok(plan) = serde_json::from_value::<EscapePlan>(first.data["sandbox_escape"].clone())

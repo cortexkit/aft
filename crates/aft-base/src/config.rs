@@ -784,6 +784,8 @@ pub struct SandboxProfileExplicit {
 }
 
 impl SandboxConfig {
+    /// Whether the settings name an active level for main agents. The level in
+    /// force can also come from a default: `sandbox_spawn::effective_profile_mode`.
     pub fn head_enabled(&self) -> bool {
         self.profile.head != SandboxMode::Off
     }
