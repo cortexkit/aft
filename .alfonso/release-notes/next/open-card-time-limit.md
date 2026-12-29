@@ -1,1 +1,0 @@
-- When a command reaches its time limit while a sign-in card is still open, the agent now reads exactly that. Before, it could read only the program's own error, such as "Permission denied".

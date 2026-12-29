@@ -1,1 +1,0 @@
-- `outline` and `zoom` on a web address fetch the page again after five minutes. Before, they could show a copy up to a day old.

@@ -1,1 +1,0 @@
-- Pages that a Fonso shows you may be up to 64 MB. Before, the limit was 8 MB.

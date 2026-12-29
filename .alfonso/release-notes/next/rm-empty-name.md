@@ -1,1 +1,0 @@
-- An agent's `rm -rf $DIR/*` can no longer delete your programs or your home folder when the name turns out empty: AFT stops such a command.

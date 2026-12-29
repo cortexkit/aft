@@ -1,1 +1,0 @@
-- With sign-in cards on, ssh no longer warns that a key file isn't accessible when AFT signs with exactly that key.

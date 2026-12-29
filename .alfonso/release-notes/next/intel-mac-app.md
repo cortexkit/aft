@@ -1,1 +1,0 @@
-- Intel Macs: AFT comes as the app "Agent Foundational Toolkit", as on Apple silicon, so macOS shows its name and icon when it asks for a permission.

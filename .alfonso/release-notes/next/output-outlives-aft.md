@@ -1,1 +1,0 @@
-- Linux and macOS: a running command goes on when AFT is updated or restarted, also with sign-in cards switched on. Before, it ended at its next line of output.
