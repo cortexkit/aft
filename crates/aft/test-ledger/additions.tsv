@@ -1,6 +1,6 @@
 # package	target	test	linux	macos	windows
-aft-subc	lib:aft_subc	subc::remote_policy_tests::presetless_worker_call_uses_saved_remote_policy	1	1	1
-aft-subc	lib:aft_subc	subc::remote_policy_tests::presetless_worker_restores_saved_folder_approval	1	1	1
+aft-subc	lib:aft_subc	subc::remote_policy::tests::presetless_worker_call_uses_saved_remote_policy	1	1	1
+aft-subc	lib:aft_subc	subc::remote_policy::tests::presetless_worker_restores_saved_folder_approval	1	1	1
 aft-subc	lib:aft_subc	subc::tool_provider::route_tests::presetless_catalog::presetless_catalog_tools_admit_calls_with_the_listed_pins	1	1	1
 aft-subc	lib:aft_subc	subc::tool_provider::route_tests::presetless_catalog::presetless_claude_code_mcp_and_managed_claude_code_get_different_tools	1	1	1
 aft-subc	lib:aft_subc	allocator_tests::lib_test_counts_known_allocation	1	1	1
