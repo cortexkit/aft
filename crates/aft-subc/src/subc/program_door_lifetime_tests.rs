@@ -6,6 +6,8 @@ use aft_engine::sandbox_spawn::SpawnPlan;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
+const ELICITATION_ID: &str = "el_pending_door";
+
 #[derive(Default)]
 struct Transport {
     requested: Notify,
@@ -31,16 +33,16 @@ impl ConsentTransport for Transport {
                         return Err(ConsentError::Unavailable("first receipt lost".into()));
                     }
                     receipt.notified().await;
-                    Ok(json!({"elicitation_id":"pending-door"}))
+                    Ok(json!({"elicitation_id": ELICITATION_ID}))
                 })
             }
             "consent.await" => {
-                assert_eq!(call.params["elicitation_id"], "pending-door");
+                assert_eq!(call.params["elicitation_id"], ELICITATION_ID);
                 self.read.notify_one();
                 Box::pin(std::future::pending())
             }
             "consent.withdraw" => {
-                assert_eq!(call.params["elicitation_id"], "pending-door");
+                assert_eq!(call.params["elicitation_id"], ELICITATION_ID);
                 self.withdrawals.fetch_add(1, Ordering::SeqCst);
                 self.withdrawn.notify_one();
                 Box::pin(async { Ok(json!({"state":"withdrawn"})) })
@@ -126,7 +128,7 @@ async fn program_door_card_cancellation_withdraws_even_before_the_receipt() {
                 transport.read.notified().await;
                 let rows = cards::pending(&db.lock().unwrap()).unwrap();
                 assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].elicitation_id, "pending-door");
+                assert_eq!(rows[0].elicitation_id, ELICITATION_ID);
                 assert!(registry.program_door_wait(&id, "door-lifetime").is_some());
             }
             waiting.abort();

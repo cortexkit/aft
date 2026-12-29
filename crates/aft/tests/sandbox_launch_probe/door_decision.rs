@@ -177,6 +177,9 @@ fn queued_decision(
 ) {
     let (questions, pending) = std::sync::mpsc::channel::<Question>();
     let (received, arrivals) = std::sync::mpsc::channel();
+    let revoke_gate = Arc::new(aft_engine::late_result_bus::grant_revokes::Gate::default());
+    let reader = revoke_gate.start_for_test();
+    revoke_gate.drain_for_test();
     let ask: queue::Ask = Arc::new(move |card, mut slot| {
         let questions = questions.clone();
         Box::pin(async move {
@@ -203,7 +206,7 @@ fn queued_decision(
             db: Arc::new(DbMutex::new(
                 db::open(&f.storage.join("queue-grants.db")).unwrap(),
             )),
-            revoke_gate: Arc::default(),
+            revoke_gate,
             project_root: f.project.clone(),
             project: ProjectLookup::Resolved {
                 id: None,
@@ -220,6 +223,7 @@ fn queued_decision(
     };
     let decision = queue::decision(f.ctx.bash_background(), inputs, ask);
     let observe: Decision = Arc::new(move |start, connection| {
+        let _keep_reader = &reader;
         let _ = received.send(());
         decision(start, connection)
     });
