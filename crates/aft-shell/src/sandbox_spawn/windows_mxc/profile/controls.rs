@@ -11,6 +11,9 @@ pub(super) fn add(profile: &mut SandboxProfile, access: &AccessPolicy) -> Result
     // saved directory grants, but not caches or the launcher temp directory.
     let roots = profile.writable_roots.clone();
     let write_grants = access.shell_grants(AccessOperation::Write);
+    if let Some(checkout) = access.roots.first() {
+        git::add_settings(profile, checkout);
+    }
     for root in &roots {
         // Scanning a configured folder must not grant writes outside it to a
         // linked repository's shared Git store.
