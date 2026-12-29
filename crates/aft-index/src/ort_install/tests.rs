@@ -145,6 +145,7 @@ fn test_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .use_preconfigured_tls(aft_base::platform_tls::client_config().unwrap())
         .build()
         .unwrap()
 }
