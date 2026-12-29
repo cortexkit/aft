@@ -346,7 +346,7 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
             *no-prompt-disconnect*)
                 "$@"; /bin/sleep 20 ;;
             *late-input*) : > "$2.ready"; exec "$@" ;;
-            *no-prompt-tee*) exec "$@" ;;
+            *no-prompt-tee*|*large-input*) exec "$@" ;;
             *delayed-login*)
                 /bin/bash -c 'IFS= read -r -t 3 extra; [ "$?" -gt 128 ]' || exit 89
                 exec "$@" ;;
