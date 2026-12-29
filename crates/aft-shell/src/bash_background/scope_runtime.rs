@@ -248,17 +248,16 @@ impl BgTaskRegistry {
         child: &mut Child,
         scope: &super::super::task_scope::ScopeLaunch,
         captures: &CaptureMarks,
-        paths: &TaskPaths,
-        reader: Option<&crate::local_secret::scrub::ReaderProcess>,
+        detached: Option<(&TaskPaths, &crate::local_secret::scrub::ReaderProcess)>,
     ) -> Result<bool, String> {
         // Keep the identity gate closed until placement. An open gate can cause a retry to run the payload two times.
         #[cfg(not(target_os = "linux"))]
-        let _ = (paths, reader);
+        let _ = detached;
         match scope
             .await_placement(child.id(), Duration::from_secs(1))
             .and_then(|handle| {
                 #[cfg(target_os = "linux")]
-                if let Some(reader) = reader {
+                if let Some((_, reader)) = detached {
                     scope.attach_output_reader(reader.id())?;
                 }
                 Ok(handle)
@@ -287,7 +286,7 @@ impl BgTaskRegistry {
                     return Err(error);
                 }
                 #[cfg(target_os = "linux")]
-                if reader.is_some() {
+                if let Some((paths, _)) = detached {
                     // A retry can reuse the captures only after the reader
                     // has stopped writing the first launcher's output.
                     super::super::detached_output::discard_launcher_capture(paths)

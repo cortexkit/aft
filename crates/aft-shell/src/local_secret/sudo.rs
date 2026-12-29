@@ -1947,6 +1947,7 @@ os.write(1, b'root custody accepted\n')
         use crate::bash_background::{persistence, BgTaskStatus, HardKill};
         use crate::sandbox_spawn::SpawnPlan;
         use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
 
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("sudo");
@@ -1987,6 +1988,7 @@ os.write(1, b'root custody accepted\n')
                 )
             })
         })
+        .unwrap()
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

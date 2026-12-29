@@ -615,7 +615,12 @@ impl BgTaskRegistry {
         };
         let child_result = spawn_child(scope.as_ref(), &mut reader).and_then(|mut child| {
             if let (Some(launch), Some(marks)) = (scope.as_ref(), &capture_marks) {
-                if self.place_task_scope(&mut child, launch, marks, &paths, reader.as_ref())? {
+                if self.place_task_scope(
+                    &mut child,
+                    launch,
+                    marks,
+                    reader.as_ref().map(|reader| (&paths, reader)),
+                )? {
                     scope = None;
                     memory_monitor = Self::prepare_memory_limit(memory_limit_mib, &task_id)?;
                     return spawn_child(None, &mut reader);

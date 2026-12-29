@@ -227,8 +227,7 @@ impl BgTaskRegistry {
                     &mut child,
                     launch,
                     &capture_marks,
-                    &task.paths,
-                    reader.as_ref(),
+                    reader.as_ref().map(|reader| (&task.paths, reader)),
                 )? {
                     scope = None;
                     state.metadata.task_scope_runtime_ms = None;
