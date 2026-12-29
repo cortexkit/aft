@@ -5162,7 +5162,6 @@ mod tests {
         assert!(result.matches.iter().all(|row| direct.contains(&row.file)));
     }
 
-    #[cfg(unix)]
     #[test]
     fn outside_glob_counts_nonmatching_names_and_still_admits_matching_paths() {
         let temp = tempfile::tempdir().unwrap();
@@ -5185,6 +5184,7 @@ mod tests {
         assert!(!outcome.walk_truncated && outcome.error.is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn shallow_first_fallback_walk_preserves_complete_results_and_order() {
         use std::time::SystemTime;
