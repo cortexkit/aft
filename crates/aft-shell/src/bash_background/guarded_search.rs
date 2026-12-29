@@ -29,6 +29,11 @@ pub(super) fn prepare(
         if profile.mode != crate::config::SandboxMode::Off {
             let mut starts = scan.possible_starts;
             starts.extend(scan.named_paths);
+            starts.extend(
+                crate::bash_permissions::scan::guarded_search::neighboring_paths(
+                    command, cwd, &home,
+                ),
+            );
             starts.extend(project.map(Path::to_path_buf));
             starts.push(cwd.to_path_buf());
             starts.extend(ctx.registered_search_folders(session));

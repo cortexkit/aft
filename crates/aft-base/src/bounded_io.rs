@@ -354,10 +354,11 @@ fn walk_folder_gap(root: &Path, display_root: &Path, folders: &[PathBuf], guarde
         ("folders", "them")
     };
     let reason = if guarded {
-        "AFT skipped macOS-protected"
+        "AFT skipped"
     } else {
         "macOS did not let AFT read"
     };
+    let qualifier = if guarded { "macOS-protected " } else { "" };
     let detail = if guarded {
         ""
     } else {
@@ -365,7 +366,7 @@ fn walk_folder_gap(root: &Path, display_root: &Path, folders: &[PathBuf], guarde
     };
     let pronoun = if guarded { "" } else { pronoun };
     format!(
-        "{reason} {count} {folders} under {}{detail}{pronoun}: {}.",
+        "{reason} {count} {qualifier}{folders} under {}{detail}{pronoun}: {}.",
         display_root.display(),
         names.join(", ")
     )

@@ -1,6 +1,6 @@
 //! Replaces a PATH shim with the actual searching program, without starting AFT.
 
-use aft::bash_permissions::scan::guarded_search::{recursive, PROGRAMS};
+use aft::bash_permissions::scan::guarded_search::{start_operands, PROGRAMS};
 use aft_base::guarded_search::{notice, omitted, Folder};
 use cortexkit_sandbox as native;
 use std::ffi::{OsStr, OsString};
@@ -28,15 +28,25 @@ pub fn run(args: &[OsString]) -> ExitCode {
 fn exec(shim: &Path, home: &Path, program: &str, args: &[OsString]) -> Result<(), (u8, String)> {
     let setup_error = |error| (126, format!("AFT: cannot prepare {program}: {error}\n"));
     let old = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    let path = std::env::join_paths(std::env::split_paths(&old).filter(|entry| entry != shim))
-        .map_err(|error| setup_error(error.to_string()))?;
+    let entries: Vec<_> = std::env::split_paths(&old)
+        .filter(|entry| entry != shim)
+        .collect();
+    let not_found = || (127, format!("{program}: command not found\n"));
+    if entries.is_empty() {
+        return Err(not_found());
+    }
+    let path = std::env::join_paths(entries).map_err(|error| setup_error(error.to_string()))?;
     let cwd = std::env::current_dir().map_err(|error| setup_error(error.to_string()))?;
-    let executable = which::which_in(program, Some(&path), &cwd)
-        .map_err(|_| (127, format!("{program}: command not found\n")))?;
+    let executable = which::which_in(program, Some(&path), &cwd).map_err(|_| not_found())?;
 
-    let folders = if recursive(program, args.iter().map(|arg| arg.as_bytes())) {
+    let words: Vec<_> = args.iter().map(|arg| arg.as_bytes()).collect();
+    let folders = if let Some(operands) = start_operands(program, &words) {
         let mut starts = vec![cwd.clone()];
-        starts.extend(args.iter().filter_map(|arg| existing_folder(&cwd, arg)));
+        starts.extend(
+            operands
+                .into_iter()
+                .filter_map(|arg| existing_folder(&cwd, OsStr::from_bytes(arg))),
+        );
         omitted(home, &starts)
     } else {
         Vec::new()
@@ -63,11 +73,11 @@ fn exec(shim: &Path, home: &Path, program: &str, args: &[OsString]) -> Result<()
     // SAFETY: this early CLI entry owns its descriptors, and only the profile
     // descriptor is handed to the native launcher. Stdin/stdout/stderr stay open.
     unsafe { native::run_launcher(launch, &[], false) }
-        .map_err(|error| setup_error(error.to_string()))
+        .map_err(|error| (78, format!("AFT: cannot confine {program}: {error}\n")))
 }
 
 fn existing_folder(cwd: &Path, argument: &OsStr) -> Option<PathBuf> {
-    if argument.is_empty() || argument.as_bytes().starts_with(b"-") {
+    if argument.is_empty() || argument == "-" {
         return None;
     }
     let path = cwd.join(argument);

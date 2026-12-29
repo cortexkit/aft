@@ -169,18 +169,25 @@ impl GuardedWalkBuilder {
         let worker = std::thread::Builder::new()
             .name("aft-guarded-walk".into())
             .spawn(move || {
-                let mut context = Some(context);
+                // `ignore` also constructs a visitor to report errors when
+                // preparing roots. Install the context when a worker first
+                // receives an entry, not when the visitor is constructed.
+                let context = Arc::new(std::sync::Mutex::new(Some(context)));
                 walker.run(|| {
-                    let mut context = context.take();
+                    let context = Arc::clone(&context);
+                    let mut first_entry = true;
                     let mut scope = None;
                     let send = send.clone();
                     Box::new(move |entry| {
-                        if let Some(context) = context.take() {
-                            match context.enter() {
-                                Ok(entered) => scope = Some(entered),
-                                Err(error) => {
-                                    let _ = send.send(Err(ignore::Error::Io(error)));
-                                    return ignore::WalkState::Quit;
+                        if entry.is_ok() && std::mem::take(&mut first_entry) {
+                            let context = context.lock().unwrap_or_else(|e| e.into_inner()).take();
+                            if let Some(context) = context {
+                                match context.enter() {
+                                    Ok(entered) => scope = Some(entered),
+                                    Err(error) => {
+                                        let _ = send.send(Err(ignore::Error::Io(error)));
+                                        return ignore::WalkState::Quit;
+                                    }
                                 }
                             }
                         }

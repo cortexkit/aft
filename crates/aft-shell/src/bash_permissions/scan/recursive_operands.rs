@@ -135,8 +135,6 @@ pub(super) fn collect(
             let follows = decoded
                 .iter()
                 .any(|word| matches!(word.as_deref(), Some("-L" | "-follow")));
-            let mut words = words.iter().copied();
-            let mut rooted = false;
             let report = |target: PathArgTarget, operation, follows: bool, budget: &mut Budget| {
                 // The program `find` runs opens a link it is given. Only the
                 // files such links lead to count, as far as the walk gets:
@@ -148,25 +146,11 @@ pub(super) fn collect(
                 }
                 report(target, operation, follows, budget)
             };
-            while let Some(word) = words.next() {
-                match decode_literal_word(word).as_deref() {
-                    Some(
-                        "-H" | "-L" | "-P" | "-E" | "-X" | "-s" | "-x" | "-O0" | "-O1" | "-O2"
-                        | "-O3" | "--",
-                    ) if !rooted => continue,
-                    Some("-f") => {
-                        if let Some(path) = words.next() {
-                            report(path_arg_target(path, cwd), operation, follows, budget)?;
-                        }
-                        rooted = true;
-                    }
-                    Some(text) if text.starts_with(['-', '(', '!', ')', ',']) => break,
-                    _ => {
-                        rooted = true;
-                        report(path_arg_target(word, cwd), operation, follows, budget)?;
-                    }
-                }
-            }
+            let rooted = find_start_operands(
+                words.iter().copied(),
+                |word| decode_literal_word(word),
+                |path| report(path_arg_target(path, cwd), operation, follows, budget),
+            )?;
             if !rooted {
                 report(literal_path_target(".", cwd), operation, follows, budget)?;
             }
@@ -261,6 +245,36 @@ pub(super) fn collect(
         _ => {}
     }
     Ok(())
+}
+
+/// A `find` expression begins after its starting points. Reuse this boundary
+/// for runtime argv, where the words have already had their quotes removed.
+pub(super) fn find_start_operands<T, W: AsRef<[u8]>, E>(
+    mut words: impl Iterator<Item = T>,
+    literal: impl Fn(&T) -> Option<W>,
+    mut report: impl FnMut(T) -> Result<(), E>,
+) -> Result<bool, E> {
+    let mut rooted = false;
+    while let Some(word) = words.next() {
+        match literal(&word).as_ref().map(AsRef::as_ref) {
+            Some(
+                b"-H" | b"-L" | b"-P" | b"-E" | b"-X" | b"-s" | b"-x" | b"-O0" | b"-O1" | b"-O2"
+                | b"-O3" | b"--",
+            ) if !rooted => continue,
+            Some(b"-f") => {
+                if let Some(path) = words.next() {
+                    report(path)?;
+                }
+                rooted = true;
+            }
+            Some([b'-' | b'(' | b'!' | b')' | b',', ..]) => break,
+            _ => {
+                rooted = true;
+                report(word)?;
+            }
+        }
+    }
+    Ok(rooted)
 }
 
 /// Record `target` as a tree accessed with `operation`, and with `follows`
