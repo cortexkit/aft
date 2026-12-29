@@ -15,6 +15,8 @@ const SESSION: &str = "native-program-door-shims";
 mod door_decision;
 #[path = "managed_gh.rs"]
 mod managed_gh;
+#[path = "sudo_door.rs"]
+mod sudo_door;
 
 struct Fixture {
     binary: PathBuf,
@@ -82,11 +84,25 @@ impl Fixture {
         &self,
         script: &str,
         decision: Option<Decision>,
-        mut env: std::collections::HashMap<String, String>,
+        env: std::collections::HashMap<String, String>,
     ) -> (String, Duration) {
+        let now = Instant::now();
+        let result = self.spawn_for_session(SESSION, script, decision, env);
+        let elapsed = now.elapsed();
+        assert!(result.success, "{result:?}");
+        (result.data["task_id"].as_str().unwrap().into(), elapsed)
+    }
+
+    fn spawn_for_session(
+        &self,
+        session: &str,
+        script: &str,
+        decision: Option<Decision>,
+        mut env: std::collections::HashMap<String, String>,
+    ) -> aft::protocol::Response {
         let stamp = serde_json::from_value(serde_json::json!({
             "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
-            "ref": SESSION, "scope_epoch": 1, "kind": "head", "owner_authorized": true
+            "ref": session, "scope_epoch": 1, "kind": "head", "owner_authorized": true
         }))
         .unwrap();
         let scope = SecretScope::from_stamp(&stamp);
@@ -98,12 +114,11 @@ impl Fixture {
             EligibilityForm::DirectHead,
         ))));
         let _launcher = install_sandbox_launcher_for_test(&self.project, self.binary.clone());
-        let now = Instant::now();
         env.insert("PATH".into(), self.path.to_string_lossy().into_owned());
-        let result = door::with_decision_for_test(decision, || {
+        door::with_decision_for_test(decision, || {
             bash_background::spawn(
                 "shim-probe",
-                SESSION,
+                session,
                 script,
                 BashShell::Bash,
                 "/bin/bash".into(),
@@ -122,19 +137,20 @@ impl Fixture {
                 None,
                 None,
             )
-        });
-        let elapsed = now.elapsed();
-        assert!(result.success, "{result:?}");
-        (result.data["task_id"].as_str().unwrap().into(), elapsed)
+        })
     }
 
     fn finish(&self, id: &str) -> String {
+        self.finish_for_session(id, SESSION)
+    }
+
+    fn finish_for_session(&self, id: &str, session: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let status = self
                 .ctx
                 .bash_background()
-                .status(id, SESSION, Some(&self.project), Some(&self.storage), 16384)
+                .status(id, session, Some(&self.project), Some(&self.storage), 16384)
                 .unwrap();
             if status.info.status.is_terminal() {
                 assert_eq!(status.exit_code, Some(0), "{}", status.output_preview);

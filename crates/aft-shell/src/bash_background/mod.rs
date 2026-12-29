@@ -1535,6 +1535,8 @@ pub fn spawn_with_secrets(
             decision,
             policies: config.sandbox.programs.clone(),
             result_storage: child_storage_root.clone(),
+            #[cfg(feature = "test-support")]
+            test_image: crate::sandbox_spawn::native_launcher_path(ctx).ok(),
         })
     });
     #[cfg(any(target_os = "linux", target_os = "macos"))]

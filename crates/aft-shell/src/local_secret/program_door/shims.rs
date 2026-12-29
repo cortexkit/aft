@@ -95,8 +95,8 @@ pub(super) fn discover(
                 .is_ok_and(|target| target.ino() == own.ino() && target.dev() == own.dev())
         })
     });
-    if trusted_sudo(session).is_some() {
-        found.insert("sudo".into(), SUDO_PATH.into());
+    if let Some(executable) = trusted_sudo(session) {
+        found.insert("sudo".into(), executable);
     }
     if door.serves("gh") && policies.get("gh") != Some(&Inside) {
         if let Some(real) = environment

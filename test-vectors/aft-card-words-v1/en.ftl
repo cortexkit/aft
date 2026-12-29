@@ -75,6 +75,11 @@ local_secret_sudo_prompt = Runs as the administrator and outside the sandbox, wi
 
 # Title asking for a one-use sudo password on a computer.
 local_secret_sudo_title = Type the password to run a command as the administrator on { $computer }?
+sudo_consent_title = Run a command as the administrator on { $computer }?
+sudo_consent_full_access = The command gets full access to the whole computer.
+sudo_consent_fingerprint = The command gets full access to the whole computer. After your yes, your Mac asks for your fingerprint or password there.
+sudo_consent_run_once = Run once
+sudo_consent_dont_run = Don't run
 
 # Label introducing the Fonso's claim about whether sudo can be undone.
 local_secret_undoable = Can it be undone, according to the Fonso?

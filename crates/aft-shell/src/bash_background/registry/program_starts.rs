@@ -490,7 +490,7 @@ impl BgTaskRegistry {
         shown: &str,
         visibility: Visibility,
         launch: impl FnOnce() -> io::Result<crate::posix_spawn::Child>,
-    ) -> io::Result<(crate::posix_spawn::Child, impl FnOnce(bool))> {
+    ) -> io::Result<(crate::posix_spawn::Child, Box<dyn FnOnce(bool) + Send>)> {
         let owner = result_owner().ok_or(io::ErrorKind::NotFound)?;
         let control = control(&task.paths)?;
         let mut random = [0; 8];
@@ -559,7 +559,10 @@ impl BgTaskRegistry {
             })();
             if let Err(error) = record {
                 let _ = control.remove_file(&name);
-                if child.try_wait().ok().flatten().is_none() {
+                if child.try_wait().ok().flatten().is_some() {
+                    // A very short command may finish before it can be tracked.
+                    return Ok(child);
+                } else {
                     // The unreaped direct child still owns this process ID.
                     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                     std::thread::spawn(move || {
@@ -567,8 +570,6 @@ impl BgTaskRegistry {
                         let _ = child.wait();
                         crate::local_secret::sudo::finish_capture(pid);
                     });
-                } else {
-                    crate::local_secret::sudo::finish_capture(child.id());
                 }
                 let _ = slot.write(&shown, StartOutcome::Executed);
                 return Err(error);
@@ -579,15 +580,18 @@ impl BgTaskRegistry {
         drop(db);
         let registry = self.clone();
         let task = task.clone();
-        Ok((child, move |reaped| {
-            let outcome = StartOutcome::Executed;
-            let _ = slot.write(&shown, outcome);
-            registry.save_door_result(&task, &number, outcome);
-            if reaped {
-                forget(control.path(), &number);
-                let _ = control.remove_file(&name);
-            }
-        }))
+        Ok((
+            child,
+            Box::new(move |reaped| {
+                let outcome = StartOutcome::Executed;
+                let _ = slot.write(&shown, outcome);
+                registry.save_door_result(&task, &number, outcome);
+                if reaped {
+                    forget(control.path(), &number);
+                    let _ = control.remove_file(&name);
+                }
+            }),
+        ))
     }
 
     pub(super) fn terminate_door_starts(&self, paths: &TaskPaths, reason: &str) -> DoorStop {

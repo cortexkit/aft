@@ -13,20 +13,10 @@ pub(super) fn request(card: &Card, fingerprint: bool) -> Result<Value, ConsentEr
 fn params(card: &Card, fingerprint: bool, computer: &str) -> Result<Value, ConsentError> {
     let missing_words = || malformed("invalid sudo consent text");
     let title = words::SUDO_CONSENT_TITLE.names(&[computer]);
-    let access = words::SUDO_CONSENT_ACCESS.fixed();
-    let explanation = words::SUDO_CONSENT_FINGERPRINT.fixed();
-    let (prompt, prompt_words) = if fingerprint {
-        (
-            format!("{} {}", access.english, explanation.english),
-            json!({
-                "join": "sentences", "of": [access.words.ok_or_else(missing_words)?, explanation.words.ok_or_else(missing_words)?]
-            }),
-        )
+    let prompt = if fingerprint {
+        words::SUDO_CONSENT_FINGERPRINT.fixed()
     } else {
-        (
-            access.english,
-            json!(access.words.ok_or_else(missing_words)?),
-        )
+        words::SUDO_CONSENT_ACCESS.fixed()
     };
     let mut facts = vec![
         (words::COMMAND.fixed(), CardText::as_written(&card.command)),
@@ -55,14 +45,14 @@ fn params(card: &Card, fingerprint: bool, computer: &str) -> Result<Value, Conse
         })
         .collect::<Result<serde_json::Map<String, Value>, ConsentError>>()?;
     Ok(json!({
-        "kind": "consent", "title": title.english, "prompt": prompt,
+        "kind": "consent", "title": title.english, "prompt": prompt.english,
         "facts": facts.iter().map(|(label, value)| json!({"label": label.english, "value": value.english})).collect::<Vec<_>>(),
         "options": options.iter().map(|(id, label, effect)| json!({"id": id, "label": label.english, "effect": effect})).collect::<Vec<_>>(),
         "default": "deny", "urgency": "normal", "on_expiry": "deny", "material_damage": true,
         "late_execution": "notify_only", "expires_in_ms": EXPIRES,
         "target": {"kind": "computer", "label": computer},
         "words": {
-            "title": title.words.ok_or_else(missing_words)?, "prompt": prompt_words,
+            "title": title.words.ok_or_else(missing_words)?, "prompt": prompt.words.ok_or_else(missing_words)?,
             "target": {"label": CardText::as_written(computer).words.ok_or_else(missing_words)?},
             "facts": facts_words, "options": options_words,
         },
@@ -96,4 +86,115 @@ pub(super) fn decode(id: &str, record: &Value) -> Result<Option<CardAnswer>, Con
         _ => return Err(invalid()),
     };
     Ok(Some(answer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SandboxMode;
+
+    #[test]
+    fn program_door_sudo_consent_words_and_choices_are_the_same_at_every_level() {
+        for level in [SandboxMode::Off, SandboxMode::Strict] {
+            for fingerprint in [false, true] {
+                let card = Card {
+                    command: "sudo apt update".into(),
+                    cwd: "/project".into(),
+                    shell: "/bin/bash".into(),
+                    reason: if fingerprint {
+                        "Update packages".into()
+                    } else {
+                        String::new()
+                    },
+                    program: "sudo".into(),
+                    level,
+                    background: true,
+                    broad: &[],
+                    pin_changed: false,
+                    always: None,
+                    sudo_fingerprint: Some(fingerprint),
+                };
+                let params = params(&card, fingerprint, "studio").unwrap();
+                assert_eq!(params["kind"], "consent");
+                assert_eq!(
+                    params["title"],
+                    "Run a command as the administrator on studio?"
+                );
+                assert_eq!(
+                    params["prompt"],
+                    if fingerprint {
+                        "The command gets full access to the whole computer. After your yes, your Mac asks for your fingerprint or password there."
+                    } else {
+                        "The command gets full access to the whole computer."
+                    }
+                );
+                assert_eq!(
+                    params["facts"][0],
+                    json!({"label": "Command", "value": "sudo apt update"})
+                );
+                assert_eq!(
+                    params["facts"][1],
+                    json!({"label": "Folder", "value": "/project"})
+                );
+                assert_eq!(
+                    params["facts"].as_array().unwrap().len(),
+                    if fingerprint { 3 } else { 2 }
+                );
+                assert_eq!(
+                    params["options"],
+                    json!([
+                        {"id":"allow_once", "label":"Run once", "effect":"grant"},
+                        {"id":"deny", "label":"Don't run", "effect":"decline"},
+                    ])
+                );
+                assert_eq!(params["on_expiry"], "deny");
+                assert_eq!(params["material_damage"], true);
+                assert_eq!(params["words"]["facts"][0]["value"], "as_written");
+                for field in ["title", "prompt"] {
+                    words::tests::check_text(&params[field], &params["words"][field]);
+                }
+                for index in 0..2 {
+                    let option = &params["options"][index];
+                    let id = option["id"].as_str().unwrap();
+                    words::tests::check_text(
+                        &option["label"],
+                        &params["words"]["options"][id]["label"],
+                    );
+                }
+                for field in [
+                    "require_presence",
+                    "sandbox_escape",
+                    "level",
+                    "command_note",
+                    "inputs",
+                ] {
+                    assert!(params.get(field).is_none(), "{field}");
+                }
+                crate::local_secret::approval::validate_filed_card(&params)
+                    .expect("ordinary consent wire contract");
+            }
+        }
+    }
+
+    #[test]
+    fn program_door_sudo_consent_only_accepts_the_persons_exact_answer() {
+        let mut reply = json!({"kind":"consent", "state":"answered", "elicitation_id":"el_sudo", "answered_surface":"operator_app", "answered_choice_id":"allow_once"});
+        assert!(matches!(
+            decode("el_sudo", &reply),
+            Ok(Some(CardAnswer::SudoConsent))
+        ));
+        assert!(decode("el_other", &reply).is_err());
+        reply["answered_choice_id"] = json!("always_programs");
+        assert!(decode("el_sudo", &reply).is_err());
+        reply["answered_choice_id"] = json!("deny");
+        assert!(matches!(
+            decode("el_sudo", &reply),
+            Ok(Some(CardAnswer::Negative(NegativeAnswer::Declined)))
+        ));
+        reply["state"] = json!("expired");
+        assert!(matches!(
+            decode("el_sudo", &reply),
+            Ok(Some(CardAnswer::Negative(NegativeAnswer::Expired)))
+        ));
+    }
 }

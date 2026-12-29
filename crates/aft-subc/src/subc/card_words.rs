@@ -168,7 +168,7 @@ wordings! {
     SUDO_PASSWORD: "local_secret_sudo_password", "label", "Label of the password input for a sudo user on a computer.", ["Password for ", " on ", ""], [name("user"), name("computer")];
     SUDO_CONSENT_TITLE: "sudo_consent_title", "title", "Title asking to run one command as administrator on a computer.", ["Run a command as the administrator on ", "?"], [name("computer")];
     SUDO_CONSENT_ACCESS: "sudo_consent_full_access", "sentence", "Warning about the access given to an administrator command.", ["The command gets full access to the whole computer."], [];
-    SUDO_CONSENT_FINGERPRINT: "sudo_consent_fingerprint", "sentence", "Explains that the Mac, not the card, asks for authentication.", ["After your yes, your Mac asks for your fingerprint or password there."], [];
+    SUDO_CONSENT_FINGERPRINT: "sudo_consent_fingerprint", "sentence", "Warning about administrator access and the Mac's authentication window.", ["The command gets full access to the whole computer. After your yes, your Mac asks for your fingerprint or password there."], [];
     SUDO_CONSENT_RUN: "sudo_consent_run_once", "label", "Choice to run one administrator command.", ["Run once"], [];
     SUDO_CONSENT_DENY: "sudo_consent_dont_run", "label", "Choice not to run an administrator command.", ["Don't run"], [];
     SSH_TITLE: "local_secret_ssh_title", "title", "Title asking to allow an ssh login.", ["Allow logging in with SSH?"], [];

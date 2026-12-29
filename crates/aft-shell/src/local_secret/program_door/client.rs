@@ -119,16 +119,9 @@ pub(super) fn run<'a>(
         return Some(refuse(&request, error.reason(&request)));
     }
     if launch.open && launch.program == "sudo" {
-        let password = if crate::local_secret::sudo::trusted_binary() {
-            super::sudo_check::probe(
-                std::path::Path::new(crate::local_secret::sudo_shape::SUDO_PATH),
-                &arguments,
-                request.working_directory(),
-                None,
-            )
-        } else {
-            super::sudo_check::Password::Needed
-        };
+        let password = open_sudo_path(launch).map_or(super::sudo_check::Password::Needed, |path| {
+            super::sudo_check::probe(path, &arguments, request.working_directory(), None)
+        });
         request.set_open_sudo(password);
     }
     let Ok(stream) = UnixStream::connect(&launch.endpoint) else {
@@ -169,13 +162,10 @@ pub(super) fn run<'a>(
         }
         Outcome::OpenSudo => {
             drop(signals);
-            if launch.program == "sudo"
-                && launch.open
-                && crate::local_secret::sudo::trusted_binary()
-            {
+            if let Some(path) = open_sudo_path(launch) {
                 // This reply is never an outside start. Sudo still enforces the
                 // account's policy and cannot ask for a password with -n.
-                let _ = Command::new(crate::local_secret::sudo_shape::SUDO_PATH)
+                let _ = Command::new(path)
                     .args(["-k", "-n"])
                     .args(&arguments)
                     .exec();
@@ -188,6 +178,19 @@ pub(super) fn run<'a>(
             Some(exit_by_signal(signal))
         }
     }
+}
+
+fn open_sudo_path(launch: &ClientLaunch) -> Option<&std::path::Path> {
+    if launch.program != "sudo" || !launch.open {
+        return None;
+    }
+    let system = std::path::Path::new(crate::local_secret::sudo_shape::SUDO_PATH);
+    #[cfg(feature = "test-support")]
+    if launch.executable != system && launch.executable.is_absolute() {
+        // Tests can provide a stand-in without editing system sudoers.
+        return Some(&launch.executable);
+    }
+    crate::local_secret::sudo::trusted_binary().then_some(system)
 }
 
 #[cfg(test)]

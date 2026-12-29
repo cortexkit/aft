@@ -17,6 +17,8 @@ pub(crate) struct DoorLaunch {
     pub decision: Decision,
     pub policies: BTreeMap<String, SandboxProgramPolicy>,
     pub result_storage: std::path::PathBuf,
+    #[cfg(feature = "test-support")]
+    pub test_image: Option<std::path::PathBuf>,
 }
 
 pub(crate) struct TaskDoor {
@@ -35,7 +37,13 @@ impl DoorLaunch {
     ) -> io::Result<Option<TaskDoor>> {
         let fallback = match plan.policy() {
             SpawnPlan::Launcher { launcher_path, .. } => launcher_path.clone(),
-            SpawnPlan::Unsandboxed => crate::pinned_executable::path()?,
+            SpawnPlan::Unsandboxed => {
+                #[cfg(feature = "test-support")]
+                let test = self.test_image.clone();
+                #[cfg(not(feature = "test-support"))]
+                let test: Option<std::path::PathBuf> = None;
+                test.map_or_else(crate::pinned_executable::path, Ok)?
+            }
             _ => return Ok(None),
         };
         let cwd = std::env::current_dir()?.join(cwd);

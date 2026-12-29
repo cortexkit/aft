@@ -428,6 +428,75 @@ fn names_sudo(source: &str, tree: Option<&Tree>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn sudo_shape_checks_already_expanded_argv_and_preserves_every_operand() {
+        let parse = |args: &[&str]| {
+            parse_invocation(
+                &args
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let approved = parse(&["-u", "operator", "/bin/echo", "a | b\n", "$literal"]).unwrap();
+        assert_eq!(
+            approved.argv,
+            [
+                SUDO_PATH,
+                "-S",
+                "-k",
+                "-u",
+                "operator",
+                "--",
+                "/bin/echo",
+                "a | b\n",
+                "$literal"
+            ]
+        );
+        for args in [
+            vec!["-E", "true"],
+            vec!["-u", "-n", "true"],
+            vec!["--", "A=B", "true"],
+            vec!["/bin/sh", "-c", "true"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn sudo_shape_only_skips_legacy_missing_fields_when_the_door_exists() {
+        let context = RouteContext {
+            has_program_door: true,
+            has_sudo_fields: false,
+            ..eligible()
+        };
+        assert_eq!(
+            route("sudo /bin/echo hello", context),
+            Ok(SudoRoute::Unchanged)
+        );
+        assert!(matches!(
+            route(
+                "sudo /bin/echo hello",
+                RouteContext {
+                    has_program_door: false,
+                    ..context
+                }
+            ),
+            Err(Refusal::SudoFieldsMissing)
+        ));
+        assert!(matches!(
+            route(
+                "sudo -E /bin/echo hello",
+                RouteContext {
+                    has_sudo_fields: true,
+                    ..context
+                }
+            ),
+            Err(Refusal::SudoShapeRefused { .. })
+        ));
+    }
     use SudoShapeReason::*;
 
     fn assert_refused(commands: &[&str], reason: SudoShapeReason, reason_text: &str) {

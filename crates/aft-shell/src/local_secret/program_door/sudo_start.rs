@@ -574,3 +574,67 @@ fn wait_for_sudo(
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn sudo_check_chooses_one_card_and_only_falls_back_when_nobody_can_be_asked() {
+        let mut options = SudoOptions {
+            sign_in: false,
+            fingerprint: false,
+            context: None,
+            project_root: None,
+            db: None,
+        };
+        assert!(matches!(
+            next(Password::PlainListingWorked, true, &options),
+            Next::Local
+        ));
+        assert!(matches!(
+            next(Password::PlainListingWorked, false, &options),
+            Next::Refuse
+        ));
+        assert!(matches!(
+            next(Password::Needed, true, &options),
+            Next::Refuse
+        ));
+        for open in [true, false] {
+            options.fingerprint = true;
+            assert!(matches!(
+                next(Password::PlainListingWorked, open, &options),
+                Next::Consent { fingerprint: true }
+            ));
+            options.sign_in = true;
+            assert!(matches!(
+                next(Password::PlainListingWorked, open, &options),
+                Next::Password
+            ));
+            options.sign_in = false;
+        }
+        assert!(matches!(
+            next(Password::NotNeeded, true, &options),
+            Next::Local
+        ));
+        assert!(matches!(
+            next(Password::NotNeeded, false, &options),
+            Next::Consent { fingerprint: false }
+        ));
+    }
+
+    #[test]
+    fn sudo_check_only_accepts_observed_empty_stdin_for_password_custody() {
+        let null = std::fs::File::open("/dev/null").unwrap();
+        assert!(password_start_has_no_input(null.as_fd()));
+        let (input, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!password_start_has_no_input(input.as_fd()));
+        peer.write_all(b"input").unwrap();
+        drop(peer);
+        assert!(!password_start_has_no_input(input.as_fd()));
+        let (input, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(peer);
+        assert!(password_start_has_no_input(input.as_fd()));
+    }
+}

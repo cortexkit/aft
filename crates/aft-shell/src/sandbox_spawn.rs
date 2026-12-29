@@ -4727,7 +4727,7 @@ fn observation_key(project_root: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn native_launcher_path(ctx: &dyn SandboxHost) -> std::io::Result<PathBuf> {
+pub(crate) fn native_launcher_path(ctx: &dyn SandboxHost) -> std::io::Result<PathBuf> {
     #[cfg(any(test, feature = "test-hooks", feature = "test-support"))]
     if let Some(launchers) = TEST_LAUNCHERS.get() {
         if let Some(root) = ctx.config().project_root.as_deref() {
