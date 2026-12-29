@@ -12,6 +12,8 @@ mod garbage_collection;
 mod kill;
 mod launch;
 mod pipe_tail;
+#[cfg(unix)]
+mod program_starts;
 mod recovery;
 mod replay_memo;
 mod scope_control;
@@ -1996,10 +1998,10 @@ thread_local! {
     static TERMINAL_PERSIST_AFTER_DIRTY_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const CLEANUP_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[derive(Default)]
 struct TaskScopeCleanupSlot {
     running: bool,
@@ -2010,7 +2012,7 @@ struct TaskScopeCleanupSlot {
     runs: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn task_scope_cleanup_slots() -> &'static Mutex<HashMap<PathBuf, TaskScopeCleanupSlot>> {
     static SLOTS: std::sync::OnceLock<Mutex<HashMap<PathBuf, TaskScopeCleanupSlot>>> =
         std::sync::OnceLock::new();

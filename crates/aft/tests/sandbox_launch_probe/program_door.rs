@@ -51,6 +51,63 @@ fn arm(door: &Listener, child: &std::process::Child) {
         .unwrap();
 }
 
+#[test]
+fn native_program_door_control_record_matches_task_record_protection() {
+    skip_if_landlock_absent!();
+    for mode in [SandboxMode::Standard, SandboxMode::Strict] {
+        let (mut fixture, outputs) = session_output_probe();
+        let record = outputs.own.control_dir.join("door-start-0000000000000001");
+        for path in [&outputs.own.json, &record] {
+            fs::write(path, "original record").unwrap();
+        }
+        let mut profile: SandboxProfile =
+            serde_json::from_reader(fs::File::open(fixture.profile.path()).unwrap()).unwrap();
+        profile.mode = mode;
+        profile
+            .data_policy
+            .write_allow
+            .push(fixture.project.clone());
+        fixture.profile = InheritedProfile::new(&profile);
+        let writable = fixture.project.join("replacement");
+        let script = format!(
+            r#"probe() {{
+                   if (printf modified > "$1") 2>/dev/null; then write=allowed; else write=denied; fi
+                   printf replacement > {writable} || exit 3
+                   if /bin/mv -f {writable} "$1" 2>/dev/null; then replace=allowed; else replace=denied; fi
+                   printf '%s %s\n' "$write" "$replace"
+               }}
+               probe {metadata}
+               probe {record}"#,
+            writable = shell_path(&writable),
+            metadata = shell_path(&outputs.own.json),
+            record = shell_path(&record),
+        );
+        let output = fixture.launch_bash(&script);
+        assert!(output.status.success(), "{mode:?}: {output:?}");
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        let results = stdout.lines().collect::<Vec<_>>();
+        assert_eq!(results.len(), 2, "{mode:?}: {output:?}");
+        assert_eq!(results[0], results[1], "{mode:?}: {output:?}");
+        let final_contents = match results[0] {
+            "denied denied" => "original record",
+            "allowed denied" => "modified",
+            "denied allowed" | "allowed allowed" => "replacement",
+            _ => panic!("{mode:?}: unexpected write/replace results: {output:?}"),
+        };
+        if final_contents != "original record" {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(cfg!(target_os = "linux") && mode == SandboxMode::Standard
+                && stderr.contains("backend=landlock") && stderr.contains("unenforced=[")
+                && profile.data_policy.deny.iter().any(|store| stderr.contains(&format!("write:{}", store.display()))),
+                "the launcher allowed a task-store write without reporting the Standard Landlock limitation: {output:?}");
+            eprintln!("Standard Landlock: task and door records both {stdout}");
+        }
+        for path in [&outputs.own.json, &record] {
+            assert_eq!(fs::read_to_string(path).unwrap(), final_contents);
+        }
+    }
+}
+
 const CLIENT: &str = r#"
 import array, base64, json, os, socket, struct, sys
 

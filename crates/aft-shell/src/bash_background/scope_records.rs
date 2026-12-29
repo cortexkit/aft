@@ -1,9 +1,9 @@
 use super::*;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) const TASK_SCOPE_RECORD_MAX_BYTES: u64 = 1_048_576;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[derive(Clone)]
 pub(crate) struct TaskRecordRef {
     pub task_id: String,
@@ -13,7 +13,7 @@ pub(crate) struct TaskRecordRef {
     ancestors: Vec<Arc<PinnedDir>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) fn reread_storage_task_record(record: &TaskRecordRef) -> io::Result<PersistedTask> {
     if record.session.path() != record.session_dir {
         return Err(io::Error::other("task record session changed"));
@@ -29,7 +29,7 @@ pub(crate) fn reread_storage_task_record(record: &TaskRecordRef) -> io::Result<P
     Ok(*metadata)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn verify_scope_directory(directory: &PinnedDir) -> io::Result<()> {
     if !directory.same_identity(&PinnedDir::open(directory.path())?)? {
         return Err(io::Error::other("task record directory changed"));
@@ -37,7 +37,7 @@ fn verify_scope_directory(directory: &PinnedDir) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum StorageRecordLevel {
     Root,
@@ -46,14 +46,14 @@ enum StorageRecordLevel {
     Tasks,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 struct StorageRecordFrame {
     directory: Arc<PinnedDir>,
     entries: DirectoryEntries,
     level: StorageRecordLevel,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) struct StorageTaskRecordCursor {
     root: Arc<PinnedDir>,
     frames: Vec<StorageRecordFrame>,
@@ -62,7 +62,7 @@ pub(crate) struct StorageTaskRecordCursor {
     pub(crate) rejected_task_ids: std::collections::HashSet<String>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) struct StorageTaskRecordBatch {
     pub records: Vec<TaskRecordRef>,
     pub finished: bool,
@@ -70,7 +70,7 @@ pub(crate) struct StorageTaskRecordBatch {
     pub skipped_oversized: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl StorageTaskRecordCursor {
     pub(crate) fn new(storage_dir: &Path) -> io::Result<Self> {
         let root = Arc::new(PinnedDir::open(storage_dir)?);
@@ -89,7 +89,7 @@ impl StorageTaskRecordCursor {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) fn discover_storage_task_records(
     storage_dir: &Path,
     cursor: &mut StorageTaskRecordCursor,

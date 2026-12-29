@@ -734,6 +734,8 @@ impl BgTaskRegistry {
             if state.metadata.status.is_terminal() {
                 if person_stop_label(reason.as_deref()).is_some() {
                     drop(state);
+                    #[cfg(unix)]
+                    self.finish_door_stop(&task, kill_reason);
                     return Ok(
                         self.snapshot_with_terminal_cache(&task, RUNNING_OUTPUT_PREVIEW_BYTES)
                     );
@@ -972,6 +974,19 @@ impl BgTaskRegistry {
         // A second stop answers with the outcome of the one it waited for.
         let reports_command_stop =
             owns_command_stop || matches!(&plan, KillSignalPlan::AwaitOtherKill);
+        #[cfg(unix)]
+        let door_stop_worker = (!matches!(&plan, KillSignalPlan::AwaitOtherKill)
+            && super::program_starts::has_door_records(&task.paths))
+        .then(|| {
+            // End both groups together: killing the in-sandbox client first
+            // can make its supervisor exit before Stop checks for root survivors.
+            let registry = self.clone();
+            let task = task.clone();
+            let reason = kill_reason.to_owned();
+            std::thread::Builder::new()
+                .name("aft-door-stop".into())
+                .spawn(move || registry.finish_door_stop(&task, &reason))
+        });
         match plan {
             KillSignalPlan::Nothing => {}
             KillSignalPlan::DrainPipes(marker) => {
@@ -1344,6 +1359,15 @@ impl BgTaskRegistry {
                 #[cfg(unix)]
                 verified_kill::poll_as_kill(self, &task);
             }
+        }
+        #[cfg(unix)]
+        if let Some(worker) = door_stop_worker {
+            let door_stop = worker
+                .ok()
+                .and_then(|worker| worker.join().ok())
+                .unwrap_or_else(|| self.finish_door_stop(&task, kill_reason));
+            kill_signaled |= door_stop.signalled;
+            coverage_note = verified_kill::join_kill_warnings(coverage_note, door_stop.warning);
         }
         in_flight.finish();
 

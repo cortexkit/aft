@@ -50,7 +50,7 @@ impl BgTaskRegistry {
             .configure_runtime(daemon_mode, max_runtime);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(super) fn cleanup_recorded_task_scopes(
         &self,
         storage_dir: &Path,
@@ -95,47 +95,56 @@ impl BgTaskRegistry {
             *pending_records = Some(records);
             return Ok(0);
         }
-        let scope_records = records
-            .values()
-            .map(|record| super::super::task_scope::ScopeRecord {
-                task_id: record.task_id.clone(),
-                terminal: record.terminal,
-            })
-            .collect::<Vec<_>>();
-        let mut pending_ids = HashSet::new();
-        let result = self.inner.task_scopes.cleanup_owned(
-            &scope_records,
-            terminal_only,
-            |id, description| {
-                let Some(record) = records.get(id).filter(|record| {
-                    super::super::persistence::task_store_root(&record.session_dir).is_some_and(
-                        |store| {
-                            super::super::task_scope::scope_description(id, store) == description
-                        },
-                    )
-                }) else {
-                    return Ok(false);
-                };
-                super::super::persistence::reread_storage_task_record(record)
-                    .map(|metadata| {
-                        let stop = !terminal_only || metadata.is_terminal();
-                        if stop {
-                            let reason = if terminal_only {
-                                "startup_terminal_scope_cleanup"
-                            } else {
-                                "module_shutdown"
-                            };
-                            log_bash_kill(id, metadata.child_pid, metadata.pgid, reason);
-                        }
-                        stop
-                    })
-                    .map_err(|error| error.to_string())
-            },
-            &mut pending_ids,
-        );
-        records.retain(|id, _| pending_ids.contains(id));
-        *pending_records = Some(records);
-        result
+        for record in records.values() {
+            self.cleanup_door_record(record, terminal_only);
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Ok(0);
+        #[cfg(target_os = "linux")]
+        {
+            let scope_records = records
+                .values()
+                .map(|record| super::super::task_scope::ScopeRecord {
+                    task_id: record.task_id.clone(),
+                    terminal: record.terminal,
+                })
+                .collect::<Vec<_>>();
+            let mut pending_ids = HashSet::new();
+            let result = self.inner.task_scopes.cleanup_owned(
+                &scope_records,
+                terminal_only,
+                |id, description| {
+                    let Some(record) = records.get(id).filter(|record| {
+                        super::super::persistence::task_store_root(&record.session_dir).is_some_and(
+                            |store| {
+                                super::super::task_scope::scope_description(id, store)
+                                    == description
+                            },
+                        )
+                    }) else {
+                        return Ok(false);
+                    };
+                    super::super::persistence::reread_storage_task_record(record)
+                        .map(|metadata| {
+                            let stop = !terminal_only || metadata.is_terminal();
+                            if stop {
+                                let reason = if terminal_only {
+                                    "startup_terminal_scope_cleanup"
+                                } else {
+                                    "module_shutdown"
+                                };
+                                log_bash_kill(id, metadata.child_pid, metadata.pgid, reason);
+                            }
+                            stop
+                        })
+                        .map_err(|error| error.to_string())
+                },
+                &mut pending_ids,
+            );
+            records.retain(|id, _| pending_ids.contains(id));
+            *pending_records = Some(records);
+            result
+        }
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -147,11 +156,11 @@ impl BgTaskRegistry {
     /// Use this when module shutdown must stop tasks that can survive a restart.
     /// Do not call this from the frame loop or with the scheduler lock. It reads storage and waits for systemctl.
     pub fn end_all_task_scopes(&self, storage_dir: &Path) -> Result<usize, String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             self.cleanup_recorded_task_scopes(storage_dir, false, &mut None)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         {
             let _ = storage_dir;
             Ok(0)
@@ -160,7 +169,7 @@ impl BgTaskRegistry {
 
     #[doc(hidden)]
     pub fn start_task_scope_cleanup(&self, storage_dir: &Path) {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             if !self.inner.task_scopes.is_daemon() {
                 return;
@@ -221,7 +230,7 @@ impl BgTaskRegistry {
                 crate::slog_warn!("task scope cleanup worker could not start: {error}");
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         let _ = storage_dir;
     }
 
