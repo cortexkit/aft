@@ -91,7 +91,7 @@
           "maximum": 9007199254740991
         },
         "outputMode": {
-          "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+          "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
           "type": "string",
           "enum": [
             "screen",

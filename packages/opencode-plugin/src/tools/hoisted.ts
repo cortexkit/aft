@@ -1533,7 +1533,7 @@ function createDeleteTool(ctx: PluginContext): ToolDefinition {
 function createMoveTool(ctx: PluginContext): ToolDefinition {
   return {
     description:
-      "Move or rename a file. Creates an undo backup before moving, unless local history is off. Creates parent directories for destination automatically\n" +
+      "Move or rename a single file. Creates an undo backup before moving, unless local history is off. Creates parent directories for destination automatically\n" +
       "Note: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
     args: {
       path: z.string().describe("Source file path to move (absolute or relative to project root)"),

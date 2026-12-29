@@ -4,7 +4,11 @@ use crate::{
     db::{self, access_asks as asks, access_grants::ScopeKey, program_grants},
 };
 use aft_base::private_storage;
-use std::{fs, io::Write, time::Instant};
+use std::{
+    fs,
+    io::{BufWriter, Write},
+    time::Instant,
+};
 
 fn provider(value: bool) {
     ledger::PROVIDER_FOR_TEST.with(|flag| flag.set(Some(value)));
@@ -147,7 +151,16 @@ fn standalone_neither_repairs_nor_adds_journal_records() {
     provider(false);
     let db = reopen(&path);
     assert!(ledger::get(&db, &key("provider")).unwrap().is_none());
-    let file = dir.path().join(FILE_NAMES[0]);
+    let file = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(".hour-")
+        })
+        .unwrap();
     let journal = fs::read(&file).unwrap();
     launch(&db, &key("standalone"), || {});
     assert_eq!(sequence(&db).unwrap(), 0);
@@ -219,6 +232,54 @@ fn restored_database_reapplies_local_and_remote_folder_revokes_by_id() {
     }
 }
 
+#[test]
+fn restored_database_replays_a_withdrawal_even_when_its_commit_was_interrupted() {
+    provider(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let backup = dir.path().join("before.db");
+    let db = open(&path);
+    let id = program_grants::insert(
+        &db,
+        &program_grants::NewGrant {
+            project_root: dir.path(),
+            project_id: None,
+            worktrees: &[],
+            programs: &[dir.path().join("tool")],
+            card_ref: "card",
+            scope: &ScopeKey {
+                owner: "direct".into(),
+                scope_ref: "s".into(),
+                epoch: 1,
+            },
+            holder: &db::access_grant_rows::GrantHolder::Agent { agent_id: None },
+        },
+    )
+    .unwrap();
+    db.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+        .unwrap();
+
+    // Let the deletion succeed inside its transaction but force commit to fail.
+    db.execute_batch(
+        "CREATE TABLE block_commit (id TEXT REFERENCES program_grants(id)
+                      DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .unwrap();
+    db.execute("INSERT INTO block_commit VALUES (?1)", [&id])
+        .unwrap();
+    let error = program_grants::revoke(&db, &id).unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation)
+    );
+    assert!(program_grants::exists(&db, &id).unwrap());
+    drop(db);
+
+    fs::copy(&backup, &path).unwrap();
+    let db = reopen(&path);
+    assert!(!program_grants::exists(&db, &id).unwrap());
+}
+
 fn fixture_line(seq: i64, key: &str) -> Line {
     Line {
         seq,
@@ -228,8 +289,109 @@ fn fixture_line(seq: i64, key: &str) -> Line {
             key: key.into(),
             digest: "digest".into(),
             scope: None,
+            approved_event: None,
         },
     }
+}
+
+#[test]
+fn restored_permission_wait_reports_unknown_only_for_the_approved_call() {
+    provider(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let backup = dir.path().join("before.db");
+    let effect = dir.path().join("edited");
+    let approved = key("approved-change");
+    let waiting = key("waiting-change");
+    let db = open(&path);
+    let scope = ledger::ScopeIdentity {
+        owner: "reserved:prefrontal".into(),
+        scope_ref: "run-1".into(),
+        scope_epoch: 1,
+    };
+    let admit = |db: &Connection, key| {
+        ledger::admit(
+            db,
+            key,
+            "digest",
+            Some(&scope),
+            ledger::State::DispatchStarted,
+        )
+        .unwrap()
+    };
+    for key in [&approved, &waiting] {
+        assert!(matches!(admit(&db, key), ledger::Admission::New));
+        assert!(
+            ledger::hold_permission(&db, key, br#"{"held":{"reason":"consent"}}"#, true).unwrap()
+        );
+    }
+    let event = ledger::get(&db, &approved).unwrap().unwrap().event_id;
+    db.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+        .unwrap();
+    assert!(ledger::begin_approved(&db, &approved).unwrap());
+    fs::write(&effect, "done").unwrap();
+    let ok = ledger::RecordedFrame {
+        ty: subc_protocol::FrameType::Response,
+        body: br#"{"content":[],"isError":false}"#.to_vec(),
+    };
+    assert!(ledger::settle(&db, &approved, &ok, "ok", None, ledger::now_ms()).unwrap());
+    drop(db);
+
+    fs::copy(&backup, &path).unwrap();
+    let db = reopen(&path);
+    ledger::recover(&db).unwrap();
+    let ledger::Admission::Repeat(row) = admit(&db, &approved) else {
+        panic!("lost the approved call")
+    };
+    assert_eq!(fs::read_to_string(effect).unwrap(), "done");
+    assert_eq!(row.event_id, event);
+    assert_eq!(row.outcome.as_deref(), Some("outcome_unknown"));
+    assert_eq!(row.frame.unwrap().body, ledger::unknown_held_result().body);
+    let row = ledger::get(&db, &waiting).unwrap().unwrap();
+    assert_eq!(row.outcome.as_deref(), Some("not_started"));
+}
+
+#[test]
+fn legacy_call_reader_accepts_an_approval_record() {
+    #[derive(Deserialize)]
+    struct LegacyLine {
+        seq: i64,
+        at: i64,
+        #[serde(flatten)]
+        change: LegacyChange,
+    }
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum LegacyChange {
+        Call {
+            carrier: String,
+            key: String,
+            digest: String,
+            scope: Option<ledger::ScopeIdentity>,
+        },
+    }
+
+    let mut line = fixture_line(1, "approved");
+    let Change::Call { approved_event, .. } = &mut line.change else {
+        unreachable!()
+    };
+    *approved_event = Some("event".into());
+    let encoded = serde_json::to_string(&line).unwrap();
+    assert!(encoded.contains(r#""approved_event":"event""#));
+    let decoded: LegacyLine = serde_json::from_str(&encoded).unwrap();
+    let LegacyChange::Call {
+        carrier,
+        key,
+        digest,
+        scope,
+    } = decoded.change;
+    assert_eq!(decoded.seq, line.seq);
+    assert_eq!(decoded.at, line.at);
+    assert_eq!(
+        (carrier.as_str(), key.as_str(), digest.as_str()),
+        ("direct", "approved", "digest")
+    );
+    assert!(scope.is_none());
 }
 
 #[test]
@@ -239,17 +401,33 @@ fn repairs_lines_before_and_after_damage_in_both_call_files() {
     let path = dir.path().join("aft.db");
     let mut stale = fixture_line(1, "stale");
     stale.at -= ledger::RETENTION_MS + 1_000;
-    files::append_call(dir.path(), &stale, 1).unwrap();
-    files::append_call(dir.path(), &fixture_line(2, "previous"), u64::MAX).unwrap();
-    files::append_call(dir.path(), &fixture_line(3, "before"), 1).unwrap();
-    let current = dir.path().join(FILE_NAMES[0]);
-    private_storage::options()
-        .append(true)
-        .open(&current)
-        .unwrap()
-        .write_all(b"\n{invalid")
-        .unwrap();
-    files::append_call(dir.path(), &fixture_line(4, "after"), u64::MAX).unwrap();
+    let open = |name| {
+        private_storage::options()
+            .create(true)
+            .append(true)
+            .open(dir.path().join(name))
+            .unwrap()
+    };
+    let mut previous = open(FILE_NAMES[1]);
+    for line in [stale, fixture_line(2, "previous")] {
+        writeln!(previous, "{}", serde_json::to_string(&line).unwrap()).unwrap();
+    }
+    drop(previous);
+    let mut current = open(FILE_NAMES[0]);
+    writeln!(
+        current,
+        "{}",
+        serde_json::to_string(&fixture_line(3, "before")).unwrap()
+    )
+    .unwrap();
+    writeln!(current, "{{invalid").unwrap();
+    writeln!(
+        current,
+        "{}",
+        serde_json::to_string(&fixture_line(4, "after")).unwrap()
+    )
+    .unwrap();
+    drop(current);
     let db = reopen(&path);
     assert_eq!(sequence(&db).unwrap(), 4);
     assert!(ledger::get(&db, &key("stale")).unwrap().is_none());
@@ -287,7 +465,25 @@ fn a_full_journal_drops_used_answers_before_withdrawn_permissions() {
         at: 1,
         change: withdrawn("newest"),
     };
-    files::append(dir.path(), newest).unwrap();
+    assert!(files::append_revocation(dir.path(), &newest).unwrap());
+    let authority = dir.path().join(FILE_NAMES[2]);
+    assert_eq!(
+        fs::read_to_string(&authority)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .count(),
+        10_001
+    );
+    files::compact_authority(dir.path()).unwrap();
+    assert_eq!(
+        fs::read_to_string(authority)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .count(),
+        7_500
+    );
 
     let kept = files::read_at_start(dir.path());
     let ids: Vec<_> = kept
@@ -312,18 +508,166 @@ fn rotation_keeps_recording_while_a_windows_reader_holds_the_file() {
     provider(true);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aft.db");
-    files::append_call(dir.path(), &fixture_line(1, "first"), 1).unwrap();
+    let now = ledger::now_ms();
+    let expired = now - ledger::RETENTION_MS - files::HOUR_MS;
+    let old = files::call_hour_path(dir.path(), expired.div_euclid(files::HOUR_MS));
+    let mut line = fixture_line(1, "first");
+    line.at = expired;
+    files::append_call_at(dir.path(), &line, expired, u64::MAX).unwrap();
     let lock = fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(dir.path().join(FILE_NAMES[0]))
+        .open(&old)
         .unwrap();
-    assert!(files::append_call(dir.path(), &fixture_line(2, "second"), 1).is_err());
+    files::append_call_at(dir.path(), &fixture_line(2, "second"), now, u64::MAX).unwrap();
+    assert!(old.exists());
     let db = reopen(&path);
     assert!(ledger::get(&db, &key("second")).unwrap().is_some());
     drop(lock);
-    files::append_call(dir.path(), &fixture_line(3, "third"), 1).unwrap();
-    assert!(dir.path().join(FILE_NAMES[1]).exists());
+    files::append_call_at(dir.path(), &fixture_line(3, "third"), now, u64::MAX).unwrap();
+    assert!(!old.exists());
+}
+
+#[test]
+fn restored_database_retains_calls_across_hours_and_expires_old_segments() {
+    provider(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let backup = dir.path().join("before.db");
+    drop(open(&path));
+    fs::copy(&path, &backup).unwrap();
+
+    let now = ledger::now_ms();
+    let hours_ago = |hours| now - hours * files::HOUR_MS;
+    let mut seq = 0;
+    for (hours, call) in [(25, "expired"), (23, "first"), (11, "middle"), (0, "last")] {
+        seq += 1;
+        let at = hours_ago(hours);
+        let mut line = fixture_line(seq, call);
+        line.at = at;
+        files::append_call_at(dir.path(), &line, at, u64::MAX).unwrap();
+    }
+    assert!(!files::call_hour_path(dir.path(), hours_ago(25).div_euclid(files::HOUR_MS)).exists());
+    fs::copy(&backup, &path).unwrap();
+    let db = reopen(&path);
+    ledger::recover(&db).unwrap();
+    assert!(ledger::get(&db, &key("expired")).unwrap().is_none());
+    for name in ["first", "middle", "last"] {
+        let ledger::Admission::Repeat(row) = launch(&db, &key(name), || panic!("{name} ran twice"))
+        else {
+            panic!("lost {name}")
+        };
+        assert_eq!(row.outcome.as_deref(), Some("unknown"));
+    }
+}
+
+#[test]
+fn call_journal_size_limit_evicts_oldest_segment_then_rolls_active_hour() {
+    let dir = tempfile::tempdir().unwrap();
+    let hour = ledger::now_ms().div_euclid(files::HOUR_MS);
+    let first = fixture_line(1, "first");
+    let bytes = |line| serde_json::to_vec(line).unwrap().len() as u64 + 1;
+    let limit = bytes(&first) * 2;
+    let append = |line: &Line, hour| {
+        files::append_call_at(dir.path(), line, hour * files::HOUR_MS, limit).unwrap()
+    };
+    let kept = || {
+        files::read_at_start(dir.path())
+            .into_iter()
+            .map(|line| line.seq)
+            .collect::<Vec<_>>()
+    };
+
+    append(&first, hour - 1);
+    append(&fixture_line(2, "later"), hour);
+    assert_eq!(kept(), [1, 2]);
+    append(&fixture_line(3, "third"), hour);
+    assert_eq!(kept(), [2, 3]);
+    append(&fixture_line(4, "newer"), hour);
+    assert_eq!(kept(), [4]);
+}
+
+#[test]
+#[ignore = "manual release-build timing of a day of journal recovery"]
+fn measures_restored_start_with_a_day_of_calls() {
+    let mode = std::env::var("AFT_JOURNAL_TIMING_CASE").unwrap_or_else(|_| "day".into());
+    let (segments, calls_per_segment) = match mode.as_str() {
+        "legacy-one" => (1, 28_115),
+        "legacy-two" => (2, 28_096),
+        "day" => (24, 12_216),
+        _ => panic!("unknown journal timing case {mode}"),
+    };
+    provider(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let backup = dir.path().join("backup.db");
+    drop(open(&path));
+    fs::copy(&path, &backup).unwrap();
+
+    let now = ledger::now_ms();
+    let mut bytes = 0;
+    for (index, hours_ago) in (0..segments).rev().enumerate() {
+        let at = now - hours_ago * files::HOUR_MS;
+        let segment = if mode == "day" {
+            files::call_hour_path(dir.path(), at.div_euclid(files::HOUR_MS))
+        } else {
+            dir.path().join(if hours_ago == 0 {
+                FILE_NAMES[0]
+            } else {
+                FILE_NAMES[1]
+            })
+        };
+        let mut output = BufWriter::new(fs::File::create(&segment).unwrap());
+        for offset in 0..calls_per_segment {
+            let i = index as i64 * calls_per_segment + offset;
+            let line = Line {
+                seq: i + 1,
+                at,
+                change: Change::Call {
+                    carrier: "reserved:broca".into(),
+                    key: format!("{:032x}:{}", i / 500, i % 500),
+                    digest: "a".repeat(64),
+                    scope: Some(ledger::ScopeIdentity {
+                        owner: "reserved:prefrontal".into(),
+                        scope_ref: format!("worker-{:032x}", i / 500),
+                        scope_epoch: 1,
+                    }),
+                    approved_event: None,
+                },
+            };
+            output.write_all(b"\n").unwrap();
+            serde_json::to_writer(&mut output, &line).unwrap();
+        }
+        output.flush().unwrap();
+        bytes += fs::metadata(segment).unwrap().len();
+    }
+
+    fs::copy(&backup, &path).unwrap();
+    let start = Instant::now();
+    let db = reopen(&path);
+    let repair = start.elapsed();
+    let calls = segments * calls_per_segment;
+    println!("{calls} calls, {bytes} bytes: open and journal repair {repair:?}");
+    ledger::recover(&db).unwrap();
+    let total = start.elapsed();
+    assert_eq!(sequence(&db).unwrap(), calls);
+    let recovered: i64 = db
+        .query_row(
+            "SELECT count(*) FROM call_ledger WHERE state='Settled'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recovered, calls);
+    println!("Including ledger recovery: {total:?}");
+    drop(db);
+    let start = Instant::now();
+    let db = reopen(&path);
+    ledger::recover(&db).unwrap();
+    println!(
+        "Ordinary reopen with journal cursor current: {:?}",
+        start.elapsed()
+    );
 }
 
 #[test]

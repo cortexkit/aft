@@ -110,6 +110,7 @@ fn cache_root_change_is_fresh_and_doctor_reclaims_only_marked_inactive_domains()
     ]
     .into_iter()
     .chain(crate::db::store_journal::FILE_NAMES.iter().copied())
+    .chain(["aft.db-journal-calls.hour-1"])
     {
         fs::write(storage.join(name), "durable").unwrap();
     }

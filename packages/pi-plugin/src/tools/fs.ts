@@ -247,7 +247,7 @@ export function registerFsTools(pi: ExtensionAPI, ctx: PluginContext, surface: F
         name: "aft_move",
         label: "move",
         description:
-          "Move or rename a file. " +
+          "Move or rename a single file. " +
           "Creates an undo backup before moving, unless local history is off. " +
           "Creates parent directories for the destination automatically. This operates on whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
         parameters: MoveParams,

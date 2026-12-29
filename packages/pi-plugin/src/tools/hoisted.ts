@@ -489,7 +489,8 @@ const GrepParams = Type.Object({
       minimum: 0,
       maximum: 100000,
       default: 0,
-      description: "Rows of shown results to skip; follow the next offset the reply names.",
+      description:
+        "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
     }),
   ),
 });

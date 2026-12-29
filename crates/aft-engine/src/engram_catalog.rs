@@ -906,6 +906,7 @@ pub mod tests {
         ]
         .into_iter()
         .chain(crate::db::store_journal::FILE_NAMES.iter().copied())
+        .chain(["aft.db-journal-calls.hour-1"])
         {
             fs::write(root.join(file), b"x").unwrap();
         }

@@ -206,8 +206,15 @@ fn collect_candidates(
             return Vec::new();
         }
         check.walk_complete = true;
+        // Spell the file as a walk from `root` would. On Windows it can carry
+        // the `\\?\` prefix that the root and the index don't have.
+        let path = crate::path_identity::normalize_path(&file)
+            .strip_prefix(crate::path_identity::normalize_path(root))
+            .ok()
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map_or_else(|| file.to_path_buf(), |relative| root.join(relative));
         return vec![WalkedFile {
-            path: file.to_path_buf(),
+            path,
             size: metadata.len(),
             modified: metadata.modified().unwrap_or(UNIX_EPOCH),
             // Check access without relying on the path alone: the file may have other links.
