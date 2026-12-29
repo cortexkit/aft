@@ -411,6 +411,55 @@ async fn settings_review_names_invalid_field_without_echoing_values() {
 }
 
 #[tokio::test]
+async fn settings_review_checks_the_program_rules_that_the_page_cannot_show() {
+    let schema = Arc::new(Schema::new(crate::config_live::schema::settings_declaration()).unwrap());
+    let review = |programs: Value| {
+        let schema = schema.clone();
+        async move {
+            let document = json!({"sandbox": {"programs": programs}});
+            let candidate = ConfigLayerSnapshot::file(
+                "aft",
+                ConfigLayer::User,
+                "/config/aft.jsonc",
+                Some(document.to_string().into_bytes()),
+            );
+            let request = ConfigReviewRequest::new(0, vec![candidate], None);
+            let reply = review::response(&schema, &frame(FrameType::Request, 8, json!(request)))
+                .await
+                .unwrap()
+                .unwrap();
+            serde_json::from_slice::<ConfigReviewReply>(&reply.body).unwrap()
+        }
+    };
+
+    let accepted = review(json!({"docker": "inside", "sudo": "ask"})).await;
+    assert!(accepted.refusals.is_empty(), "{:?}", accepted.refusals);
+    assert!(accepted
+        .fields
+        .iter()
+        .any(|field| field.path == "/sandbox/programs/docker"));
+
+    for name in ["sudo", "su", "doas", "pkexec"] {
+        let refused = review(json!({"docker": "inside", name: "inside"})).await;
+        assert!(refused.fields.is_empty());
+        assert_eq!(
+            refused.refusals[0].paths,
+            [format!("/sandbox/programs/{name}")]
+        );
+        assert_eq!(
+            json!(refused.refusals[0])["reasons"],
+            json!(["sudo, su, doas and pkexec always ask you first, because they give a command administrator rights. Choose \"Ask me\" for them, or remove the row."])
+        );
+    }
+
+    let many = (0..201)
+        .map(|n| (format!("prog-{n}"), json!("ask")))
+        .collect::<serde_json::Map<_, _>>();
+    let refused = review(json!(many)).await;
+    assert!(refused.refusals[0].paths[0].starts_with("/sandbox/programs"));
+}
+
+#[tokio::test]
 async fn settings_review_accepts_plugin_settings_in_existing_jsonc() {
     let schema = Arc::new(Schema::new(crate::config_live::schema::settings_declaration()).unwrap());
     let candidate = ConfigLayerSnapshot::file(

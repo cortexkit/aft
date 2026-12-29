@@ -13,6 +13,18 @@ const MAX_PROGRAMS: usize = 200;
 const MAX_NAME_LEN: usize = 64;
 const PRIVILEGED_PROGRAMS: [&str; 4] = ["sudo", "su", "doas", "pkexec"];
 
+/// The names that [`deserialize`] accepts, as a pattern for the Settings page.
+pub const SANDBOX_PROGRAM_NAME: &str = "^[A-Za-z0-9._+-]{1,64}$";
+
+/// A program that always asks because it gives a command administrator rights,
+/// but that this settings document wants to run inside the sandbox.
+pub fn privileged_program_inside(settings: &Value) -> Option<&'static str> {
+    let programs = settings.pointer("/sandbox/programs")?;
+    PRIVILEGED_PROGRAMS
+        .into_iter()
+        .find(|name| programs.get(name).is_some_and(|rule| rule == "inside"))
+}
+
 pub(super) fn deserialize<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Programs>, D::Error> {

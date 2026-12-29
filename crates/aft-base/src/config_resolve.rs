@@ -35,6 +35,7 @@ mod sandbox_programs;
 pub mod schema;
 pub use local_history::{read_local_history_switch, LocalHistorySwitch, SwitchValue};
 pub(crate) use parsed::ParsedConfigDocument;
+pub use sandbox_programs::{privileged_program_inside, SANDBOX_PROGRAM_NAME};
 
 const FOREGROUND_WAIT_WINDOW_DEFAULT_MS: u64 = 15_000;
 const FOREGROUND_WAIT_WINDOW_MIN_MS: u64 = 5_000;

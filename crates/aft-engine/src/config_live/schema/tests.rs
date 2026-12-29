@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use subc_config::{Layer, LayerValue, RefusalCode, Schema, ValidationContext};
 
 fn validated() -> Schema {
@@ -1147,8 +1147,9 @@ fn sandbox_programs_declaration_uses_approved_copy() {
     assert_ne!(programs["x-ck-hidden"], true);
     assert_eq!(programs["title"], "Programs that ask before they start");
     assert_eq!(programs["description"], "These programs use your logins or work outside the sandbox. When a Fonso's command starts one, you're asked. Add your own programs, or let one run inside the sandbox without a question.");
+    let choices = &programs["patternProperties"][crate::config_resolve::SANDBOX_PROGRAM_NAME];
     assert_eq!(
-        programs["additionalProperties"]["oneOf"],
+        choices["oneOf"],
         json!([
             {"const": "ask", "title": "Ask me"},
             {"const": "inside", "title": "Run inside the sandbox"}
@@ -1161,7 +1162,10 @@ fn sandbox_programs_declaration_is_live_user_only_and_guarded() {
     let schema = validated();
     let sandbox = &schema.normalized()["properties"]["sandbox"]["properties"];
     let programs = &sandbox["programs"];
-    assert_eq!(programs["x-ck-kind"], "json");
+    // Settings shows rows with a menu only for a map in exactly this form.
+    assert!(programs.get("x-ck-kind").is_none());
+    assert!(programs.get("additionalProperties").is_none());
+    assert_eq!(programs["patternProperties"].as_object().unwrap().len(), 1);
     assert_eq!(programs["x-ck-apply"], "live");
     assert_eq!(programs["x-ck-layers"], json!(["user"]));
     assert!(!schema.is_ordinary("/sandbox/programs"));
@@ -1186,13 +1190,10 @@ fn sandbox_programs_declaration_is_live_user_only_and_guarded() {
 
     for programs in [
         json!({"docker": "allow"}),
-        json!({"sudo": "inside"}),
         json!({"bin/custom": "ask"}),
         json!({"tool\n": "ask"}),
+        json!({"": "ask"}),
         json!({("a".repeat(65)): "ask"}),
-        json!((0..201)
-            .map(|i| (format!("prog-{i}"), "ask"))
-            .collect::<BTreeMap<_, _>>()),
     ] {
         let value = json!({"sandbox": {"programs": programs}});
         assert!(
