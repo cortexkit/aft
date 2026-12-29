@@ -193,6 +193,10 @@ pub struct Budget {
     /// list to ask the user to grant access to explicitly named folders.
     walk_permissions:
         Arc<Mutex<std::collections::BTreeMap<PathBuf, std::collections::BTreeSet<PathBuf>>>>,
+    walk_guarded:
+        Arc<Mutex<std::collections::BTreeMap<PathBuf, std::collections::BTreeSet<PathBuf>>>>,
+    #[cfg(target_os = "macos")]
+    named_search_starts: Arc<Mutex<Vec<PathBuf>>>,
     walk_names: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
     walk_root: Option<PathBuf>,
     /// The request's own agent workspace. Parallel readers enter the budget on
@@ -257,6 +261,9 @@ impl Budget {
             traversable: Arc::new(Mutex::new(HashSet::new())),
             permissions: Arc::new(Mutex::new(Vec::new())),
             walk_permissions: Arc::default(),
+            walk_guarded: Arc::default(),
+            #[cfg(target_os = "macos")]
+            named_search_starts: Arc::default(),
             walk_names: Arc::default(),
             walk_root: None,
             own_workspace: crate::project_content::own_agent_workspace(),
@@ -320,6 +327,10 @@ pub fn name_walk_root(root: &Path, name: &Path) {
 }
 
 fn walk_permission_gap(root: &Path, display_root: &Path, folders: &[PathBuf]) -> String {
+    walk_folder_gap(root, display_root, folders, false)
+}
+
+fn walk_folder_gap(root: &Path, display_root: &Path, folders: &[PathBuf], guarded: bool) -> String {
     let count = folders.len();
     let mut names = folders
         .iter()
@@ -342,11 +353,59 @@ fn walk_permission_gap(root: &Path, display_root: &Path, folders: &[PathBuf]) ->
     } else {
         ("folders", "them")
     };
+    let reason = if guarded {
+        "AFT skipped macOS-protected"
+    } else {
+        "macOS did not let AFT read"
+    };
+    let detail = if guarded {
+        ""
+    } else {
+        ", so the result skips "
+    };
+    let pronoun = if guarded { "" } else { pronoun };
     format!(
-        "macOS did not let AFT read {count} {folders} under {}, so the result skips {pronoun}: {}.",
+        "{reason} {count} {folders} under {}{detail}{pronoun}: {}.",
         display_root.display(),
         names.join(", ")
     )
+}
+
+pub(crate) fn note_guarded_walk_skip(root: &Path, folder: &Path) {
+    if let Some(budget) = capture() {
+        budget
+            .walk_guarded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(root.to_path_buf())
+            .or_default()
+            .insert(folder.to_path_buf());
+    }
+}
+
+/// Keep named folders when combining nested search roots.
+pub fn name_search_starts(starts: &[PathBuf]) {
+    #[cfg(target_os = "macos")]
+    if let Some(budget) = capture() {
+        *budget
+            .named_search_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = starts.to_vec();
+    }
+    let _ = starts;
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn named_search_starts() -> Vec<PathBuf> {
+    capture()
+        .map(|budget| {
+            budget
+                .named_search_starts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -504,14 +563,10 @@ fn observe_permission(path: &Path, result: &io::Result<Access>, macos: bool) {
 fn permission_folder(path: &Path) -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if let Some(home) = home {
-        for folder in [
-            "Desktop",
-            "Documents",
-            "Downloads",
-            "Pictures",
-            "Music",
-            "Movies",
-        ] {
+        for folder in crate::guarded_search::FOLDERS
+            .iter()
+            .filter(|folder| !folder.contains('/'))
+        {
             let folder = home.join(folder);
             if path.starts_with(&folder) {
                 return folder;
@@ -636,9 +691,9 @@ fn finish_response_without_skips(mut response: Response) -> Response {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     });
-    let permission_gaps = current().map_or_else(Vec::new, |budget| {
+    let permission_gaps = capture().map_or_else(Vec::new, |budget| {
         let names = budget.walk_names.lock().unwrap_or_else(|e| e.into_inner());
-        budget
+        let mut gaps = budget
             .walk_permissions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -650,7 +705,23 @@ fn finish_response_without_skips(mut response: Response) -> Response {
                     &folders.iter().cloned().collect::<Vec<_>>(),
                 )
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        gaps.extend(
+            budget
+                .walk_guarded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(root, folders)| {
+                    walk_folder_gap(
+                        root,
+                        names.get(root).unwrap_or(root),
+                        &folders.iter().cloned().collect::<Vec<_>>(),
+                        true,
+                    )
+                }),
+        );
+        gaps
     });
     if response.success
         && (current().is_some_and(|b| b.walk_partial.load(Ordering::Acquire))
@@ -1625,6 +1696,8 @@ pub fn walk_path(path: &Path) -> bool {
     stall_running_helper_if_requested(path);
     keep_going
 }
+
+pub(crate) mod walk_thread;
 
 struct Worker {
     sender: std::sync::mpsc::Sender<IoJob>,

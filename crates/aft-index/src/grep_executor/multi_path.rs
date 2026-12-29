@@ -125,6 +125,13 @@ pub(crate) fn dedupe_nested_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         let is_dir = crate::bounded_io::metadata(&path).is_ok_and(|metadata| metadata.is_dir());
         keyed.push((path, key, is_dir));
     }
+    #[cfg(target_os = "macos")]
+    crate::bounded_io::name_search_starts(
+        &keyed
+            .iter()
+            .map(|(_, key, _)| key.clone())
+            .collect::<Vec<_>>(),
+    );
 
     let mut deduped = Vec::new();
     'outer: for (index, (path, key, is_dir)) in keyed.iter().enumerate() {

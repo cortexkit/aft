@@ -21,6 +21,8 @@ mod gc_cursor;
 mod gc_memo;
 #[doc(hidden)]
 pub mod gh_ticket;
+#[cfg(target_os = "macos")]
+mod guarded_search;
 mod hard_kill_timer;
 #[cfg(all(test, unix))]
 mod hard_kill_timer_tests;
@@ -1528,6 +1530,24 @@ pub fn spawn_with_secrets(
         RequestedSandboxTier::Disabled
     };
     let session_dir = persistence::session_tasks_dir(&storage_dir, session_id);
+    #[cfg(target_os = "macos")]
+    let mut search_notice = None;
+    #[cfg(target_os = "macos")]
+    let mut prepare_search = |plan: &mut crate::sandbox_spawn::SpawnPlan, env: &mut _| {
+        if remote.is_none() {
+            search_notice = guarded_search::prepare(
+                ctx,
+                session_id,
+                command,
+                &workdir,
+                project_root.as_deref(),
+                &child_storage_root,
+                plan,
+                env,
+            )?;
+        }
+        Ok::<(), String>(())
+    };
     #[cfg(unix)]
     let (spawn_plan, unregistered_task) = if crate::local_secret::sudo::pending() {
         // The consumed sudo approval covers precisely its direct argv at host
@@ -1622,6 +1642,12 @@ pub fn spawn_with_secrets(
                 crate::gh_shim::automatic::serves_workers(&config.github),
             );
             enter_bash_startup_step(BashStartupStep::Environment);
+            #[cfg(target_os = "macos")]
+            if let Err(error) = prepare_search(&mut plan, &mut env) {
+                plan.cleanup_unspawned();
+                let _ = persistence::delete_resolved_task(&task);
+                return start_error::reply(request_id, "child_environment_unavailable", error);
+            }
             let mut environment = crate::sandbox_spawn::approved_environment_for_plan(&plan, &env);
             crate::agent_child_env::cargo_git_fetch::use_git_command(
                 &plan,
@@ -1676,6 +1702,11 @@ pub fn spawn_with_secrets(
                     return start_error::reply(request_id, "child_environment_unavailable", error)
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Err(error) = prepare_search(&mut plan, &mut env) {
+            plan.cleanup_unspawned();
+            return start_error::reply(request_id, "child_environment_unavailable", error);
         }
         (plan, None)
     };
@@ -1922,6 +1953,10 @@ pub fn spawn_with_secrets(
                 successful_spawn_response(request_id, session_id, &task_id, pty, ctx);
             if let Some(failure) = provider_failure {
                 response.data["_bash_env_provider_failure"] = json!(failure);
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(notice) = search_notice {
+                response.data["_bash_search_notice"] = json!(notice);
             }
             response
         }

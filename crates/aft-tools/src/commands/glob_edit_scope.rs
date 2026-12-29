@@ -86,9 +86,9 @@ fn is_git_entry(name: &std::ffi::OsStr) -> bool {
 /// Add every file directly in `root` or in one of `folders` that the ignore
 /// rules admit.
 fn walk(root: &Path, folders: HashSet<PathBuf>, editable: &mut HashSet<PathBuf>) {
-    let mut builder = ignore::WalkBuilder::new(root);
+    let mut builder = crate::project_walk::GuardedWalkBuilder::new(root);
     // Hidden files stay editable: `.github/**` is ordinary project content.
-    builder.same_file_system(true).hidden(false);
+    builder.as_mut().same_file_system(true).hidden(false);
     let access = if read_fence::active() {
         IgnoreFileAccess::Fenced
     } else {

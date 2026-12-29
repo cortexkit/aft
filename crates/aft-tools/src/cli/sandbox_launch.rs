@@ -22,6 +22,8 @@ mod bubblewrap_probe;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "sandbox_launch/tests/bwrap/tests.rs"]
 mod bwrap_tests;
+#[cfg(target_os = "macos")]
+pub mod guarded_search;
 #[cfg(target_os = "linux")]
 mod linux_host;
 #[cfg(any(windows, test))]

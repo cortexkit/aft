@@ -497,29 +497,30 @@ fn membership_changes(
 ) -> Vec<PathBuf> {
     let mut paths = BTreeSet::new();
     for scope in scopes {
-        let mut builder = ignore::WalkBuilder::new(scope);
+        let mut builder = crate::project_walk::GuardedWalkBuilder::new(scope);
         builder
+            .as_mut()
             .same_file_system(true)
             .standard_filters(false)
-            .hidden(false)
-            .filter_entry(|entry| {
-                let name = entry.file_name().to_string_lossy();
-                if entry.file_type().is_some_and(|kind| kind.is_dir()) {
-                    return !matches!(
-                        name.as_ref(),
-                        "node_modules"
-                            | "target"
-                            | "venv"
-                            | ".venv"
-                            | ".git"
-                            | "__pycache__"
-                            | ".tox"
-                            | "dist"
-                            | "build"
-                    );
-                }
-                true
-            });
+            .hidden(false);
+        builder.filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                return !matches!(
+                    name.as_ref(),
+                    "node_modules"
+                        | "target"
+                        | "venv"
+                        | ".venv"
+                        | ".git"
+                        | "__pycache__"
+                        | ".tox"
+                        | "dist"
+                        | "build"
+                );
+            }
+            true
+        });
         for entry in builder.build().flatten() {
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                 continue;

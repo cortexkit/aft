@@ -18,6 +18,8 @@ use crate::config::Config;
 #[cfg(unix)]
 pub(crate) mod cargo_git_fetch;
 pub(crate) mod gradle_home;
+#[cfg(target_os = "macos")]
+pub(crate) mod guarded_search;
 pub(crate) use gradle_home::launcher_environment;
 mod launch_names;
 #[cfg(test)]

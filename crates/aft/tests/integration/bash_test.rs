@@ -18,6 +18,91 @@ fn aft_binary() -> std::path::PathBuf {
     crate::test_helpers::aft_binary::source_binary()
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn guarded_search_shell_only_visits_named_protected_folders() {
+    use serde_json::json;
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Höme 'with spaces'");
+    let project = home.join("project");
+    let documents = home.join("Documents");
+    for folder in [&project, &documents] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(project.join("public.txt"), "needle\nline 'two'\n").unwrap();
+    std::fs::write(documents.join("private.txt"), "needle\n").unwrap();
+    let mut aft = AftProcess::spawn_with_env(&[("HOME", home.as_os_str())]);
+
+    for profile in ["off", "standard"] {
+        let configured = aft.send(
+            &json!({
+                "id": "guarded-configure", "command": "configure", "harness": "opencode",
+                "project_root": home,
+                "config": user_config(json!({
+                    "bash": {"background": true, "rewrite": false, "shell": "/bin/bash"},
+                    "sandbox": { "profile": {"head": profile }},
+                    "indexes": {"trigram": false},
+                })),
+            })
+            .to_string(),
+        );
+        assert_eq!(configured["success"], true, "{configured}");
+        let mut run = |command: &str| {
+            // Return the shell program's actual status; grep and find report
+            // inaccessible children with a nonzero exit even with matches.
+            let response = aft.send(
+                &json!({
+                    "id": "guarded-bash", "method": "bash", "params": {
+                        "command": command, "foreground_orchestrate": true, "wait": true,
+                        "compressed": false,
+                    },
+                })
+                .to_string(),
+            );
+            assert_eq!(response["success"], true, "{command}: {response}");
+            response
+        };
+
+        for command in [
+            "grep -rn needle .",
+            "command grep -r needle .",
+            "find . -name '*.txt'",
+            "printf '.\\n' | xargs grep -rn needle",
+            "cd $EMPTY; find . -name '*.txt'",
+            "for start in .; do command grep -rn needle \"$start\"; done",
+            "if command -v timeout >/dev/null; then timeout 5 grep -rn needle .; else grep -rn needle .; fi",
+            "if command -v rg >/dev/null; then rg -n needle .; else grep -rn needle .; fi",
+        ] {
+            let response = run(command);
+            let text = response["output"].as_str().unwrap_or_default();
+            assert!(text.contains("public.txt"), "{command}: {response}");
+            assert!(!text.contains("private.txt"), "{command}: {response}");
+            assert!(text.contains("AFT: this search skips Desktop, Documents, Downloads"), "{command}: {response}");
+        }
+
+        let named = run("find ./Documents -name '*.txt'");
+        assert!(
+            named["output"].as_str().unwrap().contains("private.txt"),
+            "{named}"
+        );
+        for command in ["printf 'only this text'", "cd project && grep -rn needle ."] {
+            let ordinary = run(command);
+            assert_eq!(ordinary["exit_code"], 0, "{ordinary}");
+            assert!(
+                !ordinary["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("this search skips"),
+                "{ordinary}"
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 struct TestPty {
     master: std::fs::File,

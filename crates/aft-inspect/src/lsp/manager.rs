@@ -8156,14 +8156,14 @@ fn walk_applicable_area_uncached(
     let mut candidates = Vec::new();
     let mut markers = HashMap::<ServerKind, (ServerDef, PathBuf, String)>::new();
     // Prevent a disappearing child mount from making ReadDir::drop abort on ENXIO.
-    let mut builder = ignore::WalkBuilder::new(&walk_roots[0]);
-    for root in &walk_roots[1..] {
-        builder.add(root);
-    }
-    builder
+    // Keep all explicit roots open when one root contains another.
+    let mut builder = crate::project_walk::GuardedWalkBuilder::for_roots(&walk_roots);
+    let settings = builder.as_mut();
+    settings
         .same_file_system(true)
         .standard_filters(true)
         .follow_links(false);
+
     let walker = crate::project_walk::apply_project_ignore_rules(
         &mut builder,
         &walk_roots[0],
