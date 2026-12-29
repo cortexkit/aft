@@ -101,7 +101,7 @@ pub fn run(args: Vec<OsString>) -> Result<(), BackupsError> {
         aft::bash_background::storage_dir(None),
         current_dir,
         &DaemonOwner,
-        &mut cortexkit_cli_output::Report::new(io::stdout().lock()),
+        &mut io::stdout().lock(),
     )
 }
 
