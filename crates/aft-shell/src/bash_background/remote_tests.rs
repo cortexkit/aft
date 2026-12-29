@@ -1559,15 +1559,11 @@ async fn bash_background_remote_restart_without_secrets_keeps_status_watch_and_c
     assert!(status.output_preview.contains('😀'));
     let (matched, context) = restarted.render_watch_preview(&id, "€\n".as_bytes(), 0..3);
     assert_eq!(matched, "€");
-    assert!(!context.contains("withheld"));
-    assert!(!context.contains(completion_preview::TRUNCATED_PREVIEW_WITHHELD));
     let completion = restarted.completion_snapshot_for_task(&reloaded).unwrap();
     assert!(completion.output_preview.contains('€'));
     assert!(completion.output_preview.contains('😀'));
-    assert!(!completion.output_preview.contains("withheld"));
-    assert!(!completion
-        .output_preview
-        .contains(completion_preview::TRUNCATED_PREVIEW_WITHHELD));
+    assert!(!format!("{context}{}", completion.output_preview).contains("withheld"));
+    assert!(!format!("{context}{}", completion.output_preview).contains("left out"));
 }
 
 #[tokio::test]
