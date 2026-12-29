@@ -2824,7 +2824,7 @@ mod tests {
             .any(|(key, value)| key == crate::privacy_spawn::CONTROL_ENV && value.is_none()));
         let mut pty = portable_pty::CommandBuilder::new("sh");
         pty.env(crate::privacy_spawn::CONTROL_ENV, "1");
-        scrub_pty_command(&mut pty);
+        scrub_pty_command(&mut pty, None);
         assert!(pty.get_env(crate::privacy_spawn::CONTROL_ENV).is_none());
     }
 
@@ -2847,7 +2847,7 @@ mod tests {
             .any(|(name, value)| name == key && value.is_none()));
         let mut pty = portable_pty::CommandBuilder::new("sh");
         pty.env(key, "1");
-        scrub_pty_command(&mut pty);
+        scrub_pty_command(&mut pty, None);
         assert!(pty.get_env(key).is_none());
         let base = crate::sandbox_spawn::sandboxed_child_environment(&environment, root.path());
         assert!(!base.contains_key(std::ffi::OsStr::new(key)));
@@ -2944,7 +2944,7 @@ mod tests {
         pty_command.env("SUBC_LAUNCH_NONCE_FD", "3:12345");
         pty_command.env("SUBC_FUTURE_CREDENTIAL", "future-secret");
         pty_command.env("CUSTOM", "kept");
-        scrub_pty_command(&mut pty_command);
+        scrub_pty_command(&mut pty_command, None);
         assert_eq!(
             pty_command.get_env("CUSTOM"),
             Some(std::ffi::OsStr::new("kept"))
