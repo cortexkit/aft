@@ -345,6 +345,19 @@ describe("Pi background notifications", () => {
     expect(state.wakeHardStopped).toBe(false);
   });
 
+  test("a result the agent already has leaves no reminder about the end of its task", () => {
+    for (const task of ["task-1", "task-2"]) {
+      markExplicitControl("s1", task, false);
+      ingestBgCompletions("s1", [completion(task, "npm test")]);
+    }
+    const state = sessionBgStates.get("s1");
+    expect(state?.pendingPatternMatches).toHaveLength(2);
+
+    consumeBgCompletion("s1", "task-1");
+
+    expect(state?.pendingPatternMatches.map((match) => match.task_id)).toEqual(["task-2"]);
+  });
+
   test("markExplicitControl retroactively converts already-pending completion to pattern match", () => {
     // Race: bash spawns → trackBgTask, completion push frame arrives →
     // ingestBgCompletions queues into pendingCompletions, THEN bash_watch
