@@ -873,6 +873,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 .await
             }
         };
+        if let Err(error) =
+            tool_provider::admit_host_catalog(&identity.harness, call.preset.as_deref(), &call.name)
+        {
+            return send_provider_error(tx, metrics, frame, error).await;
+        }
         if call.name == "bash_ack_completions" && runner_notices::runner_route(&identity) {
             return send_provider_error(
                 tx,
@@ -1117,7 +1122,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
     // The call's preset decides its role. A v1 call was refused at admission
     // already; a legacy call is refused here, before anything runs, with the
     // same error frame a v1 refusal gets.
-    let role = match call.caller_role(route_scope.filter(|_| agent_tool)) {
+    let tool_scope = route_scope.filter(|_| agent_tool);
+    let role = match call.caller_role(tool_scope) {
         Ok(role) => role,
         Err(error) => {
             if route_scope.is_some() && agent_tool && call.preset.is_none() {
@@ -1131,7 +1137,17 @@ pub(super) async fn handle_tool_call_with_capabilities(
             return send_provider_error(tx, metrics, frame, error).await;
         }
     };
-    let worker_preset = role.is_worker() && call.preset.as_deref() == Some("worker");
+    if identity.role != tool_provider::RouteRole::ToolProviderV1 && agent_tool {
+        if let Err(error) =
+            tool_provider::admit_host_catalog(&identity.harness, call.preset.as_deref(), &call.name)
+        {
+            return send_provider_error(tx, metrics, frame, error).await;
+        }
+    }
+    // The unscoped plugin's worker flag keeps its legacy shell behavior; it
+    // does not select a catalog or a frozen worker plan.
+    let uses_catalog = call.preset.is_some() || tool_scope.is_some();
+    let worker_preset = uses_catalog && role.is_worker();
     if agent_tool && call.preset.is_none() && route_scope.is_none() {
         metrics.record_presetless_tool_call(&identity.harness);
     }
@@ -1210,8 +1226,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         &arguments,
         identity.project_root.as_path(),
     );
-    format_context.reply_tool_names =
-        tool_provider::reply_tool_names(identity.role, call.preset.as_deref());
+    format_context.reply_tool_names = tool_provider::reply_tool_names(identity.role, uses_catalog);
     format_context.argument_notes.ignored = call.ignored_arguments;
     format_context.worker_session = role.is_worker();
     format_context.bash_hint_names =
@@ -1629,7 +1644,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             worker_preset,
             access_grants::alfonso_worker(&identity),
             identity.role == tool_provider::RouteRole::ToolProviderV1,
-            remote_policy::source(&identity, call.preset.as_deref()),
+            remote_policy::source(&identity, uses_catalog.then(|| role.preset().name())),
             reply_budget,
         );
         return Ok(());

@@ -35,12 +35,14 @@ mod clear_meaning;
 pub(super) use clear_meaning::settle_arguments;
 mod attach;
 mod catalog_contract;
+mod mcp_catalog;
 #[cfg(test)]
 pub(super) use catalog_contract::describe;
 pub(super) use catalog_contract::{
     describe_with_overrides, supports_reply_custody, validate_catalog_request,
     validate_catalog_request_with_default,
 };
+pub(super) use mcp_catalog::admit_host_catalog;
 mod call_log;
 mod catalog_guides;
 pub(super) mod description_parts;
@@ -841,7 +843,7 @@ pub(super) fn catalog_for_request(
         powershell_available,
         (runon, revision_reads),
         worker_wait_max_ms,
-        (false, false),
+        (false, false, ""),
         HeadSettings::from_config(&crate::config::Config::default()),
         None,
     )
@@ -895,7 +897,7 @@ pub(super) fn catalog_for_route(
         powershell_available,
         offers,
         worker_wait_max_ms,
-        (confined, false),
+        (confined, false, ""),
         head,
         None,
     )
@@ -912,10 +914,11 @@ pub(super) fn catalog_for_route_with_override(
     powershell_available: bool,
     offers: (bool, bool),
     worker_wait_max_ms: u64,
-    (confined, custody): (bool, bool),
+    (confined, custody, harness): (bool, bool, &str),
     head: HeadSettings,
     text_override: Option<&text_overrides::Selection>,
 ) -> Result<RenderedCatalog, ErrorBody> {
+    let host_tools = mcp_catalog::presetless_tools(harness, request.preset.as_deref());
     render_catalog(
         request,
         preset,
@@ -928,6 +931,7 @@ pub(super) fn catalog_for_route_with_override(
             rich_ui: false,
             custody,
             awaited_work: preset == CatalogPreset::Worker && super::awaited_work::available(),
+            host_tools,
             head,
         },
         text_override,
@@ -940,10 +944,11 @@ pub(super) fn catalog_for_rich_ui_request(
     disabled: &[String],
     revision_reads: bool,
     worker_wait_max_ms: u64,
-    confined: bool,
+    (confined, harness): (bool, &str),
     head: HeadSettings,
     text_override: Option<&text_overrides::Selection>,
 ) -> Result<Value, ErrorBody> {
+    let host_tools = mcp_catalog::presetless_tools(harness, request.preset.as_deref());
     render_catalog(
         request,
         preset,
@@ -956,6 +961,7 @@ pub(super) fn catalog_for_rich_ui_request(
             rich_ui: true,
             custody: false,
             awaited_work: false,
+            host_tools,
             head,
         },
         text_override,
@@ -978,6 +984,7 @@ struct RenderOptions {
     rich_ui: bool,
     custody: bool,
     awaited_work: bool,
+    host_tools: Option<&'static [&'static str]>,
     /// What a runner head's catalog follows; unused for every other catalog.
     head: HeadSettings,
 }
@@ -1187,6 +1194,11 @@ fn render_catalog_answer(
     }
     if options.confined {
         confined::narrow(&mut answer.tools, preset);
+    }
+    if let Some(tools) = options.host_tools {
+        answer
+            .tools
+            .retain(|tool| tools.contains(&tool.name.as_str()));
     }
     // A runner head's edit mode follows the same rule as a plugin session's:
     // hashline edits need the configured mode, an `edit` to take the patch
@@ -2536,6 +2548,9 @@ impl LedgerEdge {
         >(copy_call_json(body, 0)) else {
             return Err(decoded);
         };
+        if admit_host_catalog(&identity.harness, call.preset.as_deref(), &call.name).is_err() {
+            return Err(decoded);
+        }
         route_head_call_name(&mut call, identity.scope.as_ref().map(|stamp| stamp.kind));
         let gate_checked = matches!(
             &prerequisites.step_resume,
@@ -4644,11 +4659,9 @@ fn admit_arguments_for(
 /// breaker's advice and the kill-deadline sentence (all of which read
 /// [`CallerRole::is_worker`]), and, for `Reader`, which tools a call may use.
 ///
-/// Without a preset, a legacy route takes it from the `worker_session` flag the
-/// AFT plugins set beside the call. With one, every route takes
-/// it from the catalog preset the call names ([`resolve_caller_role`]), the same
-/// preset the runner fetched its catalog with. Neither the scope's kind nor
-/// the call's arguments ever decide it.
+/// A named catalog preset wins. Without one, a scoped route uses the role
+/// declared by its scope, and an unscoped legacy route can use the AFT plugin's
+/// `worker_session` flag. Tool arguments never decide the role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CallerRole {
     #[default]
@@ -4658,6 +4671,14 @@ pub enum CallerRole {
 }
 
 impl CallerRole {
+    pub(super) fn preset(self) -> CatalogPreset {
+        match self {
+            Self::Head => CatalogPreset::Head,
+            Self::Worker => CatalogPreset::Worker,
+            Self::Reader => CatalogPreset::Reader,
+        }
+    }
+
     pub(crate) fn from_preset(preset: CatalogPreset) -> Self {
         match preset {
             CatalogPreset::Head => Self::Head,
@@ -4694,11 +4715,11 @@ pub(crate) const UNSCOPED_DEFAULT_PRESET: CatalogPreset = CatalogPreset::Head;
 /// registered names even when it is a plugin subagent's call.
 pub(super) fn reply_tool_names(
     role: RouteRole,
-    preset: Option<&str>,
+    uses_catalog: bool,
 ) -> crate::host_tool_names::ReplyToolNames {
     use crate::host_tool_names::ReplyToolNames;
 
-    if role == RouteRole::ToolProviderV1 || preset.is_some() {
+    if role == RouteRole::ToolProviderV1 || uses_catalog {
         ReplyToolNames::Bare
     } else {
         ReplyToolNames::Plugin
@@ -4726,18 +4747,56 @@ pub(super) fn resolve_caller_role(
     route_scope: Option<ScopeKind>,
     plugin_worker_flag: bool,
 ) -> Result<CallerRole, ErrorBody> {
+    resolve_role(
+        preset,
+        route_scope,
+        RoleRequest::Call { plugin_worker_flag },
+    )
+}
+
+enum RoleRequest {
+    Call { plugin_worker_flag: bool },
+    Discovery { worker_program: bool },
+}
+
+pub(super) fn resolve_discovery_role(
+    route_scope: Option<ScopeKind>,
+    worker_program: bool,
+) -> CallerRole {
+    resolve_role(None, route_scope, RoleRequest::Discovery { worker_program })
+        .expect("a catalog discovery request has a default role")
+}
+
+fn resolve_role(
+    preset: Option<&str>,
+    route_scope: Option<ScopeKind>,
+    request: RoleRequest,
+) -> Result<CallerRole, ErrorBody> {
     match (preset, route_scope) {
         (Some(name), _) => {
             CatalogPreset::parse("preset", Some(name)).map(CallerRole::from_preset)
         }
         (None, Some(ScopeKind::Head)) => Ok(CallerRole::Head),
         (None, Some(ScopeKind::Worker)) => Ok(CallerRole::Worker),
-        (None, Some(_)) => Err(errors::invalid_request(
-            "preset",
-            "a tool call on a route bound under a scope other than \"head\" or \"worker\" must name its catalog preset (\"head\", \"worker\" or \"reader\")",
-        )),
-        (None, None) if plugin_worker_flag => Ok(CallerRole::Worker),
-        (None, None) => Ok(CallerRole::from_preset(UNSCOPED_DEFAULT_PRESET)),
+        (None, scope) => match request {
+            // Programs discover their tools without a preset on a run scope,
+            // then name a preset on their calls. Other discovery routes keep
+            // their historical head default even if calls must name a preset.
+            RoleRequest::Discovery { worker_program } => Ok(if worker_program {
+                CallerRole::Worker
+            } else {
+                CallerRole::from_preset(UNSCOPED_DEFAULT_PRESET)
+            }),
+            RoleRequest::Call { .. } if scope.is_some() => Err(errors::invalid_request(
+                "preset",
+                "a tool call on a route bound under a scope must name its catalog preset (\"head\", \"worker\" or \"reader\")",
+            )),
+            RoleRequest::Call { plugin_worker_flag } => Ok(if plugin_worker_flag {
+                CallerRole::Worker
+            } else {
+                CallerRole::from_preset(UNSCOPED_DEFAULT_PRESET)
+            }),
+        },
     }
 }
 
@@ -4927,6 +4986,7 @@ mod tests {
                         rich_ui: false,
                         custody: false,
                         awaited_work,
+                        host_tools: None,
                         head: HeadSettings {
                             local_secrets,
                             ..HeadSettings::from_config(&crate::config::Config::default())
@@ -6080,7 +6140,7 @@ mod tests {
                 available,
                 (runon, false),
                 crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-                (false, false),
+                (false, false, ""),
                 head_settings(fixture),
                 selected.as_ref(),
             )
@@ -8379,6 +8439,7 @@ pub(in crate::subc) mod route_tests {
     mod carrier_samples;
     #[path = "../../rich_ui/admission/route_tests.rs"]
     mod operation_admission;
+    mod presetless_catalog;
     mod thalamus_fork_samples;
 
     use super::super::*;
@@ -8569,10 +8630,8 @@ pub(in crate::subc) mod route_tests {
         disabled: Vec<String>,
     ) -> WriterFrame {
         let scope = serde_json::from_value(json!({"owner": {"kind": "direct"}, "ref": "scope", "scope_epoch": 1, "kind": "head", "owner_authorized": true})).unwrap();
-        // A scoped route refuses a tool call that names no preset, so the
-        // tool calls these tests send under a head scope name `head`, as a
-        // runner that fetched the head catalog would. Role operations and
-        // management ops carry no preset.
+        // Most route fixtures model a runner that names the catalog it fetched.
+        // Role operations and management ops carry no preset.
         let mut body = body;
         let is_tool_call = body
             .get("name")
