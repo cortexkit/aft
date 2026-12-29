@@ -62,35 +62,24 @@ async fn answers(stream: &mut tokio::net::TcpStream, expected: &[u64]) -> (Vec<F
     panic!("the calls did not finish");
 }
 
-fn assert_hidden(filtered: &Frame, open: &Frame, hidden: &str, allowed: &str) {
-    let filtered = tool_result_body(filtered);
-    let open = tool_result_body(open);
-    assert_eq!(filtered["isError"], false, "{filtered}");
-    assert!(filtered.to_string().contains(allowed), "{filtered}");
-    assert!(!filtered.to_string().contains(hidden), "{filtered}");
-    assert!(open.to_string().contains(hidden), "{open}");
+fn dispatch_read_rules_probe(req: RawRequest, ctx: &AppContext) -> Response {
+    match req.command.as_str() {
+        "semantic_search" => aft::commands::semantic_search::handle_semantic_search(&req, ctx),
+        "inspect" => aft::commands::inspect::handle_inspect_tool_call(&req, ctx),
+        _ => real_configure_bridge_dispatch(req, ctx),
+    }
 }
 
 #[test]
 fn personal_read_rules_isolate_two_callers_of_the_same_project() {
-    run_subc_bridge_test(
+    run_subc_bridge_production_test_with_dispatch(
         "personal_read_rules_isolate_two_callers_of_the_same_project",
         Duration::from_secs(90),
         |input| async move {
             let FakeDaemonSession {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
-            bind(&mut stream, &root1).await;
-            bind_chat(
-                &mut stream,
-                &root1,
-                CH + 1,
-                411,
-                "opencode",
-                "head",
-                "other-personal-session",
-            )
-            .await;
+            let indexed = json!({"indexes":{"trigram":true,"semantic":false,"callgraph":true}});
             std::fs::create_dir(root1.join("vault")).unwrap();
             std::fs::write(root1.join("open.ts"), "export function openReadRule() {}\nopenReadRule();\n// TODO: open read-rule-marker\n").unwrap();
             std::fs::write(root1.join("vault/hidden.ts"), "import { openReadRule } from '../open';\nexport function hiddenReadRule() { openReadRule(); }\n// TODO: hidden read-rule-marker\n").unwrap();
@@ -99,6 +88,29 @@ fn personal_read_rules_isolate_two_callers_of_the_same_project() {
                 "openReadRule();\n// read-rule-marker\n",
             )
             .unwrap();
+            bind_chat_configured(
+                &mut stream,
+                &root1,
+                CH,
+                410,
+                "opencode",
+                "head",
+                "personal-test",
+                indexed.clone(),
+            )
+            .await;
+            bind_chat_configured(
+                &mut stream,
+                &root1,
+                CH + 1,
+                411,
+                "opencode",
+                "head",
+                "other-personal-session",
+                indexed,
+            )
+            .await;
+            let mut failed = Vec::new();
             for (i, (name, args, hidden, allowed)) in [
             ("grep", json!({"pattern":"read-rule-marker"}), "hidden.ts", "example.ts"),
             ("grep", json!({"pattern":"read-rule-marker","path":"."}), "hidden.ts", "example.ts"),
@@ -114,15 +126,22 @@ fn personal_read_rules_isolate_two_callers_of_the_same_project() {
             submit(&mut stream, CH, id, name, args.clone(), Some(rules(&[("vault/*", "deny"), ("vault/example.ts", "allow")]))).await;
             submit(&mut stream, CH + 1, id + 1, name, args, None).await;
             let (replies, asks) = answers(&mut stream, &[id, id + 1]).await;
-            assert_hidden(&replies[0], &replies[1], hidden, allowed);
+            let filtered = tool_result_body(&replies[0]);
+            let open = tool_result_body(&replies[1]);
             let text = tool_result_text(&replies[0]);
-            assert!(text.contains(" left out by read rules."), "{name}: {text}");
-            assert!(tool_result_body(&replies[0]).get("structuredContent").is_none());
-            assert!(asks.iter().all(|ask| ask["in_reply_to"] != id || !ask.to_string().contains("hidden.ts")), "{asks:?}");
+            if filtered["isError"] != false || !filtered.to_string().contains(allowed)
+                || filtered.to_string().contains(hidden) || !open.to_string().contains(hidden)
+                || !text.contains(" left out by read rules.") || filtered.get("structuredContent").is_some()
+                || asks.iter().any(|ask| ask["in_reply_to"] == id && ask.to_string().contains("hidden.ts"))
+            {
+                failed.push(format!("{name}: filtered {filtered}; open {open}; asks {asks:?}"));
+            }
         }
+            assert!(failed.is_empty(), "{}", failed.join("\n"));
             send_connection_goodbye(&mut stream).await;
         },
         |_, _, _| {},
+        dispatch_read_rules_probe,
     );
 }
 
@@ -135,17 +154,7 @@ fn personal_read_rules_refuse_bad_members_and_disclose_unknown() {
             let FakeDaemonSession {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
-            bind_chat_mode(
-                &mut stream,
-                &root1,
-                CH,
-                410,
-                "opencode",
-                "head",
-                "personal-test",
-                Some(subc_protocol::call_mode::CallMode::Codemode),
-            )
-            .await;
+            bind(&mut stream, &root1).await;
             bind_route1(&mut stream, &root1).await;
             std::fs::write(root1.join("opened.txt"), "unique rule test needle\n").unwrap();
             for (i, invalid) in [
@@ -176,6 +185,7 @@ fn personal_read_rules_refuse_bad_members_and_disclose_unknown() {
                 assert_eq!(body["detail"]["field"], "read_rules", "{body}");
                 assert!(body.to_string().contains("nothing was searched"), "{body}");
             }
+            let mut plain_text = None;
             for (corr, member) in [
                 (440, None),
                 (
@@ -201,15 +211,14 @@ fn personal_read_rules_refuse_bad_members_and_disclose_unknown() {
                 let (replies, _) = answers(&mut stream, &[corr]).await;
                 let body = tool_result_body(&replies[0]);
                 assert!(body.to_string().contains("opened.txt"), "{body}");
+                assert!(body.get("structuredContent").is_none());
+                let text = tool_result_text(&replies[0]);
                 if corr == 442 {
-                    assert_eq!(body["structuredContent"]["read_rules"], "unknown", "{body}");
-                    assert!(tool_result_text(&replies[0])
-                        .contains("files that they close may be in this result."));
+                    assert!(text.contains("files that they close may be in this result."));
+                } else if corr == 441 {
+                    assert_eq!(plain_text.as_deref(), Some(text.as_str()));
                 } else {
-                    assert!(
-                        body["structuredContent"].get("read_rules").is_none(),
-                        "{body}"
-                    );
+                    plain_text = Some(text);
                 }
             }
             send_frame(&mut stream, Frame::build(
@@ -425,16 +434,18 @@ fn personal_read_rules_hide_zoom_sources_and_conflicted_files() {
             let FakeDaemonSession {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
-            std::fs::write(
-                root1.join("entry.ts"),
-                "export { readRuleTarget } from './protected';\n",
-            )
-            .unwrap();
-            std::fs::write(
-                root1.join("protected.ts"),
-                "export function readRuleTarget() { return 'CLOSED_ZOOM_BODY'; }\n",
-            )
-            .unwrap();
+            for name in ["open-first", "filtered-first"] {
+                std::fs::write(
+                    root1.join(format!("entry-{name}.ts")),
+                    format!("export {{ readRuleTarget }} from './protected-{name}';\n"),
+                )
+                .unwrap();
+                std::fs::write(
+                    root1.join(format!("protected-{name}.ts")),
+                    "export function readRuleTarget() { return 'CLOSED_ZOOM_BODY'; }\n",
+                )
+                .unwrap();
+            }
             for file in ["open-conflict.txt", "protected-conflict.txt"] {
                 std::fs::write(
                     root1.join(file),
@@ -452,48 +463,54 @@ fn personal_read_rules_hide_zoom_sources_and_conflicted_files() {
             }
             bind(&mut stream, &root1).await;
             let list = rules(&[("protected*", "deny")]);
-            for (index, (tool, args, closed, control)) in [
-                (
-                    "zoom",
-                    json!({"batch":[{"target":"entry.ts","symbols":"readRuleTarget"}]}),
-                    "protected.ts",
-                    "CLOSED_ZOOM_BODY",
-                ),
-                (
-                    "conflicts",
-                    json!({}),
-                    "protected-conflict.txt",
-                    "open-conflict.txt",
-                ),
-            ]
-            .into_iter()
-            .enumerate()
+            for (index, (name, filtered_first)) in [("open-first", false), ("filtered-first", true)]
+                .into_iter()
+                .enumerate()
             {
-                let corr = 470 + (index as u64) * 2;
-                submit(&mut stream, CH, corr, tool, args.clone(), None).await;
-                let (replies, _) = answers(&mut stream, &[corr]).await;
-                let original = tool_result_body(&replies[0]).to_string();
-                assert!(
-                    original.contains(control) && (tool == "zoom" || original.contains(closed)),
-                    "{original}"
-                );
-                submit(&mut stream, CH, corr + 1, tool, args, Some(list.clone())).await;
-                let (replies, asks) = answers(&mut stream, &[corr + 1]).await;
-                let filtered = tool_result_body(&replies[0]).to_string();
-                assert!(!filtered.contains(closed), "{filtered}");
-                assert!(!filtered.contains("CLOSED_ZOOM_BODY"), "{filtered}");
-                assert!(
-                    asks.iter().all(|ask| !ask.to_string().contains(closed)),
-                    "{asks:?}"
-                );
-                if tool == "conflicts" {
-                    assert!(filtered.contains(control), "{filtered}");
+                let target = format!("entry-{name}.ts");
+                let closed = format!("protected-{name}.ts");
+                let args = json!({"batch":[{"target":target,"symbols":"readRuleTarget"}]});
+                for (offset, filtered) in [filtered_first, !filtered_first].into_iter().enumerate()
+                {
+                    let corr = 470 + (index as u64) * 2 + offset as u64;
+                    submit(
+                        &mut stream,
+                        CH,
+                        corr,
+                        "zoom",
+                        args.clone(),
+                        filtered.then(|| list.clone()),
+                    )
+                    .await;
+                    let (replies, asks) = answers(&mut stream, &[corr]).await;
+                    let result = tool_result_body(&replies[0]).to_string();
+                    assert_eq!(result.contains("CLOSED_ZOOM_BODY"), !filtered, "{result}");
+                    if filtered {
+                        assert!(!result.contains(&closed), "{result}");
+                        assert!(
+                            asks.iter().all(|ask| !ask.to_string().contains(&closed)),
+                            "{asks:?}"
+                        );
+                    }
                 }
             }
+            submit(&mut stream, CH, 474, "conflicts", json!({}), None).await;
+            let (replies, _) = answers(&mut stream, &[474]).await;
+            assert_hidden_after_conflict_control(&replies[0], false);
+            submit(&mut stream, CH, 475, "conflicts", json!({}), Some(list)).await;
+            let (replies, _) = answers(&mut stream, &[475]).await;
+            assert_hidden_after_conflict_control(&replies[0], true);
             send_connection_goodbye(&mut stream).await;
         },
         |_, _, _| {},
     );
+}
+
+fn assert_hidden_after_conflict_control(frame: &Frame, filtered: bool) {
+    let text = tool_result_text(frame);
+    assert!(text.contains("open-conflict.txt"), "{text}");
+    assert_eq!(text.contains("protected-conflict.txt"), !filtered, "{text}");
+    assert_eq!(text.contains("left out by read rules"), filtered, "{text}");
 }
 
 #[test]

@@ -182,3 +182,53 @@ fn resolved(path: &Path) -> Option<PathBuf> {
         .ok()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personal_read_rules_survive_the_structured_retention_projection() {
+        let encoded = RawValue::from_string(
+            r#"{"version":1,"rules":[{"resource":"*","effect":"deny"}]}"#.into(),
+        )
+        .unwrap();
+        let RuleList::Known(compiled) = RuleList::parse(&encoded).unwrap() else {
+            unreachable!()
+        };
+        let root = Path::new(".");
+        let filter = RuleFilter::new(compiled, root, root, false);
+        filter.note(Path::new("denied.txt"), aft_base::read_rules::Effect::Deny);
+        filter.note(Path::new("ask.txt"), aft_base::read_rules::Effect::Ask);
+
+        for (rules, expected) in [
+            (CallRules::Known(filter), json!({"omitted":2,"ask":1})),
+            (CallRules::Unknown, json!("unknown")),
+        ] {
+            let mut result = ToolCallResult {
+                response: Response::success("read-rules-test", json!({})),
+                text: "Grep results".into(),
+            };
+            rules.disclose(&mut result);
+            let frame = super::super::wire::build_tool_response_frame_with_limit(
+                PROTOCOL_VERSION,
+                RouteChannel {
+                    channel: 1,
+                    epoch: 1,
+                },
+                1,
+                Flags::new(false, Priority::Interactive, false),
+                &result,
+                super::super::wire::ToolResponsePolicy::for_retention(),
+                64 * 1024,
+            )
+            .unwrap();
+            let body: Value = serde_json::from_slice(frame.body()).unwrap();
+            let body = body.get("result").unwrap_or(&body);
+            assert_eq!(body["structuredContent"]["read_rules"], expected, "{body}");
+            assert!(
+                !body.to_string().contains("denied.txt") && !body.to_string().contains("ask.txt")
+            );
+        }
+    }
+}
