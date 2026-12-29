@@ -614,6 +614,7 @@ fn a_reader_that_is_gone_ends_help_quietly_but_not_a_document() {
         &["--version"],
         &["profile", "--help"],
         &["backups", "--help"],
+        &["doctor", "--help"],
     ] {
         assert_eq!(run(args), (Some(0), String::new()), "{args:?}");
     }

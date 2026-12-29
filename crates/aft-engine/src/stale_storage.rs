@@ -127,7 +127,7 @@ fn run_at(work: &mut Work, db: &DbMutex, storage: &Path, caches: &BTreeSet<PathB
     #[cfg(target_os = "linux")]
     if due(work.images_due) && allowed(storage) {
         if let Err(error) = aft_base::pinned_executable::ImageCleanup::run(storage) {
-            log::debug!("could not sweep unused Linux executable pins: {error}");
+            tracing::debug!(error = %error, "could not look for unused copies of the AFT program");
         }
         work.images_due = Some(now + REST);
     }

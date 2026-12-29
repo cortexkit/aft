@@ -701,7 +701,7 @@ impl PinnedExecutable {
                 // Task storage can be on another filesystem. Keep the symlink;
                 // cleanup checks whether a running command's gh path uses it.
                 Err(error) => {
-                    log::debug!("retaining Linux task startup image without a lease: {error}")
+                    tracing::debug!(error = %error, "keeping a command's program copy without a lease");
                 }
             }
         }

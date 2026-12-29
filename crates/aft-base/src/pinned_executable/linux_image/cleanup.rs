@@ -121,10 +121,10 @@ fn remove_image(image: &Path, _lock: File) -> usize {
     // Keep the lock pathname for publishers already waiting on its inode.
     match fs::remove_file(image) {
         Ok(()) => {
-            log::info!(
-                "removed unused Linux executable pin {} ({} bytes)",
-                image.display(),
-                meta.len()
+            tracing::info!(
+                path = %image.display(),
+                bytes = meta.len(),
+                "removed an unused copy of the AFT program"
             );
             1
         }
