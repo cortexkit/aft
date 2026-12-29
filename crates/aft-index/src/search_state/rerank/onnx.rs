@@ -291,6 +291,18 @@ impl OnnxReranker {
         }
     }
 
+    /// Once the runtime arrives, bypass the worker's cooldown for that failure only.
+    pub(super) fn retry_missing_runtime(&self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(&*state, WorkerState::Failed { reason, .. } if missing_runtime(reason)) {
+            *state = WorkerState::NotStarted;
+        }
+    }
+
     /// The worker's queue when it is ready; otherwise start it (once, or again
     /// after `RETRY_AFTER` following a failure) and say why it cannot serve.
     fn ready_sender(&self) -> Result<Sender<Job>, RerankError> {
@@ -333,6 +345,14 @@ impl OnnxReranker {
     }
 }
 
+const MODEL_UNAVAILABLE: &str = "model unavailable: ";
+
+pub(super) fn missing_runtime(error: &str) -> bool {
+    error
+        .strip_prefix(MODEL_UNAVAILABLE)
+        .is_some_and(|reason| reason.starts_with(crate::ort_pin::ONNX_RUNTIME_MISSING_PREFIX))
+}
+
 fn worker_main(shared: Arc<Shared>, loader: ScorerLoader, keep_alive: Option<Arc<OnnxReranker>>) {
     let mut scorer = match loader() {
         Ok(scorer) => scorer,
@@ -342,7 +362,7 @@ fn worker_main(shared: Arc<Shared>, loader: ScorerLoader, keep_alive: Option<Arc
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = WorkerState::Failed {
-                reason: format!("model unavailable: {reason}"),
+                reason: format!("{MODEL_UNAVAILABLE}{reason}"),
                 at: Instant::now(),
             };
             return;

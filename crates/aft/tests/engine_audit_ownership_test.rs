@@ -32,6 +32,7 @@ struct Slice {
 
 const SEMANTIC_MODULE_PREFIX: &str = "crates/aft-tools/src/commands/semantic_search/";
 const SEARCH_STATE_PREFIX: &str = "crates/aft-index/src/search_state/";
+const ORT_INSTALL_PREFIX: &str = "crates/aft-index/src/ort_install/";
 const ENGINE_FIXTURE_PREFIX: &str = "benchmarks/aft-search/engine-fixtures/";
 const ENGINE_TEST_PREFIX: &str = "crates/aft/tests/engine_";
 const RANKING_DIRECTORY: &str = "crates/aft/src/ranking";
@@ -391,6 +392,11 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-inspect/src/inspect/manager/flight_lifetime.rs",
             ],
         },
+        Slice {
+            id: "onnx-runtime-install",
+            fence: vec![FenceRule::Prefix(ORT_INSTALL_PREFIX)],
+            landed_paths: vec![],
+        },
     ]
 }
 
@@ -461,6 +467,7 @@ fn constraint_paths(root: &Path) -> BTreeSet<String> {
         &mut paths,
     );
     collect_files(root, "crates/aft-index/src/search_state", &mut paths);
+    collect_files(root, ORT_INSTALL_PREFIX, &mut paths);
     collect_files(root, "benchmarks/aft-search/engine-fixtures", &mut paths);
 
     for entry in fs::read_dir(root.join("crates/aft/tests")).expect("read engine tests") {

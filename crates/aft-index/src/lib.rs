@@ -31,6 +31,7 @@ pub mod local_embed;
 pub mod luau;
 pub mod memory_census;
 mod model_download;
+mod ort_install;
 pub mod ort_pin;
 pub mod query_shape;
 pub mod search_b2;
