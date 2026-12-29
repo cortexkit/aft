@@ -43,6 +43,7 @@ impl DoorLaunch {
         if programs.is_empty() {
             return Ok(None);
         }
+        let path = shims::prepend_to_path(&task.paths.io_dir, &mut initial)?;
         let command_names = Arc::new(env.keys().map(OsString::from).collect::<BTreeSet<_>>());
         let scopes = Arc::new(self.eligible.scopes().clone());
         let inventory = LaunchInventory {
@@ -56,14 +57,14 @@ impl DoorLaunch {
             self.eligible
                 .bind_with_launch(initial.clone(), self.decision, Some(inventory))?;
         let endpoint = listener.endpoint().canonicalize()?;
-        let path = shims::install(
+        shims::install(
             &task.paths.io_dir,
             &fallback,
             &endpoint,
             &programs,
             &self.policies,
             &cwd,
-            &mut initial,
+            &initial,
             &command_names,
         )?;
         plan.enable_program_door(&listener)

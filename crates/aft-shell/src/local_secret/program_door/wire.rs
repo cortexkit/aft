@@ -79,7 +79,7 @@ impl Request {
             working_directory,
             initial.keys(),
             current,
-            |name, value| initial.get(name) == Some(value),
+            |name, value| initial.get(name).is_some_and(|initial| initial == value),
         )
     }
 

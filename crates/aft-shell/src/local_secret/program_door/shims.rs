@@ -40,36 +40,35 @@ pub(super) fn discover(
     cwd: &Path,
     environment: &Environment,
 ) -> BTreeMap<String, PathBuf> {
+    let enabled = |name| {
+        name != "gh" && name != "sudo" && door.serves(name) && policies.get(name) != Some(&Inside)
+    };
     let names = asked_programs::PROGRAMS
         .iter()
-        .flat_map(|row| {
-            std::iter::once(row.primary.name).chain(row.alias.as_ref().map(|alias| alias.name))
+        .flat_map(|program| {
+            std::iter::once(&program.primary)
+                .chain(program.alias.as_ref())
+                .filter(|invocation| enabled(invocation.name))
+                .filter(move |invocation| match invocation.calls {
+                    CallRule::Only(Only::Subcommands(words)) => shim_policy::remaining_words(
+                        words,
+                        shim_policy::suppressed_word(
+                            asked_programs::ProgramEntry {
+                                program,
+                                invocation,
+                            },
+                            policies,
+                        ),
+                    )
+                    .next()
+                    .is_some(),
+                    _ => true,
+                })
+                .map(|invocation| invocation.name)
         })
-        .chain(
-            policies
-                .iter()
-                .filter_map(|(name, policy)| (*policy == Ask).then_some(name.as_str())),
-        )
-        .filter(|&name| {
-            name != "gh"
-                && name != "sudo"
-                && door.serves(name)
-                && policies.get(name) != Some(&Inside)
-        })
-        .filter(|name| {
-            let Some(entry) = asked_programs::lookup(name) else {
-                return true;
-            };
-            match entry.invocation.calls {
-                CallRule::Only(Only::Subcommands(words)) => shim_policy::remaining_words(
-                    words,
-                    shim_policy::suppressed_word(entry, policies),
-                )
-                .next()
-                .is_some(),
-                _ => true,
-            }
-        })
+        .chain(policies.iter().filter_map(|(name, policy)| {
+            (*policy == Ask && enabled(name.as_str())).then_some(name.as_str())
+        }))
         .collect::<BTreeSet<_>>();
     let path = environment
         .get(OsStr::new("PATH"))
@@ -100,9 +99,9 @@ pub(super) fn install(
     programs: &BTreeMap<String, PathBuf>,
     policies: &BTreeMap<String, SandboxProgramPolicy>,
     cwd: &Path,
-    environment: &mut Environment,
+    environment: &Environment,
     command_names: &BTreeSet<OsString>,
-) -> io::Result<OsString> {
+) -> io::Result<()> {
     let image = task_executable(task_io);
     let root = image.parent().expect("task image has a parent");
     let shims = root.join(SHIMS);
@@ -113,17 +112,26 @@ pub(super) fn install(
         // task its own file so replacement of the original cannot change it.
         aft_base::pinned_executable::link_or_copy(fallback_image, &image)?;
     }
-
-    let old = environment
-        .get(OsStr::new("PATH"))
-        .map(OsString::as_os_str)
-        .unwrap_or_else(|| OsStr::new("/usr/bin:/bin"));
-    let path = std::env::join_paths(
-        std::iter::once(shims.clone())
-            .chain(std::env::split_paths(old).filter(|entry| entry != &shims)),
-    )
-    .map_err(io::Error::other)?;
-    environment.insert("PATH".into(), path.clone());
+    if let Some(gh_dir) = environment.get(OsStr::new(crate::gh_shim_paths::GH_SHIMS_DIR_ENV)) {
+        let gh_dir = Path::new(gh_dir);
+        if gh_dir != shims {
+            // Unpinned launches may have prepared gh in a shared directory.
+            // Reuse that managed entry beside the asking shims.
+            let gh = gh_dir.join("gh");
+            let retained = shims.join("gh");
+            match fs::symlink_metadata(&gh) {
+                Ok(meta) if meta.is_symlink() => {
+                    symlink(gh_dir.join(fs::read_link(gh)?), retained)?
+                }
+                Ok(meta) if meta.is_file() => {
+                    fs::copy(gh, retained)?;
+                }
+                Ok(_) => return Err(io::Error::other("unexpected gh shim file type")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
 
     let home = environment
         .get(OsStr::new("HOME"))
@@ -194,7 +202,24 @@ pub(super) fn install(
         .open(root.join(MANIFEST))?;
     let mut writer = io::BufWriter::new(file);
     serde_json::to_writer(&mut writer, &manifest)?;
-    writer.flush()?;
+    writer.flush()
+}
+
+pub(super) fn prepend_to_path(
+    task_io: &Path,
+    environment: &mut Environment,
+) -> io::Result<OsString> {
+    let shims = task_io.join(TASK_IMAGE_DIR).join(SHIMS);
+    let old = environment
+        .get(OsStr::new("PATH"))
+        .map(OsString::as_os_str)
+        .unwrap_or_else(|| OsStr::new("/usr/bin:/bin"));
+    let path = std::env::join_paths(
+        std::iter::once(shims.clone())
+            .chain(std::env::split_paths(old).filter(|entry| entry != &shims)),
+    )
+    .map_err(io::Error::other)?;
+    environment.insert("PATH".into(), path.clone());
     Ok(path)
 }
 

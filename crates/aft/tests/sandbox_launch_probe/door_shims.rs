@@ -21,15 +21,17 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        // Keep the task artifacts and the test binary on the same filesystem
-        // when possible, so startup retention can use a link instead of a copy.
+        // The helper deploys the fixture binary on the temp filesystem so
+        // each task can link it in its startup image instead of copying it.
         let binary = aft_binary();
-        let root = tempfile::tempdir_in(binary.parent().unwrap()).unwrap();
+        let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         let storage = root.path().join("storage");
         let path = project.join("bin");
         fs::create_dir_all(&path).unwrap();
         fs::create_dir_all(&storage).unwrap();
+        let closed = root.path().join("closed");
+        fs::write(&closed, "login fixture").unwrap();
         let ctx = AppContext::new(
             Box::new(aft::parser::TreeSitterProvider::new()),
             Config {
@@ -44,6 +46,7 @@ impl Fixture {
             config.git.co_author = "off".into();
             config.bash.linux_scope = false;
             config.sandbox.profile.head = SandboxMode::Standard;
+            config.sandbox.read_deny = vec![closed.clone()];
             config
                 .sandbox
                 .programs
@@ -182,11 +185,28 @@ fn native_program_door_shims_dispatch_only_the_installed_names_and_calls() {
         let (id, _) = fixture.launch(script, Some(decision.clone()));
         fixture.finish(&id)
     };
-    let out = run("command -v npm; command -v xcrun; command -v vercel || :; \
+    fixture.executable(
+        "blocked-read",
+        &format!(
+            "printf 'real blocked-read\\n'; /bin/cat {}",
+            shell_path(&fixture._root.path().join("closed"))
+        ),
+    );
+    fixture.ctx.update_config(|config| {
+        config.sandbox.profile.head = SandboxMode::Strict;
+        config
+            .sandbox
+            .programs
+            .insert("blocked-read".into(), SandboxProgramPolicy::Ask);
+    });
+    let out = run(&format!(
+        "command -v npm; command -v xcrun; command -v vercel || :; \
         npm install; cargo build; npm --prefix web publish; cargo +nightly publish; \
         xcrun notarytool submit; added-cli --help; added-cli deploy; \
-        printf 'refused=%s\\n' \"$?\"; bin/added-cli absolute-bypass; \
-        PATH=bin added-cli path-bypass");
+        printf 'refused=%s\\n' \"$?\"; {} || printf 'absolute blocked\\n'; \
+        PATH=bin blocked-read || printf 'changed PATH blocked\\n'",
+        shell_path(&fixture.path.join("blocked-read")),
+    ));
     for text in [
         "startup-image/shims/npm",
         "startup-image/shims/xcrun",
@@ -197,8 +217,8 @@ fn native_program_door_shims_dispatch_only_the_installed_names_and_calls() {
         "real xcrun notarytool submit",
         "real added --help",
         "refused=126",
-        "real added absolute-bypass",
-        "real added path-bypass",
+        "absolute blocked",
+        "changed PATH blocked",
     ] {
         assert!(out.contains(text), "missing {text:?} in {out}");
     }
@@ -206,6 +226,7 @@ fn native_program_door_shims_dispatch_only_the_installed_names_and_calls() {
         *calls.lock().unwrap(),
         ["npm", "cargo", "xcrun", "added-cli"]
     );
+    assert_eq!(out.matches("real blocked-read").count(), 2, "{out}");
     fixture.executable("vercel", "exit 0");
     assert!(run("command -v vercel").contains("startup-image/shims/vercel"));
     fs::remove_file(fixture.path.join("vercel")).unwrap();
@@ -217,10 +238,6 @@ fn native_program_door_shims_dispatch_only_the_installed_names_and_calls() {
 fn native_program_door_shims_warm_launch_cost() {
     skip_if_landlock_absent!();
     let fixture = Fixture::new();
-    assert!(
-        Path::new("/usr/bin/sudo").is_file(),
-        "measurement needs the trusted sudo shim"
-    );
     let decision: Decision = Arc::new(|_, mut connection| {
         Box::pin(async move { door::send_reply(&mut connection, &Reply::RunInside).await })
     });
@@ -229,6 +246,13 @@ fn native_program_door_shims_warm_launch_cost() {
         fixture.finish(&id);
         elapsed
     };
+    let (id, _) = fixture.launch("command -v gh; command -v sudo", Some(decision.clone()));
+    let initial = fixture.finish(&id);
+    assert!(initial.contains("startup-image/shims/gh"), "{initial}");
+    assert!(
+        initial.contains("startup-image/shims/sudo"),
+        "measurement needs the trusted sudo shim: {initial}"
+    );
     fn median(mut observations: Vec<Duration>) -> f64 {
         observations.sort_unstable();
         let mid = observations.len() / 2;
@@ -268,4 +292,6 @@ fn native_program_door_shims_warm_launch_cost() {
             "{count} installed programs: warm launch added {overhead:.3} ms"
         );
     }
+    #[cfg(target_os = "linux")]
+    super::program_door::measure_inside_round_trip_and_waiting_memory();
 }

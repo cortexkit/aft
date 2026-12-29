@@ -189,3 +189,45 @@ fn fast_scripts_only_start_the_client_for_possible_asking_words() {
         check("codesign", None, args, "client");
     }
 }
+
+#[test]
+fn shim_links_keep_the_task_image_when_the_original_aft_is_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let task_io = root.path().join("io");
+    let original = root.path().join("original");
+    let update = root.path().join("update");
+    executable(&original, b"#!/bin/sh\nprintf old\n");
+    executable(&update, b"#!/bin/sh\nprintf new\n");
+    let targets = ["cargo", "vercel"]
+        .into_iter()
+        .map(|name| (name.into(), PathBuf::from("/bin/true")))
+        .collect();
+    let mut env = Environment::new();
+    prepend_to_path(&task_io, &mut env).unwrap();
+    install(
+        &task_io,
+        &original,
+        Path::new("/unavailable"),
+        &targets,
+        &BTreeMap::new(),
+        root.path(),
+        &env,
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    fs::rename(update, &original).unwrap();
+    assert_eq!(Command::new(original).output().unwrap().stdout, b"new");
+    let shims = task_io.join(TASK_IMAGE_DIR).join(SHIMS);
+    assert_eq!(
+        Command::new(shims.join("vercel")).output().unwrap().stdout,
+        b"old"
+    );
+    assert_eq!(
+        Command::new(shims.join("cargo"))
+            .arg("publish")
+            .output()
+            .unwrap()
+            .stdout,
+        b"old"
+    );
+}

@@ -45,12 +45,14 @@ pub(super) fn programs_on_path<'a>(
     names
         .into_iter()
         .filter_map(|name| {
-            cached
-                .programs
-                .entry(name.into())
-                .or_insert_with(|| find(&directories, cwd, name))
-                .clone()
-                .map(|path| (name.into(), path))
+            let result = if let Some(result) = cached.programs.get(name) {
+                result.clone()
+            } else {
+                let result = find(&directories, cwd, name);
+                cached.programs.insert(name.into(), result.clone());
+                result
+            };
+            result.map(|path| (name.into(), path))
         })
         .collect()
 }
