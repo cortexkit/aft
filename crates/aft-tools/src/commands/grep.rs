@@ -450,6 +450,11 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         "truncated": result.truncated,
         "search_ms": (search_ms * 1000.0).round() / 1000.0,
     });
+    if offset.saturating_add(output.rendered) < output.display_total || output.counted_matches > 0 {
+        // `complete` is about the search. A program that reads only that would
+        // take the rows of this page for all matches.
+        body["matches_complete"] = serde_json::json!(false);
+    }
     if let Some(entries) = ignored_scope {
         attach_ignored_entries(&mut body, &entries);
     }

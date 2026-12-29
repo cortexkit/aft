@@ -1,0 +1,1 @@
+- Code Mode: when `grep` returns only a part of the matching lines, its result also says `matches_complete: false`.
