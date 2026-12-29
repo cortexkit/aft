@@ -542,7 +542,9 @@ impl<'a> OpsGraph<'a> {
     /// Whether a message naming any member may be shown: the session's own
     /// checkout, every member readable and every check settled.
     pub(super) fn discloses_member_paths(&self) -> bool {
-        if self.side.is_some() {
+        if self.side.is_some()
+            || aft_base::read_deny::current().is_some_and(|deny| deny.rule_filter().is_some())
+        {
             return false;
         }
         self.policy.as_deref().is_none_or(|policy| {

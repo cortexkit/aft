@@ -245,16 +245,40 @@ fn prepare(
                     let mut questions = Vec::new();
                     if matches!(run.identity.harness.as_str(), "opencode" | "opencode2") {
                         let mut seen = Vec::new();
-                        for path in questions::read_rule_paths(&request) {
+                        let mut named = questions::read_rule_paths(&request);
+                        if rule_filter.is_some() && request.command == "outline" {
+                            named.extend(request.params["directory"].as_str());
+                            if request.params["files"] == true {
+                                named.extend(request.params["file"].as_str());
+                                named.extend(
+                                    request.params["directories"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(Value::as_str),
+                                );
+                            }
+                        }
+                        for path in named {
                             let path = Path::new(path);
                             if seen.contains(&path) {
                                 continue;
                             }
                             seen.push(path);
+                            let closed_rule = rule_filter.is_some_and(|rules| {
+                                personal_read_rules::closes_named(rules, path)
+                            });
                             if let Err(error) =
                                 ctx.validate_read_path(&request.id, &run.identity.session, path)
                             {
-                                if rules_only || consent::requested_ask(&error).is_none() {
+                                // The host can deny a named path whether or not a file
+                                // under that name exists. Don't expose the difference.
+                                if !(closed_rule && error.data["code"] == "path_not_found")
+                                    && (rules_only || consent::requested_ask(&error).is_none())
+                                {
+                                    if closed_rule {
+                                        return personal_read_rules::declined(&run.request_id);
+                                    }
                                     return error;
                                 }
                             }
@@ -262,9 +286,7 @@ fn prepare(
                                 || !request.params["ref"].is_null()
                                 || aft_base::network_share::outside_allowance(path)
                                 || !path.is_dir()
-                                || rule_filter.is_some_and(|rules| {
-                                    personal_read_rules::closes_named(rules, path)
-                                })
+                                || closed_rule
                             {
                                 questions.push(file_question(
                                     &run.identity.project_root,
@@ -670,8 +692,23 @@ async fn run_file(
         let result = call
             .answer(question, index == last && !checks_sources)
             .await;
-        if !has_filter && checks_sources && is_read && result == Answer::DeniedByRule && last > 0 {
+        if checks_sources && is_read && result == Answer::DeniedByRule && last > 0 {
             let path = run.identity.project_root.join(&subject);
+            if let Some(rules) = run
+                .read_rules
+                .as_ref()
+                .and_then(personal_read_rules::CallRules::filter)
+            {
+                use aft_base::read_rules::Effect;
+                rules.note(
+                    &path,
+                    if rules.effect(&path) == Effect::Ask {
+                        Effect::Ask
+                    } else {
+                        Effect::Deny
+                    },
+                );
+            }
             excluded.push(path.to_string_lossy().into_owned());
             call.extend_deadline(started.elapsed());
             continue;

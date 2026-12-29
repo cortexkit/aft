@@ -104,6 +104,15 @@ impl RuleFilter {
         let root = if path.starts_with(self.root.as_ref()) {
             &self.root
         } else {
+            // A canonical path can have a different spelling of the project
+            // root, without naming a different file under that root.
+            if !self.allowed.is_empty() && self.root != self.canonical_root {
+                if let Ok(relative) = path.strip_prefix(self.canonical_root.as_ref()) {
+                    if self.allowed.contains(&self.root.join(relative)) {
+                        return Effect::Allow;
+                    }
+                }
+            }
             &self.canonical_root
         };
         self.compiled.effect(&permission_path(root, path))
@@ -113,6 +122,13 @@ impl RuleFilter {
     pub fn closes_named(&self, path: &Path, target: &Path) -> bool {
         self.effect(path) != Effect::Allow
             || (path != target && self.effect(target) != Effect::Allow)
+    }
+
+    /// Keep a link's target subject to the filter even after the host allowed
+    /// the named path. Outline and zoom may read an `ask` file in a private
+    /// draft, but must ask the host before returning that file's results.
+    pub fn closes_followed(&self, path: &Path, target: &Path) -> bool {
+        path != target && self.holds(target)
     }
 
     pub(super) fn holds(&self, path: &Path) -> bool {

@@ -109,6 +109,27 @@ impl CallRules {
             .then(|| declined(&request.id))
     }
 
+    pub(super) fn check_dispatched_paths(&self, request: &RawRequest) -> Option<Response> {
+        self.check_named(request).or_else(|| {
+            // These handlers check each target separately so an inaccessible
+            // link does not discard the other entries of a named batch.
+            if matches!(request.command.as_str(), "outline" | "zoom") {
+                return None;
+            }
+            let rules = self.filter()?;
+            personal_permissions::read_rule_paths(request)
+                .into_iter()
+                .map(Path::new)
+                .filter(|path| {
+                    path.is_absolute() && !aft_base::network_share::outside_allowance(path)
+                })
+                .any(|path| {
+                    resolved(path).is_none_or(|target| rules.closes_followed(path, &target))
+                })
+                .then(|| declined(&request.id))
+        })
+    }
+
     pub(super) fn disclose(&self, result: &mut ToolCallResult) {
         if !result.response.success {
             return;
@@ -150,9 +171,14 @@ pub(super) fn closes_named(rules: &RuleFilter, path: &Path) -> bool {
     if aft_base::network_share::outside_allowance(path) {
         return rules.closes_named(path, path);
     }
-    let written = path.to_path_buf();
-    aft_base::bounded_io::run(path, None, move |_| {
-        Ok(aft_base::policy_path::policy_path(&written))
+    resolved(path).is_none_or(|target| rules.closes_named(path, &target))
+}
+
+fn resolved(path: &Path) -> Option<PathBuf> {
+    aft_base::bounded_io::with_private_read_diagnostics(|| {
+        aft_base::bounded_io::run(path, None, |path| {
+            Ok(aft_base::policy_path::policy_path(&path))
+        })
+        .ok()
     })
-    .map_or(true, |target| rules.closes_named(path, &target))
 }

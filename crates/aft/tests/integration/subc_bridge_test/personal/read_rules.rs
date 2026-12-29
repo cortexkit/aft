@@ -361,6 +361,65 @@ fn personal_read_rules_outline_asks_only_about_rendered_ask_sources() {
 }
 
 #[test]
+fn personal_read_rules_keep_the_rest_of_a_named_batch() {
+    run_subc_bridge_test(
+        "personal_read_rules_keep_the_rest_of_a_named_batch",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            std::fs::write(
+                root1.join("batch-open.ts"),
+                "export function openBatchResult() {}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                root1.join("batch-hidden.ts"),
+                "export function hiddenBatchResult() {}\n",
+            )
+            .unwrap();
+            bind(&mut stream, &root1).await;
+            submit(
+                &mut stream,
+                CH,
+                465,
+                "outline",
+                json!({"target":["batch-hidden.ts","batch-open.ts"]}),
+                Some(rules(&[("batch-hidden.ts", "deny")])),
+            )
+            .await;
+            for expected in ["batch-hidden.ts", "batch-open.ts"] {
+                let (corr, ask) = question(&mut stream).await;
+                assert_eq!(ask["patterns"], json!([expected]));
+                if expected == "batch-hidden.ts" {
+                    send_bash_elicitation_reply(
+                        &mut stream,
+                        CH,
+                        corr,
+                        answer("decline", "denied_by_rule", "deny"),
+                    )
+                    .await;
+                } else {
+                    allow(&mut stream, corr).await;
+                }
+            }
+            let frame = terminal(&mut stream, 465).await;
+            let body = tool_result_body(&frame);
+            assert_eq!(body["isError"], false, "{body}");
+            assert!(tool_result_text(&frame).contains("openBatchResult"));
+            assert!(!body.to_string().contains("hiddenBatchResult"), "{body}");
+            assert_eq!(
+                body["structuredContent"]["read_rules"],
+                json!({"omitted":1,"ask":0})
+            );
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
 fn personal_read_rules_hide_zoom_sources_and_conflicted_files() {
     run_subc_bridge_test(
         "personal_read_rules_hide_zoom_sources_and_conflicted_files",

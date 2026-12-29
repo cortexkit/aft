@@ -575,6 +575,20 @@ fn refuse_unreadable_target(
     label: &str,
 ) -> Result<(), Response> {
     use crate::context::confinement;
+    if let Some(deny) = aft_base::read_deny::current().filter(|deny| deny.rule_filter().is_some()) {
+        let path = ctx.resolve_relative_path(Path::new(file));
+        if !is_http_url(file)
+            && !aft_base::network_share::outside_allowance(&path)
+            && (excluded_read_paths(req).any(|excluded| excluded == path)
+                || deny.leaves_out_target(&path))
+        {
+            return Err(Response::error(
+                &req.id,
+                "access_declined",
+                "Permission denied.",
+            ));
+        }
+    }
     if !confinement::active() {
         return Ok(());
     }
@@ -992,6 +1006,13 @@ fn finalize_zoom_read_data(
         .iter()
         .find(|file| excluded_manifest_files.contains(*file))
     {
+        if aft_base::read_deny::current().is_some_and(|deny| deny.rule_filter().is_some()) {
+            return Err(Response::error(
+                &req.id,
+                "access_declined",
+                "Permission denied.",
+            ));
+        }
         return Err(Response::error(&req.id, "permission_denied", format!(
             "permission_denied: read for {} is denied by this session's permission rules (not a user choice)",
             denied.display(),

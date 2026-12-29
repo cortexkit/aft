@@ -190,6 +190,10 @@ fn permission_path(root: &Path, path: &Path) -> String {
     aft_base::read_rules::permission_path(root, path).into_owned()
 }
 
+pub(super) fn read_rule_paths(request: &RawRequest) -> Vec<&str> {
+    questions::read_rule_paths(request)
+}
+
 pub(super) fn file_question(root: &Path, path: &Path, diff: Option<&str>) -> Question {
     let permission = if diff.is_some() { "edit" } else { "read" };
     Question {

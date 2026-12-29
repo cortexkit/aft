@@ -261,8 +261,10 @@ impl ReadDeny {
             return true;
         }
         self.rules.as_ref().is_some_and(|rules| {
-            let target = self.paths.resolve(path.to_path_buf(), |path| {
-                crate::policy_path::policy_path(&path)
+            let target = crate::bounded_io::with_private_read_diagnostics(|| {
+                self.paths.resolve(path.to_path_buf(), |path| {
+                    crate::policy_path::policy_path(&path)
+                })
             });
             target.is_none_or(|target| rules.check_alias(path, &target, count))
         })

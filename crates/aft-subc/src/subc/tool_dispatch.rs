@@ -286,9 +286,10 @@ impl PlainToolRun {
                                 || {
                                     let mut trace = phase_trace.borrow_mut();
                                     let dispatch = |request: RawRequest, ctx: &AppContext| {
-                                        if let Some(refusal) = read_rules
-                                            .as_ref()
-                                            .and_then(|rules| rules.check_named(&request))
+                                        if let Some(refusal) =
+                                            read_rules.as_ref().and_then(|rules| {
+                                                rules.check_dispatched_paths(&request)
+                                            })
                                         {
                                             return refusal;
                                         }
