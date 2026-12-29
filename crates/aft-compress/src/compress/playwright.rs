@@ -149,18 +149,19 @@ fn command_tokens(command: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 fn compress_json(value: &Value) -> Option<String> {
-    let stats = value.get("stats");
-    let passed = stats
-        .and_then(|stats| number_field(stats, "expected"))
-        .unwrap_or(0);
-    let failed = stats
-        .and_then(|stats| number_field(stats, "unexpected"))
-        .unwrap_or(0);
-    let [flaky, skipped] = ["flaky", "skipped"].map(|field| {
-        stats
-            .and_then(|stats| number_field(stats, field))
-            .unwrap_or(0)
-    });
+    value.get("suites")?.as_array()?;
+    let stats = value.get("stats")?;
+    let passed = number_field(stats, "expected")?;
+    let failed = number_field(stats, "unexpected")?;
+    // The reporter can record a run-wide error outside the test suites.
+    if value
+        .get("errors")
+        .is_some_and(|errors| !errors.as_array().is_some_and(Vec::is_empty))
+    {
+        return None;
+    }
+    let [flaky, skipped] =
+        ["flaky", "skipped"].map(|field| number_field(stats, field).unwrap_or(0));
     let total = passed + failed + flaky + skipped;
     let failures = json_failures(value);
 
@@ -449,6 +450,16 @@ mod tests {
     fn passed_summary_does_not_hide_other_output() {
         let output = "Running 1 test using 1 worker\n  ✓ 1 sign-in.spec.ts:1 › works\n[WebServer] proxy unexpectedly closed\n  1 passed (1.0s)\n";
         assert!(compress_text(output).contains("proxy unexpectedly closed"));
+    }
+
+    #[test]
+    fn playwright_json_does_not_infer_zero_failures_from_missing_results() {
+        for output in [
+            r#"{"stats":{},"suites":[],"diagnostic":"runner inactive"}"#,
+            r#"{"stats":{"expected":0,"unexpected":0},"suites":[],"errors":[{"message":"runner inactive"}]}"#,
+        ] {
+            assert!(compress_playwright(output).contains("runner inactive"));
+        }
     }
 
     #[test]

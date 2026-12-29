@@ -323,7 +323,8 @@ fn wget_successful_download_shortcircuits() {
 
 #[test]
 fn wget_download_summary_keeps_other_messages() {
-    let output = "'index.html' saved [1234/1234]\nThe requested timestamp could not be preserved.\n";
+    let output =
+        "'index.html' saved [1234/1234]\nThe requested timestamp could not be preserved.\n";
     let compressed = compress_builtin("wget https://example.com", output);
 
     assert!(compressed.contains("could not be preserved"));
