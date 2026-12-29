@@ -81,6 +81,16 @@ impl EnvironmentSources {
                 omitted.push(name.clone());
             }
         }
+        if let Some(path) = values.get_mut(OsStr::new("PATH")) {
+            // Keep the daemon's managed gh but never carry the task's entry:
+            // it is the only one with a manifest that could reopen this door.
+            let entries = std::env::split_paths(path);
+            if let Ok(clean) =
+                std::env::join_paths(entries.filter(|dir| !super::shims::is_task_shims(dir)))
+            {
+                *path = clean;
+            }
+        }
         let shown = values
             .keys()
             .filter_map(|name| {

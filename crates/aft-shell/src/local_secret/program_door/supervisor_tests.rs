@@ -29,17 +29,22 @@ impl Fixture {
     }
 
     fn stage(&self) -> (Staged, UnixStream) {
+        self.stage_with_owners(None)
+    }
+
+    fn stage_with_owners(&self, gh_owners: Option<DoorOwners>) -> (Staged, UnixStream) {
         let (client, supervisor) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(8)))
             .unwrap();
         let call = Call {
-            program: "vercel".into(),
+            program: if gh_owners.is_some() { "gh" } else { "vercel" }.into(),
             arguments: vec!["deploy".into()],
             cwd: self.root.path().as_os_str().to_owned(),
             executable: ProgramIdentity::inspect(&self.executable).unwrap(),
             environment: [("PATH".into(), "/usr/bin:/bin".into())].into(),
             shown: "vercel deploy".into(),
+            gh_owners,
         };
         let descriptors = Descriptors {
             stdin: File::open(self.root.path().join("stdin")).unwrap().into(),
@@ -67,6 +72,30 @@ impl Fixture {
         .unwrap();
         (staged, client)
     }
+}
+
+#[test]
+fn gh_owner_change_after_handoff_refuses_before_upstream_starts() {
+    let fixture = Fixture::new(": > did-run");
+    let _state = aft_base::test_env::gh_shim_state_guard();
+    let root = std::path::PathBuf::from(std::env::var_os("AFT_GH_SHIM_STATE_DIR").unwrap());
+    let owners = DoorOwners::capture().unwrap();
+    let (mut staged, client) = fixture.stage_with_owners(Some(owners));
+    fs::write(
+        root.join("gh-live-owners.json"),
+        r#"{"format_version":1,"generation":1,"repositories":{"example/project":"agent"}}"#,
+    )
+    .unwrap();
+    staged.release(vec![]).unwrap();
+    assert_eq!(
+        super::super::read_reply(&client).unwrap(),
+        Reply::Refused {
+            reason: Stop::Line {
+                line: DOOR_OWNERS_CHANGED.into()
+            },
+        }
+    );
+    assert!(!fixture.root.path().join("did-run").exists());
 }
 
 #[test]

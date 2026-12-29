@@ -83,7 +83,11 @@ fn outside_environment_only_picks_up_permitted_command_changes() {
     ]
     .into();
     let sources = EnvironmentSources {
-        base: [("PATH".into(), "/managed-gh:/usr/bin".into())].into(),
+        base: [(
+            "PATH".into(),
+            "/task/io/startup-image/shims:/daemon/run/aft-pinned-1-2/shims:/usr/bin".into(),
+        )]
+        .into(),
         user: [
             ("HTTPS_PROXY".into(), Some("user-proxy".into())),
             ("AWS_ACCESS_KEY_ID".into(), Some("user-secret".into())),
@@ -117,6 +121,7 @@ fn outside_environment_only_picks_up_permitted_command_changes() {
             working_directory: fd(),
         },
         target: None,
+        gh_owners: None,
     };
     let outside = sources.outside(&start, true);
     assert_eq!(
@@ -126,7 +131,10 @@ fn outside_environment_only_picks_up_permitted_command_changes() {
             ("AWS_REGION".into(), "user-region".into()),
             ("HTTPS_PROXY".into(), "user-proxy".into()),
             ("LC_TIME".into(), "".into()),
-            ("PATH".into(), "/managed-gh:/usr/bin".into()),
+            (
+                "PATH".into(),
+                "/daemon/run/aft-pinned-1-2/shims:/usr/bin".into()
+            ),
         ]
         .into()
     );

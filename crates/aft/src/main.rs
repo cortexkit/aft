@@ -570,6 +570,10 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     aft_index::ort_pin::capture_spawn_ort_dylib_path();
 
     let Some(invocation) = invocation else {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        aft::gh_shim::native_guard::install_program_door(
+            aft::local_secret::program_door::dispatch_managed_gh,
+        );
         std::process::exit(aft::gh_shim::run_from_env());
     };
 

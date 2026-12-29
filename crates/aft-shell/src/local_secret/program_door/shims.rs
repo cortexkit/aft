@@ -86,6 +86,16 @@ pub(super) fn discover(
                 .is_ok_and(|target| target.ino() == own.ino() && target.dev() == own.dev())
         })
     });
+    if door.serves("gh") && policies.get("gh") != Some(&Inside) {
+        if let Some(real) = environment
+            .get(OsStr::new(crate::gh_shim_paths::GH_SHIMS_DIR_ENV))
+            .and_then(|managed| {
+                aft_github::gh_shim::native_guard::door_target(Path::new(managed), path, cwd)
+            })
+        {
+            found.insert("gh".into(), real);
+        }
+    }
     if super::super::sudo::trusted_binary() {
         found.insert("sudo".into(), super::super::sudo_shape::SUDO_PATH.into());
     }
@@ -156,7 +166,10 @@ pub(super) fn install(
             })
         });
         let shim = shims.join(name);
-        if let Some(entry) = entry.filter(|entry| entry.invocation.fast_path) {
+        if name == "gh" {
+            // The managed entry already owns this name. Only give it metadata
+            // for the handoff after its own routing has finished.
+        } else if let Some(entry) = entry.filter(|entry| entry.invocation.fast_path) {
             if !clients.is_dir() {
                 aft_base::private_storage::create_dir(&clients)?;
             }
@@ -237,6 +250,10 @@ fn shim_root(path: &Path) -> Option<&Path> {
         .then_some(root)
 }
 
+pub(super) fn is_task_shims(directory: &Path) -> bool {
+    shim_root(&directory.join("gh")).is_some()
+}
+
 /// Dispatch before CLI parsing, including arguments that look like AFT flags.
 /// The daemon trusts its launch inventory, not the target in the shim manifest.
 pub fn dispatch_shim(mut argv: impl Iterator<Item = OsString>) -> Option<i32> {
@@ -245,8 +262,32 @@ pub fn dispatch_shim(mut argv: impl Iterator<Item = OsString>) -> Option<i32> {
     if name == "gh" {
         return None;
     }
+    dispatch(
+        &argv0,
+        name,
+        || argv.collect(),
+        |launch, args| Some(client::exec_inside(launch, args)),
+    )
+}
+
+/// Called only at the managed shim's ordinary native launch boundary. `None`
+/// keeps its original native path, including when the door answers RunInside.
+pub fn dispatch_managed_gh(args: &[OsString]) -> Option<i32> {
+    let argv0 = PathBuf::from(std::env::args_os().next()?);
+    if argv0.file_name()? != "gh" {
+        return None;
+    }
+    dispatch(&argv0, "gh", || args.to_vec(), |_, _| None)
+}
+
+fn dispatch(
+    argv0: &Path,
+    name: &str,
+    args: impl FnOnce() -> Vec<OsString>,
+    inside: impl Fn(&ClientLaunch, &[OsString]) -> Option<i32>,
+) -> Option<i32> {
     let path = if argv0.components().count() > 1 {
-        argv0.clone()
+        argv0.to_owned()
     } else {
         let path = std::env::var_os("PATH")?;
         let directories: Vec<_> = std::env::split_paths(&path).collect();
@@ -281,9 +322,9 @@ pub fn dispatch_shim(mut argv: impl Iterator<Item = OsString>) -> Option<i32> {
         inside: false,
         no_login: target.no_login,
     };
-    Some(client::run(
+    client::run(
         &launch,
-        argv.collect(),
+        args(),
         initial.keys(),
         |name, value| {
             initial
@@ -291,7 +332,8 @@ pub fn dispatch_shim(mut argv: impl Iterator<Item = OsString>) -> Option<i32> {
                 .is_some_and(|hash| hash == blake3::hash(value.as_bytes()).as_bytes())
         },
         target.suppressed.as_deref(),
-    ))
+        inside,
+    )
 }
 
 #[cfg(test)]

@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 
 const SESSION: &str = "native-program-door-shims";
 
+#[path = "managed_gh.rs"]
+mod managed_gh;
+
 struct Fixture {
     binary: PathBuf,
     ctx: AppContext,

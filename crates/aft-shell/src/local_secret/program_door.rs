@@ -17,6 +17,7 @@ use super::helper::{Connection, Handler, HandlerFuture, Listener, Result};
 use super::refusal::{Program, Refusal};
 use crate::config::SandboxMode;
 use crate::secret::{CallScopes, EligibilityForm};
+use aft_github::gh_shim::live_owners::{DoorOwners, DOOR_OWNERS_CHANGED};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -34,7 +35,7 @@ pub(crate) use launch::test_decision;
 pub use launch::with_decision_for_test;
 pub(crate) use launch::DoorLaunch;
 pub use shim_policy::should_ask;
-pub use shims::dispatch_shim;
+pub use shims::{dispatch_managed_gh, dispatch_shim};
 pub use supervisor::{run_supervisor, PreparedStart, SUPERVISOR_ARG};
 pub use target::{check_directory, FileIdentity, ProgramIdentity};
 pub use wire::{
@@ -125,6 +126,8 @@ pub struct Start {
     pub descriptors: Descriptors,
     /// The executable selected for this launch, never a path supplied by the shim.
     pub target: Option<LaunchTarget>,
+    /// Daemon's ownership view before the question, for managed gh only.
+    pub gh_owners: Option<DoorOwners>,
 }
 
 #[derive(Clone)]
@@ -218,6 +221,25 @@ async fn receive(
     } else {
         None
     };
+    let gh_owners = if request.program() == "gh" {
+        // The sandboxed shim's routing isn't evidence of who owns the repo.
+        // The approval shows the exact arguments it sent; compare our own owner view
+        // across the wait for approval, not across the whole shell launch.
+        let Some(owners) = DoorOwners::capture() else {
+            return send_reply(
+                &mut connection,
+                &Reply::Refused {
+                    reason: Stop::Line {
+                        line: DOOR_OWNERS_CHANGED.into(),
+                    },
+                },
+            )
+            .await;
+        };
+        Some(owners)
+    } else {
+        None
+    };
     let environment = request.refilter(start);
     decision(
         Start {
@@ -225,6 +247,7 @@ async fn receive(
             environment,
             descriptors,
             target,
+            gh_owners,
         },
         connection,
     )
