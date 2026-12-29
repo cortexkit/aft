@@ -185,7 +185,8 @@ fn launch(
                 script
             }
         }
-        _ => command.to_owned(),
+        WindowsShell::Posix(_) => crate::bash_permissions::empty_cd::guard(command).into_owned(),
+        WindowsShell::Powershell => command.to_owned(),
     };
     std::fs::OpenOptions::new()
         .create_new(true)

@@ -155,15 +155,17 @@ pub(super) fn spawn_pty_for_command(
         // A host grant bound the canonical shell as well as its prefixed script.
         // The gate and the direct PTY path must execute that same spelling.
         let shell_path = spawn_plan.host_shell_path().unwrap_or(shell_path);
-        let _ = shell_kind;
-        let mut args = if let Some(prepared) = spawn_plan.prepared_task() {
-            vec![
-                OsString::from("-c"),
-                OsString::from(prepared.command_text()?),
-            ]
+        let command = if let Some(prepared) = spawn_plan.prepared_task() {
+            prepared.command_text()?
         } else {
-            vec![OsString::from("-c"), OsString::from(user_command)]
+            user_command
         };
+        let command = if shell_kind.is_powershell() {
+            std::borrow::Cow::Borrowed(command)
+        } else {
+            crate::bash_permissions::empty_cd::guard(command)
+        };
+        let mut args = vec![OsString::from("-c"), OsString::from(command.as_ref())];
         let secret_ready = spawn_plan
             .prepared_task()
             .and_then(|task| task.secret_runtime())
@@ -343,15 +345,20 @@ pub(super) fn spawn_pty_for_command(
             let launch_gated = job.is_some() || defer_bootstrap;
             let memory_file_gate = powershell && waiter.is_none();
             let memory_cmd_waiter = waiter.is_some() || matches!(shell, WindowsShell::Cmd);
+            let user_command = if posix {
+                crate::bash_permissions::empty_cd::guard(user_command)
+            } else {
+                std::borrow::Cow::Borrowed(user_command)
+            };
             let wrapper = if memory_file_gate {
-                shell.write_direct_wrapper(user_command, &paths.exit, &wrapper_path, launch_gated)
+                shell.write_direct_wrapper(&user_command, &paths.exit, &wrapper_path, launch_gated)
             } else if launch_gated && waiter.is_none() {
                 crate::private_storage::write(
                     &wrapper_path,
-                    shell.memory_gated_wrapper_bytes(user_command, &paths.exit),
+                    shell.memory_gated_wrapper_bytes(&user_command, &paths.exit),
                 )
             } else {
-                shell.write_wrapper(user_command, &paths.exit, &wrapper_path)
+                shell.write_wrapper(&user_command, &paths.exit, &wrapper_path)
             };
             wrapper.map_err(|error| {
                 PtyAttemptError::Wrapper(format!("write wrapper {wrapper_path:?}: {error}"))
