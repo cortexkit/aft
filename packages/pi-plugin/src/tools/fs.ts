@@ -158,7 +158,6 @@ export function renderFsResult(
 }
 
 export function registerFsTools(pi: ExtensionAPI, ctx: PluginContext, surface: FsSurface): void {
-  const backupsDisabled = ctx.config.backup?.enabled === false;
   if (surface.delete) {
     pi.registerTool(
       withPathAliasPreparation({
@@ -167,7 +166,7 @@ export function registerFsTools(pi: ExtensionAPI, ctx: PluginContext, surface: F
         description: renderDescription(
           [
             "Delete one or more files (or directories). ",
-            ...deleteBackupParts(!backupsDisabled, true),
+            ...deleteBackupParts(true),
             "Directory deletion requires recursive: true. Returns { success, complete, deleted, skipped_files }: partial success is allowed; files that fail are reported in skipped_files.",
           ],
           (name) => {
@@ -249,9 +248,7 @@ export function registerFsTools(pi: ExtensionAPI, ctx: PluginContext, surface: F
         label: "move",
         description:
           "Move or rename a file. " +
-          (backupsDisabled
-            ? "Backup capture is disabled by user config. "
-            : "Creates an undo backup before moving. ") +
+          "Creates an undo backup before moving, unless local history is off. " +
           "Creates parent directories for the destination automatically. This operates on whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
         parameters: MoveParams,
         async execute(

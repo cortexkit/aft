@@ -753,7 +753,7 @@ export function writeDescriptionParts(ctx: PluginContext): DescriptionParts {
     : "";
   return [
     "Write content to a file, creating it and parent directories automatically. Use `path` for the file location. ",
-    ...writeBackupParts(ctx.config.backup?.enabled !== false),
+    ...writeBackupParts(),
     " Auto-formats when the project has a formatter configured. Use it to create files or replace whole contents",
     needsTools("edit", ["; for partial edits, use the `", toolName("edit"), "` tool"]),
     `. Write very large new files in parts: a single call can exceed the model's output limit and is then aborted with empty arguments.${githubText}`,
@@ -899,13 +899,6 @@ function createWriteTool(ctx: PluginContext, editToolName = "edit"): ToolDefinit
 // ---------------------------------------------------------------------------
 
 export function editDescriptionParts(ctx: PluginContext): DescriptionParts {
-  const backupBehavior =
-    ctx.config.backup?.enabled === false
-      ? ["- Backup capture is disabled by user config"]
-      : [
-          "- Backs up files before editing",
-          needsTools("safety", [" (recoverable via ", toolName("safety"), " undo)"]),
-        ];
   const githubText = resolveGithubConfig(ctx.config).write
     ? ' GitHub conversation comments can be edited with `edit("issue://N/comments/K", edits=[{oldString, newString}])` or the equivalent `pr://` path.'
     : "";
@@ -952,7 +945,9 @@ Provide exactly one mode per call: appendContent, edits[], or symbol plus conten
 
 **Behavior:**
 `,
-    ...backupBehavior,
+    "- Backs up files before editing",
+    needsTools("safety", [" (recoverable via ", toolName("safety"), " undo)"]),
+    ", unless local history is off",
     `
 - Auto-formats using project formatter if configured
 - Tree-sitter syntax validation on all edits
@@ -1258,21 +1253,7 @@ function createEditTool(ctx: PluginContext, writeToolName = "write"): ToolDefini
 
 // The text about the patch format is from OpenAI Codex (Apache-2.0); see
 // THIRD-PARTY-NOTICES.txt and crates/aft-subc/licenses.
-export function patchDescriptionParts(ctx: PluginContext): DescriptionParts {
-  const backupBehavior =
-    ctx.config.backup?.enabled === false
-      ? [
-          "- Backup capture is disabled by user config; applied file changes are not recorded in the undo stack.",
-        ]
-      : [
-          "- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept.",
-          needsTools("safety", [
-            " Use `",
-            toolName("safety"),
-            "` undo if you need to revert the applied changes.",
-          ]),
-          "\n- Files are backed up before modification",
-        ];
+export function patchDescriptionParts(): DescriptionParts {
   return [
     "Use the `",
     toolName("patch"),
@@ -1309,7 +1290,13 @@ Example patch:
 
 **Behavior:**
 `,
-    ...backupBehavior,
+    "- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept.",
+    needsTools("safety", [
+      " Use `",
+      toolName("safety"),
+      "` undo if you need to revert the applied changes.",
+    ]),
+    "\n- Files are backed up before modification, unless local history is off",
     `
 - Parent directories are created automatically for new files
 - Fuzzy matching for context anchors (handles whitespace and Unicode differences)
@@ -1363,7 +1350,7 @@ function applyPatchFileDiffs(files: unknown): unknown[] {
 
 function createApplyPatchTool(ctx: PluginContext): ToolDefinition {
   return {
-    description: renderDescription(patchDescriptionParts(ctx), (name) =>
+    description: renderDescription(patchDescriptionParts(), (name) =>
       offeredDescriptionName(ctx, name === "patch" ? "apply_patch" : `aft_${name}`),
     ),
     args: {
@@ -1441,10 +1428,10 @@ function createApplyPatchTool(ctx: PluginContext): ToolDefinition {
 // Delete
 // ---------------------------------------------------------------------------
 
-export function deleteDescriptionParts(ctx: PluginContext): DescriptionParts {
+export function deleteDescriptionParts(): DescriptionParts {
   return [
     "Delete one or more files (or directories).\n\n",
-    ...deleteBackupParts(ctx.config.backup?.enabled !== false, false),
+    ...deleteBackupParts(false),
     "Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\n",
     "Partial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`.",
   ];
@@ -1452,7 +1439,7 @@ export function deleteDescriptionParts(ctx: PluginContext): DescriptionParts {
 
 function createDeleteTool(ctx: PluginContext): ToolDefinition {
   return {
-    description: renderDescription(deleteDescriptionParts(ctx), (name) =>
+    description: renderDescription(deleteDescriptionParts(), (name) =>
       offeredDescriptionName(ctx, name === "safety" ? "aft_safety" : name),
     ),
     args: {
@@ -1543,20 +1530,11 @@ function createDeleteTool(ctx: PluginContext): ToolDefinition {
 // Move / Rename
 // ---------------------------------------------------------------------------
 
-function moveDescription(ctx: PluginContext): string {
-  const backupText =
-    ctx.config.backup?.enabled === false
-      ? "Backup capture is disabled by user config. "
-      : "Creates an undo backup before moving. ";
-  return (
-    `Move or rename a file. ${backupText}Creates parent directories for destination automatically\n` +
-    "Note: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports."
-  );
-}
-
 function createMoveTool(ctx: PluginContext): ToolDefinition {
   return {
-    description: moveDescription(ctx),
+    description:
+      "Move or rename a file. Creates an undo backup before moving, unless local history is off. Creates parent directories for destination automatically\n" +
+      "Note: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
     args: {
       path: z.string().describe("Source file path to move (absolute or relative to project root)"),
       destination: z
