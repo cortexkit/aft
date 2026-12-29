@@ -62,7 +62,8 @@ fn add(
     }
     zip.extend_from_slice(name);
     zip.extend_from_slice(packed);
-    central.extend_from_slice(&[0; 8]);
+    // Comment length, starting disk number, internal and external attributes.
+    central.extend_from_slice(&[0; 10]);
     central.extend_from_slice(&offset.to_le_bytes());
     central.extend_from_slice(name);
 }
