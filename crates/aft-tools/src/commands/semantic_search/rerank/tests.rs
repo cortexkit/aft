@@ -2731,3 +2731,47 @@ fn a_denied_file_is_never_sent_to_be_reranked() {
         assert_eq!(sent("file_07.rs"), 2);
     });
 }
+
+#[test]
+fn personal_read_rules_leave_closed_text_out_of_ranking_requests() {
+    use aft_base::read_deny::{ReadDeny, RuleFilter};
+    use aft_base::read_rules::RuleList;
+
+    let (project, ctx) = probe_project(12);
+    let root = project.path().canonicalize().unwrap();
+    let encoded = serde_json::value::RawValue::from_string(
+        r#"{"version":1,"rules":[{"resource":"src/file_07.rs","effect":"deny"}]}"#.into(),
+    )
+    .unwrap();
+    let RuleList::Known(compiled) = RuleList::parse(&encoded).unwrap() else {
+        unreachable!()
+    };
+    let rules = RuleFilter::new(compiled, &root, &root, false);
+    let backend = Arc::new(RecordingBackend {
+        texts: Mutex::default(),
+        before_score: Mutex::default(),
+    });
+    with_backend(backend.clone(), false, || {
+        let (files, _) = page(&ctx, 20, 0);
+        assert!(files.iter().any(|file| file == "file_07.rs"));
+        assert!(backend
+            .texts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text.contains("file_07.rs")));
+        backend.texts.lock().unwrap().clear();
+
+        let _rules = aft_db::read_fence::carry_read_deny(Some(ReadDeny::with_rule_filter(
+            &[],
+            &root,
+            rules.clone(),
+        )));
+        let (files, _) = page(&ctx, 20, 0);
+        assert!(!files.iter().any(|file| file == "file_07.rs"), "{files:?}");
+        let texts = backend.texts.lock().unwrap();
+        assert!(texts.iter().any(|text| text.contains("file_06.rs")));
+        assert!(texts.iter().all(|text| !text.contains("file_07.rs")));
+        assert_eq!(rules.counts(), (1, 0));
+    });
+}

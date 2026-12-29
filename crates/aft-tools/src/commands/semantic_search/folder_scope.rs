@@ -394,7 +394,7 @@ pub(super) fn predicate() -> impl Fn(&Path) -> bool {
         in_scope
             && !denied
                 .as_ref()
-                .is_some_and(|denied| denied.leaves_out(path))
+                .is_some_and(|denied| denied.holds_and_notes_rules(path))
             && !fence.refuses(path)
     }
 }

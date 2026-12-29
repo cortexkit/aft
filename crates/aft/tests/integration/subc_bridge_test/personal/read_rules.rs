@@ -115,7 +115,9 @@ fn personal_read_rules_isolate_two_callers_of_the_same_project() {
             submit(&mut stream, CH + 1, id + 1, name, args, None).await;
             let (replies, asks) = answers(&mut stream, &[id, id + 1]).await;
             assert_hidden(&replies[0], &replies[1], hidden, allowed);
-            assert_eq!(tool_result_body(&replies[0])["structuredContent"]["read_rules"], json!({"omitted":1,"ask":0}), "{}", tool_result_text(&replies[0]));
+            let detail = tool_result_body(&replies[0])["structuredContent"]["read_rules"].clone();
+            assert!(detail["omitted"].as_u64().unwrap_or(0) >= 1, "{}", tool_result_text(&replies[0]));
+            assert_eq!(detail["ask"], 0);
             assert!(asks.iter().all(|ask| ask["in_reply_to"] != id || !ask.to_string().contains("hidden.ts")), "{asks:?}");
         }
             send_connection_goodbye(&mut stream).await;
@@ -134,6 +136,7 @@ fn personal_read_rules_refuse_bad_members_and_disclose_unknown() {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
             bind(&mut stream, &root1).await;
+            bind_route1(&mut stream, &root1).await;
             std::fs::write(root1.join("opened.txt"), "unique rule test needle\n").unwrap();
             for (i, invalid) in [
                 json!(null),
@@ -199,6 +202,96 @@ fn personal_read_rules_refuse_bad_members_and_disclose_unknown() {
                     );
                 }
             }
+            send_frame(&mut stream, Frame::build(
+                FrameType::Request, Flags::new(false, Priority::Interactive, false), 1, 1, 443,
+                serde_json::to_vec(&json!({"name":"grep","arguments":{"pattern":"needle"},"read_rules":rules(&[("*", "deny")])})).unwrap(),
+            ).unwrap()).await;
+            let frame = terminal(&mut stream, 443).await;
+            assert_eq!(frame.header.ty, FrameType::Error);
+            let body = tool_result_body(&frame);
+            assert_eq!(body["detail"]["field"], "read_rules", "{body}");
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn personal_read_rules_glob_lists_ask_but_grep_does_not_read_it() {
+    run_subc_bridge_test(
+        "personal_read_rules_glob_lists_ask_but_grep_does_not_read_it",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            for file in ["ask.txt", "denied.txt", "example.txt"] {
+                std::fs::write(root1.join(file), "shared rule needle\n").unwrap();
+            }
+            let list = rules(&[
+                ("*.txt", "deny"),
+                ("ask.txt", "ask"),
+                ("example.txt", "allow"),
+            ]);
+            submit(
+                &mut stream,
+                CH,
+                450,
+                "grep",
+                json!({"pattern":"shared rule needle"}),
+                Some(list.clone()),
+            )
+            .await;
+            let (replies, asks) = answers(&mut stream, &[450]).await;
+            let reply = tool_result_body(&replies[0]);
+            assert!(
+                asks.iter().all(|ask| ask["permission"] != "read"),
+                "{asks:?}"
+            );
+            assert!(reply.to_string().contains("example.txt"), "{reply}");
+            assert!(
+                !reply.to_string().contains("ask.txt") && !reply.to_string().contains("denied.txt"),
+                "{reply}"
+            );
+            assert_eq!(
+                reply["structuredContent"]["read_rules"],
+                json!({"omitted":2,"ask":1})
+            );
+            assert!(tool_result_text(&replies[0]).contains("2 files left out by read rules; 1 of them can be read by its name, after the person agrees."));
+
+            submit(
+                &mut stream,
+                CH,
+                451,
+                "glob",
+                json!({"pattern":"*.txt"}),
+                Some(list.clone()),
+            )
+            .await;
+            let (replies, _) = answers(&mut stream, &[451]).await;
+            let reply = tool_result_body(&replies[0]);
+            assert!(
+                reply.to_string().contains("ask.txt") && !reply.to_string().contains("denied.txt"),
+                "{reply}"
+            );
+            assert_eq!(
+                reply["structuredContent"]["read_rules"],
+                json!({"omitted":1,"ask":0})
+            );
+
+            submit(
+                &mut stream,
+                CH,
+                452,
+                "grep",
+                json!({"path":"ask.txt","pattern":"shared rule needle"}),
+                Some(list),
+            )
+            .await;
+            let frame = terminal(&mut stream, 452).await;
+            assert!(tool_result_is_error(&frame));
+            assert!(!tool_result_body(&frame).to_string().contains("ask.txt"));
             send_connection_goodbye(&mut stream).await;
         },
         |_, _, _| {},

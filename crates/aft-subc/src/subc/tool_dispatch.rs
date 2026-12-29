@@ -214,7 +214,11 @@ impl PlainToolRun {
                 }
             }
             let _result_body = result_body::enter(identity_for_run.tool_result_body);
-            let _display = rich_ui::display::enter(ledger_key.as_ref());
+            let private_render = read_rules
+                .as_ref()
+                .is_some_and(|rules| rules.filter().is_some())
+                && matches!(bare_name.as_str(), "outline" | "zoom");
+            let _display = rich_ui::display::enter(ledger_key.as_ref().filter(|_| !private_render));
             let _task_identity =
                 crate::bash_background::task_identity_scope(Some(identity_for_run.task_identity()));
             let observation_only = carrier_read_only::restricted(&identity_for_run);
@@ -226,7 +230,7 @@ impl PlainToolRun {
             log_ctx::with_context(Some(identity_for_run.log_session()), || {
                 // Both the tool's run and the reply's finishing use the trace.
                 let phase_trace = std::cell::RefCell::new(Some(phase_trace));
-                let display = (!tool_call_context.preview)
+                let display = (!tool_call_context.preview && !private_render)
                     .then(|| harness_display::enabled(ctx, &identity_for_run))
                     .flatten();
                 let capture = display
@@ -410,7 +414,9 @@ impl PlainToolRun {
                                 );
                             }
                             let response = result.response;
-                            rich_ui::display::handler_ready(ledger_key.as_ref(), &response);
+                            if !private_render {
+                                rich_ui::display::handler_ready(ledger_key.as_ref(), &response);
+                            }
                             let _ = done.send(ToolCallCompletion {
                                 text: result.text,
                                 phase_trace: phase_trace

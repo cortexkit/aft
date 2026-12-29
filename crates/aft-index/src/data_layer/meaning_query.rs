@@ -250,7 +250,9 @@ impl DataSemantic {
                     admitted_coverage(snapshot.coverage(), past_cap, |path| {
                         !(close_data
                             && crate::project_content::is_cortexkit_data_outside_carveouts(path))
-                            && !denied.as_ref().is_some_and(|deny| deny.leaves_out(path))
+                            && !denied
+                                .as_ref()
+                                .is_some_and(|deny| deny.holds_and_notes_rules(path))
                     })
                 });
                 let meaning = DataMeaning {

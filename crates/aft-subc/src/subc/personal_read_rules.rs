@@ -61,7 +61,7 @@ impl CallRules {
                     compiled,
                     &identity.project_root,
                     identity.root.as_path(),
-                    tool == "glob",
+                    matches!(tool, "glob" | "outline" | "zoom"),
                 )),
             },
         ))

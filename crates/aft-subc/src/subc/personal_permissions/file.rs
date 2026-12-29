@@ -652,7 +652,6 @@ async fn run_file(
         .read_rules
         .as_ref()
         .is_some_and(|rules| rules.filter().is_some());
-    let mut resolved_asks = std::collections::HashSet::new();
     let mut excluded = Vec::new();
     if preview.questions.is_empty() && !arguments_asked && !call.live() {
         return unavailable(&run.request_id);
@@ -719,6 +718,10 @@ async fn run_file(
             tool_dispatch::tool_call_io_budget(tool_dispatch::plain_run_io_budget(call.corr));
         let (done, details) = oneshot::channel();
         let mut render = run.clone();
+        if checks_sources && has_filter {
+            // Until the source questions are answered this render is private.
+            render.progress = None;
+        }
         if !excluded.is_empty() {
             render.arguments["_exclude_read_paths"] = json!(excluded);
         }
@@ -741,35 +744,7 @@ async fn run_file(
         let response =
             await_executor_response(call.resubmit(run, lane, job), run.request_id.clone()).await;
         if consent::requested_ask(&response).is_none() {
-            if checks_sources && has_filter && response.success {
-                if let Some(personal_read_rules::CallRules::Known(rules)) = &mut run.read_rules {
-                    let mut approved = false;
-                    for path in rules.ask_paths() {
-                        if !resolved_asks.insert(path.clone()) {
-                            continue;
-                        }
-                        call.pending_again();
-                        let started = Instant::now();
-                        let question = file_question(&run.identity.project_root, &path, None);
-                        match call.answer(question, false).await {
-                            Answer::Allowed => {
-                                rules.allow(path);
-                                approved = true;
-                            }
-                            Answer::DeniedByRule => {}
-                            Answer::Refused => {
-                                return personal_read_rules::declined(&run.request_id)
-                            }
-                        }
-                        call.extend_deadline(started.elapsed());
-                    }
-                    if approved {
-                        phase = PhaseTrace::new(Instant::now());
-                        continue;
-                    }
-                }
-            }
-            if checks_sources && !has_filter && response.success {
+            if checks_sources && response.success {
                 read_round += 1;
                 let before = excluded.len();
                 if let Err(error) =
@@ -792,7 +767,7 @@ async fn run_file(
                 }
             }
             *final_text = details.await.ok().map(|completion| completion.text);
-            if checks_sources && run.bare_name == "outline" && !excluded.is_empty() {
+            if checks_sources && !has_filter && run.bare_name == "outline" && !excluded.is_empty() {
                 if let Some(text) = final_text {
                     text.push_str(&format!(
                         "\n{} files left out by read rules.",
@@ -844,6 +819,10 @@ async fn check_rendered_sources(
         )
     };
     let files = manifest.as_array().ok_or_else(missing)?;
+    let rule_filter = run
+        .read_rules
+        .as_ref()
+        .and_then(personal_read_rules::CallRules::filter);
     let mut distinct = std::collections::HashSet::new();
     let mut denied = 0;
     for file in files {
@@ -866,6 +845,14 @@ async fn check_rendered_sources(
         if allowed.contains(&pattern) {
             continue;
         }
+        if let Some(rules) = rule_filter {
+            use aft_base::read_rules::Effect;
+            match rules.effect(Path::new(file)) {
+                Effect::Allow => continue,
+                Effect::Ask => {}
+                Effect::Deny => return Err(personal_read_rules::declined(&run.request_id)),
+            }
+        }
         call.pending_again();
         let started = Instant::now();
         match call.answer(question, false).await {
@@ -875,8 +862,17 @@ async fn check_rendered_sources(
             Answer::DeniedByRule => {
                 denied += 1;
                 excluded.push(file.to_owned());
+                if let Some(rules) = rule_filter {
+                    rules.note(Path::new(file), aft_base::read_rules::Effect::Ask);
+                }
             }
-            Answer::Refused => return Err(declined(&run.request_id, "read", file)),
+            Answer::Refused => {
+                return Err(if rule_filter.is_some() {
+                    personal_read_rules::declined(&run.request_id)
+                } else {
+                    declined(&run.request_id, "read", file)
+                })
+            }
         }
         call.extend_deadline(started.elapsed());
     }

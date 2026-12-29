@@ -210,6 +210,16 @@ impl ReadDeny {
         self.entry_of(path).is_some() || self.rules.as_ref().is_some_and(|rules| rules.holds(path))
     }
 
+    /// Some index lanes count configured folders separately from candidates.
+    /// Leave that accounting in place while counting the files rules omit.
+    pub fn holds_and_notes_rules(&self, path: &Path) -> bool {
+        self.entry_of(path).is_some()
+            || self
+                .rules
+                .as_ref()
+                .is_some_and(|rules| rules.leaves_out(path))
+    }
+
     pub fn holds_walk_entry(&self, path: &Path, is_dir: bool) -> bool {
         self.entry_of(path).is_some()
             || (!is_dir && self.rules.as_ref().is_some_and(|rules| rules.holds(path)))

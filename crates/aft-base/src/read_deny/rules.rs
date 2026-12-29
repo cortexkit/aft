@@ -8,7 +8,7 @@ pub struct RuleFilter {
     compiled: Arc<Compiled>,
     root: Arc<Path>,
     canonical_root: Arc<Path>,
-    glob: bool,
+    show_ask: bool,
     allowed: Arc<HashSet<PathBuf>>,
     omitted: Option<Arc<Mutex<HashMap<PathBuf, Effect>>>>,
 }
@@ -24,7 +24,7 @@ impl PartialEq for RuleFilter {
         Arc::ptr_eq(&self.compiled, &other.compiled)
             && self.root == other.root
             && self.canonical_root == other.canonical_root
-            && self.glob == other.glob
+            && self.show_ask == other.show_ask
             && Arc::ptr_eq(&self.allowed, &other.allowed)
             && match (&self.omitted, &other.omitted) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -37,12 +37,17 @@ impl PartialEq for RuleFilter {
 impl Eq for RuleFilter {}
 
 impl RuleFilter {
-    pub fn new(compiled: Arc<Compiled>, root: &Path, canonical_root: &Path, glob: bool) -> Self {
+    pub fn new(
+        compiled: Arc<Compiled>,
+        root: &Path,
+        canonical_root: &Path,
+        show_ask: bool,
+    ) -> Self {
         Self {
             compiled,
             root: Arc::from(root),
             canonical_root: Arc::from(canonical_root),
-            glob,
+            show_ask,
             allowed: Arc::default(),
             omitted: Some(Arc::default()),
         }
@@ -73,7 +78,7 @@ impl RuleFilter {
         self.compiled.fingerprint()
     }
 
-    fn effect(&self, path: &Path) -> Effect {
+    pub fn effect(&self, path: &Path) -> Effect {
         let path = if path.is_absolute() {
             std::borrow::Cow::Borrowed(path)
         } else {
@@ -116,7 +121,7 @@ impl RuleFilter {
             // question. Don't allocate an absolute path for open files.
             let effect = self.compiled.effect(&member.to_string_lossy());
             return effect != Effect::Allow
-                && !(effect == Effect::Ask && self.glob)
+                && !(effect == Effect::Ask && self.show_ask)
                 && self.check(&root.join(member), effect, true);
         }
         self.leaves_out(&root.join(member))
@@ -138,24 +143,30 @@ impl RuleFilter {
     }
 
     fn check(&self, path: &Path, effect: Effect, count: bool) -> bool {
-        if effect == Effect::Allow || (effect == Effect::Ask && self.glob) {
+        if effect == Effect::Allow || (effect == Effect::Ask && self.show_ask) {
             return false;
         }
         if count {
-            if let Some(omitted) = &self.omitted {
-                omitted
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entry(path.to_path_buf())
-                    .and_modify(|previous| {
-                        if effect == Effect::Deny {
-                            *previous = effect;
-                        }
-                    })
-                    .or_insert(effect);
-            }
+            self.note(path, effect);
         }
         true
+    }
+
+    /// Also used when outline or zoom has to drop an `ask` file after the
+    /// host sees its source question but before the private render is sent.
+    pub fn note(&self, path: &Path, effect: Effect) {
+        if let Some(omitted) = &self.omitted {
+            omitted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(path.to_path_buf())
+                .and_modify(|previous| {
+                    if effect == Effect::Deny {
+                        *previous = effect;
+                    }
+                })
+                .or_insert(effect);
+        }
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -170,21 +181,6 @@ impl RuleFilter {
                     .filter(|effect| **effect == Effect::Ask)
                     .count(),
             )
-        })
-    }
-
-    pub fn ask_paths(&self) -> Vec<PathBuf> {
-        self.omitted.as_ref().map_or_else(Vec::new, |omitted| {
-            let omitted = omitted
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut paths = omitted
-                .iter()
-                .filter(|(_, effect)| **effect == Effect::Ask)
-                .map(|(path, _)| path.clone())
-                .collect::<Vec<_>>();
-            paths.sort();
-            paths
         })
     }
 }

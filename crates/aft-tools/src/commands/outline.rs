@@ -1837,6 +1837,13 @@ fn handle_outline_files_mode(
             &dir_path
         };
         let mut discovery = discover_outline_files_for_files_mode(&dir_path);
+        if let Some(deny) =
+            aft_base::read_deny::current().filter(|deny| deny.rule_filter().is_some())
+        {
+            discovery
+                .directories
+                .retain(|dir| !deny.holds(Path::new(dir)));
+        }
         capture::files_group(&dir_path, &discovery);
         discovery
             .files

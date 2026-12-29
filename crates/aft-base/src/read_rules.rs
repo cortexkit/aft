@@ -168,7 +168,10 @@ fn pattern(resource: &str, windows: bool) -> String {
             '*' => {}
             '?' => pattern.push('.'),
             _ => {
-                if regex::is_meta_character(ch) {
+                if matches!(
+                    ch,
+                    '.' | '+' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\'
+                ) {
                     pattern.push('\\');
                 }
                 pattern.push(ch);
@@ -196,7 +199,7 @@ fn normalize(text: &str, windows: bool) -> Cow<'_, str> {
             .map(|unit| {
                 match unit {
                     0x5c => '/',
-                    // The host's regex has no Unicode flag: `?` matches one UTF-16
+                    // OpenCode's JavaScript regex has no Unicode flag: `?` matches one UTF-16
                     // code unit. Encode surrogates as scalars outside the BMP so the
                     // Rust regex can also match each one separately.
                     0xd800..=0xdfff => char::from_u32(u32::from(unit) + 0x2800).unwrap(),
