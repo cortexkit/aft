@@ -2,8 +2,10 @@
 
 import { beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { withEnv } from "../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
 
 const pluginRoot = join(__dirname, "..", "..");
 beforeAll(() => {
@@ -44,6 +46,40 @@ describe("tui entry module resolution", () => {
     expect(mod.default).toBeDefined();
     expect(mod.default?.id).toBe("aft-opencode");
     expect(typeof mod.default?.tui).toBe("function");
+  });
+
+  test("the V2 TUI does not connect or register slots when Setup owns the window", async () => {
+    const dataHome = mkdtempSync(join(tmpdir(), "aft-tui-ownership-"));
+    const settings = join(dataHome, "window-settings");
+    const markers = join(dataHome, "cortexkit", "setup", "own-apps");
+    const sample = JSON.parse(
+      readFileSync(
+        new URL("../../../../test-vectors/own-app-v1/new-plugin.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    try {
+      mkdirSync(markers, { recursive: true });
+      writeFileSync(
+        join(markers, "opencode2.json"),
+        JSON.stringify({ ...sample, config_dirs: [settings] }),
+      );
+      await withEnv({ XDG_DATA_HOME: dataHome, OPENCODE_CONFIG_DIR: settings }, async () => {
+        const { default: entry } = await import("../entry/tui.mjs");
+        const cleanup: unknown = await entry.setup({
+          get client() {
+            throw new Error("inactive AFT TUI must not open RPC");
+          },
+          get ui() {
+            throw new Error("inactive AFT TUI must not register UI");
+          },
+        });
+        expect(typeof cleanup).toBe("function");
+        if (typeof cleanup === "function") cleanup();
+      });
+    } finally {
+      rmSync(dataHome, { recursive: true, force: true });
+    }
   });
 
   test("the @opentui/solid jsx runtime resolves from this package", () => {

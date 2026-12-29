@@ -1,0 +1,1 @@
+- When you later move to the new CortexKit plugin, the old AFT plugin in OpenCode 2 or Pi will step aside automatically.

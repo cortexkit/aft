@@ -3,6 +3,7 @@
 
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { version as packageVersion } from "../../package.json";
+import { readOpenCode2Ownership } from "../shared/app-ownership";
 import {
   type AftStatusSnapshot,
   coerceAftStatus,
@@ -474,6 +475,8 @@ export function subscribeV2HostToolOverlapToast(
 }
 
 export async function setupV2Tui(context: V2TuiContext): Promise<() => void> {
+  // The TUI can run in another process, without the AFT RPC server installed.
+  if ((await readOpenCode2Ownership()).kind === "step-aside") return () => {};
   const rpc = context.client.rpc(AftRpc);
   const controller = new AbortController();
   const useStatus = createStatusReader(context, rpc, controller.signal);

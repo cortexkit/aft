@@ -397,6 +397,7 @@ export {
   isPinnedOnnxRuntimeLibrary,
 } from "./onnx-runtime.js";
 export { type OutboundRequest, outboundFetch } from "./outbound-fetch.js";
+export { type OwnApp, type OwnAppDecision, readOwnApp } from "./own-app.js";
 export {
   InvalidRequestError,
   isWellFormedUnicodeString,
@@ -413,6 +414,7 @@ export {
 export type { LegacyAftConfigSource, MigrationHarness, ResolvedAftConfigPaths } from "./paths.js";
 export {
   decodeFileUrl,
+  getPiAgentDir,
   hasPendingWindowsUserConfigMove,
   legacyProjectConfigLocationNotice,
   markAnnouncementSeen,

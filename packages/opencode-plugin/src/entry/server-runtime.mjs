@@ -17,6 +17,7 @@ import { startOpenCodeLiveConfigReload } from "../config-live-reload.js";
 import { debug, error, log, warn } from "../logger.js";
 import { resolvePluginVersion } from "../plugin-version.js";
 import { registerAftConfigErrorRpc, registerAftRpc } from "../rpc/register.js";
+import { readOpenCode2Ownership } from "../shared/app-ownership.js";
 import { hoistedV2ToolConsumers } from "../tools/hoisted/v2.js";
 import { V2_HOST_TOOL_NAMES } from "../v2-host-tool-names.js";
 import { registerV2PromptDetachHook } from "../v2-prompt-detach.js";
@@ -241,6 +242,12 @@ export function makeServerEffect(overrides = {}) {
     }
 
     return Effect.gen(function* () {
+      const ownership = yield* Effect.promise(readOpenCode2Ownership);
+      if (ownership.kind === "step-aside") {
+        warn(ownership.message);
+        return;
+      }
+      if (ownership.debug) debug(ownership.debug);
       // Logged when the program runs, so every start pairs with the stop its
       // finalizer logs when the host disposes the Location.
       const logRuntimeStop = logRuntimeStart(location);
