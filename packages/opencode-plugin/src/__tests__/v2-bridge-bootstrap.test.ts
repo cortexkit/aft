@@ -16,7 +16,7 @@
 
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as bridge from "@cortexkit/aft-bridge";
@@ -24,6 +24,7 @@ import { Effect } from "effect";
 import { withHermeticGitEnv } from "../../../../tests/helpers/git-env.js";
 import { acquireEnv } from "../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
 import { makeServerEffect } from "../entry/server-runtime.mjs";
+import * as logger from "../logger.js";
 
 type OpenCodePlugin = typeof import("../index.js").default;
 type Overrides = Record<string, unknown>;
@@ -81,6 +82,91 @@ function firstBridgeConfigure(pool: bridge.AftTransportPool, root: string): Over
   const built = pool.getBridge(root) as unknown as { configOverrides: Overrides };
   return { ...built.configOverrides };
 }
+
+describe.serial("OpenCode Setup ownership", () => {
+  test("V2 skips all startup work with a matching marker, and starts normally without it", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "aft-v2-ownership-"));
+    const configHome = join(tempDir, "config");
+    const settings = join(configHome, "opencode");
+    const dataHome = join(tempDir, "data");
+    releaseEnv = await acquireEnv({
+      OPENCODE_CONFIG_DIR: undefined,
+      XDG_CONFIG_HOME: configHome,
+      XDG_DATA_HOME: dataHome,
+    });
+    const markers = join(dataHome, "cortexkit", "setup", "own-apps");
+    const marker = join(markers, "opencode2.json");
+    const sample = JSON.parse(
+      readFileSync(
+        new URL("../../../../test-vectors/own-app-v1/new-plugin.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    mkdirSync(markers, { recursive: true });
+    writeFileSync(marker, JSON.stringify({ ...sample, config_dirs: [settings] }));
+
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    const loadConfig = mock(() => ({ indexes: { semantic: false }, lsp: { auto_install: false } }));
+    const migrateConfigLocations = mock(() => []);
+    const resolveBinary = mock(async () => "/never-spawned-aft");
+    const acquireBridge = mock(async () => ({ setConfigureOverride: () => {} }));
+    const registerTools = mock(() => Effect.void);
+    const registerRpc = mock(inertV2Surface.registerRpc);
+    const registerPromptHook = mock(() => Effect.void);
+    const registerToolHooks = mock(() => Effect.void);
+    const registerWorkflowHints = mock(() => Effect.void);
+    const startLiveConfigReload = mock(() => ({ stop: () => {} }));
+    const start = () =>
+      Effect.runPromise(
+        Effect.scoped(
+          makeServerEffect({
+            ...inertV2Surface,
+            loadConfig,
+            configLoadErrors: () => [],
+            migrateConfigLocations,
+            resolveVersion: () => "test",
+            resolveBinary,
+            resolveStorageRoot: () => join(dataHome, "storage"),
+            buildConfigureParams: () => ({}),
+            isOrtAutoDownloadSupported: () => false,
+            acquireBridge,
+            releaseBridge: async () => {},
+            buildToolMap: () => ({}),
+            registerTools,
+            registerRpc,
+            registerPromptHook,
+            registerToolHooks,
+            registerWorkflowHints,
+            startLiveConfigReload,
+          })(v2Host(settings)),
+        ),
+      );
+    const startup = [
+      migrateConfigLocations,
+      resolveBinary,
+      acquireBridge,
+      registerTools,
+      registerRpc,
+      registerPromptHook,
+      registerToolHooks,
+      registerWorkflowHints,
+      startLiveConfigReload,
+    ];
+
+    await start();
+    expect(loadConfig).not.toHaveBeenCalled();
+    for (const step of startup) expect(step).not.toHaveBeenCalled();
+    expect(warn.mock.calls).toEqual([
+      ["The new CortexKit plugin does this now. You can remove this one from your settings."],
+    ]);
+
+    rmSync(marker);
+    await start();
+    expect(loadConfig).toHaveBeenCalledTimes(2);
+    for (const step of startup) expect(step).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe.serial("OpenCode 2 boot resolves ONNX Runtime through the shared bootstrap", () => {
   test("V2 failed tool construction releases the acquired pool and consumers", async () => {
@@ -214,11 +300,22 @@ class RecordingPool {
 }
 
 describe.serial("OpenCode 1 and OpenCode 2 share bridge bootstrap configuration", () => {
-  test("the first bridge differs only in wake recovery and in who registers the edit tool", async () => {
+  test("V1 ignores Setup ownership and the first bridge matches V2 apart from wake recovery and edit registration", async () => {
     tempDir = mkdtempSync(join(tmpdir(), "aft-v1-v2-parity-"));
     const project = join(tempDir, "project");
     mkdirSync(project, { recursive: true });
     const configHome = join(tempDir, "config");
+    const settings = join(configHome, "opencode");
+    const markerDir = join(tempDir, "data", "cortexkit", "setup", "own-apps");
+    const marker = join(markerDir, "opencode2.json");
+    const sample = JSON.parse(
+      readFileSync(
+        new URL("../../../../test-vectors/own-app-v1/new-plugin.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    mkdirSync(markerDir, { recursive: true });
+    writeFileSync(marker, JSON.stringify({ ...sample, config_dirs: [settings] }));
     mkdirSync(join(configHome, "cortexkit"), { recursive: true });
     writeFileSync(
       join(configHome, "cortexkit", "aft.jsonc"),
@@ -229,6 +326,7 @@ describe.serial("OpenCode 1 and OpenCode 2 share bridge bootstrap configuration"
       AFT_STORAGE_DIR: undefined,
       AFT_BINARY_PATH: undefined,
       HOME: join(tempDir, "home"),
+      OPENCODE_CONFIG_DIR: settings,
       XDG_CONFIG_HOME: configHome,
       XDG_CACHE_HOME: join(tempDir, "cache"),
       XDG_DATA_HOME: join(tempDir, "data"),
@@ -238,6 +336,7 @@ describe.serial("OpenCode 1 and OpenCode 2 share bridge bootstrap configuration"
     // effects that would download, spawn, or migrate are stubbed underneath.
     spyOn(bridge, "findBinarySync").mockImplementation(() => join(tempDir as string, "aft"));
     spyOn(bridge, "ensureOnnxRuntime").mockImplementation(async () => "/managed/onnxruntime");
+    const ownership = spyOn(bridge, "readOwnApp");
 
     const v1Pools: RecordingPool[] = [];
     spyOn(bridge, "createAftTransportPool").mockImplementation(async (options) => {
@@ -252,11 +351,15 @@ describe.serial("OpenCode 1 and OpenCode 2 share bridge bootstrap configuration"
       client: {},
     } as Parameters<OpenCodePlugin>[0])) as {
       dispose?: () => Promise<void>;
+      tool?: Record<string, unknown>;
     };
     await settle();
     expect(v1Pools).toHaveLength(1);
+    expect(hooks.tool?.aft_outline).toBeDefined();
+    expect(ownership).not.toHaveBeenCalled();
     const v1Configure = (v1Pools[0] as RecordingPool).firstSpawnConfigure(project);
     await hooks.dispose?.();
+    rmSync(marker);
 
     const v2Pools: RecordingPool[] = [];
     let v2Configure: Overrides | undefined;

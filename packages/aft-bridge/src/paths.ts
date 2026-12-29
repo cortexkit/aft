@@ -41,6 +41,10 @@ function legacyPiAgentDir(): string {
   return join(homeDir(), ".pi", "agent");
 }
 
+export function getPiAgentDir(): string {
+  return process.env.PI_CODING_AGENT_DIR || legacyPiAgentDir();
+}
+
 function legacySources(
   basePath: string,
   label: string,
