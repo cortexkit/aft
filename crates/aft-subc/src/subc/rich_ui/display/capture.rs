@@ -505,7 +505,7 @@ mod tests {
             assert_eq!(qualified[1]["files"][0]["path"], "src/lib.rs");
             assert_eq!(qualified[1]["files"][0]["results"][0]["match"], "words");
 
-            let error_args = json!({"query":" leading space", "pattern":"["});
+            let error_args = json!({"query":" leading space", "pattern":r"\q"});
             let (golden_error, _) = run("aft_search", "error-off", error_args.clone(), false);
             let (error_reply, error) = run("aft_search", "error-on", error_args, true);
             assert_eq!(error_reply, golden_error);
