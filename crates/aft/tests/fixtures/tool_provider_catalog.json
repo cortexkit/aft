@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "53a22e001667c92de473385cd3d94eaf97e8773b796acde662085029949a19c2",
-      "catalog_digest": "53a22e001667c92de473385cd3d94eaf97e8773b796acde662085029949a19c2",
+      "generation": "012b79e816e465b23af275d9bc80f7fe0663908ea8e57627c5f2b1eb8245671b",
+      "catalog_digest": "012b79e816e465b23af275d9bc80f7fe0663908ea8e57627c5f2b1eb8245671b",
       "tools": [
         {
           "remote": true,
@@ -333,7 +333,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -934,7 +934,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1046,7 +1046,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -1204,8 +1204,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "d0def8a5ba812ba9bacca3e68446491906628f98a58ad877a2486b852b3a7986",
-      "catalog_digest": "d0def8a5ba812ba9bacca3e68446491906628f98a58ad877a2486b852b3a7986",
+      "generation": "2610f1fb15ae93d1b2a147c089bf7346106514e0a236e30b9463a95294a2b4ee",
+      "catalog_digest": "2610f1fb15ae93d1b2a147c089bf7346106514e0a236e30b9463a95294a2b4ee",
       "tools": [
         {
           "remote": true,
@@ -1521,7 +1521,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -2122,7 +2122,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2234,7 +2234,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -2394,8 +2394,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "0b1592e5956f01c2672241be13ad2368d48dd7d00cf5af803288e06c96941128",
-      "catalog_digest": "0b1592e5956f01c2672241be13ad2368d48dd7d00cf5af803288e06c96941128",
+      "generation": "dc928e1dd3ae9a04fe0279dcce565baea33fc5450004e076a41ab2b2e14e451e",
+      "catalog_digest": "dc928e1dd3ae9a04fe0279dcce565baea33fc5450004e076a41ab2b2e14e451e",
       "tools": [
         {
           "read_only": true,
@@ -2634,7 +2634,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -3235,7 +3235,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3347,7 +3347,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -3506,8 +3506,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e7649f2eec84d86e2d02ae11cf4783dd65eefd9e4111f2ca1e15dc04a76af392",
-      "catalog_digest": "e7649f2eec84d86e2d02ae11cf4783dd65eefd9e4111f2ca1e15dc04a76af392",
+      "generation": "81400bdea4e51737b12c8e742ae887afe773623d07acd85208f0c6da24a8b43a",
+      "catalog_digest": "81400bdea4e51737b12c8e742ae887afe773623d07acd85208f0c6da24a8b43a",
       "tools": [
         {
           "remote": true,
@@ -3823,7 +3823,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -4375,7 +4375,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4487,7 +4487,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -4646,8 +4646,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "1c1f72a52690a2f840c3881779f51bcad06ae1d62a6e7e13a138d07c21cefd4d",
-      "catalog_digest": "1c1f72a52690a2f840c3881779f51bcad06ae1d62a6e7e13a138d07c21cefd4d",
+      "generation": "dd9903c09a58646694c46affbb2ad0efea4eb5ae8091b93d5bbe5d37cfdae706",
+      "catalog_digest": "dd9903c09a58646694c46affbb2ad0efea4eb5ae8091b93d5bbe5d37cfdae706",
       "tools": [
         {
           "remote": true,
@@ -4963,7 +4963,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -5512,7 +5512,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5624,7 +5624,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -5784,8 +5784,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "9f3cb62fdc3bfbb46157ef97a2aea1570d316ab8233efe3809a7250c91375e53",
-      "catalog_digest": "9f3cb62fdc3bfbb46157ef97a2aea1570d316ab8233efe3809a7250c91375e53",
+      "generation": "2342a004e12b521cf3c91b708fbec14962e9a11b9a86060a0cc64cbe9556920f",
+      "catalog_digest": "2342a004e12b521cf3c91b708fbec14962e9a11b9a86060a0cc64cbe9556920f",
       "tools": [
         {
           "remote": true,
@@ -6101,7 +6101,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -6592,7 +6592,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6704,7 +6704,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -6863,8 +6863,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "010344c6021f3890694d85ab2e967bb7cc8fbe71d778fa582658d71da9d29ea2",
-      "catalog_digest": "010344c6021f3890694d85ab2e967bb7cc8fbe71d778fa582658d71da9d29ea2",
+      "generation": "5f2a2ed5b54723cc8196ce795f7f745062f7b5d0ff1985f17086289e58b582ae",
+      "catalog_digest": "5f2a2ed5b54723cc8196ce795f7f745062f7b5d0ff1985f17086289e58b582ae",
       "tools": [
         {
           "remote": true,
@@ -7180,7 +7180,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -7668,7 +7668,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7780,7 +7780,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -7939,8 +7939,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "05e08c81bfa85804328c3944def28d4ff84ab405dec9af5cd418447273a2bdc7",
-      "catalog_digest": "05e08c81bfa85804328c3944def28d4ff84ab405dec9af5cd418447273a2bdc7",
+      "generation": "652638ed960b28adb2ac5a05c0131a6c18d05b6bcca12d5b16539f83a104630f",
+      "catalog_digest": "652638ed960b28adb2ac5a05c0131a6c18d05b6bcca12d5b16539f83a104630f",
       "tools": [
         {
           "remote": true,
@@ -8256,7 +8256,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -8739,7 +8739,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8851,7 +8851,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -9010,8 +9010,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2fdb7f227b618e4fd315ced104e68bfbd21e0a8de5bc9e75c0e0093678bb679e",
-      "catalog_digest": "2fdb7f227b618e4fd315ced104e68bfbd21e0a8de5bc9e75c0e0093678bb679e",
+      "generation": "831ca7fac8ace439ba703ec11915fed8a350f33ecabe2336f0e894f38aa7a5d3",
+      "catalog_digest": "831ca7fac8ace439ba703ec11915fed8a350f33ecabe2336f0e894f38aa7a5d3",
       "tools": [
         {
           "remote": true,
@@ -9327,7 +9327,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -9807,7 +9807,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9919,7 +9919,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -10075,8 +10075,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fc8d2469acb55f5879dde2f6814e3cef87418e39d66522d5298c8e14396927a6",
-      "catalog_digest": "fc8d2469acb55f5879dde2f6814e3cef87418e39d66522d5298c8e14396927a6",
+      "generation": "6141d3b4e2b9d43ae71c1f2adf0dd8970791688505236cf856c9b5899054800a",
+      "catalog_digest": "6141d3b4e2b9d43ae71c1f2adf0dd8970791688505236cf856c9b5899054800a",
       "tools": [
         {
           "remote": true,
@@ -10462,7 +10462,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -11063,7 +11063,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -11175,7 +11175,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -11334,8 +11334,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "363ee40926f811f7f980fd7f2099988fdde4a8dfb489f3e7b9416b9f2a136166",
-      "catalog_digest": "363ee40926f811f7f980fd7f2099988fdde4a8dfb489f3e7b9416b9f2a136166",
+      "generation": "6cd063d1e8405389305199bcf369a62cf89560dfd804d7e99d172cfe96f70bbb",
+      "catalog_digest": "6cd063d1e8405389305199bcf369a62cf89560dfd804d7e99d172cfe96f70bbb",
       "tools": [
         {
           "remote": true,
@@ -11721,7 +11721,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -12322,7 +12322,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -12434,7 +12434,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -12595,8 +12595,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "f7aa7c038b3db8d71a03a8664500a90e92c5c6d383d75cd977d30045a5d0409f",
-      "catalog_digest": "f7aa7c038b3db8d71a03a8664500a90e92c5c6d383d75cd977d30045a5d0409f",
+      "generation": "705a7cf9ad10f0138cfb850ad0d6015d93884c2001447921434691bb1fd53055",
+      "catalog_digest": "705a7cf9ad10f0138cfb850ad0d6015d93884c2001447921434691bb1fd53055",
       "tools": [
         {
           "name": "powershell",
@@ -12905,7 +12905,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -13506,7 +13506,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -13618,7 +13618,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -13778,8 +13778,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "de036f724f0040c6a4f4012a33f82e9c2694d8ca2169389d5d5064ef84771b0c",
-      "catalog_digest": "de036f724f0040c6a4f4012a33f82e9c2694d8ca2169389d5d5064ef84771b0c",
+      "generation": "891d7faf9ee61de363aef8a5efaf3abfbcf69af313ea36cc0dca00fdf872e6b6",
+      "catalog_digest": "891d7faf9ee61de363aef8a5efaf3abfbcf69af313ea36cc0dca00fdf872e6b6",
       "tools": [
         {
           "remote": true,
@@ -14165,7 +14165,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -14717,7 +14717,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -14829,7 +14829,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -14989,8 +14989,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "ac7b988ecdbfdefd4897ae41b4a4fea2f3762e1dfe814f1d34233c29eb1f38c8",
-      "catalog_digest": "ac7b988ecdbfdefd4897ae41b4a4fea2f3762e1dfe814f1d34233c29eb1f38c8",
+      "generation": "0256c4a32b7371241f219ae0c2c03b225796e867e73c8b4b2e9b48b03844747a",
+      "catalog_digest": "0256c4a32b7371241f219ae0c2c03b225796e867e73c8b4b2e9b48b03844747a",
       "tools": [
         {
           "remote": true,
@@ -15376,7 +15376,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -15925,7 +15925,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -16037,7 +16037,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -16198,8 +16198,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "67584dec5f971bbc83acced3832dda91bd4e852d91f7cf78cdc1c0bf87f54cd6",
-      "catalog_digest": "67584dec5f971bbc83acced3832dda91bd4e852d91f7cf78cdc1c0bf87f54cd6",
+      "generation": "67e373fbabd82a689beec0d7afef62baa0647ab95ca52bc4aaab6ed101dd3783",
+      "catalog_digest": "67e373fbabd82a689beec0d7afef62baa0647ab95ca52bc4aaab6ed101dd3783",
       "tools": [
         {
           "remote": true,
@@ -16585,7 +16585,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -17076,7 +17076,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -17188,7 +17188,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -17348,8 +17348,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "677e7db71f0f7a470ef1e9d50d762e60bf8163c3ce658d53639fbc85fe15b5a1",
-      "catalog_digest": "677e7db71f0f7a470ef1e9d50d762e60bf8163c3ce658d53639fbc85fe15b5a1",
+      "generation": "f83d5d4802dca3bc504bc6d646fba8000dd6a4332d833c9e0a22eec2949a22dd",
+      "catalog_digest": "f83d5d4802dca3bc504bc6d646fba8000dd6a4332d833c9e0a22eec2949a22dd",
       "tools": [
         {
           "remote": true,
@@ -17735,7 +17735,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -18223,7 +18223,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -18335,7 +18335,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -18495,8 +18495,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b701a500005a5d84c43ed91c79c6523cd615a49e814b7617f06a874a2f498021",
-      "catalog_digest": "b701a500005a5d84c43ed91c79c6523cd615a49e814b7617f06a874a2f498021",
+      "generation": "e4e0ef208530b4eb07ba5971e8132be54f9ecb88723b273b2c3337b2f40caa24",
+      "catalog_digest": "e4e0ef208530b4eb07ba5971e8132be54f9ecb88723b273b2c3337b2f40caa24",
       "tools": [
         {
           "remote": true,
@@ -18882,7 +18882,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -19365,7 +19365,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -19477,7 +19477,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
@@ -19637,8 +19637,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b4d9cefb9b94403b10874d592f4840997d9e8a2946af27f7de93e2ad4f7cb2e1",
-      "catalog_digest": "b4d9cefb9b94403b10874d592f4840997d9e8a2946af27f7de93e2ad4f7cb2e1",
+      "generation": "86ae96d266b698467c9af6b33302364719b2e74960f1c2257df3637aedae5a42",
+      "catalog_digest": "86ae96d266b698467c9af6b33302364719b2e74960f1c2257df3637aedae5a42",
       "tools": [
         {
           "remote": true,
@@ -20024,7 +20024,7 @@
                 "type": "string"
               },
               "offset": {
-                "description": "Rows of shown results to skip; follow the next offset the reply names.",
+                "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000
@@ -20504,7 +20504,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Move or rename a file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
+          "description": "Move or rename a single file. Creates an undo backup before moving. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -20616,7 +20616,7 @@
                 "maximum": 9007199254740991
               },
               "outputMode": {
-                "description": "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+                "description": "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
                 "type": "string",
                 "enum": [
                   "screen",
