@@ -6,7 +6,10 @@
     "crates/aft/tests/integration/tool_call_parity_test.rs"
   ],
   "fenced_files": [
+    "crates/aft-index/src/search_index.rs",
+    "crates/aft-index/src/semantic_index.rs",
+    "crates/aft-parse/src/callgraph_store/dispatch.rs",
     "crates/aft-tools/src/commands/semantic_search/meaning_off_tests.rs"
   ],
-  "note": "Sandbox, doctor, step order and plugin repairs. The only search file is a test that waits for a late model. Ranked rows must stay byte-identical to the committed reference."
+  "note": "Sandbox, doctor, step order, plugin and shell repairs, AFT's own ONNX Runtime installer, and grep in logs with a gap of zero bytes. The search files change how bytes are checked for being text and who installs the runtime, not candidates, scoring or order. Ranked rows must stay byte-identical to the committed reference."
 }
