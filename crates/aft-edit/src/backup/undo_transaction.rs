@@ -294,13 +294,18 @@ impl<'a> UndoTransaction<'a> {
     }
 
     pub(super) fn abort(self, path: &Path, error: AftError, operation: bool) -> AftError {
+        let touched = !self.written.is_empty() || !self.created_dirs.is_empty();
         let ok = self.rollback();
-        if matches!(error, AftError::FileChangedSinceRead { .. }) {
-            if !ok {
-                crate::slog_warn!("{error}; restore_last_operation aborted; partial_rollback: true; rollback_succeeded: false");
+        let error = match error {
+            AftError::FileChangedSinceRead { path } if touched => {
+                return AftError::UndoConflict {
+                    path,
+                    rollback_succeeded: ok,
+                };
             }
-            return error;
-        }
+            error @ AftError::FileChangedSinceRead { .. } => return error,
+            error => error,
+        };
         if ok && !operation {
             return error;
         }

@@ -80,6 +80,8 @@ fn undo_rolls_back_only_its_writes_and_keeps_a_second_save() {
         .unwrap_err();
     assert_eq!(error.code(), "file_changed_since_read");
     assert!(error.to_string().contains(&last.display().to_string()));
+    assert!(error.to_string().contains("rollback_succeeded: false"));
+    assert!(!error.to_string().contains("nothing was written"));
     assert_eq!(fs::read_to_string(&a).unwrap(), "after edit");
     assert_eq!(
         fs::read_to_string(&b).unwrap(),
@@ -146,6 +148,29 @@ fn undo_does_not_replace_a_competing_create() {
         assert_eq!(fs::read_to_string(&path).unwrap(), "new file");
         check_history(&store, &path, &id);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_leaves_a_file_created_after_removing_the_link_it_was_replacing() {
+    let (_dir, root, mut store) = fixture();
+    let path = root.join("file.txt");
+    let other = root.join("other.txt");
+    fs::write(&path, "original file").unwrap();
+    let id = snapshot(&mut store, &path);
+    fs::remove_file(&path).unwrap();
+    fs::write(&other, "link target").unwrap();
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    store.record_post_mutation_states();
+
+    // Let undo remove the link, then create a file before it publishes bytes.
+    let _save = SaveAtLook::new(&path, 1, "new file");
+    let error = store.restore_latest(DEFAULT_SESSION_ID, &path).unwrap_err();
+    assert_eq!(error.code(), "file_changed_since_read");
+    assert!(error.to_string().contains("partial_rollback: true"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new file");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "link target");
+    check_history(&store, &path, &id);
 }
 
 #[test]

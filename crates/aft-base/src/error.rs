@@ -42,6 +42,10 @@ pub enum AftError {
     FileChangedSinceRead {
         path: String,
     },
+    UndoConflict {
+        path: String,
+        rollback_succeeded: bool,
+    },
     InvalidRequest {
         message: String,
     },
@@ -96,7 +100,9 @@ impl AftError {
             AftError::AmbiguousSymbol { .. } => "ambiguous_symbol",
             AftError::ParseError { .. } => "parse_error",
             AftError::FileNotFound { .. } => "file_not_found",
-            AftError::FileChangedSinceRead { .. } => "file_changed_since_read",
+            AftError::FileChangedSinceRead { .. } | AftError::UndoConflict { .. } => {
+                "file_changed_since_read"
+            }
             AftError::InvalidRequest { .. } => "invalid_request",
             AftError::CheckpointNotFound { .. } => "checkpoint_not_found",
             AftError::NoUndoHistory { .. } => "no_undo_history",
@@ -182,6 +188,11 @@ impl fmt::Display for AftError {
             AftError::FileChangedSinceRead { path } => {
                 f.write_str(&FILE_CHANGED_SINCE_READ_MESSAGE.replace("{path}", path))
             }
+            AftError::UndoConflict { path, rollback_succeeded } => write!(
+                f,
+                "{path}: it changed on disk after this call read it, so it was left as it is; partial_rollback: {}; rollback_succeeded: {rollback_succeeded}",
+                !rollback_succeeded,
+            ),
             AftError::InvalidRequest { message } => {
                 write!(f, "invalid request: {}", message)
             }

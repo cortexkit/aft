@@ -54,7 +54,7 @@ pub(crate) fn replace_seen(
     content: &[u8],
     seen: &mutation::Version,
 ) -> Result<SourceWriteOutcome, ReplaceError> {
-    write_if(path, content, None, || check_seen(path, seen))
+    write_if(path, content, None, None, || check_seen(path, seen))
 }
 
 /// Compare at the point of mutation, without rereading the file's contents.
