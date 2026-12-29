@@ -1,0 +1,41 @@
+{
+  "tool": "read",
+  "name": "image",
+  "args": {
+    "path": "paint.png"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "attachments": [
+      {
+        "kind": "image",
+        "mime": "image/png",
+        "data": "AQID",
+        "bytes": 3,
+        "width": 1,
+        "height": 1
+      }
+    ]
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "details": {
+      "id": "fixture",
+      "success": true,
+      "text": "Fixture reply",
+      "attachments": [
+        {
+          "kind": "image",
+          "mime": "image/png",
+          "data": "AQID",
+          "bytes": 3,
+          "width": 1,
+          "height": 1
+        }
+      ]
+    }
+  }
+}

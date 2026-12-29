@@ -1834,8 +1834,8 @@ pub enum Withdrawal {
 /// held call that has not dispatched is settled `not_started` with reason
 /// `withdrawn` here, so the admission step that would dispatch it finds the
 /// row settled and stops.
-/// `max_body` bounds the answer: a `completed` answer that would not fit is
-/// reduced to its outcome, and the row with it.
+/// `max_body` bounds the answer: a completed answer sheds optional display
+/// data first. If it still does not fit, the answer and row keep only the outcome.
 pub fn withdraw(
     conn: &Connection,
     key: &Key,
@@ -1888,7 +1888,12 @@ pub fn withdraw_with_waiter(
         tx.commit()?;
         return Ok((Withdrawal::NotPermitted, false));
     }
-    if let Some(body) = row.withdraw_answer {
+    if let Some(mut body) = row.withdraw_answer {
+        if body.len() > max_body {
+            if let Some(without_display) = compact_withdraw_answer(&body, max_body) {
+                body = without_display;
+            }
+        }
         tx.commit()?;
         return Ok((
             Withdrawal::Answer {
@@ -1934,7 +1939,15 @@ pub fn withdraw_with_waiter(
             }
         }
         State::Settled => {
-            let answer = settled_answer(&row);
+            let mut answer = settled_answer(&row);
+            if answer_bytes(&answer).len() > max_body {
+                if let WithdrawAnswer::Completed {
+                    result: CompletedResult::Retained(result),
+                } = &mut answer
+                {
+                    aft_base::protocol::remove_harness_display(result);
+                }
+            }
             if answer_bytes(&answer).len() > max_body {
                 WithdrawAnswer::Completed {
                     result: CompletedResult::OutcomeOnly(reduce_payload(&tx, &row)?),
@@ -2021,6 +2034,15 @@ fn settled_answer(row: &Row) -> WithdrawAnswer {
     }
 }
 
+fn compact_withdraw_answer(body: &[u8], max_body: usize) -> Option<Vec<u8>> {
+    let mut answer: Value = serde_json::from_slice(body).ok()?;
+    if !aft_base::protocol::remove_harness_display(answer.get_mut("result")?) {
+        return None;
+    }
+    let compact = serde_json::to_vec(&answer).ok()?;
+    (compact.len() <= max_body).then_some(compact)
+}
+
 fn head_seq(conn: &Connection, custodian: &str) -> rusqlite::Result<u64> {
     Ok(conn
         .query_row(
@@ -2037,7 +2059,8 @@ fn head_seq(conn: &Connection, custodian: &str) -> rusqlite::Result<u64> {
 ///
 /// Entries come oldest first after `since`. The page stops before the entry
 /// that would push the encoded reply past `max_body` and says `more: true`;
-/// an entry that would overflow `max_body` on its own is reduced to its
+/// an entry that would overflow `max_body` on its own sheds optional display
+/// data first, then if it still would not fit is reduced to its
 /// outcome, and its row with it, before it is served. An entry past the
 /// retention period is turned into an `expired` entry in place first, and
 /// [`EXPIRED_ENTRIES_MAX`] is applied afterwards. At most [`LATE_RESULTS_PAGE_MAX`] rows are read.
@@ -2178,6 +2201,15 @@ pub fn late_results_for_consumer(
                 .0;
         }
         let mut encoded = serde_json::to_vec(&entry).expect("entry is JSON");
+        if overhead + encoded.len() > max_body
+            && entry
+                .get_mut("result")
+                .is_some_and(aft_base::protocol::remove_harness_display)
+        {
+            // A card is optional and may fit on a later page with a larger
+            // budget. Keep the durable entry; omit it just from this page.
+            encoded = serde_json::to_vec(&entry).expect("entry is JSON without harness display");
+        }
         if overhead + encoded.len() > max_body {
             let row = get(&tx, &key)?.expect("the row read above still exists");
             reduce_payload(&tx, &row)?;
@@ -4388,6 +4420,7 @@ pub mod tests {
             not_retained(&c, "ok").body
         );
     }
+
     #[cfg(test)]
     #[test]
     fn late_results_refuse_foreign_and_future_cursors_and_bound_retention() {
@@ -4935,6 +4968,10 @@ mod held_release_tests;
 #[cfg(test)]
 #[path = "call_ledger_late_page_tests.rs"]
 mod late_page_tests;
+
+#[cfg(test)]
+#[path = "call_ledger_display_tests.rs"]
+mod harness_display_tests;
 
 #[cfg(test)]
 #[path = "call_ledger_call_cost_tests.rs"]

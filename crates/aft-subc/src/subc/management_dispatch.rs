@@ -31,6 +31,7 @@ pub(super) enum ManagementAdmission {
         legacy_root: Option<PathBuf>,
         model_only: bool,
         held_updates: bool,
+        harness_display: Option<aft_tools::harness_display::Harness>,
     },
 }
 

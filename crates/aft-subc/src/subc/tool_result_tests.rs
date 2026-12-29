@@ -1,6 +1,9 @@
 //! Validate opt-in result bodies and preserve legacy bytes over the same real replies.
 
 use super::*;
+
+#[path = "harness_display_tests.rs"]
+mod harness_display_tests;
 use crate::run_tool_call::{
     finish_tool_call_response, run_tool_call, ToolCallContext, ToolCallOutcome, ToolCallResult,
 };
@@ -64,6 +67,7 @@ fn opted_in(trust: BindTrust) -> wire::ToolResponsePolicy {
         tool_result_body: true,
         model_only: false,
         codemode: false,
+        harness_display: None,
     }
 }
 
@@ -1579,6 +1583,7 @@ fn tool_result_retained_legacy_replies_use_the_current_route() {
                     tool_result_body: enabled,
                     model_only: false,
                     codemode: false,
+                    harness_display: None,
                 },
                 None,
             );
@@ -2194,6 +2199,7 @@ fn tool_result_retention_is_bounded_trust_independent_and_keeps_legacy_view() {
                 model_only: false,
                 codemode: false,
                 output_scope: None,
+                harness_display: None,
             },
             None,
             Some(vec![0xff])

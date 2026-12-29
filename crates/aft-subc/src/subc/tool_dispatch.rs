@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(super) mod harness_display;
+
 pub(super) fn dispatch_bash_status(
     identity: &RouteIdentity,
     request: &RawRequest,
@@ -218,6 +220,18 @@ impl PlainToolRun {
             log_ctx::with_context(Some(identity_for_run.log_session()), || {
                 // Both the tool's run and the reply's finishing use the trace.
                 let phase_trace = std::cell::RefCell::new(Some(phase_trace));
+                let display = (!tool_call_context.preview)
+                    .then(|| harness_display::enabled(ctx, &identity_for_run))
+                    .flatten();
+                let capture = display
+                    .filter(|_| matches!(bare_name.as_str(), "edit" | "write"))
+                    .map(|form| {
+                        crate::edit::display_diff::capture(
+                            form == aft_tools::harness_display::Harness::OpenCode,
+                        )
+                    });
+                let display_args =
+                    display.map(|_| harness_display::arguments(&bare_name, &arguments));
                 let finalizer = |response: &mut Response, text: &mut String, agent_visible| {
                     // A UI copy must leave completions and cancellation notices
                     // available to the session that actually owns the command.
@@ -311,6 +325,18 @@ impl PlainToolRun {
                     });
                     match outcome {
                         ToolCallOutcome::Unary(mut result) => {
+                            if let Some(args) = display_args.as_ref() {
+                                harness_display::attach(
+                                    display,
+                                    &bare_name,
+                                    args,
+                                    &mut result,
+                                    &tool_call_context.project_root,
+                                    capture
+                                        .as_ref()
+                                        .and_then(crate::edit::display_diff::Guard::take),
+                                );
+                            }
                             if tool_call_context.preview
                                 || result.response.data["code"] == "permission_required"
                                 || matches!(
@@ -1964,13 +1990,21 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                             && !crate::context::confinement::active(),
                                     );
                                 };
-                                let result = finish_tool_call_response(
+                                let mut result = finish_tool_call_response(
                                     &bare_name_for_run,
                                     &reply.format_context,
                                     response,
                                     surface_downgraded,
                                     Some(&finalizer),
                                     Some(&mut phase_trace),
+                                );
+                                harness_display::attach(
+                                    harness_display::enabled(ctx, &identity_for_run),
+                                    &bare_name_for_run,
+                                    &Value::Null,
+                                    &mut result,
+                                    &tool_call_context.project_root,
+                                    None,
                                 );
                                 tool_provider::note_native_outcome(
                                     ctx,

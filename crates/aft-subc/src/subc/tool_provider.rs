@@ -3001,7 +3001,12 @@ impl LedgerEdge {
                                 &metrics,
                                 attach::replay_frame(
                                     frame,
-                                    (!carrier).then(|| identity.reply_policy()),
+                                    (!carrier).then(|| {
+                                        tool_dispatch::harness_display::replay_policy(
+                                            &repeat_executor,
+                                            &identity,
+                                        )
+                                    }),
                                     call.arguments.get("path").and_then(Value::as_str),
                                     source,
                                     outcome,
@@ -3036,7 +3041,12 @@ impl LedgerEdge {
                             &metrics,
                             attach::replay_frame(
                                 frame,
-                                (!carrier).then(|| identity.reply_policy()),
+                                (!carrier).then(|| {
+                                    tool_dispatch::harness_display::replay_policy(
+                                        &repeat_executor,
+                                        &identity,
+                                    )
+                                }),
                                 call.arguments.get("path").and_then(Value::as_str),
                                 row.tool_result_source,
                                 row.outcome,
@@ -3270,22 +3280,25 @@ impl LedgerEdge {
                     if let Some(key) = reply.withdrawn_key {
                         edge.end_withdrawn_held_calls(&key, "withdrawn");
                     }
-                    let body = match identity.reply_policy().project_custody_body(reply.body) {
-                        Ok(body) => body,
-                        Err(_) => {
-                            let _ = send_provider_error(
-                                &writer,
-                                &metrics,
-                                &request,
-                                ErrorBody::new(
-                                    "internal_error",
-                                    "retained tool reply could not be decoded",
-                                ),
-                            )
-                            .await;
-                            return;
-                        }
-                    };
+                    let body =
+                        match tool_dispatch::harness_display::replay_policy(&executor, &identity)
+                            .project_custody_body(reply.body)
+                        {
+                            Ok(body) => body,
+                            Err(_) => {
+                                let _ = send_provider_error(
+                                    &writer,
+                                    &metrics,
+                                    &request,
+                                    ErrorBody::new(
+                                        "internal_error",
+                                        "retained tool reply could not be decoded",
+                                    ),
+                                )
+                                .await;
+                                return;
+                            }
+                        };
                     if let Ok(frame) = subc_protocol::Frame::build_with_version(
                         request.header.ver,
                         FrameType::Response,
@@ -4182,9 +4195,13 @@ impl LedgerEdge {
                         tool_body_for_job = None;
                     }
                 }
-                let record_for_job = record_for_job.unwrap_or_else(|| RecordedFrame {
-                    ty: outgoing.header.ty,
-                    body: copy_terminal_body(&outgoing.body),
+                let record_for_job = record_for_job.unwrap_or_else(|| {
+                    let mut body = copy_terminal_body(&outgoing.body);
+                    outgoing.append_retained_display(&mut body);
+                    RecordedFrame {
+                        ty: outgoing.header.ty,
+                        body,
+                    }
                 });
                 // A detached call's request was already answered, so it has
                 // no frame for the route to wait for.

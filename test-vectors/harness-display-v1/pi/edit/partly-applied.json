@@ -1,0 +1,88 @@
+{
+  "tool": "edit",
+  "name": "partly-applied",
+  "args": {
+    "patch": "*** Begin Patch\n[old.txt#ABCD]\nPUT 1:\n+hello\n*** End Patch"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "filePath": "old.txt",
+    "complete": false,
+    "partial": true,
+    "stop_reason": "stale",
+    "output": "One edit applied.\nOne file was stale.",
+    "metadata": {
+      "diff": "--- old.txt\n+++ new.txt\n@@ -1,2 +1,2 @@\n shared\n-older\n+newer\n",
+      "files": [
+        {
+          "relativePath": "new.txt",
+          "sourcePath": "old.txt",
+          "type": "update",
+          "patch": "--- old.txt\n+++ new.txt\n@@ -1,2 +1,2 @@\n shared\n-older\n+newer\n",
+          "additions": 1,
+          "deletions": 1
+        },
+        {
+          "file": "/harness-fixture/added.txt",
+          "relativePath": "added.txt",
+          "type": "add",
+          "patch": "@@ -0,0 +1 @@\n+new\n",
+          "additions": 1,
+          "deletions": 0
+        },
+        {
+          "filePath": "/harness-fixture/gone.txt",
+          "relativePath": "gone.txt",
+          "type": "delete",
+          "patch": "--- gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
+          "additions": 0,
+          "deletions": 1,
+          "mutation_state": "not_applied"
+        }
+      ]
+    },
+    "classifications": [
+      {
+        "path": "gone.txt",
+        "mutation_state": "not_applied"
+      }
+    ]
+  },
+  "hashline": true,
+  "root": "/harness-fixture",
+  "expected": {
+    "details": {
+      "diff": "old.txt → new.txt (+1/-1)\n 1 shared\n-2 older\n+2 newer\nadded.txt (+1/-0)\n+1 new",
+      "firstChangedLine": 2,
+      "additions": 2,
+      "deletions": 1,
+      "files": [
+        {
+          "path": "new.txt",
+          "sourcePath": "old.txt",
+          "diff": " 1 shared\n-2 older\n+2 newer",
+          "additions": 1,
+          "deletions": 1
+        },
+        {
+          "path": "added.txt",
+          "diff": "+1 new",
+          "additions": 1,
+          "deletions": 0
+        }
+      ],
+      "complete": false,
+      "partial": true,
+      "stop_reason": "stale",
+      "classifications": [
+        {
+          "path": "gone.txt",
+          "mutation_state": "not_applied"
+        }
+      ],
+      "partialSummary": "One edit applied."
+    }
+  }
+}

@@ -226,6 +226,7 @@ pub(crate) use aft_engine::shell_env_provider;
 pub(crate) use aft_engine::standing_roots;
 pub(crate) use aft_engine::status_snapshot;
 pub(crate) use aft_net::secret;
+pub mod harness_display;
 pub mod subc_format;
 pub mod subc_translate;
 pub(crate) mod trace_measure_run;

@@ -1,0 +1,29 @@
+{
+  "tool": "bash",
+  "name": "truncated-output",
+  "args": {
+    "command": "printf hello"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "status": "completed",
+    "output": "… remaining [REDACTED]",
+    "exit_code": 0,
+    "duration_ms": 3,
+    "truncated": true,
+    "output_path": "/harness-fixture/output.log"
+  },
+  "hashline": false,
+  "root": "/harness-fixture",
+  "expected": {
+    "metadata": {
+      "output": "… remaining [REDACTED]",
+      "exit": 0,
+      "truncated": true,
+      "outputPath": "/harness-fixture/output.log",
+      "title": "printf hello"
+    }
+  }
+}

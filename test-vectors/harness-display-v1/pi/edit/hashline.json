@@ -1,0 +1,48 @@
+{
+  "tool": "edit",
+  "name": "hashline",
+  "args": {
+    "patch": "*** Begin Patch\n[old.txt#ABCD]\nPUT 1:\n+hello\n*** End Patch"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "filePath": "old.txt",
+    "complete": true,
+    "metadata": {
+      "diff": "--- old.txt\n+++ new.txt\n@@ -1,2 +1,2 @@\n shared\n-older\n+newer\n",
+      "files": [
+        {
+          "relativePath": "new.txt",
+          "sourcePath": "old.txt",
+          "type": "update",
+          "patch": "--- old.txt\n+++ new.txt\n@@ -1,2 +1,2 @@\n shared\n-older\n+newer\n",
+          "additions": 1,
+          "deletions": 1
+        }
+      ]
+    }
+  },
+  "hashline": true,
+  "root": "/harness-fixture",
+  "expected": {
+    "details": {
+      "diff": " 1 shared\n-2 older\n+2 newer",
+      "firstChangedLine": 2,
+      "additions": 1,
+      "deletions": 1,
+      "files": [
+        {
+          "path": "new.txt",
+          "sourcePath": "old.txt",
+          "diff": " 1 shared\n-2 older\n+2 newer",
+          "additions": 1,
+          "deletions": 1
+        }
+      ],
+      "complete": true,
+      "classifications": []
+    }
+  }
+}
