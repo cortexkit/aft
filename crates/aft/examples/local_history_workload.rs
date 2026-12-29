@@ -327,7 +327,7 @@ fn mutate(workload: &Workload, dir: &Path) -> Result<()> {
             edit_match::handle_edit_match,
         )?;
         ensure(
-            edited["ok"] == true && (!workload.enabled || edited["backup_id"].is_string()),
+            edited["edits_applied"] == 1 && (!workload.enabled || edited["backup_id"].is_string()),
             "edit did not replace its target or save its undo step",
         )?;
     }
