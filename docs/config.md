@@ -1016,11 +1016,35 @@ On macOS, `credentials`, `standard` and `strict` protect the credential files li
 
 On macOS, Linux and Windows, a trusted local session with a command sandbox can use `bash`'s `escape_sandbox` argument to request that an exact command run outside the sandbox. AFT still checks the shell's ordinary permission asks first. In a session that cannot show those asks, the approval card also covers folders outside the project that the command names. If there is no matching saved approval, the person can approve the command once or decline it on a CortexKit approval card. The OpenCode and Pi plugins offer the argument only on macOS and Linux.
 
-When the card offers **Always allow these programs for this project**, that choice saves the resolved executable paths for the project and any registered worktrees selected on the card. A later escape in one of those sessions runs without a card only when AFT can verify every program in the command and all are still covered. Newly added or detached worktrees are not covered. The list is shared by the project's heads and workers; there is no setting for adding programs. Untrusted sessions, remote runs (`runon`), and sessions without a sandbox do not use the list.
+When the card offers **Always allow these programs for this project**, that choice saves the resolved executable paths for the project and any registered worktrees selected on the card. A later escape in one of those sessions runs without a card only when AFT can verify every program in the command and all are still covered. Newly added or detached worktrees are not covered. The list is shared by the project's heads and workers; you can't add entries to this list in settings. Untrusted sessions, remote runs (`runon`), and sessions without a sandbox do not use the list.
 
 The card leaves this choice out when agents could change one of the programs, or a folder on your `PATH`, such as `~/.local/bin` or Homebrew's folder. A program could then start something that an agent put there. For `ssh` and Git, sign-in cards (`secrets.local.enabled`) avoid the question: the command stays in the sandbox and only the use of your key is asked for.
 
 A command authorized by the list starts its output with `sandbox escape: ran outside the sandbox (programs allowed for this project)`. It keeps AFT's prepared environment, task limits, and output capture, but the approved programs and anything they start run without the OS sandbox. Saved program approvals appear in the Permissions page. Revoking one stops future matches that relied on it; it does not kill a running command or remove other approvals.
+
+### Approval at program start
+
+A local main agent on macOS or Linux that can show approval cards can ask when a listed program starts by name. This runs only that program outside the sandbox, not the whole `bash` command. It doesn't apply to remote jobs, workers, standalone AFT, Windows, terminal calls (`pty`) or commands with a secret placeholder. At Open (`off`), this mechanism applies only to [`sudo`](module/aft.md#when-a-command-starts-sudo).
+
+The program and subcommand determine whether AFT asks. For example, `npm login` can ask but `npm test -- -t login` does not. A program with known login files can run inside when none exists. Sign-in calls and programs that use closed service sockets or might use a login that AFT can't see don't get that exception. A token supplied by the command can keep the call inside. If a variable points to a file or socket instead, AFT asks only when all the named places exist and are closed by the sandbox. An SSH address counts as closed. AFT does not drop a pointing variable to make the program use a default instead. For example, a `KUBECONFIG` that names an open file and a closed file stays as set, and the call stays inside.
+
+Use [`sandbox.programs`](settings.md#sandboxprograms) in your user settings to change which programs can ask. A project can't change it. For example:
+
+```jsonc
+{
+  "sandbox": {
+    "programs": { "my-deploy": "ask", "vercel": "inside" }
+  }
+}
+```
+
+With `sandbox.escape: "ask"`, each start that needs approval asks unless a saved approval covers it. **Always allow in this project** saves a separate permission for the invoked name and pins the file AFT starts. This approval doesn't cover interpreters, modules, or what the program reads or runs from the project. It also doesn't cover `escape_sandbox` requests for whole commands, or the same launcher called by another name. AFT asks again after the program changes contents. With `sandbox.escape: "allow"`, a listed call that would ask normally runs outside without a card, including a publishing call. `sudo`, `su`, `doas` and `pkexec` don't use saved approvals or skip approval because of `allow`.
+
+### Additional login and service restrictions
+
+At every sandboxed level on macOS and Linux, AFT closes additional saved logins and service sockets for local main agents and workers that can use `escape_sandbox`. This includes eligible terminal and secret-placeholder commands, which can't ask at program start. The extra restrictions don't apply to other routes, remote runs, standalone AFT, or Windows. This doesn't remove existing restrictions, such as the deny for `/var/run/docker.sock` where it already applies. File tools refuse the additional login places even when the shell restrictions don't apply.
+
+The service restrictions cover Docker, containerd, Podman, Colima, OrbStack, Lima, Rancher Desktop, Parallels and libvirt. They include a Unix socket named by `DOCKER_HOST` or `CONTAINER_HOST` at command start. AFT also closes VM keys in places such as `~/.lima/_config`, `~/.orbstack/ssh` and Colima's per-profile `ssh_config`. Login protections cover the operator's saved login paths, including known environment overrides. Examples are Helm's registry config and Vercel's `auth.json`. Disabling the question for a program doesn't open these places. See [the Linux backend limits](#linux-and-windows-guarantee-boundary).
 
 ### Standard deny list (macOS)
 
@@ -1068,13 +1092,13 @@ On macOS these pathname denies also cover direct creation of missing controls an
 
 - A new entry in a folder whose read grant was split stays unreadable to the running command until the next command recomputes the grants.
 - A command can still list names in a denied folder, even when it cannot read the contents of the files inside it.
-- On Linux without bubblewrap, the launcher makes a command's local connections itself, and only to sockets in the project's folder, in the task's temporary folder, and to AFT's own. At `credentials` and `standard`, a command can still link another program's socket into the project and reach it there. If `kernel.yama.ptrace_scope` is 2 or 3, no local connection works.
+- On Linux without bubblewrap, the launcher normally makes a command's local connections itself, and only to sockets in the project's folder, in the task's temporary folder, and to AFT's own. AFT can't filter these connections in a container that blocks `pidfd_getfd`. At `credentials` and `standard`, a command can still reach a socket hard-linked into the project. If `kernel.yama.ptrace_scope` is 2 or 3, no local connection works through the launcher.
 - The launch report (`sandbox-launch: profile=… backend=… unenforced=[...]`) lists only restrictions that are not enforced. It goes to AFT's log, once for each different text, and never into the command's output, unless the launch is refused. If AFT cannot list a folder at launch, `credentials` and `standard` leave reads allowed there and report the denies below it as unenforced.
 
 Linux `strict` retains the allowlist and requires Landlock (Linux 5.13 or newer). On Landlock ABI 1 and 2 (before Linux 6.2) a system call filter refuses what those versions can't stop, truncating a file by name; `truncate(2)`, `openat2` and `io_uring` are then unavailable to the command, and on ABI 1 a move between two folders answers `EXDEV`. Invalid profiles, unavailable kernels and writable grants that overlap mandatory credential/private-store denies fail closed with `sandbox_unavailable`: Landlock cannot subtract those secrets from a writable parent. Its direct-Landlock guarantee applies to canonical paths without pre-existing aliases into a granted tree:
 
 - Nested write denies inside writable roots cannot protect `.git/hooks`, `config.worktree`, `.cortexkit` or the worker project execution controls; each limitation is reported. A worker can create or modify any of those project controls inside its writable checkout with direct Landlock. `REFER` is granted only with writable roots to prevent newly created hard links from widening access. Pre-existing hard links, bind mounts, case-insensitive/overlay aliases and pre-opened descriptors remain outside this guarantee.
-- Unix-domain socket connects are not mediated. TCP/DNS remain open; strict's default/operator-selected sccache loopback ports are reported as unenforced because blocking only those destinations would require restricting all other ports too.
+- Landlock itself does not filter Unix-domain socket connections; the launcher handles those connections as described above. TCP/DNS remain open; strict's default/operator-selected sccache loopback ports are reported as unenforced because blocking only those destinations would require restricting all other ports too.
 - Project reads may be split around nested denies using children present at launch. Newly created root-level files may remain unreadable until the next command recomputes grants. Shared `/tmp` and sensitive runtime trees are not granted by strict.
 - `/proc` is readable for tooling. With Yama `ptrace_scope=0`, another same-UID process can expose environment or memory; missing/unreadable Yama configuration produces a conservative exposure warning.
 - In Linux strict, Cargo credential files found by the launch-time scan and their resolved symlink targets receive denies. Landlock cannot express credential filename-prefix denies, so future matching filenames are reported as `credential_filename_prefix_future_entries_unenforced_on_landlock` rather than claimed protected by a prefix rule.
