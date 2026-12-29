@@ -347,6 +347,31 @@ fn login_places_have_upstream_sources_and_only_name_account_locations() {
 }
 
 #[test]
+fn credential_file_overrides_resolve_to_files_not_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("credentials");
+    std::fs::write(&file, "test fixture").unwrap();
+    for (program, name) in [
+        ("aws", "AWS_SHARED_CREDENTIALS_FILE"),
+        ("kubectl", "KUBECONFIG"),
+    ] {
+        let paths: Vec<_> = lookup(program)
+            .unwrap()
+            .program
+            .login_places()
+            .flat_map(LoginPlace::locations)
+            .flat_map(|loc| {
+                loc.paths(temp.path(), temp.path(), |key| {
+                    (key == name).then(|| "credentials".into())
+                })
+            })
+            .filter(|path| path.is_file())
+            .collect();
+        assert_eq!(paths, [file.clone()], "{name}");
+    }
+}
+
+#[test]
 fn no_login_skips_only_when_a_listed_login_would_be_required() {
     let skipped = |name, args: &[&str], macos, existing: &[&str]| {
         lookup(name)

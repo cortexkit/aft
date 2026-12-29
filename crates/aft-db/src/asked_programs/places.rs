@@ -26,19 +26,27 @@ impl Location {
         cwd: &Path,
         getenv: impl Fn(&str) -> Option<OsString>,
     ) -> Vec<PathBuf> {
+        let append_suffix = |mut location: PathBuf| {
+            // A trailing separator would make a credential file unreadable
+            // to a metadata lookup even though the file exists.
+            if !self.path.is_empty() {
+                location.push(self.path);
+            }
+            location
+        };
         match self.base {
             LocationBase::Home => vec![home.join(self.path)],
             LocationBase::Absolute => vec![PathBuf::from(self.path)],
             LocationBase::Env(key) => getenv(key)
                 .filter(|path| !path.is_empty())
-                .map(|path| cwd.join(path).join(self.path))
+                .map(|path| append_suffix(cwd.join(path)))
                 .into_iter()
                 .collect(),
             LocationBase::EnvList(key) => getenv(key)
                 .into_iter()
                 .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
                 .filter(|path| !path.as_os_str().is_empty())
-                .map(|path| cwd.join(path).join(self.path))
+                .map(|path| append_suffix(cwd.join(path)))
                 .collect(),
             LocationBase::UnixEndpoint(key) => getenv(key)
                 .as_deref()
