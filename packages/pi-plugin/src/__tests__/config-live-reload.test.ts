@@ -114,6 +114,41 @@ async function fixture(
 }
 
 describe.serial("Pi live config reload", () => {
+  test("sandbox.programs follows only top-level user edits and replaces the map live", async () => {
+    const f = await fixture(
+      '{"sandbox":{"programs":{"docker":"inside","sudo":"inside"}},"harnesses":{"pi":{"sandbox":{"programs":null}}}}',
+      '{"sandbox":{"programs":{"docker":"ask","project-tool":"ask"},"profile":{"worker":"strict"}}}',
+    );
+    const original = { docker: "inside" };
+    expect(f.ctx.config.sandbox?.programs).toEqual(original);
+    expect(f.ctx.config.sandbox?.profile?.worker).toBe("strict");
+
+    writeFileSync(
+      f.projectPath,
+      '{"sandbox":{"programs":{"bad/name":"invalid"},"profile":{"worker":"strict"}}}',
+    );
+    expect(f.reload.reload()?.applied).toEqual([]);
+    expect(f.ctx.config.sandbox?.programs).toEqual(original);
+    expect(f.notices).toEqual([]);
+
+    writeFileSync(f.userPath, '{"sandbox":{"programs":{"docker":"allow"}}}');
+    f.reload.reload();
+    expect(f.notices).toHaveLength(1);
+    expect(f.notices[0]).toContain("invalid_security_config:sandbox");
+    expect(f.ctx.config.sandbox?.programs).toEqual(original);
+
+    writeFileSync(f.userPath, '{"sandbox":{"programs":{"docker":"ask","new-tool":"ask"}}}');
+    expect(f.reload.reload()?.applied).toEqual(["sandbox.programs"]);
+    expect(f.ctx.config.sandbox?.programs).toEqual({ docker: "ask", "new-tool": "ask" });
+
+    writeFileSync(f.userPath, '{}');
+    const reset = f.reload.reload();
+    expect(reset?.applied).toEqual(["sandbox.programs"]);
+    expect(reset?.deferred).toEqual([]);
+    expect(f.ctx.config.sandbox?.programs).toBeUndefined();
+    expect(f.ctx.config.sandbox?.profile?.worker).toBe("strict");
+  });
+
   test("malformed hardening reload preserves the whole last-good candidate", async () => {
     const f = await fixture(
       '{"sandbox":{"profile":{"worker":"strict"},"read_deny":["private"]},"bash":{"watch_sync_max_ms":120000}}',

@@ -17,6 +17,7 @@ import {
   deliverMigrationNoticeOnce,
   dropProjectFiltersOverride,
   dropSandboxEscapeOverride,
+  dropSandboxProgramsOverrides,
   hasMalformedCacheDirChoice,
   hasPendingWindowsUserConfigMove,
   IDLE_CHECKOUT_HOURS_MAX,
@@ -24,6 +25,7 @@ import {
   isBlockedBashEnvKey,
   isCacheDirChoice,
   isProjectBlockedBashEnvKey,
+  isSandboxPrograms,
   keepValidSettings,
   legacyConfigNoticeMessage,
   legacyProjectConfigLocationNotice,
@@ -52,10 +54,12 @@ import {
   resolveIndexes,
   resolveLegacyAftConfigSources,
   resolveProjectConfigReadPath,
+  resolveSandboxPrograms,
   SANDBOX_ESCAPE_VALUES,
   SANDBOX_MODES,
   type SandboxEscape,
   type SandboxMode,
+  type SandboxPrograms,
   semanticCostNotice,
   sortedUnique,
   stripHarnessSpecificConfigKeys,
@@ -352,6 +356,8 @@ export interface ExperimentalConfig {
 export interface SandboxConfig {
   /** Escape approval policy. Only the top level of the user config can set it. */
   escape?: SandboxEscape;
+  /** Program overrides from the top level of the user config. */
+  programs?: SandboxPrograms;
   /** Defaults to standard for sessions authenticated as Alfonso workers; other sessions use off. */
   profile?: { worker?: SandboxMode; head?: SandboxMode };
   /** Additional absolute directories where sandboxed commands may write. User config only. */
@@ -993,6 +999,10 @@ const ShellConfigSchema = z.object({ env_provider: ShellEnvProviderSchema.option
 
 const SandboxConfigSchema = z.object({
   escape: z.enum(SANDBOX_ESCAPE_VALUES).optional(),
+  programs: z
+    .custom<SandboxPrograms>(isSandboxPrograms)
+    .transform(resolveSandboxPrograms)
+    .optional(),
   profile: z
     .object({
       worker: z.enum(SANDBOX_MODES).optional(),
@@ -1575,6 +1585,7 @@ function loadConfigFromPath(configPath: string, tier: "user" | "project"): AftCo
     }
   }
   warnIgnoredNestedHarnesses(cleanConfig, configPath);
+  dropSandboxProgramsOverrides(cleanConfig, tier);
   const result = AftConfigSchema.safeParse(cleanConfig);
   const normalized = normalizeConfigForActiveHarness(cleanConfig);
   const invalidNull = nullSettingPath(normalized);
