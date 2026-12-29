@@ -53,7 +53,7 @@ use cortexkit_role_tool_provider::withdraw::{CompletedResult, StartedOutcome, Wi
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use subc_protocol::{ErrorBody, FrameType};
 
 pub const RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
@@ -391,7 +391,8 @@ fn get_impl(conn: &Connection, key: &Key, include_source: bool) -> rusqlite::Res
     } else {
         "SELECT digest,state,owner,scope_ref,scope_epoch,task_id,withdraw_answer,frame_type,frame_body,outcome,event_id,settled_at,seq,late_entry,custodian FROM call_ledger WHERE carrier=?1 AND call_key=?2"
     };
-    conn.query_row(sql, params![key.carrier, key.call_key], |r| {
+    let mut stmt = conn.prepare_cached(sql)?;
+    stmt.query_row(params![key.carrier, key.call_key], |r| {
         let owner: Option<String> = r.get(2)?;
         let ty: Option<String> = r.get(7)?;
         let body: Option<Vec<u8>> = r.get(8)?;
@@ -708,8 +709,8 @@ pub(super) fn restore_admission(
     }
     // The restored database can hold an earlier incarnation of a reused key.
     // Only the admission after the restored sequence can describe this call.
-    conn.execute("INSERT OR REPLACE INTO call_ledger (carrier,call_key,digest,state,owner,scope_ref,scope_epoch,custodian,event_id,task_id)
-        VALUES (?1,?2,?3,'DispatchStarted',?4,?5,?6,CASE WHEN ?4 IS NULL THEN NULL ELSE ?1 END,?7,?8)",
+    conn.prepare_cached("INSERT OR REPLACE INTO call_ledger (carrier,call_key,digest,state,owner,scope_ref,scope_epoch,custodian,event_id,task_id)
+        VALUES (?1,?2,?3,'DispatchStarted',?4,?5,?6,CASE WHEN ?4 IS NULL THEN NULL ELSE ?1 END,?7,?8)")?.execute(
         params![key.carrier,key.call_key,digest,scope.map(|s| &s.owner),scope.map(|s| &s.scope_ref),scope.map(|s| bind_u64(s.scope_epoch)).transpose()?,new_event_id(),task])?;
     Ok(())
 }
@@ -1198,6 +1199,7 @@ pub fn settle_terminal(
         now,
         source,
         Some(body),
+        None,
     )?;
     tx.commit()?;
     settled();
@@ -1339,6 +1341,7 @@ fn settle_row(
         now,
         tool_result_source,
         None,
+        None,
     )
 }
 
@@ -1354,6 +1357,7 @@ fn settle_row_with_body(
     now: i64,
     tool_result_source: Option<&[u8]>,
     body: Option<Value>,
+    below_session_bound: Option<&mut BelowSessionBound>,
 ) -> rusqlite::Result<()> {
     let key = &row.key;
     let tx = conn;
@@ -1364,12 +1368,11 @@ fn settle_row_with_body(
             .custodian
             .as_deref()
             .ok_or(rusqlite::Error::InvalidQuery)?;
-        tx.execute("INSERT INTO call_ledger_ack(custodian,last_seq) VALUES (?1,1) ON CONFLICT(custodian) DO UPDATE SET last_seq=last_seq+1", [custodian])?;
-        seq = Some(tx.query_row(
-            "SELECT last_seq FROM call_ledger_ack WHERE custodian=?1",
-            [custodian],
-            |r| read_u64(r, 0),
-        )?);
+        tx.prepare_cached("INSERT INTO call_ledger_ack(custodian,last_seq) VALUES (?1,1) ON CONFLICT(custodian) DO UPDATE SET last_seq=last_seq+1")?.execute([custodian])?;
+        seq = Some(
+            tx.prepare_cached("SELECT last_seq FROM call_ledger_ack WHERE custodian=?1")?
+                .query_row([custodian], |r| read_u64(r, 0))?,
+        );
         let mut value = json!({"kind":if reason.is_some() {"not_started"} else {"result"},"owner":scope.owner,"ref":scope.scope_ref,"scope_epoch":scope.scope_epoch,"custodian":custodian,"call_key":key.call_key,"event_id":row.event_id,"settled_at":now,"reduced":outcome == "unknown"});
         if let Some(reason) = reason {
             value["reason"] = json!(reason);
@@ -1383,10 +1386,10 @@ fn settle_row_with_body(
     let never_ran_answer = reason.map(|reason| answer_bytes(&never_ran_answer(reason)));
     // Replacing the interim frame must not change whether the first reply was
     // held. Only the original hold write records that fact.
-    tx.execute("UPDATE call_ledger SET state='Settled',frame_type=?3,frame_body=?4,outcome=?5,settled_at=?6,seq=?7,late_entry=?8,withdraw_answer=COALESCE(withdraw_answer,?10),tool_result_source=?11 WHERE carrier=?1 AND call_key=?2 AND state=?9",
+    tx.prepare_cached("UPDATE call_ledger SET state='Settled',frame_type=?3,frame_body=?4,outcome=?5,settled_at=?6,seq=?7,late_entry=?8,withdraw_answer=COALESCE(withdraw_answer,?10),tool_result_source=?11 WHERE carrier=?1 AND call_key=?2 AND state=?9")?.execute(
         params![key.carrier,key.call_key,frame.type_name(),frame.body,outcome,now,seq.map(bind_u64).transpose()?,entry,row.state.as_str(),never_ran_answer,tool_result_source])?;
     if let (Some(custodian), Some(scope)) = (&row.custodian, &row.scope) {
-        enforce_retention_bounds(tx, custodian, scope)?;
+        enforce_retention_bounds_cached(tx, custodian, scope, below_session_bound)?;
     }
     Ok(())
 }
@@ -1621,24 +1624,47 @@ fn enforce_retention_bounds(
     custodian: &str,
     scope: &ScopeIdentity,
 ) -> rusqlite::Result<()> {
-    let over_session_bound = conn
-        .query_row(
-            "SELECT 1 FROM call_ledger WHERE custodian=?1 AND scope_ref=?2 LIMIT 1 OFFSET ?3",
-            params![custodian, scope.scope_ref, UNACKED_RESULTS_MAX as i64],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if over_session_bound {
-        drop_session_results_over_bound(conn, custodian, scope)?;
+    enforce_retention_bounds_cached(conn, custodian, scope, None)
+}
+
+type BelowSessionBound = HashMap<String, HashSet<String>>;
+
+fn enforce_retention_bounds_cached(
+    conn: &Connection,
+    custodian: &str,
+    scope: &ScopeIdentity,
+    below_session_bound: Option<&mut BelowSessionBound>,
+) -> rusqlite::Result<()> {
+    if !below_session_bound
+        .as_ref()
+        .and_then(|sessions| sessions.get(custodian))
+        .is_some_and(|sessions| sessions.contains(&scope.scope_ref))
+    {
+        let over_session_bound = conn
+            .prepare_cached(
+                "SELECT 1 FROM call_ledger WHERE custodian=?1 AND scope_ref=?2 LIMIT 1 OFFSET ?3",
+            )?
+            .query_row(
+                params![custodian, scope.scope_ref, UNACKED_RESULTS_MAX as i64],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if over_session_bound {
+            drop_session_results_over_bound(conn, custodian, scope)?;
+        } else if let Some(sessions) = below_session_bound {
+            // Recovery changes existing rows and can delete them, so a session
+            // below the row limit cannot cross it within this transaction.
+            sessions
+                .entry(custodian.to_owned())
+                .or_default()
+                .insert(scope.scope_ref.clone());
+        }
     }
     reduce_old_payloads(conn, custodian, PAYLOADS_KEPT_MAX)?;
     let over_update_bound = conn
-        .query_row(
-            "SELECT 1 FROM call_ledger_updates WHERE custodian=?1 LIMIT 1 OFFSET ?2",
-            params![custodian, UNACKED_RESULTS_MAX as i64],
-            |_| Ok(()),
-        )
+        .prepare_cached("SELECT 1 FROM call_ledger_updates WHERE custodian=?1 LIMIT 1 OFFSET ?2")?
+        .query_row(params![custodian, UNACKED_RESULTS_MAX as i64], |_| Ok(()))
         .optional()?
         .is_some();
     if over_update_bound {
@@ -1653,7 +1679,7 @@ fn enforce_retention_bounds(
 /// behind the bound also catches the numbers of calls that failed in between.
 fn reduce_old_payloads(conn: &Connection, custodian: &str, kept: usize) -> rusqlite::Result<()> {
     const WINDOW: i64 = 64;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "WITH bound(seq) AS (SELECT last_seq - ?2 FROM call_ledger_ack WHERE custodian=?1)
          SELECT carrier,call_key FROM call_ledger, bound
          WHERE custodian=?1 AND call_ledger.seq > bound.seq - ?3 AND call_ledger.seq <= bound.seq
@@ -2270,6 +2296,10 @@ pub fn with_provider_for_test<T>(run: impl FnOnce() -> T) -> T {
 /// recovery to rows whose owner is gone. Processes that never admit calls skip
 /// recovery entirely (see [`recover_pool_once`]).
 pub fn recover(conn: &Connection) -> rusqlite::Result<()> {
+    recover_in_batches(conn, 2_000)
+}
+
+fn recover_in_batches(conn: &Connection, batch_size: usize) -> rusqlite::Result<()> {
     let mut stmt =
         conn.prepare("SELECT carrier,call_key FROM call_ledger WHERE state!='Settled'")?;
     let keys = stmt
@@ -2280,56 +2310,20 @@ pub fn recover(conn: &Connection) -> rusqlite::Result<()> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for key in keys {
-        #[cfg(any(test, feature = "test-support"))]
-        run_before_recovery_read(conn, &key);
-        let Some(row) = get(conn, &key)? else {
-            continue;
-        };
-        if row.frame.as_ref().is_some_and(|frame| {
-            serde_json::from_slice::<Value>(&frame.body)
-                .is_ok_and(|body| body.get("_aft_restart_watch").is_some())
-        }) {
-            // The watched task belongs to a different call. Its saved wait is
-            // resumed by the subc layer; this recovery pass skips it.
-            continue;
+    for batch in keys.chunks(batch_size) {
+        // A crash rolls back at most one batch; committed settlements are no
+        // longer among the unsettled rows at the next start.
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let mut below_session_bound = BelowSessionBound::new();
+        let mut changed = false;
+        for key in batch {
+            changed |= recover_call(&tx, key, &mut below_session_bound)?;
         }
-        if matches!(row.state, State::Prepared | State::Authorized) {
-            settle(
-                conn,
-                &key,
-                &not_started(&key, "restart_before_dispatch"),
-                "not_started",
-                Some("restart_before_dispatch"),
-                now_ms(),
-            )?;
-        } else {
-            // Keys become reusable after their ledger row is deleted. Only
-            // the task linked to this admission is evidence of its execution;
-            // a previous task carrying the same consumer key is not.
-            let task: Option<String> = conn.query_row("SELECT task_id FROM bash_tasks WHERE task_id=?1 AND json_extract(metadata,'$.call_key.requester')=?2 AND json_extract(metadata,'$.call_key.key')=?3 LIMIT 1", params![row.task_id,key.carrier,key.call_key], |r| r.get(0)).optional()?;
-            if let Some(task) = task {
-                conn.execute("UPDATE call_ledger SET task_id=?3,recovered=1 WHERE carrier=?1 AND call_key=?2", params![key.carrier,key.call_key,task])?;
-            } else {
-                if has_held_reply(&row) {
-                    let unknown = row
-                        .task_id
-                        .as_deref()
-                        .map_or_else(unknown_held_result, |task| {
-                            unknown_bash_result(task, None, "")
-                        });
-                    settle(conn, &key, &unknown, "outcome_unknown", None, now_ms())?;
-                    continue;
-                }
-                settle(
-                    conn,
-                    &key,
-                    &not_retained(&key, "unknown"),
-                    "unknown",
-                    None,
-                    now_ms(),
-                )?;
-            }
+        tx.commit()?;
+        if changed {
+            settled();
+            aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
         }
     }
     // Clean up only entries that were already reduced, before the normal sweep
@@ -2337,6 +2331,70 @@ pub fn recover(conn: &Connection) -> rusqlite::Result<()> {
     while drop_expired_legacy_custody(conn)? == SWEEP_BATCH {}
     while sweep(conn, now_ms())? == SWEEP_BATCH {}
     Ok(())
+}
+
+fn recover_call(
+    conn: &Connection,
+    key: &Key,
+    below_session_bound: &mut BelowSessionBound,
+) -> rusqlite::Result<bool> {
+    #[cfg(any(test, feature = "test-support"))]
+    run_before_recovery_read(conn, key);
+    let Some(row) = get(conn, key)?.filter(|row| row.state != State::Settled) else {
+        return Ok(false);
+    };
+    if row.frame.as_ref().is_some_and(|frame| {
+        serde_json::from_slice::<Value>(&frame.body)
+            .is_ok_and(|body| body.get("_aft_restart_watch").is_some())
+    }) {
+        // The watched task belongs to a different call. Its saved wait is
+        // resumed separately by the service; this recovery pass skips it.
+        return Ok(false);
+    }
+    let (frame, outcome, reason) = if matches!(row.state, State::Prepared | State::Authorized) {
+        let reason = "restart_before_dispatch";
+        (not_started(key, reason), "not_started", Some(reason))
+    } else {
+        // Keys become reusable after their ledger row is deleted. Only
+        // the task linked to this admission is evidence of its execution;
+        // a previous task carrying the same consumer key is not.
+        if let Some(task) = &row.task_id {
+            let found = conn.prepare_cached("SELECT 1 FROM bash_tasks WHERE task_id=?1 AND json_extract(metadata,'$.call_key.requester')=?2 AND json_extract(metadata,'$.call_key.key')=?3 LIMIT 1")?
+                .exists(params![task,key.carrier,key.call_key])?;
+            if found {
+                conn.prepare_cached(
+                    "UPDATE call_ledger SET recovered=1 WHERE carrier=?1 AND call_key=?2",
+                )?
+                .execute(params![key.carrier, key.call_key])?;
+                return Ok(false);
+            }
+        }
+        if has_held_reply(&row) {
+            let unknown = row
+                .task_id
+                .as_deref()
+                .map_or_else(unknown_held_result, |task| {
+                    unknown_bash_result(task, None, "")
+                });
+            (unknown, "outcome_unknown", None)
+        } else {
+            (not_retained(key, "unknown"), "unknown", None)
+        }
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    run_after_ledger_read(conn);
+    settle_row_with_body(
+        conn,
+        &row,
+        &frame,
+        outcome,
+        reason,
+        now_ms(),
+        None,
+        None,
+        Some(below_session_bound),
+    )?;
+    Ok(true)
 }
 
 /// Project actors share the tracked connection. Attaching a second registry
@@ -3073,6 +3131,113 @@ pub mod tests {
         });
         recover(&conn).unwrap();
         assert!(get(&conn, &key).unwrap().is_none());
+    }
+
+    #[test]
+    fn ledger_recovery_resumes_after_an_interrupted_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let baseline = dir.path().join("uninterrupted.db");
+        let conn = crate::db::open(&path).unwrap();
+        let small = scope("owner");
+        for i in 0..5 {
+            admit_recovery_call(&conn, i, &small);
+        }
+        conn.execute("VACUUM INTO ?1", [baseline.to_str().unwrap()])
+            .unwrap();
+        // Fail after one batch has committed and the next has settled one row.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_in_second_batch BEFORE UPDATE OF state ON call_ledger
+            WHEN NEW.state='Settled' AND (SELECT count(*) FROM call_ledger WHERE state='Settled')=3
+            BEGIN SELECT RAISE(ABORT, 'injected recovery interruption'); END",
+        )
+        .unwrap();
+        let error = recover_in_batches(&conn, 2).unwrap_err();
+        assert!(error.to_string().contains("injected recovery interruption"));
+        let committed: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM call_ledger WHERE state='Settled'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed, 2);
+        drop(conn);
+
+        let conn = crate::db::open(&path).unwrap();
+        conn.execute_batch("DROP TRIGGER fail_in_second_batch")
+            .unwrap();
+        recover_in_batches(&conn, 2).unwrap();
+        let baseline = crate::db::open(&baseline).unwrap();
+        recover_in_batches(&baseline, 2).unwrap();
+        let expected = recovered_rows(&baseline);
+        assert_eq!(expected.len(), 5);
+        assert_eq!(recovered_rows(&conn), expected);
+    }
+
+    #[test]
+    fn ledger_recovery_batches_enforce_the_same_session_limit_as_single_rows() {
+        fn fixture() -> Connection {
+            let conn = database();
+            let small = scope("owner");
+            let full = ScopeIdentity {
+                scope_ref: "full-session".into(),
+                ..small.clone()
+            };
+            for i in 0..UNACKED_RESULTS_MAX + 4 {
+                admit_recovery_call(&conn, i, if i < 2 { &small } else { &full });
+            }
+            conn
+        }
+        let single = fixture();
+        let batched = fixture();
+        recover_in_batches(&single, 1).unwrap();
+        recover(&batched).unwrap();
+        let expected = recovered_rows(&single);
+        assert_eq!(
+            expected
+                .iter()
+                .filter(|row| row.1 == "full-session")
+                .count(),
+            UNACKED_RESULTS_MAX
+        );
+        assert_eq!(expected.len(), UNACKED_RESULTS_MAX + 2);
+        assert_eq!(recovered_rows(&batched), expected);
+    }
+
+    fn admit_recovery_call(conn: &Connection, i: usize, scope: &ScopeIdentity) {
+        let key = Key {
+            carrier: "direct".into(),
+            call_key: format!("call-{i:04}"),
+        };
+        let state = if i % 2 == 0 {
+            State::Prepared
+        } else {
+            State::DispatchStarted
+        };
+        assert!(matches!(
+            admit(conn, &key, "digest", Some(scope), state).unwrap(),
+            Admission::New
+        ));
+    }
+
+    fn recovered_rows(conn: &Connection) -> Vec<(String, String, i64, String, Vec<u8>)> {
+        conn.prepare(
+            "SELECT call_key,scope_ref,seq,outcome,frame_body FROM call_ledger ORDER BY call_key",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
     }
     #[cfg(test)]
     #[test]
