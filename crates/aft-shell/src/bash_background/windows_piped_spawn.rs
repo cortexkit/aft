@@ -274,7 +274,13 @@ impl BgTaskRegistry {
             Some(completion_secrets.has_non_ticket_secrets);
         metadata.completion_ticket_digest = completion_secrets.ticket_digest.clone();
         attach_sandbox_metadata(&mut metadata, &spawn_plan);
-        self.note_closed_logins(&mut metadata, &spawn_plan, &env, shell.is_powershell());
+        self.note_closed_logins(
+            &mut metadata,
+            &spawn_plan,
+            &env,
+            shell.is_powershell(),
+            None,
+        );
         let local_secret_job = local_proxy
             .as_ref()
             .map(|_| crate::local_secret::windows_job::WindowsJob::new().map(Arc::new))

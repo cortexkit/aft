@@ -17,6 +17,8 @@ mod door_decision;
 mod managed_gh;
 #[path = "program_closing.rs"]
 mod program_closing;
+#[path = "program_hints.rs"]
+mod program_hints;
 #[path = "sudo_door.rs"]
 mod sudo_door;
 
@@ -110,8 +112,20 @@ impl Fixture {
         session: &str,
         script: &str,
         decision: Option<Decision>,
+        env: std::collections::HashMap<String, String>,
+        limit: Duration,
+    ) -> aft::protocol::Response {
+        self.spawn_with_stdio(session, script, decision, env, limit, false)
+    }
+
+    fn spawn_with_stdio(
+        &self,
+        session: &str,
+        script: &str,
+        decision: Option<Decision>,
         mut env: std::collections::HashMap<String, String>,
         limit: Duration,
+        pty: bool,
     ) -> aft::protocol::Response {
         let stamp = serde_json::from_value(serde_json::json!({
             "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
@@ -142,7 +156,7 @@ impl Fixture {
                 false,
                 false,
                 false,
-                false,
+                pty,
                 24,
                 80,
                 vec![],
@@ -171,6 +185,17 @@ impl Fixture {
         session: &str,
         limit: Duration,
     ) -> bash_background::registry::BgTaskSnapshot {
+        let status = self.wait_finished_snapshot(id, session, limit);
+        assert_eq!(status.exit_code, Some(0), "{}", status.output_preview);
+        status
+    }
+
+    fn wait_finished_snapshot(
+        &self,
+        id: &str,
+        session: &str,
+        limit: Duration,
+    ) -> bash_background::registry::BgTaskSnapshot {
         let deadline = Instant::now() + limit;
         loop {
             let status = self
@@ -179,7 +204,6 @@ impl Fixture {
                 .status(id, session, Some(&self.project), Some(&self.storage), 16384)
                 .unwrap();
             if status.info.status.is_terminal() {
-                assert_eq!(status.exit_code, Some(0), "{}", status.output_preview);
                 return status;
             }
             assert!(

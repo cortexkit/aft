@@ -15,10 +15,36 @@ pub struct ServicePaths {
 }
 
 /// Service places are closed independently of which programs are on PATH.
-pub fn program_service_paths(
+/// Rows sharing a service use one set of paths, led by its primary program.
+pub fn program_service_groups(
     homes: &[&Path],
     roots: &[PathBuf],
     values: impl Fn(&str) -> BTreeSet<OsString>,
+) -> Vec<(&'static str, ServicePaths)> {
+    PROGRAMS
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, program)| {
+            let services = program.service_places;
+            (!services.is_empty()
+                && !PROGRAMS[..index]
+                    .iter()
+                    .any(|other| other.service_places == services))
+            .then(|| {
+                (
+                    program.primary.name,
+                    service_paths(services, homes, roots, &values),
+                )
+            })
+        })
+        .collect()
+}
+
+fn service_paths(
+    services: &[ServicePlace],
+    homes: &[&Path],
+    roots: &[PathBuf],
+    values: &impl Fn(&str) -> BTreeSet<OsString>,
 ) -> ServicePaths {
     let mut found = ServicePaths::default();
     let locations = |location: Location| match location.base {
@@ -30,7 +56,6 @@ pub fn program_service_paths(
         }
         _ => paths(location, homes, roots, &|_| None),
     };
-    let services = PROGRAMS.iter().flat_map(|program| program.service_places);
     for service in services {
         match *service {
             ServicePlace::Socket(location) => {

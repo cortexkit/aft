@@ -366,6 +366,7 @@ struct PreparedTaskInner {
     #[cfg(target_os = "linux")]
     program_door_channel: Mutex<Option<std::os::fd::OwnedFd>>,
     provider_preflight: Mutex<Option<Arc<crate::shell_env_provider::PreflightLayout>>>,
+    program_floor: Option<crate::bash_background::closed_login::ProgramFloor>,
     paths: crate::bash_background::persistence::TaskPaths,
     dirs: crate::bash_background::persistence::TaskDirs,
     digest: blake3::Hash,
@@ -409,12 +410,6 @@ impl PartialEq for PreparedTask {
 impl Eq for PreparedTask {}
 
 #[cfg(unix)]
-pub(crate) struct PayloadInvocation {
-    pub(crate) wrapper_text: OsString,
-    pub(crate) command_text: OsString,
-}
-
-#[cfg(unix)]
 impl PreparedTask {
     pub(crate) fn take_provider_preflight(
         &self,
@@ -449,15 +444,6 @@ impl PreparedTask {
     pub(crate) fn payload_read_grants(&self) -> Vec<PathBuf> {
         control_payload_read_grants(&self.0.paths.io_dir)
             .expect("prepared task paths already passed strict validation")
-    }
-
-    pub(crate) fn invocation(&self) -> Result<PayloadInvocation, String> {
-        let wrapper = std::str::from_utf8(&self.0.wrapper_bytes)
-            .map_err(|error| format!("verified wrapper payload is not UTF-8: {error}"))?;
-        Ok(PayloadInvocation {
-            wrapper_text: OsString::from(wrapper),
-            command_text: OsString::from(self.command_text()?),
-        })
     }
 }
 
@@ -1060,6 +1046,7 @@ fn verify_payload(
             program_door_channel: Mutex::new(None),
             secret_runtime: Mutex::new(None),
             provider_preflight: Mutex::new(None),
+            program_floor: None,
             paths: task.paths,
             dirs: task.dirs,
             digest,

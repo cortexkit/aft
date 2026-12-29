@@ -23,9 +23,9 @@ mod programs;
 mod vault;
 
 pub use places::CredentialPlaces;
-pub use program_places::program_login_paths;
 #[cfg(unix)]
-pub use program_places::{program_service_paths, ServicePaths};
+pub use program_places::program_service_groups;
+pub use program_places::{program_login_paths, program_login_place_paths};
 pub use programs::LoginProgram;
 
 use crate::policy_path::{contains_resolved, PolicyPaths};

@@ -24,6 +24,7 @@ pub(crate) struct DoorLaunch {
 pub(crate) struct TaskDoor {
     pub listener: Listener,
     pub path: OsString,
+    pub hints: crate::bash_background::closed_login::DoorHints,
 }
 
 impl DoorLaunch {
@@ -91,7 +92,15 @@ impl DoorLaunch {
         )?;
         plan.enable_program_door(&listener)
             .map_err(|()| io::Error::other("program door profile setup failed"))?;
-        Ok(Some(TaskDoor { listener, path }))
+        Ok(Some(TaskDoor {
+            listener,
+            path,
+            hints: crate::bash_background::closed_login::DoorHints {
+                active: programs.into_keys().collect(),
+                policies: self.policies,
+                environment: initial,
+            },
+        }))
     }
 }
 

@@ -1684,19 +1684,24 @@ pub fn spawn_with_secrets(
             }
             let mut environment = crate::sandbox_spawn::approved_environment_for_plan(&plan, &env);
             #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let mut program_floor = None;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if remote.is_none()
                 && !crate::sandbox_spawn::principal_requires_strict(&principal)
                 && (closed_login::can_ask() || door.is_some())
             {
-                if let Err(error) = crate::sandbox_spawn::credential_floor::apply_program_floor(
+                match crate::sandbox_spawn::credential_floor::apply_program_floor(
                     &mut plan,
                     &workdir,
                     &config.bash.env,
                     &environment,
                 ) {
-                    plan.cleanup_unspawned();
-                    let _ = persistence::delete_resolved_task(&task);
-                    return start_error::reply(request_id, "sandbox_unavailable", error);
+                    Ok(floor) => program_floor = floor,
+                    Err(error) => {
+                        plan.cleanup_unspawned();
+                        let _ = persistence::delete_resolved_task(&task);
+                        return start_error::reply(request_id, "sandbox_unavailable", error);
+                    }
                 }
             }
             crate::agent_child_env::cargo_git_fetch::use_git_command(
@@ -1718,6 +1723,8 @@ pub fn spawn_with_secrets(
                 &environment,
             ) {
                 Ok(mut prepared) => {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    prepared.set_program_floor(program_floor);
                     if let Some(launch) = secret_launch.as_ref() {
                         prepared.set_secret_runtime(launch.runtime.clone());
                         prepared.set_key_raised_sandbox(launch.preflight.key_raised_sandbox);

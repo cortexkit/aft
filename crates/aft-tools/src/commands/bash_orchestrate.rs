@@ -2319,6 +2319,26 @@ mod tests {
     }
 
     #[test]
+    fn program_floor_hint_replaces_the_old_line_in_foreground_and_status() {
+        use crate::bash_background::closed_login::MissedLogin;
+        let line = "The login of `vercel` is closed to commands in the sandbox. Start `vercel` by its name, without a path: the person is asked, and only it runs outside.";
+        let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
+        snapshot.missed_login = Some(MissedLogin::ProgramFloor {
+            floor_program: "vercel".into(),
+            socket: false,
+            by_name: true,
+            can_ask: true,
+        });
+        let foreground = foreground_result_response("closed", snapshot.clone());
+        assert_eq!(
+            foreground.data["output"],
+            format!("command output\n[exit code: 1]\n{line}\n[task bash-test]")
+        );
+        crate::commands::bash_status::append_ending_notices(&mut snapshot);
+        assert_eq!(snapshot.output_preview, format!("command output\n{line}"));
+    }
+
+    #[test]
     fn capture_warning_names_submitting_phase_without_a_prior_phase() {
         // The worker-limit and drain-detach replies wrapped for an unaccepted
         // runon task carry `status` but no phase of their own. The capture

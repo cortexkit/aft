@@ -1,7 +1,9 @@
+use super::program_hints::{AtLaunchPrograms, DoorHints};
 use super::{stayed_open, Enforced, PersistedTask, SpawnPlan};
 use crate::bash_permissions::{scan::written_path_targets, scan_report};
 use aft_db::login_files::CredentialPlaces;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,6 +13,8 @@ pub(in crate::bash_background) struct AtLaunch {
     targets: Vec<Target>,
     ssh_config: bool,
     supplied_ssh_files: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) programs: Option<AtLaunchPrograms>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +38,13 @@ impl AtLaunch {
 }
 
 impl AtLaunch {
-    pub(super) fn scan(metadata: &PersistedTask, plan: &SpawnPlan, powershell: bool) -> Self {
+    pub(super) fn scan(
+        metadata: &PersistedTask,
+        plan: &SpawnPlan,
+        env: &HashMap<String, String>,
+        powershell: bool,
+        door: Option<&DoorHints>,
+    ) -> Self {
         let profile = plan.changed_files_read_profile();
         let home = aft_base::read_deny::home_folder();
         let project = project(metadata);
@@ -67,6 +77,30 @@ impl AtLaunch {
                 )
             })
         });
+        #[cfg(unix)]
+        let programs = plan
+            .prepared_task()
+            .and_then(|task| task.program_floor())
+            .map(|floor| {
+                AtLaunchPrograms::new(
+                    floor.clone(),
+                    metadata,
+                    env,
+                    door,
+                    |path| {
+                        profile.is_some_and(|profile| {
+                            profile.read_deny.iter().any(|deny| path.starts_with(deny))
+                                || profile.socket_deny.iter().any(|deny| path == deny)
+                        })
+                    },
+                    report.iter().flat_map(|report| &report.commands),
+                )
+            });
+        #[cfg(not(unix))]
+        let programs = {
+            let _ = (env, door);
+            None
+        };
         let supplied_ssh_files = ssh_command
             && profile
                 .and_then(|profile| profile.local_secret.as_ref())
@@ -91,6 +125,7 @@ impl AtLaunch {
             targets,
             ssh_config,
             supplied_ssh_files,
+            programs,
         }
     }
 
@@ -146,7 +181,7 @@ fn project(metadata: &PersistedTask) -> &Path {
 
 /// A path in the same diagnostic as the system's reason, not a path in an
 /// ordinary line next to an unrelated error.
-fn diagnostic_path(line: &str) -> Option<&str> {
+pub(super) fn diagnostic_path(line: &str) -> Option<&str> {
     for reason in [
         "No such file or directory",
         "Permission denied",
