@@ -1,1 +1,0 @@
-- Shortened `git add --dry-run` output no longer claims files were staged.

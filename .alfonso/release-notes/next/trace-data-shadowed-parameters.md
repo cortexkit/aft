@@ -1,1 +1,0 @@
-- Data-flow traces distinguish callback parameters from outer variables with the same name.

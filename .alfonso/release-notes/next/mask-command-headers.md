@@ -1,1 +1,0 @@
-- Logs hide token, API key and secret header values passed to curl, wget and gh api.

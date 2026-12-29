@@ -1,1 +1,0 @@
-- Deleting a file no longer removes a replacement just saved by an editor.

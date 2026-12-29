@@ -1,1 +1,0 @@
-- Restoring a checkpoint stops at a newer save and puts back the files it already changed.

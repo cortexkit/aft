@@ -1,1 +1,0 @@
-- An interruption during permission withdrawal no longer brings the saved permission back after a database restore.

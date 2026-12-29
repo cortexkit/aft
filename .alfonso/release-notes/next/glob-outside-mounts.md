@@ -1,1 +1,0 @@
-- Glob reports when a search outside the project skips another filesystem.

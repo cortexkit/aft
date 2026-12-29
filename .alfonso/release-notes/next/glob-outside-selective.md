@@ -1,1 +1,0 @@
-- Selective globs outside the project skip unnecessary file checks while still counting examined names.

@@ -1,1 +1,0 @@
-- `ck-aft profile` shows which memory-use estimates are already included in the total and which would count checkout memory twice.
