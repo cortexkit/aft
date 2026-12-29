@@ -197,6 +197,7 @@ function redactLoggedCommandOptions(command: string): string {
   if (!/curl|wget|gh|docker/.test(command)) return command;
   const words = /[;&|()<>]|(?:[^\s;&|()<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+/g;
   let expectSubcommand = "";
+  let afterOption = false;
   let headerOptions: "short-and-long" | "long" | undefined;
   let dockerLogin = false;
   let maskNext: ((word: string) => string | undefined) | undefined;
@@ -216,9 +217,21 @@ function redactLoggedCommandOptions(command: string): string {
     if (maskNext) {
       maskNext = undefined;
     } else {
-      if (expectSubcommand === "docker" && word === "login") dockerLogin = true;
-      if (expectSubcommand === "gh" && word === "api") headerOptions = "short-and-long";
-      expectSubcommand = "";
+      if (expectSubcommand === "docker" && word === "login") {
+        dockerLogin = true;
+        expectSubcommand = "";
+      } else if (expectSubcommand === "gh" && word === "api") {
+        headerOptions = "short-and-long";
+        expectSubcommand = "";
+      } else if (word.startsWith("-")) {
+        // The program's own options stand before its subcommand. The word after
+        // one can be its value: `docker --context prod login`.
+        afterOption = true;
+      } else if (afterOption) {
+        afterOption = false;
+      } else {
+        expectSubcommand = "";
+      }
       const shortHeader = headerOptions === "short-and-long" && word.startsWith("-H");
       if (word === "--") {
         headerOptions = undefined;
@@ -246,7 +259,10 @@ function redactLoggedCommandOptions(command: string): string {
           ?.replace(/\.exe$/, "");
         if (program === "curl") headerOptions = "short-and-long";
         if (program === "wget") headerOptions = "long";
-        if (program === "docker" || program === "gh") expectSubcommand = program;
+        if (program === "docker" || program === "gh") {
+          expectSubcommand = program;
+          afterOption = false;
+        }
       }
     }
     if (masked) {

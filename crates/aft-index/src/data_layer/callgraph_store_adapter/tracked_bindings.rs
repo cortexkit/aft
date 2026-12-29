@@ -20,11 +20,10 @@ pub(super) struct TrackedBindings {
     scopes: Vec<HashMap<String, Option<bool>>>,
     /// The followed name while it is a local that has no value yet.
     awaited: Option<AwaitedLocal>,
-    /// The followed name while it is a local of an inner function, and the id
-    /// of that function. Outside it the name means something else.
+    /// The followed name while it belongs to an inner function, as its local or
+    /// its parameter, and the id of that function. Outside it the name means
+    /// something else.
     ends_with: Option<(usize, String)>,
-    /// The followed name if it is a callback's own parameter.
-    callback_parameter: Option<String>,
 }
 
 /// A local whose value the walk follows from where the function gives it one.
@@ -146,17 +145,19 @@ impl TrackedBindings {
         self.kill(name);
     }
 
-    /// The followed name is a callback's parameter, so entering that callback
-    /// must not end it.
-    pub(super) fn follow_callback_parameter(&mut self, name: &str) {
-        self.callback_parameter = Some(name.to_string());
+    /// The followed name is the parameter of the callback with the id
+    /// `function`: entering that callback must not end it, leaving it does.
+    pub(super) fn follow_callback_parameter(&mut self, function: usize, name: &str) {
+        self.ends_with = Some((function, name.to_string()));
     }
 
-    /// Notes the parameters of a function inside the searched one.
-    pub(super) fn shadow_parameters(&mut self, names: &[String]) {
-        for name in names {
-            if self.callback_parameter.as_ref() != Some(name) {
-                self.shadow(name);
+    /// Notes the parameters of `function` inside the searched one.
+    pub(super) fn shadow_parameters(&mut self, function: Node<'_>, source: &str) {
+        for name in parameter_names(function, source) {
+            let followed =
+                matches!(&self.ends_with, Some((id, own)) if *id == function.id() && *own == name);
+            if !followed {
+                self.shadow(&name);
             }
         }
     }
@@ -380,10 +381,10 @@ fn first_definition<'tree>(
     ControlFlow::Continue(())
 }
 
-/// Whether `name` exists in the function at `node` only as the parameter of a
-/// callback inside it. As with a callback's locals, the function around it is
-/// the one to ask about.
-pub(super) fn is_callback_parameter(node: Node<'_>, source: &str, name: &str) -> bool {
+/// The id of the callback inside the function at `node` whose parameter `name`
+/// is, if the name doesn't mean something else there before. As with a
+/// callback's locals, the function around it is the one to ask about.
+pub(super) fn callback_with_parameter(node: Node<'_>, source: &str, name: &str) -> Option<usize> {
     let mut inner = Vec::new();
     let function = if is_function(node) {
         node
@@ -391,23 +392,29 @@ pub(super) fn is_callback_parameter(node: Node<'_>, source: &str, name: &str) ->
         inner_functions(node, &mut inner);
         inner.first().copied().unwrap_or(node)
     };
-    !has_parameter(function, source, name)
-        && first_binding_is_a_parameter(function, source, name)
-            .break_value()
-            .unwrap_or(false)
+    if has_parameter(function, source, name) {
+        return None;
+    }
+    first_function_with_parameter(function, source, name)
+        .break_value()
+        .flatten()
 }
 
-fn first_binding_is_a_parameter(function: Node<'_>, source: &str, name: &str) -> ControlFlow<bool> {
+fn first_function_with_parameter(
+    function: Node<'_>,
+    source: &str,
+    name: &str,
+) -> ControlFlow<Option<usize>> {
     if first_use(function, source, name, false).is_break() {
-        return ControlFlow::Break(false);
+        return ControlFlow::Break(None);
     }
     let mut inner = Vec::new();
     inner_functions(function, &mut inner);
     for function in inner {
         if has_parameter(function, source, name) {
-            return ControlFlow::Break(true);
+            return ControlFlow::Break(Some(function.id()));
         }
-        first_binding_is_a_parameter(function, source, name)?;
+        first_function_with_parameter(function, source, name)?;
     }
     ControlFlow::Continue(())
 }
