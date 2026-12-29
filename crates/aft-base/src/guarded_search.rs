@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::path_identity::lexical_normalize;
-use crate::path_resolution::{path_starts_with, FOLD_CASE};
+use crate::path_resolution::FOLD_CASE;
 
 // Apple documents Files and Folders, protected app containers, and protected
 // data such as Mail, Messages, Safari and Home. Removable and network volumes
@@ -42,7 +42,24 @@ impl Folder {
 }
 
 fn at_or_below(path: &Path, root: &Path) -> bool {
-    path.starts_with(root) || (FOLD_CASE && path_starts_with(path, root, true))
+    let mut parts = path.components();
+    root.components().all(|expected| {
+        parts.next().is_some_and(|actual| {
+            if actual == expected || !FOLD_CASE {
+                return actual == expected;
+            }
+            let actual = actual.as_os_str().as_encoded_bytes();
+            let expected = expected.as_os_str().as_encoded_bytes();
+            actual.eq_ignore_ascii_case(expected)
+                || (!(actual.is_ascii() && expected.is_ascii())
+                    && std::str::from_utf8(actual)
+                        .ok()
+                        .zip(std::str::from_utf8(expected).ok())
+                        .is_some_and(|(actual, expected)| {
+                            actual.to_lowercase() == expected.to_lowercase()
+                        }))
+        })
+    })
 }
 
 /// Keeps explicitly named starts open, even when another start covers them.
@@ -70,7 +87,10 @@ pub fn omitted(home: &Path, starts: &[PathBuf]) -> Vec<Folder> {
             }
             starts
                 .iter()
-                .any(|start| at_or_below(&folder.path, start))
+                .any(|start| {
+                    folder.path.components().count() > start.components().count()
+                        && at_or_below(&folder.path, start)
+                })
                 .then_some(folder)
         })
         .collect()

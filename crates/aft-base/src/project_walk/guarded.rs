@@ -301,4 +301,23 @@ mod tests {
             .build()
             .any(|entry| entry.unwrap().path() == documents.join("private.txt")));
     }
+
+    #[test]
+    fn guarded_search_omissions_reach_disclosure_only_search() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let downloads = home.join("Downloads");
+        let response = crate::bounded_io::with_skip_disclosure(|| {
+            assert!(WalkGuard::at_home(&home, &home).prunes(&downloads));
+            crate::protocol::Response::success(
+                "guarded-search",
+                serde_json::json!({"text": "No matches"}),
+            )
+        });
+        assert_eq!(response.data["complete"], false);
+        assert!(response.data["text"]
+            .as_str()
+            .unwrap()
+            .contains("Downloads"));
+    }
 }

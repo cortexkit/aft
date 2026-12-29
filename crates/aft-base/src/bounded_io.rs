@@ -824,6 +824,11 @@ pub fn with_skip_disclosure(run: impl FnOnce() -> Response) -> Response {
     let mut response = run();
     drop(depth);
     if root {
+        // Native search can collect skips without a request I/O deadline.
+        // Publish its walk coverage before the disclosure-only budget ends.
+        if budget.disclosure_only {
+            response = finish_response_without_skips(response);
+        }
         disclose_large_read_skips(&mut response);
     }
     response
