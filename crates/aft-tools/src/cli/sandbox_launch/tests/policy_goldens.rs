@@ -63,6 +63,7 @@ impl Case {
             mode: self.mode,
             secret_proxy: self.secret_proxy,
             local_secret: None,
+            program_door: None,
             worker_jail: self.worker,
             writable_roots: vec![],
             writable_files: vec![],

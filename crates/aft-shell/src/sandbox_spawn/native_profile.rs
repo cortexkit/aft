@@ -14,6 +14,7 @@
 use crate::config::SandboxMode;
 use crate::sandbox_profile::{SandboxProfile, WorkerGhFence};
 use cortexkit_sandbox as native;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod local_sockets;
@@ -200,7 +201,7 @@ fn local_secret_resources(
 
 /// The shared launcher's optional rules for a confined shell. No sandboxed
 /// shell may ask a system service to start a program, because that program
-/// would not inherit the sandbox. Seatbelt calls with a registered helper or
+/// would not inherit the sandbox. Seatbelt calls with registered sockets or a
 /// proxy also get their exact paths, which the launcher validates before exec.
 /// Linux calls name the files that must show as the user's own: bubblewrap
 /// shows root's files as nobody's, and ssh refuses such configuration files. They
@@ -213,13 +214,9 @@ pub fn optional_rules(
     rules.deny_app_launch = true;
     if backend == NativeBackend::Linux {
         rules.local_sockets = Some(local_sockets::reachable(profile));
-        // Over this channel AFT's SSH agent learns who connects to it.
-        rules.announced_sockets = profile.local_secret.as_ref().and_then(|local| {
-            let agent = local.helper_socket.clone()?;
-            Some(native::AnnouncedSockets::new(
-                vec![agent],
-                local.agent_channel?,
-            ))
+        rules.announced_sockets = profile.announced_socket_channel().and_then(|channel| {
+            let sockets: Vec<_> = profile.helper_sockets().map(Path::to_path_buf).collect();
+            (!sockets.is_empty()).then(|| native::AnnouncedSockets::new(sockets, channel))
         });
     }
     if let Some(mounts) = profile
@@ -229,32 +226,41 @@ pub fn optional_rules(
     {
         rules.user_owned_files = mounts.user_owned_files.clone();
     }
-    let Some(local) =
-        local_secret_resources(profile).filter(|_| backend == NativeBackend::Seatbelt)
-    else {
+    if backend != NativeBackend::Seatbelt {
         return Ok(rules);
-    };
-    if let Some(socket) = &local.helper_socket {
+    }
+    let mut scopes = BTreeMap::<_, Vec<_>>::new();
+    for socket in profile.helper_sockets() {
         let directory = socket
             .parent()
             .and_then(Path::parent)
-            .ok_or("local secret helper socket has no scope directory")?;
+            .ok_or("helper socket has no scope directory")?;
+        scopes
+            .entry(directory)
+            .or_default()
+            .push(socket.to_path_buf());
+    }
+    // Both listeners can have the same scope directory. One rule must name
+    // both exceptions, or each rule denies the other's socket.
+    for (directory, sockets) in scopes {
         rules
             .nested_socket_scopes
             .push(native::NestedSocketScope::new(
                 directory.to_path_buf(),
                 "aft-secret-",
                 "agent.sock",
-                vec![socket.clone()],
+                sockets,
             ));
     }
-    if let Some(proxy) = &local.proxy {
-        rules.loopback_tcp_connect_allow.push(proxy.port);
-        rules.read_only_files.push(proxy.ca_bundle.clone());
+    if let Some(local) = local_secret_resources(profile) {
+        if let Some(proxy) = &local.proxy {
+            rules.loopback_tcp_connect_allow.push(proxy.port);
+            rules.read_only_files.push(proxy.ca_bundle.clone());
+        }
+        rules
+            .read_only_files
+            .extend(local.read_only_files.iter().cloned());
     }
-    rules
-        .read_only_files
-        .extend(local.read_only_files.iter().cloned());
     Ok(rules)
 }
 

@@ -604,6 +604,11 @@ impl Runtime {
         self.ssh.as_ref()?.agent_channel()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ssh_listener(&self) -> Option<&crate::local_secret::helper::Listener> {
+        Some(self.ssh.as_ref()?.listener())
+    }
+
     pub(crate) fn stop(&mut self) {
         if let Some(ssh) = self.ssh.take() {
             ssh.stop();

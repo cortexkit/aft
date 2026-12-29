@@ -377,6 +377,11 @@ impl Runtime {
         self.listener.launchers_end()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn listener(&self) -> &helper::Listener {
+        &self.listener
+    }
+
     pub(super) fn inject_environment(&self, env: &mut HashMap<String, String>) {
         self.listener.inject_agent_environment(env);
     }
