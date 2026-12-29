@@ -1,1 +1,0 @@
-- Moving a file stops if an editor saves a newer version while the move is being prepared.

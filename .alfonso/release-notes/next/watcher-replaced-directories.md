@@ -1,1 +1,0 @@
-- The call graph forgets departed callers when a watched folder is replaced.

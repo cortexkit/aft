@@ -1,1 +1,0 @@
-- The recovery journal now keeps up to 24 hours of calls within its size limit.

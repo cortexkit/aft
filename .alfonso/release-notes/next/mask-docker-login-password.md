@@ -1,1 +1,0 @@
-- Logs hide passwords passed to `docker login -p`.

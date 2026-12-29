@@ -1,1 +1,0 @@
-- Command watches report an incomplete scan if captured output could not be read.

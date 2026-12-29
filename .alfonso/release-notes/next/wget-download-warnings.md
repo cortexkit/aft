@@ -1,1 +1,0 @@
-- Shortened `wget` output keeps warnings printed alongside a successful download.

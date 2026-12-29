@@ -1,1 +1,0 @@
-- Shortened output keeps unfamiliar diagnostics instead of claiming commands such as `go vet -json` ran cleanly.

@@ -1,1 +1,0 @@
-- Cleanup can reclaim command output folders left behind by an interrupted deletion.

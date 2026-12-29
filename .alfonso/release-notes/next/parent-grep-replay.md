@@ -1,1 +1,0 @@
-- A completed parent-folder grep retry no longer mixes matches from two versions of a file.

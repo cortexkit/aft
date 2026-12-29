@@ -1,1 +1,0 @@
-- Search can scan an explicitly named file outside the project without an index, even if Git ignores it or it is a test file.
