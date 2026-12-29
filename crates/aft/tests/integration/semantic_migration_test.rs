@@ -12,7 +12,9 @@ use super::helpers::{canonicalize_like_product, AftProcess};
 #[cfg(unix)]
 mod service;
 
-const DEADLINE: Duration = Duration::from_secs(8);
+// Every wait ends as soon as its event comes. macOS checks a new program before
+// its first start, which takes longer than ten seconds for a debug build.
+const DEADLINE: Duration = Duration::from_secs(60);
 const SOURCE: &str = "pub fn rotate_access_token() -> bool { true }\n";
 
 struct Fixture {
