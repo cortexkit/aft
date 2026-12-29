@@ -1,0 +1,1 @@
+- Worktrees of a shallow clone (`git clone --depth 1`) share one index, and a shallow `git pull` updates it. Before, AFT built the whole index again for each of them, about two minutes for a project of 18,000 files.
