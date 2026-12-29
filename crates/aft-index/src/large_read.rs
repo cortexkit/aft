@@ -779,7 +779,7 @@ impl ScanLines for RegionLines<'_> {
         (
             line_index as u32 + 1,
             column(&self.bytes[line_start..offset - self.base]),
-            crate::search_index::bounded_grep_line_text_bytes(line),
+            bounded_grep_line_text_bytes(line),
             next_line_start,
         )
     }
@@ -791,6 +791,54 @@ impl ScanLines for RegionLines<'_> {
     fn kept_match(&self, start: usize, end: usize, kept: MatchTextKept) -> (String, Option<usize>) {
         kept_match_text(&self.bytes[start - self.base..end - self.base], kept)
     }
+}
+
+/// Keep at most one display window, without copying a whole minified line.
+pub(crate) fn bounded_grep_line_text(line: &str) -> String {
+    use crate::search_index::{GREP_LINE_TRUNCATED_MARKER, GREP_MAX_LINE_CHARS};
+
+    match line.char_indices().nth(GREP_MAX_LINE_CHARS) {
+        None => line.to_string(),
+        Some((cut, _)) => {
+            let end = aft_base::text_boundary::preserve_token_boundaries(
+                line.as_bytes(),
+                0..cut,
+                GREP_MAX_LINE_CHARS,
+            )
+            .end;
+            format!("{}{}", &line[..end], GREP_LINE_TRUNCATED_MARKER)
+        }
+    }
+}
+
+/// Render a bounded prefix of a matching line. Leave enough text past the
+/// display cut to tell whether a token crossing it has a bounded length.
+#[doc(hidden)]
+pub fn bounded_grep_line_text_bytes(line: &[u8]) -> String {
+    use crate::search_index::GREP_MAX_LINE_CHARS;
+    use crate::zero_gaps::{marker, Check, Part};
+
+    const PREFIX_BYTES: usize = GREP_MAX_LINE_CHARS * 5 + 4;
+    if memchr::memchr(0, line).is_none() {
+        let prefix = &line[..line.len().min(PREFIX_BYTES)];
+        return bounded_grep_line_text(&String::from_utf8_lossy(prefix));
+    }
+    let mut prefix = Vec::new();
+    let mut gaps = Check::default();
+    let mut push = |part: Part<'_>| {
+        if prefix.len() >= PREFIX_BYTES {
+            return;
+        }
+        match part {
+            Part::Text(text) => {
+                prefix.extend_from_slice(&text[..text.len().min(PREFIX_BYTES - prefix.len())])
+            }
+            Part::Gap(len) => prefix.extend_from_slice(marker(len).as_bytes()),
+        }
+    };
+    gaps.push(line, &mut push);
+    gaps.finish(push);
+    bounded_grep_line_text(&String::from_utf8_lossy(&prefix))
 }
 
 /// A pattern a scan may run over a file read in steps.

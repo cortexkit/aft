@@ -8,7 +8,10 @@ const MIN_GAP: usize = 16;
 const SNIFF_BYTES: usize = 1024;
 const REPLACEMENT: Part<'static> = Part::Text("\u{fffd}".as_bytes());
 
-pub use crate::search_index::is_binary_bytes;
+/// The ordinary binary sniff, before allowing any zero runs.
+pub fn is_binary_bytes(content: &[u8]) -> bool {
+    content_inspector::inspect(content).is_binary()
+}
 
 pub enum Part<'a> {
     Text(&'a [u8]),
