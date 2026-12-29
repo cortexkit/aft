@@ -7,6 +7,7 @@ use aft::backup::BackupPolicy;
 use aft::commands::lsp_prepare_rename::handle_lsp_prepare_rename;
 use aft::commands::lsp_rename::handle_lsp_rename;
 use aft::context::AppContext;
+use aft::error::AftError;
 use aft::lsp::client::LspEvent;
 use aft::lsp::registry::ServerKind;
 use aft::parser::TreeSitterProvider;
@@ -354,7 +355,8 @@ fn test_rename_rollback_on_failure() {
     let history = ctx
         .backup()
         .lock()
-        .history(aft::protocol::DEFAULT_SESSION_ID, &main_rs);
+        .try_history(aft::protocol::DEFAULT_SESSION_ID, &main_rs)
+        .unwrap();
     assert!(
         history.is_empty(),
         "rollback should pop consumed backup entries"
@@ -387,11 +389,11 @@ fn test_rename_rollback_on_failure_when_backups_disabled() {
     assert_eq!(json["success"], false, "expected failure: {json:#}");
     let current = fs::read_to_string(&main_rs).expect("read rolled back file");
     assert_eq!(current, original);
-    assert!(ctx
+    let history = ctx
         .backup()
         .lock()
-        .history(aft::protocol::DEFAULT_SESSION_ID, &main_rs)
-        .is_empty());
+        .try_history(aft::protocol::DEFAULT_SESSION_ID, &main_rs);
+    assert!(matches!(history, Err(AftError::BackupsDisabled)));
 }
 
 #[test]

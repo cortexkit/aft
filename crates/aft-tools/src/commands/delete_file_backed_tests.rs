@@ -227,15 +227,17 @@ fn assert_capture_expires(files: usize) {
         .ctx
         .backup()
         .lock()
-        .history(
+        .try_history(
             crate::protocol::DEFAULT_SESSION_ID,
             &fixture.tree.path().join("leaf-0")
         )
+        .unwrap()
         .is_empty());
     let mut reopened = aft_engine::test_bridge::search_misc::backup::new_for_test();
     reopened.set_storage_dir(fixture.storage.path().into());
     assert!(reopened
-        .history(crate::protocol::DEFAULT_SESSION_ID, fixture.tree.path())
+        .try_history(crate::protocol::DEFAULT_SESSION_ID, fixture.tree.path())
+        .unwrap()
         .is_empty());
 }
 
@@ -287,7 +289,8 @@ fn backed_delete_discard_does_not_full_sync_each_removed_snapshot() {
             .ctx
             .backup()
             .lock()
-            .history(crate::protocol::DEFAULT_SESSION_ID, &path)
+            .try_history(crate::protocol::DEFAULT_SESSION_ID, &path)
+            .unwrap()
             .is_empty());
     }
 }
@@ -372,7 +375,11 @@ fn deferred_backed_delete_records_its_result_before_returning() {
     std::fs::write(&file, "recreated").unwrap();
     ctx.backup().lock().record_post_mutation_states();
     assert_eq!(
-        ctx.backup().lock().history(req.session(), &file)[0].post_state,
+        ctx.backup()
+            .lock()
+            .try_history(req.session(), &file)
+            .unwrap()[0]
+            .post_state,
         Some(crate::backup::PathFingerprint::Absent)
     );
     drop(storage);

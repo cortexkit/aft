@@ -137,7 +137,7 @@ pub fn handle_move_file(req: &RawRequest, ctx: &AppContext) -> Response {
             "move_file: destination created during move",
         )
     } else {
-        Ok(None)
+        crate::backup::check_mutation_storage(&dst_path).map(|()| None)
     };
     if let Err(e) = destination_recorded {
         ctx.backup()

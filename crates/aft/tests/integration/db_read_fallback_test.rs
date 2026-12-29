@@ -340,7 +340,9 @@ fn db_read_fallback_backup_iter_prefers_db_order_by_order_blob() {
     fs::write(&file, "v3").unwrap();
     store.snapshot(SESSION, &file, "third").unwrap();
 
-    let history = fresh_backup_store(storage.path(), conn).history(SESSION, &file);
+    let history = fresh_backup_store(storage.path(), conn)
+        .try_history(SESSION, &file)
+        .unwrap();
 
     assert_eq!(
         history
@@ -363,7 +365,9 @@ fn db_read_fallback_backup_iter_falls_back_to_disk_when_db_empty() {
     store.snapshot(SESSION, &file, "disk second").unwrap();
     let (_db_store, conn) = backup_store_with_db(storage.path());
 
-    let history = fresh_backup_store(storage.path(), conn).history(SESSION, &file);
+    let history = fresh_backup_store(storage.path(), conn)
+        .try_history(SESSION, &file)
+        .unwrap();
 
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].description, "disk first");
@@ -471,7 +475,7 @@ fn db_read_fallback_db_unavailable_falls_back_to_disk_for_all_ops() {
 
     let mut fresh = BackupStore::new();
     fresh.set_storage_dir(storage.path().to_path_buf());
-    assert_eq!(fresh.history(SESSION, &file).len(), 1);
+    assert_eq!(fresh.try_history(SESSION, &file).unwrap().len(), 1);
     let (entry, _) = fresh.restore_latest(SESSION, &file).unwrap();
     assert_eq!(entry.description, "no db backup");
     assert_eq!(fs::read_to_string(&file).unwrap(), "before");

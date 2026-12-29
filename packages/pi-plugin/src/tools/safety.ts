@@ -236,7 +236,9 @@ export function registerSafetyTool(pi: ExtensionAPI, ctx: PluginContext): void {
       name: "aft_safety",
       label: "safety",
       description:
-        "`undo` reverts a tool call (omit path) or latest file snapshot (irreversible); `history` lists snapshots; `checkpoint` saves named snapshots on disk across restarts, expiring after 14 days (contents may include secrets); `restore` restores a checkpoint, optionally scoped by path/files; `list` lists checkpoints, or every saved file in the checkpoint given by `name`, without restoring; `purge` permanently deletes this session's undo backups and checkpoint copies of a file or directory `path` from this computer's undo history (cannot be undone). Undo keeps 20 snapshots/file (oldest evicted).",
+        "`undo` reverts a tool call (omit path) or latest file snapshot (irreversible); `history` lists snapshots; `checkpoint` saves named snapshots on disk across restarts, expiring after 14 days (contents may include secrets); `restore` restores a checkpoint, optionally scoped by path/files; `list` lists checkpoints, or every saved file in the checkpoint given by `name`, without restoring; `purge` permanently deletes this session's undo backups and checkpoint copies of a file or directory `path` from this computer's undo history (cannot be undone).\n" +
+        "If the person turned local history off, nothing is saved, and only 'purge' works.\n" +
+        "Undo keeps 20 snapshots/file (oldest evicted).",
       parameters: SafetyParams,
       async execute(
         _toolCallId: string,

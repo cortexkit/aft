@@ -54,7 +54,7 @@ pub(crate) fn replace_seen(
     content: &[u8],
     seen: &mutation::Version,
 ) -> Result<SourceWriteOutcome, ReplaceError> {
-    write_if(path, content, None, || check_seen(path, seen))
+    write_if(path, content, None, None, || check_seen(path, seen))
 }
 
 /// Compare at the point of mutation, without rereading the file's contents.
@@ -75,7 +75,25 @@ pub(crate) fn restore_if(
     mode: Option<u32>,
     look: &dyn Fn() -> Result<(), AftError>,
 ) -> Result<SourceWriteOutcome, ReplaceError> {
-    write_if(path, content, mode, || last_look(path, look))
+    write_if(path, content, mode, None, || last_look(path, look))
+}
+
+/// Compare and restore using the same open parent folder. If the name was
+/// missing, publish without replacing even if a file arrives after the check.
+pub(crate) fn restore_held_if(
+    entry: &aft_base::held_entry::HeldEntry,
+    content: &[u8],
+    mode: Option<u32>,
+    create_only: bool,
+    look: impl Fn() -> Result<(), AftError>,
+) -> Result<SourceWriteOutcome, ReplaceError> {
+    write_if(
+        entry.shown(),
+        content,
+        mode,
+        Some((entry, create_only)),
+        || last_look(entry.shown(), &look),
+    )
 }
 
 /// Remove the file or link at `path` if it is still the version `seen`, for
@@ -107,6 +125,7 @@ fn write_if(
     path: &Path,
     content: &[u8],
     mode: Option<u32>,
+    held: Option<(&aft_base::held_entry::HeldEntry, bool)>,
     look: impl Fn() -> Result<(), AftError>,
 ) -> Result<SourceWriteOutcome, ReplaceError> {
     let changed = Cell::new(None);
@@ -116,7 +135,14 @@ fn write_if(
             io::Error::other("the file changed")
         })
     };
-    let target = SourceWriteTarget::ReplaceIf(&still_expected);
+    let target = match held {
+        Some((entry, create_only)) => SourceWriteTarget::RestoreIf {
+            entry,
+            create_only,
+            check: &still_expected,
+        },
+        None => SourceWriteTarget::ReplaceIf(&still_expected),
+    };
     let written = write_source_and_log(path, content, mode, target);
     match changed.take() {
         Some(error) => Err(ReplaceError::Changed(error)),
@@ -191,7 +217,7 @@ impl<'a> ReplacedFiles<'a> {
         content: &[u8],
         seen: &mutation::Version,
     ) -> Result<SourceWriteOutcome, ReplaceError> {
-        let written = write_if(path, content, None, || {
+        let written = write_if(path, content, None, None, || {
             mutation::before_check(path);
             seen.check(path).or_else(|error| {
                 if self.wrote_through_another_name(path) {

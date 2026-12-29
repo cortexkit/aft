@@ -498,26 +498,36 @@ pub struct CheckpointStore {
 /// `CHECKPOINT_LOCK_TIMEOUT` for the cross-process checkpoint file lock.
 /// Configure therefore only records the request here (a short in-memory
 /// critical section), and the store applies it at the start of its next
-/// operation, before it reads or writes any checkpoint.
+/// operation, before it reads or writes any checkpoint. The Local history
+/// switch of the storage root is handed over here for the same reason.
 #[derive(Debug, Clone, Default)]
-pub struct CheckpointNamespaceRequest(Arc<Mutex<Option<(PathBuf, String)>>>);
+pub struct CheckpointNamespaceRequest(Arc<Mutex<Selected>>);
+
+#[derive(Debug, Default)]
+struct Selected {
+    namespace: Option<(PathBuf, String)>,
+    boundary: Option<Arc<crate::backup::boundary::HistoryBoundary>>,
+}
 
 impl CheckpointNamespaceRequest {
-    /// Ask the store to use `<dir>/<harness>/checkpoints`. A later request
-    /// replaces an earlier one that has not been applied yet.
-    pub fn request(&self, dir: PathBuf, harness: crate::harness::Harness) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((dir, harness.storage_segment()));
-    }
-
-    fn take(&self) -> Option<(PathBuf, String)> {
+    fn selected(&self) -> std::sync::MutexGuard<'_, Selected> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+    }
+
+    pub fn use_history_boundary(&self, boundary: Arc<crate::backup::boundary::HistoryBoundary>) {
+        self.selected().boundary = Some(boundary);
+    }
+
+    /// Ask the store to use `<dir>/<harness>/checkpoints`. A later request
+    /// replaces an earlier one that has not been applied yet.
+    pub fn request(&self, dir: PathBuf, harness: crate::harness::Harness) {
+        self.selected().namespace = Some((dir, harness.storage_segment()));
+    }
+
+    fn take(&self) -> Option<(PathBuf, String)> {
+        self.selected().namespace.take()
     }
 }
 
@@ -851,6 +861,37 @@ impl CheckpointStore {
         }
     }
 
+    pub fn use_history_boundary(
+        &mut self,
+        boundary: Arc<crate::backup::boundary::HistoryBoundary>,
+    ) {
+        self.namespace_request.use_history_boundary(boundary);
+    }
+
+    pub fn release_history_cache(&mut self) {
+        if self.storage_dir.is_some() {
+            self.checkpoints.clear();
+            self.hydrated_checkpoints
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+    }
+
+    pub fn history_admission(&self) -> crate::backup::boundary::HistoryAdmission {
+        use crate::backup::boundary::{admission_or, HistoryAdmission};
+        admission_or(|| {
+            self.namespace_request
+                .selected()
+                .boundary
+                .as_ref()
+                .map_or_else(
+                    || HistoryAdmission::legacy(true),
+                    |boundary| boundary.admit(true),
+                )
+        })
+    }
+
     fn mutation_lock_path(&self, session: Option<&str>) -> PathBuf {
         use crate::backup::namespace::AGENT_SEGMENT;
         let harness =
@@ -1023,19 +1064,26 @@ impl CheckpointStore {
             CheckpointRequest::Named { explicit_files } => explicit_files,
             CheckpointRequest::Automatic | CheckpointRequest::BeforeUndo => !files.is_empty(),
         };
+        let require = |admission: crate::backup::boundary::HistoryAdmission| match request {
+            CheckpointRequest::Named {
+                explicit_files: true,
+            } => admission.require_named(),
+            _ => admission.require_generation().map(|_| ()),
+        };
+        require(self.history_admission())?;
+        if let Some(backup_store) = backup_store {
+            require(backup_store.history_admission())?;
+        }
+        let file_list = match backup_store {
+            Some(backup_store) if files.is_empty() => backup_store.try_tracked_files(session)?,
+            _ => files,
+        };
         let native_session = session;
         let session = &*namespace::request_session(native_session)?;
         let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
         validate_checkpoint_name(name)?;
         self.run_process_maintenance_once_locked(session)?;
         let mut evicted = self.hydrate_session_locked(session)?;
-        let file_list = match backup_store {
-            Some(backup_store) if files.is_empty() => {
-                backup_store.try_tracked_files(native_session)?
-            }
-            _ => files,
-        };
-
         let mut file_contents = HashMap::new();
         let mut skipped: Vec<(PathBuf, String)> = Vec::new();
         for path in &file_list {
@@ -1196,6 +1244,7 @@ impl CheckpointStore {
 
     /// Restore a checkpoint by overwriting files with stored content.
     pub fn restore(&mut self, session: &str, name: &str) -> Result<CheckpointInfo, AftError> {
+        self.history_admission().require_named()?;
         let session = &*crate::backup::namespace::request_session(session)?;
         let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
         self.run_process_maintenance_once_locked(session)?;
@@ -1214,6 +1263,7 @@ impl CheckpointStore {
         name: &str,
         validated_paths: &[PathBuf],
     ) -> Result<CheckpointInfo, AftError> {
+        self.history_admission().require_named()?;
         let session = &*crate::backup::namespace::request_session(session)?;
         let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
         self.run_process_maintenance_once_locked(session)?;
@@ -1326,6 +1376,7 @@ impl CheckpointStore {
 
     /// Return the file paths stored for a checkpoint.
     pub fn file_paths(&mut self, session: &str, name: &str) -> Result<Vec<PathBuf>, AftError> {
+        self.history_admission().require_named()?;
         let session = &*crate::backup::namespace::request_session(session)?;
         let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
         self.hydrate_for_read(session)?;
@@ -1350,7 +1401,8 @@ impl CheckpointStore {
 
     /// Every file this session's checkpoints hold, as `(checkpoint name,
     /// absolute path)` pairs sorted by name then path, without changing any
-    /// checkpoint.
+    /// checkpoint. Purge selects from it, so it also answers while local
+    /// history is off: turning it off keeps the earlier copies.
     pub fn session_file_paths(
         &mut self,
         session: &str,
@@ -1391,6 +1443,9 @@ impl CheckpointStore {
 
     /// Delete a checkpoint from a session. Returns true when a checkpoint was removed.
     pub fn delete(&mut self, session: &str, name: &str) -> bool {
+        if self.history_admission().require_named().is_err() {
+            return false;
+        }
         match self.delete_from_history(session, name) {
             Ok(removed) => removed,
             Err(error) => {
@@ -1646,6 +1701,7 @@ impl CheckpointStore {
     /// List all checkpoints for this session with metadata, hydrating from the
     /// authoritative durable tree before returning.
     pub fn list(&mut self, session: &str) -> Result<Vec<CheckpointInfo>, AftError> {
+        self.history_admission().require_named()?;
         let newest_first =
             namespace::request_harness_segment().as_deref() == Some(namespace::AGENT_SEGMENT);
         let session = &*crate::backup::namespace::request_session(session)?;
@@ -1700,7 +1756,8 @@ impl CheckpointStore {
     /// `None` while the durable folder this session belongs to is not settled.
     #[doc(hidden)]
     pub fn status_count_source(&self, session: &str) -> Option<StatusCountSource> {
-        if self.namespace_request.0.lock().ok()?.is_some()
+        self.history_admission().require_named().ok()?;
+        if self.namespace_request.0.lock().ok()?.namespace.is_some()
             || self.pending_unbound_migration.is_some()
             || crate::backup::request_harness_segment()
                 .is_some_and(|harness| self.storage_harness.as_ref() != Some(&harness))
@@ -1723,6 +1780,7 @@ impl CheckpointStore {
     /// that route's folder and session first, as `list` does.
     #[doc(hidden)]
     pub fn requested_status_count_source(&mut self, session: &str) -> Option<StatusCountSource> {
+        self.history_admission().require_named().ok()?;
         let session = &*crate::backup::namespace::request_session(session).ok()?;
         self.apply_namespace_request();
         self.status_count_source(session)
@@ -5513,7 +5571,7 @@ mod tests {
             )
             .unwrap();
 
-        let history = backup.history(DEFAULT_SESSION_ID, &path);
+        let history = backup.try_history(DEFAULT_SESSION_ID, &path).unwrap();
         let CheckpointFileKind::Regular { bytes } = checkpoint.kind else {
             panic!("regular capture must create a regular checkpoint");
         };
@@ -5545,7 +5603,7 @@ mod tests {
             )
             .unwrap();
 
-        let history = backup.history(DEFAULT_SESSION_ID, &path);
+        let history = backup.try_history(DEFAULT_SESSION_ID, &path).unwrap();
         let CheckpointFileKind::Regular { bytes } = checkpoint.kind else {
             panic!("regular capture must create a regular checkpoint");
         };

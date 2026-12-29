@@ -27,12 +27,14 @@ pub fn with_root<R>(
             let decision_root = root.clone();
             let gate = ReadGate::new(
                 root,
-                Arc::new(move |path| {
+                Arc::new(move |path, sidecars| {
                     use crate::access_policy::{AccessDecision, AccessOperation};
                     let identity = crate::policy_path::policy_path(path);
                     identity.starts_with(&decision_root)
-                        && policy.decide_resolved(AccessOperation::Read, &identity, false)
-                            == AccessDecision::Allow
+                        && match sidecars {
+                            Some(sidecars) => policy.decide_walk_entry(&identity, sidecars),
+                            None => policy.decide_resolved(AccessOperation::Read, &identity, false),
+                        } == AccessDecision::Allow
                 }),
             );
             with_gate(gate, run)

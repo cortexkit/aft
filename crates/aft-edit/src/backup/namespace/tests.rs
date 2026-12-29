@@ -107,7 +107,7 @@ fn agent_history_starts_empty_and_follows_a_harness_switch() {
         .unwrap();
     let read = AgentHistory::for_alias(&storage, route.agent, false).unwrap();
     read.run(&route.native, true, || {
-        assert!(backups.history(session, &path).is_empty());
+        assert!(backups.try_history(session, &path).unwrap().is_empty());
         assert!(checkpoints.list(session).unwrap().is_empty());
     });
     drop(read);
@@ -139,7 +139,7 @@ fn agent_history_starts_empty_and_follows_a_harness_switch() {
         checkpoints.restore(session, "saved").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "after upgrade");
     });
-    assert_eq!(backups.history(session, &path).len(), 1);
+    assert_eq!(backups.try_history(session, &path).unwrap().len(), 1);
     checkpoints.restore(session, "saved").unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "before upgrade");
 }
@@ -169,7 +169,7 @@ fn agent_history_undo_protects_newer_native_edits_after_downgrade() {
         let error = store.restore_latest(session, &path).unwrap_err();
         assert!(error.to_string().contains("changed outside AFT"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "native");
-        assert_eq!(store.history(session, &path).len(), 1);
+        assert_eq!(store.try_history(session, &path).unwrap().len(), 1);
     });
 }
 
@@ -237,10 +237,19 @@ fn agent_history_registration_crash_leaves_native_state() {
     }
     let read = AgentHistory::for_alias(&storage, route.agent, false).unwrap();
     read.run(&route.native, true, || {
-        assert!(store.history(&route.native.session, &path).is_empty());
+        assert!(store
+            .try_history(&route.native.session, &path)
+            .unwrap()
+            .is_empty());
     });
     drop(read);
-    assert_eq!(store.history(&route.native.session, &path).len(), 1);
+    assert_eq!(
+        store
+            .try_history(&route.native.session, &path)
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(AgentHistory::enter(&storage, &db, &route, Access::Write).is_ok());
 }
 
@@ -497,7 +506,10 @@ fn agent_history_operator_purge_resolves_session_and_harness_filters() {
         assert!(report.is_complete(), "{report:?}");
         let read = AgentHistory::for_alias(&storage, route.agent, false).unwrap();
         read.run(&route.native, true, || {
-            assert!(store.history(&route.native.session, &path).is_empty())
+            assert!(store
+                .try_history(&route.native.session, &path)
+                .unwrap()
+                .is_empty())
         });
     }
 }
@@ -622,7 +634,7 @@ fn agent_history_adoption_repoints_only_the_alias() {
     );
     adopted_lease.run(&adopted.native, false, || {
         let session = &adopted.native.session;
-        assert!(store.history(session, &path).is_empty());
+        assert!(store.try_history(session, &path).unwrap().is_empty());
         edit(&mut store, session, &path, "new edit", "post-adoption");
         assert_eq!(
             store.restore_last_operation(session).unwrap().op_id,
@@ -640,6 +652,12 @@ fn agent_history_adoption_repoints_only_the_alias() {
     ));
     let read = AgentHistory::for_alias(storage, former.agent, false).unwrap();
     read.run(&former.native, true, || {
-        assert_eq!(store.history(&former.native.session, &path).len(), 1);
+        assert_eq!(
+            store
+                .try_history(&former.native.session, &path)
+                .unwrap()
+                .len(),
+            1
+        );
     });
 }

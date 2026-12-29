@@ -256,7 +256,7 @@ fn imported_undo_preserves_destination_commit() {
         before,
         "refusal must write zero project bytes"
     );
-    assert_eq!(store.history("session-one", &path).len(), 1);
+    assert_eq!(store.try_history("session-one", &path).unwrap().len(), 1);
 }
 
 #[test]
@@ -769,11 +769,11 @@ fn release_holder_box_matches_published_contract() {
                 storage_harness: crate::harness::Harness::Pi,
             })),
             Arc::new(FixtureActivity),
-            Arc::new(NativeStores {
-                storage_root: storage,
-                registry: registry.clone(),
-                database: None,
-            }),
+            Arc::new(NativeStores::with_history_on(
+                storage,
+                registry.clone(),
+                None,
+            )),
             registry,
             Arc::new(super::door_tests::MemoryDoor::aft().engram()),
         );
@@ -847,11 +847,11 @@ fn protocol_roundtrip(reference: &str, corrupt: bool) {
         source_storage.join("agent-data"),
         Arc::new(FixtureResolver(source_identity)),
         Arc::new(FixtureActivity),
-        Arc::new(NativeStores {
-            storage_root: source_storage,
-            registry: source_registry.clone(),
-            database: None,
-        }),
+        Arc::new(NativeStores::with_history_on(
+            source_storage,
+            source_registry.clone(),
+            None,
+        )),
         source_registry,
         Arc::new(door.engram()),
     );
@@ -859,11 +859,11 @@ fn protocol_roundtrip(reference: &str, corrupt: bool) {
         dest_storage.join("agent-data"),
         Arc::new(FixtureResolver(receiver_identity)),
         Arc::new(FixtureActivity),
-        Arc::new(NativeStores {
-            storage_root: dest_storage.clone(),
-            registry: receiver_registry.clone(),
-            database: None,
-        }),
+        Arc::new(NativeStores::with_history_on(
+            dest_storage.clone(),
+            receiver_registry.clone(),
+            None,
+        )),
         receiver_registry.clone(),
         Arc::new(door.engram()),
     );
@@ -1073,11 +1073,11 @@ fn agent_history_portable_uses_attested_agent_before_alias_registration() {
         ));
         let lease = AgentHistory::enter(storage, &db, &route, Access::Write).unwrap();
         (
-            super::native::NativeStores {
-                storage_root: storage.to_owned(),
-                registry: registry.clone(),
-                database: Some(db),
-            },
+            super::native::NativeStores::with_history_on(
+                storage.to_owned(),
+                registry.clone(),
+                Some(db),
+            ),
             lease,
         )
     };
@@ -1165,7 +1165,7 @@ fn agent_history_portable_import_assigns_distinct_backup_ids() {
     drop(store);
     let mut store = crate::backup::BackupStore::new();
     store.set_storage_dir_for_harness(root.join("storage"), crate::harness::Harness::Pi);
-    let history = store.history("session", &path);
+    let history = store.try_history("session", &path).unwrap();
     assert_eq!(history.len(), 2);
     assert_ne!(history[0].backup_id, history[1].backup_id);
     assert_eq!(history[0].content_bytes().unwrap().as_ref(), b"old");
@@ -1411,7 +1411,7 @@ fn imported_undo_reads_back_through_ordinary_agent_paths() {
         drop(imported);
         let mut imported = BackupStore::new();
         imported.set_storage_dir_for_harness(storage, Harness::Pi);
-        let history = imported.history("imported", &lookup_path);
+        let history = imported.try_history("imported", &lookup_path).unwrap();
         assert_eq!(history.len(), 1, "ordinary history could not find import: agent={lookup_path:?}, projected={projected_path:?}, ordinary_preview={ordinary_preview:?}");
         assert_eq!(history[0].content_bytes().unwrap().as_ref(), b"before");
         assert_eq!(

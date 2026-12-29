@@ -52,7 +52,7 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "idle.root_ttl_minutes" => Some("Idle folder cleanup (minutes)"),
         "idle.checkout_hours" => Some("Idle checkout cleanup (hours)"),
         "backup" => Some("Undo backups"),
-        "backup.enabled" => Some("Keep undo backups"),
+        "backup.enabled" => Some("Local history"),
         "backup.max_depth" => Some("Undo steps per file"),
         "backup.max_file_size" => Some("Maximum file size (bytes)"),
         "github" => Some("GitHub"),

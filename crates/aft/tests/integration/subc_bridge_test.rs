@@ -12280,7 +12280,6 @@ async fn drive_host_tool_names_per_route_daemon(input: FakeDaemonInput) {
         mut stream, root1, ..
     } = open_fake_daemon_session(input).await;
     std::fs::write(root1.join("probe.txt"), "rewrite-probe-line\n").expect("write probe");
-    std::fs::write(root1.join("hashline.txt"), "alpha\nbeta\n").expect("write hashline target");
     let doc = json!({
         "edit_mode": "hashline",
         "bash": { "rewrite": true, "background": false },
@@ -12308,11 +12307,7 @@ async fn drive_host_tool_names_per_route_daemon(input: FakeDaemonInput) {
         (1, Some(&v2_names)),
         (2, None),
     ] {
-        let (shell, patch) = if names.is_some() {
-            ("shell", "patch")
-        } else {
-            ("bash", "apply_patch")
-        };
+        let shell = if names.is_some() { "shell" } else { "bash" };
         let label = format!("route {channel} ({shell})");
 
         // A `cat` the engine rewrites into a read; its footer names this
@@ -12334,47 +12329,6 @@ async fn drive_host_tool_names_per_route_daemon(input: FakeDaemonInput) {
             text.contains(&format!("Prefer `read` tool over {shell}.")),
             "{label} bash footer: {text:?}"
         );
-
-        // The hashline steering that names the patch tool.
-        corr += 1;
-        let read = call_with_host_tool_names(
-            &mut stream,
-            channel,
-            corr,
-            "read",
-            json!({ "filePath": "hashline.txt" }),
-            names,
-            &format!("{label} tagged read"),
-        )
-        .await;
-        let tag = tool_response_json(&read)["hashline_tag"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{label}: read has no tag: {read:?}"))
-            .to_string();
-        corr += 1;
-        let edit = call_with_host_tool_names(
-            &mut stream,
-            channel,
-            corr,
-            "edit",
-            json!({ "patch": format!("*** Begin Patch\n[hashline.txt#{tag}]\nPUT 1:\n+omega\n*** End Patch") }),
-            names,
-            &format!("{label} refused edit"),
-        )
-        .await;
-        let body = String::from_utf8_lossy(&edit.body).to_string();
-        assert!(
-            body.contains(&format!(
-                "enable backups or use {patch} for this destructive change"
-            )),
-            "{label} hashline steering: {body}"
-        );
-        let other = if names.is_some() {
-            "use apply_patch"
-        } else {
-            "use patch"
-        };
-        assert!(!body.contains(other), "{label} hashline steering: {body}");
 
         // The PowerShell refusal names the command tool. Only a host without
         // `pwsh` refuses; elsewhere the command runs and there is nothing to word.
@@ -12399,12 +12353,6 @@ async fn drive_host_tool_names_per_route_daemon(input: FakeDaemonInput) {
             );
         }
     }
-    assert_eq!(
-        std::fs::read_to_string(root1.join("hashline.txt")).expect("read hashline target"),
-        "alpha\nbeta\n",
-        "every refused edit leaves the file alone"
-    );
-
     send_connection_goodbye(&mut stream).await;
 }
 

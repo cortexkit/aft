@@ -597,7 +597,7 @@ mod audit_regressions {
             1
         );
         let mut store = ctx.backup().lock();
-        let history = store.history(request.session(), &path);
+        let history = store.try_history(request.session(), &path).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content_bytes().unwrap().as_ref(), original);
         store.record_post_mutation_states();

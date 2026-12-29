@@ -1,0 +1,7 @@
+{
+  "backup": {
+    "enabled": false,
+    "max_depth": 7,
+    "max_file_size": 0
+  }
+}

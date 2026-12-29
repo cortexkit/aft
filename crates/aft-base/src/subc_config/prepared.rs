@@ -11,10 +11,28 @@ static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) const CONFIG_FILE_LIMIT: usize = 1024 * 1024;
 
+#[derive(Clone)]
+struct HistoryUser((Option<ApprovedUser>, ApprovedUserSnapshot));
+
+impl std::fmt::Debug for HistoryUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryUser")
+            .field("revision", &self.0 .1.revision)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub struct ConfigObservationError {
     pub code: &'static str,
     detail: String,
+    history_user: Option<Box<HistoryUser>>,
+}
+
+impl ConfigObservationError {
+    pub fn history_user(&self) -> Option<&(Option<ApprovedUser>, ApprovedUserSnapshot)> {
+        self.history_user.as_ref().map(|user| &user.0)
+    }
 }
 
 impl std::fmt::Display for ConfigObservationError {
@@ -31,6 +49,7 @@ pub struct PreparedBindConfig {
     harness: Harness,
     user_path: Option<PathBuf>,
     approved_user: Option<ApprovedUser>,
+    history_user: Option<HistoryUser>,
     project_path: PathBuf,
     tiers: Vec<ConfigTier>,
     migration: Option<UserConfigMigration>,
@@ -72,6 +91,8 @@ impl PreparedBindConfig {
         harness: &Harness,
     ) -> Result<Arc<Self>, ConfigObservationError> {
         let installer_read_sequence = crate::lsp_install_state::installer_settings_read_sequence();
+        let approved_history = approved_user
+            .map(|source| (Some(source.clone()), source.user_snapshot_with_provenance()));
         let (user, migration) = if let Some(user) = approved_user {
             (Some(ObservedFile::approved(user.snapshot())), None)
         } else if let Some(path) = user_path {
@@ -79,6 +100,20 @@ impl PreparedBindConfig {
         } else {
             (None, None)
         };
+        let history_user = approved_history
+            .or_else(|| {
+                user.as_ref().map(|file| {
+                    (
+                        None,
+                        ApprovedUserSnapshot {
+                            tier: file.parsed.tier.clone(),
+                            revision: 0,
+                            provenance: UserViewProvenance::VERIFIED,
+                        },
+                    )
+                })
+            })
+            .map(HistoryUser);
         let mut project_path = cortexkit_project_config_path(root);
         let mut project = None;
         if approved_user.is_none() {
@@ -105,6 +140,7 @@ impl PreparedBindConfig {
             return Err(ConfigObservationError {
                 code: "config_rejected",
                 detail: format!("configuration rejected: {}", resolution.errors.join(", ")),
+                history_user: history_user.map(Box::new),
             });
         }
         if let Some(approved) = approved_user {
@@ -133,6 +169,7 @@ impl PreparedBindConfig {
             harness: harness.clone(),
             user_path: user_path.map(Path::to_path_buf),
             approved_user: approved_user.cloned(),
+            history_user,
             project_path,
             tiers,
             migration,
@@ -162,6 +199,9 @@ impl PreparedBindConfig {
     }
     pub fn daemon_managed(&self) -> bool {
         self.approved_user.is_some()
+    }
+    pub fn history_user(&self) -> Option<&(Option<ApprovedUser>, ApprovedUserSnapshot)> {
+        self.history_user.as_ref().map(|user| &user.0)
     }
     pub fn sources(&self, config: &crate::config::Config) -> crate::config_sources::ConfigSources {
         let mut sources = crate::config_sources::ConfigSources::from_observed_paths(
@@ -207,6 +247,7 @@ impl PreparedBindConfig {
 pub(super) fn unknown(path: &Path, error: &std::io::Error) -> ConfigObservationError {
     ConfigObservationError {
         code: "config_unknown",
+        history_user: None,
         detail: format!(
             "could not observe configuration {}: {}",
             path.display(),

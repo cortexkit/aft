@@ -6,7 +6,7 @@ Agent Foundational Toolkit (AFT) gives your agents the tools they need to work w
 
 - **Reads and explains code.** An agent sees the outline of a file or folder, opens only the part it needs, and follows which code calls which.
 - **Searches.** An agent finds text, file names, or code by what it does. AFT keeps an index of each project so that a search is fast.
-- **Changes files.** An agent replaces text or a whole function, or changes many files in one step. AFT keeps a copy of each file first, so the change can be undone.
+- **Changes files.** An agent replaces text or a whole function, or changes many files in one step. When Local history is on, AFT saves earlier versions so changes can be undone.
 - **Runs commands.** An agent runs builds, tests and other programs, in the background if they take long. AFT shortens long output, so that the agent sees what matters.
 - **Checks code.** An agent asks for errors, unused code, repeated code and functions that are too complex.
 - **Works with GitHub.** If you turn it on, an agent reads issues and pull requests, and writes comments.
@@ -55,6 +55,14 @@ Say what you want in your own words. The agent chooses the tools. For example:
 - "Which code breaks if I change this function?"
 - "Run the tests in the background and tell me when they're done."
 - "Undo your last change."
+
+### Local history
+
+Local history has one computer-wide switch, on by default. Turn it off with `/backup/enabled` in your user settings to stop saving new undo steps and checkpoints. Existing copies stay until they expire or are cleaned up as usual. Changes made while Local history is off cannot be undone with AFT.
+
+Turning Local history back on starts a fresh undo sequence. You can still restore an unexpired checkpoint by name.
+
+Local history does not change Git, chats, command output, search indexes, or computer backups.
 
 ### Answer a card
 
@@ -814,12 +822,12 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/backup/enabled`
 
-**Keep undo backups.** Keep backups of the files agents edit, so you can undo their changes. When off, agents can't undo their edits.
+**Local history.** Save earlier versions of files so a Fonso can undo changes or restore a checkpoint. Turning this off stops new copies. It does not delete earlier ones. Changes made while it is off cannot be undone with AFT.
 
 - **Values:** `true` or `false`
 - **Default:** `true`
 - **Set in:** your user settings only
-- **Applies:** after AFT restarts
+- **Applies:** at once
 
 ### `/backup/max_depth`
 

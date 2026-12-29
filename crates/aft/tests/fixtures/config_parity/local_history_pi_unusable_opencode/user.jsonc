@@ -1,0 +1,13 @@
+{
+  "backup": {
+    "enabled": true
+  },
+  "harnesses": {
+    "pi": {
+      "backup": {
+        "enabled": 1,
+        "max_depth": 7
+      }
+    }
+  }
+}

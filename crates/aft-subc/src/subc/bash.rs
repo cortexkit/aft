@@ -2817,6 +2817,10 @@ fn submit_admitted_bash(
                     let (response, storage_dir) =
                         crate::sandbox_spawn::with_authenticated_principal(spawn_principal, || {
                             let history_route = secret_identity.clone();
+                            let history_admission = history_route.as_ref().map_or_else(
+                                || ctx.admit_local_history(ctx.config().harness.as_ref()),
+                                |identity| super::persistence::history::admit(ctx, &identity.harness),
+                            );
                             let _settings_notes = secret_identity.as_ref().and_then(|identity| {
                                 super::settings::record_settings_edits(ctx, identity, bind_trust)
                             });
@@ -2887,6 +2891,7 @@ fn submit_admitted_bash(
                                                                         None => run_dispatch(),
                                                                     };
                                                                     let run_dispatch = || crate::bash_permissions::with_no_shell_permission_responder(no_shell_permission_responder, run_dispatch);
+                                                                    let run_dispatch = || crate::backup::boundary::with_history_admission(history_admission, run_dispatch);
                                                                    #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
                                                                    let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);
                                                                    #[cfg(any(test, all(unix, feature = "test-hooks")))]
@@ -12375,13 +12380,13 @@ mod grant_path_tests {
         let assert_bucket = |bucket: &str| {
             let store = ctx.backup().lock();
             assert_eq!(
-                store.history(DEADLINE_SESSION, &path).len(),
+                store.try_history(DEADLINE_SESSION, &path).unwrap().len(),
                 usize::from(bucket != "runner"),
                 "append history in {bucket}"
             );
             for (expected, path) in &deletions {
                 assert_eq!(
-                    store.history(DEADLINE_SESSION, path).len(),
+                    store.try_history(DEADLINE_SESSION, path).unwrap().len(),
                     usize::from(bucket == *expected),
                     "delete history in {bucket} for {path:?}"
                 );

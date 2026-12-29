@@ -1753,8 +1753,7 @@ mod tests {
         compare_refill(exhausted, true);
     }
 
-    // Folder walks compare volumes only on Unix.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn outside_project_glob_discloses_a_skipped_mount_instead_of_an_empty_scope() {
         let project = tempfile::tempdir().unwrap();

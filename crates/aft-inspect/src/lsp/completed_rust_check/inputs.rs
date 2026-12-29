@@ -1145,26 +1145,29 @@ mod network_folder_tests {
     use aft_base::network_share::Allowance;
     use std::time::Duration;
 
-    /// The file is there, so only the check of the written path refuses it.
+    /// The lookup already knows where the network path leads, so only the check
+    /// of the written path refuses it. A made-up server is used because the
+    /// folder that holds the home folder always counts as AFT's own.
     #[test]
     fn a_source_file_never_leads_to_a_network_folder() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let source = root.join("lib.rs");
         fs::write(root.join("a.rs"), "pub fn alpha() {}\n").unwrap();
-        let network = format!("/{}/a.rs", root.display());
+        let network = "//elsewhere.example/share/a.rs";
         let deadline = Instant::now() + Duration::from_secs(30);
         let included = |path: &str| {
-            let (mut checked, mut resolved) = (HashSet::new(), HashMap::new());
+            let mut checked = HashSet::new();
+            let mut resolved = HashMap::from([(PathBuf::from(network), root.join("a.rs"))]);
             include_path(&root, &source, path, deadline, &mut checked, &mut resolved)
         };
         let _rule = aft_db::read_fence::allow_network_shares(Allowance::for_test([]));
         assert_eq!(included("a.rs"), Some(root.join("a.rs")));
-        assert_eq!(included(&network), None);
+        assert_eq!(included(network), None);
         for scope in ["", "outer"] {
             let candidates = |path| modules::explicit_paths(&source, Path::new(scope), path);
             assert!(candidates("a.rs").is_some());
-            assert_eq!(candidates(&network), None);
+            assert_eq!(candidates(network), None);
         }
     }
 }

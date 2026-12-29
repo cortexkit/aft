@@ -234,13 +234,11 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             crate::edit::mutation::lock_files(&paths)
         });
         let mut backups = ctx.backup().lock();
-        let backups_enabled = backups.policy().enabled;
         let mut execute = ExecuteContext {
             session: req.session(),
             backups: &mut backups,
             snapshots,
             registers,
-            backups_enabled,
             fault: None,
         };
         let _mutation =
@@ -579,43 +577,6 @@ mod tests {
     }
 
     #[test]
-    fn backup_refusal_names_each_callers_own_patch_tool() {
-        // One root, two callers interleaved: an OpenCode 2 session that sends
-        // its tool names on each request and a caller that sends none. Each
-        // reply names the caller's own patch tool, whatever the other did last.
-        let (_temp, _root, _path, ctx, tag) = registered_fixture("alpha\nbeta\n");
-        ctx.backup().lock().set_policy(crate::backup::BackupPolicy {
-            enabled: false,
-            ..Default::default()
-        });
-        let patch = format!("*** Begin Patch\n[sample.txt#{tag}]\nPUT 1:\n+omega\n*** End Patch");
-        let v2 = json!({ "patch": patch, "host_tool_names": { "bash": "shell", "apply_patch": "patch" } });
-        let default = json!({ "patch": patch });
-        for (params, expected) in [
-            (
-                &v2,
-                "enable backups or use patch for this destructive change",
-            ),
-            (
-                &default,
-                "enable backups or use apply_patch for this destructive change",
-            ),
-            (
-                &v2,
-                "enable backups or use patch for this destructive change",
-            ),
-            (
-                &default,
-                "enable backups or use apply_patch for this destructive change",
-            ),
-        ] {
-            let response = handle_edit(&request("hashline_edit", params.clone()), &ctx);
-            assert!(!response.success, "{}", response.data);
-            assert_eq!(response.data["steering"], expected, "{}", response.data);
-        }
-    }
-
-    #[test]
     fn host_tool_names_envelope_field_is_not_a_patch_argument() {
         let (_temp, _root, path, ctx, tag) = registered_fixture("alpha\nbeta\n");
         let patch = format!("*** Begin Patch\n[sample.txt#{tag}]\nPUT 1:\n+omega\n*** End Patch");
@@ -758,7 +719,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "omega\nbeta\n");
         assert!(response.data["op_id"].as_str().is_some());
         assert_eq!(
-            ctx.backup().lock().history(DEFAULT_SESSION_ID, &path).len(),
+            ctx.backup()
+                .lock()
+                .try_history(DEFAULT_SESSION_ID, &path)
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -920,7 +885,11 @@ mod tests {
         );
         assert_eq!(response.data["final_tags"].as_array().unwrap().len(), 1);
         assert_eq!(
-            ctx.backup().lock().history(DEFAULT_SESSION_ID, &path).len(),
+            ctx.backup()
+                .lock()
+                .try_history(DEFAULT_SESSION_ID, &path)
+                .unwrap()
+                .len(),
             1
         );
 
@@ -947,7 +916,8 @@ mod tests {
         assert!(ctx
             .backup()
             .lock()
-            .history(DEFAULT_SESSION_ID, &path)
+            .try_history(DEFAULT_SESSION_ID, &path)
+            .unwrap()
             .is_empty());
     }
 
@@ -1338,7 +1308,11 @@ mod tests {
             1
         );
         assert_eq!(
-            ctx.backup().lock().history(DEFAULT_SESSION_ID, &path).len(),
+            ctx.backup()
+                .lock()
+                .try_history(DEFAULT_SESSION_ID, &path)
+                .unwrap()
+                .len(),
             1
         );
     }

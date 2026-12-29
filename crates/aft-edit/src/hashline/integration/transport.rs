@@ -736,11 +736,6 @@ pub fn rejection_transport_registry() -> Vec<RejectionTransportContract> {
             Register,
             "reduce register contents before retrying the patch",
         ),
-        row(
-            BackupUnavailable,
-            Baseline,
-            "enable backups or use apply_patch for this destructive change",
-        ),
     ]
 }
 

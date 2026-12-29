@@ -245,22 +245,13 @@ pub struct ExecuteContext<'a> {
     pub backups: &'a mut BackupStore,
     pub snapshots: &'a mut SnapshotStore,
     pub registers: &'a mut RegisterStore,
-    /// When false, Phase 1 must already have refused content-destructive ops.
-    /// Phase 2 still consults the store policy for real journal records.
-    pub backups_enabled: bool,
     pub fault: Option<ExecuteFault>,
 }
 
 /// Plan every section without mutating disk, backups, snapshots, or registers.
-///
-/// Rollback availability is proven here. When `backups_enabled` is false, every
-/// operation that would destroy existing bytes it cannot restore is rejected as
-/// `hashline_backup_unavailable`. New-destination MV is allowed because its
-/// created-file tombstone is a real undo identity once Phase 2 journals it.
 pub fn plan_transaction(
     sections: &[TransactionSectionInput<'_>],
     session_registers: &RegisterStore,
-    backups_enabled: bool,
 ) -> Result<TransactionPlan, HashlineRejection> {
     if sections.is_empty() {
         return Err(HashlineRejection::parse(
@@ -405,7 +396,6 @@ pub fn plan_transaction(
         } else {
             PlannedStep::Mutate(planned_source)
         };
-        assert_rollback_available(backups_enabled, &step)?;
         steps.push((order, step));
     }
     steps.sort_by_key(|(order, _)| *order);
@@ -530,7 +520,7 @@ pub fn run_transaction(
     ctx: &mut ExecuteContext<'_>,
     preview: bool,
 ) -> Result<TransactionEnvelope, HashlineRejection> {
-    let plan = plan_transaction(sections, session_registers, ctx.backups_enabled)?;
+    let plan = plan_transaction(sections, session_registers)?;
     if preview {
         Ok(preview_transaction(plan))
     } else {
@@ -577,27 +567,6 @@ fn split_mv<'a>(
         ));
     }
     Ok((operations, resolved, None))
-}
-
-fn assert_rollback_available(
-    backups_enabled: bool,
-    step: &PlannedStep,
-) -> Result<(), HashlineRejection> {
-    if backups_enabled {
-        return Ok(());
-    }
-    match step {
-        PlannedStep::Mutate(_) => Err(HashlineRejection::backup_unavailable(
-            "backups are disabled; refusing destructive hashline mutation without a restore record",
-        )),
-        PlannedStep::Mv(mv) if mv.dest_kind == MvDestinationKind::CaseOnlyAlias => {
-            Err(HashlineRejection::backup_unavailable(
-                "backups are disabled; refusing case-only MV without a restore record",
-            ))
-        }
-        // New-destination MV keeps a created-file tombstone as its undo identity.
-        PlannedStep::Mv(_) => Ok(()),
-    }
 }
 
 fn preview_step_files(step: &PlannedStep) -> Vec<FileOutcome> {
@@ -1335,12 +1304,11 @@ fn ensure_parent_dirs(path: &Path) -> io::Result<()> {
     aft_base::held_entry::HeldEntry::create_folders_above(path)
 }
 
-/// Use the shared source writer's replacement-or-in-place decision so hashline
-/// writes have the same access checks, temporary-file protection and recovery
-/// handling as ordinary edits. Return its per-file warnings.
+/// Write the content of a file that a change of case just renamed to `path`,
+/// with the access checks, temporary file and recovery of an ordinary edit.
+/// Returns the write's warnings.
 fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<Vec<String>> {
-    ensure_parent_dirs(path)?;
-    crate::edit::atomic_write_source(path, bytes).map(|outcome| outcome.warnings)
+    crate::edit::atomic_write_renamed(path, bytes).map(|outcome| outcome.warnings)
 }
 
 // ── Outcome helpers ──────────────────────────────────────────────────────────
@@ -1438,7 +1406,7 @@ fn summary_counts(files: &[FileOutcome]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::BackupPolicy;
+    use crate::backup::{BackupPolicy, BackupSkippedReason};
     use crate::hashline::scan::scan_bytes;
     use crate::hashline::snapshot::{capture_taggable_read, ReadPublication, ReadSelection};
     use crate::hashline::syntax::{
@@ -1488,7 +1456,6 @@ mod tests {
         backups: &'a mut BackupStore,
         snapshots: &'a mut SnapshotStore,
         registers: &'a mut RegisterStore,
-        backups_enabled: bool,
         fault: Option<ExecuteFault>,
     ) -> ExecuteContext<'a> {
         ExecuteContext {
@@ -1496,7 +1463,6 @@ mod tests {
             backups,
             snapshots,
             registers,
-            backups_enabled,
             fault,
         }
     }
@@ -1513,7 +1479,7 @@ mod tests {
             let mut backups = backup_store(&temp.path().join("backups"));
             let mut snapshots = SnapshotStore::new();
             let mut registers = RegisterStore::new();
-            let mut execution = ctx(&mut backups, &mut snapshots, &mut registers, true, None);
+            let mut execution = ctx(&mut backups, &mut snapshots, &mut registers, None);
             let plan = PlannedFile {
                 canonical_path: path.clone(),
                 requested_path: "file.txt".into(),
@@ -1547,7 +1513,7 @@ mod tests {
                 }
             ));
             assert!(!journaled);
-            assert!(backups.history(SESSION, &path).is_empty());
+            assert!(backups.try_history(SESSION, &path).unwrap().is_empty());
         }
     }
 
@@ -1606,16 +1572,10 @@ mod tests {
             &resolved,
         )];
         let session_registers = RegisterStore::new();
-        let plan = plan_transaction(&sections, &session_registers, true)?;
+        let plan = plan_transaction(&sections, &session_registers)?;
         let mut backups = backup_store(&temp.path().join("backups"));
         let mut execution_registers = RegisterStore::new();
-        let mut execution = ctx(
-            &mut backups,
-            &mut snapshots,
-            &mut execution_registers,
-            true,
-            None,
-        );
+        let mut execution = ctx(&mut backups, &mut snapshots, &mut execution_registers, None);
         let envelope = execute_transaction(plan, &mut execution);
         assert!(envelope.success);
         assert!(envelope.complete);
@@ -1688,10 +1648,10 @@ mod tests {
                 .collect::<Vec<_>>();
             let mut backups = backup_store(&root.join("backups"));
             let mut registers = RegisterStore::new();
-            let plan = plan_transaction(&sections, &registers, true).unwrap();
+            let plan = plan_transaction(&sections, &registers).unwrap();
             let envelope = execute_transaction(
                 plan,
-                &mut ctx(&mut backups, &mut snapshots, &mut registers, true, None),
+                &mut ctx(&mut backups, &mut snapshots, &mut registers, None),
             );
             assert!(envelope.complete, "{envelope:?}");
             assert_eq!(
@@ -1750,9 +1710,9 @@ mod tests {
             )];
             let mut backups = backup_store(&temp.path().join("backups"));
             let mut registers = RegisterStore::new();
-            let plan = plan_transaction(&sections, &registers, true).unwrap();
+            let plan = plan_transaction(&sections, &registers).unwrap();
             let envelope = {
-                let mut execution = ctx(&mut backups, &mut snapshots, &mut registers, true, None);
+                let mut execution = ctx(&mut backups, &mut snapshots, &mut registers, None);
                 execute_transaction(plan, &mut execution)
             };
 
@@ -1822,13 +1782,12 @@ mod tests {
         )];
         let mut backups = backup_store(&temp.path().join("backups"));
         let mut registers = RegisterStore::new();
-        let plan = plan_transaction(&sections, &registers, true).unwrap();
+        let plan = plan_transaction(&sections, &registers).unwrap();
         let failed = {
             let mut execution = ctx(
                 &mut backups,
                 &mut snapshots,
                 &mut registers,
-                true,
                 Some(ExecuteFault::Write { step: 0 }),
             );
             execute_transaction(plan, &mut execution)
@@ -1866,9 +1825,9 @@ mod tests {
             &next_operations,
             &next_resolved,
         )];
-        let next_plan = plan_transaction(&next_sections, &registers, true).unwrap();
+        let next_plan = plan_transaction(&next_sections, &registers).unwrap();
         let applied = {
-            let mut execution = ctx(&mut backups, &mut snapshots, &mut registers, true, None);
+            let mut execution = ctx(&mut backups, &mut snapshots, &mut registers, None);
             execute_transaction(next_plan, &mut execution)
         };
         assert!(applied.success);
@@ -1923,7 +1882,7 @@ mod tests {
             section_put(&b, "b.txt", &base_b, &snap_b, &ops_b, &res_b),
         ];
         let registers = RegisterStore::new();
-        let plan = plan_transaction(&sections, &registers, true).expect("phase1");
+        let plan = plan_transaction(&sections, &registers).expect("phase1");
         // Phase 1 left disk untouched.
         assert_eq!(fs::read(&a).unwrap(), b"alpha\n");
         assert_eq!(fs::read(&b).unwrap(), b"beta\n");
@@ -1933,7 +1892,7 @@ mod tests {
         let mut backups = backup_store(&backup_dir);
         let mut snapshots = SnapshotStore::new();
         let mut session_regs = RegisterStore::new();
-        let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, true, None);
+        let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, None);
         let envelope = execute_transaction(plan, &mut exec);
         assert!(envelope.success);
         assert!(envelope.complete);
@@ -1981,7 +1940,7 @@ mod tests {
             section_put(&b, "b.txt", &base_b, &snap_b, &ops_b, &res_b),
         ];
         let registers = RegisterStore::new();
-        let plan = plan_transaction(&sections, &registers, true).unwrap();
+        let plan = plan_transaction(&sections, &registers).unwrap();
 
         let mut backups = backup_store(&temp.path().join("backups"));
         backups
@@ -1990,7 +1949,7 @@ mod tests {
         write_file(&a, b"external\n");
         let mut snapshots = SnapshotStore::new();
         let mut session_regs = RegisterStore::new();
-        let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, true, None);
+        let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, None);
         let envelope = execute_transaction(plan, &mut exec);
         assert!(!envelope.success);
         assert!(!envelope.complete);
@@ -2039,7 +1998,7 @@ mod tests {
             section_put(&b, "b.txt", &base_b, &snap_b, &ops_b, &res_b),
         ];
         let registers = RegisterStore::new();
-        let plan = plan_transaction(&sections, &registers, true).unwrap();
+        let plan = plan_transaction(&sections, &registers).unwrap();
 
         let mut backups = backup_store(&temp.path().join("backups"));
         let mut snapshots = SnapshotStore::new();
@@ -2048,7 +2007,6 @@ mod tests {
             &mut backups,
             &mut snapshots,
             &mut session_regs,
-            true,
             Some(ExecuteFault::Write { step: 1 }),
         );
         let envelope = execute_transaction(plan, &mut exec);
@@ -2118,7 +2076,7 @@ mod tests {
             )),
         }];
         let registers = RegisterStore::new();
-        let plan = plan_transaction(&sections, &registers, true).unwrap();
+        let plan = plan_transaction(&sections, &registers).unwrap();
         let mut backups = backup_store(&temp.path().join("backups"));
         if !source_backed {
             backups.set_policy(crate::backup::BackupPolicy {
@@ -2130,7 +2088,7 @@ mod tests {
         // Seed a source snapshot so invalidation is observable.
         snapshots.publish(&src, snap.clone());
         let mut session_regs = RegisterStore::new();
-        let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, true, None);
+        let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, None);
         let envelope = execute_transaction(plan, &mut exec);
         assert!(envelope.success && envelope.complete);
         assert_eq!(envelope.files[0].role, FileRole::MvDestination);
@@ -2188,7 +2146,7 @@ mod tests {
                 "dest2.txt",
             )),
         }];
-        let refusal = plan_transaction(&sections2, &RegisterStore::new(), true).unwrap_err();
+        let refusal = plan_transaction(&sections2, &RegisterStore::new()).unwrap_err();
         assert_eq!(refusal.message, "edit: MV destination already exists: dest2.txt. Nothing was changed; remove it first with REM if you mean to replace it.");
         assert_eq!(fs::read(&src2).unwrap(), b"from\n");
         assert_eq!(fs::read(&dest2).unwrap(), b"old-dest\n");
@@ -2212,7 +2170,7 @@ mod tests {
             resolved: &[resolved],
             mv_destination: Some(MvDestinationInput::observe(source, dest, None, "dest.txt")),
         }];
-        plan_transaction(&sections, &RegisterStore::new(), true).unwrap()
+        plan_transaction(&sections, &RegisterStore::new()).unwrap()
     }
 
     /// Undo puts the removed file back over the moved one. When the moved file's
@@ -2257,7 +2215,7 @@ mod tests {
                 )
             },
         ];
-        let plan = plan_transaction(&sections, &RegisterStore::new(), true).unwrap();
+        let plan = plan_transaction(&sections, &RegisterStore::new()).unwrap();
         let mut backups = backup_store(&temp.path().join("backups"));
         backups.set_policy(BackupPolicy {
             max_depth: 1,
@@ -2269,7 +2227,6 @@ mod tests {
                 &mut backups,
                 &mut SnapshotStore::new(),
                 &mut RegisterStore::new(),
-                true,
                 None,
             ),
         );
@@ -2318,13 +2275,12 @@ mod tests {
                 &mut backups,
                 &mut SnapshotStore::new(),
                 &mut RegisterStore::new(),
-                true,
                 None,
             ),
         );
         assert_eq!(result.stop_reason, Some("hashline_baseline_drift"));
         assert!(result.op_id.is_none());
-        assert!(backups.history(SESSION, &dest).is_empty());
+        assert!(backups.try_history(SESSION, &dest).unwrap().is_empty());
         assert_eq!(fs::read(&source).unwrap(), b"source\n");
         assert_eq!(fs::read(&dest).unwrap(), b"independent work\n");
     }
@@ -2355,14 +2311,13 @@ mod tests {
                     &mut backups,
                     &mut SnapshotStore::new(),
                     &mut RegisterStore::new(),
-                    true,
                     Some(fault.clone()),
                 ),
             );
             assert!(!result.success, "{fault:?}");
             assert!(result.op_id.is_none(), "{fault:?}: {:?}", result.op_id);
-            assert!(backups.history(SESSION, &source).is_empty());
-            assert!(backups.history(SESSION, &dest).is_empty());
+            assert!(backups.try_history(SESSION, &source).unwrap().is_empty());
+            assert!(backups.try_history(SESSION, &dest).unwrap().is_empty());
             backups.record_post_mutation_states();
             let undo = backups.restore_last_operation(SESSION).unwrap();
             assert_eq!(undo.op_id, "previous-op");
@@ -2418,7 +2373,7 @@ mod tests {
                 "SRC.txt",
             )),
         }];
-        let plan = plan_transaction(&sections, &RegisterStore::new(), true).unwrap();
+        let plan = plan_transaction(&sections, &RegisterStore::new()).unwrap();
         let mut backups = backup_store(&temp.path().join("backups"));
         let result = execute_transaction(
             plan,
@@ -2426,7 +2381,6 @@ mod tests {
                 &mut backups,
                 &mut SnapshotStore::new(),
                 &mut RegisterStore::new(),
-                true,
                 Some(ExecuteFault::CaseOnlyWriteAndRestore { step: 0 }),
             ),
         );
@@ -2475,7 +2429,7 @@ mod tests {
             mv_destination: Some(MvDestinationInput::observe(&src, &dest, None, "dest.txt")),
         }];
         let registers = RegisterStore::new();
-        let plan = plan_transaction(&sections, &registers, true).unwrap();
+        let plan = plan_transaction(&sections, &registers).unwrap();
         let mut backups = backup_store(&temp.path().join("backups"));
         let mut snapshots = SnapshotStore::new();
         let mut session_regs = RegisterStore::new();
@@ -2483,7 +2437,6 @@ mod tests {
             &mut backups,
             &mut snapshots,
             &mut session_regs,
-            true,
             Some(ExecuteFault::SourceUnlink { step: 0 }),
         );
         let envelope = execute_transaction(plan, &mut exec);
@@ -2529,7 +2482,7 @@ mod tests {
             resolved: &resolved,
             mv_destination: Some(MvDestinationInput::observe(&src, &dest, None, "dest.txt")),
         }];
-        let plan = plan_transaction(&sections, &RegisterStore::new(), true).unwrap();
+        let plan = plan_transaction(&sections, &RegisterStore::new()).unwrap();
         let mut backups = backup_store(&temp.path().join("backups"));
         let saved = src.clone();
         crate::edit::mutation::set_before_check(
@@ -2544,7 +2497,6 @@ mod tests {
                 &mut backups,
                 &mut SnapshotStore::new(),
                 &mut RegisterStore::new(),
-                true,
                 None,
             ),
         );
@@ -2583,12 +2535,12 @@ mod tests {
         let resolved = vec![resolve_one(&snap, &ops[0])];
         let sections = [section_put(&a, "a.txt", &base, &snap, &ops, &resolved)];
         let registers = RegisterStore::new();
-        let plan = plan_transaction(&sections, &registers, true).unwrap();
+        let plan = plan_transaction(&sections, &registers).unwrap();
 
         let mut backups = backup_store(&temp.path().join("backups"));
         let mut snapshots = SnapshotStore::new();
         let mut session_regs = RegisterStore::new();
-        let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, true, None);
+        let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, None);
         let envelope = execute_transaction(plan, &mut exec);
         assert!(envelope.registers_committed);
         assert_eq!(
@@ -2598,13 +2550,12 @@ mod tests {
 
         // Failure path discards staged captures.
         write_file(&a, b"one\ntwo\n");
-        let plan2 = plan_transaction(&sections, &RegisterStore::new(), true).unwrap();
+        let plan2 = plan_transaction(&sections, &RegisterStore::new()).unwrap();
         let mut session_regs2 = RegisterStore::new();
         let mut exec2 = ctx(
             &mut backups,
             &mut snapshots,
             &mut session_regs2,
-            true,
             Some(ExecuteFault::Write { step: 0 }),
         );
         let envelope2 = execute_transaction(plan2, &mut exec2);
@@ -2631,12 +2582,11 @@ mod tests {
         let mut backups = backup_store(&temp.path().join("backups"));
         let mut snapshots = SnapshotStore::new();
         let mut session_regs = RegisterStore::new();
-        let plan = plan_transaction(&sections, &registers, true).unwrap();
+        let plan = plan_transaction(&sections, &registers).unwrap();
         let mut exec = ctx(
             &mut backups,
             &mut snapshots,
             &mut session_regs,
-            true,
             Some(ExecuteFault::ValidationFailure { step: 0 }),
         );
         let envelope = execute_transaction(plan, &mut exec);
@@ -2651,12 +2601,11 @@ mod tests {
         let snap = whole_snapshot(&bytes);
         let base = Baseline::from_bytes(bytes);
         let sections = [section_put(&path, "v.txt", &base, &snap, &ops, &resolved)];
-        let plan = plan_transaction(&sections, &registers, true).unwrap();
+        let plan = plan_transaction(&sections, &registers).unwrap();
         let mut exec = ctx(
             &mut backups,
             &mut snapshots,
             &mut session_regs,
-            true,
             Some(ExecuteFault::FinalTagUnavailable { step: 0 }),
         );
         let envelope = execute_transaction(plan, &mut exec);
@@ -2715,13 +2664,13 @@ mod tests {
                 .unwrap();
             registers.commit(staged);
         }
-        let plan = plan_transaction(&sections, &registers, true).unwrap();
+        let plan = plan_transaction(&sections, &registers).unwrap();
         let before_reg = registers
             .get(&RegisterRef::Named("keep".into()))
             .map(|lines| lines.to_vec());
 
         let backups = backup_store(&temp.path().join("backups"));
-        let tracked_before = backups.tracked_files(SESSION);
+        let tracked_before = backups.tracked_files(SESSION).unwrap();
         let mut snapshots = SnapshotStore::new();
         snapshots.publish(&path, snap.clone());
         let envelope = preview_transaction(plan);
@@ -2731,7 +2680,7 @@ mod tests {
         assert!(!envelope.registers_committed);
         assert_eq!(fs::read(&path).unwrap(), b"preview\n");
         assert!(!dest.exists());
-        assert_eq!(backups.tracked_files(SESSION), tracked_before);
+        assert_eq!(backups.tracked_files(SESSION).unwrap(), tracked_before);
         assert!(snapshots.lookup(&path, &snap.tag).is_ok());
         assert_eq!(
             registers
@@ -2800,7 +2749,7 @@ mod tests {
             ),
         ];
         let registers = RegisterStore::new();
-        let plan = plan_transaction(&sections, &registers, true).unwrap();
+        let plan = plan_transaction(&sections, &registers).unwrap();
         assert_eq!(plan.steps.len(), 2);
 
         let mut backups = backup_store(&temp.path().join("backups"));
@@ -2810,7 +2759,6 @@ mod tests {
             &mut backups,
             &mut snapshots,
             &mut session_regs,
-            true,
             Some(ExecuteFault::BaselineDrift { step: 1 }),
         );
         let envelope = execute_transaction(plan, &mut exec);
@@ -2854,7 +2802,7 @@ mod tests {
             section_put(&b, "b.txt", &base_b, &snap_b, &ops_b, &res_b),
         ];
         let registers = RegisterStore::new();
-        let plan = plan_transaction(&sections, &registers, true).unwrap();
+        let plan = plan_transaction(&sections, &registers).unwrap();
 
         // External writer mutates b after Phase 1.
         write_file(&b, b"b-EXTERNAL\n");
@@ -2862,7 +2810,7 @@ mod tests {
         let mut backups = backup_store(&temp.path().join("backups"));
         let mut snapshots = SnapshotStore::new();
         let mut session_regs = RegisterStore::new();
-        let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, true, None);
+        let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, None);
         let envelope = execute_transaction(plan, &mut exec);
 
         assert!(envelope.success);
@@ -2887,9 +2835,9 @@ mod tests {
         assert_eq!(fs::read(&a).unwrap(), b"a0\n");
     }
 
-    /// Disabled backups refuse PUT but permit MV to a new destination.
+    /// PUT and MV both work without an undo journal when history is off.
     #[test]
-    fn a17_backup_failures_refuse_but_policy_skips_allow_new_dest_mv() {
+    fn hashline_history_off_allows_put_and_new_dest_mv() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("t.txt");
         write_file(&path, b"t\n");
@@ -2900,16 +2848,32 @@ mod tests {
         let resolved = vec![resolve_one(&snap, &ops[0])];
         let sections = [section_put(&path, "t.txt", &base, &snap, &ops, &resolved)];
         let registers = RegisterStore::new();
-        let err = plan_transaction(&sections, &registers, false).unwrap_err();
+        let mut disabled = backup_store(&temp.path().join("disabled"));
+        disabled.set_policy(BackupPolicy {
+            enabled: false,
+            ..BackupPolicy::default()
+        });
+        let envelope = run_transaction(
+            &sections,
+            &registers,
+            &mut ctx(
+                &mut disabled,
+                &mut SnapshotStore::new(),
+                &mut RegisterStore::new(),
+                None,
+            ),
+            false,
+        )
+        .unwrap();
+        assert!(envelope.success && envelope.complete);
+        assert!(envelope.op_id.is_none());
         assert_eq!(
-            err.code,
-            crate::hashline::syntax::HashlineRejectionCode::BackupUnavailable
+            envelope.backup_skipped_reason(),
+            Some(BackupSkippedReason::Disabled)
         );
-        assert_eq!(err.stage, crate::hashline::syntax::RejectionStage::Baseline);
-        assert_eq!(fs::read(&path).unwrap(), b"t\n");
+        assert_eq!(fs::read(&path).unwrap(), b"T\n");
 
-        // New-destination MV is allowed during planning even when the backups flag is
-        // false; execution with a live BackupStore still journals a real op_id.
+        // With history on, new-destination MV records a real undo identity.
         let src2 = temp.path().join("s2.txt");
         let dest2 = temp.path().join("d2.txt");
         write_file(&src2, b"s2\n");
@@ -2933,13 +2897,13 @@ mod tests {
             resolved: &mv2_resolved,
             mv_destination: Some(MvDestinationInput::observe(&src2, &dest2, None, "d2.txt")),
         }];
-        let plan = plan_transaction(&mv2_sections, &registers, false).expect("new dest MV plans");
+        let plan = plan_transaction(&mv2_sections, &registers).expect("new dest MV plans");
         let mut backups = backup_store(&temp.path().join("backups"));
         let mut snapshots = SnapshotStore::new();
         let mut session_regs = RegisterStore::new();
         // Execution uses a real (enabled) store so the created-file tombstone and
         // source backup produce a genuine undo identity — never a fabricated one.
-        let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, false, None);
+        let mut exec = ctx(&mut backups, &mut snapshots, &mut session_regs, None);
         let envelope = execute_transaction(plan, &mut exec);
         assert!(envelope.success);
         assert!(envelope.op_id.is_some(), "real journaled op_id required");
@@ -2954,24 +2918,13 @@ mod tests {
 
         // A policy skip is not a backup I/O failure: the move proceeds, reports
         // why undo is unavailable, and never advertises an op_id it did not journal.
-        let mut disabled = BackupStore::new();
-        disabled.set_policy(BackupPolicy {
-            enabled: false,
-            ..BackupPolicy::default()
-        });
         write_file(&src2, b"s2\n");
         // Reuse the prior section coordinates; Phase 1 only needs the baseline
         // bytes that still match the restored source contents.
-        let plan = plan_transaction(&mv2_sections, &registers, false).unwrap();
+        let plan = plan_transaction(&mv2_sections, &registers).unwrap();
         let mut snapshots = SnapshotStore::new();
         let mut session_regs = RegisterStore::new();
-        let mut exec = ctx(
-            &mut disabled,
-            &mut snapshots,
-            &mut session_regs,
-            false,
-            None,
-        );
+        let mut exec = ctx(&mut disabled, &mut snapshots, &mut session_regs, None);
         let envelope = execute_transaction(plan, &mut exec);
         assert!(envelope.success);
         assert!(envelope.op_id.is_none());
@@ -2996,7 +2949,7 @@ mod tests {
         let resolved = vec![resolve_one(&snap, &ops[0])];
         let sections = [section_put(&a, "a.txt", &base, &snap, &ops, &resolved)];
         let registers = RegisterStore::new();
-        let plan = plan_transaction(&sections, &registers, true).unwrap();
+        let plan = plan_transaction(&sections, &registers).unwrap();
         let mut backups = backup_store(&temp.path().join("backups"));
         let mut snapshots = SnapshotStore::new();
         let mut session_regs = RegisterStore::new();
@@ -3004,7 +2957,6 @@ mod tests {
             &mut backups,
             &mut snapshots,
             &mut session_regs,
-            true,
             Some(ExecuteFault::Write { step: 0 }),
         );
         let envelope = execute_transaction(plan, &mut exec);
