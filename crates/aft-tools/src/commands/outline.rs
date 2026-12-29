@@ -1989,7 +1989,12 @@ fn handle_outline_files_mode(
         .map(|entry| entry.path.clone())
         .collect::<Vec<_>>();
     if !unknown_lines.is_empty() {
-        text.push_str("\nLine counts unknown for unreadable files or text exceeding the 1048576-byte count budget; narrow: read a file range.\n");
+        text.push_str("\nLine counts unknown for unreadable files or text exceeding the 1048576-byte count budget");
+        text.push_str(aft_base::tool_gate::reply_hint(
+            "read",
+            "; narrow: read a file range",
+        ));
+        text.push_str(".\n");
     }
     let rollup_count = rows
         .iter()
