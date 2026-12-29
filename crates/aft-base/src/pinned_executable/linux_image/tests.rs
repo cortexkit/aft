@@ -15,11 +15,11 @@ fn pinned_executable_linux_reuses_the_pin_without_cloning_or_copying_again() {
     let source = File::open(&deployed).unwrap();
     let key = ImageKey::new(&source).unwrap();
     let (first, identity) = key
-        .pin_with(root.path(), &source, unsupported_clone)
+        .pin_with(root.path(), &source, None, unsupported_clone)
         .unwrap();
     let (second, _) = ImageKey::new(&File::open(&deployed).unwrap())
         .unwrap()
-        .pin_with(root.path(), &source, |_, _| {
+        .pin_with(root.path(), &source, None, |_, _| {
             panic!("reused pin was rematerialized")
         })
         .unwrap();
@@ -35,7 +35,7 @@ fn pinned_executable_linux_changed_identity_has_a_new_pin() {
     let source = File::open(&deployed).unwrap();
     let key = ImageKey::new(&source).unwrap();
     let (older, _) = key
-        .pin_with(root.path(), &source, unsupported_clone)
+        .pin_with(root.path(), &source, None, unsupported_clone)
         .unwrap();
 
     let replacement = root.path().join("replacement");
@@ -50,7 +50,7 @@ fn pinned_executable_linux_changed_identity_has_a_new_pin() {
     let source = File::open(&deployed).unwrap();
     let (newer, _) = ImageKey::new(&source)
         .unwrap()
-        .pin_with(root.path(), &source, unsupported_clone)
+        .pin_with(root.path(), &source, None, unsupported_clone)
         .unwrap();
     assert_ne!(older, newer);
     assert_eq!(fs::read(older).unwrap(), b"old image");
@@ -68,7 +68,7 @@ fn pinned_executable_linux_clone_fallback_copies_the_entire_held_image() {
     let original = source.metadata().unwrap();
     let (pin, _) = ImageKey::new(&source)
         .unwrap()
-        .pin_with(root.path(), &source, unsupported_clone)
+        .pin_with(root.path(), &source, None, unsupported_clone)
         .unwrap();
     let pinned = pin.symlink_metadata().unwrap();
     assert_ne!(pinned.ino(), original.ino());
@@ -93,7 +93,7 @@ fn pinned_executable_linux_concurrent_publishers_materialize_once() {
                     let key = ImageKey::new(&source).unwrap();
                     barrier.wait();
                     let (pin, _) = key
-                        .pin_with(root.path(), &source, |_, _| {
+                        .pin_with(root.path(), &source, None, |_, _| {
                             attempts.fetch_add(1, Ordering::Relaxed);
                             let directory =
                                 root.path().join("aft-images").join(key.directory_name());
