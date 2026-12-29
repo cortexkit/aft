@@ -69,7 +69,13 @@ print('both sockets reached')
             if mounts {
                 profile.linux_mounts = Some(Default::default());
             }
-            let mut child = Command::new(aft_binary::source_binary());
+            // A piped AFT launch keeps its shell supervisor as session leader.
+            // The Linux launcher blocks process inspection while serving
+            // connections, which changes the owner of its /proc entry to root.
+            let mut child = Command::new("/bin/sh");
+            child
+                .args(["-c", "\"$@\"; code=$?; exit \"$code\"", "aft-door-probe"])
+                .arg(aft_binary::source_binary());
             #[cfg(target_os = "linux")]
             let _channel = {
                 let listeners: Vec<_> = ssh.iter().chain([&door]).collect();
