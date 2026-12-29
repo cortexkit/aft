@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "A read that shows the last line of the file names the end of the file in place of a hint about ranges. Search routing, candidates, scoring, and rendering do not change."
+}
