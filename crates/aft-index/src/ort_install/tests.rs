@@ -238,6 +238,55 @@ async fn two_installers_in_process_share_the_result() {
     assert_eq!(server.requests(), 4);
 }
 
+#[tokio::test]
+async fn two_routes_use_the_module_storage_and_both_find_the_published_runtime() {
+    use managed::{classify_with, LateOnnxRuntime};
+
+    let pin = fixture_pin();
+    let server = Server::new(fixture::zip(pin.entry, LIBRARY), Reply::Ranges);
+    let module = tempfile::tempdir().unwrap();
+    let one = tempfile::tempdir().unwrap();
+    let two = tempfile::tempdir().unwrap();
+    let routes = [one.path(), two.path()].map(|route| RuntimeStorage {
+        route,
+        module: Some(module.path()),
+    });
+    let bases = routes.map(|root| root.install_root().join("onnxruntime"));
+    let (a, b) = tokio::join!(
+        install(&bases[0], pin, server.url.clone()),
+        install(&bases[1], pin, server.url.clone()),
+    );
+    assert_ne!(a.unwrap().is_some(), b.unwrap().is_some());
+    assert_eq!(server.requests(), 4);
+    let published = module
+        .path()
+        .join("onnxruntime")
+        .join(pin.version)
+        .join(pin.lib());
+    for roots in routes {
+        assert!(!roots.route.join("onnxruntime").exists());
+        assert_eq!(
+            classify_with(
+                roots.route,
+                false,
+                || roots.discover(|root| managed::find_compatible(root, |file| {
+                    crate::ort_pin::sha256_file(file).is_ok_and(|hash| hash == pin.sha256)
+                })),
+                || panic!("a route with an accepted module runtime must not install"),
+            ),
+            LateOnnxRuntime::Published(published.clone())
+        );
+    }
+    assert_eq!(
+        RuntimeStorage {
+            route: one.path(),
+            module: None
+        }
+        .install_root(),
+        one.path()
+    );
+}
+
 #[test]
 fn two_installer_processes_share_the_result() {
     let pin = fixture_pin();
