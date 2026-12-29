@@ -1,7 +1,9 @@
 #[cfg(target_os = "linux")]
 use super::super::SandboxProfile;
 use super::super::{ChildEnvironment, SandboxMode, SpawnPlan};
-use aft_db::login_files::{program_login_paths, program_service_paths};
+use crate::bash_background::closed_login::{ProgramFloor, ProgramTargetKind};
+use aft_db::asked_programs::PROGRAMS;
+use aft_db::login_files::{program_login_place_paths, program_service_groups};
 use aft_db::sandbox_profile::resolve_env_deny_paths;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -15,12 +17,12 @@ pub(crate) fn apply(
     cwd: &Path,
     user_env: &BTreeMap<String, String>,
     start_env: &ChildEnvironment,
-) -> Result<(), String> {
+) -> Result<Option<ProgramFloor>, String> {
     let SpawnPlan::Launcher { profile, .. } = plan else {
-        return Ok(());
+        return Ok(None);
     };
     if profile.mode == SandboxMode::Off {
-        return Ok(());
+        return Ok(None);
     }
     let account = super::credential_account_home().map_err(|error| {
         format!("cannot resolve account home for the credential floor: {error}")
@@ -41,9 +43,27 @@ pub(crate) fn apply(
     let roots = [cwd.to_path_buf()];
     // A caller can point a program at a project file without turning that file
     // into the person's saved login. Protect the operator's locations instead.
-    let mut logins = program_login_paths(&homes, &roots, inherited);
-    logins.extend(program_login_paths(&homes, &roots, user));
-    let services = program_service_paths(&homes, &roots, |key| {
+    let mut floor = ProgramFloor::default();
+    let mut logins = BTreeSet::new();
+    let mut sockets = BTreeSet::new();
+    #[cfg(target_os = "linux")]
+    let mut socket_dirs = BTreeSet::new();
+    let mut resolved = BTreeMap::new();
+    for row in PROGRAMS {
+        let paths = row.own_logins.iter().flat_map(|place| {
+            let mut paths = program_login_place_paths(place, &homes, &roots, &inherited);
+            paths.extend(program_login_place_paths(place, &homes, &roots, &user));
+            paths
+        });
+        logins.extend(resolve(
+            &mut resolved,
+            &mut floor,
+            row.primary.name,
+            ProgramTargetKind::Login,
+            paths,
+        )?);
+    }
+    let services = program_service_groups(&homes, &roots, |key| {
         if matches!(key, "DOCKER_HOST" | "CONTAINER_HOST") {
             return start(key).into_iter().collect();
         }
@@ -54,15 +74,36 @@ pub(crate) fn apply(
             .flatten()
             .collect()
     });
-    logins.extend(services.keys);
-    let mut denies = resolve(logins, "program login or VM key")?;
+    for (program, paths) in services {
+        logins.extend(resolve(
+            &mut resolved,
+            &mut floor,
+            program,
+            ProgramTargetKind::Login,
+            paths.keys,
+        )?);
+        sockets.extend(resolve(
+            &mut resolved,
+            &mut floor,
+            program,
+            ProgramTargetKind::Socket,
+            paths.sockets,
+        )?);
+        #[cfg(target_os = "linux")]
+        socket_dirs.extend(resolve(
+            &mut resolved,
+            &mut floor,
+            program,
+            ProgramTargetKind::SocketDirectory,
+            paths.socket_dirs,
+        )?);
+    }
+    let mut denies = logins;
     denies.retain(|path| !profile.read_deny.iter().any(|deny| path.starts_with(deny)));
 
     #[cfg(target_os = "macos")]
     {
-        profile
-            .socket_deny
-            .extend(resolve(services.sockets, "service socket")?);
+        profile.socket_deny.extend(sockets);
         profile.write_deny.extend(denies.iter().cloned());
     }
     #[cfg(target_os = "linux")]
@@ -79,10 +120,10 @@ pub(crate) fn apply(
             mounts
                 .credential_masks
                 .extend(denies.iter().filter(|path| exists(path)).cloned());
-            let sockets = services.sockets.into_iter().chain(services.socket_dirs);
             mounts.read_masks.extend(
-                resolve(sockets, "service socket")?
+                sockets
                     .into_iter()
+                    .chain(socket_dirs)
                     .filter(|path| exists(path)),
             );
             if strict {
@@ -101,16 +142,31 @@ pub(crate) fn apply(
         paths.sort_unstable();
         paths.dedup();
     }
-    Ok(())
+    Ok(Some(floor))
 }
 
 fn resolve(
+    cache: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+    floor: &mut ProgramFloor,
+    program: &'static str,
+    kind: ProgramTargetKind,
     paths: impl IntoIterator<Item = PathBuf>,
-    kind: &str,
 ) -> Result<BTreeSet<PathBuf>, String> {
     let mut resolved = BTreeSet::new();
     for path in paths {
-        resolved.extend(resolve_env_deny_paths(path, kind).map_err(|error| error.to_string())?);
+        use std::collections::btree_map::Entry;
+        let aliased = match cache.entry(path) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let paths = resolve_env_deny_paths(entry.key().clone(), kind.description())
+                    .map_err(|error| error.to_string())?;
+                entry.insert(paths)
+            }
+        };
+        for path in aliased {
+            floor.add(program, kind, path);
+            resolved.insert(path.clone());
+        }
     }
     Ok(resolved)
 }

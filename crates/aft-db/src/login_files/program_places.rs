@@ -1,4 +1,4 @@
-use crate::asked_programs::{Location, LocationBase, PROGRAMS};
+use crate::asked_programs::{Location, LocationBase, LoginPlace, PROGRAMS};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -36,15 +36,27 @@ pub fn program_login_paths(
     PROGRAMS
         .iter()
         .flat_map(|program| program.own_logins)
-        .flat_map(|place| place.locations())
-        .flat_map(|location| paths(location, homes, roots, &getenv))
+        .flat_map(|place| program_login_place_paths(place, homes, roots, &getenv))
+        .collect()
+}
+
+/// Resolve one table entry by the same rules as the full login floor.
+pub fn program_login_place_paths(
+    place: &LoginPlace,
+    homes: &[&Path],
+    roots: &[PathBuf],
+    getenv: &impl Fn(&str) -> Option<OsString>,
+) -> Vec<PathBuf> {
+    place
+        .locations()
+        .flat_map(|location| paths(location, homes, roots, getenv))
         .collect()
 }
 
 #[cfg(unix)]
 mod services;
 #[cfg(unix)]
-pub use services::{program_service_paths, ServicePaths};
+pub use services::program_service_groups;
 
 #[cfg(test)]
 mod tests {

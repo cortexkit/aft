@@ -171,7 +171,7 @@ fn once(_: &Card) -> CardAnswer {
 
 type Question = (Card, tokio::sync::oneshot::Sender<CardAnswer>);
 
-fn queued_decision(
+pub(super) fn queued_decision(
     f: &Fixture,
     env: &HashMap<String, String>,
 ) -> (

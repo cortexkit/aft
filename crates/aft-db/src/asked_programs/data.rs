@@ -18,6 +18,18 @@ const CONFIGURE: &[Subcommand] = &[C("configure")];
 const NODE_LOGIN: &[Subcommand] = &[C("login"), C("adduser")];
 const PROVIDER_LOGINS: &[&str] = &["aws", "gcloud", "az"];
 
+// kubernetes/kubectl pkg/cmd/util/helpers.go wraps the transport error from
+// kubernetes/client-go plugin/pkg/client/auth/exec/exec.go.
+const KUBECTL_FAILURE: &[&str] = &["Unable to connect to the server: getting credentials:"];
+// vercel/vercel packages/cli/src/util/login/prompt-missing-credentials.ts,
+// also asserted in packages/cli/test/unit/commands/deploy/anonymous.test.ts.
+const VERCEL_FAILURE: &[&str] =
+    &["No existing credentials found. Please run `vercel login` or pass \"--token\""];
+// moby/moby client/errors.go, connectionFailed with an empty host. The form
+// with an address is recognized by the socket path rather than this message.
+const DOCKER_FAILURE: &[&str] =
+    &["Cannot connect to the Docker daemon. Is the docker daemon running on this host?"];
+
 const fn path(name: &'static str) -> PointingName {
     PointingName {
         name,
@@ -97,7 +109,7 @@ pub static PROGRAMS: &[Program] = &[
     row!(Clouds, "civo" { sign_in: &[Seq(&["apikey", "add"])] }, own_logins: l::CIVO, env: env!(carrying: &[N("CIVO_TOKEN"), N("CIVO_API_KEY")], choosing: &["CIVO_REGION"])),
     row!(Clouds, "ibmcloud" { sign_in: LOGIN }, own_logins: l::IBM, env: env!(carrying: &[N("IBMCLOUD_API_KEY"), N("IBMCLOUD_CR_TOKEN")], pointing: &[path("IBMCLOUD_HOME")], choosing: &["IBMCLOUD_CR_PROFILE"])),
     row!(Clouds, "vultr-cli" { sign_in: &[Seq(&["config", "save"])] }, own_logins: l::VULTR, env: env!(carrying: &[N("VULTR_API_KEY")], pointing: &[path("VULTR_CONFIG")])),
-    row!(Infrastructure, "kubectl" { global_options: o::KUBECTL }, own_logins: l::KUBE, env: e::KUBE, failure_hints: &["Unable to connect to the server: getting credentials"]),
+    row!(Infrastructure, "kubectl" { global_options: o::KUBECTL }, own_logins: l::KUBE, env: e::KUBE, failure_hints: KUBECTL_FAILURE),
     row!(Infrastructure, "helm" { sign_in: &[Seq(&["registry", "login"])] }, own_logins: l::HELM, uses_logins: &["kubectl", "docker"], env: env!(pointing: &[path("HELM_REGISTRY_CONFIG")], choosing: &["HELM_KUBECONTEXT", "HELM_NAMESPACE"], inherits: &[e::KUBE]), broad: &[WholeLogin, RunsProjectCode]),
     row!(Infrastructure, "k9s", uses_logins: &["kubectl"], env: e::KUBE, broad: &[WholeLogin, RunsProjectCode]),
     row!(Infrastructure, "argocd" { sign_in: LOGIN }, own_logins: l::ARGOCD, uses_logins: &["kubectl"], env: env!(carrying: &[N("ARGOCD_AUTH_TOKEN"), N("ARGOCD_OPTS")], pointing: &[path("ARGOCD_CONFIG_DIR")], choosing: &["ARGOCD_SERVER", "ARGOCD_CONTEXT"], inherits: &[e::KUBE])),
@@ -110,7 +122,7 @@ pub static PROGRAMS: &[Program] = &[
     row!(Infrastructure, "databricks" { sign_in: &[C("configure"), Seq(&["auth", "login"])] }, own_logins: l::DATABRICKS, uses_logins: &["az"], outside_store: OutsideStore::Possible, env: env!(carrying: &[N("DATABRICKS_TOKEN"), N("DATABRICKS_CLIENT_SECRET"), N("DATABRICKS_PASSWORD"), N("DATABRICKS_AUTH_STORAGE"), N("DATABRICKS_HOST")], pointing: &[path("DATABRICKS_CONFIG_FILE")], choosing: &["DATABRICKS_CONFIG_PROFILE", "DATABRICKS_ACCOUNT_ID"], inherits: &[e::AZURE])),
     row!(Infrastructure, "snow" { sign_in: &[Seq(&["connection", "add"])] }, own_logins: l::SNOW, outside_store: OutsideStore::Possible, env: env!(carrying: &[N("SNOWFLAKE_PASSWORD"), N("SNOWFLAKE_TOKEN"), N("SNOWFLAKE_PRIVATE_KEY_RAW"), N("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"), P("SNOWFLAKE_CONNECTIONS_")], pointing: &[path("SNOWFLAKE_HOME"), path("SNOWFLAKE_PRIVATE_KEY_FILE")], choosing: &["SNOWFLAKE_DEFAULT_CONNECTION_NAME", "SNOWFLAKE_ACCOUNT", "SNOWFLAKE_USER", "SNOWFLAKE_ROLE", "SNOWFLAKE_DATABASE", "SNOWFLAKE_SCHEMA", "SNOWFLAKE_WAREHOUSE"])),
     row!(Infrastructure, "snowsql", own_logins: l::SNOWSQL, outside_store: OutsideStore::Possible, env: env!(carrying: &[N("SNOWSQL_PWD"), N("SNOWSQL_PRIVATE_KEY_PASSPHRASE")], choosing: &["SNOWSQL_ACCOUNT", "SNOWSQL_USER", "SNOWSQL_ROLE", "SNOWSQL_DATABASE", "SNOWSQL_SCHEMA", "SNOWSQL_WAREHOUSE"])),
-    row!(Hosting, "vercel" { sign_in: LOGIN }, own_logins: l::VERCEL, outside_store: OutsideStore::Possible, env: env!(carrying: &[N("VERCEL_TOKEN"), N("VERCEL_API_URL"), N("VERCEL_TOKEN_STORAGE")], choosing: &["VERCEL_ORG_ID", "VERCEL_PROJECT_ID", "VERCEL_SCOPE"]), broad: &[RunsProjectCode], failure_hints: &["No existing credentials found. Please run "]),
+    row!(Hosting, "vercel" { sign_in: LOGIN }, own_logins: l::VERCEL, outside_store: OutsideStore::Possible, env: env!(carrying: &[N("VERCEL_TOKEN"), N("VERCEL_API_URL"), N("VERCEL_TOKEN_STORAGE")], choosing: &["VERCEL_ORG_ID", "VERCEL_PROJECT_ID", "VERCEL_SCOPE"]), broad: &[RunsProjectCode], failure_hints: VERCEL_FAILURE),
     row!(Hosting, "wrangler" { sign_in: LOGIN }, own_logins: l::WRANGLER, env: env!(carrying: &[N("CLOUDFLARE_API_TOKEN"), N("CLOUDFLARE_API_KEY"), N("CLOUDFLARE_EMAIL"), N("CF_API_TOKEN"), N("CF_API_KEY"), N("CF_EMAIL")], choosing: &["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_ENV", "WRANGLER_ENV"]), broad: &[RunsProjectCode]),
     row!(Hosting, "netlify" { sign_in: LOGIN }, own_logins: l::NETLIFY, env: env!(carrying: &[N("NETLIFY_AUTH_TOKEN"), N("NETLIFY_API_HOST"), N("NETLIFY_API_SCHEME")], choosing: &["NETLIFY_SITE_ID", "NETLIFY_ACCOUNT_ID"]), broad: &[RunsProjectCode]),
     row!(Hosting, "fly" { sign_in: &[Seq(&["auth", "login"]), Seq(&["auth", "signup"])] }, own_logins: l::FLY, env: env!(carrying: &[N("FLY_API_TOKEN"), N("FLY_ACCESS_TOKEN"), N("FLY_API_HOSTNAME")], pointing: &[path("FLY_CONFIG_DIR")], choosing: &["FLY_APP", "FLY_REGION"]), broad: &[RunsProjectCode]),
@@ -156,7 +168,7 @@ pub static PROGRAMS: &[Program] = &[
     row!(Publishing, "vsce", outside_store: OutsideStore::Possible, env: env!(carrying: &[N("VSCE_PAT"), N("VSCE_USE_AZURE_IDENTITY")], inherits: &[e::AZURE]), broad: &[RunsProjectCode]),
     row!(Publishing, "ovsx", env: env!(carrying: &[N("OVSX_PAT"), N("OVSX_REGISTRY_URL")]), broad: &[RunsProjectCode]),
     row!(Publishing, "jf" { sign_in: &[C("config"), C("c")] }, own_logins: l::JF, env: env!(carrying: &[N("JFROG_CLI_ACCESS_TOKEN"), N("JFROG_CLI_PASSWORD"), N("JFROG_CLI_USER"), N("JFROG_CLI_OFFER_CONFIG")], pointing: &[path("JFROG_CLI_HOME_DIR")], choosing: &["JFROG_CLI_BUILD_NAME", "JFROG_CLI_BUILD_NUMBER", "JFROG_CLI_SERVER_ID" ]), broad: &[RunsProjectCode]),
-    row!(ContainersAndVms, "docker" { sign_in: LOGIN }, own_logins: l::DOCKER, env: e::DOCKER, outside_store: OutsideStore::Possible, service_places: s::DOCKER, broad: &[AnyFolder, RunsProjectCode], failure_hints: &["Cannot connect to the Docker daemon", "permission denied while trying to connect to the Docker daemon socket"]),
+    row!(ContainersAndVms, "docker" { sign_in: LOGIN }, own_logins: l::DOCKER, env: e::DOCKER, outside_store: OutsideStore::Possible, service_places: s::DOCKER, broad: &[AnyFolder, RunsProjectCode], failure_hints: DOCKER_FAILURE),
     row!(ContainersAndVms, "docker-compose", uses_logins: &["docker"], env: env!(carrying: &[N("COMPOSE_FILE"), N("COMPOSE_ENV_FILES"), N("COMPOSE_PROFILES")], choosing: &["COMPOSE_PROJECT_NAME"], inherits: &[e::DOCKER]), service_places: s::DOCKER, broad: &[AnyFolder, RunsProjectCode]),
     row!(ContainersAndVms, "podman" { sign_in: LOGIN }, own_logins: l::PODMAN, uses_logins: &["docker"], env: e::PODMAN, service_places: s::PODMAN, broad: &[AnyFolder, RunsProjectCode]),
     row!(ContainersAndVms, "nerdctl" { sign_in: LOGIN }, uses_logins: &["docker"], env: env!(pointing: &[path("CONTAINERD_ADDRESS"), path("NERDCTL_TOML")], choosing: &["CONTAINERD_NAMESPACE"], inherits: &[e::DOCKER]), service_places: s::CONTAINERD, broad: &[AnyFolder, RunsProjectCode]),

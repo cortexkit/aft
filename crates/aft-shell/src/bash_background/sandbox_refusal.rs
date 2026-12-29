@@ -202,7 +202,10 @@ impl Found {
         Self {
             app_launch: failed && app_launch && app_launch_block::shown(&lines),
             login: (failed && login)
-                .then(|| closed_login::find(metadata, &lines, enforced))
+                .then(|| {
+                    closed_login::find_program_floor(metadata, &lines, enforced)
+                        .or_else(|| closed_login::find(metadata, &lines, enforced))
+                })
                 .flatten()
                 .or_else(|| closed_login::find_place(metadata, &lines, enforced, failed)),
             saved_key_write: failed && saved_key_write && saved_key_write::shown(&lines),

@@ -269,8 +269,18 @@ async fn adjudicate(
         return protocol(&mut connection).await;
     };
     let queue = target.queue.clone();
+    let program = start.request.program().to_owned();
     let classify = inputs.clone();
     let candidate = match tokio::task::spawn_blocking(move || classify.classify(start)).await {
+        Ok(ClassificationResult::Reply(Reply::RunInside)) => {
+            if let Ok(mut state) = task.lock_state() {
+                crate::bash_background::closed_login::note_program_ran_inside(
+                    &mut state.metadata,
+                    &program,
+                );
+            }
+            return send_reply(&mut connection, &Reply::RunInside).await;
+        }
         Ok(ClassificationResult::Reply(reply)) => return send_reply(&mut connection, &reply).await,
         Ok(ClassificationResult::Question(candidate)) => candidate,
         Err(_) => return protocol(&mut connection).await,
