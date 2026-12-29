@@ -336,3 +336,64 @@ fn a_hashline_change_of_case_keeps_the_new_name_until_undo() {
         "case\n"
     );
 }
+
+/// Turning local history off keeps the earlier copies, so a person must still
+/// be able to remove them then.
+#[test]
+fn purge_removes_earlier_copies_while_history_is_off() {
+    let (root, ctx) = fixture();
+    let root = root.path().canonicalize().unwrap();
+    let storage = ctx.storage_dir();
+    let db = Arc::new(DbMutex::new(
+        aft::db::open(&storage.join("aft.db")).unwrap(),
+    ));
+    {
+        let store = ctx.backup().lock();
+        store.set_db_pool(db.clone());
+        store.set_db_harness(aft_base::harness::Harness::Pi);
+        store.set_db_project_key("off-purge-fixture".into());
+    }
+    let user = root.join("user.jsonc");
+    fs::write(&user, "{}").unwrap();
+    aft::config_live::reload_file_history(&ctx, Some(user.clone()));
+    let run = |command, params| {
+        let response = dispatch(request(command, params), &ctx);
+        assert!(response.success, "{command}: {response:?}");
+        response.data
+    };
+    for (name, text) in [("secret.txt", "old secret\n"), ("kept.txt", "old kept\n")] {
+        fs::write(root.join(name), text).unwrap();
+    }
+    run(
+        "checkpoint",
+        json!({"files":["secret.txt", "kept.txt"],"name":"both"}),
+    );
+    for name in ["secret.txt", "kept.txt"] {
+        run("write", json!({"file":name,"content":"new\n"}));
+    }
+    let copies_of = |text: &str| {
+        disk_history(&storage)
+            .into_values()
+            .flatten()
+            .filter(|bytes| bytes == text.as_bytes())
+            .count()
+    };
+    assert_eq!((copies_of("old secret\n"), db_history(&db).len()), (2, 2));
+
+    fs::write(&user, r#"{"backup":{"enabled":false}}"#).unwrap();
+    aft::config_live::reload_file_history(&ctx, Some(user));
+    let refused = dispatch(request("list_checkpoints", json!({})), &ctx);
+    assert_eq!(refused.data["code"], "backups_disabled", "{refused:?}");
+
+    run("safety_purge_paths", json!({"file":"secret.txt"}));
+    let purged = run("safety_purge", json!({"file":"secret.txt"}));
+    assert_eq!(purged["complete"], true, "{purged}");
+    assert_eq!(
+        purged["undo_paths_removed"].as_array().unwrap().len(),
+        1,
+        "{purged}"
+    );
+    assert_eq!(purged["checkpoints_pruned"][0]["name"], "both", "{purged}");
+    assert_eq!((copies_of("old secret\n"), db_history(&db).len()), (0, 1));
+    assert_eq!(copies_of("old kept\n"), 2);
+}
