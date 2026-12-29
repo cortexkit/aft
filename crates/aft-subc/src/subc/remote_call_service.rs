@@ -324,6 +324,7 @@ impl Service {
                 custodian,
                 true,
                 binding.held_update,
+                None,
             );
             return;
         }
