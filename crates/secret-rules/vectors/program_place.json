@@ -831,6 +831,20 @@
         "why": "The multicall binary can dispatch to any of its utilities, including those that forward stdin."
       },
       {
+        "name": "sshpass",
+        "facts": {
+          "platform": "linux",
+          "chosen": "/usr/bin/sshpass",
+          "resolved": "/usr/bin/sshpass",
+          "regular_file": true,
+          "executable": true,
+          "raises_rights": false,
+          "head": "7f454c46"
+        },
+        "expect": "runs_programs",
+        "why": "It exists to hand the password that it reads to another program."
+      },
+      {
         "name": "pipe viewer",
         "facts": {
           "platform": "linux",

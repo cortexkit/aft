@@ -516,6 +516,7 @@ const RUNS_PROGRAMS: &[&str] = &[
     "ssh",
     "ssh-agent",
     "ssh-argv0",
+    "sshpass",
     "stdbuf",
     "strace",
     "subl",
