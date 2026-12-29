@@ -766,7 +766,11 @@ fn person_with_a_repository(mut fixture: Fixture) -> Fixture {
     std::fs::create_dir_all(&fixture.project).unwrap();
     std::fs::write(
         home.join(".gitconfig"),
-        "[include]\n\tpath = work.gitconfig\n\tpath = empty.gitconfig\n[init]\n\tdefaultBranch = main\n",
+        // An administrator's folders belong to the group of administrators,
+        // which a sandboxed command isn't in. GitHub's own Git trusts every
+        // folder in its system settings; the pinned Git Bash has only these.
+        "[include]\n\tpath = work.gitconfig\n\tpath = empty.gitconfig\n[init]\n\tdefaultBranch = main\n\
+         [safe]\n\tdirectory = *\n",
     )
     .unwrap();
     std::fs::write(home.join("empty.gitconfig"), "").unwrap();
