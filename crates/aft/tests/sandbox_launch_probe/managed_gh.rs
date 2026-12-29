@@ -4,6 +4,8 @@ use super::*;
 fn native_program_door_managed_gh_routes_before_asking() {
     skip_if_landlock_absent!();
     let fixture = Fixture::new();
+    // Keep a door for another program when gh is switched to run inside.
+    fixture.executable("added-cli", "exit 0");
     let _state = aft_base::test_env::gh_shim_state_guard();
     let state = PathBuf::from(std::env::var_os("AFT_GH_SHIM_STATE_DIR").unwrap());
     let owners = state.join("gh-live-owners.json");

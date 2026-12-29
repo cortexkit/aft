@@ -283,6 +283,17 @@ fn install_macos_gh(
             }
             let mut script = format!("#!/bin/sh\nexport {GH_MANIFEST_ENV}=").into_bytes();
             shim_script::quote(&mut script, manifest.as_os_str());
+            // Tell the managed shim where this script lives so it does not
+            // mistake the script for the person's gh and invoke itself again.
+            script
+                .extend(format!("\nexport {}=", crate::gh_shim_paths::GH_SHIMS_DIR_ENV).as_bytes());
+            shim_script::quote(
+                &mut script,
+                retained
+                    .parent()
+                    .expect("retained gh has a parent")
+                    .as_os_str(),
+            );
             script.push(b'\n');
             script.extend(shim_script::exec(&executable, &[OsStr::new("gh-shim")]));
             write_script(retained, &script)?;

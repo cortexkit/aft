@@ -70,7 +70,13 @@ pub(super) fn run<'a>(
         !from_shell
             || !matches!(
                 name.to_str(),
-                Some("_" | "SHLVL" | "PWD" | "OLDPWD" | super::shims::GH_MANIFEST_ENV)
+                Some(
+                    "_" | "SHLVL"
+                        | "PWD"
+                        | "OLDPWD"
+                        | super::shims::GH_MANIFEST_ENV
+                        | crate::gh_shim_paths::GH_SHIMS_DIR_ENV
+                )
             )
     };
     let current: Environment = std::env::vars_os()
