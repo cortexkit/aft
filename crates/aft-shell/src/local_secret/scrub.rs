@@ -14,6 +14,8 @@ pub struct Sessions {
     pipes: Mutex<HashMap<String, Arc<PipeReaders>>>,
     #[cfg(unix)]
     detached_drain: Mutex<HashMap<String, Instant>>,
+    #[cfg(unix)]
+    reply_masked_sessions: std::sync::atomic::AtomicUsize,
     withheld: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -56,6 +58,8 @@ struct Session {
     sinks: Vec<Weak<Mutex<SinkState>>>,
     #[cfg(unix)]
     detached: detached::SessionReaders,
+    #[cfg(unix)]
+    reply_masks: Option<crate::log_redact::LocalOutputMasks>,
 }
 
 struct SinkState {
@@ -87,6 +91,8 @@ impl Sessions {
                     sinks: vec![],
                     #[cfg(unix)]
                     detached: detached::SessionReaders::default(),
+                    #[cfg(unix)]
+                    reply_masks: None,
                 }))
             })
             .clone()
@@ -190,7 +196,43 @@ impl Sessions {
         }
         owner.masks = masks;
         owner.scope = Some(scope.clone());
+        #[cfg(unix)]
+        {
+            // Replies mask exact values, including their literal encodings.
+            // The streaming matcher on disk additionally
+            // recognizes spellings such as base64 with interleaved whitespace.
+            let first = owner.reply_masks.is_none();
+            owner
+                .reply_masks
+                .get_or_insert_with(Default::default)
+                .install(matcher.patterns());
+            if first {
+                self.reply_masked_sessions.fetch_add(1, Ordering::Release);
+            }
+        }
         Ok(label)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn reply_masks(&self, session_id: &str) -> crate::log_redact::LocalOutputMasks {
+        if self.reply_masked_sessions.load(Ordering::Acquire) == 0 {
+            return Default::default();
+        }
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        session
+            .and_then(|session| {
+                session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reply_masks
+                    .clone()
+            })
+            .unwrap_or_default()
     }
 
     /// Session teardown wipes all masks, including copies in live readers.
@@ -205,6 +247,10 @@ impl Sessions {
             owner.masks = Scrubber::new(vec![]).unwrap();
             #[cfg(unix)]
             owner.detached.clear();
+            #[cfg(unix)]
+            if owner.reply_masks.take().is_some() {
+                self.reply_masked_sessions.fetch_sub(1, Ordering::Release);
+            }
             for state in owner.sinks.iter().filter_map(Weak::upgrade) {
                 let mut state = state.lock().unwrap();
                 state.retired_tail = state.scrubber.finish();

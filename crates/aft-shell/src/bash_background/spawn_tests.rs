@@ -1061,6 +1061,39 @@ fn local_secret_scrub_spawn_paths_cover_prior_background_and_later_file_output()
         )
         .unwrap();
     assert!(!reply.output_preview.contains("file-password-9387"));
+    assert!(reply
+        .output_preview
+        .contains(crate::log_redact::SECRET_PLACEHOLDER));
+    let page = registry.masked_status_page(&earlier, TaskArtifact::Stdout, 5, &password[5..]);
+    assert!(!page.contains("password-9387"));
+    let watch = registry
+        .masked_watch_match(
+            &earlier,
+            "spawn-contract",
+            password,
+            5..password.len(),
+            (true, true),
+            0,
+        )
+        .unwrap();
+    assert!(watch.contains(crate::log_redact::SECRET_PLACEHOLDER));
+    assert!(!watch.contains("password-9387"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let notice = loop {
+        if let Some(notice) = registry
+            .drain_completions_for_session(Some("spawn-contract"))
+            .into_iter()
+            .find(|notice| notice.task_id == earlier)
+        {
+            break notice;
+        }
+        assert!(Instant::now() < deadline, "earlier command's end notice");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(notice
+        .output_preview
+        .contains(crate::log_redact::SECRET_PLACEHOLDER));
+    assert!(!notice.output_preview.contains("file-password-9387"));
     for background in [false, true] {
         let id = spawn(
             &registry,

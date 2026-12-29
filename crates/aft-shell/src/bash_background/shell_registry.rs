@@ -550,6 +550,13 @@ impl ShellReader {
                 };
                 let values = task.completion_secrets.lock().ok()?;
                 let empty = crate::log_redact::SecretValues::default();
+                let values = live.with_chat_output_masks(
+                    &task.session_id,
+                    values
+                        .as_ref()
+                        .or_else(|| restart_safe.then_some(&empty))?
+                        .clone(),
+                );
                 BgTaskRegistry::shell_mask_window_with_values(
                     &bytes,
                     range,
@@ -557,7 +564,7 @@ impl ShellReader {
                     end == length,
                     no_format_context,
                     (quotes && start > 0, private_key && start > 0),
-                    values.as_ref().or_else(|| restart_safe.then_some(&empty))?,
+                    &values,
                     digest.as_deref(),
                 )
             } else {
@@ -1000,10 +1007,12 @@ impl BgTaskRegistry {
     pub(crate) fn shell_longest_secret(&self, task_id: &str) -> usize {
         self.task(task_id)
             .and_then(|task| {
-                task.completion_secrets.lock().ok().and_then(|secrets| {
-                    secrets
-                        .as_ref()
-                        .map(crate::log_redact::SecretValues::longest_value_len)
+                task.completion_secrets.lock().ok().map(|secrets| {
+                    self.with_chat_output_masks(
+                        &task.session_id,
+                        secrets.clone().unwrap_or_default(),
+                    )
+                    .longest_value_len()
                 })
             })
             .unwrap_or(0)
