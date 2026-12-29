@@ -1,0 +1,12 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-tools/src/commands/semantic_search/meaning_off_tests.rs"
+  ],
+  "note": "Sandbox, doctor, step order and plugin repairs. The only search file is a test that waits for a late model. Ranked rows must stay byte-identical to the committed reference."
+}
