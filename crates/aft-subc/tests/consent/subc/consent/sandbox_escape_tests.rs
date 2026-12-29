@@ -2423,6 +2423,10 @@ async fn sandbox_escape_allow_works_with_the_level_that_nobody_wrote_down() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let identity = head_with_host(&f);
+    // Only a session under the service gets the default level.
+    f.ctx
+        .app()
+        .set_subc_connection_file(f.ctx.storage_dir().join("connection.json"));
     let sandbox = f.ctx.config_unpinned().sandbox.clone();
     assert!(!sandbox.profile_explicit.head && sandbox.profile.head == SandboxMode::Off);
     publish_escape_setting(&f, SandboxEscape::Allow);
