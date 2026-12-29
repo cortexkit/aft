@@ -1069,6 +1069,34 @@ fn native_sandbox_non_worker_strict_project_git_config_remains_writable() {
     assert!(fixture.aft.shutdown().success());
 }
 
+/// `ps` leaves the sandbox alone: the shell around it stays inside, and so do
+/// the other setuid programs.
+#[cfg(target_os = "macos")]
+#[test]
+fn native_sandbox_lets_only_ps_run_outside_on_macos() {
+    let mut fixture = CortexkitFloorFixture::new();
+    let outside = fixture.project.parent().unwrap().join("outside.txt");
+    let listed = foreground(
+        &mut fixture.aft,
+        "native-ps",
+        &format!(
+            "ps -o pid= -p $$ && ! top -l 1 -n 1 && ! touch {} && echo inside",
+            quote(&outside)
+        ),
+    );
+    assert_eq!(listed["status"], "completed", "{listed:?}");
+    let output = listed["output"].as_str().unwrap_or_default();
+    assert!(
+        output
+            .lines()
+            .any(|line| line.trim().parse::<u32>().is_ok()),
+        "{listed:?}"
+    );
+    assert!(output.lines().any(|line| line == "inside"), "{listed:?}");
+    assert!(!outside.exists());
+    assert!(fixture.aft.shutdown().success());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn native_sandbox_denies_credentials_allows_git_metadata_and_denies_hooks_on_macos() {
