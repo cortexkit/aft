@@ -44,6 +44,9 @@ const WAIT_MARKERS: &[&str] = &[
     "semaphore_wait_trap",
     "semaphore_timedwait_trap",
     "__psynch_cvwait",
+    // `sample` sometimes ends the stack of a sleeping thread one frame above
+    // the system call.
+    "_pthread_cond_wait",
     "kevent",
     "__semwait_signal",
     "mach_msg2_trap",
@@ -4530,6 +4533,16 @@ mod tests {
         let report = thread_report(&thread);
         assert_eq!(report.running_samples, 0);
         assert_eq!(report.waiting_samples, 12);
+    }
+
+    #[test]
+    fn a_wait_without_its_system_call_frame_is_not_running() {
+        assert!(is_wait_frame(
+            "_pthread_cond_wait (in libsystem_pthread.dylib) + 992"
+        ));
+        assert!(!is_wait_frame(
+            "_pthread_cond_signal (in libsystem_pthread.dylib) + 12"
+        ));
     }
 
     #[test]
