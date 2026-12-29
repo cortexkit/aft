@@ -239,7 +239,7 @@ async fn run(storage: &Path, pin: Pin) {
 }
 
 fn log_failure(error: &io::Error, attempt: u32) {
-    tracing::warn!(attempt, error = %error, "ONNX Runtime install failed");
+    tracing::warn!(attempt = attempt, error = %error, "ONNX Runtime install failed");
 }
 
 fn check_cancel(cancelled: impl FnOnce() -> bool) -> io::Result<()> {
