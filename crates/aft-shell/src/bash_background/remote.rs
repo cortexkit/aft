@@ -2363,8 +2363,13 @@ impl BgTaskRegistry {
         drop(admission);
         timings.enter("remote_environment");
         env.remove(super::LINUX_SCOPE_ENV);
-        let shell_environment =
-            environment::for_build_server(&plan, &launch, &env, child_storage_root);
+        let shell_environment = environment::for_build_server(
+            &plan,
+            &launch.configured_env_names,
+            launch.explicit_runon,
+            &env,
+            child_storage_root,
+        );
         let mut stripped = Vec::new();
         let environment = shell_environment
             .into_iter()
