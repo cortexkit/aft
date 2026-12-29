@@ -1,0 +1,13 @@
+{
+  "sandbox": {
+    "programs": {
+      "acme-tool_2.0+build": "ask",
+      "docker": "inside",
+      "xcrun": "ask",
+      "sudo": "inside",
+      "su": "inside",
+      "doas": "inside",
+      "pkexec": "inside"
+    }
+  }
+}

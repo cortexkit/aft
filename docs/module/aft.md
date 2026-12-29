@@ -490,6 +490,15 @@ A CortexKit safety level sets these AFT settings:
 - **Set in:** your user settings only
 - **Applies:** at once
 
+### `/sandbox/programs`
+
+**Programs that ask before they start.** These programs use your logins or work outside the sandbox. When a Fonso's command starts one, you're asked. Add your own programs, or let one run inside the sandbox without a question.
+
+- **Values:** `ask` (Ask me), `inside` (Run inside the sandbox)
+- **Default:** empty
+- **Set in:** your user settings only
+- **Applies:** at once
+
 ### `/sandbox/worker_escape_route`
 
 **Worker requests to run outside the sandbox.** Who first sees a worker's request to run one command outside its sandbox. "Ask the worker's Fonso" sends it to the Fonso that started the worker when that Fonso's sandbox is looser than the worker's. The Fonso can run the command itself, decline, or pass the request to you, but it can never approve it. Otherwise the request comes to you. A project can choose "Ask you" but not "Ask the worker's Fonso".

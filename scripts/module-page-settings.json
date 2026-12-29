@@ -122,6 +122,9 @@
   "/sandbox/escape": {
     "note": "Even with `ask`, a Fonso's command also runs without a card when you allowed all of its programs for the project."
   },
+  "/sandbox/programs": {
+    "values": "`ask` (Ask me), `inside` (Run inside the sandbox)"
+  },
   "/bash/changed_files": {
     "note": "Changes that another program made at the same time can appear in the report, too.",
     "set_in": "user or project settings; a project can only turn it off"
