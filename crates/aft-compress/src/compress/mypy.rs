@@ -82,10 +82,13 @@ fn compress_mypy(output: &str) -> CompressionResult {
     let mut fileless = Vec::new();
     let mut summary = None;
     let mut previous_error_file: Option<String> = None;
+    let mut unrecognized = false;
+    let mut saw_success = false;
 
     for line in output.lines() {
         let trimmed = line.trim_end();
         if is_summary_line(trimmed) {
+            saw_success |= trimmed.starts_with("Success: no issues found");
             summary = Some(trimmed.to_string());
             previous_error_file = None;
             continue;
@@ -117,8 +120,13 @@ fn compress_mypy(output: &str) -> CompressionResult {
             fileless.push(trimmed.to_string());
             previous_error_file = None;
         } else {
+            unrecognized |= !trimmed.is_empty();
             previous_error_file = None;
         }
+    }
+
+    if saw_success && unrecognized {
+        return GenericCompressor::compress_output(output).into();
     }
 
     let mut lines = Vec::new();
@@ -230,8 +238,10 @@ mod tests {
     }
 
     #[test]
-    fn mypy_success_summary_does_not_hide_following_output() {
+    fn mypy_success_summary_does_not_hide_other_output() {
         let output = "Success: no issues found in 1 source file\nplugin: analysis skipped\n";
+        assert!(compress_mypy(output).contains("plugin: analysis skipped"));
+        let output = "plugin: analysis skipped\nSuccess: no issues found in 1 source file\n";
         assert!(compress_mypy(output).contains("plugin: analysis skipped"));
     }
 
