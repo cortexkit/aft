@@ -1,4 +1,4 @@
-use super::{add, Settings};
+use super::{add, settings_files};
 use crate::sandbox_profile::SandboxProfile;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,20 +52,23 @@ fn mxc_profile_git_settings_name_every_file_that_git_reads_in_the_home_folder() 
     repository(&home, &root);
     let work = base.join("work.gitconfig");
     fs::write(&work, "[user]\n\temail = work@example.invalid\n").unwrap();
+    // Git opens an included file without settings, and doesn't list it.
+    fs::write(home.join("empty.gitconfig"), "").unwrap();
     fs::write(
         home.join(".gitconfig"),
         format!(
-            "[include]\n\tpath = {}\n[core]\n\texcludesFile = ~/my-ignore\n",
+            "[include]\n\tpath = {}\n\tpath = empty.gitconfig\n[core]\n\texcludesFile = ~/my-ignore\n",
             slashes(&work)
         ),
     )
     .unwrap();
 
-    let read = Settings::read(&|args| Some(git(&home, &root, args)));
+    let files = settings_files(&|args| Some(git(&home, &root, args)));
 
     for expected in [
         home.join(".gitconfig"),
         home.join("my-ignore"),
+        home.join("empty.gitconfig"),
         home.join(".config/git/config"),
         home.join(".config/git/ignore"),
         home.join(".config/git/attributes"),
@@ -73,23 +76,35 @@ fn mxc_profile_git_settings_name_every_file_that_git_reads_in_the_home_folder() 
     ] {
         let expected = slashes(&expected);
         assert!(
-            read.files.iter().any(|path| slashes(path) == expected),
+            files.iter().any(|path| slashes(path) == expected),
             "{expected} is missing in {:?}",
-            read.files
+            files
         );
     }
-    assert!(!read.per_worktree);
     // Git's own password file lies beside its settings.
-    assert!(read
-        .files
+    assert!(files
         .iter()
         .all(|path| !slashes(path).ends_with("credentials") && !path.is_dir()));
 }
 
 #[test]
 fn mxc_profile_git_settings_survive_a_git_that_answers_nothing() {
-    let read = Settings::read(&|_| None);
-    assert!(read.files.is_empty() && !read.per_worktree);
+    assert!(settings_files(&|_| None).is_empty());
+}
+
+#[test]
+fn mxc_profile_git_settings_are_found_before_there_is_a_repository() {
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path().canonicalize().unwrap();
+    let folder = home.join("new project");
+    fs::create_dir(&folder).unwrap();
+    fs::write(home.join(".gitconfig"), "").unwrap();
+    let files = settings_files(&|args| Some(git(&home, &folder, args)));
+    let expected = slashes(&home.join(".gitconfig"));
+    assert!(
+        files.iter().any(|path| slashes(path) == expected),
+        "{files:?}"
+    );
 }
 
 #[test]

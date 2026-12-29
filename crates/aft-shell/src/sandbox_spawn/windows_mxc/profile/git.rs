@@ -53,13 +53,32 @@ pub(super) fn add(
     let own = next_dir()?;
     let common = next_dir()?;
     let worktree = next_dir()?;
-    let settings = Settings::read(&|args| command(root, args).ok());
-    profile
-        .data_policy
-        .read_allow
-        .extend(settings.files.into_iter().filter(|path| path.is_file()));
     let own_config = own.join("config.worktree");
-    if settings.per_worktree {
+    // The last line of a key is the one that counts.
+    let settings = command(
+        root,
+        &[
+            "config",
+            "--path",
+            "--get-regexp",
+            r"^(core\.hookspath|extensions\.worktreeconfig)$",
+        ],
+    )?;
+    if !settings.status.success() && settings.status.code() != Some(1) {
+        return Err("Git could not resolve the checkout's hooks path".into());
+    }
+    let settings = String::from_utf8(settings.stdout).map_err(|error| error.to_string())?;
+    let setting = |name: &str| {
+        settings
+            .lines()
+            .map(|line| line.split_once(' ').unwrap_or((line, "true")))
+            .filter(|(key, _)| *key == name)
+            .last()
+            .map(|(_, value)| value)
+    };
+    if setting("extensions.worktreeconfig")
+        .is_some_and(|value| ["true", "yes", "on", "1"].contains(&&*value.to_ascii_lowercase()))
+    {
         // Git now reads this file. Closing an absent name makes Windows answer
         // "access denied" instead of "not found", which ends every Git command.
         // An empty file means the same to Git and can be made read-only.
@@ -74,13 +93,8 @@ pub(super) fn add(
         common.join("hooks"),
         common.join("info"),
     ];
-    let hooks = command(root, &["config", "--path", "--get", "core.hooksPath"])?;
-    if hooks.status.success() {
-        let configured = String::from_utf8(hooks.stdout).map_err(|error| error.to_string())?;
-        let hooks = PathBuf::from(configured.trim_end_matches(['\r', '\n']));
+    if let Some(hooks) = setting("core.hookspath") {
         immutable.push(worktree.join(hooks));
-    } else if hooks.status.code() != Some(1) {
-        return Err("Git could not resolve the checkout's hooks path".into());
     }
     for path in &immutable {
         if path.exists() {
@@ -159,77 +173,79 @@ pub(super) fn add(
     Ok(())
 }
 
-/// What Git's settings say about files that a command has to be able to read.
-#[derive(Default)]
-struct Settings {
-    /// Settings, ignore and attributes files outside the checkout, such as
-    /// `~/.gitconfig` and what it includes. Nothing in the home folder can be
-    /// read without a grant, and Git ends with an error when a settings file is
-    /// there but closed. Single files, because the folder of `~/.config/git`
-    /// can also hold saved passwords.
-    files: BTreeSet<PathBuf>,
-    /// `extensions.worktreeConfig`: Git also reads `config.worktree`.
-    per_worktree: bool,
+/// Let the sandbox read the settings, ignore and attributes files that Git uses
+/// from outside a checkout, such as `~/.gitconfig` and what it includes. Nothing
+/// in the home folder can be read without a grant, and Git ends with an error
+/// when a settings file is there but closed, also for `git init` or `git clone`.
+/// Single files, because `~/.config/git` can also hold saved passwords.
+pub(super) fn add_settings(profile: &mut SandboxProfile, root: &Path) {
+    let files = settings_files(&|args| command(root, args).ok());
+    profile
+        .data_policy
+        .read_allow
+        .extend(files.into_iter().filter(|path| path.is_file()));
 }
 
-impl Settings {
-    fn read(git: &dyn Fn(&[&str]) -> Option<Output>) -> Self {
-        let text = |args: &[&str]| {
-            git(args)
-                .filter(|output| output.status.success())
-                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-                .unwrap_or_default()
-        };
-        let mut settings = Self::default();
-        let mut add = |path: &str| {
-            let path = PathBuf::from(path);
-            // A relative name lies in the checkout, which has rules of its own.
-            if path.is_absolute() {
-                settings.files.insert(path);
-            }
-        };
-        // The usual places. The listing below leaves out a file without settings.
-        for path in text(&["var", "GIT_CONFIG_GLOBAL"]).lines() {
-            add(path);
-            if let Some(folder) = path.strip_suffix("/git/config") {
-                add(&format!("{folder}/git/ignore"));
-                add(&format!("{folder}/git/attributes"));
-            }
+fn settings_files(git: &dyn Fn(&[&str]) -> Option<Output>) -> BTreeSet<PathBuf> {
+    let text = |args: &[&str]| {
+        git(args)
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let mut files = BTreeSet::new();
+    let mut home = None;
+    // The usual places, also without a setting in them.
+    for path in text(&["var", "GIT_CONFIG_GLOBAL"]).lines() {
+        files.insert(PathBuf::from(path));
+        if let Some(folder) = path.strip_suffix("/.gitconfig") {
+            home = Some(PathBuf::from(folder));
         }
-        let listing = text(&["config", "--includes", "--show-origin", "--null", "--list"]);
-        let mut fields = listing.split('\0');
-        let mut other_files = Vec::new();
-        while let (Some(origin), Some(setting)) = (fields.next(), fields.next()) {
-            if let Some(path) = origin.strip_prefix("file:") {
-                add(path);
-            }
-            // A setting without a value, which means "true", has no line break.
-            let (key, value) = setting.split_once('\n').unwrap_or((setting, "true"));
-            match key {
-                "extensions.worktreeconfig" => {
-                    settings.per_worktree =
-                        ["true", "yes", "on", "1"].contains(&value.to_ascii_lowercase().as_str());
-                }
-                "core.excludesfile" | "core.attributesfile" => other_files.push(key.to_owned()),
-                _ => {}
-            }
+        if let Some(folder) = path.strip_suffix("/git/config") {
+            files.extend(
+                ["ignore", "attributes"].map(|name| Path::new(folder).join("git").join(name)),
+            );
         }
-        for key in other_files {
-            // Git resolves `~` itself.
-            add(text(&["config", "--path", "--get", &key]).trim_end_matches(['\r', '\n']));
-        }
-        // Every sandboxed program may read here, and only an administrator could
-        // change that.
-        for folder in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-        {
-            settings
-                .files
-                .retain(|path| !contains_resolved(path, Path::new(&folder)));
-        }
-        settings
     }
+    let listing = text(&["config", "--includes", "--show-origin", "--null", "--list"]);
+    let mut fields = listing.split('\0');
+    while let (Some(origin), Some(setting)) = (fields.next(), fields.next()) {
+        let origin = origin.strip_prefix("file:").map(Path::new);
+        files.extend(origin.map(Path::to_path_buf));
+        let Some((key, value)) = setting.split_once('\n') else {
+            continue;
+        };
+        // The listing doesn't name an included file without settings, but Git
+        // opens it, too.
+        let includes =
+            key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path"));
+        if !includes && !["core.excludesfile", "core.attributesfile"].contains(&key) {
+            continue;
+        }
+        let path = match (value.strip_prefix("~/"), &home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => PathBuf::from(value),
+        };
+        files.extend(match origin.and_then(Path::parent) {
+            Some(folder) if includes => Some(folder.join(path)),
+            _ => Some(path),
+        });
+    }
+    let machine_wide = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    // A relative name lies in the checkout, which has rules of its own. Every
+    // sandboxed program may read the programs' folders already, and only an
+    // administrator could change that.
+    files.retain(|path| {
+        path.is_absolute()
+            && !machine_wide
+                .iter()
+                .any(|folder| contains_resolved(path, folder))
+    });
+    files
 }
 
 fn query(root: &Path, args: &[&str]) -> Result<String, String> {
