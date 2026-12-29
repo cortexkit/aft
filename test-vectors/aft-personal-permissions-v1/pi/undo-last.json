@@ -10,6 +10,5 @@
     "edit_mode": "default"
   },
   "root": "/harness-fixture",
-  "questions": [],
-  "refused": "undo_preview: no_undo_history — no undo history for: operation"
+  "questions": []
 }

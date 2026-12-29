@@ -17,6 +17,7 @@ export type Sample = {
   reject?: number;
   hashline?: boolean;
   terminalRules?: "exact" | "broad";
+  unreadableRules?: "broad" | "restricted";
   setup?: "undo" | "checkpoint" | "purge" | "hashline";
 };
 
@@ -47,6 +48,10 @@ const cases: Sample[] = [
   { name: "safety-list", tool: "aft_safety", args: { op: "list" } },
   { name: "safety-checkpoint", tool: "aft_safety", args: { op: "checkpoint", name: "before", files: ["hello.ts", "other.txt"] } },
   { name: "bash-several-parts", tool: "bash", args: { command: "printf hello; printf world" } },
+  ...(["broad", "restricted"] as const).map((unreadableRules) => ({
+    name: `bash-unreadable-${unreadableRules}`, tool: "bash", app: "opencode" as const,
+    args: { command: "sed -n 'e :' hello.ts" }, unreadableRules,
+  })),
   { name: "powershell", tool: "powershell", app: "pi", args: { command: "Write-Output 'hello'" }, reject: 1 },
   ...["bash_status", "bash_watch", "bash_write", "bash_kill"].map((tool) => ({
     name: tool, tool, args: { taskId: "no-task", task_id: "no-task", ...(tool === "bash_write" ? { input: "test" } : {}) },

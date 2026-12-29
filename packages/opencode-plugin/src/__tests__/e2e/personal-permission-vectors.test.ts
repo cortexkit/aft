@@ -7,6 +7,7 @@ import {
   SAMPLE_SESSION,
 } from "../../../../../scripts/personal-permission-vectors";
 import { isTerminalTextRequest } from "../../permissions/terminal-text-request.js";
+import { isUnreadableCommandRequest } from "../../permissions/unreadable.js";
 import { requestPermission, type V2PermissionHostContext } from "../../permissions/v2.js";
 import { buildAftToolDefinitions } from "../../tool-registration.js";
 import { projectV2Tool } from "../../tools/definitions/v2.js";
@@ -32,15 +33,13 @@ test("OpenCode records each personal permission vector with AFT", async () => {
       const terminalPrompts: unknown[] = [];
       type EvaluateEvent = { effect: V2PermissionRule["effect"] } & Record<string, unknown>;
       const hooks: Array<(event: EvaluateEvent) => Effect.Effect<void>> = [];
-      const rules: V2PermissionRule[] = [
-        { action: "*", resource: "*", effect: "allow" },
-        { action: "shell", resource: "printf denied", effect: "deny" },
-      ];
+      const rules: V2PermissionRule[] = [{ action: "*", resource: "*", effect: "allow" }];
+      if (sample.unreadableRules !== "broad") rules.push({ action: "shell", resource: "printf denied", effect: "deny" });
       if (sample.terminalRules === "exact") rules.push({ action: "shell", resource: "bash_write terminal echo hello", effect: "allow" });
-      if (sample.terminalRules) {
+      if (sample.terminalRules || sample.unreadableRules) {
         await Effect.runPromise(registerV2ToolHooks({
           permission: { hook: (_name: string, hook: (event: EvaluateEvent) => Effect.Effect<void>) => Effect.sync(() => hooks.push(hook)) },
-        }, {}, new Set(["bash_write"])));
+        }, {}, new Set([sample.tool])));
       }
       const fake = permissionHost({ agentRules: rules, evaluate: (input, effect) => {
         const event: EvaluateEvent = { ...input, effect };
@@ -55,8 +54,10 @@ test("OpenCode records each personal permission vector with AFT", async () => {
       } as unknown as V2PermissionHostContext;
       const projected = projectV2Tool(sample.tool, definition, { directory: rig.root }, {
         requestPermission: async (request, context, signal) => {
-          result.questions.push(isTerminalTextRequest(request) ? { ...request, terminal_text: true } : request);
-          if (sample.terminalRules) {
+          result.questions.push(isTerminalTextRequest(request) ? { ...request, terminal_text: true }
+            : isUnreadableCommandRequest(request) ? { ...request, exception: true }
+            : request);
+          if (sample.terminalRules || sample.unreadableRules) {
             await requestPermission(host, request, context, signal);
             terminalPrompts.push(...fake.prompts);
           }
@@ -82,6 +83,10 @@ test("OpenCode records each personal permission vector with AFT", async () => {
       if (sample.terminalRules) {
         expect(terminalPrompts, sample.name).toHaveLength(sample.name === "terminal-broad" ? 1 : 0);
         expect(result.questions, sample.name).toHaveLength(sample.name === "terminal-control-only" ? 0 : 1);
+      }
+      if (sample.unreadableRules) {
+        expect(terminalPrompts, sample.name).toHaveLength(1);
+        expect(result.questions, sample.name).toHaveLength(1);
       }
       return result;
     } finally {

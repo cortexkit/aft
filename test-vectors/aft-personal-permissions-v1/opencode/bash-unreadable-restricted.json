@@ -1,0 +1,29 @@
+{
+  "name": "bash-unreadable-restricted",
+  "tool": "bash",
+  "app": "opencode",
+  "args": {
+    "command": "sed -n 'e :' hello.ts"
+  },
+  "unreadableRules": "restricted",
+  "settings": {
+    "outside_project": "ask",
+    "edit_mode": "default"
+  },
+  "root": "/harness-fixture",
+  "questions": [
+    {
+      "permission": "shell",
+      "patterns": [
+        "*"
+      ],
+      "always": [],
+      "metadata": {
+        "input": {
+          "command": "sed -n 'e :' hello.ts"
+        }
+      },
+      "exception": true
+    }
+  ]
+}

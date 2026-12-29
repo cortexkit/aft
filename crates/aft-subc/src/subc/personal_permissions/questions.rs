@@ -36,12 +36,22 @@ pub(super) fn from_arguments(
             };
             let mut metadata = json!({"pattern": pattern});
             if tool != "search" {
-                metadata["path"] = match &params["path"] {
-                    Value::String(_) => params["path"].clone(),
-                    Value::Array(paths) if paths.len() == 1 => paths[0].clone(),
-                    Value::Array(_) => params["path"].clone(),
-                    _ => json!(root),
-                };
+                if params["path"].is_string() {
+                    metadata["path"] = params["path"].clone();
+                } else if params["path"].is_array() {
+                    let paths = strings(params, "path")
+                        .enumerate()
+                        .map(
+                            |(index, path)| match params["path_patterns"][index].as_str() {
+                                Some(pattern) => {
+                                    Path::new(path).join(pattern).to_string_lossy().into_owned()
+                                }
+                                None => path.to_owned(),
+                            },
+                        )
+                        .collect::<Vec<_>>();
+                    metadata["path"] = json!(paths.join(" "));
+                }
             }
             if tool == "grep" {
                 if let Some(include) = args.get("include") {

@@ -70,9 +70,15 @@ impl PatchAdmission {
         let locks = edit::mutation::lock_files(&refs);
         super::edit_approval::versions(&req.id, refs.iter().copied().zip(&versions))?;
         for (path, version) in paths.iter().zip(versions) {
-            version
-                .check(path)
-                .map_err(|error| Response::error(&req.id, error.code(), error.to_string()))?;
+            if let Err(error) = version.check(path) {
+                // No hunk has run yet. A change while acquiring the locks
+                // invalidates the displayed preview just like an earlier one.
+                return Err(if super::edit_approval::active() {
+                    super::edit_approval::stale(&req.id)
+                } else {
+                    Response::error(&req.id, error.code(), error.to_string())
+                });
+            }
         }
         Ok(Self {
             locks: std::cell::RefCell::new(paths.into_iter().zip(locks).collect()),

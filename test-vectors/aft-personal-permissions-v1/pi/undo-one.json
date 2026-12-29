@@ -11,6 +11,5 @@
     "edit_mode": "default"
   },
   "root": "/harness-fixture",
-  "questions": [],
-  "refused": "undo_preview: no_undo_history — no undo history for: /harness-fixture/hello.ts"
+  "questions": []
 }

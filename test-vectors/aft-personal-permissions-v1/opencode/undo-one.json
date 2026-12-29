@@ -11,6 +11,18 @@
     "edit_mode": "default"
   },
   "root": "/harness-fixture",
-  "questions": [],
-  "refused": "no undo history for: /harness-fixture/hello.ts"
+  "questions": [
+    {
+      "permission": "edit",
+      "patterns": [
+        "hello.ts"
+      ],
+      "always": [
+        "*"
+      ],
+      "metadata": {
+        "filepath": "/harness-fixture/hello.ts"
+      }
+    }
+  ]
 }

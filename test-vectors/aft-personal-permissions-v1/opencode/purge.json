@@ -16,7 +16,8 @@
       "permission": "edit",
       "patterns": [
         "src",
-        "src/*"
+        "src/*",
+        "src/hello.ts"
       ],
       "always": [
         "*"

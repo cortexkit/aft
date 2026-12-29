@@ -134,6 +134,9 @@ async fn replay_call(
             if wire["terminal_text"] == true {
                 projected["terminal_text"] = true.into();
             }
+            if wire["permission"] == "shell" && wire["exception"] == true {
+                projected["exception"] = true.into();
+            }
             asks.push(projected);
         }
         let result = if shows && Some(asks.len() as u64) == reject {
