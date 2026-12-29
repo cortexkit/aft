@@ -934,6 +934,25 @@ pub mod test_helpers;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_embedding_model_names_are_mini_lm_and_its_lowercase_alias() {
+        for accepted in ["all-MiniLM-L6-v2", "all-minilm-l6-v2"] {
+            super::validate_model(accepted).unwrap();
+        }
+        for rejected in [
+            "ALL-MINILM-L6-V2",
+            "qwen3-embedding-0.6b-metal",
+            "organization/custom",
+        ] {
+            assert_eq!(
+                super::validate_model(rejected).unwrap_err(),
+                format!(
+                    "unsupported local embedding model '{rejected}'. Supported: all-MiniLM-L6-v2"
+                )
+            );
+        }
+    }
+
     use super::test_helpers::{native_test, wait_for_sessions};
     use super::{
         derive_intra_threads, embedding_cache_dir_from, parse_cgroup_v1_cpu_quota,
