@@ -128,3 +128,122 @@ fn reported_shell_file_changes_do_not_get_a_repeat_notice() {
         );
     }
 }
+
+#[test]
+fn consent_permission_rounds_do_not_enter_the_repeat_history() {
+    use crate::access_policy::{ask_route_guard, AskRoute, ACCESS_ASK_REQUIRED};
+    let (temp, ctx) = repeat_context();
+    let root = temp.path();
+    let path = root.join("reply.txt");
+    std::fs::write(&path, "stable output\n").unwrap();
+    let arguments = json!({"path":path});
+    let format = crate::subc_format::FormatContext::from_tool_call("read", &arguments, root);
+    ctx.repeat_breaker().set_min_span_for_test(Duration::ZERO);
+    let _route = ask_route_guard(Some(AskRoute::Consent {
+        once: Vec::new(),
+        launch: None,
+    }));
+    for call in 0..3 {
+        let tool_ctx = ToolCallContext {
+            request_id: format!("consent-round-{call}"),
+            project_root: root.to_owned(),
+            ..Default::default()
+        };
+        for needed in ["file", "folder"] {
+            let ToolCallOutcome::Unary(question) = run_tool_call(
+                "read",
+                arguments.clone(),
+                &format,
+                &tool_ctx,
+                &ctx,
+                &|request, _| {
+                    Response::error(
+                        request.id,
+                        ACCESS_ASK_REQUIRED,
+                        format!("Ask for access to the {needed}"),
+                    )
+                },
+                None,
+                None,
+            );
+            assert_eq!(question.response.data["code"], ACCESS_ASK_REQUIRED);
+            assert!(
+                !question.text.contains("<system-reminder>"),
+                "questions must not send a repeat notice: {}",
+                question.text
+            );
+        }
+        let ToolCallOutcome::Unary(result) = run_tool_call(
+            "read",
+            arguments.clone(),
+            &format,
+            &tool_ctx,
+            &ctx,
+            &|request, ctx| crate::commands::read::handle_read(&request, ctx),
+            None,
+            None,
+        );
+        assert!(result.response.success, "{:?}", result.response.data);
+        if call == 2 {
+            assert!(
+                result
+                    .text
+                    .contains(crate::response_finalize::IDENTICAL_OBSERVATION),
+                "{}",
+                result.text
+            );
+        } else {
+            assert!(
+                !result.text.contains("<system-reminder>"),
+                "the question must not count as another reply: {}",
+                result.text
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_repeat_is_only_in_the_reply_and_leaves_other_notices_pending() {
+    let (_temp, ctx) = repeat_context();
+    let notices = Arc::new(RepeatNotices::default());
+    let start = Instant::now();
+    for call in 0..3 {
+        let mut response = Response::success("read", json!({}));
+        response.notices.route = Some(notices.clone());
+        response
+            .notices
+            .items
+            .push(Notice::diagnostic("another notice".into()));
+        let mut text = "stable output".into();
+        RepeatObservation::for_agent_call(
+            "personal",
+            "read",
+            &json!({"path":"file.txt"}),
+            false,
+            false,
+            false,
+        )
+        .unwrap()
+        .with_inline_delivery(true)
+        .observe_at(
+            &ctx,
+            &mut response,
+            &mut text,
+            start + Duration::from_secs(call * 16),
+        );
+        assert_eq!(
+            text.matches(crate::response_finalize::IDENTICAL_OBSERVATION)
+                .count(),
+            usize::from(call == 2)
+        );
+        assert!(
+            notices.0.lock().unwrap().is_empty(),
+            "the repeat must not be sent separately"
+        );
+        assert_eq!(
+            response.notices.items.len(),
+            1,
+            "another notice is still pending"
+        );
+    }
+}

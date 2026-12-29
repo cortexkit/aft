@@ -6,6 +6,8 @@ use crate::access_policy::{AskRoute, OutsideRoots};
 use crate::commands::edit_approval::{self, Baseline};
 use crate::subc::tool_dispatch::PlainToolRun;
 
+mod deferred;
+
 pub(in crate::subc) struct Call {
     pub route: RouteChannel,
     pub corr: u64,
@@ -20,6 +22,7 @@ pub(in crate::subc) struct Call {
     pub drain: drain::ModuleDrainWindow,
     pub reply_limit: usize,
     pub shutdown: Arc<Notify>,
+    pub rust_analyzer_session: Option<crate::lsp::manager::RustAnalyzerSession>,
 }
 
 impl Call {
@@ -466,7 +469,7 @@ pub(in crate::subc) fn dispatch(
     );
     tokio::spawn(async move {
         let _task = ResponseTaskGuard::new(&call.metrics);
-        let mut final_text = None;
+        let mut completion = None;
         let mut response = run_file(
             &mut call,
             &mut run,
@@ -474,7 +477,7 @@ pub(in crate::subc) fn dispatch(
             phase,
             first,
             first_preview,
-            &mut final_text,
+            &mut completion,
         )
         .await;
         // A yes covers the preview, not a later edit to the file. Generate
@@ -483,7 +486,7 @@ pub(in crate::subc) fn dispatch(
             if response.data["code"] != edit_approval::STALE_APPROVAL || !call.live() {
                 break;
             }
-            final_text = None;
+            completion = None;
             call.pending_again();
             let (job, preview) = prepare(&run, Vec::new());
             let rx = call.resubmit(&run, Lane::PureRead, job);
@@ -494,12 +497,12 @@ pub(in crate::subc) fn dispatch(
                 PhaseTrace::new(Instant::now()),
                 rx,
                 preview,
-                &mut final_text,
+                &mut completion,
             )
             .await;
         }
         if response.data["code"] == edit_approval::STALE_APPROVAL {
-            final_text = None;
+            completion = None;
             response = Response::error(
                 &run.request_id,
                 "files_changed",
@@ -509,13 +512,37 @@ pub(in crate::subc) fn dispatch(
         if !claim_active_tool_call(&call.active, call.route, call.corr) {
             return;
         }
-        let text = final_text.unwrap_or_else(|| {
-            crate::subc_format::format_response_with_context(
-                &run.bare_name,
-                &response,
-                &run.format_context,
-            )
-        });
+        let (mut text, repeat_text) = completion.map_or_else(
+            || {
+                (
+                    crate::subc_format::format_response_with_context(
+                        &run.bare_name,
+                        &response,
+                        &run.format_context,
+                    ),
+                    None,
+                )
+            },
+            |completion| (completion.text, completion.repeat_text),
+        );
+        let partial_delete = response.data["deleted"]
+            .as_array()
+            .is_some_and(|paths| !paths.is_empty());
+        let refused = !response.success
+            && !partial_delete
+            && (repeat_text.is_none()
+                || crate::access_policy::closes_path(&response)
+                || response.data["code"] == "permission_denied");
+        if let (Some(repeat), Some(ctx)) = (
+            run.repeat(refused),
+            call.executor.actor_context(&run.identity.root),
+        ) {
+            if let Some(stable) = repeat_text.as_deref() {
+                repeat.observe_final_reply(&ctx, &mut response, stable, &mut text);
+            } else {
+                repeat.observe(&ctx, &mut response, &mut text);
+            }
+        }
         let fatal = note_fatal_panic_response(&response);
         let result = ToolCallResult { text, response };
         if let Ok(frame) = build_tool_response_frame_with_limit(
@@ -557,7 +584,7 @@ async fn run_file(
     phase: PhaseTrace,
     first: oneshot::Receiver<Response>,
     first_preview: oneshot::Receiver<Preview>,
-    final_text: &mut Option<String>,
+    completion: &mut Option<ToolCallCompletion>,
 ) -> Response {
     let operation = if run.bare_name == "read" {
         "read"
@@ -694,13 +721,16 @@ async fn run_file(
         if !excluded.is_empty() {
             render.arguments["_exclude_read_paths"] = json!(excluded);
         }
-        let job = render.job(
-            AskRoute::Elicitation {
-                once: grants.clone(),
-            },
-            phase,
-            done,
-        );
+        let ask_route = AskRoute::Elicitation {
+            once: grants.clone(),
+        };
+        let deferred = deferred::Run::for_call(call, &render);
+        let (job, pending) = if let Some(deferred) = &deferred {
+            let (job, pending) = deferred.job(&render, ask_route, phase);
+            (job, Some(pending))
+        } else {
+            (render.job(ask_route, phase, done), None)
+        };
         let baseline = preview.baseline.clone();
         let job = with_observed_approval(job, baseline);
         let job = if excluded.is_empty() {
@@ -710,8 +740,14 @@ async fn run_file(
                 crate::commands::with_host_read_exclusions(|| job(ctx))
             })
         };
-        let response =
+        let mut response =
             await_executor_response(call.resubmit(run, lane, job), run.request_id.clone()).await;
+        let mut rendered = None;
+        if let (Some(deferred), Some(pending)) = (deferred, pending) {
+            (response, rendered) = deferred.finish(call, &render, response, pending).await;
+        } else if consent::requested_ask(&response).is_none() {
+            rendered = details.await.ok();
+        }
         if consent::requested_ask(&response).is_none() {
             if checks_sources && response.success {
                 read_round += 1;
@@ -735,23 +771,16 @@ async fn run_file(
                     continue;
                 }
             }
-            *final_text = details.await.ok().map(|completion| completion.text);
+            *completion = rendered;
             if checks_sources && run.bare_name == "outline" && !excluded.is_empty() {
-                if let Some(text) = final_text {
-                    text.push_str(&format!(
-                        "\n{} files left out by read rules.",
-                        excluded.len()
-                    ));
+                if let Some(completion) = completion {
+                    let note = format!("\n{} files left out by read rules.", excluded.len());
+                    completion.text.push_str(&note);
+                    if let Some(stable) = &mut completion.repeat_text {
+                        stable.push_str(&note);
+                    }
                 }
             }
-            return response;
-        }
-        // A delete batch that has already started cannot be replayed as if it
-        // were only a permission check. Preserve its partial result.
-        if response.data["deleted"]
-            .as_array()
-            .is_some_and(|paths| !paths.is_empty())
-        {
             return response;
         }
         call.pending_again();

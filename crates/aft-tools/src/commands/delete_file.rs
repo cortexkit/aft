@@ -936,13 +936,22 @@ pub fn handle_delete_deferred_with_restriction(
             let _ = tx.send(response);
         })
     });
+    let request_id = req.id.clone();
     DispatchOutcome::Deferred(
         PendingResponse::from_receiver(
             req.id.clone(),
             req.session().to_string(),
             "delete".to_string(),
             rx,
-            |_, response| response.ok(),
+            move |_, response| match response {
+                Ok(response) => Some(response),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Response::error(
+                    &request_id,
+                    "internal_error",
+                    "The deferred delete stopped without returning a result.",
+                )),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            },
         )
         .with_cancellation(cancellation),
     )

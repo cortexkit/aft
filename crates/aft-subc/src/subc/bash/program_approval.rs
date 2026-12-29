@@ -478,19 +478,14 @@ pub(super) fn submit(
             )
             .await;
         }
-        let result =
-            consent::run_with_consent(held, first, launch)
-                .await
-                .map(|(response, text)| {
-                    let text = text.unwrap_or_else(|| {
-                        crate::subc_format::format_response_with_context(
-                            "bash",
-                            &response,
-                            &format_context,
-                        )
-                    });
-                    ToolCallResult { response, text }
-                });
+        let result = consent::run_with_consent(held, first, launch).await;
+        let refused = result.as_ref().is_some_and(|(_, text)| text.is_none());
+        let result = result.map(|(response, text)| {
+            let text = text.unwrap_or_else(|| {
+                crate::subc_format::format_response_with_context("bash", &response, &format_context)
+            });
+            ToolCallResult { response, text }
+        });
         let fatal = result
             .as_ref()
             .is_some_and(|result| note_fatal_panic_response(&result.response));
@@ -504,7 +499,14 @@ pub(super) fn submit(
         }
         // A stop that claimed this reply sends the terminal itself. Complete
         // the hold without a result so the receive loop only retires the wait.
-        let result = result.filter(|_| approval.claim_terminal());
+        let mut result = result.filter(|_| approval.claim_terminal());
+        if refused {
+            if let (Some(result), Some(repeat), Some(ctx)) =
+                (result.as_mut(), repeat, executor.actor_context(&root))
+            {
+                repeat.observe_shell_refusal(&ctx, &mut result.response, &mut result.text);
+            }
+        }
         let display_handoff = display_handoff.into_inner().unwrap().filter(|handoff| {
             result
                 .as_ref()

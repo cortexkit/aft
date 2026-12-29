@@ -12,16 +12,33 @@ pub struct RepeatCall(RepeatObservation);
 
 impl RepeatCall {
     pub fn new(tool: &str, input: &Value) -> Self {
+        Self::with_effect(
+            tool,
+            input,
+            crate::host_tool_names::tool_call_is_mutating(tool, input),
+        )
+    }
+
+    pub(crate) fn refused(tool: &str, input: &Value) -> Self {
+        Self::with_effect(tool, input, false)
+    }
+
+    fn with_effect(tool: &str, input: &Value, mutating: bool) -> Self {
         let normalized = crate::tool_gate::canonical_tool_name(tool).unwrap_or(tool);
         let mut observation = RepeatObservation {
             tool: normalized.to_string(),
             semantic_key: String::new(),
-            mutating: crate::host_tool_names::tool_call_is_mutating(tool, input),
+            mutating,
         };
         if !observation.is_reset_only() {
             observation.semantic_key = semantic_key(normalized, input);
         }
         Self(observation)
+    }
+
+    pub(crate) fn mark_shell_refused(&mut self) {
+        debug_assert!(matches!(self.tool.as_str(), "bash" | "powershell"));
+        self.0.mutating = false;
     }
 
     pub(crate) fn reports_file_changes(&self, data: &Value) -> bool {
