@@ -165,8 +165,8 @@ fn page_collect_references_past_the_cap_are_counted() {
 fn page_collect_resolve_reference_rules() {
     let none: Vec<String> = Vec::new();
     let css_dir = vec!["css".to_string()];
-    // Fragments and queries name no other file.
-    for raw in ["", "  ", "#top", "?v=1"] {
+    // Fragments, queries and embedded data name no other file.
+    for raw in ["", "  ", "#top", "?v=1", " \tDaTA:image/png;base64,AAAA"] {
         assert_eq!(resolve_reference(raw, &none), Resolved::Skip, "{raw:?}");
     }
     // Web addresses, as written or protocol-relative, are remote.
@@ -180,7 +180,6 @@ fn page_collect_resolve_reference_rules() {
     }
     // Everything else that is not a relative path is not_relative.
     for raw in [
-        "data:image/png;base64,AAAA",
         "file:///etc/passwd",
         "blob:https://example.com/uuid",
         "javascript:alert(1)",
@@ -264,6 +263,19 @@ fn page_collect_limits_defaults_and_ceilings() {
     assert!(Limits::from_request(Some(&json!({"max_files": 0}))).is_err());
     assert!(Limits::from_request(Some(&json!({"deadline_ms": -1}))).is_err());
     assert!(Limits::from_request(Some(&json!([1]))).is_err());
+}
+
+#[test]
+fn page_collect_requested_byte_ceilings_are_64_mib() {
+    let limits = Limits::from_request(Some(&json!({
+        "entry_max_bytes": u64::MAX,
+        "max_file_bytes": u64::MAX,
+        "max_total_bytes": u64::MAX,
+    })))
+    .unwrap();
+    assert_eq!(limits.entry_max_bytes, 64 * 1024 * 1024);
+    assert_eq!(limits.max_file_bytes, 64 * 1024 * 1024);
+    assert_eq!(limits.max_total_bytes, 64 * 1024 * 1024);
 }
 
 #[test]
@@ -381,6 +393,161 @@ fn omitted(collected: &Collected) -> Vec<(&str, &str)> {
         .iter()
         .map(|omitted| (omitted.path.as_str(), omitted.reason.as_str()))
         .collect()
+}
+
+#[test]
+fn page_collect_skips_embedded_data_without_copying_it() {
+    let html = r#"<!doctype html>
+        <img src="   DaTa:image/png,{payload}">
+        <video poster="&#9;DATA:image/png,{payload}"></video>
+        <video poster="poster.png"></video>
+        <link rel="icon" href="  data:image/png,{payload}">
+        <link rel="stylesheet" href="  data:text/css,{payload}">
+        <div style="background:url(&quot; D&#97;ta:image/png,{payload}&quot;); mask:url(inline.png)"></div>
+        <style>@import " d\61 ta:text/css,{payload}"; @import url(DATA:text/css,{payload});
+        body { mask: url(data:image/png,{payload}); }</style>
+        <img srcset="low.png 1x, DATA:image/png;base64,{payload} 2x, high.png 3x">
+        <link rel="stylesheet" href="page.css">"#
+    .replace("{payload}", &"A".repeat(128 * 1024));
+    let css = br#"@import " DATA:text/css,AAAA"; @import url(data:text/css,BBBB);
+        a { background: url( DaTa:image/png,CCCC); mask: url(' D\61 ta:image/png,DDDD'); }
+        b { mask: url(external.png); }"#;
+    let mut source = FakeSource::with(
+        &root(),
+        &[
+            ("index.html", html.as_bytes()),
+            ("poster.png", b"P"),
+            ("inline.png", b"I"),
+            ("low.png", b"L"),
+            ("high.png", b"H"),
+            ("page.css", css),
+            ("external.png", b"E"),
+        ],
+    );
+    let expected = [
+        "index.html",
+        "poster.png",
+        "inline.png",
+        "low.png",
+        "high.png",
+        "page.css",
+        "external.png",
+    ];
+    let copied = expected[1..].iter().map(|name| name.len()).sum();
+    scan::reference_bytes_copied::reset(copied);
+    let collected = run(&mut source, Limits::DEFAULT).unwrap();
+    assert_eq!(names(&collected), expected);
+    assert!(collected.omitted.is_empty());
+    assert_eq!(collected.omitted_unlisted, 0);
+    assert_eq!(scan::reference_bytes_copied::get(), copied);
+}
+
+#[test]
+fn page_collect_embedded_data_does_not_use_the_reference_cap() {
+    let mut page = "<img src=data:image/png,AAAA>".repeat(scan::MAX_REFERENCES_PER_FILE + 1);
+    page.push_str("<img src=last.png>");
+    let scan = html_references(page.as_bytes());
+    assert_eq!(scan.dropped, 0);
+    assert_eq!(raws(&scan.references), vec![("last.png", RefKind::Plain)]);
+}
+
+#[test]
+fn page_collect_counts_a_reference_whose_decoded_text_cannot_fit() {
+    // Each two-byte escape expands to a three-byte replacement character.
+    let css = format!(
+        "a{{mask:url({})}} b{{mask:url(keep.png)}}",
+        r"\0".repeat(100)
+    );
+    let (references, dropped) = css_references(css.as_bytes());
+    assert_eq!(dropped, 1);
+    assert_eq!(raws(&references), vec![("keep.png", RefKind::Plain)]);
+}
+
+#[test]
+fn page_collect_html_scan_stops_with_time_left_to_copy_discovered_files() {
+    let root = root();
+    let html = format!(
+        "<base href=sub/><img src=first.png><!--{}--><img src=last.png>",
+        "x".repeat(128 * 1024),
+    );
+    let mut source = FakeSource::with(
+        &root,
+        &[("index.html", html.as_bytes()), ("sub/first.png", b"F")],
+    );
+    let mut sink = MemorySink::default();
+    let started = Instant::now();
+    let readings = std::cell::Cell::new(0);
+    let now = || {
+        let count = readings.replace(readings.get() + 1);
+        // The scan's start and initial deadline check take no time. The
+        // clock reaches the midpoint while scanning a large comment.
+        started + Duration::from_millis(if count < 2 { 0 } else { 5 })
+    };
+    let limits = Limits {
+        deadline_ms: 10,
+        ..Limits::DEFAULT
+    };
+    let collected = collect_with_clock(
+        &root.join("index.html"),
+        &limits,
+        started,
+        &mut source,
+        &mut sink,
+        &now,
+    )
+    .unwrap();
+    assert_eq!(names(&collected), vec!["index.html", "sub/first.png"]);
+    assert_eq!(omitted(&collected), vec![("index.html", "deadline")]);
+    assert_eq!(sink.bytes("index.html").unwrap(), html.as_bytes());
+    assert_eq!(
+        source.reads,
+        vec![root.join("index.html"), root.join("sub/first.png")]
+    );
+}
+
+#[test]
+fn page_collect_stylesheet_scan_stops_with_time_left_to_copy_discovered_files() {
+    let root = root();
+    let css = format!(
+        "a{{mask:url(first.png)}} /*{}*/ b{{mask:url(last.png)}}",
+        "x".repeat(128 * 1024)
+    );
+    let mut source = FakeSource::with(
+        &root,
+        &[
+            ("index.html", b"<link rel=stylesheet href=page.css>"),
+            ("page.css", css.as_bytes()),
+            ("first.png", b"F"),
+        ],
+    );
+    let mut sink = MemorySink::default();
+    let started = Instant::now();
+    let readings = std::cell::Cell::new(0);
+    let now = || {
+        let count = readings.replace(readings.get() + 1);
+        // The HTML scan and CSS read use no time. The clock reaches the
+        // stylesheet scan's midpoint while it skips the CSS comment.
+        started + Duration::from_millis(if count < 5 { 0 } else { 5 })
+    };
+    let limits = Limits {
+        deadline_ms: 10,
+        ..Limits::DEFAULT
+    };
+    let collected = collect_with_clock(
+        &root.join("index.html"),
+        &limits,
+        started,
+        &mut source,
+        &mut sink,
+        &now,
+    )
+    .unwrap();
+    assert_eq!(
+        names(&collected),
+        vec!["index.html", "page.css", "first.png"]
+    );
+    assert_eq!(omitted(&collected), vec![("page.css", "deadline")]);
+    assert_eq!(sink.bytes("page.css").unwrap(), css.as_bytes());
 }
 
 #[test]
@@ -1037,11 +1204,7 @@ fn page_collect_absolute_base_moves_references_out_of_reach() {
         assert_eq!(names(&collected), vec!["index.html"], "{base}");
         assert_eq!(
             omitted(&collected),
-            vec![
-                ("a.png", moved),
-                ("data:x", "not_relative"),
-                ("b.png", moved),
-            ],
+            vec![("a.png", moved), ("b.png", moved)],
             "{base}"
         );
         assert_eq!(source.reads, vec![root.join("index.html")], "{base}");
