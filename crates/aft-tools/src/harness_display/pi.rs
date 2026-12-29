@@ -7,12 +7,34 @@ pub(super) fn project(tool: &str, args: &Value, reply: &Value) -> Option<Value> 
         "read" => read(reply),
         "edit" if hashline(args, reply) => Some(hashline_edit(reply)),
         "edit" | "write" => Some(Value::Object(mutation(reply))),
-        "bash_status" | "grep" | "outline" | "aft_outline" | "zoom" | "aft_zoom" | "inspect"
-        | "aft_inspect" => Some(reply.clone()),
         "search" | "aft_search" => Some(search(reply)),
+        tool if passes_details(tool) => Some(reply.clone()),
         // Pi has no AFT override for glob or apply_patch.
         _ => None,
     }
+}
+
+pub(super) fn passes_details(tool: &str) -> bool {
+    matches!(
+        tool,
+        "bash_status"
+            | "bash_kill"
+            | "bash_write"
+            | "grep"
+            | "outline"
+            | "aft_outline"
+            | "zoom"
+            | "aft_zoom"
+            | "inspect"
+            | "aft_inspect"
+            | "safety"
+            | "callgraph"
+            | "delete"
+            | "move"
+            | "conflicts"
+            | "ast_search"
+            | "ast_replace"
+    )
 }
 
 fn read(reply: &Value) -> Option<Value> {
@@ -32,7 +54,6 @@ fn search(reply: &Value) -> Value {
 
 fn bash(reply: &Value) -> Value {
     let mut details = Map::new();
-    select(reply, &[("task_id", "task_id")], &mut details);
     if !live_task(reply) {
         select(
             reply,
@@ -41,10 +62,13 @@ fn bash(reply: &Value) -> Value {
                 ("duration_ms", "duration_ms"),
                 ("truncated", "truncated"),
                 ("output_path", "output_path"),
+                ("task_id", "task_id"),
                 ("_bash_changed_files", "_bash_changed_files"),
             ],
             &mut details,
         );
+    } else {
+        select(reply, &[("task_id", "task_id")], &mut details);
     }
     Value::Object(details)
 }
@@ -96,7 +120,31 @@ fn mutation(reply: &Value) -> Map<String, Value> {
             }
         }
     }
-    details
+    order(details, MUTATION_KEYS)
+}
+
+const MUTATION_KEYS: &[&str] = &[
+    "diff",
+    "firstChangedLine",
+    "additions",
+    "deletions",
+    "replacements",
+    "editsApplied",
+    "diagnostics",
+    "truncated",
+    "rolledBack",
+    "formatted",
+    "formatSkippedReason",
+    "noOp",
+];
+
+fn order(mut fields: Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
+    let mut ordered: Map<_, _> = keys
+        .iter()
+        .filter_map(|&key| Some((key.into(), fields.remove(key)?)))
+        .collect();
+    ordered.extend(fields);
+    ordered
 }
 
 fn hashline_edit(reply: &Value) -> Value {
@@ -125,7 +173,10 @@ fn hashline_edit(reply: &Value) -> Value {
         if !diff.is_empty() {
             file["diff"] = json!(diff);
         }
-        files.push(file);
+        files.push(Value::Object(order(
+            file.as_object().cloned().unwrap_or_default(),
+            &["path", "sourcePath", "diff", "additions", "deletions"],
+        )));
     }
     if files.iter().any(|file| file["diff"].is_string()) {
         let diff = if files.len() == 1 {
@@ -168,7 +219,20 @@ fn hashline_edit(reply: &Value) -> Value {
             );
         }
     }
-    Value::Object(details)
+    let keys: Vec<_> = MUTATION_KEYS
+        .iter()
+        .copied()
+        .chain([
+            "diffPreviewOmitted",
+            "files",
+            "complete",
+            "partial",
+            "stop_reason",
+            "classifications",
+            "partialSummary",
+        ])
+        .collect();
+    Value::Object(order(details, &keys))
 }
 
 fn records(value: &Value) -> impl Iterator<Item = &Value> {

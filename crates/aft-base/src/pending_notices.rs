@@ -34,6 +34,8 @@ pub struct PendingNotices {
     pub search_gaps_unrelated: bool,
     /// Optional drawing data for the service writer, not a native reply field.
     pub harness_display: Option<Box<Value>>,
+    /// Masked command spelling for display; the native status record carries raw input.
+    pub masked_shell_command: Option<Box<str>>,
 }
 
 impl PendingNotices {

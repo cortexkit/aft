@@ -110,6 +110,7 @@ fn read(args: &Value, reply: &Value, root: &str) -> Option<Value> {
             let mime = first["mime"].as_str().unwrap_or_default();
             select(reply, &[("text", "preview")], &mut metadata);
             metadata.insert("filepath".into(), json!(file));
+            metadata.insert("title".into(), json!(title));
             metadata.insert(
                 "isImage".into(),
                 json!(first["kind"] == "image" || mime.starts_with("image/")),
@@ -288,6 +289,8 @@ fn is_sep(c: char, windows: bool) -> bool {
 }
 
 fn absolute(path: &str, root: &str) -> String {
+    let decoded = crate::subc_translate::decode_file_url(path);
+    let path = decoded.as_deref().unwrap_or(path);
     let windows = win(root);
     if path.starts_with(|c| is_sep(c, windows)) || (windows && win(path)) {
         return path.into();
