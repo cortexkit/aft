@@ -1382,9 +1382,15 @@
           "type": "object",
           "additionalProperties": {
             "type": "string",
-            "enum": [
-              "ask",
-              "inside"
+            "oneOf": [
+              {
+                "title": "Ask me",
+                "const": "ask"
+              },
+              {
+                "title": "Run inside the sandbox",
+                "const": "inside"
+              }
             ]
           },
           "maxProperties": 200,

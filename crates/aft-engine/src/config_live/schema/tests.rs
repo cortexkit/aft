@@ -1141,6 +1141,22 @@ fn sandbox_escape_declaration_is_advanced_live_and_user_only() {
 }
 
 #[test]
+fn sandbox_programs_declaration_uses_approved_copy() {
+    let schema = validated();
+    let programs = &schema.normalized()["properties"]["sandbox"]["properties"]["programs"];
+    assert_ne!(programs["x-ck-hidden"], true);
+    assert_eq!(programs["title"], "Programs that ask before they start");
+    assert_eq!(programs["description"], "These programs use your logins or work outside the sandbox. When a Fonso's command starts one, you're asked. Add your own programs, or let one run inside the sandbox without a question.");
+    assert_eq!(
+        programs["additionalProperties"]["oneOf"],
+        json!([
+            {"const": "ask", "title": "Ask me"},
+            {"const": "inside", "title": "Run inside the sandbox"}
+        ])
+    );
+}
+
+#[test]
 fn sandbox_programs_declaration_is_live_user_only_and_guarded() {
     let schema = validated();
     let sandbox = &schema.normalized()["properties"]["sandbox"]["properties"];
