@@ -721,6 +721,8 @@ pub fn build_bash_outcome_with_wake(
     // A capped blocking wait detaches at its deadline instead of blocking on.
     let block_to_completion =
         (params.block_to_completion || params.wait) && worker_cap_ms.is_none();
+    let ordinary_promotion_at = (!block_to_completion).then_some(deadline);
+    let door_can_promote = params.block_to_completion || params.wait;
     let door_wait_window = Duration::from_millis(resolve_foreground_wait_window_ms(
         ctx.config().foreground_wait_window_ms,
     ));
@@ -816,13 +818,16 @@ pub fn build_bash_outcome_with_wake(
                     hints,
                 ))
             } else {
-                let door_deadline = block_to_completion
-                    .then(|| program_door_handback_deadline(door_wait.as_ref(), door_wait_window))
-                    .flatten();
+                let door_deadline = program_door_handback_deadline(
+                    door_can_promote,
+                    door_wait.as_ref().map(|wait| wait.opened_at),
+                    door_wait_window,
+                );
+                let promotion_at = ordinary_promotion_at.into_iter().chain(door_deadline).min();
                 match decide_bash_step(
                     snapshot,
-                    door_deadline.unwrap_or(deadline),
-                    block_to_completion && door_deadline.is_none(),
+                    promotion_at.unwrap_or(deadline),
+                    promotion_at.is_none(),
                     worker_cap_ms.is_some()
                         && worker_kill_deadline_within_handoff_margin(
                             ctx.bash_background()
@@ -837,7 +842,7 @@ pub fn build_bash_outcome_with_wake(
                         &task_id_for_poll,
                         &session_id_for_poll,
                         timeout,
-                        if door_deadline.is_some() {
+                        if door_deadline.is_some() && door_deadline == promotion_at {
                             door_wait_window.as_millis() as u64
                         } else {
                             wait_window_ms
@@ -914,19 +919,22 @@ pub fn build_bash_outcome_with_wake(
     ))
 }
 
-fn program_door_handback_deadline(
-    wait: Option<&crate::bash_background::registry::ProgramDoorWait>,
+pub fn program_door_handback_deadline(
+    blocking: bool,
+    opened_at: Option<Instant>,
     window: Duration,
 ) -> Option<Instant> {
-    Some(wait?.opened_at + window)
+    blocking.then_some(opened_at?).map(|opened| opened + window)
 }
 
-pub(super) fn append_program_door_wait(response: &mut Response, line: &str) {
+pub fn append_program_door_wait(response: &mut Response, line: &str) {
     if response.success && reply_announces_live_task(response) {
         let field = live_output_field(response);
         let mut output = response.data[field].as_str().unwrap_or_default().to_owned();
-        push_line(&mut output, line);
-        response.data[field] = json!(output);
+        if !output.lines().any(|existing| existing == line) {
+            push_line(&mut output, line);
+            response.data[field] = json!(output);
+        }
     }
 }
 
@@ -2543,8 +2551,9 @@ mod tests {
             opened_at: started + Duration::from_secs(15),
             line: "Waiting for the person to allow `vercel two`.".into(),
         };
-        let step = |wait, now| {
-            let deadline = program_door_handback_deadline(wait, window);
+        let step = |wait: Option<&ProgramDoorWait>, now| {
+            let deadline =
+                program_door_handback_deadline(true, wait.map(|card| card.opened_at), window);
             decide_bash_step(
                 snapshot("running", false, None, BgTaskStatus::Running, None),
                 deadline.unwrap_or(started + window),
@@ -2574,6 +2583,7 @@ mod tests {
             step(Some(&second), started + Duration::from_secs(23)),
             BashStep::Promote
         ));
+        assert!(program_door_handback_deadline(false, Some(first.opened_at), window).is_none());
         let mut reply = Response::success(
             "door-wait",
             json!({"task_id": "bash-door", "status": "running", "output": "background"}),

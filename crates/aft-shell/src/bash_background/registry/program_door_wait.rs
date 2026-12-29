@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use aft_base::awake_time::AwakeTime;
 
 #[derive(Clone)]
 pub struct ProgramDoorWait {
@@ -49,6 +51,7 @@ impl BgTaskRegistry {
         });
         drop(state);
         drop(db);
+        self.inner.terminal_transition.notify_waiters();
         Some(OpenProgramDoorWait {
             registry: self.clone(),
             task,
@@ -79,6 +82,7 @@ impl Drop for OpenProgramDoorWait {
             .persist_task_locked(&self.task, &state.metadata, &mut db);
         drop(state);
         drop(db);
+        self.registry.inner.terminal_transition.notify_waiters();
         if let Err(error) = checkpoint {
             tracing::warn!(code = ?error.kind(), "could not checkpoint the resumed bash timeout");
         }
