@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime};
 
 use crate::{fs_lock, ort_pin, slog_info, slog_warn};
 
+use super::RuntimeStorage;
+
 /// Test-only probe counter for the managed-ONNX resolver (see
 /// `find_managed_onnx_runtime`). Counts storage-tree reads so a negative-control
 /// test can assert a pre-set ORT_DYLIB_PATH short-circuits the resolver.
@@ -49,7 +51,12 @@ pub fn resolve_managed_onnx_runtime(storage_dir: &Path) {
         return;
     }
     let supervised = ort_pin::pinned_runtime_required();
-    let Some(lib_path) = find_managed_with(storage_dir, supervised) else {
+    let path = if supervised {
+        RuntimeStorage::for_route(storage_dir).discover(find_pinned_managed_onnx_runtime)
+    } else {
+        find_managed_with(storage_dir, false)
+    };
+    let Some(lib_path) = path else {
         return;
     };
     slog_info!(
@@ -169,13 +176,17 @@ pub(crate) fn late_onnx_runtime_for_backend(
     let explicit = ort_pin::capture_spawn_ort_dylib_path().is_some()
         || onnx_runtime_override_configured_with(|name| std::env::var_os(name));
     let supervised = ort_pin::pinned_runtime_required();
+    let roots = RuntimeStorage::for_route(storage_dir);
     let state = classify_with(
         storage_dir,
         explicit,
-        || find_managed_with(storage_dir, supervised),
+        || roots.discover(|root| find_managed_with(root, supervised)),
         || {
-            super::eligible(supervised, enabled_native_backend, explicit)
-                && super::ensure_background(storage_dir)
+            (super::eligible(supervised, enabled_native_backend, explicit)
+                && super::ensure_background(roots.install_root()))
+                || roots
+                    .module_fallback()
+                    .is_some_and(onnx_runtime_download_in_progress)
         },
     );
     if let LateOnnxRuntime::Published(path) = &state {
@@ -221,6 +232,12 @@ pub(super) fn classify_with(
 /// Stop the background installer at service drain without waiting for it.
 pub fn cancel_onnx_runtime_install() {
     super::cancel();
+}
+
+/// Register the service's own storage before it serves routes. Its native
+/// runtime is shared even when a route has a different storage directory.
+pub fn set_onnx_runtime_install_storage(storage: &Path) {
+    super::set_module_storage(storage);
 }
 
 /// The runtime library the next load attempt uses: the process environment

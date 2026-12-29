@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -26,14 +27,49 @@ pub(crate) use lock::NAME as LOCK_NAME;
 
 const MAX_RETRIES: u32 = 6;
 static DRAINING: AtomicBool = AtomicBool::new(false);
+static MODULE_STORAGE: OnceLock<PathBuf> = OnceLock::new();
 static WORKER: Mutex<Worker> = Mutex::new(Worker {
-    storage: None,
+    started: false,
     active: false,
 });
 
 struct Worker {
-    storage: Option<PathBuf>,
+    started: bool,
     active: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RuntimeStorage<'a> {
+    route: &'a Path,
+    module: Option<&'a Path>,
+}
+
+impl<'a> RuntimeStorage<'a> {
+    fn for_route(route: &'a Path) -> Self {
+        Self {
+            route,
+            module: MODULE_STORAGE.get().map(PathBuf::as_path),
+        }
+    }
+
+    fn install_root(self) -> &'a Path {
+        self.module.unwrap_or(self.route)
+    }
+
+    fn module_fallback(self) -> Option<&'a Path> {
+        self.module.filter(|module| *module != self.route)
+    }
+
+    fn discover(self, find: impl Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
+        find(self.route).or_else(|| self.module_fallback().and_then(find))
+    }
+}
+
+fn set_module_storage(storage: &Path) {
+    if crate::ort_pin::pinned_runtime_required() {
+        crate::ort_pin::register_managed_storage_dir(storage);
+        let _ = MODULE_STORAGE.set(storage.to_owned());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -107,13 +143,13 @@ pub(crate) fn ensure_background(storage: &Path) -> bool {
         return false;
     }
     let mut worker = WORKER.lock();
-    if let Some(known) = &worker.storage {
-        return worker.active && known == storage;
+    if worker.started {
+        return worker.active;
     }
     let Some(pin) = platform_pin(std::env::consts::OS, std::env::consts::ARCH) else {
         return false;
     };
-    worker.storage = Some(storage.to_owned());
+    worker.started = true;
     worker.active = true;
     let storage = storage.to_owned();
     if let Err(error) = std::thread::Builder::new()

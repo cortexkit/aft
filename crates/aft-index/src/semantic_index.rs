@@ -3667,7 +3667,8 @@ impl SemanticEmbeddingModel {
 use crate::ort_install::managed::effective_onnx_runtime_path;
 pub use crate::ort_install::managed::{
     cancel_onnx_runtime_install, late_onnx_runtime, onnx_runtime_download_in_progress,
-    resolve_managed_onnx_runtime, LateOnnxRuntime, WAITING_FOR_ONNX_RUNTIME_DOWNLOAD_STAGE,
+    resolve_managed_onnx_runtime, set_onnx_runtime_install_storage, LateOnnxRuntime,
+    WAITING_FOR_ONNX_RUNTIME_DOWNLOAD_STAGE,
 };
 #[cfg(test)]
 use crate::ort_install::managed::{
@@ -3687,9 +3688,8 @@ static ORT_RUNTIME_LOAD: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 /// checked file open; everything below loads it through that open file, so a
 /// file replaced after the check is never the one loaded. A raw `dlopen` /
 /// `LoadLibrary` probe runs first: it catches broken or incompatible libraries
-/// (and too-old versions) with an actionable message instead of a panic inside
-/// `ort`, and leaves no state behind, so a missing runtime can be retried once
-/// the plugin's download finishes. Then `ort::init_from` loads the same file.
+/// (and too-old versions) without binding `ort` to a broken library, so a
+/// later call can retry after installation.
 /// Binding `ort` here matters: left alone, `ort` would load `ORT_DYLIB_PATH`
 /// by path on first use, unchecked.
 ///
