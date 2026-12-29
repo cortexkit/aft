@@ -72,6 +72,10 @@ async fn send(
             .unwrap();
         body["deadline_ms"] = json!((now + deadline).as_millis() as u64);
     }
+    send_envelope(stream, corr, body).await;
+}
+
+async fn send_envelope(stream: &mut tokio::net::TcpStream, corr: u64, body: Value) {
     send_frame(
         stream,
         Frame::build(
@@ -85,6 +89,45 @@ async fn send(
         .unwrap(),
     )
     .await;
+}
+
+#[test]
+fn personal_trial_two_writes_from_one_step_can_ask_before_either_is_allowed() {
+    run_subc_bridge_test(
+        "personal_trial_two_writes_from_one_step_can_ask_before_either_is_allowed",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            let (first, second) = (root1.join("first.txt"), root1.join("second.txt"));
+            for (index, earlier, path) in
+                [(0, json!([]), "first.txt"), (1, json!([0]), "second.txt")]
+            {
+                send_envelope(&mut stream, 480 + index, json!({
+                "name":"write", "arguments":{"path":path,"content":"allowed\n"}, "preset":"head",
+                "call_key":format!("step-{index}"),
+                "step":{"message_id":"one-step", "index":index, "earlier":earlier,"done":[]},
+            })).await;
+            }
+            let first_ask = question(&mut stream).await;
+            let second_ask = tokio::time::timeout(Duration::from_secs(1), question(&mut stream))
+                .await
+                .expect("the second question cannot wait for the first answer");
+            assert_ne!(first_ask.1["in_reply_to"], second_ask.1["in_reply_to"]);
+            assert!(!first.exists() && !second.exists());
+            for (reverse, ask) in [second_ask, first_ask] {
+                allow(&mut stream, reverse).await;
+                assert!(!tool_result_is_error(
+                    &terminal(&mut stream, ask["in_reply_to"].as_u64().unwrap()).await
+                ));
+            }
+            assert!(first.is_file() && second.is_file());
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
 }
 
 async fn question(stream: &mut tokio::net::TcpStream) -> (u64, Value) {
@@ -200,6 +243,7 @@ fn personal_trial_routes_read_outside_read_and_guarded_write() {
             allow(&mut stream, ask).await;
             let response = terminal(&mut stream, 414).await;
             assert!(tool_result_is_error(&response));
+            assert!(tool_result_text(&response).contains("changed on disk after this call read it"));
             assert_eq!(
                 std::fs::read_to_string(&inside).unwrap(),
                 "changed while asking\n"

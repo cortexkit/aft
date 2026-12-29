@@ -2316,6 +2316,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 connection: connection_cancel.clone(),
                 drain: module_drain.clone(),
                 reply_limit: tool_response_body_limit,
+                shutdown: Arc::clone(shutdown),
             },
             plain_run,
             lane,

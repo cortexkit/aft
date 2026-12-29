@@ -450,7 +450,7 @@ pub(super) fn release_route(
     calls.retain(|(call_route, corr), call| {
         if *call_route != route
             || call.answering
-            || matches!(call.detach_policy, RouteDetachPolicy::ReplyCustody | RouteDetachPolicy::PersonalApproved)
+            || matches!(call.detach_policy, RouteDetachPolicy::ReplyCustody | RouteDetachPolicy::PersonalPending | RouteDetachPolicy::PersonalApproved)
             || deferred.contains(corr)
         {
             return true;

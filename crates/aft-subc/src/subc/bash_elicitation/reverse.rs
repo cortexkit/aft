@@ -15,6 +15,7 @@ struct Pending {
 pub(in crate::subc) struct PersonalCall {
     pub(in crate::subc) corr: u64,
     pub(in crate::subc) final_question: Option<ActiveToolCalls>,
+    pub(in crate::subc) expires_at: tokio::time::Instant,
 }
 
 // The frame-loop bash questions allocate upwards from 1. Task-owned questions
@@ -67,6 +68,14 @@ pub(in crate::subc) fn reply(writer: &WriterSender, frame: &Frame) -> bool {
         .is_some_and(|p| p.writer.same_channel(writer))
     {
         return false;
+    }
+    if pending[&key]
+        .personal_call
+        .as_ref()
+        .is_some_and(|call| tokio::time::Instant::now() >= call.expires_at)
+    {
+        // Let the waiting task withdraw its expired question with the same corr.
+        return true;
     }
     let pending = pending.remove(&key).expect("checked under the same lock");
     let allowed = frame.header.ty == FrameType::Response && (pending.allows)(&frame.body);

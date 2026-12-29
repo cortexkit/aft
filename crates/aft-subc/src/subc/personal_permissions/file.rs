@@ -17,6 +17,7 @@ pub(in crate::subc) struct Call {
     pub connection: PersistentCancelSignal,
     pub drain: drain::ModuleDrainWindow,
     pub reply_limit: usize,
+    pub shutdown: Arc<Notify>,
 }
 
 impl Call {
@@ -35,6 +36,7 @@ impl Call {
             return false;
         };
         let draining = self.drain.begun();
+        let expires_at = tokio::time::Instant::now() + QUESTION_LIMIT;
         let (registration, received) = bash_elicitation::reverse::register(
             &self.writer,
             self.route,
@@ -42,6 +44,7 @@ impl Call {
             Some(bash_elicitation::reverse::PersonalCall {
                 corr: self.corr,
                 final_question: final_question.then(|| Arc::clone(&self.active)),
+                expires_at,
             }),
         );
         if !self.live() {
@@ -74,7 +77,7 @@ impl Call {
             _ = closed.cancelled() => None,
             _ = self.connection.cancelled() => None,
             _ = draining => None,
-            _ = tokio::time::sleep(QUESTION_LIMIT) => None,
+            _ = tokio::time::sleep_until(expires_at) => None,
         };
         drop(registration);
         if answer.is_none() {
@@ -233,22 +236,35 @@ pub(in crate::subc) fn dispatch(
         run.identity.root.clone(),
         Lane::PureRead,
         run.request_id.clone(),
-        RouteDetachPolicy::ReplyCustody,
+        RouteDetachPolicy::PersonalPending,
         &run.bare_name,
         call.request,
         job,
     );
     tokio::spawn(async move {
         let _task = ResponseTaskGuard::new(&call.metrics);
-        let response = run_file(&mut call, &mut run, lane, phase, first, first_preview).await;
+        let mut final_text = None;
+        let response = run_file(
+            &mut call,
+            &mut run,
+            lane,
+            phase,
+            first,
+            first_preview,
+            &mut final_text,
+        )
+        .await;
         if !claim_active_tool_call(&call.active, call.route, call.corr) {
             return;
         }
-        let text = crate::subc_format::format_response_with_context(
-            &run.bare_name,
-            &response,
-            &run.format_context,
-        );
+        let text = final_text.unwrap_or_else(|| {
+            crate::subc_format::format_response_with_context(
+                &run.bare_name,
+                &response,
+                &run.format_context,
+            )
+        });
+        let fatal = note_fatal_panic_response(&response);
         let result = ToolCallResult { text, response };
         if let Ok(frame) = build_tool_response_frame_with_limit(
             call.request.ver,
@@ -268,6 +284,17 @@ pub(in crate::subc) fn dispatch(
             .await;
         }
         finish_active_tool_call(&call.active, call.route, call.corr);
+        if fatal {
+            signal_fatal_teardown(
+                &call.writer,
+                Some(call.route),
+                call.request.ver,
+                call.corr,
+                &call.shutdown,
+                &call.metrics,
+            )
+            .await;
+        }
     });
 }
 
@@ -278,6 +305,7 @@ async fn run_file(
     phase: PhaseTrace,
     first: oneshot::Receiver<Response>,
     first_preview: oneshot::Receiver<Preview>,
+    final_text: &mut Option<String>,
 ) -> Response {
     let operation = if run.bare_name == "read" {
         "read"
@@ -342,6 +370,8 @@ async fn run_file(
             return declined(&run.request_id, operation, &preview.path.to_string_lossy());
         }
         call.extend_deadline(started.elapsed());
+    } else if !call.live() {
+        return unavailable(&run.request_id);
     }
     run.reply_deadline = call.request.deadline.map_or_else(
         || Instant::now() + Duration::from_secs(60),
@@ -349,7 +379,7 @@ async fn run_file(
     );
     run.io_budget =
         tool_dispatch::tool_call_io_budget(tool_dispatch::plain_run_io_budget(call.corr));
-    let (done, _details) = oneshot::channel();
+    let (done, details) = oneshot::channel();
     let job = run.job(AskRoute::Elicitation { once: grants }, phase, done);
     let (baseline, request_id) = (preview.baseline, run.request_id.clone());
     let job = Box::new(move |ctx: &AppContext| {
@@ -367,6 +397,7 @@ async fn run_file(
     if consent::requested_ask(&response).is_some() {
         unavailable(&run.request_id)
     } else {
+        *final_text = details.await.ok().map(|completion| completion.text);
         response
     }
 }

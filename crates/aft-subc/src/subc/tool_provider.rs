@@ -2588,8 +2588,11 @@ impl LedgerEdge {
                 return Err(decoded);
             };
         }
-        let ordered =
-            body.get("step").is_some() || metrics.step_order.holds_program_job(&decoded, &identity);
+        // A person's host can ask about separate calls from one step at once.
+        // The calls still take their normal executor lanes after permission.
+        let ordered = !identity.personal_permissions()
+            && (body.get("step").is_some()
+                || metrics.step_order.holds_program_job(&decoded, &identity));
         if let Some((ctx, response)) = executor.actor_context(&identity.root).and_then(|ctx| {
             ctx.database_runtime_refusal("ledger-admission", "bash")
                 .map(|response| (ctx, response))

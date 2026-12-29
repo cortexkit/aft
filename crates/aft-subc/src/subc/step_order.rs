@@ -825,7 +825,7 @@ impl StepOrder {
             step,
             background_shell,
             None,
-            true,
+            !owner.personal_permissions(),
         );
         self.changed.notify_one();
         admission

@@ -12,6 +12,8 @@ pub enum RouteDetachPolicy {
     RetainForReplay,
     CancelOnDetach,
     ReplyCustody,
+    /// The question's own task settles the refusal when the route ends.
+    PersonalPending,
     /// The host approved this file call; a vanished route cannot take back
     /// the decision, and the keyed result must still settle.
     PersonalApproved,
@@ -283,7 +285,12 @@ pub(super) fn apply_route_work_disposition(
 
         for (key, call) in route_calls {
             let remove = match (call.detach_policy, disposition) {
-                (RouteDetachPolicy::ReplyCustody | RouteDetachPolicy::PersonalApproved, _) => {
+                (
+                    RouteDetachPolicy::ReplyCustody
+                    | RouteDetachPolicy::PersonalPending
+                    | RouteDetachPolicy::PersonalApproved,
+                    _,
+                ) => {
                     retained += 1;
                     false
                 }
@@ -362,7 +369,10 @@ pub fn cancel_all_active_tool_calls(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut cancelled = Vec::new();
         calls.retain(|_, call| {
-            if call.detach_policy == RouteDetachPolicy::PersonalApproved {
+            if matches!(
+                call.detach_policy,
+                RouteDetachPolicy::PersonalPending | RouteDetachPolicy::PersonalApproved
+            ) {
                 return true;
             }
             cancelled.push(call.clone());
