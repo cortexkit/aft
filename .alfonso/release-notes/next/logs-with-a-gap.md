@@ -1,0 +1,1 @@
+- `read` and `grep` show a log file with a gap of zero bytes in it, which a power cut can leave behind. The gap appears as a mark such as `[4,096 zero bytes]`. Before, such a file counted as binary and couldn't be read or searched.

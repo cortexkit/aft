@@ -7,11 +7,14 @@
 
 use std::io::{self, Read};
 
+use aft_index::zero_gaps::{marker, Check, Part};
+
 use super::{
     append_clipped_line_notice, capture, handle_image_media, handle_pdf_media, has_requested_range,
-    inverted_range_error, is_binary, media_file_too_large_response, raw_text, read_window,
-    sniff_media, start_past_end_error, RawRequest, ReadWindow, Response, SniffedMedia,
-    LINE_CONTEXT_BYTES, MAX_BYTES, MAX_FILE_READ_BYTES, MAX_LINE_LENGTH, MEDIA_MAGIC_BYTES,
+    inverted_range_error, media_file_too_large_response, ranged_line, raw_text, read_window,
+    sniff_media, start_past_end_error, CapturedRead, RawRequest, ReadWindow, Response,
+    SniffedMedia, LINE_CONTEXT_BYTES, MAX_BYTES, MAX_FILE_READ_BYTES, MAX_LINE_LENGTH,
+    MEDIA_MAGIC_BYTES,
 };
 
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -25,41 +28,45 @@ thread_local! {
     static RETAINED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-pub(super) fn read(req: &RawRequest, mut file: impl Read) -> io::Result<Response> {
+#[cfg(test)]
+pub(super) fn read(req: &RawRequest, file: impl Read) -> io::Result<Response> {
+    read_with_capture(req, file, None, &mut None)
+}
+
+pub(super) fn read_with_capture(
+    req: &RawRequest,
+    mut file: impl Read,
+    file_size: Option<u64>,
+    captured_source: &mut Option<CapturedRead>,
+) -> io::Result<Response> {
     let mut buffer = vec![0; CHUNK_BYTES];
     let mut filled = fill(&mut file, &mut buffer)?;
     if let Some(media) = sniff_media(&buffer[..filled.min(MEDIA_MAGIC_BYTES)]) {
         return read_media(req, media, file, buffer, filled);
     }
-    let binary = is_binary(&buffer[..filled]);
     let selection = match read_window(req) {
         Ok(selection) => selection,
         Err(response) => return Ok(response),
     };
     let mut window = Window::new(selection.first(), selection.last_requested());
     let mut raw = raw_text::LineSelector::for_request(req);
-    let mut invalid_utf8 = false;
+    let mut gaps = Check::new(&buffer[..filled]);
     let mut byte_size = 0;
-    // Bytes of an unfinished character, kept at the start of the buffer.
-    let mut carried = 0;
     while filled > 0 {
         byte_size += filled;
-        let end = carried + filled;
-        if !binary && !invalid_utf8 {
-            let new_bytes = &buffer[carried..end];
-            window.push(new_bytes);
-            if raw.as_mut().is_some_and(|raw| raw.push(new_bytes).is_err()) {
-                raw = None;
-            }
-            carried = match std::str::from_utf8(&buffer[..end]) {
-                Ok(_) => 0,
-                Err(error) if error.error_len().is_none() => end - error.valid_up_to(),
-                Err(_) => {
-                    invalid_utf8 = true;
-                    0
-                }
-            };
-            buffer.copy_within(end - carried..end, 0);
+        gaps.push(&buffer[..filled], |part| push(&mut window, part));
+        if gaps.saw_gaps()
+            || raw
+                .as_mut()
+                .is_some_and(|raw| raw.push(&buffer[..filled]).is_err())
+        {
+            raw = None;
+        }
+        if let Some(size) = file_size
+            .filter(|_| !gaps.legacy_text() && gaps.pending_at_least(MAX_FILE_READ_BYTES as usize))
+        {
+            crate::run_tool_call::read_trace::note_file(size);
+            return Ok(ranged_line::binary(req, size.max(byte_size as u64)));
         }
         #[cfg(test)]
         RETAINED.with(|retained| {
@@ -69,11 +76,13 @@ pub(super) fn read(req: &RawRequest, mut file: impl Read) -> io::Result<Response
                 peak.max(buffer.capacity() + window.heap_bytes()),
             ));
         });
-        filled = fill(&mut file, &mut buffer[carried..])?;
+        filled = fill(&mut file, &mut buffer)?;
     }
-    invalid_utf8 |= carried != 0;
+    gaps.finish(|part| push(&mut window, part));
     crate::run_tool_call::read_trace::note_file(byte_size as u64);
 
+    let binary = gaps.binary(true);
+    let invalid_utf8 = !gaps.valid_utf8(true);
     if binary || invalid_utf8 {
         let message = if binary {
             format!("Binary file ({byte_size} bytes), cannot display as text")
@@ -90,12 +99,22 @@ pub(super) fn read(req: &RawRequest, mut file: impl Read) -> io::Result<Response
             }),
         ));
     }
+    if gaps.saw_gaps() {
+        *captured_source = Some(CapturedRead::ZeroGaps);
+    }
     window.end_of_file();
     let mut response = render(req, &selection, &window, byte_size);
     if let Some(raw) = raw {
         raw_text::attach_lines(req, raw, &mut response);
     }
     Ok(response)
+}
+
+fn push(window: &mut Window, part: Part<'_>) {
+    match part {
+        Part::Text(text) => window.push(text),
+        Part::Gap(len) => window.push(marker(len).as_bytes()),
+    }
 }
 
 /// Read until `buffer` is full or the file ends.

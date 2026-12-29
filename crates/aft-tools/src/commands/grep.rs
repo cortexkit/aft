@@ -2016,6 +2016,7 @@ fn line_windows_from(
     let mut windows = HashMap::new();
     let mut line = 1u32;
     let mut window = None;
+    let mut gaps = aft_index::zero_gaps::Check::new(b"");
     let mut pending = Vec::new();
     let mut buffer = Vec::new();
     loop {
@@ -2029,16 +2030,29 @@ fn line_windows_from(
             let end = newline.unwrap_or(buffer.len());
             if let Some(&(next, (column, match_bytes))) = wanted.peek() {
                 if line == next {
-                    let active = window.get_or_insert_with(|| LineWindow::new(column, match_bytes));
-                    pending.extend_from_slice(&buffer[start..end]);
-                    push_window_bytes(active, &mut pending, eof || newline.is_some());
-                    if active.ready() || eof || newline.is_some() {
-                        windows.insert(line, window.take().unwrap().finish());
+                    let piece = &buffer[start..end];
+                    gaps.push(piece, |_| {});
+                    if gaps.saw_gaps() {
+                        // The stored prefix already marks gaps. A centered
+                        // window uses physical columns, which a mark would shift.
+                        window = None;
+                        gaps = aft_index::zero_gaps::Check::new(b"");
                         wanted.next();
                         pending.clear();
-                        if wanted.peek().is_none() {
-                            return Ok(windows);
+                    } else {
+                        let active =
+                            window.get_or_insert_with(|| LineWindow::new(column, match_bytes));
+                        pending.extend_from_slice(piece);
+                        push_window_bytes(active, &mut pending, eof || newline.is_some());
+                        if (active.ready() && !gaps.has_pending_run()) || eof || newline.is_some() {
+                            windows.insert(line, window.take().unwrap().finish());
+                            gaps = aft_index::zero_gaps::Check::new(b"");
+                            wanted.next();
+                            pending.clear();
                         }
+                    }
+                    if wanted.peek().is_none() {
+                        return Ok(windows);
                     }
                 }
             }
@@ -2525,6 +2539,166 @@ mod tests {
         drop(hold);
         aft_engine::test_bridge::display_data::data_layer::surfaces::serve_text_only_for_test(&ctx);
         assert_rendering("ready", "");
+    }
+
+    #[test]
+    fn legacy_nul_compatibility_read_walk_and_index() {
+        legacy_nul_read_walk_and_index(false);
+    }
+
+    #[test]
+    fn legacy_nul_compatibility_with_a_later_gap() {
+        legacy_nul_read_walk_and_index(true);
+    }
+
+    fn legacy_nul_read_walk_and_index(with_gap: bool) {
+        use aft_engine::test_bridge::display_data::{data_layer, surfaces};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("output.log");
+        let filler = "x".repeat(1_995);
+        let mut content = format!("{filler}\nleft\0right\n");
+        assert_eq!(content.find('\0'), Some(2_000));
+        let extra_row = if with_gap {
+            content.push_str(&format!("lost{}resume\n", "\0".repeat(1_500)));
+            "3: lost[1,500 zero bytes]resume\n"
+        } else {
+            ""
+        };
+        std::fs::write(&log, &content).unwrap();
+        let early_nul = root.join("early.log");
+        std::fs::write(&early_nul, b"left\0right\n").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+
+        for (start, expected) in [
+            (0, format!("1: {filler}\n2: left\0right\n{extra_row}")),
+            (2, format!("2: left\0right\n{extra_row}")),
+        ] {
+            let req = serde_json::from_value(json!({
+                "id":"legacy-nul-read", "command":"read", "file":log, "start_line":start,
+            }))
+            .unwrap();
+            let mut req: crate::protocol::RawRequest = req;
+            if start == 0 {
+                req.params.as_object_mut().unwrap().remove("start_line");
+            }
+            let reply = super::super::read::handle_read(&req, &ctx);
+            assert_eq!(reply.data["content"], expected);
+            assert_eq!(reply.data["byte_size"], content.len());
+            assert_eq!(reply.data["complete"], true);
+            req.params["file"] = json!(early_nul);
+            if start != 0 {
+                req.params["start_line"] = json!(1);
+            }
+            let reply = super::super::read::handle_read(&req, &ctx);
+            assert_eq!(reply.data["binary"], true);
+        }
+
+        let grep = |pattern| {
+            let req = serde_json::from_value(json!({
+                "id":"legacy-nul-grep", "command":"grep", "path":root, "pattern":pattern,
+            }))
+            .unwrap();
+            let reply = handle_grep(&req, &ctx);
+            let row = &reply.data["matches"][0];
+            match pattern {
+                "lost.*resume" => assert_eq!(reply.data["total_matches"], 0, "{reply:?}"),
+                "resume" => {
+                    assert_eq!(reply.data["total_matches"], 1, "{reply:?}");
+                    assert_eq!(row["line"], 3);
+                    assert_eq!(row["column"], 1_505);
+                    assert_eq!(row["line_text"], "lost[1,500 zero bytes]resume");
+                }
+                _ => {
+                    assert_eq!(reply.data["total_matches"], 1, "{reply:?}");
+                    assert_eq!(row["line"], 2);
+                    assert_eq!(row["column"], 1);
+                    assert_eq!(row["line_text"], "left\0right");
+                    assert_eq!(row["match_text"], "left\0right");
+                }
+            }
+            reply.data["index_status"].clone()
+        };
+        let hold = data_layer::runtime::hold_builds_for_test(&root);
+        surfaces::bind_for_test(&ctx);
+        assert_eq!(grep("left.right"), "Building");
+        assert_eq!(grep("left\0right"), "Building");
+        if with_gap {
+            assert_eq!(grep("resume"), "Building");
+            assert_eq!(grep("lost.*resume"), "Building");
+        }
+        drop(hold);
+        data_layer::surfaces::serve_text_only_for_test(&ctx);
+        assert_eq!(grep("left.right"), "Ready");
+        assert_eq!(grep("left\0right"), "Ready");
+        if with_gap {
+            assert_eq!(grep("resume"), "Ready");
+            assert_eq!(grep("lost.*resume"), "Ready");
+        }
+    }
+
+    #[test]
+    fn zero_gap_grep_matches_the_same_rows_with_or_without_the_index() {
+        use aft_engine::test_bridge::display_data::{data_layer, surfaces};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("output.log");
+        let mut bytes = vec![0; 1_503];
+        bytes.extend_from_slice("é ready\nlater ".as_bytes());
+        bytes.extend([0; 16]);
+        bytes.extend_from_slice(b"ready\n");
+        std::fs::write(&log, &bytes).unwrap();
+        bytes.extend_from_slice(b"other\0binary\n");
+        std::fs::write(root.join("binary.log"), &bytes).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let grep = |path, pattern| {
+            let request = serde_json::from_value(json!({
+                "id":"zero-gap", "command":"grep", "path":path, "pattern":pattern,
+            }))
+            .unwrap();
+            let reply = handle_grep(&request, &ctx);
+            assert!(reply.success, "{reply:?}");
+            assert_eq!(reply.data["complete"], true, "{reply:?}");
+            reply.data
+        };
+
+        let hold = data_layer::runtime::hold_builds_for_test(&root);
+        surfaces::bind_for_test(&ctx);
+        let walked = grep(json!(root), "ready");
+        assert_eq!(walked["index_status"], "Building");
+        let rows = walked["matches"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["line"], 1);
+        assert_eq!(rows[0]["column"], 1506);
+        assert_eq!(rows[0]["line_text"], "[1,503 zero bytes]é ready");
+        assert_eq!(rows[1]["line"], 2);
+        assert_eq!(rows[1]["column"], 23);
+        assert_eq!(rows[1]["line_text"], "later [16 zero bytes]ready");
+        assert_eq!(grep(json!(log), "ready")["matches"], walked["matches"]);
+        assert_eq!(grep(json!(root), "later .*ready")["total_matches"], 0);
+        drop(hold);
+        data_layer::surfaces::serve_text_only_for_test(&ctx);
+
+        let indexed = grep(json!(root), "ready");
+        assert_eq!(indexed["index_status"], "Ready");
+        assert_eq!(indexed["matches"], walked["matches"]);
+        assert_eq!(grep(json!(root), "later .*ready")["total_matches"], 0);
     }
 
     /// Bytes read from each of `files` to name its kind, so far.
