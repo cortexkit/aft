@@ -226,7 +226,7 @@ fn discover_conflicted_files(
     }
 
     let mut grep = crate::git_probe::command();
-    grep.args(["grep", "-z", "-lE", r"^(<<<<<<< |>>>>>>> )"])
+    grep.args(["grep", "-z", "-lE", r"^(<{7,} |>{7,} )"])
         .current_dir(&toplevel);
     if !scope.as_os_str().is_empty() {
         // Filter before Git opens any worktree files, not just its returned names.

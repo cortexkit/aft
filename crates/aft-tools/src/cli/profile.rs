@@ -2972,7 +2972,8 @@ pub fn render_memory_census_human(value: &serde_json::Value) -> String {
     if let Some(owners) = value["owners"].as_object() {
         writeln!(
             &mut output,
-            "\nOwner estimates (partial; not added to attributed bytes):"
+            "\nOwner estimates (partial; {} bytes already included in total attributed):",
+            process["owners_attributed_bytes"].as_u64().unwrap_or(0)
         )
         .unwrap();
         for (name, sample) in owners {
@@ -2980,6 +2981,9 @@ pub fn render_memory_census_human(value: &serde_json::Value) -> String {
                 continue;
             };
             write!(&mut output, "  {name}:").unwrap();
+            if crate::commands::memory_census::COUNTED_ON_ROOTS.contains(&name.as_str()) {
+                write!(&mut output, " (overlaps root rows)").unwrap();
+            }
             if sample.get("status").and_then(serde_json::Value::as_str) == Some("busy") {
                 writeln!(&mut output, " skipped (busy)").unwrap();
                 continue;

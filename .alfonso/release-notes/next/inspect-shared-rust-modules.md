@@ -1,0 +1,1 @@
+- Rust inspection refreshes compiler diagnostics when a shared module loaded with `#[path]` changes.

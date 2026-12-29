@@ -1,0 +1,1 @@
+- Conflict checks warn about leftover Git markers wider than seven characters even after the file is staged.
