@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-/// Apply the extra floor to a local shell that can ask, once its actual start
-/// environment is ready. Off launches and host grants have no such floor.
+/// Apply the extra restrictions after preparing the environment of a local
+/// shell that can request permission to run outside the sandbox. Off launches
+/// and host grants have no such restrictions.
 pub(crate) fn apply(
     plan: &mut SpawnPlan,
     cwd: &Path,
@@ -46,8 +47,8 @@ pub(crate) fn apply(
         if matches!(key, "DOCKER_HOST" | "CONTAINER_HOST") {
             return start(key).into_iter().collect();
         }
-        // A call can select another service directory, but it does not open
-        // the one the operator's programs use.
+        // The shell's start environment can select another service directory,
+        // but it does not open the one the operator's programs use.
         [start(key), user(key), inherited(key)]
             .into_iter()
             .flatten()
