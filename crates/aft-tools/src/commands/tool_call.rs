@@ -156,6 +156,7 @@ pub fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn
         Some(&finalizer),
         None,
         false,
+        true,
     ) {
         ToolCallOutcome::Unary(mut result) => {
             if registration.is_some_and(|registration| registration.report_downgrade) {

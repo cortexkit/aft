@@ -745,11 +745,7 @@ async fn run_file(
         let mut rendered = None;
         if let (Some(deferred), Some(pending)) = (deferred, pending) {
             (response, rendered) = deferred.finish(call, &render, response, pending).await;
-        } else if consent::requested_ask(&response).is_none()
-            || response.data["deleted"]
-                .as_array()
-                .is_some_and(|paths| !paths.is_empty())
-        {
+        } else if consent::requested_ask(&response).is_none() {
             rendered = details.await.ok();
         }
         if consent::requested_ask(&response).is_none() {
@@ -785,15 +781,6 @@ async fn run_file(
                     }
                 }
             }
-            return response;
-        }
-        // A delete batch that has already started cannot be replayed as if it
-        // were only a permission check. Preserve its partial result.
-        if response.data["deleted"]
-            .as_array()
-            .is_some_and(|paths| !paths.is_empty())
-        {
-            *completion = rendered;
             return response;
         }
         call.pending_again();

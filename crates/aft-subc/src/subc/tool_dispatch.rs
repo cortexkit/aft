@@ -1891,6 +1891,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 .actor_context(&identity.root)
                 .is_some_and(|ctx| needs_first_index_wait(&ctx, &arguments)))
         || crate::commands::lsp_navigation::is_lsp_navigation_command(&bare_name);
+    // Personal file calls enter their deferred handlers only after the host's
+    // authorization stage. Watches have no such stage.
     if uses_deferred_response_seam && (!personal || bare_name == "bash_watch") {
         let Some(deferred_ctx) = executor.actor_context(&identity.root) else {
             let response = Response::error(

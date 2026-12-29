@@ -105,7 +105,7 @@ fn personal_permission_repeats_count_only_terminal_answers() {
                 )
                 .await;
                 let (write, request) = question(&mut stream).await;
-                assert_eq!(request["permission"], "write");
+                assert_eq!(request["permission"], "edit");
                 send_bash_elicitation_reply(
                     &mut stream,
                     CH,

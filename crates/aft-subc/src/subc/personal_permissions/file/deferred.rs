@@ -54,6 +54,7 @@ impl Run {
             let budget = run
                 .io_budget
                 .clone()
+                .capped(run.reply_deadline)
                 .without_waits_until(run.reply_deadline);
             let _io = crate::bounded_io::enter(Some(budget));
             let _identity = installed_routes::ToolIdentity::enter(&run.identity);
@@ -147,15 +148,9 @@ impl Run {
         };
         let mut response = match outcome {
             DispatchOutcome::Immediate(response) => response,
-            DispatchOutcome::Deferred(pending) => {
-                self.wait(call, pending, run.reply_deadline).await
-            }
+            DispatchOutcome::Deferred(pending) => self.wait(call, pending).await,
         };
-        if consent::requested_ask(&response).is_some()
-            && response.data["deleted"]
-                .as_array()
-                .is_none_or(Vec::is_empty)
-        {
+        if consent::requested_ask(&response).is_some() {
             if rules_only {
                 response.data[ASK_RULES_ONLY] = json!(true);
             }
@@ -222,14 +217,12 @@ impl Run {
 
     /// Keep the pending handler in the permission task. If the running tool
     /// needs another outside-project grant, the task can still ask the host.
-    async fn wait(&self, call: &Call, mut pending: PendingResponse, deadline: Instant) -> Response {
+    async fn wait(&self, call: &Call, mut pending: PendingResponse) -> Response {
         loop {
             if let Some(response) = (pending.poll)(&self.ctx) {
                 return response;
             }
-            if Instant::now() >= deadline
-                || !active_tool_call_is_registered(&call.active, call.route, call.corr)
-            {
+            if !active_tool_call_is_registered(&call.active, call.route, call.corr) {
                 if let Some(token) = pending.cancellation.take() {
                     token.request_cancel();
                 }
@@ -247,7 +240,7 @@ impl Run {
             let interval = pending.poll_interval().unwrap_or(PENDING_POLL_INTERVAL);
             tokio::select! {
                 _ = self.wake.notified() => {},
-                _ = tokio::time::sleep_until((Instant::now() + interval).min(deadline).into()) => {},
+                _ = tokio::time::sleep(interval) => {},
             }
         }
     }

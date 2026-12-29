@@ -1045,6 +1045,9 @@ pub(super) fn requested_ask(response: &Response) -> Option<AccessGrant> {
     if response.success
         || response.data.get("code").and_then(Value::as_str)
             != Some(crate::access_policy::ACCESS_ASK_REQUIRED)
+        // A delete batch that changed files owes its partial result. Replaying
+        // it as if it only performed a permission check can delete more files.
+        || response.data["deleted"].as_array().is_some_and(|paths| !paths.is_empty())
     {
         return None;
     }
