@@ -3,7 +3,7 @@
 use super::super::decision::{closed_argument, one_line};
 use super::super::{
     check_directory,
-    results::{StartAudit, StartOutcome, StartReason, Visibility},
+    results::{InputWarning, StartAudit, StartOutcome, StartReason, Visibility},
     shims::trusted_sudo,
     shown_call,
     sudo_check::{self, Password},
@@ -17,7 +17,7 @@ use crate::local_secret::{sudo, sudo_approval, sudo_shape};
 use crate::secret::vault::Material;
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::time::{Duration, Instant};
 
@@ -138,17 +138,6 @@ pub(super) async fn adjudicate(
     if let Err(error) = sudo::validate_account(&command) {
         return refuse(&mut connection, error.render_for(Program::Sudo)).await;
     }
-    if matches!(next, Next::Password) {
-        let Ok(input) = start.descriptors.stdin.as_fd().try_clone_to_owned() else {
-            return protocol(&mut connection).await;
-        };
-        if !tokio::task::spawn_blocking(move || password_start_has_no_input(input.as_fd()))
-            .await
-            .unwrap_or(false)
-        {
-            return protocol(&mut connection).await;
-        }
-    }
     let Some(turn) = target.queue.enter().await else {
         return refuse(&mut connection, QUEUE_FULL.to_owned()).await;
     };
@@ -222,6 +211,8 @@ pub(super) async fn adjudicate(
             Ok(())
         }
         Next::Password => {
+            let input_not_passed = input_not_passed_line(&command.command_words[0]);
+            let unread_input = InputWarning::for_sudo(&command.command_words[0]);
             let approved =
                 ask_password(&options, &inputs, &target, &start, command, &shown, slot).await;
             let (argv, approval) = match approved {
@@ -252,6 +243,8 @@ pub(super) async fn adjudicate(
                 approval,
                 identity,
                 shown,
+                input_not_passed,
+                unread_input,
                 notices,
                 open,
                 received_at,
@@ -306,52 +299,28 @@ async fn unavailable(connection: &mut Connection, shown: &str) -> super::super::
     .await
 }
 
-/// A pending pipe is not EOF. Do not change the flags on the client's open
-/// file description, consume its bytes, or open a card for unsupported input.
-fn password_start_has_no_input(input: BorrowedFd<'_>) -> bool {
-    use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
-    let Ok(input) = input.try_clone_to_owned().map(std::fs::File::from) else {
-        return false;
+fn input_not_passed_line(command: &str) -> String {
+    use std::borrow::Cow;
+    let name = Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str());
+    let name = match name {
+        Some(_) if matches!(aft_base::log_redact::aft_redactor(command), Cow::Owned(_)) => {
+            "`(hidden)`".to_owned()
+        }
+        Some(name)
+            if name
+                .chars()
+                .all(|ch| !ch.is_control() && !matches!(ch, '`' | '\u{2028}' | '\u{2029}')) =>
+        {
+            match aft_base::log_redact::aft_redactor(name) {
+                Cow::Borrowed(_) => format!("`{name}`"),
+                Cow::Owned(_) => "`(hidden)`".to_owned(),
+            }
+        }
+        _ => "the command".to_owned(),
     };
-    let Ok(meta) = input.metadata() else {
-        return false;
-    };
-    if meta.file_type().is_char_device() {
-        return std::fs::metadata("/dev/null").is_ok_and(|null| meta.rdev() == null.rdev());
-    }
-    let fd = input.as_raw_fd();
-    let mut byte = [0u8];
-    if meta.is_file() {
-        // SAFETY: SEEK_CUR with a zero displacement leaves the offset intact.
-        let offset = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
-        return offset >= 0 && matches!(input.read_at(&mut byte, offset as u64), Ok(0));
-    }
-    if meta.file_type().is_socket() {
-        // SAFETY: byte remains allocated and only this byte can be written.
-        return unsafe {
-            libc::recv(
-                fd,
-                byte.as_mut_ptr().cast(),
-                1,
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-            )
-        } == 0;
-    }
-    let mut poll = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: poll points to one initialized descriptor, and the wait is zero.
-    if !meta.file_type().is_fifo()
-        || unsafe { libc::poll(&mut poll, 1, 0) } <= 0
-        || poll.revents & libc::POLLHUP == 0
-    {
-        return false;
-    }
-    let mut available: libc::c_int = 0;
-    // SAFETY: FIONREAD writes the byte count to one initialized integer.
-    unsafe { libc::ioctl(fd, libc::FIONREAD, &mut available) == 0 && available == 0 }
+    format!("AFT couldn't see that `sudo` started {name}, so it passed on no input and ended it.")
 }
 
 async fn ask_password(
@@ -436,6 +405,8 @@ async fn run_password(
     approved: Approved<Material>,
     identity: ProgramIdentity,
     shown: String,
+    input_not_passed: String,
+    unread_input: InputWarning,
     notices: Vec<String>,
     open: bool,
     received_at: Instant,
@@ -486,16 +457,20 @@ async fn run_password(
                         return Err(io::ErrorKind::PermissionDenied.into());
                     }
                 };
-                reply(&mut stream, Reply::Started { shown_call: Some(shown.clone()), notices })?;
-                started = true;
                 sudo::start_at_door(
                     handoff,
                     sudo::StartIo {
                         workdir: &cwd,
                         directory: Some(directory),
+                        stdin: Some(start.descriptors.stdin.into()),
                         stdout: start.descriptors.stdout.into(),
                         stderr: start.descriptors.stderr.into(),
                         give_way: false,
+                    },
+                    || {
+                        reply(&mut stream, Reply::Started { shown_call: Some(shown.clone()), notices })?;
+                        started = true;
+                        Ok(())
                     },
                 )
                 .map_err(|error| {
@@ -510,31 +485,41 @@ async fn run_password(
         let end = match result {
             Ok((mut child, finish)) => {
                 let pid = child.id();
-                let status = wait_for_sudo(&mut child, &stream);
-                finish(status.is_some());
+                let (status, stalled_input) = wait_for_sudo(&mut child, &stream);
+                let input_stalled = stalled_input.is_some();
+                let lost_input = sudo::finish_door_input(pid);
+                let warning = (lost_input && !input_stalled && status.as_ref().is_some_and(|s| s.signal().is_none()))
+                    .then_some(unread_input);
+                finish(status.is_some(), warning);
                 if let Some(error) = sudo::finish_capture(pid) {
                     failure = Some(error.render());
                 }
                 if status.is_none() {
                     std::thread::spawn(move || {
                         let _ = child.wait();
+                        // A root survivor may still be reading. Do not pass
+                        // it an EOF in place of the input that was withheld.
+                        drop(stalled_input);
                     });
                 }
                 audit.settle("sudo", StartOutcome::Executed);
-                match status {
-                    Some(status) => status.signal().map_or_else(
+                match (input_stalled, status) {
+                    (true, _) => End::SudoInputNotPassed { line: input_not_passed },
+                    (false, Some(status)) => status.signal().map_or_else(
                         || End::Exit {
                             code: status.code().unwrap_or(126),
                         },
                         |signal| End::Signal { signal },
                     ),
-                    None => End::Exit { code: 126 },
+                    (false, None) => End::Exit { code: 126 },
                 }
             }
             Err(_) => {
                 audit.settle("sudo", StartOutcome::ApprovedNotExecuted);
                 if !started {
-                    return reply(&mut stream, Reply::Refused { reason: stop });
+                    return reply(&mut stream, Reply::Refused {
+                        reason: failure.map_or(stop, |line| Stop::Line { line }),
+                    });
                 }
                 End::Exit { code: 126 }
             }
@@ -549,12 +534,21 @@ async fn run_password(
 fn wait_for_sudo(
     child: &mut crate::posix_spawn::Child,
     client: &std::os::unix::net::UnixStream,
-) -> Option<std::process::ExitStatus> {
+) -> (Option<std::process::ExitStatus>, Option<std::fs::File>) {
     let pid = child.id() as i32;
     let mut stop = None;
+    let mut stalled_input = None;
     loop {
-        if let Some(status) = child.try_wait().ok()? {
-            return Some(status);
+        if stalled_input.is_none() {
+            stalled_input = sudo::take_stalled_input(child.id());
+            if stalled_input.is_some() && stop.is_none() {
+                unsafe { libc::kill(-pid, libc::SIGTERM) };
+                stop = Some(Instant::now());
+            }
+        }
+        match child.try_wait() {
+            Ok(None) => {}
+            result => return (result.ok().flatten(), stalled_input),
         }
         let mut signal: u8 = 0;
         // SAFETY: recv can write at most one byte to signal, without changing
@@ -571,6 +565,7 @@ fn wait_for_sudo(
                 libc::kill(-pid, i32::from(signal));
             },
             0 if stop.is_none() => {
+                sudo::stop_door_input(child.id());
                 unsafe {
                     libc::kill(-pid, libc::SIGTERM);
                 }
@@ -582,7 +577,7 @@ fn wait_for_sudo(
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
-            return child.try_wait().ok().flatten();
+            return (child.try_wait().ok().flatten(), stalled_input);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -591,7 +586,6 @@ fn wait_for_sudo(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn sudo_check_chooses_one_card_and_only_falls_back_when_nobody_can_be_asked() {
@@ -638,16 +632,11 @@ mod tests {
     }
 
     #[test]
-    fn sudo_check_only_accepts_observed_empty_stdin_for_password_custody() {
-        let null = std::fs::File::open("/dev/null").unwrap();
-        assert!(password_start_has_no_input(null.as_fd()));
-        let (input, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        assert!(!password_start_has_no_input(input.as_fd()));
-        peer.write_all(b"input").unwrap();
-        drop(peer);
-        assert!(!password_start_has_no_input(input.as_fd()));
-        let (input, peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        drop(peer);
-        assert!(password_start_has_no_input(input.as_fd()));
+    fn sudo_timeout_names_only_the_target_program() {
+        assert_eq!(
+            input_not_passed_line("/usr/bin/tee"),
+            "AFT couldn't see that `sudo` started `tee`, so it passed on no input and ended it."
+        );
+        assert_eq!(input_not_passed_line("/bad\nname"), "AFT couldn't see that `sudo` started the command, so it passed on no input and ended it.");
     }
 }

@@ -79,7 +79,7 @@ fn check_readable(value: &OsStr) -> Result<&str, ShowError> {
     Ok(text)
 }
 
-fn quote(text: &str) -> String {
+pub(super) fn quote(text: &str) -> String {
     if text.contains(['\n', '\t', '\u{2028}', '\u{2029}']) {
         let mut quoted = String::from("$'");
         for ch in text.chars() {

@@ -113,6 +113,7 @@ impl PreparedStart {
             shown_call: self.call.shown.clone(),
             visibility: self.visibility,
             outcome: StartOutcome::OutcomeUnknown,
+            input_warning: None,
         })
     }
 
