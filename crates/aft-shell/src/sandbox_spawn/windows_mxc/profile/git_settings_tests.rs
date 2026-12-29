@@ -24,10 +24,20 @@ fn repository(home: &Path, root: &Path) {
 
 /// The resolved path as Git takes it, without Windows' verbatim prefix.
 fn plain(path: &Path) -> PathBuf {
-    let path = path.canonicalize().unwrap();
+    unprefixed(&path.canonicalize().unwrap())
+}
+
+fn unprefixed(path: &Path) -> PathBuf {
     #[cfg(windows)]
-    let path = aft_base::windows_path::normalize_windows_path(&path);
-    path
+    return aft_base::windows_path::normalize_windows_path(path);
+    #[cfg(not(windows))]
+    path.to_path_buf()
+}
+
+/// The profile's own resolved paths keep the verbatim prefix; the launcher
+/// removes it from its request.
+fn has(paths: &[PathBuf], path: &Path) -> bool {
+    paths.iter().any(|listed| unprefixed(listed) == path)
 }
 
 /// Git spells the paths with `/` also on Windows.
@@ -187,15 +197,15 @@ fn mxc_profile_makes_the_worktree_settings_readable_once_git_asks_for_them() {
     };
 
     let before = build();
-    assert!(before.write_deny.contains(&own));
+    assert!(has(&before.write_deny, &own));
     assert!(!own.exists(), "Git doesn't read the file yet");
 
     let set = ["config", "extensions.worktreeConfig", "true"];
     assert!(git(&base, &root, &set).status.success());
     let after = build();
     assert_eq!(fs::read(&own).unwrap(), b"");
-    assert!(after.write_deny.contains(&own));
-    assert!(after.data_policy.read_allow.contains(&own));
+    assert!(has(&after.write_deny, &own));
+    assert!(has(&after.data_policy.read_allow, &own));
 
     fs::write(&own, "[core]\n\tsparseCheckout = true\n").unwrap();
     build();
@@ -227,7 +237,7 @@ fn mxc_profile_lets_a_linked_checkout_look_up_the_shared_head() {
     let roots: Vec<PathBuf> = vec![linked.clone()];
     add(&mut profile, &linked, &roots, true).unwrap();
     let head = main.join(".git/HEAD");
-    assert!(profile.data_policy.read_allow.contains(&head));
-    assert!(!profile.data_policy.write_allow.contains(&head));
-    assert!(profile.data_policy.deny.contains(&main));
+    assert!(has(&profile.data_policy.read_allow, &head));
+    assert!(!has(&profile.data_policy.write_allow, &head));
+    assert!(has(&profile.data_policy.deny, &main));
 }
