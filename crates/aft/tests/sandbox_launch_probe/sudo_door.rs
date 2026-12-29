@@ -348,7 +348,8 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
             *late-input*) : > "$2.ready"; exec "$@" ;;
             *no-prompt-tee*|*large-input*) exec "$@" ;;
             *delayed-login*)
-                /bin/bash -c 'IFS= read -r -t 3 extra; [ "$?" -gt 128 ]' || exit 89
+                # The bash of macOS gives the same status for a timeout and the end of input.
+                /bin/bash -c 'SECONDS=0; ! IFS= read -r -t 3 extra && [ "$SECONDS" -ge 2 ]' || exit 89
                 exec "$@" ;;
             *interpreter*) exec /bin/bash "$@" ;;
             *pam-retry*)

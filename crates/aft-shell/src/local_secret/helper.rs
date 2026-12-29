@@ -1053,7 +1053,8 @@ fn door_peer_connected(stream: &Stream) -> bool {
     use std::os::fd::AsRawFd;
     let mut status = libc::pollfd {
         fd: stream.as_raw_fd(),
-        events: 0,
+        // macOS reports a hangup only when it's asked for.
+        events: libc::POLLHUP,
         revents: 0,
     };
     // Signal bytes belong to the supervisor; hangup detection must not read them.

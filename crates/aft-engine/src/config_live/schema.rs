@@ -435,6 +435,10 @@ fn declare(
             declare(child, &child_path, None, &description, is_harness);
         }
     }
+    // The branches of a string only name its values; they aren't settings.
+    if node.get("type") == Some(&json!("string")) {
+        return;
+    }
     if let Some(branches) = node.get_mut("oneOf").and_then(Value::as_array_mut) {
         for branch in branches {
             declare(branch, path, None, &description, harness);
