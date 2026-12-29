@@ -1,0 +1,1 @@
+- The move tool now explains how to rename a folder in the shell.

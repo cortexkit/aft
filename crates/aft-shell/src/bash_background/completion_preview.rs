@@ -299,7 +299,7 @@ pub(super) const RESTART_PREVIEW_WITHHELD: &str =
 pub(super) const RESTART_WATCH_PREVIEW_WITHHELD: &str =
     "Output preview withheld: this task's secret values aren't available after the daemon restarted.";
 pub(super) const TRUNCATED_PREVIEW_WITHHELD: &str =
-    "Output preview withheld because intact output is unavailable for credential masking; use bash_status.";
+    "Part of the output is left out here, because it could show part of a password or key. Read it again when the command has written more or has ended.";
 
 /// Prefer whole lines for masking. At a cut, this much surrounding context
 /// covers the bounded formats and exact values, including JSON secret values.

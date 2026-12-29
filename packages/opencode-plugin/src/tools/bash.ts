@@ -746,7 +746,7 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
         .enum(["screen", "raw", "both"])
         .optional()
         .describe(
-          "PTY output rendering mode. Defaults to screen for PTY tasks and preserves existing behavior for piped tasks when omitted.",
+          "For a PTY task: `screen` (the default), `raw` or `both`. For any other running command, `raw` without offsets shows the latest 8 KiB of its output, with credentials masked.",
         ),
     },
     execute: async (args, context) => {
