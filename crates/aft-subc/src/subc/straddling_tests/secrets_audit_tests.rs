@@ -1,5 +1,7 @@
 use super::*;
-use aft_engine::test_bridge::bash_remote::{LaunchTestExt as _, RuntimeTestExt as _};
+use aft_engine::test_bridge::bash_remote::{
+    BgTaskRegistryTestExt as _, LaunchTestExt as _, RuntimeTestExt as _,
+};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
@@ -997,6 +999,7 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
             struct Approvals {
                 runtime: tokio::runtime::Handle,
                 detached: Arc<std::sync::atomic::AtomicUsize>,
+                asked: AtomicBool,
                 expire: AtomicBool,
             }
             impl SecretConsentTransport for Approvals {
@@ -1008,13 +1011,20 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
                     _: SecretConsentRequest,
                     cancel: Cancellation,
                 ) -> Pin<Box<dyn Future<Output = ConsentOutcome> + Send>> {
+                    self.asked.store(true, Ordering::SeqCst);
+                    // All commands with this key share one card and one wait,
+                    // so the expiry has to end a wait that already runs.
                     Box::pin(async move {
-                        if self.expire.load(Ordering::SeqCst) {
-                            ConsentOutcome::Expired
-                        } else {
-                            cancel.cancelled().await;
-                            ConsentOutcome::Cancelled
+                        while !self.expire.load(Ordering::SeqCst) {
+                            let pause = Duration::from_millis(20);
+                            if tokio::time::timeout(pause, cancel.cancelled())
+                                .await
+                                .is_ok()
+                            {
+                                return ConsentOutcome::Cancelled;
+                            }
                         }
+                        ConsentOutcome::Expired
                     })
                 }
                 fn detach(
@@ -1040,6 +1050,7 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
             let approvals = Arc::new(Approvals {
                 runtime: runtime.handle().clone(),
                 detached: detached.clone(),
+                asked: AtomicBool::new(false),
                 expire: AtomicBool::new(false),
             });
             crate::secret::consent::install_transport(Some(approvals.clone()));
@@ -1067,8 +1078,16 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
                 vault.clone(),
                 &command,
                 false,
-                json!({"timeout": 6000}),
+                json!({"timeout": 60_000}),
             ));
+            // The first request of a process can take seconds until it's
+            // here, so the time limit starts to count with the open card.
+            crate::local_secret::finished_result_tests::wait_for("card", || {
+                approvals.asked.load(Ordering::SeqCst)
+            });
+            f.ctx
+                .bash_background()
+                .set_hard_kill_limit_ms_for_test(&id, "secret-bash", 1);
             f.wait_terminal(&id);
             let snapshot = f
                 .ctx

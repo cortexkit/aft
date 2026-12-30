@@ -1095,6 +1095,8 @@ fn json_outline_works() {
     assert!(aft.shutdown().success());
 }
 
+/// Callers hold `process_env_lock`: the daemon fixture sets `AFT_STORAGE_DIR`
+/// for the whole process, which would move the page cache into its own folder.
 fn large_url_context(project: &Path, storage: &Path) -> AppContext {
     aft_tools::tools_test_support::test_context(
         Box::new(aft::parser::TreeSitterProvider::new()),
@@ -1124,6 +1126,7 @@ fn send_large_url(ctx: &AppContext, request: serde_json::Value) -> Response {
 
 #[test]
 fn body_size_cap() {
+    let _env = crate::test_helpers::process_env_lock();
     let project = TempDir::new().unwrap();
     let storage = TempDir::new().unwrap();
     let body = format!("# Large\n{}", "x".repeat(11 * 1024 * 1024));
@@ -1172,6 +1175,7 @@ fn oversized_json_server() -> MockServer {
 
 #[test]
 fn url_json_download_and_miss_are_bounded() {
+    let _env = crate::test_helpers::process_env_lock();
     let project = TempDir::new().unwrap();
     let storage = TempDir::new().unwrap();
     let server = oversized_json_server();
@@ -1371,6 +1375,7 @@ fn url_markdown_rendering_and_heading_misses_are_bounded() {
 
 #[test]
 fn changelog_url_zoom_respects_final_byte_and_line_limits() {
+    let _env = crate::test_helpers::process_env_lock();
     const MARKDOWN: &str = include_str!("../fixtures/url_markdown/changelog.md");
     let project = TempDir::new().unwrap();
     let storage = TempDir::new().unwrap();
@@ -1458,6 +1463,7 @@ fn url_plain_text_does_not_dump_body_on_heading_miss() {
 
 #[test]
 fn url_unknown_download_size_and_split_utf8_are_disclosed() {
+    let _env = crate::test_helpers::process_env_lock();
     let project = TempDir::new().unwrap();
     let storage = TempDir::new().unwrap();
     let body = format!("{{\"tree\":\"{}\"}}", "界".repeat(4 * 1024 * 1024));
