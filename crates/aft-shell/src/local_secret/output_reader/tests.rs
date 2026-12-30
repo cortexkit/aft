@@ -66,6 +66,14 @@ fn output_reader_keeps_masking_both_pipes_after_control_owner_leaves() {
         largest < 128 * 1024,
         "reader allocated {largest} bytes at once for streamed output"
     );
+    // A command that a parallel test starts just now can hold a copy of the lock
+    // until it runs its program.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while status(&probe).unwrap() == (ReaderStatus::Active { withheld: false })
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(
         status(&probe).unwrap(),
         ReaderStatus::Complete { withheld: false }

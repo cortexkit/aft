@@ -192,6 +192,14 @@ impl BgTaskRegistry {
     where
         F: FnOnce(&mut PersistedTask),
     {
+        // The end's hints are found before this write. Drop the list they came
+        // from here, so that no reader of an ended record meets it.
+        let update = |metadata: &mut PersistedTask| {
+            update(metadata);
+            if metadata.is_terminal() {
+                super::super::closed_login::drop_program_floor(metadata);
+            }
+        };
         self.check_attached_for_metadata_write()?;
         let layout = resolve_task_layout(&task.paths.session_dir, &task.paths.task_id)?;
         let mut json_writes = task.db_write_order.lock_json_writes();

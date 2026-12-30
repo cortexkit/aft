@@ -55,6 +55,35 @@ impl AppContext {
         self.validate_read_path_with_approval(req_id, session_id, path, ReadPathPurpose::File, true)
     }
 
+    pub(super) fn validate_read_path_with_approval(
+        &self,
+        req_id: &str,
+        session_id: &str,
+        path: &Path,
+        purpose: ReadPathPurpose,
+        allow_approval: bool,
+    ) -> Result<PathBuf, Response> {
+        let rooted = self.resolve_relative_path(path);
+        if !self.on_unapproved_share(req_id, &rooted) {
+            self.output_files
+                .restore_for_policy(self, session_id, &rooted);
+        }
+        let result = self.validate_path_with_artifact_session(
+            req_id,
+            path,
+            Some(session_id),
+            purpose,
+            allow_approval,
+        );
+        if crate::context::confinement::for_request(req_id) {
+            // Canonical targets and symlink destinations are private outside the
+            // fence. Always report the caller's spelling, including on failure.
+            result.map_err(|_| crate::context::confinement::refusal(req_id, path))
+        } else {
+            result
+        }
+    }
+
     /// Open `path`, which a call names, if a runner saved the whole text of a
     /// cut tool result there for the calling session. `None` for every other
     /// path: the usual rules decide then, and they close the folder of saved
@@ -151,7 +180,8 @@ impl AppContext {
     }
 
     /// Apply the regular read policy to a discovered outline leaf, reusing its
-    /// resolved path for ownership lookups.
+    /// resolved path for ownership lookups. The caller must probe ordinary
+    /// leaves by opening them with the bounded, checked content reader.
     #[doc(hidden)]
     pub fn validate_discovered_outline_path(
         &self,

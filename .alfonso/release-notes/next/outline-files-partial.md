@@ -1,0 +1,1 @@
+- A file-tree outline returns the rows it has when a slow folder runs out of time, and tells you what it could not read.

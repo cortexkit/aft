@@ -1,0 +1,1 @@
+- What `ck doctor` says about a damaged database no longer names your account, so you can put it into a public report.

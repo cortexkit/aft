@@ -453,6 +453,20 @@ fn the_time_limit_stops_the_scan_itself() {
 }
 
 #[test]
+fn the_time_can_end_while_the_scan_looks_for_the_reason() {
+    let source = "eval \"$X\"";
+    let language = tree_sitter_bash::LANGUAGE.into();
+    let tree = super::super::scan_limit::parse(source, &language).unwrap();
+    let command = tree.root_node().child(0).unwrap();
+    let active = Active::start(PathBuf::from("/"), Instant::now());
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::cannot_read::<()>(command, source)
+    }));
+    assert!(ended.unwrap_err().is::<super::Stopped>());
+    assert!(active.finish().unwrap().limited);
+}
+
+#[test]
 fn powershell_lines_are_read_as_powershell() {
     let world = world();
     let read = |line: &str| {

@@ -7545,35 +7545,6 @@ impl AppContext {
         )
     }
 
-    fn validate_read_path_with_approval(
-        &self,
-        req_id: &str,
-        session_id: &str,
-        path: &Path,
-        purpose: ReadPathPurpose,
-        allow_approval: bool,
-    ) -> Result<std::path::PathBuf, crate::protocol::Response> {
-        let rooted = self.resolve_relative_path(path);
-        if !self.on_unapproved_share(req_id, &rooted) {
-            self.output_files
-                .restore_for_policy(self, session_id, &rooted);
-        }
-        let result = self.validate_path_with_artifact_session(
-            req_id,
-            path,
-            Some(session_id),
-            purpose,
-            allow_approval,
-        );
-        if crate::context::confinement::for_request(req_id) {
-            // Canonical targets and symlink destinations are private outside the
-            // fence. Always report the caller's spelling, including on failure.
-            result.map_err(|_| crate::context::confinement::refusal(req_id, path))
-        } else {
-            result
-        }
-    }
-
     pub fn validate_search_path(
         &self,
         req_id: &str,
@@ -8127,7 +8098,10 @@ impl AppContext {
                 (resolved, identity),
                 &policy,
                 (operation, preserve_final),
-                purpose,
+                (
+                    purpose,
+                    owned_artifact || canonical_read.is_none() || !links.is_empty(),
+                ),
             ),
             AccessDecision::Ask => {
                 if !allow_approval {
@@ -8145,7 +8119,7 @@ impl AppContext {
                     (resolved, identity),
                     &policy,
                     (operation, preserve_final),
-                    purpose,
+                    (purpose, true),
                 )
             }
             AccessDecision::Deny(denial) => Err(path_access::denial_response(
