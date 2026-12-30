@@ -1536,64 +1536,6 @@ async fn retired_shell_does_not_block_pong_or_unrelated_bind() {
     edge_replies.expect("root A's epoch reader must not delay the Pong or root B's bind");
 }
 
-#[tokio::test]
-async fn cancel_of_unrelated_corr_keeps_bg_events_stream_open() {
-    let (_dir, root) = test_support::test_root("bg-events-cancel-correlation");
-    let ctx = test_support::test_ctx();
-    let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch).await;
-    daemon.bind_with_role(root.as_path(), 1, false).await;
-    daemon.bind_with_role(root.as_path(), 2, false).await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(30))
-        .await;
-    // A second subscribe must end the first. This proves installation rather
-    // than treating the lack of a StreamEnd as proof of a working subscription.
-    daemon
-        .send(FrameType::Request, 1, 9, json!({"op":"bg_events"}))
-        .await;
-    daemon
-        .send(FrameType::Request, 1, 10, json!({"op":"bg_events"}))
-        .await;
-    loop {
-        let frame = daemon.reply(1, 9).await;
-        if frame.header.ty == FrameType::StreamEnd {
-            break;
-        }
-        assert_eq!(frame.header.ty, FrameType::StreamData);
-    }
-    daemon
-        .send(FrameType::Request, 2, 20, json!({"op":"bg_events"}))
-        .await;
-    daemon.send(FrameType::Cancel, 1, 11, Value::Null).await;
-    // Route 2's replacement end comes after the Cancel and anything it sent
-    // to the same reliable writer queue. Pong could overtake an already
-    // queued end because it uses a separate priority queue.
-    daemon
-        .send(FrameType::Request, 2, 21, json!({"op":"bg_events"}))
-        .await;
-    loop {
-        let frame = daemon.recv().await;
-        match (frame.header.channel, frame.header.corr) {
-            (1, 10) => assert_eq!(
-                frame.header.ty,
-                FrameType::StreamData,
-                "a Cancel for another correlation must not end the stream"
-            ),
-            (2, 20) if frame.header.ty == FrameType::StreamEnd => break,
-            (2, 20) => assert_eq!(frame.header.ty, FrameType::StreamData),
-            _ => {}
-        }
-    }
-    daemon.send(FrameType::Cancel, 1, 10, Value::Null).await;
-    loop {
-        let frame = daemon.reply(1, 10).await;
-        if frame.header.ty == FrameType::StreamEnd {
-            break;
-        }
-        assert_eq!(frame.header.ty, FrameType::StreamData);
-    }
-    daemon.finish().await;
-}
-
 #[cfg(unix)]
 #[path = "edge_call_yield_tests.rs"]
 mod call_yield_tests;

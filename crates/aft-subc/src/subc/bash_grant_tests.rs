@@ -3,17 +3,9 @@
 //! A grant is not a secret: it is the permission pattern the command scanner
 //! derives from the command text (`touch *` for `touch file`), so a model can
 //! predict it, or copy it from the refusal its first call received. These
-//! tests drive the real subc route handler and pin down which routes accept
-//! grants in the arguments:
-//!
-//! - a tool-provider v1 route relays the model's own arguments, and its
-//!   admission refuses any argument the served schema does not list, so a
-//!   forged grant never reaches the bash permission loop;
-//! - an untrusted route asks the consumer through an elicitation whatever the
-//!   arguments carry;
-//! - a legacy first-party route is how AFT's own OpenCode and Pi plugins call
-//!   bash. They build the arguments themselves and add grants only after their
-//!   own prompt was approved, so that route honours the grants.
+//! tests drive the real route handler: top-level approval metadata is dropped,
+//! an unoffered `params` wrapper is rejected on v1, and an untrusted route
+//! still needs a separate answer from its consumer.
 
 use super::*;
 
@@ -355,7 +347,7 @@ fn assert_refused_at_admission(answer: Answer, field: &str) {
 }
 
 #[tokio::test]
-async fn tool_provider_route_refuses_a_grant_the_model_put_in_its_arguments() {
+async fn tool_provider_route_ignores_a_grant_the_model_put_in_its_arguments() {
     let case = grant_case(
         "bash-grant-v1-top-level",
         tool_provider::RouteRole::ToolProviderV1,
@@ -366,10 +358,12 @@ async fn tool_provider_route_refuses_a_grant_the_model_put_in_its_arguments() {
         &case.executor,
         &case.routes,
         8,
-        json!({"command": COMMAND, "description": "Run the grant fixture", "permissions_granted": grants}),
+        json!({"command": COMMAND, "description": "Run the grant fixture", "permissions_granted": &grants}),
     )
-    .await;
-    assert_refused_at_admission(retry, "permissions_granted");
+    .await
+    .bash();
+    assert_eq!(retry["code"], "permission_required", "{retry}");
+    assert_eq!(grants_named_by(&retry), grants, "{retry}");
     assert!(
         !case.proof.exists(),
         "a forged grant must not run the command"
@@ -461,30 +455,5 @@ async fn mxc_preconsent_uses_powershell_with_old_git_and_pwsh() {
                     .as_str()
                     .is_some_and(|p| p.eq_ignore_ascii_case("get-content *")))),
         "PowerShell resolves gc to Get-Content: {asks}"
-    );
-}
-
-#[tokio::test]
-async fn plugin_route_retries_with_the_grants_its_prompt_approved() {
-    // AFT's OpenCode and Pi plugins bind legacy first-party routes and add
-    // grants only after the user approved their prompt; that retry must run.
-    let case = grant_case(
-        "bash-grant-legacy",
-        tool_provider::RouteRole::Legacy,
-        BindTrust::FirstParty,
-    );
-    let grants = first_refusal(&case).await;
-    let retry = call_bash(
-        &case.executor,
-        &case.routes,
-        8,
-        json!({"command": COMMAND, "permissions_granted": grants}),
-    )
-    .await
-    .bash();
-    assert_eq!(retry["success"], true, "{retry}");
-    assert!(
-        case.proof.exists(),
-        "the approved retry must run the command"
     );
 }

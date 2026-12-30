@@ -1,5 +1,5 @@
 use super::{
-    tests::{bind, registry, stamp, REMOTE},
+    tests::{bind, local_runner_bind, registry, stamp, REMOTE},
     *,
 };
 use crate::db::remote_grant_rows::{self as grants, Mode};

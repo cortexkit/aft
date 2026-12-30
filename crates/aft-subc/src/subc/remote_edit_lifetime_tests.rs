@@ -664,9 +664,10 @@ async fn remote_edit_and_scope_end_enforce_attributed_authority() {
     );
     let exercise = async {
         let mut peer = Peer::start(daemon).await;
-        let mut local = bind(90, "opencode", Value::Null, root.as_path(), "tool_provider");
-        local["principal"] = json!({"kind":"direct"});
-        reply(peer.call(0, 700, local).await);
+        reply(
+            peer.call(0, 700, local_runner_bind(90, root.as_path()))
+                .await,
+        );
         reply(
             peer.call(0, 701, worker_bind(1, "pairing-A", "remote-session"))
                 .await,

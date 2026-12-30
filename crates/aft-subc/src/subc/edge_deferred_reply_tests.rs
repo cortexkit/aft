@@ -16,8 +16,8 @@ fn dispatch_reads(request: RawRequest, ctx: &AppContext) -> Response {
     }
 }
 
-/// Leaves a finished background command unannounced, so the session's next
-/// reply lists it. Building that list reads aft.db.
+/// Leaves a finished task pending so reply finalization needs aft.db before
+/// projecting the result for delivery.
 fn leave_pending_completion(root: &Path, ctx: &AppContext, session: &str) {
     use crate::bash_background::persistence::{create_task_layout, write_task_at, PersistedTask};
 
@@ -256,15 +256,19 @@ impl SlowReplies {
     }
 }
 
-fn assert_results_with_completion(replies: &[Frame], corrs: &[u64]) {
+fn assert_inspect_results(replies: &[Frame], corrs: &[u64]) {
     let sent: Vec<_> = replies.iter().map(|frame| frame.header.corr).collect();
     assert_eq!(sent, corrs, "one terminal per call, in order");
     for frame in replies {
         let body: Value = serde_json::from_slice(&frame.body).unwrap();
         assert_eq!(frame.header.ty, FrameType::Response, "{body}");
         assert_eq!(body["isError"], false, "{body}");
-        assert_eq!(
-            body["structuredContent"]["bg_completions"][0]["task_id"], PENDING_TASK,
+        assert!(
+            body["structuredContent"]["summary"]["diagnostics"].is_object(),
+            "{body}"
+        );
+        assert!(
+            body["structuredContent"].get("bg_completions").is_none(),
             "{body}"
         );
     }
@@ -278,7 +282,7 @@ async fn slow_disk_reply_does_not_stop_another_sessions_calls() {
     if cfg!(windows) {
         slow.accepted(1).await;
         slow.loop_answers_ping(1000).await;
-        assert_results_with_completion(&slow.finish().await, &[10]);
+        assert_inspect_results(&slow.finish().await, &[10]);
         return;
     }
     // The first turn of the frame loop meets the resolved reply.
@@ -302,7 +306,7 @@ async fn slow_disk_reply_does_not_stop_another_sessions_calls() {
         }
     }
     slow.accepted(1).await;
-    assert_results_with_completion(&slow.finish().await, &[10]);
+    assert_inspect_results(&slow.finish().await, &[10]);
 }
 
 #[tokio::test]
@@ -317,7 +321,7 @@ async fn cancel_and_route_close_leave_a_reply_that_is_being_finished() {
         .send(FrameType::Goodbye, 1, 0, Value::Null)
         .await;
     slow.loop_answers_ping(1001).await;
-    assert_results_with_completion(&slow.finish().await, &[10]);
+    assert_inspect_results(&slow.finish().await, &[10]);
 }
 
 #[tokio::test]
@@ -334,7 +338,7 @@ async fn module_drain_leaves_a_reply_that_is_being_finished() {
         )
         .await;
     slow.loop_answers_ping(1000).await;
-    assert_results_with_completion(&slow.finish().await, &[10]);
+    assert_inspect_results(&slow.finish().await, &[10]);
 }
 
 #[tokio::test]
@@ -342,5 +346,5 @@ async fn deferred_replies_of_one_session_keep_their_order() {
     let mut slow = SlowReplies::start(&[10, 11]).await;
     slow.accepted(2).await;
     slow.loop_answers_ping(1000).await;
-    assert_results_with_completion(&slow.finish().await, &[10, 11]);
+    assert_inspect_results(&slow.finish().await, &[10, 11]);
 }
