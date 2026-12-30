@@ -45,7 +45,12 @@ pub(super) fn programs_on_path<'a>(
     names
         .into_iter()
         .filter_map(|name| {
-            let result = if let Some(result) = cached.programs.get(name) {
+            // Permissions and symlink targets can change without touching the PATH directory.
+            let hit = cached
+                .programs
+                .get(name)
+                .filter(|result| result.as_deref().is_none_or(executable));
+            let result = if let Some(result) = hit {
                 result.clone()
             } else {
                 let result = find(&directories, cwd, name);
