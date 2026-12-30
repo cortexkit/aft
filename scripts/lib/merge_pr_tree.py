@@ -9,7 +9,7 @@ import subprocess
 import sys
 from urllib.parse import urlencode
 
-from merge_pr_gates import OID, api, check_message, pull
+from merge_pr_gates import OID, api, check_message, pull, read_with_retries
 
 workflow_runs = import_module("legacy-ci-gate").workflow_runs
 
@@ -49,9 +49,12 @@ class Trial:
         gh = shlex.quote(os.path.abspath(os.environ["OPERATOR_GH"]))
         # Use the real operator credential helper. Carry over the operator's
         # commit identity, not other local settings such as hooks.
-        result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
-                                 "-c", f"credential.helper=!{gh} auth git-credential", *args],
-                                cwd=cwd or self.path, env=self.git_env, capture_output=True)
+        def run():
+            return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
+                                   "-c", f"credential.helper=!{gh} auth git-credential", *args],
+                                  cwd=cwd or self.path, env=self.git_env, capture_output=True)
+
+        result = read_with_retries(run) if args[0] in ("fetch", "ls-remote") else run()
         if result.returncode:
             details = (result.stderr.strip() or result.stdout.strip()).decode(errors="replace")
             raise ValueError(f"git {args[0]} failed: {details}")
