@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -30,10 +31,6 @@ impl DispatchJournal for Journal {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "requires procfs to expose hardened reader start times"
-)]
 async fn output_reader_handover_keeps_periodic_https_requests_working_across_two_restarts() {
     let server = Server::new("plain").await;
     let vault = Arc::new(FakeVault::new());
@@ -75,7 +72,7 @@ async fn output_reader_handover_keeps_periodic_https_requests_working_across_two
         .write(true)
         .open(path("lock"))
         .unwrap();
-    let started = super::super::spawn(
+    let mut started = super::super::spawn(
         [
             File::create(path("out")).unwrap(),
             File::create(path("err")).unwrap(),
@@ -85,7 +82,11 @@ async fn output_reader_handover_keeps_periodic_https_requests_working_across_two
     .unwrap();
     let socket = path("proxy.sock");
     let cookie = [17; 32];
-    let reader = ProcessIdentity::from_peer_pid(started.child.id()).unwrap();
+    let Some(reader) = super::super::peer_birth_for_test(started.child.id()) else {
+        let _ = started.child.kill();
+        let _ = started.child.wait();
+        return;
+    };
     std::fs::write(path("ca.pem"), proxy.ca_pem()).unwrap();
     let mut command = Command::new("/bin/sh");
     command

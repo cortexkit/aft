@@ -154,7 +154,7 @@ An agent can use a secret from Credential Vault in a web request without ever se
 
 If your company inspects encrypted traffic, it can read these keys, too.
 
-On macOS and Linux, a running command without a terminal can keep using saved keys, Git over HTTPS, and SSH after AFT restarts, if its sandbox can protect the command's private records. AFT doesn't resume a request that was in progress. It asks Credential Vault again on the next request, and the vault may return a card that's still open. Without a sandbox, sign-ins stop working for a command that's running while AFT restarts.
+On macOS and Linux, a running command without a terminal can keep using saved keys when AFT restarts or is updated. Git over HTTPS and SSH sign-ins can also keep working at `standard` and `strict` on macOS, and at `strict` on Linux. At `credentials`, Git and SSH sign-ins still stop when AFT restarts. Without a sandbox, sign-ins stop working for a command that's running while AFT restarts. AFT doesn't resume a request that was in progress. It asks Credential Vault again on the next request, and the vault may return a card that's still open.
 
 ### When a program starts
 

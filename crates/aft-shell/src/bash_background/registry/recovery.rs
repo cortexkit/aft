@@ -630,6 +630,26 @@ impl BgTaskRegistry {
         // this pool would fail for the same reason. Remember that across the
         // batch so disk recovery does not repeat the failing read per task.
         let mut db_ack_lookup_unavailable = matches!(&database_replay, Some(Err(_)));
+        // A project recovery can yield between disk batches. Store its card
+        // database deadline on the cursor so resuming can't start a new wait.
+        let project_database_deadline = |fallback| {
+            let Some(project) = &canonical_project else {
+                return fallback;
+            };
+            self.inner
+                .project_replay_scan
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+                .filter(|cursor| {
+                    cursor.storage_dir == storage_dir && &cursor.project_root == project
+                })
+                .map_or(fallback, |cursor| {
+                    *cursor.secret_database_deadline.get_or_insert(fallback)
+                })
+        };
+        let secret_database_deadline =
+            project_database_deadline(Instant::now() + Duration::from_secs(10));
         let tasks = match database_replay {
             _ if continuation => {
                 let batch = self.replay_session_from_disk_for_project(
@@ -840,6 +860,7 @@ impl BgTaskRegistry {
             }
         }
 
+        let secret_database_deadline = project_database_deadline(secret_database_deadline);
         for mut metadata in tasks {
             if project_root.is_none() && metadata.session_id != session_id {
                 continue;
@@ -1078,6 +1099,7 @@ impl BgTaskRegistry {
                 session_id,
                 Self::persisted_task_process_is_alive,
                 &mut db_ack_lookup_unavailable,
+                secret_database_deadline,
             )?;
         }
 
@@ -1243,6 +1265,7 @@ impl BgTaskRegistry {
             session_id,
             process_is_alive,
             &mut db_ack_lookup_unavailable,
+            Instant::now() + Duration::from_secs(10),
         )
     }
 
@@ -1253,6 +1276,7 @@ impl BgTaskRegistry {
         session_id: &str,
         process_is_alive: impl FnOnce(&PersistedTask) -> bool,
         db_ack_lookup_unavailable: &mut bool,
+        secret_database_deadline: Instant,
     ) -> Result<(), String> {
         if replay_liveness::has_live_launch_owner(&metadata) {
             return Ok(());
@@ -1381,7 +1405,7 @@ impl BgTaskRegistry {
                     memory_reason,
                 );
                 metadata.completion_delivered |= completion_was_delivered;
-                self.recover_secret_helpers(&mut metadata, &paths);
+                self.recover_secret_helpers(&mut metadata, &paths, secret_database_deadline);
                 let _ = self.persist_task(&paths, &metadata);
                 self.enqueue_replay_completion_if_needed(&mut metadata, &paths, session_id)?;
                 self.insert_rehydrated_task(metadata, paths, true)?;
@@ -1453,7 +1477,8 @@ impl BgTaskRegistry {
                     self.enqueue_replay_completion_if_needed(&mut metadata, &paths, session_id)?;
                     self.insert_rehydrated_task(metadata, paths, true)?;
                 } else if process_alive {
-                    if self.recover_secret_helpers(&mut metadata, &paths) {
+                    if self.recover_secret_helpers(&mut metadata, &paths, secret_database_deadline)
+                    {
                         // Keep the first adoption time even if AFT restarts
                         // again before the command writes its exit marker.
                         if let Err(error) = self.persist_task(&paths, &metadata) {
@@ -1501,13 +1526,18 @@ impl BgTaskRegistry {
         Ok(())
     }
 
-    fn recover_secret_helpers(&self, metadata: &mut PersistedTask, paths: &TaskPaths) -> bool {
+    fn recover_secret_helpers(
+        &self,
+        metadata: &mut PersistedTask,
+        paths: &TaskPaths,
+        database_deadline: Instant,
+    ) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if self.continue_secret_proxy(metadata, paths) {
+        if self.continue_secret_proxy(metadata, paths, database_deadline) {
             return false;
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = paths;
+        let _ = (paths, database_deadline);
         metadata.record_secret_helper_loss()
     }
 

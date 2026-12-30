@@ -1260,6 +1260,7 @@ struct ProjectReplayScanCursor {
     database_tasks: HashSet<(String, String)>,
     database_incomplete_reason: Option<&'static str>,
     database_replay_failed: bool,
+    secret_database_deadline: Option<Instant>,
     #[cfg(any(test, feature = "test-support"))]
     total_examined: usize,
 }
@@ -1276,6 +1277,7 @@ impl ProjectReplayScanCursor {
             database_tasks: HashSet::new(),
             database_incomplete_reason: None,
             database_replay_failed: false,
+            secret_database_deadline: None,
             #[cfg(any(test, feature = "test-support"))]
             total_examined: 0,
         }
@@ -1353,6 +1355,8 @@ pub(crate) struct RegistryInner {
     local_secret_masks: Arc<crate::local_secret::scrub::Sessions>,
     local_secret_scrubbing: AtomicBool,
     secret_proxies: Mutex<HashMap<String, super::secrets::SharedRuntime>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    secret_recoveries: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     /// Proxies that left `secret_proxies` and whose last lines aren't saved yet.
     stopping_secret_proxies: Mutex<HashMap<String, super::secrets::SharedRuntime>>,
     revoked_secret_authorizations: Mutex<HashSet<(String, String, u64)>>,
@@ -2352,6 +2356,8 @@ impl BgTaskRegistry {
                 memory_monitors: Mutex::new(HashMap::new()),
                 task_scopes: super::task_scope::TaskScopes::default(),
                 secret_proxies: Mutex::new(HashMap::new()),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                secret_recoveries: Mutex::new(HashMap::new()),
                 stopping_secret_proxies: Mutex::new(HashMap::new()),
                 revoked_secret_authorizations: Mutex::new(HashSet::new()),
                 #[cfg(unix)]

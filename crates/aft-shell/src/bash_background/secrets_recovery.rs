@@ -82,7 +82,7 @@ impl Runtime {
     pub(in crate::bash_background) fn recover(
         task: &ResolvedTask,
         leader: ProcessIdentity,
-        database: impl FnOnce() -> Option<CardDb>,
+        database: Option<CardDb>,
         policy_allowed: impl FnOnce(&Policy) -> bool,
     ) -> io::Result<SharedRuntime> {
         let (policy, material, lease, continuity) = secret_handover::take(task, leader)?;
@@ -127,7 +127,7 @@ impl Runtime {
                         &authorization,
                         &lifetime,
                         &waits,
-                        database(),
+                        database,
                         transport.clone(),
                     )
                 })

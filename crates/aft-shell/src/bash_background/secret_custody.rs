@@ -62,6 +62,7 @@ impl BgTaskRegistry {
         &self,
         metadata: &PersistedTask,
         paths: &TaskPaths,
+        database_deadline: Instant,
     ) -> bool {
         use crate::local_secret::caller::ProcessIdentity as ReaderIdentity;
         use crate::local_secret::refusal::Program;
@@ -78,19 +79,59 @@ impl BgTaskRegistry {
         let Ok(task) = resolve_task_layout(&paths.session_dir, &paths.task_id) else {
             return false;
         };
-        let Ok(leader) = ReaderIdentity::of_pid(pid, Program::Ssh) else {
-            return false;
+        let holds_proxy = || {
+            self.inner
+                .secret_proxies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&paths.task_id)
         };
-        let mut proxies = self
-            .inner
-            .secret_proxies
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if proxies.contains_key(&paths.task_id) {
+        if holds_proxy() {
             return true;
         }
+        if !super::super::secret_handover::offered(&task) {
+            let _ = super::super::detached_output::stop_handover(&task);
+            return false;
+        }
+        let Ok(leader) = ReaderIdentity::of_pid(pid, Program::Ssh) else {
+            let _ = super::super::detached_output::stop_handover(&task);
+            return false;
+        };
+        let db = if metadata.secret_helpers == Some(Helpers::SignIns) {
+            self.wait_for_secret_database(database_deadline)
+        } else {
+            None
+        };
+        // An on-demand recovery and the startup scan can discover the same
+        // task. Serialize their hand-overs without blocking unrelated tasks.
+        let flight = {
+            let mut flights = self
+                .inner
+                .secret_recoveries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(flight) = flights
+                .get(&paths.task_id)
+                .and_then(std::sync::Weak::upgrade)
+            {
+                flight
+            } else {
+                flights.retain(|_, flight| flight.strong_count() > 0);
+                let flight = Arc::new(Mutex::new(()));
+                flights.insert(paths.task_id.clone(), Arc::downgrade(&flight));
+                flight
+            }
+        };
+        let _claim = flight.lock().unwrap_or_else(|p| p.into_inner());
+        if holds_proxy() {
+            return true;
+        }
+        if metadata.secret_helpers == Some(Helpers::SignIns) && db.is_none() {
+            let _ = super::super::detached_output::stop_handover(&task);
+            return false;
+        }
         let allowed = |policy: &super::super::secret_handover::Policy| {
-            !self.inner.shutdown.load(Ordering::Acquire)
+            self.secret_scope_available(&policy.lifetime, &policy.authorization)
                 && metadata.scope.as_ref() == Some(&policy.lifetime)
                 && match &policy.local {
                     Some(local) => {
@@ -105,47 +146,83 @@ impl BgTaskRegistry {
                                 .is_some_and(|(_, session)| session == &metadata.session_id)
                     }
                 }
-                && !self.scope_revoked(&policy.lifetime)
-                && !self.scope_revoked(&policy.authorization)
-                && !self
-                    .inner
-                    .revoked_secret_authorizations
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .contains(&(
-                        serde_json::to_string(&policy.authorization.owner)
-                            .expect("principal is JSON"),
-                        policy.authorization.scope_ref.clone(),
-                        policy.authorization.scope_epoch,
-                    ))
         };
-        let database = || {
-            // The consent transport is installed before replay, but attaching
-            // its already-opened card database runs in a separate startup job.
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            loop {
-                if let Some(db) = self.inner.db_pool.read().ok()?.clone() {
-                    return Some(db);
-                }
-                if self.inner.shutdown.load(Ordering::Acquire) || std::time::Instant::now() >= until
-                {
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-        };
-        match super::super::secrets::Runtime::recover(&task, leader, database, allowed) {
-            Ok(runtime) => {
-                proxies.insert(paths.task_id.clone(), runtime);
-                drop(proxies);
-                aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
-                true
-            }
+        let runtime = match super::super::secrets::Runtime::recover(&task, leader, db, allowed) {
+            Ok(runtime) => runtime,
             Err(_) => {
+                if holds_proxy() {
+                    return true;
+                }
                 let _ = super::super::detached_output::stop_handover(&task);
-                false
+                return false;
             }
+        };
+        let mut proxies = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if proxies.contains_key(&paths.task_id) {
+            drop(proxies);
+            runtime
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .detach_for_restart();
+            return true;
         }
+        let mut proxy = runtime.lock().unwrap_or_else(|p| p.into_inner());
+        if ReaderIdentity::from_peer_pid(pid) != Some(leader)
+            || !self.secret_scope_available(proxy.lifetime.stamp(), proxy.authorization.stamp())
+        {
+            drop(proxies);
+            proxy.stop();
+            return false;
+        }
+        drop(proxy);
+        proxies.insert(paths.task_id.clone(), runtime);
+        drop(proxies);
+        aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
+        true
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_for_secret_database(
+        &self,
+        deadline: Instant,
+    ) -> Option<crate::local_secret::cards::CardDb> {
+        // The card database is attached by a separate startup job. The replay
+        // batch shares a deadline whether one task or several hundred need it.
+        loop {
+            if let Some(db) = self.inner.db_pool.read().ok()?.clone() {
+                return Some(db);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.inner.shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn secret_scope_available(
+        &self,
+        lifetime: &subc_protocol::scope::ScopeStamp,
+        authorization: &subc_protocol::scope::ScopeStamp,
+    ) -> bool {
+        !self.inner.shutdown.load(Ordering::Acquire)
+            && !self.scope_revoked(lifetime)
+            && !self.scope_revoked(authorization)
+            && !self
+                .inner
+                .revoked_secret_authorizations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&(
+                    serde_json::to_string(&authorization.owner).expect("principal is JSON"),
+                    authorization.scope_ref.clone(),
+                    authorization.scope_epoch,
+                ))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

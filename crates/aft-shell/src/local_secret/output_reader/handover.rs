@@ -23,8 +23,6 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -33,9 +31,11 @@ pub(crate) use wire::Material;
 pub(super) const SETUP: u8 = b'H';
 const READY: &[u8] = b"+";
 const STOP: u8 = b'X';
+const STOP_UNCLAIMED: u8 = b'U';
 const LIMIT: Duration = Duration::from_secs(2);
 const TAKE_LIMIT: Duration = Duration::from_secs(10);
 const ATTEMPT_INTERVAL: Duration = Duration::from_millis(250);
+const LEADER_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct Bootstrap<'a> {
     /// Short address for the socket in the task's private control directory.
@@ -188,28 +188,33 @@ fn receive_ready(exchange: &Exchange<'_>) -> io::Result<()> {
 }
 
 pub(super) struct Offer {
-    stop: Arc<AtomicBool>,
+    wake: UnixDatagram,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Offer {
     pub(super) fn install(peer: UnixStream) -> io::Result<Self> {
         let offer = HeldOffer::install(peer)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
+        let (wake, worker_wake) = UnixDatagram::pair()?;
+        wake.set_nonblocking(true)?;
+        worker_wake.set_nonblocking(true)?;
         // An unauthenticated caller can wait out the challenge, but must
         // never stall the reader's output masking or pipe draining.
         let worker = std::thread::Builder::new()
             .name("aft-sign-in-handover".into())
-            .spawn(move || offer.serve(&stopped))?;
+            .spawn(move || offer.serve(&worker_wake))?;
         Ok(Self {
-            stop,
+            wake,
             worker: Some(worker),
         })
     }
 
     pub(super) fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
+        let _ = self.wake.send(&[STOP]);
+    }
+
+    pub(super) fn stop_unclaimed(&self) {
+        let _ = self.wake.send(&[STOP_UNCLAIMED]);
     }
 }
 
@@ -291,9 +296,7 @@ impl HeldOffer {
         Ok(offer)
     }
 
-    /// False means explicit revocation or the end of the command. An invalid
-    /// attempt does not revoke the offer or delay the next attempt indefinitely.
-    fn serve(mut self, stop: &AtomicBool) {
+    fn serve(mut self, wake: &UnixDatagram) {
         let Some(active) = &self.active else {
             return;
         };
@@ -302,56 +305,109 @@ impl HeldOffer {
         {
             return;
         }
-        while !stop.load(Ordering::Acquire) && self.tick(stop) {
-            std::thread::sleep(Duration::from_millis(25));
+        let mut next_leader_check = Instant::now() + LEADER_INTERVAL;
+        loop {
+            let now = Instant::now();
+            if now >= next_leader_check {
+                if !leader_live(self.leader) {
+                    return;
+                }
+                next_leader_check = now + LEADER_INTERVAL;
+            }
+            if let Some(active) = self.active.as_mut() {
+                let mut action = [0];
+                match active.read(&mut action) {
+                    Ok(1) if action == [STOP] => return,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        ()
+                    }
+                    _ => self.active = None,
+                }
+            }
+            if self.stop_requested(wake) {
+                return;
+            }
+            let mut until = next_leader_check;
+            let target = if let Some(active) = &self.active {
+                active.as_raw_fd()
+            } else if now >= self.next_attempt {
+                if let Ok((peer, _)) = self.listener.accept() {
+                    self.next_attempt = now + ATTEMPT_INTERVAL;
+                    match self.send_to(&peer, wake) {
+                        Ok(true) => self.active = Some(peer),
+                        Ok(false) => return,
+                        Err(_) => (),
+                    }
+                    continue;
+                }
+                self.listener.as_raw_fd()
+            } else {
+                until = until.min(self.next_attempt);
+                -1 // A queued caller must not wake poll until the attempt limit is up.
+            };
+            if wait(wake, target, until).is_err() {
+                return;
+            }
         }
     }
 
-    fn tick(&mut self, stop: &AtomicBool) -> bool {
-        if !leader_live(self.leader) {
-            return false;
-        }
-        if let Some(active) = self.active.as_mut() {
-            let mut action = [0];
-            match active.read(&mut action) {
-                Ok(1) if action == [STOP] => return false,
-                Ok(0) => self.active = None,
-                Ok(_) => return true,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    return true
-                }
-                Err(_) => self.active = None,
+    fn stop_requested(&self, wake: &UnixDatagram) -> bool {
+        let mut action = [0];
+        while let Ok(1) = wake.recv(&mut action) {
+            if action == [STOP] || (action == [STOP_UNCLAIMED] && self.active.is_none()) {
+                return true;
             }
         }
-        let now = Instant::now();
-        if now >= self.next_attempt {
-            if let Ok((peer, _)) = self.listener.accept() {
-                self.next_attempt = now + ATTEMPT_INTERVAL;
-                if self.send_to(&peer, stop).is_ok() {
-                    self.active = Some(peer);
-                }
-            }
-        }
-        true
+        false
     }
 
-    fn send_to(&self, peer: &UnixStream, stop: &AtomicBool) -> io::Result<()> {
+    fn send_to(&self, peer: &UnixStream, wake: &UnixDatagram) -> io::Result<bool> {
         // Some Unix kernels inherit O_NONBLOCK at accept; the exchange uses
         // one total deadline on a blocking stream instead.
         peer.set_nonblocking(false)?;
         let exchange = Exchange::new(peer, LIMIT);
         exchange.authenticate_client(&self.cookie)?;
-        if stop.load(Ordering::Acquire) || !leader_live(self.leader) {
-            return Err(io::ErrorKind::NotFound.into());
+        if self.stop_requested(wake) || !leader_live(self.leader) {
+            return Ok(false);
         }
         self.material.write(&exchange)?;
-        peer.set_nonblocking(true)
+        peer.set_nonblocking(true)?;
+        Ok(true)
     }
+}
+
+fn wait(wake: &UnixDatagram, target: std::os::fd::RawFd, until: Instant) -> io::Result<()> {
+    let mut fds = [
+        libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: target,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let timeout = until.saturating_duration_since(Instant::now());
+    let timeout_ms = if timeout.is_zero() {
+        0
+    } else {
+        (timeout.as_millis() + 1) as libc::c_int
+    };
+    // SAFETY: fds contains two poll entries; a negative descriptor is ignored.
+    if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 impl Drop for HeldOffer {

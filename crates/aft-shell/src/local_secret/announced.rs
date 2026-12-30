@@ -38,6 +38,7 @@ pub(crate) struct Announced {
 /// Start the receiver for a prepared launch. Its destinations are fixed in the
 /// same order as the profile's sockets. The task holds the launcher end until
 /// spawn, and after that the receiver runs until the launcher closes its end.
+#[cfg(feature = "test-support")]
 pub(crate) fn route(destinations: Vec<mpsc::Sender<Announced>>) -> io::Result<OwnedFd> {
     start_router(destinations, None).map(|(launcher, _)| launcher)
 }

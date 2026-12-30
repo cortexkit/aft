@@ -24,7 +24,13 @@ fn handover_parent_process_fixture() {
         .open(address.join("owner-lock"))
         .unwrap();
     let open = |name| File::create(address.join(name)).unwrap();
-    let started = super::super::spawn([open("owner-out"), open("owner-err")], lock).unwrap();
+    let mut started = super::super::spawn([open("owner-out"), open("owner-err")], lock).unwrap();
+    let Some(reader) = super::super::peer_birth_for_test(started.child.id()) else {
+        let _ = started.child.kill();
+        let _ = started.child.wait();
+        println!("PEER_BIRTH_UNAVAILABLE");
+        return;
+    };
     let leader = Command::new("/bin/sleep")
         .arg("30")
         .stdout(started.writers[0].try_clone().unwrap())
@@ -32,7 +38,6 @@ fn handover_parent_process_fixture() {
         .spawn()
         .unwrap();
     let leader_id = ProcessIdentity::from_peer_pid(leader.id()).unwrap();
-    let reader = ProcessIdentity::from_peer_pid(started.child.id()).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let lease = started
@@ -63,19 +68,11 @@ fn handover_parent_process_fixture() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "requires procfs to expose hardened reader start times"
-)]
 fn handover_reader_retains_queue_after_original_owner_is_killed() {
     process_restart(true);
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "requires procfs to expose hardened reader start times"
-)]
 fn handover_reader_retains_queue_after_original_owner_exits() {
     process_restart(false);
 }
@@ -107,6 +104,11 @@ fn process_restart(kill: bool) {
         );
         if line.starts_with("READY ") {
             break line;
+        }
+        if line.trim_end() == "PEER_BIRTH_UNAVAILABLE" {
+            assert!(owner.wait().unwrap().success());
+            eprintln!("skipped: the test host does not expose a hardened peer's process birth");
+            return;
         }
     };
     let fields = ready
@@ -162,11 +164,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn new() -> Option<Self> {
         Self::with_leader(std::process::id())
     }
 
-    fn with_leader(pid: u32) -> Self {
+    fn with_leader(pid: u32) -> Option<Self> {
         let directory = tempfile::Builder::new()
             .prefix("aft-ho-")
             .tempdir_in(crate::local_secret::helper::socket_parent())
@@ -181,13 +183,17 @@ impl Fixture {
             .unwrap();
         let open = |name| File::create(directory.path().join(name)).unwrap();
         let mut started = super::super::spawn([open("out"), open("err")], lock).unwrap();
+        let Some(reader) = super::super::peer_birth_for_test(started.child.id()) else {
+            let _ = started.child.kill();
+            let _ = started.child.wait();
+            return None;
+        };
         started
             .control
             .install("aabbccddeeff00112233445566778899", MASK)
             .unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let reader = ProcessIdentity::from_peer_pid(started.child.id()).unwrap();
         let leader = ProcessIdentity::from_peer_pid(pid).unwrap();
         let lease = started
             .control
@@ -203,7 +209,7 @@ impl Fixture {
             })
             .unwrap();
         let lock = OpenOptions::new().write(true).open(lock_path).unwrap();
-        Self {
+        Some(Self {
             reader,
             socket,
             lease: Some(lease),
@@ -212,7 +218,7 @@ impl Fixture {
             child: started.child,
             writers: started.writers,
             directory,
-        }
+        })
     }
 
     fn take(&self) -> (Material, Lease) {
@@ -228,12 +234,10 @@ impl Drop for Fixture {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "requires procfs to expose hardened reader start times"
-)]
 fn handover_keeps_the_same_tcp_queue_across_two_restarts_without_exporting_masks() {
-    let mut fixture = Fixture::new();
+    let Some(mut fixture) = Fixture::new() else {
+        return;
+    };
     for _ in 0..2 {
         // The socket has no accepting daemon, but the client can join its queue.
         drop(fixture.lease.take());
@@ -252,12 +256,10 @@ fn handover_keeps_the_same_tcp_queue_across_two_restarts_without_exporting_masks
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "requires procfs to expose hardened reader start times"
-)]
 fn handover_refuses_wrong_record_and_unknown_version_without_consuming_the_offer() {
-    let mut fixture = Fixture::new();
+    let Some(mut fixture) = Fixture::new() else {
+        return;
+    };
     drop(fixture.lease.take());
     let wrong = ProcessIdentity {
         start_time: fixture.reader.start_time + 1,
@@ -286,12 +288,10 @@ fn handover_refuses_wrong_record_and_unknown_version_without_consuming_the_offer
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "requires procfs to expose hardened reader start times"
-)]
 fn handover_dead_reader_cannot_admit_a_takeover() {
-    let mut fixture = Fixture::new();
+    let Some(mut fixture) = Fixture::new() else {
+        return;
+    };
     fixture.child.kill().unwrap();
     fixture.child.wait().unwrap();
     assert!(take(&fixture.socket, &COOKIE, fixture.reader).is_err());
@@ -299,12 +299,10 @@ fn handover_dead_reader_cannot_admit_a_takeover() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "requires procfs to expose hardened reader start times"
-)]
 fn handover_silent_same_user_peer_does_not_stall_masked_output() {
-    let mut fixture = Fixture::new();
+    let Some(mut fixture) = Fixture::new() else {
+        return;
+    };
     drop(fixture.lease.take());
     let silent = UnixStream::connect(&fixture.socket).unwrap();
     let exchange = Exchange::new(&silent, LIMIT);
@@ -336,10 +334,6 @@ fn handover_silent_same_user_peer_does_not_stall_masked_output() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "requires procfs to expose hardened reader start times"
-)]
 fn handover_command_exit_revokes_even_if_somebody_still_holds_output_pipes() {
     let mut leader = std::process::Command::new("/bin/sleep")
         .arg("30")
@@ -348,6 +342,29 @@ fn handover_command_exit_revokes_even_if_somebody_still_holds_output_pipes() {
     let fixture = Fixture::with_leader(leader.id());
     leader.kill().unwrap();
     leader.wait().unwrap();
+    if let Some(fixture) = fixture {
+        wait_for_closed(&fixture);
+    }
+}
+
+#[test]
+fn handover_retraction_cannot_revoke_a_winning_recovery() {
+    let Some(mut fixture) = Fixture::new() else {
+        return;
+    };
+    drop(fixture.lease.take());
+    let (material, winner) = fixture.take();
+    drop(material);
+    super::super::request_handover_stop(&fixture.lock).unwrap();
+    // Let the output reader observe the stale failure while the winner holds
+    // the lease, then hand the same listener over once more.
+    thread::sleep(Duration::from_millis(300));
+    assert!(fixture.socket.exists());
+    drop(winner);
+    let (material, next) = fixture.take();
+    assert_eq!(&material.bytes[..], SETUP_BYTES);
+    drop(material);
+    next.stop();
     wait_for_closed(&fixture);
 }
 

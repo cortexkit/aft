@@ -36,6 +36,12 @@ fn private_dir(task: &ResolvedTask) -> io::Result<PinnedDir> {
     task.dirs.control.open_dir_at(OsStr::new(DIR))
 }
 
+pub(in crate::bash_background) fn offered(task: &ResolvedTask) -> bool {
+    private_dir(task)
+        .and_then(|dir| dir.open_file(OsStr::new(OWNER), false))
+        .is_ok()
+}
+
 #[derive(Default)]
 pub(in crate::bash_background) enum Custody {
     #[default]

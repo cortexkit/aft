@@ -1,1 +1,1 @@
-- Saved keys, Git over HTTPS, and SSH can keep working when AFT restarts on macOS or Linux. This works for sandboxed commands without a terminal.
+- A command that uses a saved key keeps working when AFT restarts or is updated. The same goes for Git and SSH sign-ins at the stricter sandbox levels. Mac and Linux.

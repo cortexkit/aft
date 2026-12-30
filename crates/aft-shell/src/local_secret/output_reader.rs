@@ -15,9 +15,26 @@ pub(crate) mod handover;
 mod spawn;
 
 pub(crate) use spawn::spawn;
-#[cfg(feature = "test-hooks")]
+#[cfg(any(feature = "test-hooks", feature = "test-support"))]
 pub use spawn::use_program_for_test;
 pub use spawn::{run_entry, ENTRY_ARG};
+
+#[cfg(all(
+    any(test, feature = "test-hooks", feature = "test-support"),
+    any(target_os = "linux", target_os = "macos")
+))]
+pub fn peer_birth_for_test(pid: u32) -> Option<crate::local_secret::caller::ProcessIdentity> {
+    let birth = crate::local_secret::caller::ProcessIdentity::from_peer_pid(pid);
+    if birth.is_none() {
+        assert_ne!(
+            std::env::var_os("AFT_TEST_REQUIRE_PEER_BIRTH").as_deref(),
+            Some(std::ffi::OsStr::new("1")),
+            "the test host does not expose a hardened peer's process birth"
+        );
+        eprintln!("skipped: the test host does not expose a hardened peer's process birth");
+    }
+    birth
+}
 
 const ID_LEN: usize = 32;
 const READY: &[u8] = b"R";
@@ -256,6 +273,8 @@ fn run(inputs: [File; 2], outputs: [File; 2], lock: File, socket: UnixDatagram) 
     let mut next_file_poll = Instant::now() + FILE_POLL;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut offer: Option<handover::Offer> = None;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut offer_retracted = false;
 
     // One event loop serializes mask updates with both output writes. An
     // acknowledgment means no stream can still write with the older masks.
@@ -273,8 +292,9 @@ fn run(inputs: [File; 2], outputs: [File; 2], lock: File, socket: UnixDatagram) 
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(active) = &offer {
-                if handover_stop_requested(&lock)? {
-                    active.stop();
+                if !offer_retracted && handover_stop_requested(&lock)? {
+                    offer_retracted = true;
+                    active.stop_unclaimed();
                 }
             }
             next_file_poll = now + FILE_POLL;

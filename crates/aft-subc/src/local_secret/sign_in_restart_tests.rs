@@ -42,43 +42,40 @@ struct Setup {
 }
 
 #[test]
-#[ignore = "requires the native aft binary, Git HTTPS and visible hardened reader births"]
 fn local_sign_in_restart_git_orderly() {
     git(Restart::Exit);
 }
 
 #[test]
-#[ignore = "requires the native aft binary, Git HTTPS and visible hardened reader births"]
 fn local_sign_in_restart_git_killed() {
     git(Restart::Kill);
 }
 
 #[test]
-#[ignore = "requires the native aft binary and Git HTTPS"]
 fn local_sign_in_restart_git_open_reports_loss() {
     git(Restart::Open);
 }
 
 #[test]
-#[ignore = "requires the native aft binary, sshd and visible hardened reader births"]
 fn local_sign_in_restart_ssh_orderly() {
     ssh(Restart::Exit);
 }
 
 #[test]
-#[ignore = "requires the native aft binary, sshd and visible hardened reader births"]
 fn local_sign_in_restart_ssh_killed() {
     ssh(Restart::Kill);
 }
 
 #[test]
-#[ignore = "requires the native aft binary and sshd"]
 fn local_sign_in_restart_ssh_open_reports_loss() {
     ssh(Restart::Open);
 }
 
 fn git(restart: Restart) {
     let root = root();
+    if !ready(root.path(), restart) {
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -106,6 +103,9 @@ fn git(restart: Restart) {
 
 fn ssh(restart: Restart) {
     let root = root();
+    if !ready(root.path(), restart) || !fixture_program(Path::new("/usr/sbin/sshd")) {
+        return;
+    }
     let login = key();
     let server = SshServer::start(root.path(), &login);
     let upstream = Upstream::new(login);
@@ -269,10 +269,7 @@ impl Drop for Owner {
 }
 
 fn run_matrix_case(root: &Path, restart: Restart, setup: Setup, logins: impl Fn() -> usize) {
-    let expecting_continuity = !setup.open && births_visible(root);
-    if !setup.open && !expecting_continuity {
-        eprintln!("hardened peer births are hidden here; verifying the refusal instead of a successful handover");
-    }
+    let expecting_continuity = !setup.open;
     fs::write(root.join("setup.json"), serde_json::to_vec(&setup).unwrap()).unwrap();
     let mut original = Owner::start(root, "launch");
     original.wait_for("the first two real logins", || {
@@ -318,21 +315,40 @@ fn run_matrix_case(root: &Path, restart: Restart, setup: Setup, logins: impl Fn(
     }
 }
 
-#[cfg(target_os = "linux")]
+fn ready(root: &Path, restart: Restart) -> bool {
+    (matches!(restart, Restart::Open) || births_visible(root)) && fixture_program(&launcher())
+}
+
+fn launcher() -> PathBuf {
+    std::env::var_os("AFT_TEST_AFT_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cortexkit_test_support::cargo_profile_dir().join("aft"))
+}
+
+fn fixture_program(path: &Path) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    assert_ne!(
+        std::env::var_os("AFT_TEST_REQUIRE_PEER_BIRTH").as_deref(),
+        Some(std::ffi::OsStr::new("1")),
+        "the sign-in fixture needs {}",
+        path.display()
+    );
+    eprintln!("skipped: the sign-in fixture needs {}", path.display());
+    false
+}
+
 fn births_visible(root: &Path) -> bool {
     let mut probe = Owner::start(root, "probe");
     probe.wait_for("the hardened process probe", || {
         root.join("probe-ready").is_file().then_some(())
     });
-    let visible = fs::read_to_string(format!("/proc/{}/stat", probe.process.id())).is_ok();
+    let visible =
+        aft_engine::local_secret::output_reader::peer_birth_for_test(probe.process.id()).is_some();
     fs::write(root.join("probe-done"), b"go").unwrap();
     probe.finish(false);
     visible
-}
-
-#[cfg(target_os = "macos")]
-fn births_visible(_: &Path) -> bool {
-    true
 }
 
 fn wait_for_file(path: &Path) {
@@ -359,9 +375,7 @@ fn restart_owner_fixture() {
     let setup: Setup = serde_json::from_slice(&fs::read(root.join("setup.json")).unwrap()).unwrap();
     let project = root.join("project");
     let storage = root.join("storage");
-    let launcher = std::env::var_os("AFT_TEST_AFT_BINARY")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| cortexkit_test_support::cargo_profile_dir().join("aft"));
+    let launcher = launcher();
     assert!(
         launcher.is_file(),
         "build the native aft at {}",
@@ -420,12 +434,11 @@ fn restart_owner_fixture() {
                 let mut request = spawn_test_request(SESSION, &command, true);
                 request.session_id = Some(SESSION.into());
                 request.params["params"]["timeout"] = json!(60_000);
+                aft_engine::local_secret::output_reader::use_program_for_test(launcher.clone());
                 let response =
-                    aft_engine::local_secret::output_reader::with_test_image(&launcher, || {
-                        crate::subc::with_secret_identity_for_test(&project, stamp.clone(), || {
-                            crate::bash_background::registry::with_scope_spawn(Some(stamp), || {
-                                aft_tools::commands::bash::handle(&request, &ctx)
-                            })
+                    crate::subc::with_secret_identity_for_test(&project, stamp.clone(), || {
+                        crate::bash_background::registry::with_scope_spawn(Some(stamp), || {
+                            aft_tools::commands::bash::handle(&request, &ctx)
                         })
                     });
                 assert!(response.success, "{response:?}");

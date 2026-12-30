@@ -4,9 +4,9 @@ use aft_engine::test_bridge::bash_remote::sandbox_spawn::fence_sign_in_record_fo
 
 #[test]
 #[ignore = "run in the native sandbox acceptance CI lane"]
-fn native_sign_in_record_is_neither_readable_nor_writable() {
+fn role_matrix_sign_in_record_is_neither_readable_nor_writable() {
     isolated(
-        "sign_in_record::native_sign_in_record_is_neither_readable_nor_writable",
+        "sign_in_record::role_matrix_sign_in_record_is_neither_readable_nor_writable",
         false,
         |root| {
             verify(root, false);
@@ -17,9 +17,9 @@ fn native_sign_in_record_is_neither_readable_nor_writable() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "run where the stock bubblewrap namespace probe fails"]
-fn direct_landlock_sign_in_record_is_neither_readable_nor_writable() {
+fn stock_landlock_fallback_sign_in_record_is_neither_readable_nor_writable() {
     isolated(
-        "sign_in_record::direct_landlock_sign_in_record_is_neither_readable_nor_writable",
+        "sign_in_record::stock_landlock_fallback_sign_in_record_is_neither_readable_nor_writable",
         false,
         |root| {
             verify(root, true);
