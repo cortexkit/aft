@@ -15,6 +15,7 @@ mod tests {
         let registry_sources = registry_sources!(
             "agent_output.rs",
             "artifact_access.rs",
+            "by_name_guard.rs",
             "cancelled_notices.rs",
             "census.rs",
             "child_exit.rs",

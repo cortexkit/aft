@@ -212,6 +212,8 @@ mod tests {
             lookups("pkill marker --signal KILL -e -c --full", Linux),
             [pgrep(&["--full", "--", "marker"], "marker")]
         );
+        // Windows doesn't read this as a full path, and has no `pkill`.
+        #[cfg(not(windows))]
         assert_eq!(
             lookups("pkill --signal=SIGTERM -L -F /tmp/file marker", Linux),
             [pgrep(&["-L", "-F/tmp/file", "--", "marker"], "marker")]

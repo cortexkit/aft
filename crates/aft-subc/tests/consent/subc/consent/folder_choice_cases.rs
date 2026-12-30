@@ -321,7 +321,7 @@ async fn folder_choice_missing_tree_saves_a_level_and_matches_resolved_writes() 
     let f = head_with_choice(true);
     let base = aft_base::policy_path::policy_path(f.dir.path());
     let selected = base.join("papers");
-    let parent = selected.join("june/letters");
+    let parent = selected.join("june").join("letters");
     let first = parent.join("first.txt");
     let send = |path: &Path, corr| {
         f.send_tool(
@@ -398,7 +398,11 @@ async fn folder_choice_missing_tree_saves_a_level_and_matches_resolved_writes() 
 async fn folder_choice_worker_missing_tree_keeps_the_file_only() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = head_with_choice(true);
-    let path = f.head_root.join("missing/letters/first.txt");
+    let path = f
+        .head_root
+        .join("missing")
+        .join("letters")
+        .join("first.txt");
     set_hold_budget_for_test(Some(Duration::from_millis(300)));
     let pending = f
         .tool("write", json!({"path":path, "content":"new"}), 886)
