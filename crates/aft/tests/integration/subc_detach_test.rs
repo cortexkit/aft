@@ -199,9 +199,14 @@ fn subc_foreground_drain_preserves_route_harness_across_restart() {
         assert_eq!(completed["exit_code"], 0);
         assert!(completed["output_preview"].as_str().unwrap().contains("sentinel-stopped"));
         assert!(std::fs::read_to_string(&stdout).unwrap().contains("sentinel-stopped"));
-        send_tool_call(&mut stream, ROUTE_CHANNEL, 100, "bash_drain_completions", json!({})).await;
-        let completions = read_tool_response(&mut stream, 100, "restarted completion delivery").await;
-        assert!(tool_response_json(&completions)["bg_completions"].as_array().unwrap().iter().any(|item| item["task_id"] == task_id), "{}", frame_body(&completions));
+        let session_dir = Path::new(&stdout).ancestors().nth(3).unwrap();
+        let completion_delivered = || {
+            use aft::bash_background::persistence::{read_task_at, resolve_task_layout};
+            // The terminal watch updates the durable task record before SQLite catches up.
+            let task = resolve_task_layout(session_dir, &task_id).unwrap();
+            read_task_at(&task).unwrap().completion_delivered
+        };
+        assert!(!completion_delivered(), "restarted completion is pending before watch");
         send_tool_call(&mut stream, ROUTE_CHANNEL, 110, "bash_watch", json!({ "taskId": task_id })).await;
         let watch = read_tool_response(&mut stream, 110, "terminal watch delivery").await;
         assert!(!tool_result_is_error(&watch), "{}", frame_body(&watch));
@@ -210,9 +215,7 @@ fn subc_foreground_drain_preserves_route_harness_across_restart() {
             tool_response_json(&watch)["output_preview"].as_str().unwrap().contains("sentinel-stopped"),
             "{}", frame_body(&watch)
         );
-        send_tool_call(&mut stream, ROUTE_CHANNEL, 111, "bash_drain_completions", json!({})).await;
-        let after_watch = read_tool_response(&mut stream, 111, "watch acknowledged completion").await;
-        assert!(tool_response_json(&after_watch)["bg_completions"].as_array().unwrap().is_empty(), "{}", frame_body(&after_watch));
+        assert!(completion_delivered(), "terminal watch acknowledges the completion");
         send_connection_goodbye(&mut stream).await;
         assert!(second.wait_for_exit("restarted module").success());
         drop(stream);
@@ -220,9 +223,7 @@ fn subc_foreground_drain_preserves_route_harness_across_restart() {
         let mut stream = accept_module(&listener).await;
         bind_route_as(&mut stream, project.path(), ROUTE_CHANNEL, "runner").await;
         assert_eq!(bash_status(&mut stream, 120, &task_id).await["status"], "completed");
-        send_tool_call(&mut stream, ROUTE_CHANNEL, 121, "bash_drain_completions", json!({})).await;
-        let collected = read_tool_response(&mut stream, 121, "collected completion after restart").await;
-        assert!(tool_response_json(&collected)["bg_completions"].as_array().unwrap().is_empty(), "{}", frame_body(&collected));
+        assert!(completion_delivered(), "completion stays acknowledged across restart");
         send_connection_goodbye(&mut stream).await;
         assert!(third.wait_for_exit("collected module").success());
         let harnesses: String = db.query_row("SELECT group_concat(harness) FROM bash_tasks WHERE task_id = ?1", [&task_id], |row| row.get(0)).unwrap();

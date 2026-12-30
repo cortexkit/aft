@@ -83,46 +83,31 @@ pub(super) enum BgEventsOp {
     BgEvents,
 }
 
-/// A tool call as AFT decodes it from a route `REQUEST` body.
-///
-/// This is AFT's own type rather than `subc_protocol::tool_call::ToolCallRequest`
-/// because the AFT plugins also send `edit_slot_survives` and `preview`, which
-/// the shared type has no fields for; decoding into it would silently drop
-/// both. The members the two share (`name`, `arguments`, `call_key`,
-/// `schema_pin`) keep the shared type's wire names.
+/// A tool call after the service has decoded the legacy or v1 envelope.
 #[derive(Debug, Deserialize)]
 pub struct ToolCallRequest {
-    /// The transport has a receiver for request-scoped progress pushes.
+    /// Internal transport tests can opt into request-scoped progress pushes.
     #[serde(default)]
     pub(super) handles_progress: bool,
     pub name: String,
     #[serde(default)]
     pub arguments: Value,
-    /// Host-computed registration fact; kept outside agent-controlled arguments.
+    /// Internal transport fixtures report whether the caller registered the hashline edit tool.
     #[serde(default)]
     pub edit_slot_survives: Option<bool>,
-    /// Server-owned preview control (B1c-0): the plugin's mutation flow is
-    /// preview -> permission ask -> apply. Dropping this field made "preview"
-    /// calls mutate disk before the permission prompt and the subsequent
-    /// apply fail with not-found.
+    /// A preview must not mutate disk. It is not known which remaining clients
+    /// send this flag in the legacy envelope.
     #[serde(default)]
     pub preview: bool,
-    /// The caller is a delegated worker session. The AFT plugins set it next
-    /// to the call, like `preview`, and never inside the agent's `arguments`;
-    /// see `RawRequest::worker_session`. Read it through
-    /// [`ToolCallRequest::caller_role`].
+    /// Legacy worker flag. It is not known which remaining clients send it.
+    /// Scoped v1 calls get their role from the admitted preset instead.
     #[serde(default)]
     pub worker_session: bool,
-    /// The caller's names for AFT's command and patch tools (see
-    /// `RawRequest::host_tool_names`). The OpenCode 2 plugin sets it next to
-    /// the call on every request, like `worker_session`; a route serving
-    /// several hosts' sessions on one root therefore words each reply for its
-    /// own caller. Absent leaves the default names.
+    /// Custom names for command/patch tools in internal transport fixtures.
     #[serde(default)]
     pub(super) host_tool_names: Option<Value>,
-    /// The catalog preset the call names (subc-protocol 0.29's
-    /// `ToolCallRequest.preset`, set by the consumer beside `call_key`). It
-    /// decides the call's role; see `tool_provider::resolve_caller_role`.
+    /// Runner and personal-chat calls name their catalog preset beside
+    /// `call_key`. It decides the call's role.
     #[serde(default)]
     pub(super) preset: Option<String>,
     /// The role a v1 call resolved at admission, from the catalog preset it
@@ -146,6 +131,60 @@ pub struct ToolCallRequest {
     /// have them. Never decoded from the wire.
     #[serde(skip)]
     pub(super) ignored_arguments: Vec<String>,
+}
+
+/// Old host metadata is not accepted from a service caller. AFT may set shell
+/// flags and consent results itself after admitting the call.
+pub(super) fn strip_retired_edge_fields(envelope: &mut Value) {
+    let Some(body) = envelope.as_object_mut() else {
+        return;
+    };
+    for key in ["edit_slot_survives", "host_tool_names", "handles_progress"] {
+        body.remove(key);
+    }
+    fn strip_shell_fields(fields: &mut serde_json::Map<String, Value>) {
+        // Model Runner uses block_to_completion when setting a deadline.
+        // The shell key is also used internally; its wire use is unconfirmed.
+        for key in [
+            "foreground_orchestrate",
+            "permissions_requested",
+            "permissions_granted",
+        ] {
+            fields.remove(key);
+        }
+    }
+    for container in ["arguments", "params"] {
+        if let Some(fields) = body.get_mut(container).and_then(Value::as_object_mut) {
+            strip_shell_fields(fields);
+            if let Some(params) = fields.get_mut("params").and_then(Value::as_object_mut) {
+                strip_shell_fields(params);
+            }
+        }
+    }
+}
+
+#[test]
+fn retired_edge_fields_do_not_remove_shell_inputs_or_catalog_selection() {
+    let mut body = json!({
+        "name":"bash", "preset":"head", "preview":true, "worker_session":true,
+        "edit_slot_survives":true, "host_tool_names":{"bash":"shell"}, "handles_progress":true,
+        "arguments":{
+            "command":"echo hi", "shell":"bash", "block_to_completion":true,
+            "foreground_orchestrate":true, "permissions_requested":true,
+            "params":{"permissions_granted":["id"],"task_id":"bash-1"},
+        },
+    });
+    strip_retired_edge_fields(&mut body);
+    assert_eq!(
+        body,
+        json!({
+            "name":"bash", "preset":"head", "preview":true, "worker_session":true,
+            "arguments":{
+                "command":"echo hi", "shell":"bash", "block_to_completion":true,
+                "params":{"task_id":"bash-1"},
+            },
+        })
+    );
 }
 
 impl ToolCallRequest {

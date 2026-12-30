@@ -68,6 +68,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
         .as_ref()
         .map(|hooks| Arc::clone(&hooks.metrics))
         .unwrap_or(dispatch_path_metrics);
+    dispatch_path_metrics
+        .test_legacy_route_edge
+        .store(allow_native_passthrough, Ordering::Relaxed);
     let _progress_lifetime = drain::ProgressLifetimeGuard::new(Arc::clone(&dispatch_path_metrics));
     let step_order = &dispatch_path_metrics.step_order;
     // Lives until this function returns, i.e. for the whole attached session,

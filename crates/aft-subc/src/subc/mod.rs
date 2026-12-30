@@ -248,18 +248,15 @@ use self::health::{
     DeferredBashWaitGuard, DispatchPathMetrics, HealthRollupCache, HealthRollupWorker,
     ReapBlockerCensus, ResponseTaskGuard, UnboundRetention,
 };
-pub(crate) use self::manifest::is_subc_native_plumbing_tool;
 use self::manifest::{
     build_manifest_without, command_lane, control_flags, control_ops, is_bash_family_tool,
     is_subc_agent_core_tool,
 };
 pub use self::wire::SubcError;
 
-/// Test-only view of the fail-closed tool-call gate: would `name` be admitted
-/// on a bound route (as an agent tool or native plumbing)? Used by the
-/// plugin-send drift guard in `subc_plumbing_drift_test.rs`.
+/// Whether a name passes the bound route's tool gate, apart from route policy.
 pub fn is_tool_call_admitted_for_test(name: &str) -> bool {
-    manifest::is_subc_agent_core_tool(name) || manifest::is_subc_native_plumbing_tool(name)
+    manifest::is_subc_agent_core_tool(name)
 }
 use self::wire::{
     build_error_frame, build_error_frame_with_detail, build_goodbye_frame,

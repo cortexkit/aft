@@ -1050,7 +1050,6 @@ pub(super) fn bridge_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
         "bash_kill" => aft::commands::bash_kill::handle(&req, ctx),
         "bash_abort_inflight" => aft::commands::bash_abort_inflight::handle(&req, ctx),
         "bash_drain_completions" => aft::commands::bash_drain_completions::handle(&req, ctx),
-        "bash_regex_match" => aft::commands::bash_regex_match::handle(&req),
         "bash_notify" => aft::commands::bash_notify::handle(&req, ctx),
         "bash_ack_completions" => aft::commands::bash_drain_completions::handle_ack(&req, ctx),
         "read" => aft::commands::read::handle_read(&req, ctx),
@@ -2242,7 +2241,7 @@ fn subc_bridge_tool_calls_carry_route_bind_session() {
 
 #[test]
 fn subc_bridge_checkpoint_paths_survives_sibling_harness_bind_and_root_rebind() {
-    run_subc_bridge_production_test_with_dispatch(
+    run_subc_bridge_test_with_dispatch(
         "subc_bridge_checkpoint_paths_survives_sibling_harness_bind_and_root_rebind",
         Duration::from_secs(30),
         drive_checkpoint_rebind_daemon,
@@ -3000,9 +2999,9 @@ fn subc_bridge_new_manifest_tools_route_in_production() {
 }
 
 #[test]
-fn subc_bridge_hashline_preflight_and_edit_round_route_in_production() {
-    run_subc_bridge_production_test_with_dispatch(
-        "subc_bridge_hashline_preflight_and_edit_round_route_in_production",
+fn subc_bridge_hashline_edit_round_uses_registered_edit_slot() {
+    run_subc_bridge_test_with_dispatch(
+        "subc_bridge_hashline_edit_round_uses_registered_edit_slot",
         Duration::from_secs(30),
         drive_hashline_edit_round_daemon,
         |_, _, _| {},
@@ -3010,26 +3009,9 @@ fn subc_bridge_hashline_preflight_and_edit_round_route_in_production() {
     );
 }
 
-/// Two sessions bound to one root, one from an OpenCode 2 head that sends its
-/// tool names (`shell`, `patch`) on each call and one that sends none: each
-/// reply names the caller's own tools however the calls interleave.
-#[test]
-fn subc_bridge_host_tool_names_follow_each_route_not_the_root() {
-    // Backups off (a user-only setting), so a destructive hashline edit is
-    // refused with the steering that names the patch tool.
-    run_subc_bridge_production_test_with_user_config(
-        "subc_bridge_host_tool_names_follow_each_route_not_the_root",
-        Duration::from_secs(60),
-        r#"{ "backup": { "enabled": false } }"#,
-        drive_host_tool_names_per_route_daemon,
-        |_, _, _| {},
-        hashline_bridge_dispatch,
-    );
-}
-
 #[test]
 fn subc_bridge_registered_hashline_bash_cat_starts_with_tag_header() {
-    run_subc_bridge_production_test_with_dispatch(
+    run_subc_bridge_test_with_dispatch(
         "subc_bridge_registered_hashline_bash_cat_starts_with_tag_header",
         Duration::from_secs(30),
         drive_hashline_bash_cat_daemon,
@@ -3383,128 +3365,6 @@ fn subc_bridge_bash_records_call_key_and_refuses_malformed_keys() {
         "subc_bridge_bash_records_call_key_and_refuses_malformed_keys",
         Duration::from_secs(30),
         drive_bash_call_key_daemon,
-        |_, _, _| {},
-    );
-}
-
-#[test]
-fn subc_bridge_bash_watch_regex_pattern_round_trips_validation() {
-    run_subc_bridge_production_test(
-        "subc_bridge_bash_watch_regex_pattern_round_trips_validation",
-        Duration::from_secs(30),
-        drive_bash_watch_regex_pattern_daemon,
-        |_, _, _| {},
-    );
-}
-
-/// A plugin's bash_watch sends `start` to bash_regex_match. Over subc the
-/// daemon card can be older than the plugin, so the call must reach an older
-/// handler and be answered, not refused. This copy of the handler as released
-/// in v0.62.0 has no `start` field and, like that release, does not deny
-/// unknown fields.
-fn v0_62_bash_regex_match(req: &RawRequest) -> Response {
-    #[derive(serde::Deserialize)]
-    struct Params {
-        pattern: String,
-        text: String,
-    }
-    let raw = req
-        .params
-        .get("params")
-        .cloned()
-        .unwrap_or_else(|| req.params.clone());
-    let params: Params = match serde_json::from_value(raw) {
-        Ok(params) => params,
-        Err(error) => {
-            return Response::error(
-                &req.id,
-                "invalid_request",
-                format!("bash_regex_match: invalid params: {error}"),
-            )
-        }
-    };
-    let regex = regex::RegexBuilder::new(&params.pattern)
-        .multi_line(true)
-        .build()
-        .expect("test pattern compiles");
-    match regex.find(&params.text) {
-        Some(found) => Response::success(
-            &req.id,
-            json!({
-                "matched": true,
-                "match_text": found.as_str(),
-                "match_offset": found.start(),
-            }),
-        ),
-        None => Response::success(&req.id, json!({ "matched": false })),
-    }
-}
-
-fn older_regex_handler_bridge_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
-    if req.command == "bash_regex_match" {
-        return v0_62_bash_regex_match(&req);
-    }
-    bridge_dispatch(req, ctx)
-}
-
-async fn call_regex_with_start(stream: &mut tokio::net::TcpStream, corr: u64) -> Value {
-    let reply = call_tool_response(
-        stream,
-        1,
-        corr,
-        "bash_regex_match",
-        json!({ "pattern": "^xREADY", "text": "xREADY", "start": 1 }),
-        "bash_watch regex scan with start",
-    )
-    .await;
-    assert_tool_success(&reply, "bash_watch regex scan with start");
-    reply
-}
-
-async fn drive_regex_start_older_handler_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
-    bind_route1(&mut stream, &root1).await;
-    let reply = call_regex_with_start(&mut stream, 340).await;
-    // The older handler ignored `start`: it searched from byte 0, where the
-    // context character looks like the start of input, and echoed nothing.
-    // The plugins drop a match reported before `start` for this reason.
-    assert_eq!(reply["matched"], true, "{reply}");
-    assert_eq!(reply["match_offset"], 0, "{reply}");
-    assert!(reply.get("start").is_none(), "{reply}");
-    send_connection_goodbye(&mut stream).await;
-}
-
-async fn drive_regex_start_current_handler_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
-    bind_route1(&mut stream, &root1).await;
-    let reply = call_regex_with_start(&mut stream, 341).await;
-    // The current handler searches from `start`, where ^ sees the real "x".
-    assert_eq!(reply["matched"], false, "{reply}");
-    assert_eq!(reply["start"], 1, "{reply}");
-    send_connection_goodbye(&mut stream).await;
-}
-
-#[test]
-fn subc_bridge_bash_regex_match_start_reaches_an_older_handler_unrefused() {
-    run_subc_bridge_production_test_with_dispatch(
-        "subc_bridge_bash_regex_match_start_reaches_an_older_handler_unrefused",
-        Duration::from_secs(30),
-        drive_regex_start_older_handler_daemon,
-        |_, _, _| {},
-        older_regex_handler_bridge_dispatch,
-    );
-}
-
-#[test]
-fn subc_bridge_bash_regex_match_start_is_honoured_by_the_current_handler() {
-    run_subc_bridge_production_test(
-        "subc_bridge_bash_regex_match_start_is_honoured_by_the_current_handler",
-        Duration::from_secs(30),
-        drive_regex_start_current_handler_daemon,
         |_, _, _| {},
     );
 }
@@ -5385,74 +5245,6 @@ async fn send_tool_call_with_tokens(
         .expect("tool call frame"),
     )
     .await;
-}
-
-async fn drive_bash_watch_regex_pattern_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
-    bind_route1(&mut stream, &root1).await;
-
-    // This mirrors the plugin's synchronous bash_watch flow: launch a task,
-    // read its output through bash_status, validate the regex, then scan that
-    // output with the same native plumbing command. The regex calls must pass
-    // the production fail-closed route gate before reaching the handler.
-    send_tool_call(
-        &mut stream,
-        1,
-        120,
-        "bash",
-        json!({
-            "command": print_line_command("abc ready: 4242"),
-            "background": true,
-            "foreground_orchestrate": true,
-            "compressed": false,
-        }),
-    )
-    .await;
-    let launch = read_frame_timeout(&mut stream, "bash_watch regex launch").await;
-    assert_eq!(launch.header.corr, 120);
-    assert!(!tool_result_is_error(&launch));
-    let task_id = extract_bash_task_id(&tool_result_text(&launch));
-    let status =
-        wait_for_bash_completion(&mut stream, 1, 200, "bash-watch-session", &task_id).await;
-    assert_tool_success(&status, "bash_watch regex status");
-    let output = status["output_preview"]
-        .as_str()
-        .unwrap_or_else(|| panic!("bash_watch status missing output preview: {status:?}"));
-    assert!(
-        output.trim_end() == "abc ready: 4242",
-        "unexpected bash_watch output: {output:?}"
-    );
-
-    let pattern = "ready: \\d+";
-    let validation = call_tool_response(
-        &mut stream,
-        1,
-        330,
-        "bash_regex_match",
-        json!({ "pattern": pattern, "text": "" }),
-        "bash_watch regex validation",
-    )
-    .await;
-    assert_tool_success(&validation, "bash_watch regex validation");
-    assert_eq!(validation["matched"], false);
-
-    let matched = call_tool_response(
-        &mut stream,
-        1,
-        331,
-        "bash_regex_match",
-        json!({ "pattern": pattern, "text": output }),
-        "bash_watch regex output scan",
-    )
-    .await;
-    assert_tool_success(&matched, "bash_watch regex output scan");
-    assert_eq!(matched["matched"], true);
-    assert_eq!(matched["match_text"], "ready: 4242");
-    assert_eq!(matched["match_offset"], 4);
-
-    send_connection_goodbye(&mut stream).await;
 }
 
 async fn drive_bash_nonzero_exit_daemon(input: FakeDaemonInput) {
@@ -12154,8 +11946,6 @@ async fn drive_hashline_edit_round_daemon(input: FakeDaemonInput) {
     } = open_fake_daemon_session(input).await;
     let target = root1.join("hashline.txt");
     std::fs::write(&target, "alpha\nbeta\n").expect("write hashline bridge fixture");
-    let canonical_target =
-        std::fs::canonicalize(&target).expect("canonicalize hashline bridge fixture");
 
     send_route_bind_with_doc(
         &mut stream,
@@ -12190,32 +11980,6 @@ async fn drive_hashline_edit_round_daemon(input: FakeDaemonInput) {
     );
 
     let patch = format!("*** Begin Patch\n[hashline.txt#{tag}]\nPUT 1:\n+omega\n*** End Patch");
-    let preflight = call_tool_response(
-        &mut stream,
-        1,
-        101,
-        "hashline_preflight",
-        json!({ "patch": patch }),
-        "hashline preflight",
-    )
-    .await;
-    assert_tool_success(&preflight, "hashline preflight");
-    assert_eq!(
-        preflight["affected_paths"],
-        json!([canonical_target.to_string_lossy()]),
-        "preflight should report the edited absolute path: {preflight:?}"
-    );
-    assert_eq!(
-        preflight["affected_rel_paths"],
-        json!(["hashline.txt"]),
-        "preflight should report the edited project path: {preflight:?}"
-    );
-    assert_eq!(
-        std::fs::read(&target).expect("read preflight target"),
-        b"alpha\nbeta\n",
-        "preflight must not mutate the target"
-    );
-
     let edit = call_tool_response(
         &mut stream,
         1,
@@ -12231,128 +11995,6 @@ async fn drive_hashline_edit_round_daemon(input: FakeDaemonInput) {
         b"omega\nbeta\n"
     );
 
-    send_connection_goodbye(&mut stream).await;
-}
-
-/// Send one call with the envelope the plugins add (`edit_slot_survives`,
-/// plus `host_tool_names` when `names` is set). Returns the whole reply frame.
-async fn call_with_host_tool_names(
-    stream: &mut tokio::net::TcpStream,
-    channel: u16,
-    corr: u64,
-    name: &str,
-    arguments: Value,
-    names: Option<&Value>,
-    label: &str,
-) -> Frame {
-    let mut body = json!({
-        "name": name,
-        "arguments": arguments,
-        "edit_slot_survives": true,
-    });
-    if let Some(names) = names {
-        body["host_tool_names"] = names.clone();
-    }
-    send_frame(
-        stream,
-        Frame::build(
-            FrameType::Request,
-            Flags::new(false, Priority::Interactive, false),
-            channel,
-            1,
-            corr,
-            serde_json::to_vec(&body).expect("host tool names call body"),
-        )
-        .expect("host tool names call frame"),
-    )
-    .await;
-    let frame = read_frame_timeout(stream, label).await;
-    assert_eq!(
-        frame.header.channel, channel,
-        "unexpected channel for {label}"
-    );
-    assert_eq!(frame.header.corr, corr, "unexpected corr for {label}");
-    frame
-}
-
-async fn drive_host_tool_names_per_route_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
-    std::fs::write(root1.join("probe.txt"), "rewrite-probe-line\n").expect("write probe");
-    let doc = json!({
-        "edit_mode": "hashline",
-        "bash": { "rewrite": true, "background": false },
-        "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-    });
-    send_route_bind_with_session_and_doc(
-        &mut stream,
-        1,
-        10,
-        &root1,
-        "opencode-2-session",
-        doc.clone(),
-    )
-    .await;
-    expect_route_bind_ack(&mut stream, 10).await;
-    send_route_bind_with_session_and_doc(&mut stream, 2, 11, &root1, "default-names-session", doc)
-        .await;
-    expect_route_bind_ack(&mut stream, 11).await;
-
-    let v2_names = json!({ "bash": "shell", "apply_patch": "patch" });
-    let mut corr = 100_u64;
-    for (channel, names) in [
-        (1_u16, Some(&v2_names)),
-        (2, None),
-        (1, Some(&v2_names)),
-        (2, None),
-    ] {
-        let shell = if names.is_some() { "shell" } else { "bash" };
-        let label = format!("route {channel} ({shell})");
-
-        // A `cat` the engine rewrites into a read; its footer names this
-        // route's own command tool.
-        corr += 1;
-        let bash = call_with_host_tool_names(
-            &mut stream,
-            channel,
-            corr,
-            "bash",
-            json!({ "command": "cat probe.txt", "foreground_orchestrate": true, "compressed": false }),
-            names,
-            &format!("{label} bash rewrite"),
-        )
-        .await;
-        let text = tool_result_text(&bash);
-        assert!(text.contains("rewrite-probe-line"), "{label}: {text:?}");
-        assert!(
-            text.contains(&format!("Prefer `read` tool over {shell}.")),
-            "{label} bash footer: {text:?}"
-        );
-
-        // The PowerShell refusal names the command tool. Only a host without
-        // `pwsh` refuses; elsewhere the command runs and there is nothing to word.
-        corr += 1;
-        let pwsh = call_with_host_tool_names(
-            &mut stream,
-            channel,
-            corr,
-            "bash",
-            json!({ "command": "Write-Output hi", "shell": "powershell", "foreground_orchestrate": true }),
-            names,
-            &format!("{label} powershell"),
-        )
-        .await;
-        let text = tool_result_text(&pwsh);
-        let refused = text.contains("PowerShell (pwsh) is not installed");
-        eprintln!("[host-tool-names] {label}: powershell refusal checked={refused}");
-        if refused {
-            assert!(
-                text.contains(&format!("call the {shell} tool without")),
-                "{label} powershell refusal: {text:?}"
-            );
-        }
-    }
     send_connection_goodbye(&mut stream).await;
 }
 

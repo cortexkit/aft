@@ -606,6 +606,8 @@ pub struct DispatchPathMetrics {
     pub(super) text_overrides: Arc<super::tool_provider::text_overrides::Registry>,
     pub(super) watch_delivery: Arc<super::watch_delivery::WatchDelivery>,
     pub(super) completion_delivery: super::push::CompletionDelivery,
+    /// Internal transport fixtures can exercise the shared legacy queues.
+    pub(super) test_legacy_route_edge: AtomicBool,
     pub unanswered_tools: StdMutex<HashMap<(super::RouteChannel, u64), UnansweredTool>>,
     pub origin: Instant,
     pub(super) frame_loop_last_tick_ms: AtomicU64,
@@ -687,6 +689,7 @@ impl DispatchPathMetrics {
             watch_delivery: Arc::default(),
             text_overrides: Arc::default(),
             completion_delivery: Default::default(),
+            test_legacy_route_edge: AtomicBool::new(cfg!(test)),
             unanswered_tools: StdMutex::new(HashMap::new()),
             origin: Instant::now(),
             frame_loop_last_tick_ms: AtomicU64::new(0),

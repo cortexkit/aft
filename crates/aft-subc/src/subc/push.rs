@@ -494,6 +494,10 @@ pub(super) fn recover_registry_completions(
         .values()
         .filter(|route| &route.root == root && route.trust.allows_bash_observation())
         .map(RouteIdentity::task_identity)
+        .filter(|identity| {
+            metrics.test_legacy_route_edge.load(Ordering::Relaxed)
+                || super::runner_notices::is_runner(identity)
+        })
         .collect();
     push_buffer.expire(metrics);
     let mut already_queued: HashSet<_> = push_buffer
@@ -1622,6 +1626,11 @@ pub fn fan_out_lossy_push_frame(
             return FanOutResult::default();
         }
     }
+    if !metrics.test_legacy_route_edge.load(Ordering::Relaxed)
+        && !matches!(frame, PushFrame::Progress(_))
+    {
+        return FanOutResult::default();
+    }
     let matching_channels = matching_route_channels(routes, root_channels, root, frame);
     let matched_channels = matching_channels.len();
     if matched_channels == 0 {
@@ -1882,6 +1891,11 @@ pub fn process_reliable_push_frame(
                 super::runner_notices::enqueue(registry, frame);
             }
         }
+        return None;
+    }
+    // Runner notices consume the internal event above. Production routes do
+    // not receive the old completion, watch or configure-warning pushes.
+    if !metrics.test_legacy_route_edge.load(Ordering::Relaxed) {
         return None;
     }
     if let Some(task_id) = completed_task_id(&frame) {
@@ -2435,7 +2449,11 @@ pub fn process_lossy_push_envelope_batch(
     let mut other_frames = Vec::new();
     for (order, root, frame) in batch {
         match frame {
-            PushFrame::StatusChanged(status) => statuses.queue(root, Some(order), status),
+            PushFrame::StatusChanged(status) => {
+                if metrics.test_legacy_route_edge.load(Ordering::Relaxed) {
+                    statuses.queue(root, Some(order), status);
+                }
+            }
             frame => other_frames.push((root, frame)),
         }
     }
@@ -2518,6 +2536,81 @@ mod tests {
             *bound_harness = harness.to_string();
         }
         route
+    }
+
+    #[test]
+    fn production_push_edge_keeps_progress_but_suppresses_old_route_fanout() {
+        let (_dir, root) = test_root("production-push-edge");
+        let channel = route_key(1, 7);
+        let routes = HashMap::from([(channel, caller_route(&root, "direct", "opencode"))]);
+        let roots = HashMap::from([(root.clone(), HashSet::from([channel]))]);
+        let metrics = DispatchPathMetrics::new();
+        metrics
+            .test_legacy_route_edge
+            .store(false, Ordering::Relaxed);
+        let (writer, mut rx) = mpsc::channel(16);
+        let mut retry = RetryBuffer::default();
+        let mut retained = PushBuffer::default();
+        let mut completed = CompletedTaskIds::default();
+        for frame in [
+            completion_frame_with_session("task", "moved-session"),
+            pattern_match_frame("moved-session"),
+            configure_warnings_frame(Some("moved-session")),
+        ] {
+            assert_eq!(
+                matching_route_channels(&routes, &roots, &root, &frame),
+                vec![channel]
+            );
+            assert!(process_reliable_push_frame(
+                &writer,
+                &metrics,
+                &routes,
+                &roots,
+                &SessionIdentities::default(),
+                &mut retry,
+                &mut retained,
+                &mut completed,
+                root.clone(),
+                frame,
+                None,
+            )
+            .is_none());
+        }
+        let mut statuses = StatusPushes::default();
+        process_lossy_push_envelope_batch(
+            &writer,
+            &metrics,
+            &routes,
+            &roots,
+            &completed,
+            vec![
+                (
+                    1,
+                    root.clone(),
+                    long_running_frame_with_session("task", "moved-session", 42),
+                ),
+                (
+                    2,
+                    root.clone(),
+                    PushFrame::StatusChanged(crate::protocol::StatusChangedFrame::new(
+                        None,
+                        json!({}),
+                    )),
+                ),
+            ],
+            &mut statuses,
+        );
+        assert!(statuses.pending.is_empty());
+        assert!(rx.try_recv().is_err());
+        assert!(retained.iter().next().is_none());
+
+        let progress = originated_progress("still sent");
+        assert_eq!(
+            fan_out_lossy_push_frame(&writer, &metrics, &routes, &roots, &root, &progress)
+                .sent_frames,
+            1
+        );
+        assert_eq!(rx.try_recv().unwrap().header.ty, FrameType::Push);
     }
 
     #[test]

@@ -239,62 +239,9 @@ pub fn supports_tool(bare_name: &str) -> bool {
     )
 }
 
-/// Internal plumbing commands the harness consumer (NOT the agent) invokes over
-/// a bound route. These are NOT agent-facing tools — they carry no agent surface
-/// and never reach the model — so they're not in the manifest /
-/// `is_subc_agent_core_tool`, but the plugin must reach dispatch with them over
-/// subc for background-bash delivery and safety undo/restore to work.
-///
-/// This is a DELIBERATELY TIGHT allowlist, kept separate from the agent
-/// core-tool gate so it cannot widen the fail-closed backstop in
-/// `handle_tool_call`. Every entry is session-scoped (the bind session is
-/// reinjected by `run_tool_call`, overriding any body `session_id`) and carries
-/// NO config/trust surface, so admitting them does not reopen the
-/// `configure`-bypass hole the gate exists to close. The untrusted-bind bash
-/// denial fires BEFORE this allowlist (`is_bash_family_tool` matches every
-/// `bash_*` name), so untrusted binds still cannot observe bash state:
-/// - `bash_abort_inflight`: abort-only per-session cancellation of foreground
-///   bash calls that are still wait-registered; explicit background and PTY
-///   tasks are not registered and are therefore untouched.
-/// - `bash_status`: per-session task snapshot; required so a
-///   respawned module can report rehydrated detached tasks by task id. It is
-///   also an agent tool (see `is_subc_agent_core_tool`); it stays listed here
-///   so the plugins' own status polling keeps being treated as plumbing (for
-///   example, it is not counted by the repeated-call breaker).
-/// - `bash_drain_completions` / `bash_ack_completions`: per-session completion
-///   registry plumbing for the bg_events wake lane (drain = PureRead,
-///   ack = Mutating in `command_lane`).
-/// - `undo_preview` / `checkpoint_paths` / `safety_purge_paths`: read-only
-///   permission-preview reads over the session's own backup/checkpoint state —
-///   the plugin safety tool calls them BEFORE `aft_safety undo`/`restore`/
-///   `purge` to know which paths to ask permission for. Without them, safety
-///   undo/restore/purge fails over subc.
-/// - `bash_kill` / `bash_write` / `bash_notify` / `bash_unnotify` /
-///   `bash_wait_detach`: the rest of the background-bash consumer surface the
-///   plugins invoke natively (kill a task, drive a PTY, register/remove a
-///   watch, detach a wait-mode command when a user message arrives). All are
-///   session-scoped task plumbing; the untrusted-bind bash denial still fires
-///   first for every `bash_*` name. `bash_kill` and `bash_write` are also agent
-///   tools; like `bash_status`, they stay listed here so the plugins' own calls
-///   keep being treated as plumbing.
-/// - `bash_regex_match`: pure regex compilation and matching for the plugins'
-///   `bash_watch` validation and output scan; its parameters are only a regex
-///   pattern and text, with no session or configuration privileges.
-/// - `bash_artifact_owned`: read-only yes/no answer for the requesting
-///   session's registered bash outputs and sandbox scratch files/directories.
-///   Plugins ask before raising an external-directory prompt for a read. It
-///   reads no content and grants nothing; the answer is scoped to the session.
-/// - `outside_grant_covers`: query whether a saved grant covers the requested
-///   operation and scope without asking for permission or running a tool.
-/// - `bash_owned_tasks`: read-only active task ids from the bound session's
-///   persisted owner records, used to clean up deliberately stopped workers.
-/// - `inspect_tier2_run`: the retired background Tier-2 trigger that older
-///   plugin builds still send on session idle; it answers success and does
-///   nothing.
-/// - `hashline_preflight`: parse-only, zero-mutation permission preflight for
-///   the session's enabled hashline edit surface; it returns affected paths
-///   before the plugin requests edit permission.
-pub fn is_subc_native_plumbing_tool(name: &str) -> bool {
+/// Classifies native requests from the stdin loop and internal callers.
+/// This list does not admit any name on a service route.
+fn is_native_plumbing_command(name: &str) -> bool {
     matches!(
         name,
         "bash_abort_inflight"
@@ -328,7 +275,7 @@ pub fn is_subc_native_plumbing_tool(name: &str) -> bool {
 /// while the plugins' native calls use the snake_case `task_id`. The request
 /// carries no other marker of who sent it.
 pub fn is_native_plumbing_call(name: &str, arguments: &Value) -> bool {
-    if !is_subc_native_plumbing_tool(name) {
+    if !is_native_plumbing_command(name) {
         return false;
     }
     if !supports_tool(name) {

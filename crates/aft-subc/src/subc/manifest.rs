@@ -69,8 +69,6 @@ pub(super) fn is_subc_agent_core_tool(name: &str) -> bool {
     crate::subc_translate::supports_tool(name)
 }
 
-pub(crate) use crate::host_tool_names::{is_native_plumbing_call, is_subc_native_plumbing_tool};
-
 pub(super) use aft_tools::command_lane_policy::command_lane_explicit;
 pub(super) fn command_lane(command: &str) -> Lane {
     command_lane_explicit(command).unwrap_or(Lane::Mutating)
@@ -657,7 +655,6 @@ mod tests {
 
     #[test]
     fn owned_tasks_is_consumer_only() {
-        assert!(is_subc_native_plumbing_tool("bash_owned_tasks"));
         assert!(!is_subc_agent_core_tool("bash_owned_tasks"));
         assert_eq!(command_lane("bash_owned_tasks"), Lane::PureRead);
     }
@@ -1650,7 +1647,6 @@ mod tests {
         assert_eq!(command_lane("conflicts"), Lane::PureRead);
         assert_eq!(command_lane("bash_status"), Lane::PureRead);
         assert_eq!(command_lane("bash_wait_detach"), Lane::PureRead);
-        assert!(is_subc_native_plumbing_tool("bash_status"));
     }
 
     #[test]
@@ -1663,6 +1659,8 @@ mod tests {
 
     #[test]
     fn plumbing_call_classification_follows_the_caller_for_shared_bash_tools() {
+        use crate::host_tool_names::is_native_plumbing_call;
+
         // Plumbing-only names are plumbing whatever they carry.
         assert!(is_native_plumbing_call(
             "bash_drain_completions",
@@ -1693,43 +1691,7 @@ mod tests {
     }
 
     #[test]
-    fn native_plumbing_allowlist_admits_exactly_the_plugin_consumer_surface() {
-        // BC2: the route gate admits a name when it's an agent core tool OR a
-        // native plumbing command. These carry no agent surface and no
-        // config/trust surface, so they're admitted to dispatch over a bound
-        // route while everything else (notably `configure`) stays fail-closed.
-        assert!(is_subc_native_plumbing_tool("bash_drain_completions"));
-        assert!(is_subc_native_plumbing_tool("bash_ack_completions"));
-        // Safety-tool permission previews: read-only, session-scoped. Without
-        // these, aft_safety undo/restore breaks over the subc transport.
-        assert!(is_subc_native_plumbing_tool("undo_preview"));
-        assert!(is_subc_native_plumbing_tool("checkpoint_paths"));
-        assert!(is_subc_native_plumbing_tool("safety_purge_paths"));
-        // The rest of the plugins' background-bash consumer surface plus the
-        // Tier-2 refresh trigger (each was shipped plugin-side without a gate
-        // entry and silently rejected in prod; see subc_plumbing_drift_test).
-        assert!(is_subc_native_plumbing_tool("bash_kill"));
-        assert!(is_subc_native_plumbing_tool("bash_write"));
-        assert!(is_subc_native_plumbing_tool("bash_notify"));
-        assert!(is_subc_native_plumbing_tool("bash_unnotify"));
-        assert!(is_subc_native_plumbing_tool("bash_wait_detach"));
-        // Regex validation is session-scoped plumbing with no config/trust input.
-        assert!(is_subc_native_plumbing_tool("bash_regex_match"));
-        assert!(is_subc_native_plumbing_tool("inspect_tier2_run"));
-        // Hashline preflight parses the patch and reports permission paths; it
-        // does not mutate files or expose configuration or trust controls.
-        assert!(is_subc_native_plumbing_tool("hashline_preflight"));
-
-        // The allowlist is TIGHT — it must not admit the config-bypass vector
-        // the fail-closed gate exists to block, nor mutation commands the
-        // plugins never send natively.
-        assert!(!is_subc_native_plumbing_tool("configure"));
-        assert!(!is_subc_native_plumbing_tool("bash"));
-        assert!(!is_subc_native_plumbing_tool("db_set_state"));
-        assert!(!is_subc_native_plumbing_tool("undo"));
-
-        // The plumbing commands are NOT agent-facing tools — they must stay out
-        // of the manifest gate so they never reach the model surface.
+    fn internal_previews_and_completion_bookkeeping_keep_their_lanes() {
         assert!(!is_subc_agent_core_tool("bash_drain_completions"));
         assert!(!is_subc_agent_core_tool("bash_ack_completions"));
         assert!(!is_subc_agent_core_tool("hashline_preflight"));
