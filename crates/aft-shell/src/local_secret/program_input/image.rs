@@ -34,10 +34,10 @@ pub fn run_entry(mut args: impl Iterator<Item = OsString>) -> std::process::Exit
             .collect::<Result<Vec<_>, _>>()?;
         let env = std::env::vars_os()
             .filter(|(name, _)| {
-                matches!(
-                    name.to_str(),
-                    Some("PATH" | "LC_ALL" | "TMPDIR" | "TMP" | "TEMP")
-                )
+                name.to_str().is_some_and(|name| {
+                    matches!(name, "PATH" | "LC_ALL" | "TMPDIR" | "TMP" | "TEMP")
+                        || super::ACCOUNT_NAMES.contains(&name)
+                })
             })
             .map(|(mut name, value)| {
                 name.push("=");
