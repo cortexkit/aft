@@ -69,7 +69,12 @@ pub(super) fn check_request<'a>(
 fn fixture_with_choice(enabled: bool) -> (Fixture, PathBuf, PathBuf, PathBuf) {
     let fake = FakeCingulate::up();
     fake.state.lock().unwrap().folder_choice = enabled;
-    let f = fixture(fake);
+    let mut f = fixture(fake);
+    // Only a Fonso's own questions list folders.
+    let mut stamp = stamp("head", "head", None);
+    stamp.attributes.agent_id = Some("agent-choice".into());
+    f.head = identity(&f.head_root, Some(stamp));
+    access_grants::register(&f.head, &f.ctx).unwrap();
     let outer = aft_base::policy_path::policy_path(&f.dir.path().join("outer"));
     let repo = outer.join("repo");
     let parent = repo.join("src");

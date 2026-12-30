@@ -28,6 +28,12 @@ async fn outside_setting_distinguishes_file_operations_and_caller_authority() {
     );
     Arc::get_mut(&mut untrusted.0).unwrap().trust = BindTrust::Untrusted;
 
+    set_outside(
+        &f,
+        aft_base::config::Config::default()
+            .file_access
+            .outside_project,
+    );
     let initial = f
         .read(&f.head, &f.dir.path().join("elsewhere.txt"), 1)
         .await;
