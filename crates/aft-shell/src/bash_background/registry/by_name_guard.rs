@@ -279,6 +279,7 @@ fn pgrep(args: &[String], deadline: Instant) -> Option<Vec<u32>> {
     // A fixed system executable and argv, never a shell or a user-supplied
     // executable. Only PIDs are read; even a lookup error prints no argv.
     let mut child = Command::new("/usr/bin/pgrep")
+        .env_clear()
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
