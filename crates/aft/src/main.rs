@@ -507,6 +507,9 @@ fn run_entry() -> std::process::ExitCode {
 fn run_cache_command(path: &str, argv: Vec<std::ffi::OsString>) -> i32 {
     match path {
         "cache clean-old" => cli::clean_old::run(argv.into_iter().skip(3).collect()),
+        "cache clean-local-model" => {
+            cli::clean_local_model::run(argv.into_iter().skip(3).collect())
+        }
         _ => {
             cli::help::print_usage("cache");
             0

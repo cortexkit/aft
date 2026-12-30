@@ -119,6 +119,32 @@ fn runon_write_shapes_respect_snapshot_membership() {
 }
 
 #[test]
+fn runon_write_formatter_with_a_manifest_writes_its_sources() {
+    let (_dir, mut request) = runon_cd_snapshot_fixture();
+    let root = Path::new(&request.workspace_key);
+    for path in ["src/a.rs", "docs/a.rs"] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), "source\n").unwrap();
+    }
+    hermetic_git(root, &["add", "src/a.rs", "docs/a.rs"]);
+    for command in [
+        "cargo fmt --manifest-path src/Cargo.toml",
+        "cargo fmt --manifest-path=src/Cargo.toml",
+    ] {
+        for (returned, refused) in [("src/a.rs", false), ("docs/a.rs", true)] {
+            request.return_paths = vec![returned.into()];
+            assert_eq!(
+                runon_write_refusal(command, &request).is_some(),
+                refused,
+                "{command}, return_paths: {returned}"
+            );
+        }
+    }
+    request.return_paths = vec!["src/a.rs".into()];
+    assert!(runon_write_refusal("cargo fmt --manifest-path Cargo.toml", &request).is_none());
+}
+
+#[test]
 fn runon_write_allows_reported_copy_to_dynamic_scratch_directory() {
     let (_dir, request) = runon_cd_snapshot_fixture();
     let command = "R=$TMPDIR/red; J=crates/.../claude_code/journal; cp $J.rs $R/$J.rs";

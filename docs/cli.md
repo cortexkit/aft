@@ -12,6 +12,7 @@ The unified `@cortexkit/aft` CLI works across every supported harness:
 | `npx @cortexkit/aft@latest doctor --issue` | Collect diagnostics and open a GitHub issue with sanitized logs |
 | `npx @cortexkit/aft@latest doctor --profile [<seconds>] [options]` | Profile a running AFT daemon |
 | `npx @cortexkit/aft@latest backups purge [options]` | Remove undo backups early from this computer's undo history for a file or directory, a session, or both (dry run unless `--yes`) |
+| `npx @cortexkit/aft@latest cache clean-local-model [--yes] [--json]` | Preview or remove AFT's unused local search model, downloaded runtime, and old vectors |
 
 Run `npx @cortexkit/aft --help` or `aft --help` to list commands. Add `--help` or `-h` to
 any command or subcommand to see its own options, for example
@@ -19,6 +20,17 @@ any command or subcommand to see its own options, for example
 `--harness` can target one harness explicitly; check the command's help for valid values.
 
 ---
+
+**`cache clean-local-model`** — After switching away from AFT's FastEmbed backend, use
+`ck-aft cache clean-local-model` (or `aft cache clean-local-model`) to see what can be
+removed. Add `--yes` to remove it and `--json` for a report with `would_remove` (dry run)
+or `removed`, `kept`, and `freed_bytes`. The command leaves everything alone if settings
+still select FastEmbed or cannot be read. It looks for the model and FastEmbed vectors in
+both the storage folder and any separate `storage.cache_dir` named in your settings.
+A disconnected cache folder is reported as kept. In the storage folder, the command only
+removes runtimes with AFT's installer marker. It leaves system-installed runtimes alone.
+It exits with `1` if any part could not be removed (for example, another writer held the
+index lock) and `2` for invalid arguments. Run it again to retry a busy index.
 
 **`setup`** — Registers AFT with each installed harness (edits the harness config to enable
 the AFT plugin). When multiple harnesses are detected, prompts you to pick which ones to

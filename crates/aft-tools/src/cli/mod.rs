@@ -1,4 +1,5 @@
 pub mod backups;
+pub mod clean_local_model;
 pub mod clean_old;
 pub mod doctor_disk_space;
 pub mod doctor_index_pauses;

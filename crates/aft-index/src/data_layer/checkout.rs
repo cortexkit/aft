@@ -91,7 +91,9 @@ pub(crate) mod staged_records;
 mod status_view;
 use segments_read::SegmentsRead;
 mod storage_upkeep;
-pub use storage_upkeep::{StorageUpkeep, UpkeepReport, UpkeepRequest};
+pub use storage_upkeep::{
+    clean_local_vectors, StorageUpkeep, UpkeepReport, UpkeepRequest, VectorCleanup,
+};
 mod stored_records;
 use stored_records::StoredRecords;
 mod indexing_scan;
