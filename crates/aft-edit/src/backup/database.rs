@@ -2,8 +2,11 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
-use super::{backup_row_for_db, BackupEntry, BackupStore, DbMirrorContext};
+use super::{
+    backup_row_for_db, latency, lock_before, BackupEntry, BackupStore, DbMirrorContext, MIRROR_WAIT,
+};
 use crate::db::damage::{known, met_here, PART_REFUSAL};
 use crate::db::DbMutex;
 use crate::error::AftError;
@@ -45,7 +48,10 @@ impl BackupStore {
             return Ok(());
         }
         let before = met_here();
-        if let Ok(conn) = pool.lock() {
+        // The edit waits here, so a busy database gets no more time than the
+        // copy's row does later. That write still notices the damage.
+        let deadline = Instant::now() + MIRROR_WAIT;
+        if let Ok(Some(conn)) = lock_before(&pool, deadline) {
             let context = DbMirrorContext {
                 harness: &harness,
                 session,
@@ -53,10 +59,15 @@ impl BackupStore {
                 file_path: &key.display().to_string(),
                 path_hash: &Self::path_hash(key),
             };
+            latency::set_mirror_busy_timeout(
+                &conn,
+                deadline.saturating_duration_since(Instant::now()),
+            );
             // Only damage counts here. Dropping the transaction takes the row back.
             if let Ok(tx) = conn.unchecked_transaction() {
                 let _ = crate::db::backups::insert_backup(&tx, &backup_row_for_db(entry, &context));
             }
+            let _ = conn.busy_timeout(crate::db::STEADY_BUSY_TIMEOUT);
         }
         self.refuse_met_damage(before)
     }

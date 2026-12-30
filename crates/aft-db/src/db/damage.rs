@@ -72,6 +72,17 @@ pub fn record(path: &Path, error: &str) -> Arc<Damage> {
     damage
 }
 
+/// Remember that the first use of a new connection met damage, before anything
+/// else could use that connection. No connection to the file is left, so this
+/// replaces a finding that calls the database open.
+pub(super) fn record_unpublished(path: &Path, error: &str) -> Arc<Damage> {
+    FOUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key(path));
+    record(path, error)
+}
+
 /// Remember that a statement of this thread met a damaged part of the open
 /// database.
 pub(super) fn met(path: Option<&Path>, error: &str) {
@@ -215,26 +226,29 @@ fn look(conn: &TrackedConnection) -> rusqlite::Result<Option<String>> {
     Ok(None)
 }
 
+/// Overwrite the root page of a table or index with rubbish.
+#[cfg(any(test, feature = "test-support"))]
+pub fn overwrite_root_page_for_test(path: &Path, object: &str) {
+    let conn = super::open(path).unwrap();
+    let (page, size) = conn
+        .query_row(
+            "SELECT rootpage, (SELECT page_size FROM pragma_page_size) FROM sqlite_schema WHERE name=?1",
+            [object],
+            |row| Ok((row.get::<_, i64>(0)? as usize, row.get::<_, i64>(1)? as usize)),
+        )
+        .unwrap();
+    drop(conn);
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[(page - 1) * size..page * size].fill(0xa7);
+    std::fs::write(path, bytes).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::{open, DbMutex, OpenError};
 
-    /// Overwrite the root page of `object` with rubbish.
-    fn damage(path: &Path, object: &str) {
-        let conn = open(path).unwrap();
-        let (page, size) = conn
-            .query_row(
-                "SELECT rootpage, (SELECT page_size FROM pragma_page_size) FROM sqlite_schema WHERE name=?1",
-                [object],
-                |row| Ok((row.get::<_, i64>(0)? as usize, row.get::<_, i64>(1)? as usize)),
-            )
-            .unwrap();
-        drop(conn);
-        let mut bytes = std::fs::read(path).unwrap();
-        bytes[(page - 1) * size..page * size].fill(0xa7);
-        std::fs::write(path, bytes).unwrap();
-    }
+    use super::overwrite_root_page_for_test as damage;
 
     #[test]
     fn a_damaged_page_behind_an_ignored_error_is_known_and_the_rest_goes_on() {

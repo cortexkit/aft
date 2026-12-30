@@ -10887,6 +10887,46 @@ mod edit_latency_tests {
         );
     }
 
+    /// With a damaged part of aft.db known, an edit first tries its row. While
+    /// another user holds the connection, that try must not make the edit wait
+    /// longer than the row itself would.
+    #[test]
+    fn a_known_damaged_part_does_not_make_an_edit_wait_for_a_busy_database() {
+        let storage = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("edited.txt");
+        fs::write(&path, "original").unwrap();
+        let database = storage.path().join("aft.db");
+        drop(crate::db::open(&database).unwrap());
+        crate::db::damage::overwrite_root_page_for_test(&database, "remote_tool_audit");
+        let pool = Arc::new(crate::db::DbMutex::new(crate::db::open(&database).unwrap()));
+        let _ =
+            pool.lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM remote_tool_audit", [], |row| {
+                    row.get::<_, i64>(0)
+                });
+        assert!(crate::db::damage::known(&database).is_some_and(|damage| damage.opened));
+        let mut store = BackupStore::new();
+        store.set_storage_dir(storage.path().to_path_buf());
+        store.set_db_pool(Arc::clone(&pool));
+        store.set_db_harness(Harness::Opencode);
+        store.set_db_project_key("project".to_string());
+        let held = pool.lock().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let snapshot = std::thread::spawn(move || {
+            let result = store
+                .snapshot_with_op("busy-damaged", &path, "edit", Some("op"))
+                .map(|id| id.is_some());
+            let _ = done.send(result);
+        });
+        let outcome = finished.recv_timeout(Duration::from_secs(20));
+        drop(held);
+        let result = outcome.expect("the edit waited until the connection was released");
+        assert!(matches!(result, Ok(true)), "{result:?}");
+        snapshot.join().unwrap();
+    }
+
     /// Other aft.db users hold the shared connection's mutex for their whole
     /// statement, including while SQLite's busy handler sleeps behind another
     /// process's write lock. An edit's undo snapshot waits at most
