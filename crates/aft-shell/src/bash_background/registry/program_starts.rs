@@ -319,10 +319,25 @@ impl BgTaskRegistry {
     pub fn start_door_program(
         &self,
         task: &Arc<BgTask>,
+        start: PreparedStart,
+        connection: &Connection,
+        omitted: &OmittedNames,
+        audit: StartAudit,
+    ) -> io::Result<()> {
+        self.start_door_program_with(task, start, connection, omitted, audit, || Ok(()))
+    }
+
+    /// Prepares the start and then asks `permission` for the last word. What it
+    /// returns is held until the program has been let go, and no longer: the
+    /// task's database row is written after that, so it may hold the database.
+    pub(super) fn start_door_program_with<P>(
+        &self,
+        task: &Arc<BgTask>,
         mut start: PreparedStart,
         connection: &Connection,
         omitted: &OmittedNames,
         audit: StartAudit,
+        permission: impl FnOnce() -> io::Result<P>,
     ) -> io::Result<()> {
         let owner = result_owner().ok_or(io::ErrorKind::NotFound)?;
         let control = control(&task.paths)?;
@@ -410,6 +425,8 @@ impl BgTaskRegistry {
             // Stop publishes Killing under this lock before inspecting the
             // records. The exit marker catches a shell the watchdog hasn't reaped.
             let mut db = super::DeferredDbWrites::new(self, task);
+            // Declared after `db`, so it is given back before the row is written.
+            let _permission = permission()?;
             let mut state = task.lock_state().map_err(|_| io::ErrorKind::Other)?;
             if !matches!(
                 state.metadata.status,

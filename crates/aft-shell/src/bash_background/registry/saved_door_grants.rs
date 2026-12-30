@@ -1,12 +1,12 @@
 use super::{BgTask, BgTaskRegistry};
-use crate::late_result_bus::grant_revokes::Gate;
+use crate::late_result_bus::grant_revokes::{Gate, ProgramHandoff};
 use crate::local_secret::helper::Connection;
 use crate::local_secret::program_door::results::{StartAudit, StartReason};
 use crate::local_secret::program_door::{OmittedNames, PreparedStart};
 use crate::sandbox_spawn::sandbox_escape::is_registered_worktree_of;
 use aft_base::project_permission::ProjectLookup;
 use aft_db::db::door_grants::{self, Coverage, Pin};
-use aft_db::db::DbMutex;
+use aft_db::db::{DbGuard, DbMutex};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -44,34 +44,42 @@ impl BgTaskRegistry {
         received_at: Instant,
     ) -> io::Result<SavedDoorStart> {
         let pin = start.grant_pin();
-        match grants.handoff_if_covered(&pin, start, |start| {
-            let audit = StartAudit {
-                reason: StartReason::Saved,
-                received_at,
-                report: None,
-            };
-            self.start_door_program(task, start, connection, omitted, audit)
-        }) {
-            Ok(result) => result.map(|()| SavedDoorStart::HandedOff),
-            Err((coverage, start)) => Ok(SavedDoorStart::NotCovered {
+        // Ask before anything runs, while a card is still possible.
+        if let Err(coverage) = grants.hold_if_covered(&pin).map(drop) {
+            return Ok(SavedDoorStart::NotCovered {
                 start: Box::new(start),
                 pin_changed: coverage == Coverage::Changed,
-            }),
+            });
         }
+        let audit = StartAudit {
+            reason: StartReason::Saved,
+            received_at,
+            report: None,
+        };
+        // Preparing the start takes a while and must not hold up everyone who
+        // needs the database. So the approval is checked again at the end, and
+        // a revoke can only come before that or after the program was let go.
+        self.start_door_program_with(task, start, connection, omitted, audit, || {
+            grants
+                .hold_if_covered(&pin)
+                .map_err(|_| io::ErrorKind::PermissionDenied.into())
+        })?;
+        Ok(SavedDoorStart::HandedOff)
     }
 }
 
-impl SavedDoorGrants<'_> {
-    fn handoff_if_covered<T, R>(
-        &self,
-        pin: &Pin,
-        start: T,
-        handoff: impl FnOnce(T) -> R,
-    ) -> Result<R, (Coverage, T)> {
+/// While this lives, the approval that covered a start can't be taken back.
+struct HeldGrant<'a> {
+    _gate: ProgramHandoff<'a>,
+    _db: DbGuard<'a>,
+}
+
+impl<'a> SavedDoorGrants<'a> {
+    fn hold_if_covered(&self, pin: &Pin) -> Result<HeldGrant<'a>, Coverage> {
         let mut waited = false;
         loop {
             let Ok(conn) = self.db.lock() else {
-                return Err((Coverage::None, start));
+                return Err(Coverage::None);
             };
             let mut worktrees = BTreeMap::new();
             let coverage =
@@ -82,11 +90,13 @@ impl SavedDoorGrants<'_> {
                 })
                 .unwrap_or(Coverage::None);
             if coverage != Coverage::Covered {
-                return Err((coverage, start));
+                return Err(coverage);
             }
-            if let Some(_gate) = self.revoke_gate.hold_programs() {
-                // Both guards stay live until the supervisor owns the start.
-                return Ok(handoff(start));
+            if let Some(gate) = self.revoke_gate.hold_programs() {
+                return Ok(HeldGrant {
+                    _gate: gate,
+                    _db: conn,
+                });
             }
             drop(conn);
             if waited
@@ -94,7 +104,7 @@ impl SavedDoorGrants<'_> {
                     .revoke_gate
                     .wait_for_drain(aft_base::bounded_io::current().map(|budget| budget.deadline))
             {
-                return Err((Coverage::None, start));
+                return Err(Coverage::None);
             }
             waited = true;
         }

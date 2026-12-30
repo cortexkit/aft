@@ -70,17 +70,19 @@ pub(super) fn run<'a>(
     }
     // The shim's exec shell supplies these names, not the command that called it.
     let from_command = |name: &OsStr| {
-        !from_shell
-            || !matches!(
-                name.to_str(),
-                Some(
-                    "_" | "SHLVL"
-                        | "PWD"
-                        | "OLDPWD"
-                        | super::shims::GH_MANIFEST_ENV
-                        | crate::gh_shim_paths::GH_SHIMS_DIR_ENV
-                )
-            )
+        // macOS sets this one in every program that uses its text functions.
+        name != OsStr::new("__CF_USER_TEXT_ENCODING")
+            && (!from_shell
+                || !matches!(
+                    name.to_str(),
+                    Some(
+                        "_" | "SHLVL"
+                            | "PWD"
+                            | "OLDPWD"
+                            | super::shims::GH_MANIFEST_ENV
+                            | crate::gh_shim_paths::GH_SHIMS_DIR_ENV
+                    )
+                ))
     };
     let current: Environment = std::env::vars_os()
         .filter(|(name, _)| from_command(name))

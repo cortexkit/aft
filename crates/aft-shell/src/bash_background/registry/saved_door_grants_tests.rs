@@ -84,13 +84,13 @@ fn saved_door_grants_compare_current_content_but_not_across_names() {
     let approved = pin("vercel", &found);
     f.save(&approved);
 
-    let check = |pin: &Pin| f.grants().handoff_if_covered(pin, (), |()| ());
+    let check = |pin: &Pin| f.grants().hold_if_covered(pin).map(drop);
     assert_eq!(check(&pin("vercel", &found)), Ok(()));
-    assert_eq!(check(&pin("alias", &alias)), Err((Coverage::None, ())));
+    assert_eq!(check(&pin("alias", &alias)), Err(Coverage::None));
     let updated = f.path().join("new-launcher");
     executable(&updated, "#!/bin/sh\nexit 1\n");
     fs::rename(&updated, &file).unwrap();
-    assert_eq!(check(&pin("vercel", &found)), Err((Coverage::Changed, ())));
+    assert_eq!(check(&pin("vercel", &found)), Err(Coverage::Changed));
     executable(&file, original);
     let restored = pin("vercel", &found);
     assert_ne!(restored.file, approved.file);
@@ -115,34 +115,27 @@ fn saved_door_grants_hold_both_gates_and_recheck_waiting_starts_after_revoke() {
         let queued_start = scope.spawn(move || {
             queued.send(()).unwrap();
             dequeue.recv_timeout(Duration::from_secs(5)).unwrap();
-            fixture
-                .grants()
-                .handoff_if_covered(decision_pin, 2, |_| -> () {
-                    panic!("queued start used revoked approval")
-                })
+            fixture.grants().hold_if_covered(decision_pin).map(drop)
         });
         waiting.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        let first = f.grants().handoff_if_covered(&pin, 1, |start| {
-            assert!(matches!(
-                f.db.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
-            ));
-            assert!(f.gate.program_handoff_holds_gate_for_test());
-            start
-        });
-        assert_eq!(first, Ok(1));
+        let grants = f.grants();
+        let first = grants.hold_if_covered(&pin).ok().expect("covered");
+        assert!(matches!(
+            f.db.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        assert!(f.gate.program_handoff_holds_gate_for_test());
+        drop(first);
         let (result, compaction) =
             door_grants::revoke_committed(&f.db.lock().unwrap(), &id).unwrap();
         assert!(matches!(result, Revoke::Revoked(())));
         db::store_journal::finish_revocation(compaction);
         front.send(()).unwrap();
-        assert_eq!(queued_start.join().unwrap(), Err((Coverage::None, 2)));
+        assert_eq!(queued_start.join().unwrap(), Err(Coverage::None));
         assert_eq!(
-            f.grants().handoff_if_covered(&pin, 3, |_| -> () {
-                panic!("later start used revoked approval")
-            }),
-            Err((Coverage::None, 3))
+            f.grants().hold_if_covered(&pin).map(drop),
+            Err(Coverage::None)
         );
     });
 }
@@ -159,9 +152,7 @@ fn saved_door_grants_do_not_handoff_after_reader_disconnects() {
     f.gate.end_session_for_test();
     drop(reader);
     assert_eq!(
-        f.grants().handoff_if_covered(&pin, (), |()| -> () {
-            panic!("launch with no live revoke reader")
-        }),
-        Err((Coverage::None, ()))
+        f.grants().hold_if_covered(&pin).map(drop),
+        Err(Coverage::None)
     );
 }
