@@ -129,7 +129,7 @@ impl DoorLaunch {
             &command_names,
             open,
         )?;
-        plan.grant_program_door_image(
+        plan.grant_task_image(
             &task
                 .paths
                 .io_dir

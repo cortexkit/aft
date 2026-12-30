@@ -64,7 +64,7 @@ pub fn spawn(ctx: &dyn SpawnHost, request: Launch<'_>) -> Response {
     } else {
         SandboxTaskKind::BashForeground
     };
-    let plan = sandbox_spawn::resolve_command_sandbox_spawn(
+    let mut plan = sandbox_spawn::resolve_command_sandbox_spawn(
         ctx,
         &principal,
         tier,
@@ -91,6 +91,13 @@ pub fn spawn(ctx: &dyn SpawnHost, request: Launch<'_>) -> Response {
             return unavailable("The launcher could not be found, so the command did not run.");
         }
     };
+    if retain_image(&mut plan, &task.paths.io_dir).is_err() {
+        plan.cleanup_unspawned();
+        let _ = delete_resolved_task(&task);
+        return unavailable(
+            "The sandbox could not prepare the launcher, so the command did not run.",
+        );
+    }
     let env = HashMap::new();
     let prepared = match sandbox_spawn::prepare_task_payload(
         &task,
@@ -153,6 +160,33 @@ pub fn spawn(ctx: &dyn SpawnHost, request: Launch<'_>) -> Response {
             "The program could not be verified.",
         ),
     }
+}
+
+fn retain_image(plan: &mut SpawnPlan, task_io: &Path) -> std::io::Result<()> {
+    let SpawnPlan::Launcher {
+        launcher_path,
+        task_launcher,
+        ..
+    } = plan
+    else {
+        return Ok(());
+    };
+    let image = task_launcher
+        .get_or_insert_with(|| crate::pinned_executable::task_executable(task_io))
+        .clone();
+    let image_dir = image.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    // A daemon normally retained the image while building the profile. A
+    // standalone unpinned process still needs its own protected exec stage.
+    match image.symlink_metadata() {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            aft_base::private_storage::create_dir_all(image_dir)?;
+            let source = launcher_path.canonicalize()?;
+            crate::pinned_executable::link_or_copy(&source, &image)?;
+        }
+        Err(error) => return Err(error),
+    }
+    plan.grant_task_image(image_dir, std::slice::from_ref(&image))
 }
 
 #[allow(clippy::too_many_arguments)]

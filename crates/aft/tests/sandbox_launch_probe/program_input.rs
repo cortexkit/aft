@@ -192,7 +192,18 @@ fn native_program_input_uses_vault_and_verifies_before_writing() {
         )
     };
     let started = invoke(ReplyMode::Yes, "read", 5000, true);
-    assert!(started.success, "{started:?}");
+    assert!(
+        started.success,
+        "{started:?}\n{}",
+        fixture
+            .ctx
+            .bash_background()
+            .list(8096)
+            .iter()
+            .map(|task| task.output_preview.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
     let id = started.data["task_id"].as_str().unwrap();
     let finished = fixture.finish_for_session(id, SESSION);
     assert!(finished.contains("stdout received"), "{finished}");
