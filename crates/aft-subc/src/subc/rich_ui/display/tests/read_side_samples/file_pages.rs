@@ -158,6 +158,20 @@ fn file_open_pages_do_not_link_remote_or_revision_results() {
 }
 
 #[test]
+fn glob_does_not_repeat_the_name_of_an_exact_match_in_the_header() {
+    let sample = evaluated(
+        "glob",
+        json!({
+            "input":{"pattern":"notes.txt"}, "record":{"outcome":"success","shownNames":1,"totalNames":1},
+            "detail":{"root":"/example/project","names":["notes.txt"]}, "output":"notes.txt"
+        }),
+    );
+    assert!(opens(&sample).is_empty(), "{sample}");
+    assert_eq!(sample["page"][0]["props"]["title"], "notes.txt");
+    assert_eq!(sample["page"].as_array().unwrap().len(), 2, "{sample}");
+}
+
+#[test]
 #[ignore = "writes evaluated file-page samples for app review"]
 fn record_file_open_pages() {
     let directory =
@@ -318,7 +332,7 @@ fn measure_file_open_pages() {
         config.indexes.semantic = false;
     });
     // The sample calls use the text index; building the entire call graph is unnecessary.
-    aft_engine::test_bridge::display_data::surfaces::serve_text_only_for_test(&ctx);
+    aft_engine::test_bridge::display_data::data_layer::surfaces::serve_text_only_for_test(&ctx);
     let project = Project {
         dir,
         root: aft_engine::path_identity::ProjectRootId::from_path(&path).unwrap(),
