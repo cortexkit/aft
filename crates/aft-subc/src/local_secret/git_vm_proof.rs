@@ -567,7 +567,7 @@ async fn real_git_https_clone_and_push_proof() {
             db.clone(),
             cards.clone(),
             vault.clone(),
-            helper.clone(),
+            Some(helper.clone()),
             live.clone(),
         )
     };

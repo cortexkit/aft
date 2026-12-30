@@ -3,17 +3,26 @@
 use crate::local_secret::trusted_binary::TrustedBinary;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-type Identity = (PathBuf, u64, u128, Option<String>);
+type Identity = (PathBuf, u64, u128, Option<String>, Option<OsString>);
 type Cache = Mutex<HashMap<Identity, Option<PathBuf>>>;
 
 pub(crate) fn exec_path(
     git: &TrustedBinary,
     plan: &crate::sandbox_spawn::SpawnPlan,
+    developer_dir: Option<&OsStr>,
 ) -> Option<PathBuf> {
+    if cfg!(target_os = "macos")
+        && git.path() == Path::new("/usr/bin/git")
+        && developer_dir.is_none()
+    {
+        // System-wide Xcode selection can change without replacing this stub.
+        return probe(git, plan, None);
+    }
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let identity = git.identity();
     let key = (
@@ -24,12 +33,20 @@ pub(crate) fn exec_path(
             .map(serde_json::to_string)
             .transpose()
             .ok()?,
+        developer_dir.map(OsStr::to_owned),
     );
     let mut cache = CACHE.get_or_init(Mutex::default).lock();
-    cache.entry(key).or_insert_with(|| probe(git, plan)).clone()
+    cache
+        .entry(key)
+        .or_insert_with(|| probe(git, plan, developer_dir))
+        .clone()
 }
 
-fn probe(git: &TrustedBinary, plan: &crate::sandbox_spawn::SpawnPlan) -> Option<PathBuf> {
+fn probe(
+    git: &TrustedBinary,
+    plan: &crate::sandbox_spawn::SpawnPlan,
+    developer_dir: Option<&OsStr>,
+) -> Option<PathBuf> {
     use crate::process_spawn::CommandExt as _;
     use std::process::Stdio;
     #[cfg(unix)]
@@ -51,6 +68,10 @@ fn probe(git: &TrustedBinary, plan: &crate::sandbox_spawn::SpawnPlan) -> Option<
         command
     };
     command.env_clear().current_dir(git.path().parent()?);
+    if let Some(developer_dir) = developer_dir {
+        // Only the in-sandbox caller probe follows the command's Xcode selection.
+        command.env("DEVELOPER_DIR", developer_dir);
+    }
     #[cfg(windows)]
     crate::format::isolate_in_process_group(&mut command);
     command

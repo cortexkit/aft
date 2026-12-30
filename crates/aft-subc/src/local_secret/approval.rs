@@ -621,7 +621,9 @@ impl Broker {
                 path: request.request_path.clone(),
             },
         )?;
-        let mut without_vault = None;
+        let mut without_vault = request
+            .source_unavailable
+            .then_some(Refusal::GitSourceUnavailable);
         if request.only_source != Some(GitCredentialSource::Vault) && self.helper.configured() {
             let rule = RuleKey::Git {
                 host: request.target.host.clone(),
@@ -2070,6 +2072,7 @@ mod tests {
     }
     fn git() -> GitRequest {
         GitRequest {
+            source_unavailable: false,
             only_source: None,
             target: ProxyTarget {
                 host: "example.test".into(),

@@ -114,12 +114,23 @@ pub fn resolve_with(
     verify: impl Fn(&Path) -> Result<TrustedBinary, Refusal<'static>>,
     program: Program,
 ) -> Result<TrustedBinary, Refusal<'static>> {
+    resolve_with_candidate(name, path, cwd, verify, program).map_err(|(_, refusal)| refusal)
+}
+
+/// Return the rejected first candidate, when known, for a path-specific notice.
+pub fn resolve_with_candidate(
+    name: &OsStr,
+    path: &OsStr,
+    cwd: &Path,
+    verify: impl Fn(&Path) -> Result<TrustedBinary, Refusal<'static>>,
+    program: Program,
+) -> Result<TrustedBinary, (Option<PathBuf>, Refusal<'static>)> {
     if !cwd.is_absolute()
         || name.is_empty()
         || Path::new(name).components().count() != 1
         || Path::new(name).file_name() != Some(name)
     {
-        return Err(unverified(program));
+        return Err((None, unverified(program)));
     }
     for entry in std::env::split_paths(path) {
         let candidate = cwd.join(entry).join(name);
@@ -128,24 +139,26 @@ pub fn resolve_with(
             use std::os::unix::fs::MetadataExt;
             match std::fs::metadata(&candidate) {
                 Ok(metadata) if metadata.is_file() && metadata.mode() & 0o111 != 0 => {
-                    return verify(&candidate);
+                    return verify(&candidate).map_err(|error| (Some(candidate), error));
                 }
                 Ok(_) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return Err(unverified(program)),
+                Err(_) => return Err((Some(candidate), unverified(program))),
             }
         }
         #[cfg(windows)]
         match std::fs::metadata(&candidate) {
-            Ok(metadata) if metadata.is_file() => return verify(&candidate),
+            Ok(metadata) if metadata.is_file() => {
+                return verify(&candidate).map_err(|error| (Some(candidate), error));
+            }
             Ok(_) => continue,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(unverified(program)),
+            Err(_) => return Err((Some(candidate), unverified(program))),
         }
         #[cfg(not(any(unix, windows)))]
         let _ = candidate;
     }
-    Err(unverified(program))
+    Err((None, unverified(program)))
 }
 
 /// Verify a protected installation without assuming a read-only sandbox.
@@ -176,11 +189,82 @@ pub fn verify_path_with_policy(
         program,
         allow_user_owned,
         user_owned_prefix,
+        #[cfg(unix)]
+        None,
         #[cfg(all(unix, any(test, feature = "test-support")))]
         None,
     )
 }
 
+/// The extra installation roots for macOS Git callers, not for Git that AFT runs itself.
+#[cfg(unix)]
+pub struct GitCallerInstallations<'a> {
+    pub homebrew_cellars: &'a [&'a Path],
+    pub applications: &'a Path,
+}
+
+#[cfg(unix)]
+impl GitCallerInstallations<'_> {
+    fn admits(&self, original: &Path, canonical: &Path) -> bool {
+        if original
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return false;
+        }
+        for cellar in self.homebrew_cellars {
+            if cellar
+                .parent()
+                .is_some_and(|prefix| original.starts_with(prefix))
+            {
+                return canonical
+                    .strip_prefix(cellar)
+                    .is_ok_and(|rest| rest.components().count() > 0);
+            }
+        }
+        if self.homebrew_cellars.iter().any(|cellar| {
+            canonical
+                .strip_prefix(cellar)
+                .is_ok_and(|rest| rest.components().count() > 0)
+        }) {
+            return true;
+        }
+        let Ok(relative) = canonical.strip_prefix(self.applications) else {
+            return false;
+        };
+        let mut components = relative.iter();
+        components.next().is_some_and(|name| {
+            let name = Path::new(name);
+            name.extension() == Some(OsStr::new("app"))
+                && name
+                    .file_stem()
+                    .is_some_and(|stem| stem.as_encoded_bytes().starts_with(b"Xcode"))
+        }) && components.next() == Some(OsStr::new("Contents"))
+            && components.next() == Some(OsStr::new("Developer"))
+            && components.next().is_some()
+    }
+}
+
+#[cfg(unix)]
+pub fn verify_git_caller_installation(
+    original: &Path,
+    invoking_uid: u32,
+    installations: &GitCallerInstallations<'_>,
+) -> Result<TrustedBinary, Refusal<'static>> {
+    verify_path_impl(
+        original,
+        invoking_uid,
+        &[],
+        Program::Git,
+        true,
+        None,
+        Some(installations),
+        #[cfg(any(test, feature = "test-support"))]
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn verify_path_impl(
     original: &Path,
     invoking_uid: u32,
@@ -188,6 +272,7 @@ fn verify_path_impl(
     program: Program,
     allow_user_owned: bool,
     user_owned_prefix: Option<&Path>,
+    #[cfg(unix)] git_installations: Option<&GitCallerInstallations<'_>>,
     #[cfg(all(unix, any(test, feature = "test-support")))] test_trust_anchor: Option<
         &TestTrustAnchor,
     >,
@@ -200,6 +285,9 @@ fn verify_path_impl(
             return Err(unverified(program));
         }
         let path = path.canonicalize().map_err(|_| unverified(program))?;
+        if git_installations.is_some_and(|installations| !installations.admits(original, &path)) {
+            return Err(unverified(program));
+        }
         #[cfg(all(unix, any(test, feature = "test-support")))]
         if let Some(anchor) = test_trust_anchor {
             if !anchor.admits(original, &path, invoking_uid) {
@@ -222,6 +310,13 @@ fn verify_path_impl(
         if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
             return Err(unverified(program));
         }
+        // The extra Git installations are caller-only: administrator-group
+        // write access is normal there, but everyone-write access is not.
+        let write_mask = if git_installations.is_some() {
+            0o002
+        } else {
+            0o022
+        };
         for ancestor in original.ancestors().chain(path.ancestors()) {
             #[cfg(all(unix, any(test, feature = "test-support")))]
             if test_trust_anchor.is_some_and(|anchor| anchor.is_above(ancestor)) {
@@ -238,7 +333,7 @@ fn verify_path_impl(
                 })
                 && !roots.iter().any(|root| ancestor.starts_with(root));
             if !(metadata.uid() == 0 || user_allowed && metadata.uid() == invoking_uid)
-                || (!metadata.file_type().is_symlink() && metadata.mode() & 0o022 != 0)
+                || (!metadata.file_type().is_symlink() && metadata.mode() & write_mask != 0)
                 || (!user_allowed && metadata.uid() == invoking_uid && metadata.mode() & 0o200 != 0)
                 || (ancestor != path
                     && ancestor != original
@@ -280,7 +375,7 @@ pub(super) fn verify_readonly_for_test(
     program: Program,
     anchor: Option<&TestTrustAnchor>,
 ) -> Result<TrustedBinary, Refusal<'static>> {
-    verify_path_impl(path, uid, &[], program, true, None, anchor)
+    verify_path_impl(path, uid, &[], program, true, None, None, anchor)
 }
 
 #[cfg(all(test, unix))]

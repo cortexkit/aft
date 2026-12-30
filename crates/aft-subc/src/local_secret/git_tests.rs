@@ -147,6 +147,18 @@ impl Fixture {
         records: usize,
         choice: &'static str,
     ) -> Self {
+        Self::new_with_source(mode, configured, empty, verified, records, choice, true).await
+    }
+
+    async fn new_with_source(
+        mode: &'static str,
+        configured: bool,
+        empty: bool,
+        verified: bool,
+        records: usize,
+        choice: &'static str,
+        has_source: bool,
+    ) -> Self {
         super::approval::install_shell_provider();
         let server = Server::new(mode).await;
         let root = tempfile::tempdir().unwrap();
@@ -197,7 +209,7 @@ impl Fixture {
             db,
             cards.clone(),
             vault.clone(),
-            helper.clone(),
+            has_source.then(|| helper.clone() as Arc<dyn CredentialHelper>),
             receiver,
         ));
         let local = LocalDelivery::new(
@@ -380,6 +392,24 @@ async fn git_unverified_in_session_gets_original_401_without_card_or_source() {
             .render()
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_sign_in_without_source_explains_the_refusal_but_can_use_the_vault() {
+    for (records, status) in [(0, 401), (1, 200)] {
+        let mut f =
+            Fixture::new_with_source("git", true, false, true, records, "once", false).await;
+        f.client.connect(true);
+        assert_eq!(f.request("GET", FETCH)["status"], status);
+        assert_eq!(f.helper.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(f.card_count(), records);
+        if records == 0 {
+            assert_eq!(f.proxy.approval_status(), ["AFT found no Git that it may run itself to fetch your login. Install Apple's Command Line Tools with \"xcode-select --install\", then run the command again."]);
+        } else {
+            assert!(f.proxy.approval_status().is_empty());
+            assert_eq!(f.auths(), vec![false, true]);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

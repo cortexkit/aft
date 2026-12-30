@@ -1030,6 +1030,8 @@ When the card offers **Always allow these programs for this project**, that choi
 
 The card leaves this choice out when agents could change one of the programs, or a folder on your `PATH`, such as `~/.local/bin` or Homebrew's folder. A program could then start something that an agent put there. For `ssh` and Git, sign-in cards (`secrets.local.enabled`) avoid the question: the command stays in the sandbox and only the use of your key is asked for.
 
+On macOS, sign-in cards for Git over HTTPS work with Apple's Git and, in the `credentials` and `standard` sandboxes or without a sandbox, with Git from Homebrew or Xcode. The `strict` sandbox still requires a Git installation the command cannot change. Git never receives the login: AFT's proxy sends it only for the approved address and action. In a sandboxed command, AFT uses a protected Git to read a saved login, falling back to Apple's Command Line Tools if needed. If no such Git is available, a login saved in the vault can still work.
+
 A command authorized by the list starts its output with `sandbox escape: ran outside the sandbox (programs allowed for this project)`. It keeps AFT's prepared environment, task limits, and output capture, but the approved programs and anything they start run without the OS sandbox. Saved program approvals appear in the Permissions page. Revoking one stops future matches that relied on it; it does not kill a running command or remove other approvals.
 
 ### Approval at program start

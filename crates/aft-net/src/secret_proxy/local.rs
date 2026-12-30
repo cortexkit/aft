@@ -12,6 +12,7 @@ use std::sync::Arc;
 pub struct LocalDelivery {
     session: Mutex<Option<CallSession>>,
     remote_https: Option<TrustedBinary>,
+    rejected_git: Option<PathBuf>,
     /// Whether only the verified Git helper may open ports other than 443. The
     /// Windows sandbox keeps commands off the local network, and this proxy runs
     /// outside it. Git itself needs such ports for a company's own server.
@@ -62,6 +63,7 @@ impl LocalDelivery {
         Self {
             session: Mutex::new(None),
             remote_https,
+            rejected_git: None,
             guards_other_ports: cfg!(windows),
             refusals: Mutex::new(crate::local_secret::refusal::RefusalLines::new()),
             sources: None,
@@ -71,6 +73,11 @@ impl LocalDelivery {
 
     pub fn with_sources(mut self, sources: Option<Arc<dyn super::GitApproval>>) -> Self {
         self.sources = sources;
+        self
+    }
+
+    pub fn with_rejected_git(mut self, rejected_git: Option<PathBuf>) -> Self {
+        self.rejected_git = rejected_git;
         self
     }
 
@@ -235,6 +242,18 @@ impl LocalDelivery {
                 program: Program::Git,
             },
         );
+    }
+
+    pub(super) fn git_caller_refused(&self) {
+        if let Some(path) = &self.rejected_git {
+            self.refused(
+                crate::local_secret::refusal::Refusal::GitInstallationUntrusted {
+                    path: &path.to_string_lossy(),
+                },
+            );
+        } else {
+            self.unverified();
+        }
     }
 
     pub(super) fn refused(&self, refusal: crate::local_secret::refusal::Refusal<'_>) {

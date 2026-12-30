@@ -213,8 +213,10 @@ pub(in crate::bash_background) struct LocalPolicy {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::bash_background) struct GitPolicy {
-    pub(super) git: Image,
-    pub(super) https: Image,
+    #[serde(rename = "git")]
+    pub(super) caller_git: Image,
+    #[serde(rename = "https")]
+    pub(super) caller_https: Image,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

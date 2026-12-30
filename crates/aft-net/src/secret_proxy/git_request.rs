@@ -266,7 +266,7 @@ pub(super) async fn forward(
                 }
             }
         } else {
-            local.unverified();
+            local.git_caller_refused();
         }
     }
     drop(operations);
