@@ -3,6 +3,7 @@ use crate::secret::{call_context::SecretScopeGuard, Ineligibility, SecretScope};
 use std::ffi::{OsStr, OsString};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStringExt;
+use std::path::Path;
 
 #[test]
 fn eligibility_is_local_head_only_and_open_serves_only_sudo() {
