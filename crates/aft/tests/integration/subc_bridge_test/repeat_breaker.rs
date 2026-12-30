@@ -3,17 +3,15 @@ use std::time::Duration;
 use aft::context::AppContext;
 use aft::protocol::{RawRequest, Response};
 use serde_json::json;
-use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use crate::test_helpers::{hold_bash_until_release_command, ReleaseOnDrop};
 
 use super::super::repeat_breaker_test as fixture;
 use super::{
-    assert_bg_completion_matching, assert_tool_success, bridge_executor_config, call_tool_response,
-    expect_route_bind_ack, open_fake_daemon_session, remove_test_env, run_subc_bridge_test_inner,
-    send_connection_goodbye, send_route_bind_with_session_and_doc, wait_for_path_event,
-    FakeDaemonInput, FakeDaemonSession,
+    assert_tool_success, bridge_executor_config, call_tool_response, expect_route_bind_ack,
+    open_fake_daemon_session, remove_test_env, run_subc_bridge_test_inner, send_connection_goodbye,
+    send_route_bind_with_session_and_doc, wait_for_path_event, FakeDaemonInput, FakeDaemonSession,
 };
 
 const PROMOTED_DONE: &str = "repeat-native-promoted";
@@ -42,7 +40,6 @@ fn bash_repeat_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
     match req.command.as_str() {
         "configure" => aft::commands::configure::handle_configure(&req, ctx),
         "bash" => aft::commands::bash::handle(&req, ctx),
-        "bash_drain_completions" => aft::commands::bash_drain_completions::handle(&req, ctx),
         other => Response::error(
             req.id,
             "unexpected_command",
@@ -143,8 +140,22 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
                     Some(response["task_id"].as_str().expect("promoted task id"))
                 }
             };
-            drain_after_call(&mut stream, corr * 1_000, task_id).await;
-            if task_id.is_some() {
+            if let Some(task_id) = task_id {
+                let completion = call_tool_response(
+                    &mut stream,
+                    1,
+                    corr * 1_000,
+                    "bash_watch",
+                    json!({"taskId":task_id,"timeoutMs":30000}),
+                    "promoted repeat command completion",
+                )
+                .await;
+                assert_tool_success(&completion, "promoted repeat command completion");
+                assert_eq!(completion["task_id"], task_id, "{completion}");
+                assert!(
+                    completion["text"].as_str().unwrap().contains(PROMOTED_DONE),
+                    "{completion}"
+                );
                 // Reuse the same shell command in every round, with a fresh gate.
                 std::fs::remove_file(&started).expect("reset promotion start marker");
                 std::fs::remove_file(&release).expect("reset promotion release file");
@@ -163,38 +174,4 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
     // Each promotion names a new task, so the output drifts.
     fixture::assert_third_call_steers("promoted bash", &promoted, false);
     send_connection_goodbye(&mut stream).await;
-}
-
-async fn drain_after_call(stream: &mut TcpStream, mut corr: u64, task_id: Option<&str>) {
-    // The plugin drains after every tool call on this route. The breaker must
-    // not count this plumbing, even if a background completion isn't ready yet.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let response = call_tool_response(
-            stream,
-            1,
-            corr,
-            "bash_drain_completions",
-            json!({}),
-            "repeat breaker completion drain",
-        )
-        .await;
-        assert_tool_success(&response, "repeat breaker completion drain");
-        let Some(task_id) = task_id else { return };
-        if response["bg_completions"]
-            .as_array()
-            .expect("completion array")
-            .iter()
-            .any(|completion| completion["task_id"].as_str() == Some(task_id))
-        {
-            assert_bg_completion_matching(&response, task_id, PROMOTED_DONE);
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no completion for promoted task {task_id}"
-        );
-        corr += 1;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
