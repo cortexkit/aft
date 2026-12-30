@@ -13,7 +13,28 @@ pub(crate) struct Started {
 }
 
 pub(crate) fn spawn(outputs: [File; 2], lock: File) -> io::Result<Started> {
+    #[cfg(feature = "test-support")]
+    if let Some(executable) = TEST_IMAGE.with(|slot| slot.borrow().clone()) {
+        return spawn_at(&executable, outputs, lock);
+    }
     spawn_at(&crate::pinned_executable::path()?, outputs, lock)
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static TEST_IMAGE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "test-support")]
+pub fn with_test_image<T>(path: &Path, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::path::PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_IMAGE.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(TEST_IMAGE.with(|slot| slot.replace(Some(path.to_path_buf()))));
+    run()
 }
 
 fn spawn_at(executable: &Path, outputs: [File; 2], lock: File) -> io::Result<Started> {

@@ -16,9 +16,9 @@ use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, ProxyRefusal>;
 
-struct ApprovalWait(Arc<crate::secret::requests::RequestActivity>);
+pub(super) struct ApprovalWait(Arc<crate::secret::requests::RequestActivity>);
 impl ApprovalWait {
-    fn new(state: &State) -> Self {
+    pub(super) fn new(state: &State) -> Self {
         let counter = state.approvals.activity();
         counter.begin_wait();
         Self(counter)

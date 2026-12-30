@@ -184,6 +184,12 @@ impl Drop for Server {
     }
 }
 
+impl Server {
+    pub fn root_pem(&self) -> &str {
+        &self.root_pem
+    }
+}
+
 pub type TestUpstream = Arc<
     dyn Fn(
             Request<Incoming>,

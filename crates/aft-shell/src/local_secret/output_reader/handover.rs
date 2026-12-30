@@ -1,11 +1,15 @@
 //! For piped commands, the reader holds listening descriptors but never accepts
 //! on them. After mutual authentication it sends only the proxy and agent setup,
 //! never the output masks.
+//! Old connections and approval waiters end with AFT. AFT asks the vault again;
+//! the vault still owns its cards and may report a card that's already open.
 //! An unsandboxed command gets no hand-over: it could delete the record that
 //! a server received a credential, then ask that server to echo the credential
 //! through the replacement proxy before the proxy knows to scrub it.
 
 mod auth;
+#[cfg(test)]
+mod proxy_tests;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -352,6 +356,7 @@ impl HeldOffer {
 
 impl Drop for HeldOffer {
     fn drop(&mut self) {
+        self.material.descriptors.clear();
         let _ = std::fs::remove_file(&self.path);
         if let Some(alias) = &self.alias {
             let _ = std::fs::remove_file(alias);

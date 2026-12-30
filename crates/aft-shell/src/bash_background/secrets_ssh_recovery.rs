@@ -71,7 +71,12 @@ impl Runtime {
         };
         let refusals = Arc::new(Mutex::new(crate::local_secret::refusal::RefusalLines::new()));
         let sink = refusals.clone();
-        let (consent, lost) = approval::production_consent(&context).ok()?;
+        #[cfg(any(test, feature = "test-support"))]
+        let fixture =
+            super::super::test_sources::current().map(|fixture| (fixture.consent, fixture.lost));
+        #[cfg(not(any(test, feature = "test-support")))]
+        let fixture: Option<approval::ConsentRoute> = None;
+        let (consent, lost) = fixture.or_else(|| approval::production_consent(&context).ok())?;
         let sources = Sources::new(
             context,
             lifetime,

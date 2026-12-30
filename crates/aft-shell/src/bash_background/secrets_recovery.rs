@@ -106,10 +106,7 @@ impl Runtime {
                         .map(|(_, session)| session.as_str())
                 })
                 .ok_or_else(invalid)?;
-            let transport = Arc::new(
-                crate::secret::transport::for_recovered_command(session)
-                    .ok_or(io::ErrorKind::NotConnected)?,
-            );
+            let transport = recovered_transport(session)?;
             let authorization = SecretScope::from_stamp(&policy.authorization);
             let lifetime = SecretScope::from_stamp(&policy.lifetime);
             let ssh_disconnect =
@@ -140,24 +137,57 @@ impl Runtime {
                 None => (None, None, None),
             };
             let local = delivery.is_some();
+            #[cfg(any(test, feature = "test-support"))]
+            let fixture = super::test_sources::current().and_then(|sources| sources.https);
+            #[cfg(any(test, feature = "test-support"))]
+            let port = fixture.as_ref().map(|fixture| fixture.address.port());
+            #[cfg(not(any(test, feature = "test-support")))]
+            let port = None;
             let mut config = ProxyConfig::new(
                 Arc::new(SubcSecretVault::new(transport)),
                 authorization.clone(),
                 lifetime.clone(),
                 policy.labels,
                 policy.consent_context,
-                None,
+                port,
                 task.paths.task_id.clone(),
             );
             config.forbidden_loopback_ports = policy.forbidden_loopback_ports;
-            let proxy = SecretProxy::restore_setup(
-                config,
-                delivery,
-                leader,
-                listener,
-                &material.bytes,
-                continuity,
-            )
+            let proxy = {
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(fixture) = fixture {
+                    SecretProxy::restore_setup_for_test(
+                        config,
+                        delivery,
+                        leader,
+                        listener,
+                        &material.bytes,
+                        continuity,
+                        fixture.tls,
+                    )
+                    .inspect(|proxy| {
+                        proxy.test_upstream(&fixture.host, fixture.address);
+                    })
+                } else {
+                    SecretProxy::restore_setup(
+                        config,
+                        delivery,
+                        leader,
+                        listener,
+                        &material.bytes,
+                        continuity,
+                    )
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                SecretProxy::restore_setup(
+                    config,
+                    delivery,
+                    leader,
+                    listener,
+                    &material.bytes,
+                    continuity,
+                )
+            }
             .map_err(|_| invalid())?;
             Ok(Self {
                 proxy,
@@ -230,15 +260,31 @@ fn restored_local(
         let plan = ssh.recovered_plan();
         let client = git.git.verify(plan, Program::Git).ok_or_else(invalid)?;
         let https = git.https.verify(plan, Program::Git).ok_or_else(invalid)?;
-        let sources = crate::secret_proxy::GitSources::with_transport(
-            context,
-            db,
-            lifetime.stamp(),
-            client,
-            plan.clone(),
-            transport,
-        )
-        .ok_or_else(invalid)?;
+        #[cfg(any(test, feature = "test-support"))]
+        let fixture = super::test_sources::current().and_then(|setup| {
+            crate::secret_proxy::GitSources::with_test_sources(
+                context.clone(),
+                db.clone(),
+                lifetime.stamp(),
+                client.clone(),
+                plan.clone(),
+                &setup,
+            )
+        });
+        #[cfg(not(any(test, feature = "test-support")))]
+        let fixture: Option<crate::secret_proxy::GitSources> = None;
+        let sources = fixture
+            .or_else(|| {
+                crate::secret_proxy::GitSources::with_transport(
+                    context,
+                    db,
+                    lifetime.stamp(),
+                    client,
+                    plan.clone(),
+                    transport,
+                )
+            })
+            .ok_or_else(invalid)?;
         (
             Some(https),
             Some(Arc::new(sources) as Arc<dyn crate::secret_proxy::GitApproval>),
@@ -248,6 +294,19 @@ fn restored_local(
     };
     let delivery = crate::secret_proxy::LocalDelivery::new(remote).with_sources(sources);
     Ok((ssh, delivery, local.git))
+}
+
+fn recovered_transport(
+    session: &str,
+) -> io::Result<Arc<dyn crate::secret::vault::SecretUseTransport>> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(fixture) = super::test_sources::current() {
+        return Ok(fixture.vault);
+    }
+    Ok(Arc::new(
+        crate::secret::transport::for_recovered_command(session)
+            .ok_or(io::ErrorKind::NotConnected)?,
+    ))
 }
 
 fn invalid() -> io::Error {

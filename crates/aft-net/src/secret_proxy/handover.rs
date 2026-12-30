@@ -1,7 +1,7 @@
 //! Only the listener and proxy TLS/login setup cross the reader boundary.
 //! Vault material and response matchers are never part of this format.
 
-use super::{BoundProxy, LocalDelivery, ProxyConfig, ProxyError, SecretProxy};
+use super::{BoundProxy, Continuity, LocalDelivery, ProxyConfig, ProxyError, SecretProxy};
 use crate::local_secret::caller::ProcessIdentity;
 use rcgen::KeyPair;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -60,6 +60,32 @@ impl SecretProxy {
         super::protect_secret_process()?;
         let upstream = aft_base::platform_tls::client_config()
             .map_err(|_| ProxyError::Initialization("TLS settings"))?;
+        Self::restore_bound_setup(config, local, leader, listener, bytes, continuity, upstream)
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn restore_setup_for_test(
+        config: ProxyConfig,
+        local: Option<LocalDelivery>,
+        leader: ProcessIdentity,
+        listener: TcpListener,
+        bytes: &[u8],
+        continuity: Continuity,
+        upstream: rustls::ClientConfig,
+    ) -> Result<Self, ProxyError> {
+        Self::restore_bound_setup(config, local, leader, listener, bytes, continuity, upstream)
+    }
+
+    fn restore_bound_setup(
+        config: ProxyConfig,
+        local: Option<LocalDelivery>,
+        leader: ProcessIdentity,
+        listener: TcpListener,
+        bytes: &[u8],
+        continuity: Continuity,
+        upstream: rustls::ClientConfig,
+    ) -> Result<Self, ProxyError> {
         let mut bound = decode(leader, listener, bytes)?;
         bound.continuity = Some(continuity);
         Self::start_bound(config, upstream, local, Some(bound))

@@ -1225,12 +1225,11 @@ assert open(sys.argv[2], 'rb').read() in open(paths[0], 'rb').read().replace(b'\
             ctx.bash_background().detach();
             assert!(
                 aft_base::process_identity::is_process_alive(pid as u32),
-                "detach should leave the child alive but revoke its proxy"
+                "detach should leave the child alive"
             );
-            assert!(
-                std::net::TcpStream::connect(address).is_err(),
-                "detach left listener alive while child was alive"
-            );
+            // This test installs its fake vault only in the original proxy.
+            // The replacement has no vault route. The reader closes its
+            // listener when adoption fails, not when the old proxy detaches.
             let replacement = crate::bash_background::registry::BgTaskRegistry::default();
             replacement
                 .replay_session(storage.path(), "secret-bash")
@@ -1251,6 +1250,15 @@ assert open(sys.argv[2], 'rb').read() in open(paths[0], 'rb').read().replace(b'\
             let at = running
                 .secret_restart_notice_at
                 .expect("adopted saved-key command must warn while running");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "failed adoption left the listener alive"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
             std::fs::write(&finish_gate, b"go").unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {

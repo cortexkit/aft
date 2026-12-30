@@ -27,8 +27,8 @@ fn handover_parent_process_fixture() {
     let started = super::super::spawn([open("owner-out"), open("owner-err")], lock).unwrap();
     let leader = Command::new("/bin/sleep")
         .arg("30")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(started.writers[0].try_clone().unwrap())
+        .stderr(started.writers[1].try_clone().unwrap())
         .spawn()
         .unwrap();
     let leader_id = ProcessIdentity::from_peer_pid(leader.id()).unwrap();
@@ -97,12 +97,18 @@ fn process_restart(kill: bool) {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let stdout = std::io::BufReader::new(owner.stdout.take().unwrap());
-    let ready = stdout
-        .lines()
-        .map(Result::unwrap)
-        .find(|line| line.starts_with("READY "))
-        .unwrap();
+    let mut stdout = std::io::BufReader::new(owner.stdout.take().unwrap());
+    let ready = loop {
+        let mut line = String::new();
+        assert_ne!(
+            stdout.read_line(&mut line).unwrap(),
+            0,
+            "owner exited before offering the listener"
+        );
+        if line.starts_with("READY ") {
+            break line;
+        }
+    };
     let fields = ready
         .split_ascii_whitespace()
         .skip(1)
@@ -124,6 +130,7 @@ fn process_restart(kill: bool) {
         drop(owner.stdin.take());
     }
     assert_eq!(owner.wait().unwrap().success(), !kill);
+    drop(stdout);
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, u16::try_from(port).unwrap()));
     let client = TcpStream::connect_timeout(&address, LIMIT).unwrap();
     let (mut material, lease) = take(

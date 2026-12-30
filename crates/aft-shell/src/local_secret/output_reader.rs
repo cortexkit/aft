@@ -13,6 +13,8 @@ use zeroize::Zeroizing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod handover;
 mod spawn;
+#[cfg(feature = "test-support")]
+pub use spawn::with_test_image;
 
 pub(crate) use spawn::spawn;
 pub use spawn::{run_entry, ENTRY_ARG};

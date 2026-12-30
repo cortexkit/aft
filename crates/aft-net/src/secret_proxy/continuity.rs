@@ -226,6 +226,7 @@ impl State {
             .filter(|peer| local.recheck(peer))
             .ok_or_else(unavailable)?;
         let sources = local.sources.as_ref().ok_or_else(unavailable)?;
+        let _waiting = super::git_request::ApprovalWait::new(self);
         for selector in &*pending {
             let CredentialSelector::Git { path, push, source } = selector else {
                 return Err(Refusal::new(Reason::GenerationInvalid));
