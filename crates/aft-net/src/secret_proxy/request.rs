@@ -311,13 +311,13 @@ async fn prepare_and_send(
         return Err(Refusal::for_label(Reason::BodyInvalid, &label));
     }
     drop(structure);
-    #[cfg(unix)]
-    state.prime_saved(authority).await?;
     let mut budget = state.approvals.budget();
     // Finish verified TLS before any releasing call. Approval waits check or
     // renew the connection before each further ask, because every ask can
     // release a key: the target must then be ready to take the request.
     let upstream = ReadyUpstream::new(connect_upstream(authority, state, ws).await?);
+    #[cfg(unix)]
+    let mut restarted = state.prime_saved(authority, &labels).await?;
     let mut unsettled = Unsettled::new(state, &authority.host, labels.clone());
     // Set once a key that a header or the target needs can't be filled in.
     let refusing = AtomicBool::new(false);
@@ -510,6 +510,8 @@ async fn prepare_and_send(
         };
         match answer {
             crate::secret::UseAnswer::Released(released) => {
+                #[cfg(unix)]
+                restarted.released(label);
                 let (location, material) = released.into_parts();
                 let location = secret_rules::location::parse_vault_location(&location)
                     .ok_or_else(|| Refusal::for_label(Reason::LocationMismatch, label))?;
@@ -574,6 +576,8 @@ async fn prepare_and_send(
         refusal.unfilled = unfilled;
         return Err(refusal);
     }
+    #[cfg(unix)]
+    restarted.finish()?;
     let headers = parts
         .headers
         .iter()

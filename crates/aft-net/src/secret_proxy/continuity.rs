@@ -1,6 +1,7 @@
-//! On restart, re-release credentials before contacting a server that saw
-//! them. The journal stores selectors, not credentials. A replaced credential
-//! can only scrub its new value: the vault does not return a stable revision.
+//! The journal stores selectors, not credentials. After a restart a saved-key
+//! request primes its server's scrubbers; Git reacquires only the credential for
+//! the operation that asked. A different host can still echo an old key, as can
+//! the original host after a rotation: the vault exposes no stable revision.
 
 use super::diagnostics::{Reason, Refusal};
 use super::{SecretProxy, State};
@@ -144,27 +145,43 @@ impl State {
             .map_err(|_| Refusal::new(Reason::AuditFailed))
     }
 
-    pub(super) async fn prime_saved(&self, authority: &ConnectAuthority) -> Result<(), Refusal> {
+    pub(super) async fn prime_saved(
+        &self,
+        authority: &ConnectAuthority,
+        requested: &[String],
+    ) -> Result<PendingSaved<'_>, Refusal> {
         let Some(pending) = self
             .continuity
             .get()
             .and_then(|journal| journal.pending(authority))
         else {
-            return Ok(());
+            return Ok(PendingSaved(None));
         };
         let mut pending = pending.lock().await;
-        for selector in &*pending {
-            let CredentialSelector::Saved { label, target } = selector else {
+        let mut index = 0;
+        while let Some(selector) = pending.get(index) {
+            let CredentialSelector::Saved {
+                label,
+                target: original,
+            } = selector
+            else {
                 return Err(Refusal::new(Reason::GenerationInvalid));
             };
             if !self.config.scanned_labels.contains(label) {
                 return Err(Refusal::for_label(Reason::UnscannedLabel, label));
             }
+            if requested.contains(label) {
+                // The normal release for this request validates the deposit
+                // location and supplies the material. Do not consume a card
+                // in a second release just to prime its scrubber.
+                index += 1;
+                continue;
+            }
             let answer = self
                 .approvals
                 .use_planned_with_metadata(
                     label,
-                    target,
+                    original,
                     |_| Ok(()),
                     |bytes| {
                         self.install(label, bytes)
@@ -175,7 +192,9 @@ impl State {
                 )
                 .await;
             match answer {
-                Ok(UseAnswer::Released(_)) => (),
+                Ok(UseAnswer::Released(_)) => {
+                    pending.remove(index);
+                }
                 Ok(UseAnswer::Failed(fault)) => {
                     return Err(Refusal::vault_unavailable(label, fault.code()))
                 }
@@ -199,82 +218,95 @@ impl State {
                 }
             }
         }
-        pending.clear();
-        Ok(())
+        Ok(PendingSaved(Some(pending)))
     }
 
-    pub(super) async fn prime_git(
+    pub(super) async fn git_after_restart(
         &self,
         authority: &ConnectAuthority,
-        peer: Option<&super::GitPeer>,
-    ) -> Result<(), Refusal> {
-        use crate::local_secret::git_proxy::{basic, classify};
+        verified_git: bool,
+    ) -> Result<PendingGit<'_>, Refusal> {
         let Some(pending) = self
             .continuity
             .get()
             .and_then(|journal| journal.pending(authority))
         else {
-            return Ok(());
+            return Ok(PendingGit(None));
         };
-        let mut pending = pending.lock().await;
-        if pending.is_empty() {
-            return Ok(());
+        let pending = pending.lock().await;
+        if !pending.is_empty() && !verified_git {
+            return Err(Refusal::new(Reason::ConnectCaller));
         }
-        let unavailable = || Refusal::new(Reason::ConnectCaller);
-        let local = self.local.as_ref().ok_or_else(unavailable)?;
-        let peer = peer
-            .filter(|peer| local.recheck(peer))
-            .ok_or_else(unavailable)?;
-        let sources = local.sources.as_ref().ok_or_else(unavailable)?;
-        let _waiting = super::git_request::ApprovalWait::new(self);
-        for selector in &*pending {
-            let CredentialSelector::Git { path, push, source } = selector else {
-                return Err(Refusal::new(Reason::GenerationInvalid));
-            };
-            let service = if *push {
-                "git-receive-pack"
-            } else {
-                "git-upload-pack"
-            };
-            let (method, target) = if path.ends_with("/info/refs") {
-                (hyper::Method::GET, format!("{path}?service={service}"))
-            } else {
-                (hyper::Method::POST, path.clone())
-            };
-            let uri = target.parse().map_err(|_| unavailable())?;
-            let endpoint = classify(&method, &uri).ok_or_else(unavailable)?;
-            let approved = match sources
-                .approve(peer, &authority.host, &endpoint, Some(*source))
-                .await
-            {
-                Ok(Some(approved)) if approved.git_source() == Some(*source) => approved,
-                Ok(Some(_)) => return Err(unavailable()),
-                Ok(None) => return Err(unavailable()),
-                Err(error) => {
-                    local.refused(error);
-                    return Err(unavailable());
-                }
-            };
-            let masked = approved
-                .deliver(|credential| {
-                    let _gate = self.material_gate.lock();
-                    if !local.recheck(peer) {
-                        return Err(());
-                    }
-                    self.install("git", credential.password.expose())?;
-                    self.install_basic_payload("git", &basic(&credential)[6..])
-                })
-                .await;
-            match masked {
-                Ok(Ok(())) => (),
-                Ok(Err(())) => return Err(unavailable()),
-                Err(error) => {
-                    local.refused(error);
-                    return Err(unavailable());
-                }
-            }
+        Ok(PendingGit(Some(pending)))
+    }
+}
+
+type Pending<'a> = Option<tokio::sync::MutexGuard<'a, Vec<CredentialSelector>>>;
+
+pub(super) struct PendingSaved<'a>(Pending<'a>);
+
+impl PendingSaved<'_> {
+    pub(super) fn released(&mut self, label: &str) {
+        if let Some(pending) = &mut self.0 {
+            pending.retain(|entry| !matches!(entry, CredentialSelector::Saved { label: name, .. } if name == label));
         }
-        pending.clear();
+    }
+
+    pub(super) fn finish(self) -> Result<(), Refusal> {
+        if let Some(CredentialSelector::Saved { label, .. }) =
+            self.0.as_deref().and_then(|pending| pending.first())
+        {
+            return Err(Refusal::for_label(Reason::VaultUnavailable, label));
+        }
         Ok(())
     }
+}
+
+pub(super) struct PendingGit<'a>(Pending<'a>);
+
+impl PendingGit<'_> {
+    pub(super) fn source(
+        &self,
+        endpoint: &crate::local_secret::git_proxy::Endpoint,
+    ) -> Result<Option<GitCredentialSource>, Refusal> {
+        let mut source = None;
+        for entry in self.0.as_deref().into_iter().flatten() {
+            if !same_git_operation(entry, endpoint) {
+                continue;
+            }
+            if let CredentialSelector::Git { source: known, .. } = entry {
+                if source.is_some_and(|previous| previous != *known) {
+                    return Err(Refusal::new(Reason::ConnectCaller));
+                }
+                source = Some(*known);
+            }
+        }
+        Ok(source)
+    }
+
+    pub(super) fn released(&mut self, endpoint: &crate::local_secret::git_proxy::Endpoint) {
+        if let Some(pending) = &mut self.0 {
+            pending.retain(|entry| !same_git_operation(entry, endpoint));
+        }
+    }
+}
+
+fn same_git_operation(
+    entry: &CredentialSelector,
+    endpoint: &crate::local_secret::git_proxy::Endpoint,
+) -> bool {
+    let CredentialSelector::Git { path, push, .. } = entry else {
+        return false;
+    };
+    let suffix = if *push {
+        "/git-receive-pack"
+    } else {
+        "/git-upload-pack"
+    };
+    *push == (endpoint.operation() == crate::local_secret::GitOperation::Push)
+        && path
+            .strip_suffix("/info/refs")
+            .or_else(|| path.strip_suffix(suffix))
+            .and_then(|path| path.strip_prefix('/'))
+            == Some(endpoint.credential_path())
 }

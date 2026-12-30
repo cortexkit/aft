@@ -14,6 +14,9 @@ use std::sync::{
 };
 use zeroize::Zeroizing;
 
+#[path = "git_restart_tests.rs"]
+mod restart;
+
 const FETCH: &str = "/org/repo.git/info/refs?service=git-upload-pack";
 const PUSH: &str = "/org/repo.git/info/refs?service=git-receive-pack";
 

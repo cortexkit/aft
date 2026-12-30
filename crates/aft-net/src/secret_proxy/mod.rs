@@ -855,7 +855,10 @@ async fn serve(
                 } else if session > 0 && (!state.generation_valid() || !peer::session_alive(session)) { break; }
             }
             accepted = listener.accept() => {
-                let Ok((socket, _)) = accepted else { break; };
+                let Ok((socket, _)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
                 let Ok(lease) = state.connections.clone().try_acquire_owned() else {
                     log_refusal(&state, Reason::ConnectionLimit, "", "");
                     continue;

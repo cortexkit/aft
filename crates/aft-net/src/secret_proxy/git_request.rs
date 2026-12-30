@@ -44,7 +44,9 @@ pub(super) async fn forward(
         .filter(|peer| local.recheck(peer))
         .cloned();
     #[cfg(unix)]
-    state.prime_git(authority, peer.as_ref()).await?;
+    let mut restarted = state
+        .git_after_restart(authority, peer.is_some() && endpoint.is_some())
+        .await?;
     let websocket = request
         .headers()
         .get("upgrade")
@@ -159,12 +161,23 @@ pub(super) async fn forward(
         if let (Some(peer), Some(endpoint), Some(index)) = (&peer, &endpoint, index) {
             if first {
                 let _waiting = ApprovalWait::new(state);
+                #[cfg(unix)]
+                let expected_source = restarted.source(endpoint)?;
+                #[cfg(not(unix))]
+                let expected_source = None;
                 let approval = match &local.sources {
-                    Some(sources) => sources.approve(peer, &authority.host, endpoint, None).await,
+                    Some(sources) => {
+                        sources
+                            .approve(peer, &authority.host, endpoint, expected_source)
+                            .await
+                    }
                     None => Err(Refusal::SecretApprovalUnavailable),
                 };
                 match approval {
-                    Ok(Some(approved)) => {
+                    Ok(Some(approved))
+                        if expected_source.is_none()
+                            || expected_source == approved.git_source() =>
+                    {
                         let log = approved.card_log();
                         #[cfg(unix)]
                         let source = approved.git_source();
@@ -229,6 +242,8 @@ pub(super) async fn forward(
                             .await;
                         match reply {
                             Ok(Ok(reply)) => {
+                                #[cfg(unix)]
+                                restarted.released(endpoint);
                                 log.delivered();
                                 // Keep the original challenge until dispatch succeeds;
                                 // denial or no answer must preserve its status/body.
@@ -245,6 +260,7 @@ pub(super) async fn forward(
                             Ok(Err(error)) | Err(error) => local.refused(log.refuse(error)),
                         }
                     }
+                    Ok(Some(_)) => return Err(ProxyRefusal::new(Reason::ConnectCaller)),
                     Ok(None) => {}
                     Err(error) => local.refused(error),
                 }
@@ -254,6 +270,8 @@ pub(super) async fn forward(
         }
     }
     drop(operations);
+    #[cfg(unix)]
+    drop(restarted);
     super::response::forward(response, state.clone(), client_upgrade, lease)
         .await
         .map_err(|_| ProxyRefusal::new(Reason::ResponseInvalid))
