@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cortexkit_doctor::{Finding, Mode, PathCategory, Severity};
+use aft_db::db::damage::inspect;
+use cortexkit_doctor::{store::Store, Finding, Mode, PathCategory, Severity};
 
 /// The quick check has ten seconds for everything, the full one 30 minutes. A
 /// database can have several gigabytes, so both stop looking before that.
@@ -16,7 +17,17 @@ fn limit(mode: Mode) -> Duration {
 
 pub(super) fn finding(storage: &Path, mode: Mode) -> Option<Finding> {
     let database = storage.join("aft.db");
-    aft_db::db::damage::inspect(&database, limit(mode))?;
+    // An empty file is a new database, not a damaged one.
+    if !std::fs::metadata(&database).is_ok_and(|file| file.is_file() && file.len() > 0) {
+        return None;
+    }
+    let limit = limit(mode);
+    match Store::new(&database).read(|uri| inspect(uri, limit)) {
+        Ok(found) => found.flatten(),
+        // A running AFT has the file open, or a crash left a log beside it. An
+        // ordinary read changes neither the database nor the log.
+        Err(_) => inspect(database.to_str()?, limit),
+    }?;
     Some(describe(&database))
 }
 
@@ -28,7 +39,7 @@ fn describe(database: &Path) -> Finding {
     let detail = format!(
         "The file {} is damaged. Nothing was changed.\n\
          You can set it aside: stop CortexKit, rename the file to {}, and start CortexKit again. AFT then starts with a new database. If files named aft.db-wal or aft.db-shm are in the same folder, rename them the same way.\n\
-         The undo history and the records of finished commands are gone then. Your files and settings are untouched.\n\
+         The permissions you saved (\"Always allow\"), results that still wait for delivery, and usage statistics are gone then, and AFT asks again. Undo copies, finished commands, your files and settings are untouched.\n\
          Keep the damaged file until you're sure that you don't need it.",
         super::summary_text(&database.to_string_lossy()),
         super::summary_text(&moves[0].1.to_string_lossy()),
@@ -119,5 +130,11 @@ mod tests {
             .allows(&found.causes()[0])
             .unwrap();
         assert_eq!(std::fs::read(&database).unwrap(), bytes);
+        let mut names: Vec<_> = std::fs::read_dir(home.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["aft.db", "aft.db.damaged"], "looking left a file");
     }
 }

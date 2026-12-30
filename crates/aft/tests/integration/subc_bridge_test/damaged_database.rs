@@ -348,7 +348,7 @@ fn damaged_database_header_keeps_the_module_reading() {
 
 #[test]
 fn damaged_database_page_met_at_the_start_keeps_the_module_reading() {
-    runtime().block_on(damaged_at_the_start(Damage::Page("bash_tasks")));
+    runtime().block_on(damaged_at_the_start(Damage::Page("host_state")));
 }
 
 #[test]
@@ -357,7 +357,7 @@ fn damaged_database_cut_in_half_keeps_the_module_reading() {
 }
 
 #[test]
-fn damaged_database_test_accepts_an_empty_file_as_a_new_database() {
+fn damaged_database_check_takes_an_empty_file_as_a_new_database() {
     runtime().block_on(async {
         let fixture = Fixture::new(Damage::Empty);
         let mut session = Session::start(&fixture).await;
@@ -447,37 +447,69 @@ fn damaged_database_is_refused_in_standalone_mode() {
     }
 }
 
+/// What the doctor promises for this step: the copies for undo and the finished
+/// commands are files of their own.
 #[test]
-fn damaged_database_set_aside_observed() {
+fn damaged_database_set_aside_keeps_undo_and_finished_commands() {
     let fixture = Fixture::new(Damage::Empty);
     let mut aft = standalone(&fixture);
-    println!("edit: {}", aft.send(&edit_request(&fixture)));
-    let bash =
-        aft.send(r#"{"id":"bash","command":"bash","params":{"command":"echo ran > ran.txt"}}"#);
-    println!("bash: {bash}");
-    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(aft.send(&edit_request(&fixture))["success"], true);
+    let task = aft
+        .send(r#"{"id":"bash","command":"bash","params":{"command":"echo ran > ran.txt"}}"#)
+        ["task_id"]
+        .clone();
     let status =
-        json!({"id": "s", "command": "bash_status", "params": {"task_id": bash["task_id"]}})
-            .to_string();
-    println!("status: {}", aft.send(&status));
-    aft.shutdown();
-    for name in fixture.files() {
-        fs::rename(
-            fixture.storage.join(&name),
-            fixture.storage.join(format!("{name}.damaged")),
-        )
-        .unwrap();
+        json!({"id": "s", "command": "bash_status", "params": {"task_id": task}}).to_string();
+    let started = std::time::Instant::now();
+    while aft.send(&status)["status"] != "completed" {
+        assert!(started.elapsed() < DEADLINE);
+        std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(aft.shutdown().success());
+    for name in fixture.files() {
+        let aside = fixture.storage.join(format!("{name}.damaged"));
+        fs::rename(fixture.storage.join(&name), aside).unwrap();
+    }
+
     let mut aft = standalone(&fixture);
-    std::thread::sleep(Duration::from_secs(2));
-    println!("status after: {}", aft.send(&status));
-    let undo = json!({"id": "undo", "command": "undo", "file": fixture.root.join("probe.txt")})
-        .to_string();
-    println!("undo after: {}", aft.send(&undo));
-    println!(
-        "files: {:?} probe: {:?}",
-        fixture.files(),
-        fs::read_to_string(fixture.root.join("probe.txt"))
-    );
-    aft.shutdown();
+    let finished = aft.send(&status);
+    assert_eq!(finished["status"], "completed", "{finished}");
+    let probe = fixture.root.join("probe.txt");
+    let undone = aft.send(&json!({"id": "undo", "command": "undo", "file": probe}).to_string());
+    assert_eq!(undone["success"], true, "{undone}");
+    assert_eq!(fs::read_to_string(&probe).unwrap(), "alpha\nbeta\n");
+    assert!(aft.shutdown().success());
+}
+
+/// The answer `ck doctor` gets from the module.
+#[test]
+fn damaged_database_is_named_by_the_module_doctor() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("data");
+    let storage = data.join("cortexkit").join("aft");
+    fs::create_dir_all(&storage).unwrap();
+    let database = storage.join("aft.db");
+    seed_database(&database, Damage::Page("idx_bash_tasks_status"));
+    let before = fs::read(&database).unwrap();
+    let output = Command::new(aft_binary())
+        .args(["doctor", "check", "--json"])
+        .env("XDG_DATA_HOME", &data)
+        .env("XDG_CONFIG_HOME", home.path().join("config"))
+        .env("HOME", home.path())
+        .env("CORTEXKIT_DOCTOR_READS", "finding-extras/v1,causes/v1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let found = answer["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["id"] == "store.damaged")
+        .unwrap_or_else(|| panic!("{answer:#}"));
+    assert_eq!(found["severity"], "error");
+    let detail = found["detail"].as_str().unwrap();
+    assert!(detail.contains(database.to_str().unwrap()), "{detail}");
+    assert!(detail.contains("Nothing was changed."), "{detail}");
+    assert_eq!(fs::read(&database).unwrap(), before);
 }

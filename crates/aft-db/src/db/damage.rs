@@ -107,15 +107,13 @@ fn on_error(code: c_int, _message: &str) {
 }
 
 /// Look for damage in a database that this process doesn't use, without
-/// changing it. `None` means that none was found within `limit`, which for a
-/// large file doesn't prove that there is none.
-pub fn inspect(path: &Path, limit: Duration) -> Option<String> {
-    if !std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() > 0) {
-        return None;
-    }
-    let conn = TrackedConnection::open_path_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+/// changing it. `source` is a path or a SQLite `file:` URI. `None` means that
+/// none was found within `limit`, which for a large file doesn't prove that
+/// there is none.
+pub fn inspect(source: &str, limit: Duration) -> Option<String> {
+    let conn = TrackedConnection::open_with_flags(
+        source,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
         SqliteStore::AftDb,
     );
     let checked = conn.and_then(|mut conn| {
@@ -225,15 +223,15 @@ mod tests {
     fn inspect_finds_damage_in_an_index_and_accepts_a_sound_or_empty_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("aft.db");
-        let limit = Duration::from_secs(30);
-        assert!(inspect(&path, limit).is_none(), "no file");
+        let look = || inspect(path.to_str().unwrap(), Duration::from_secs(30));
+        assert!(look().is_none(), "no file");
         std::fs::write(&path, b"").unwrap();
-        assert!(inspect(&path, limit).is_none(), "empty file");
+        assert!(look().is_none(), "empty file");
         drop(open(&path).unwrap());
-        assert_eq!(inspect(&path, limit), None, "sound file");
+        assert_eq!(look(), None, "sound file");
         damage(&path, "idx_bash_tasks_terminal_retention");
         let before = std::fs::read(&path).unwrap();
-        assert!(inspect(&path, limit).is_some());
+        assert!(look().is_some());
         assert!(
             recorded(&path).is_none(),
             "looking must not refuse the file"
