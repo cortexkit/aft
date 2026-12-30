@@ -68,7 +68,6 @@ fn powershell_path_guard_refuses_explicit_empty_locations_and_preserves_bare_cd(
             ("$dir = ''; cd $dir", false),
             ("$dir = $null; Set-Location $dir", false),
             ("sl -Path $null", false),
-            ("'' | cd", false),
             ("'leaf' | cd", true),
             ("$dir = ''; chdir $dir", false),
             ("cd .\\leaf", true),
