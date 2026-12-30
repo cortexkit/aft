@@ -793,13 +793,16 @@ impl super::AppContext {
             force_restrict,
             attested_worker || role == crate::db::access_grants::ScopeRole::Worker,
         );
-        let route_missing = self.ask_route() == access_policy::AskRoute::Missing;
+        let route = self.ask_route();
+        let route_missing = route == access_policy::AskRoute::Missing;
         let scope_grants_denial = crate::access_policy::scope_grants_denial();
         let head_session = access_policy::linked_worktree::head_session();
         let in_head_scope = head_session.is_some();
         let allow_head_reads = in_head_scope
-            && !standalone
-            && !route_missing
+            && matches!(
+                route,
+                access_policy::AskRoute::Consent { .. } | access_policy::AskRoute::Unavailable
+            )
             && !force_restrict
             && config.file_access.outside_project == aft_base::config::OutsideProject::AskToChange;
         // Published per session for first-party heads with a project only.

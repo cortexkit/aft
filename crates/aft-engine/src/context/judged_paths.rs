@@ -32,9 +32,9 @@ impl super::AppContext {
         let worker = access_policy::called_by_attested_worker();
         let allow_head_reads = !restricted
             && !worker
-            && !matches!(
+            && matches!(
                 self.ask_route(),
-                AskRoute::Missing | AskRoute::Plugin { .. }
+                AskRoute::Consent { .. } | AskRoute::Unavailable
             )
             && access_policy::linked_worktree::head_session().is_some()
             && config.file_access.outside_project == crate::config::OutsideProject::AskToChange;

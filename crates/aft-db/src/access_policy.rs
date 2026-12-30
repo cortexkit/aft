@@ -488,12 +488,11 @@ pub fn plugin_call_for_test() -> AskRouteGuard {
     }))
 }
 
-fn route_requires_ask_refusal() -> bool {
-    ASK_ROUTE.with(|slot| {
-        matches!(
-            slot.borrow().as_ref(),
-            Some(AskRoute::Unavailable | AskRoute::Fork { .. } | AskRoute::Deny)
-        )
+fn route_requires_ask_refusal(allow_head_read: bool) -> bool {
+    ASK_ROUTE.with(|slot| match slot.borrow().as_ref() {
+        Some(AskRoute::Fork { .. } | AskRoute::Deny) => true,
+        Some(AskRoute::Unavailable) => !allow_head_read,
+        _ => false,
     })
 }
 
@@ -1424,9 +1423,7 @@ impl AccessPolicy {
                 self.outside.clone()
             };
             let outside = if outside == AccessDecision::Allow
-                && (delegated
-                    || scope_denial.is_some()
-                    || (!head_read && route_requires_ask_refusal()))
+                && (delegated || scope_denial.is_some() || route_requires_ask_refusal(head_read))
             {
                 AccessDecision::Ask
             } else {
@@ -2342,6 +2339,30 @@ mod tests {
         assert_eq!(
             policy.decide_resolved(AccessOperation::Write, &outside, false),
             AccessDecision::Ask
+        );
+        for route in [
+            AskRoute::Fork {
+                tool: "read".into(),
+            },
+            AskRoute::Deny,
+        ] {
+            let _route = ask_route_guard(Some(route));
+            assert_eq!(
+                policy.decide_resolved(AccessOperation::Read, &outside, false),
+                AccessDecision::Ask
+            );
+        }
+        let temp = home.join("temp");
+        let scratch = temp.join("other-sessions");
+        policy.allow_head_temp(Some(&[temp]));
+        policy.standalone_managed_temp_roots = vec![scratch.clone()];
+        let path = scratch.join("output.txt");
+        assert_eq!(
+            policy.decide_resolved(AccessOperation::Read, &path, false),
+            AccessDecision::Deny(AccessDenial::UnsafeTemp(temp::TempDenial::new(
+                &path,
+                temp::TempReason::OtherSessionScratch
+            )))
         );
     }
 
