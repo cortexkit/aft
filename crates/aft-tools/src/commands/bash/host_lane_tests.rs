@@ -357,8 +357,10 @@ fn sandbox_escape_list_requires_a_drained_reader_and_ignores_disallowed_launches
         principal_id: None,
     };
     assert_eq!(crate::sandbox_spawn::with_authenticated_principal(principal, || launch(&req, &ctx)).data["code"], "sandbox_escalation_denied");
+    // Without a sandbox there is nothing to leave, so the command just runs.
     ctx.update_config(|cfg| cfg.sandbox.profile.head = crate::config::SandboxMode::Off);
-    assert_eq!(launch(&req, &ctx).data["code"], "sandbox_escape_unavailable");
+    let reply = launch(&req, &ctx);
+    assert!(reply.success, "{reply:?}");
 }
 
 #[test]
@@ -562,7 +564,7 @@ fn sandbox_escape_list_asks_the_scanner_before_provider_or_mint() {
     let req = request(&format!("cat '{}'", outside.display()));
     let refused = handle_with_preflight(&req, &ctx, |_, _, _| panic!("the scanner did not run first"));
     assert_eq!(refused.data["code"], ERROR_PERMISSION_REQUIRED, "{:?}", refused.data);
-    assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
+    assert_nothing_runs(&ctx);
 }
 
 /// A project under a fresh temporary base folder, with the revoke reader
@@ -711,7 +713,7 @@ fn sandbox_escape_runtime_shebang_gets_a_normal_card_even_when_saved() {
     let req = request(&format!("'{}'", tool.display()));
     let grant_id = card(&launch(&req, &ctx));
     assert!(make_program_offer(&ctx, &grant_id).is_none());
-    assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
+    assert_nothing_runs(&ctx);
 }
 
 #[test]
@@ -755,6 +757,15 @@ fn sandbox_escape_list_needs_a_recent_revoke_probe() {
     assert_header(&output(&ctx, &again, &launch(&again, &ctx)));
 }
 
+/// A command can have delivered its output a moment before its task is settled.
+fn assert_nothing_runs(ctx: &AppContext) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while ctx.bash_background().try_health_counts().is_none_or(|counts| counts.running != 0) {
+        assert!(std::time::Instant::now() < deadline, "a command still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A Model Runner head whose replies only reach the model has nobody to
 /// answer shell questions. Its escape reaches the list or the card; only an
 /// ask that guards safety (a file the policy denies, a command that cannot be
@@ -789,5 +800,5 @@ fn sandbox_escape_list_or_card_for_a_head_without_a_shell_responder() {
     unreadable.params["params"]["permissions_requested"] = json!(true);
     let refused = model_only(&unreadable);
     assert_eq!(refused.data["code"], ERROR_PERMISSION_REQUIRED, "{:?}", refused.data);
-    assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
+    assert_nothing_runs(&ctx);
 }

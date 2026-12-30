@@ -38,7 +38,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
     let executor = Arc::new(Executor::new());
     let _actors = FixtureActors(executor.clone());
     let (mut daemon, module) = tokio::io::duplex(64 * 1024);
-    let module_thread = std::thread::spawn(move || {
+    let module_thread = crate::subc::task_scope_runtime::spawn_module_loop(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

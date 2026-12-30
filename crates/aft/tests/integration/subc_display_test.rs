@@ -511,7 +511,7 @@ async fn assert_yielded_bash_display(
     } else {
         let text = reply["content"][0]["text"].as_str().unwrap();
         assert!(
-            text.contains("Detached because a user message arrived."),
+            text.contains("Detached because a message arrived."),
             "{reply}"
         );
         text.strip_prefix("Foreground bash is running in background as ")

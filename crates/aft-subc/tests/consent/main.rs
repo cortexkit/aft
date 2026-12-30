@@ -62,7 +62,7 @@ mod prelude {
         subc::SubcError,
         testing::{
             readiness, run_module_loop, run_scope, scope_describe, ModuleLoopExit, QuiescedLsp,
-            HELLO_CORR,
+            HELLO_CORR, MODULE_RUNTIME_STACK_BYTES,
         },
     };
     pub(crate) use aft_tools::run_tool_call::{finish_tool_call_response, PhaseTrace};

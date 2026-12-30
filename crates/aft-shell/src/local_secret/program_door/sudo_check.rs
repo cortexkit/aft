@@ -1,6 +1,7 @@
 //! Non-interactive policy checks. A listing must never run the requested command.
 
 use super::Environment;
+use crate::process_spawn::CommandExt as _;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -114,7 +115,11 @@ pub(super) fn probe(
         if !command.is_empty() {
             sudo.arg("--").args(command);
         }
-        sudo.stdin(Stdio::null()).output().ok()
+        sudo.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output_locked()
+            .ok()
     })
 }
 

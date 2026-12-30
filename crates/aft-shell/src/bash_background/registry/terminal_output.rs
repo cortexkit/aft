@@ -239,6 +239,7 @@ pub(super) fn render_compressed_with_recovery(
         artifact_access,
         recovery: Some(recovery),
         read_only_note: None,
+        git_conflict: false,
     }
 }
 

@@ -2354,8 +2354,33 @@ fn stamped_host_heads_keep_role_tools_and_user_remote_runner() {
         assert!(key(&stamped, Some("head")).is_none());
         let before = catalog(json!({"preset":"head"}), &plain, &ctx).unwrap();
         let after = catalog(json!({"preset":"head"}), &stamped, &ctx).unwrap();
+        // Only a stamped head can ask the person to run a command outside the
+        // sandbox. Nothing else in the catalog may depend on the stamp.
+        let escape = |catalog: &Value| {
+            bash_catalog_entry(catalog)["input_schema"]["properties"]["escape_sandbox"].is_object()
+        };
         assert_eq!(
-            after, before,
+            (escape(&before), escape(&after)),
+            (false, true),
+            "{harness}"
+        );
+        let comparable = |mut catalog: Value| {
+            let tools = catalog["tools"].as_array_mut().unwrap();
+            let bash = tools
+                .iter_mut()
+                .find(|tool| tool["name"] == "bash")
+                .unwrap();
+            let bash = bash.as_object_mut().unwrap();
+            bash.remove("schema_digest");
+            bash["input_schema"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("escape_sandbox");
+            json!(tools)
+        };
+        assert_eq!(
+            comparable(after.clone()),
+            comparable(before),
             "{harness}: stamping must not change the tool catalog"
         );
         assert_eq!(

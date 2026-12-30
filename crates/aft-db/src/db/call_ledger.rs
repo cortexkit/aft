@@ -3,6 +3,9 @@
 //! All operations use the actor's existing connection. State changes and late
 //! entries share a transaction: a crash cannot publish half a settlement.
 
+#[path = "call_ledger/approval_cards.rs"]
+pub mod approval_cards;
+
 /// Coalesced post-commit hints; publishers still read durable ledger state.
 pub static SETTLED: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
@@ -571,6 +574,7 @@ fn visit(
         // The expiry is kept even when this visit ends in a conflict.
         if reduced {
             tx.commit()?;
+            approval_cards::WAKE.notify_one();
         }
         return Ok(AdmissionWrite {
             result: Some((admission, None)),
@@ -626,6 +630,7 @@ pub fn admit_not_started_committed(
     {
         if reduced {
             tx.commit()?;
+            approval_cards::WAKE.notify_one();
         }
         return Ok(AdmissionWrite {
             result: admission,
@@ -644,8 +649,8 @@ pub fn admit_not_started_committed(
     })
 }
 
-/// What admission answers for a key that already names a call, and whether its
-/// row was expired, which the caller has to commit. Expiry comes first, so a
+/// What admission answers for a key that already names a call, and whether the
+/// caller has to commit a write. Expiry comes first, so a
 /// replay never returns a payload past its retention.
 fn existing(
     conn: &Connection,
@@ -668,7 +673,8 @@ fn existing(
     if include_body && row.state == State::Settled {
         row.tool_result_source = load_tool_result_source(conn, key)?;
     }
-    Ok(Some((Admission::Repeat(row), reduced)))
+    let marked = approval_cards::mark_recovered(conn, &row)?;
+    Ok(Some((Admission::Repeat(row), reduced || marked)))
 }
 
 fn insert_call(
@@ -1892,13 +1898,15 @@ pub fn withdraw_with_waiter(
         tx.commit()?;
         return Ok((Withdrawal::NotPermitted, false));
     }
-    if let Some(mut body) = row.withdraw_answer {
+    if let Some(mut body) = row.withdraw_answer.clone() {
         if body.len() > max_body {
             if let Some(without_display) = compact_withdraw_answer(&body, max_body) {
                 body = without_display;
             }
         }
+        let marked = approval_cards::mark_recovered(&tx, &row)?;
         tx.commit()?;
+        approval_cards::wake_if(marked);
         return Ok((
             Withdrawal::Answer {
                 body,
@@ -1910,6 +1918,7 @@ pub fn withdraw_with_waiter(
     }
     let mut kill_task = None;
     let mut held_withdrawn = false;
+    let mut marked = false;
     let answer = match row.state {
         State::Prepared | State::Authorized => {
             settle_row(
@@ -1921,6 +1930,7 @@ pub fn withdraw_with_waiter(
                 now,
                 None,
             )?;
+            marked = approval_cards::mark(&tx, key, &row.event_id)?;
             held_withdrawn = true;
             WithdrawAnswer::Withdrawn
         }
@@ -1969,6 +1979,7 @@ pub fn withdraw_with_waiter(
         )?;
     }
     tx.commit()?;
+    approval_cards::wake_if(marked);
     if held_withdrawn {
         settled();
     }
@@ -2166,6 +2177,7 @@ pub fn late_results_for_consumer(
     // The page's entries as JSON, separated by commas.
     let mut entries: Vec<u8> = Vec::new();
     let mut converted = false;
+    let mut marked = false;
     for (key, seq, update) in rows.into_iter().take(cap) {
         if update {
             let (raw, effective_at): (String, i64) = tx
@@ -2226,6 +2238,7 @@ pub fn late_results_for_consumer(
             more = true;
             break;
         }
+        marked |= approval_cards::mark_page_entry(&tx, &key, &entry)?;
         last = seq;
     }
     // Finish the page before trimming so retention cannot remove a row while
@@ -2234,6 +2247,7 @@ pub fn late_results_for_consumer(
         drop_expired_entries_over_bound(&tx, custodian)?;
     }
     tx.commit()?;
+    approval_cards::wake_if(marked);
     let mut reply = serde_json::to_string(&json!({
         "entries": [],
         "cursor": {"provider_incarnation": incarnation, "seq": last},
@@ -2388,7 +2402,7 @@ fn recover_call(
         return Ok(false);
     }
     let (frame, outcome, reason) = if matches!(row.state, State::Prepared | State::Authorized) {
-        let reason = "restart_before_dispatch";
+        let reason = approval_cards::RESTART_REASON;
         (not_started(key, reason), "not_started", Some(reason))
     } else {
         // Keys become reusable after their ledger row is deleted. Only

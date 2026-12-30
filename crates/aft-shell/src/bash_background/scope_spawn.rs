@@ -96,6 +96,22 @@ pub(super) fn spawn_detached_child(
                 })?
                 .ok_or_else(|| "sudo_not_started: sudo handoff disappeared".to_owned());
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(args) = crate::local_secret::program_input::launch_args() {
+            return super::super::program_input::spawn_image(
+                spawn_plan,
+                &args,
+                shell_path,
+                paths,
+                workdir,
+                io_handles,
+                masks,
+                session_id,
+                reader,
+                [stdout, stderr],
+                scope,
+            );
+        }
         let launch = |mut masks: Option<crate::local_secret::scrub::LaunchMasks<'_>>| {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let wants_handover = paths
@@ -163,7 +179,7 @@ pub(super) fn spawn_detached_child(
                 .to_str()
                 .expect("prepared command is UTF-8");
             let payload_command = if guard_empty_paths && !shell.is_powershell() {
-                crate::bash_permissions::guard_empty_paths(payload_command)
+                super::super::process::guard_posix_paths(payload_command, spawn_plan, env)
             } else {
                 std::borrow::Cow::Borrowed(payload_command)
             };
@@ -593,7 +609,7 @@ fn detached_shell_command_for(
     }
 
     let command = if matches!(shell, WindowsShell::Posix(_)) {
-        crate::bash_permissions::guard_empty_paths(command)
+        super::super::process::guard_posix_paths(command, spawn_plan, env)
     } else {
         std::borrow::Cow::Borrowed(command)
     };

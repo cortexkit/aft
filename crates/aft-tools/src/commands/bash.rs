@@ -14,6 +14,7 @@ use crate::protocol::{RawRequest, Response};
 #[cfg(unix)]
 mod host_lane;
 mod network_shares;
+mod program_input;
 #[cfg(any(unix, windows))]
 pub mod run_once_check;
 mod settings_watch;
@@ -180,6 +181,24 @@ fn handle_with_preflight(
             params.shell.is_powershell(),
         )
         .is_some();
+    let principal = crate::sandbox_spawn::current_authenticated_principal();
+    let sandbox_mode = crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal);
+    let approved_escape = params
+        .permissions_granted
+        .iter()
+        .any(|grant| grant.starts_with("esc_"));
+    // An escape request does not change an ordinary unsandboxed command. Do
+    // not reinterpret a resumed approval as an ordinary command, though.
+    if sandbox_mode == crate::config::SandboxMode::Off
+        && !remote_requested
+        && (!req.worker_session() || crate::sandbox_spawn::worker_jail_active())
+        && !approved_escape
+    {
+        params.escape_sandbox = None;
+    }
+    if let Some(response) = program_input::route(req, ctx, &params, remote_requested) {
+        return response;
+    }
     if !remote_requested {
         crate::agent_child_env::managed_chat::strip_override(&mut params.env);
     }
@@ -194,15 +213,9 @@ fn handle_with_preflight(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let has_program_door = !req.worker_session()
         && params.escape_sandbox.is_none()
-        && !params
-            .permissions_granted
-            .iter()
-            .any(|grant| grant.starts_with("esc_"))
+        && !approved_escape
         && crate::local_secret::program_door::EligibleDoor::for_scoped_call(
-            crate::sandbox_spawn::effective_sandbox_mode(
-                ctx,
-                &crate::sandbox_spawn::current_authenticated_principal(),
-            ),
+            sandbox_mode,
             remote_requested,
             params.pty,
             has_secrets,
@@ -260,7 +273,6 @@ fn handle_with_preflight(
     }
     let _runon_timings =
         remote_requested.then(|| crate::bash_background::RunonTimingScope::start(launch_started));
-    let principal = crate::sandbox_spawn::current_authenticated_principal();
     #[cfg(any(unix, windows))]
     let host_grant_id = params
         .permissions_granted
@@ -292,8 +304,7 @@ fn handle_with_preflight(
             );
         }
         if !cfg!(any(target_os = "macos", target_os = "linux", windows))
-            || crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal)
-                == crate::config::SandboxMode::Off
+            || sandbox_mode == crate::config::SandboxMode::Off
         {
             return sandbox_escape_unavailable(&req.id);
         }

@@ -100,9 +100,11 @@ impl BgTaskRegistry {
                 artifact_access,
                 recovery: None,
                 read_only_note: None,
+                git_conflict: false,
             };
         }
 
+        let failed_exit = metadata.exit_code.is_some_and(|code| code != 0);
         let mut rendered = if let Some(structured) = render_structured_output(
             &metadata.command,
             buffer,
@@ -115,13 +117,14 @@ impl BgTaskRegistry {
         } else if !metadata.compressed {
             #[cfg(unix)]
             self.finish_db_hint(metadata, buffer);
-            render_raw_passthrough(buffer, disk_truncation, artifact_access)
+            render_raw_passthrough(buffer, disk_truncation, artifact_access, failed_exit)
         } else {
             let (raw, stdout_end) = buffer.read_combined_head_tail_with_boundary(
                 COMPRESS_INPUT_CAP_BYTES,
                 COMPRESS_INPUT_HEAD_BYTES,
                 COMPRESS_INPUT_TAIL_BYTES,
             );
+            let git_conflict = failed_exit && super::super::conflict_hint::detected(&raw.text);
             #[cfg(unix)]
             if let Some(job) = self.db_hint_job(&metadata.task_id) {
                 job.finish(&raw.text, metadata.exit_code);
@@ -140,6 +143,7 @@ impl BgTaskRegistry {
                 )
             };
             raw_render::disclose_read_gaps(&mut cache, &raw.read_gaps);
+            cache.git_conflict = git_conflict;
             cache
         };
         if !matches!(rendered.kind, TerminalOutputKind::PlainBlob { .. }) {
@@ -148,6 +152,23 @@ impl BgTaskRegistry {
         append_pipeline_warning(&mut rendered, metadata, paths);
         rendered.read_only_note = source_read_only_note_for(metadata, buffer);
         rendered
+    }
+
+    /// Reserve the conflict hint for a terminal reply to the task's owner.
+    /// The cached decision comes from the capture, not its shortened preview.
+    pub fn take_git_conflict_hint(&self, task_id: &str, session_id: &str) -> bool {
+        let Some(task) = self.task_for_session(task_id, session_id) else {
+            return false;
+        };
+        if !self
+            .ensure_terminal_output_cache(&task)
+            .is_some_and(|cache| cache.git_conflict)
+        {
+            return false;
+        }
+        task.terminal_notification
+            .lock()
+            .is_ok_and(|mut notice| !std::mem::replace(&mut notice.conflict_hint_shown, true))
     }
 
     pub(super) fn render_compressed_sample(

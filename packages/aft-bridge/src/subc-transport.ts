@@ -54,6 +54,11 @@ import {
   LifecycleRegistry,
   type RootGeneration,
 } from "./lifecycle-registry.js";
+import {
+  AftPluginRetiredError,
+  isPluginRetiredBind,
+  retiredAftVersion,
+} from "./plugin-retirement.js";
 import { canonicalizeProjectRoot } from "./project-identity.js";
 import type {
   AftProjectTransport,
@@ -532,6 +537,8 @@ const NOTIFY_REFUSALS: ReadonlySet<string> = new Set([
 const LOCALLY_SATISFIED_COMMANDS = new Set(["configure"]);
 
 export interface SubcTransportPoolOptions {
+  /** Enables retirement detection for hosts that can start a standalone program. */
+  onPluginRetired?: (error: AftPluginRetiredError) => void;
   /** Wall/awake clocks and scheduler for admission deadlines and background reattach. */
   clock?: BridgeClock;
   /** Absolute path to the subc connection file (user-tier `subc.connection_file`). */
@@ -1495,6 +1502,8 @@ class SubcTransport implements AftProjectTransport {
  * transition state, while this class owns sessions, routes, and subscriptions.
  */
 export class SubcTransportPool implements AftTransportPool {
+  private readonly onPluginRetired: SubcTransportPoolOptions["onPluginRetired"];
+  private retirement: AftPluginRetiredError | undefined;
   readonly harness: string;
   private readonly connectionFile: string;
   private readonly handshakeTimeoutMs?: number;
@@ -1574,6 +1583,7 @@ export class SubcTransportPool implements AftTransportPool {
   private editSlotSurvivesCaptured = false;
 
   constructor(options: SubcTransportPoolOptions) {
+    this.onPluginRetired = options.onPluginRetired;
     this.clock = options.clock ?? {
       now: () => Date.now(),
       awakeNow: () => performance.now(),
@@ -2490,6 +2500,7 @@ export class SubcTransportPool implements AftTransportPool {
     abortSignal?: AbortSignal,
   ): Promise<unknown> {
     if (abortSignal?.aborted) throw abortedRequestError();
+    if (this.retirement) throw this.retirement;
     const callStartedAt = this.waitClock.now();
     const callDeadlineMs = timeoutMs ?? SUBC_DEFAULT_REQUEST_TIMEOUT_MS;
     const deadline = new RequestDeadline(this.waitClock, callDeadlineMs);
@@ -2732,6 +2743,7 @@ export class SubcTransportPool implements AftTransportPool {
         entry: RouteEntry,
         requestTimeoutMs: number,
       ): Promise<unknown> => {
+        if (this.retirement) throw this.retirement;
         this.assertRecordLive(record);
         if (abortSignal?.aborted) {
           clearRouteEntry(entry);
@@ -2859,6 +2871,13 @@ export class SubcTransportPool implements AftTransportPool {
         }
       }
     } catch (error) {
+      const retirement = this.getPluginRetirement();
+      if (retirement) {
+        if (!requestDispatched && !abortSignal?.aborted) throw retirement;
+        // A request already handed to the client might have run. Never replay it
+        // on the standalone program, even if a later bind saw retirement.
+        if (error === retirement) throw new Error(retirement.message, { cause: error });
+      }
       if (this.isReapInduced(record)) throw this.annotateReapError(error, record);
       if (!(error instanceof Error && error.name === "AbortError" && !requestDispatched)) {
         this.observeBackgroundReply(record, body, null);
@@ -2910,6 +2929,7 @@ export class SubcTransportPool implements AftTransportPool {
   }
 
   private async ensureClient(): Promise<SubcClientLike> {
+    if (this.retirement) throw this.retirement;
     if (this.shuttingDown) throw new SubcTransportShuttingDownError();
     if (this.client) return this.client;
     if (this.connecting) return this.connecting;
@@ -2922,15 +2942,17 @@ export class SubcTransportPool implements AftTransportPool {
         if (owner && this.client === owner) this.onRouteClose(push);
       },
     })
-      .then((client) => {
+      .then(async (client) => {
+        const version = this.onPluginRetired ? await retiredAftVersion(client) : undefined;
         this.connecting = null;
-        if (this.shuttingDown) {
+        if (this.shuttingDown || version !== undefined) {
           try {
             client.close();
           } catch {
             // A late connection is owned by the failed connect and is closed here.
           }
-          throw new SubcTransportShuttingDownError();
+          if (this.shuttingDown) throw new SubcTransportShuttingDownError();
+          throw this.retirePlugin(version);
         }
         this.client = client;
         this.clientConnectionEpoch += 1;
@@ -3019,10 +3041,32 @@ export class SubcTransportPool implements AftTransportPool {
     return { route: await opening, entry };
   }
 
-  private openHostToolRoute(client: SubcClientLike, identity: BindIdentity): Promise<RouteHandle> {
-    return client.routeOpen({ kind: "tool_provider", module_id: AFT_MODULE_ID }, identity, {
-      consumerIdentity: this.consumerIdentity,
-    });
+  private async openHostToolRoute(
+    client: SubcClientLike,
+    identity: BindIdentity,
+  ): Promise<RouteHandle> {
+    if (this.retirement) throw this.retirement;
+    try {
+      return await client.routeOpen({ kind: "tool_provider", module_id: AFT_MODULE_ID }, identity, {
+        consumerIdentity: this.consumerIdentity,
+      });
+    } catch (error) {
+      if (this.onPluginRetired && this.client === client && isPluginRetiredBind(error)) {
+        throw this.retirePlugin();
+      }
+      throw error;
+    }
+  }
+
+  private retirePlugin(version?: string): AftPluginRetiredError {
+    if (this.retirement) return this.retirement;
+    this.retirement = new AftPluginRetiredError(version);
+    this.onPluginRetired?.(this.retirement);
+    return this.retirement;
+  }
+
+  private getPluginRetirement(): AftPluginRetiredError | undefined {
+    return this.retirement;
   }
 
   private onRouteClose(push: ControlPush): void {

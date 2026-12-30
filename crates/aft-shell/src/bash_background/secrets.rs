@@ -540,6 +540,10 @@ impl Runtime {
     pub(crate) fn resources(&self) -> (PathBuf, bool) {
         (self.bundle.clone(), self.proxy.has_signer())
     }
+    #[cfg(test)]
+    pub(crate) fn is_listening(&self) -> bool {
+        self.proxy.is_listening()
+    }
     #[cfg(all(test, unix))]
     pub(crate) fn ssh_endpoint(&self) -> Option<PathBuf> {
         Some(self.ssh.as_ref()?.endpoint().to_owned())

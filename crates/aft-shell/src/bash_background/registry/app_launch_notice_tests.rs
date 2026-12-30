@@ -189,7 +189,7 @@ fn windows_msys_refusal_requires_a_crash_in_the_windows_sandbox() {
 
 #[test]
 fn windows_msys_refusal_is_saved_and_shown_once_without_changing_the_capture() {
-    use crate::bash_background::closed_login::{ClosedLogins, TEST_HOME};
+    use crate::bash_background::closed_login::{ClosedLogins, EscapeAdvice, TEST_HOME};
 
     const LINE: &str = "Git hooks and Git Bash can't start in the sandbox with this Git for Windows. They work from version 2.98.0 on.";
     let home = tempfile::tempdir().unwrap();
@@ -211,7 +211,7 @@ fn windows_msys_refusal_is_saved_and_shown_once_without_changing_the_capture() {
             state.metadata.sandbox_native = true;
             state.metadata.app_launch_denied = true;
             state.metadata.closed_logins = Some(ClosedLogins {
-                can_ask,
+                escape_advice: EscapeAdvice::from_schema(can_ask, Some(can_ask)),
                 ..ClosedLogins::default()
             });
             let mut metadata =
@@ -308,7 +308,7 @@ fn macos_exec_refusal_reports_only_a_failed_native_sandbox_diagnostic() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_exec_refusal_appears_once_in_completion_and_leaves_raw_output_unchanged() {
-    use crate::bash_background::closed_login::ClosedLogins;
+    use crate::bash_background::closed_login::{ClosedLogins, EscapeAdvice};
 
     for (diagnostic, can_ask, expected) in [
         (
@@ -331,7 +331,7 @@ fn macos_exec_refusal_appears_once_in_completion_and_leaves_raw_output_unchanged
             state.metadata.sandbox_native = true;
             state.metadata.app_launch_denied = true;
             state.metadata.closed_logins = Some(ClosedLogins {
-                can_ask,
+                escape_advice: EscapeAdvice::from_schema(can_ask, Some(can_ask)),
                 ..ClosedLogins::default()
             });
             state.metadata.notify_on_completion = true;

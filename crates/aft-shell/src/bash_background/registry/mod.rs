@@ -737,6 +737,8 @@ pub struct BgTaskSnapshot {
     #[serde(skip_serializing_if = "is_false")]
     pub app_launch_blocked: bool,
     #[serde(skip)]
+    pub escape_advice: super::closed_login::EscapeAdvice,
+    #[serde(skip)]
     pub missed_login: Option<super::closed_login::MissedLogin>,
     #[serde(skip)]
     pub saved_key_write_refused: bool,
@@ -942,6 +944,7 @@ struct TerminalOutputCache {
     recovery: Option<RecoveryContext>,
     /// Computed once with the render, so status polls never rescan stderr.
     read_only_note: Option<String>,
+    git_conflict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -13,6 +13,7 @@ mod denied_note;
 pub(crate) use argument_notes::prepend_argument_notes;
 pub use argument_notes::ArgumentNotes;
 use argument_notes::*;
+pub(crate) use bash_reply::format_bash_task_status_header;
 use denied_note::{prepend_callgraph_skipped_denied, with_denied_note};
 
 const MAX_UNCHECKED_FILES_IN_FOOTER: usize = 10;
@@ -77,6 +78,8 @@ pub struct FormatContext {
     pub host_tool_names: Option<crate::host_tool_names::HostToolNames>,
     /// Per-call native shell steering facts retained across deferred rendering.
     pub bash_code_search_hint: Option<BashCodeSearchHint>,
+    /// The caller's offered conflicts tool, when the service owns the hint.
+    pub bash_conflicts_tool: Option<&'static str>,
     #[doc(hidden)]
     pub runner_notice: Option<Arc<dyn CodeSearchNotice>>,
     pub argument_notes: ArgumentNotes,
@@ -182,6 +185,7 @@ impl Default for FormatContext {
             bash_hint_names: crate::bash_background::BashHintNames::CATALOG,
             host_tool_names: None,
             bash_code_search_hint: None,
+            bash_conflicts_tool: None,
             runner_notice: None,
             argument_notes: Default::default(),
         }
@@ -209,6 +213,7 @@ impl FormatContext {
         context.bash_hint_names = self.bash_hint_names;
         context.host_tool_names = self.host_tool_names.clone();
         context.bash_code_search_hint = self.bash_code_search_hint.clone();
+        context.bash_conflicts_tool = self.bash_conflicts_tool;
         context.runner_notice = self.runner_notice.clone();
         context.argument_notes = self.argument_notes.for_call(bare_name, arguments);
         if bare_name == "move" {
@@ -243,6 +248,7 @@ impl FormatContext {
             bash_hint_names: crate::bash_background::BashHintNames::CATALOG,
             host_tool_names: None,
             bash_code_search_hint: None,
+            bash_conflicts_tool: None,
             runner_notice: None,
             argument_notes: Default::default(),
         }
@@ -1203,34 +1209,6 @@ fn bash_task_id(data: &Value) -> &str {
     data.get("task_id")
         .and_then(Value::as_str)
         .unwrap_or_default()
-}
-
-// Mirrors packages/opencode-plugin/src/tools/bash.ts formatBashStatusText and
-// formatPtyStatus, so a catalog consumer shows the model the same status text
-// the OpenCode tool does.
-pub(crate) fn format_bash_task_status_header(
-    task_id: &str,
-    status: &str,
-    exit_code: Option<i64>,
-    status_reason: Option<&str>,
-) -> String {
-    if status == "fate_unknown"
-        && status_reason == Some(crate::bash_background::PTY_EXIT_STATUS_UNKNOWN_REASON)
-    {
-        return format!("Task {task_id}: exit status unknown (AFT could not read how it ended)");
-    }
-    let mut text = format!("Task {task_id}: {status}");
-    if status == "killed" {
-        if let Some(label) = crate::bash_background::registry::scope_end_label(status_reason)
-            .or_else(|| crate::bash_background::registry::person_stop_label(status_reason))
-        {
-            text.push_str(&format!(" ({label})"));
-        }
-    }
-    if let Some(exit_code) = exit_code {
-        text.push_str(&format!(" (exit {exit_code})"));
-    }
-    text
 }
 
 fn format_bash_status(

@@ -163,7 +163,7 @@ pub(super) fn spawn_pty_for_command(
         let command = if shell_kind.is_powershell() {
             std::borrow::Cow::Borrowed(command)
         } else {
-            crate::bash_permissions::guard_empty_paths(command)
+            super::process::guard_posix_paths(command, spawn_plan, env)
         };
         let mut args = vec![OsString::from("-c"), OsString::from(command.as_ref())];
         let secret_ready = spawn_plan
@@ -346,7 +346,7 @@ pub(super) fn spawn_pty_for_command(
             let memory_file_gate = powershell && waiter.is_none();
             let memory_cmd_waiter = waiter.is_some() || matches!(shell, WindowsShell::Cmd);
             let user_command = if posix {
-                crate::bash_permissions::guard_empty_paths(user_command)
+                super::process::guard_posix_paths(user_command, spawn_plan, env)
             } else {
                 std::borrow::Cow::Borrowed(user_command)
             };

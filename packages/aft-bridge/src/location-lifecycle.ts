@@ -27,7 +27,7 @@ const OWNER_LOCK = "process-global-owner";
 const RELEASE_REGISTRATION_TIMEOUT_MS = 5_000;
 
 type TransportMode = "standalone" | "subc";
-type PoolFactory = (options: AftTransportFactoryOptions) => Promise<AftTransportPool>;
+type PoolFactory = typeof createAftTransportPool;
 
 export interface AcquireBridgeDependencies {
   /** Construction seam for lifecycle tests. Production always uses createAftTransportPool. */
@@ -185,10 +185,14 @@ class LocationBridgeLease implements ReleasableLocationPool {
     private readonly pool: AftTransportPool,
     private readonly releaseOwner: () => Promise<void>,
     private readonly owner?: StandaloneOwner,
-  ) {}
+    private readonly fallback?: () => LocationBridgeLease | undefined,
+    private readonly inheritedRegistration?: EditRegistration,
+  ) {
+    this.registration = inheritedRegistration;
+  }
 
   get standaloneOwner(): object | undefined {
-    return this.owner?.identity;
+    return this.owner?.identity ?? this.fallback?.()?.standaloneOwner;
   }
 
   getBridge(projectRoot: string): AftProjectTransport {
@@ -247,6 +251,9 @@ class LocationBridgeLease implements ReleasableLocationPool {
 
   setConfigureOverride(key: string, value: unknown): void {
     assertLive(this.released);
+    // The switch's replay of the subc-only edit override must not change the
+    // shared engine. This Location's edit format travels on each request.
+    if (key === "edit_slot_survives" && this.inheritedRegistration) return;
     this.pool.setConfigureOverride(key, value);
   }
 
@@ -267,7 +274,7 @@ class LocationBridgeLease implements ReleasableLocationPool {
       // for all its calls is already this Location's own.
       if (!this.registration) this.pool.setConfigureOverride("edit_slot_survives", hashline);
       this.registration ??= Object.freeze({ lease: randomUUID(), format });
-      return undefined;
+      return this.fallback ? this.registration : undefined;
     }
     this.registration ??= Object.freeze({ lease: randomUUID(), format });
     return this.registration;
@@ -359,18 +366,43 @@ export async function acquireBridge(
 
   return withLock(directory, async () => {
     if (mode === "subc") {
-      const pool = await createPool(options);
       let lease!: LocationBridgeLease;
-      lease = new LocationBridgeLease(directory, mode, pool, async () => {
-        await withLock(directory, async () => {
+      let standalone: LocationBridgeLease | undefined;
+      const canSwitch = options.pluginRetirement !== undefined;
+      const pool = await createPool(options, {
+        acquireStandalone: async (fallbackOptions) => {
+          standalone = await acquireStandaloneLocation(fallbackOptions, lease.editRegistration);
           lifecycleState().subcLeases.delete(lease);
-          await pool.shutdown();
-        });
+          return standalone;
+        },
       });
+      lease = new LocationBridgeLease(
+        directory,
+        mode,
+        pool,
+        async () => {
+          await withLock(directory, async () => {
+            lifecycleState().subcLeases.delete(lease);
+            if (!canSwitch) await pool.shutdown();
+          });
+          // A replacement may be a standalone lease that takes the Location
+          // lock during shutdown. Do not hold that same lock while releasing it.
+          if (canSwitch) await pool.shutdown();
+        },
+        undefined,
+        canSwitch ? () => standalone : undefined,
+      );
       lifecycleState().subcLeases.add(lease);
       return lease;
     }
 
+    return acquireStandaloneLocation(options);
+  });
+
+  function acquireStandaloneLocation(
+    options: AftTransportFactoryOptions,
+    registration?: EditRegistration,
+  ): Promise<LocationBridgeLease> {
     return withLock(OWNER_LOCK, async () => {
       const { binaryPath } = options;
       if (binaryPath === null) {
@@ -422,7 +454,7 @@ export async function acquireBridge(
       const acquiredOwner = owner;
       const lease: LocationBridgeLease = new LocationBridgeLease(
         directory,
-        mode,
+        "standalone",
         owner.pool,
         async () => {
           await withLock(directory, () =>
@@ -446,12 +478,14 @@ export async function acquireBridge(
           );
         },
         owner,
+        undefined,
+        registration,
       );
       const onVersionMismatch = options.poolOptions.onVersionMismatch;
       if (onVersionMismatch) owner.versionMismatchHandlers.set(lease, onVersionMismatch);
       return lease;
     });
-  });
+  }
 }
 
 /** Identity shared by the standalone Locations that use one owner, not by folder. */

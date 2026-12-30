@@ -6,7 +6,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 // Borrowing while deserializing from the zeroizing wire buffer avoids a second
 // ordinary String owner before the credential enters its zeroizing owner.
-struct Text(Zeroizing<String>);
+pub(crate) struct Text(Zeroizing<String>);
 impl<'de> Deserialize<'de> for Text {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         // RawValue borrows the wire bytes without serde_json's ordinary decoded
@@ -58,8 +58,12 @@ impl<'de> Deserialize<'de> for Text {
     }
 }
 impl Text {
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub(crate) fn into_bytes(mut self) -> Vec<u8> {
+        std::mem::take(&mut *self.0).into_bytes()
     }
 }
 impl Drop for Text {
@@ -72,7 +76,9 @@ impl Drop for Text {
 #[cfg(any(test, feature = "test-support"))]
 thread_local! { pub static WIPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 

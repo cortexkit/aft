@@ -399,6 +399,17 @@ fn main() -> std::process::ExitCode {
             return output_reader::run_entry(args);
         }
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use aft::local_secret::program_input;
+        let mut args = std::env::args_os().skip(1);
+        if args
+            .next()
+            .is_some_and(|arg| arg == program_input::ENTRY_ARG)
+        {
+            return program_input::run_entry(args);
+        }
+    }
     aft_base::awake_time::mark_process_start();
     #[cfg(windows)]
     clear_stdio_inheritance();
@@ -3481,7 +3492,7 @@ mod pending_response_tests {
         assert_eq!(response["id"], serde_json::json!("wait-detach"));
         assert_eq!(response["status"], serde_json::json!("running"));
         assert!(output.contains(&task_id));
-        assert!(output.contains("Detached because a user message arrived."));
+        assert!(output.contains("Detached because a message arrived."));
         assert!(output.contains("AFT kills this task at "), "{output}");
         assert!(
             output.contains("when it has run 10s (the `timeout` you passed)"),

@@ -1445,7 +1445,7 @@ impl BgTaskRegistry {
                     }
                 } else if let Some(marker) = marker {
                     let reason = (metadata.status == BgTaskStatus::Killing
-                        && !metadata.has_committed_approval_timeout())
+                        && !metadata.has_committed_helper_timeout())
                     .then(|| "recovered from inconsistent killing state on replay".to_string());
                     if reason.is_some() {
                         crate::slog_warn!("background task {} had killing state with exit marker; preferring marker",

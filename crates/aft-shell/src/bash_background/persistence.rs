@@ -662,7 +662,10 @@ pub struct PersistedTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_temp_delete_at: Option<u64>,
     pub status_reason: Option<String>,
-    /// The timeout was committed before closing a helper with an open card.
+    /// The timeout was committed before closing the command's helpers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) timeout_before_helper_stop: bool,
+    /// An approval card was open when the timeout was committed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) timeout_waiting_on_local_approval: bool,
     /// Captured stderr showed an SSH disconnect after a local sign-in question.
@@ -883,6 +886,7 @@ impl PersistedTask {
             live_descendants_unavailable: None,
             group_kill_sent: false,
             timeout_cleanup: None,
+            timeout_before_helper_stop: false,
             timeout_waiting_on_local_approval: false,
             ssh_disconnect_after_question: false,
             secret_helpers: None,
@@ -991,8 +995,9 @@ impl PersistedTask {
         crate::gh_shim_ticket::seal_spawn(self);
     }
 
-    pub(crate) fn has_committed_approval_timeout(&self) -> bool {
-        self.status == BgTaskStatus::Killing && self.timeout_waiting_on_local_approval
+    pub(crate) fn has_committed_helper_timeout(&self) -> bool {
+        self.status == BgTaskStatus::Killing
+            && (self.timeout_before_helper_stop || self.timeout_waiting_on_local_approval)
     }
 
     pub fn mark_terminal(
@@ -1003,6 +1008,7 @@ impl PersistedTask {
     ) {
         let finished_at = unix_millis();
         self.status = status;
+        self.timeout_before_helper_stop = false;
         self.timeout_waiting_on_local_approval &= self.status == BgTaskStatus::TimedOut;
         self.ssh_disconnect_after_question &= self.status == BgTaskStatus::Failed;
         self.exit_code = exit_code;
@@ -1128,6 +1134,7 @@ impl From<BashTaskRow> for PersistedTask {
             live_descendants_unavailable: None,
             group_kill_sent: false,
             timeout_cleanup: None,
+            timeout_before_helper_stop: false,
             timeout_waiting_on_local_approval: false,
             ssh_disconnect_after_question: false,
             secret_helpers: None,

@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Folder choice on file cards, saved passwords for programs, delete guards, fewer file questions, and less memory after many edits. Search itself is untouched."
+}

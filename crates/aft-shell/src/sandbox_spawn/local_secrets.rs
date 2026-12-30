@@ -363,11 +363,10 @@ impl SpawnPlan {
         }
     }
 
-    /// Let the shell read and execute only the task image files made for the door.
-    /// The shim reads the executable paths from a manifest; the daemon uses
-    /// the paths it kept in memory instead.
+    /// Let the sandboxed task read and execute only its prepared AFT image
+    /// files, without opening the task store or allowing the task to edit them.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn grant_program_door_image(
+    pub(crate) fn grant_task_image(
         &mut self,
         image_dir: &Path,
         files: &[PathBuf],

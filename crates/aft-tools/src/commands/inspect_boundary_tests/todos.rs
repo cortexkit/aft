@@ -384,9 +384,10 @@ mod tests {
         assert_eq!(items[1]["file"], "src/app.rs");
         assert_eq!(items[1]["line"], 2);
         assert_eq!(items[1]["text"], "moved and reworded");
-        // The edited files were extracted once, for their changes.
-        assert_eq!(parses(plain), 1);
-        assert_eq!(parses(changed_app), 1);
+        // No call graph was asked for, so nothing has extracted the edited files
+        // yet: the count reads their comments, and the list those of its files.
+        assert_eq!(parses(plain), 2);
+        assert_eq!(parses(changed_app), 2);
 
         // Publish the changes, then fold the publication's segments into
         // one: the fold copies the stored records, markers and all, so the

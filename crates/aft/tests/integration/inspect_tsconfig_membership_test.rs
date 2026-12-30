@@ -204,11 +204,9 @@ fn inspect_diagnostics_scoped_names_explicit_tsconfig_exclusion() {
             "scope": "packages/pkg/src",
         }),
     );
-    assert_eq!(directory["complete"], true, "{directory:#}");
-    assert_eq!(
-        directory["summary"]["diagnostics"]["errors"], 0,
-        "{directory:#}"
-    );
+    // Nothing in the folder can be checked, so its result isn't a clean one.
+    assert_eq!(directory["complete"], false, "{directory:#}");
+    assert_tsconfig_exclusion(&directory, "packages/pkg/src/foo.test.ts");
 }
 
 fn assert_tsconfig_exclusion(response: &Value, excluded: &str) {

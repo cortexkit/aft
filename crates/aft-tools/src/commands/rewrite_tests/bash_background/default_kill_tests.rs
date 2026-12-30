@@ -29,7 +29,7 @@ fn message_detach_limit(worker_session: bool, explicit_timeout: Option<u64>) -> 
         response
             .data
             .to_string()
-            .contains("Detached because a user message arrived"),
+            .contains("Detached because a message arrived"),
         "the message-detach path must run: {:?}",
         response.data
     );
@@ -97,7 +97,7 @@ fn pending_message_detach_preserves_wait_mode_eligibility() {
         assert!(response
             .data
             .to_string()
-            .contains("Detached because a user message arrived"));
+            .contains("Detached because a message arrived"));
         assert_eq!(response.data["task_id"], task.task_id());
         assert_eq!(ctx.bash_background().active_wait_session_count(), 0);
     }
@@ -127,7 +127,7 @@ fn pending_message_does_not_change_background_launch() {
     assert!(!response
         .data
         .to_string()
-        .contains("Detached because a user message arrived"));
+        .contains("Detached because a message arrived"));
     assert_eq!(ctx.bash_background().active_wait_session_count(), 0);
     ctx.bash_background()
         .begin_wait_mode_session(task.session_id(), "later-foreground");

@@ -36,6 +36,54 @@ fn call(transport: &SubcSecretUseTransport, params: Value) -> Value {
 }
 
 #[test]
+#[cfg(unix)]
+fn program_input_cancel_opens_the_same_scope_as_its_stamp() {
+    let daemon = FakeClaustrum::start();
+    daemon.state.lock().unwrap().advertises_program_input = true;
+    let mut transport = transport(&daemon);
+    transport.test_principal = Some(principal("aft"));
+    let stamp: ScopeStamp = serde_json::from_value(golden(0)["stamp"].clone()).unwrap();
+    let start_id = "b".repeat(32);
+    let request = Cancel {
+        start_id: start_id.clone(),
+        stamp: stamp.clone(),
+    };
+
+    for answer in [CancelAnswer::Cancelled, CancelAnswer::NotOpen] {
+        assert_eq!(transport.secret_cancel(&request), answer);
+    }
+    let state = daemon.state.lock().unwrap();
+    assert_eq!(state.cancels.len(), 2);
+    let selector = json!(ScopeSelector::new(
+        stamp.owner.clone(),
+        stamp.scope_ref.clone(),
+        Some(stamp.scope_epoch)
+    ));
+    for (scope, params) in &state.cancels {
+        assert_eq!(scope, &selector);
+        assert_eq!(params, &json!({"start_id":start_id, "stamp":stamp}));
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn program_input_cancel_distinguishes_a_vault_refusal_from_transport_failure() {
+    let daemon = FakeClaustrum::start();
+    let mut transport = transport(&daemon);
+    transport.test_principal = Some(principal("aft"));
+    let request = Cancel {
+        stamp: serde_json::from_value(golden(0)["stamp"].clone()).unwrap(),
+        start_id: "b".repeat(32),
+    };
+    assert_eq!(transport.secret_cancel(&request), CancelAnswer::Unavailable);
+    daemon.state.lock().unwrap().advertises_program_input = true;
+    daemon.state.lock().unwrap().cancel_error = Some("unknown_method");
+    assert_eq!(transport.secret_cancel(&request), CancelAnswer::Unavailable);
+    daemon.state.lock().unwrap().cancel_error = Some("invalid_params");
+    assert_eq!(transport.secret_cancel(&request), CancelAnswer::Refused);
+}
+
+#[test]
 fn secret_use_route_preserves_the_stamp_and_releases_only_after_phone_approval() {
     let daemon = FakeClaustrum::start();
     let transport = transport(&daemon);

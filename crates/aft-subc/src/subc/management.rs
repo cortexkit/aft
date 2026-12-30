@@ -29,6 +29,7 @@ pub(super) struct ManagementIdentity {
     pub(super) folder: Option<std::path::PathBuf>,
     pub(super) admission: ManagementAdmission,
     pub(super) lifetime: ManagementRouteLifetime,
+    pub(super) bind_log: Option<super::bind_log::OpenedRoute>,
 }
 
 impl ManagementIdentity {

@@ -26,20 +26,24 @@ pub fn record(conn: &Connection, card: &PendingCard) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Check whether startup needs a writable database, without migrating one that
-/// predates local-secret cards. EXISTS stops at the first row.
+/// Check whether local-secret approval recovery needs a writable database,
+/// without migrating one that predates the local-secret tables.
 pub fn has_pending(conn: &Connection) -> rusqlite::Result<bool> {
-    let result = conn.query_row(
+    Ok(has_pending_rows(
+        conn,
         "SELECT EXISTS(SELECT 1 FROM local_secret_pending_cards)",
-        [],
-        |row| row.get(0),
-    );
+        "no such table: local_secret_pending_cards",
+    )? || super::program_inputs::has_pending(conn)?)
+}
+
+pub(super) fn has_pending_rows(
+    conn: &Connection,
+    sql: &str,
+    missing: &str,
+) -> rusqlite::Result<bool> {
+    let result = conn.query_row(sql, [], |row| row.get(0));
     match result {
-        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
-            if message == "no such table: local_secret_pending_cards" =>
-        {
-            Ok(false)
-        }
+        Err(rusqlite::Error::SqliteFailure(_, Some(message))) if message == missing => Ok(false),
         result => result,
     }
 }
@@ -118,7 +122,7 @@ where
     Ok(ended)
 }
 
-async fn on_db<T: Send + 'static>(
+pub(super) async fn on_db<T: Send + 'static>(
     db: &CardDb,
     action: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
 ) -> rusqlite::Result<T> {

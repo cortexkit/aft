@@ -263,7 +263,7 @@ fn native_program_door_sudo_remembers_declines_and_refuses_bad_shape_before_a_ca
     assert!(!f.project.join("starts").exists());
 }
 
-fn password_provider() {
+pub(super) fn password_provider() {
     use aft::local_secret::approval::{Approved, Provider};
     use aft::local_secret::refusal::{Program, Refusal};
     use aft::secret::vault;
@@ -302,6 +302,9 @@ fn password_provider() {
                     now_ms,
                 ))
             })
+        },
+        program_input: |broker, request| {
+            Box::pin(aft_subc::testing::approve_program_input(broker, request))
         },
         ssh_sign: |_, _| unreachable!(),
         git: |_, _| unreachable!(),
@@ -389,6 +392,14 @@ fn password_door(
             shell_path(&f.project.join("starts"))
         ),
     );
+    if cfg!(target_os = "macos") {
+        // macOS names a script's process after its shell. The real sudo never
+        // looks like the `/bin/sh` scripts that it starts here, so neither may
+        // this one.
+        let path = f.path.join("sudo-password");
+        let script = fs::read_to_string(&path).unwrap();
+        fs::write(&path, script.replacen("#!/bin/sh", "#!/bin/dash", 1)).unwrap();
+    }
     let (fake, keep) = FakeSudo::without_approval_sources(f.path.join("sudo-password"));
     let installed = test_support::install(session, fake);
     let db = Arc::new(aft::db::DbMutex::new(

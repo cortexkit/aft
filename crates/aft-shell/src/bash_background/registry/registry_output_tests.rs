@@ -766,6 +766,24 @@ fn recovery_marker_reports_disk_prefix_truncation_as_retained_output() {
 }
 
 #[test]
+fn bash_conflict_hint_is_decided_before_compression() {
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let stdout = format!("Auto-merging story.txt\nCONFLICT (content): Merge conflict in story.txt\n{}", "other stdout\n".repeat(30));
+    let stderr = format!("error: could not apply ecdfc5d... main edit\n{}", "other stderr\n".repeat(30));
+    let (task_id, task) = insert_terminal_piped_task(&registry, &dir, "git rebase side", &stdout, &stderr, true);
+    task.lock_state().unwrap().metadata.exit_code = Some(1);
+    registry.set_compressor_with_exit_code(|_, _, _| CompressionResult::new("shortened"));
+    let snapshot = registry.observed_status(&task_id, "session", 16_384).unwrap();
+    assert!(snapshot.output_preview.contains("shortened"));
+    assert!(!snapshot.output_preview.contains("CONFLICT ("));
+    assert!(!snapshot.output_preview.contains("error: could not apply"));
+    assert!(!registry.take_git_conflict_hint(&task_id, "another-session"));
+    assert!(registry.take_git_conflict_hint(&task_id, "session"));
+    assert!(!registry.take_git_conflict_hint(&task_id, "session"));
+}
+
+#[test]
 fn terminal_status_polls_use_cached_render_once_and_off_lock() {
     let registry = BgTaskRegistry::default();
     let dir = tempfile::tempdir().unwrap();

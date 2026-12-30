@@ -10,6 +10,7 @@ use subc_protocol::{error_codes, Principal};
 pub(super) enum Stage {
     IdentityMissing,
     TargetRefused,
+    ProgramInputCapability,
     StampDecode,
     Encode,
     Connect,
@@ -26,6 +27,7 @@ impl Stage {
         match self {
             Self::IdentityMissing => "identity_missing",
             Self::TargetRefused => "target_refused",
+            Self::ProgramInputCapability => "program_input_capability",
             Self::StampDecode => "stamp_decode",
             Self::Encode => "encode",
             Self::Connect => "connect",
@@ -115,6 +117,9 @@ impl Failure {
         aft_base::slog_warn!("{self}");
         match self.stage {
             Stage::IdentityMissing | Stage::Connect | Stage::RouteOpen => super::NO_ROUTE,
+            Stage::ProgramInputCapability => {
+                crate::local_secret::statement::program_input::MISSING_CAPABILITY
+            }
             _ => super::UNAVAILABLE,
         }
         .to_owned()

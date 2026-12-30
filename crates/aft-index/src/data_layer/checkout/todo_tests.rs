@@ -27,7 +27,7 @@ fn fixture(files: usize) -> (tempfile::TempDir, Checkout, Vec<Vec<u8>>) {
 }
 
 #[test]
-fn todo_count_one_edit_decodes_one_record_not_unchanged_files() {
+fn todo_count_reads_only_the_changed_file_not_unchanged_records() {
     let (_temp, checkout, paths) = fixture(129);
     let limit = crate::search_index::DEFAULT_MAX_FILE_SIZE;
     checkout
@@ -40,13 +40,14 @@ fn todo_count_one_edit_decodes_one_record_not_unchanged_files() {
     .unwrap();
     checkout.record_paths(&[paths[64].clone()]).unwrap();
     let before = source_work_for_test(checkout.root()).todo_decodes;
-    checkout
+    let counts = checkout
         .todo_counts(&checkout.view().unwrap(), &paths, limit)
         .unwrap();
-    assert_eq!(
-        source_work_for_test(checkout.root()).todo_decodes - before,
-        1
+    assert!(
+        matches!(&counts[64], PathTodoCounts::Recorded(Some(summary))
+        if summary.counts.as_ref().is_some_and(|counts| counts.by_kind == [0, 1, 0, 0, 0]))
     );
+    assert_eq!(source_work_for_test(checkout.root()).todo_decodes, before);
     let before = source_work_for_test(checkout.root()).todo_decodes;
     checkout.refresh_callgraph().unwrap();
     checkout.publish_changes().unwrap();
@@ -67,6 +68,59 @@ fn todo_count_one_edit_decodes_one_record_not_unchanged_files() {
         paths.len(),
         "the uncached path used before the memo really decodes every record"
     );
+}
+
+#[test]
+fn todo_count_leaves_many_worker_edits_pending_without_decoded_parses() {
+    let files = 128;
+    let (_temp, checkout, paths) = fixture(files);
+    checkout.set_only_workers(true);
+    checkout.clear_engine_for_build();
+    for (index, path) in paths.iter().enumerate() {
+        let path = checkout.root.join(std::str::from_utf8(path).unwrap());
+        let mut source = format!("// FIXME: worker edit {index}\n");
+        for func in 0..64 {
+            source.push_str(&format!(
+                "pub fn f_{index}_{func}() {{ println!(\"TODO: not a comment\"); }}\n"
+            ));
+        }
+        std::fs::write(path, source).unwrap();
+    }
+    checkout.record_paths(&paths).unwrap();
+    let memory = || checkout.memory(&mut aft_store::heap::Seen::new());
+    let before = memory().live.unwrap();
+    let starts = checkout.engine_starts();
+    let view = checkout.view().unwrap();
+    let counts = checkout.todo_counts(&view, &paths, 1 << 20).unwrap();
+    assert_eq!(counts.len(), files);
+    assert!(counts.iter().all(
+        |count| matches!(count, PathTodoCounts::Recorded(Some(summary))
+        if summary.counts.as_ref().is_some_and(|counts| counts.by_kind == [0, 1, 0, 0, 0]))
+    ));
+
+    let memory = memory();
+    let live = memory.live.unwrap();
+    assert_eq!(checkout.engine_starts(), starts);
+    assert_eq!(memory.engine, EngineMemory::NotStarted);
+    assert_eq!(
+        (
+            live.changes,
+            live.pending_callgraph_paths,
+            live.refreshed_files
+        ),
+        (files, files, 0)
+    );
+    assert!(
+        live.callgraph_bytes <= before.callgraph_bytes + 128 * files as u64,
+        "TODO count held more than its small summary: before={before:?}, after={live:?}"
+    );
+    assert!(checkout
+        .live
+        .read()
+        .unwrap()
+        .changes
+        .values()
+        .all(|change| change.content.peek().is_none()));
 }
 
 #[test]

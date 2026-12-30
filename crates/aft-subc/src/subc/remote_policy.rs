@@ -360,7 +360,7 @@ fn catalog_inner(
         head.saved_outputs = identity.catalog_marks_saved_outputs();
         head.program = identity.call_mode == subc_protocol::call_mode::CallMode::Codemode;
         head.escape_sandbox = catalog_preset == default_catalog_preset(identity)
-            && super::consent::sandbox_escape::offered(ctx, identity);
+            && super::consent::sandbox_escape::offered(identity);
         // A runner head's hashline catalog needs a record to decode later edits.
         if tool_provider::head_catalog_key(identity).is_none() || ctx.db().is_none() {
             head.hashline = false;

@@ -19,6 +19,8 @@ mod managed_gh;
 mod program_closing;
 #[path = "program_hints.rs"]
 mod program_hints;
+#[path = "program_input.rs"]
+mod program_input;
 #[path = "sudo_door.rs"]
 mod sudo_door;
 

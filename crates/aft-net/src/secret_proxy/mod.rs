@@ -763,6 +763,14 @@ impl SecretProxy {
     pub fn has_signer(&self) -> bool {
         self.state.ca_key.lock().is_some()
     }
+
+    /// Whether the thread that owns the listener still runs. Tests ask this
+    /// instead of connecting: once the port is free, another test can take it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn is_listening(&self) -> bool {
+        self.thread.is_some()
+    }
 }
 
 struct BoundProxy {

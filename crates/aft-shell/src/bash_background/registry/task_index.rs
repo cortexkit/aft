@@ -206,6 +206,7 @@ impl BgTask {
             execution_mode: metadata.execution_mode.clone(),
             sudo_refusal: metadata.sudo_refusal.clone(),
             app_launch_blocked: metadata.app_launch_blocked,
+            escape_advice: crate::bash_background::closed_login::EscapeAdvice::for_task(metadata),
             missed_login: metadata.missed_login.clone(),
             saved_key_write_refused: metadata.sandbox_saved_key_raised
                 && metadata.saved_key_write_refused,
