@@ -54,6 +54,11 @@ pub mod sensitive;
 use route::{ApprovedHosts, LOOKUP_LIMIT_WITH_PROXY};
 
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+/// How long a fetched page answers further calls. Long enough for an outline
+/// and the sections read after it; short enough that an agent which checks a
+/// page after an update doesn't get yesterday's text.
+const FRESH_MS: u64 = 5 * 60 * 1000;
+/// How long the files of a fetched page stay on disk.
 const CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const URL_CACHE_FORMAT: u32 = 1;
 /// Longest a request may take to set up its connection (name lookup, TCP
@@ -2259,7 +2264,7 @@ fn fresh_cached_document(
     // unbounded body. Refetch those rather than reintroducing the missed cap.
     let legacy_oversized = meta.downloaded_bytes == 0
         && fs::metadata(&cached).is_ok_and(|m| m.len() > MAX_RESPONSE_BYTES);
-    if age < CACHE_TTL_MS && cached.exists() && !legacy_oversized {
+    if age < FRESH_MS && cached.exists() && !legacy_oversized {
         return Ok(Some(CachedDocument {
             path: cached,
             needs_html_upgrade: should_convert && meta.format_version < URL_CACHE_FORMAT,
@@ -4720,6 +4725,20 @@ mod future_cache_tests {
         fs::write(&content, b"page").unwrap();
         fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
         (content, meta_file)
+    }
+
+    #[test]
+    fn page_older_than_a_few_minutes_is_fetched_again() {
+        let storage = tempfile::tempdir().unwrap();
+        let url = Url::parse("https://example.com/page").unwrap();
+        for (hash, age, served) in [
+            ("00000000000000b1", FRESH_MS - 1, true),
+            ("00000000000000b2", FRESH_MS, false),
+        ] {
+            let (_, meta) = write_page(storage.path(), hash, NOW - age);
+            let hit = fresh_cached_document(storage.path(), hash, &meta, &url, NOW).unwrap();
+            assert_eq!(hit.is_some(), served, "{age}");
+        }
     }
 
     #[test]

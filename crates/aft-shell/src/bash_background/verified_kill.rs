@@ -629,8 +629,13 @@ impl BgTaskRegistry {
                 if !scope.has_members() && !group_running {
                     // The scope outlived its processes: the command had
                     // already ended, with an outcome nobody observed.
-                    let reason = restart_fate_unknown_reason(metadata, paths);
-                    metadata.mark_terminal(BgTaskStatus::FateUnknown, None, Some(reason));
+                    if metadata.has_committed_approval_timeout() {
+                        let reason = metadata.status_reason.clone();
+                        metadata.mark_terminal(BgTaskStatus::TimedOut, Some(124), reason);
+                    } else {
+                        let reason = restart_fate_unknown_reason(metadata, paths);
+                        metadata.mark_terminal(BgTaskStatus::FateUnknown, None, Some(reason));
+                    }
                     super::super::persistence::persist_terminal_exit(paths, metadata);
                     return;
                 }
@@ -721,7 +726,12 @@ impl BgTaskRegistry {
             super::super::persistence::persist_terminal_exit(paths, metadata);
             return;
         }
-        let mut reason = killed_reason.to_string();
+        let approval_timeout = metadata.has_committed_approval_timeout();
+        let mut reason = metadata
+            .status_reason
+            .clone()
+            .filter(|_| approval_timeout)
+            .unwrap_or_else(|| killed_reason.to_string());
         if let Some(note) = note {
             reason = format!("{reason}; {note}");
         }
@@ -733,7 +743,11 @@ impl BgTaskRegistry {
                 );
             }
         }
-        metadata.mark_terminal(BgTaskStatus::Killed, None, Some(reason));
+        if approval_timeout {
+            metadata.mark_terminal(BgTaskStatus::TimedOut, Some(124), Some(reason));
+        } else {
+            metadata.mark_terminal(BgTaskStatus::Killed, None, Some(reason));
+        }
     }
 
     /// Signal the surviving members of an already-terminal task's process

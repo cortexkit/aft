@@ -398,15 +398,14 @@ impl SnapshotLookupError {
         }
     }
 
-    pub const fn steering(&self) -> &'static str {
-        match self {
-            Self::AmbiguousTag => {
-                "use apply_patch or another available non-hashline edit surface; re-reading preserves this colliding four-hex tag"
-            }
-            Self::UnknownTag | Self::EvictedTag => {
-                "run `read <path>` again to mint a fresh tag, then retry the edit"
-            }
-        }
+    pub fn steering(&self) -> &'static str {
+        use super::syntax::{steering_for, HashlineRejectionCode, RejectionStage};
+        let code = match self {
+            Self::AmbiguousTag => HashlineRejectionCode::AmbiguousTag,
+            Self::UnknownTag => HashlineRejectionCode::UnknownTag,
+            Self::EvictedTag => HashlineRejectionCode::EvictedTag,
+        };
+        steering_for(code, RejectionStage::Resolution)
     }
 }
 

@@ -184,9 +184,11 @@ pub fn render_container_member_menu(
     let separator = qualifier(lang);
     let qualified_name = qualified_symbol_name_with_separator(target, separator);
     let member_count = outline.entry.members.len();
-    let action = if zoom_enabled { "zoom" } else { "read" };
+    let action = symbol_body_tool(zoom_enabled).map_or_else(String::new, |tool| {
+        format!("; {tool} a member for its body")
+    });
     let mut lines = vec![format!(
-        "{kind} {qualified_name} ({member_count} members) — member-signature menu; {action} a member for its body"
+        "{kind} {qualified_name} ({member_count} members) — member-signature menu{action}"
     )];
 
     lines.push(format_qualified_entry(
@@ -327,15 +329,23 @@ pub fn render_symbol_within_budget(
     if !content.is_empty() {
         content.push('\n');
     }
-    content.push_str(&format!(
-        "… +{remaining} more lines — {} {} for the full body",
-        if zoom_enabled { "zoom" } else { "read" },
-        target.name
-    ));
+    content.push_str(&format!("… +{remaining} more lines"));
+    if let Some(tool) = symbol_body_tool(zoom_enabled) {
+        content.push_str(&format!(" — {tool} {} for the full body", target.name));
+    }
 
     BudgetedSymbolRender {
         content,
         status: BudgetedSymbolRenderStatus::Truncated,
+    }
+}
+
+fn symbol_body_tool(zoom_enabled: bool) -> Option<&'static str> {
+    use aft_base::tool_gate::reply_tool_available;
+    if zoom_enabled && reply_tool_available("zoom") {
+        Some("zoom")
+    } else {
+        reply_tool_available("read").then_some("read")
     }
 }
 

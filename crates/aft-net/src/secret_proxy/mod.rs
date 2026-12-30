@@ -602,6 +602,11 @@ impl SecretProxy {
         self.state.local.as_ref()?.call_session()
     }
 
+    /// Whether a request through this proxy is waiting for a saved-key card.
+    pub fn has_open_saved_key_card(&self) -> bool {
+        self.state.approvals.waiting() != 0
+    }
+
     pub fn approval_status(&self) -> Vec<String> {
         let mut status = self
             .state

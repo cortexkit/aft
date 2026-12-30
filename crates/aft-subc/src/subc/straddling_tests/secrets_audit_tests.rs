@@ -186,7 +186,14 @@ impl Fixture {
         let lifetime = self.lifetime(bound);
         let run = || {
             crate::bash_background::registry::with_scope_spawn(Some(lifetime.clone()), || {
-                crate::commands::bash::handle(&req, &self.ctx)
+                let launch = crate::commands::bash::handle(&req, &self.ctx);
+                if extra["background"] == false {
+                    crate::local_secret::finished_result_tests::foreground_reply(
+                        &self.ctx, &req, launch,
+                    )
+                } else {
+                    launch
+                }
             })
         };
         with_vault(vault, || {
@@ -990,6 +997,7 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
             struct Approvals {
                 runtime: tokio::runtime::Handle,
                 detached: Arc<std::sync::atomic::AtomicUsize>,
+                expire: AtomicBool,
             }
             impl SecretConsentTransport for Approvals {
                 fn runtime(&self) -> Option<tokio::runtime::Handle> {
@@ -1001,8 +1009,12 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
                     cancel: Cancellation,
                 ) -> Pin<Box<dyn Future<Output = ConsentOutcome> + Send>> {
                     Box::pin(async move {
-                        cancel.cancelled().await;
-                        ConsentOutcome::Cancelled
+                        if self.expire.load(Ordering::SeqCst) {
+                            ConsentOutcome::Expired
+                        } else {
+                            cancel.cancelled().await;
+                            ConsentOutcome::Cancelled
+                        }
                     })
                 }
                 fn detach(
@@ -1025,10 +1037,12 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
                 .build()
                 .unwrap();
             let detached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            crate::secret::consent::install_transport(Some(Arc::new(Approvals {
+            let approvals = Arc::new(Approvals {
                 runtime: runtime.handle().clone(),
                 detached: detached.clone(),
-            })));
+                expire: AtomicBool::new(false),
+            });
+            crate::secret::consent::install_transport(Some(approvals.clone()));
             let f = Fixture::new();
             let daemon = FakeClaustrum::start();
             daemon.state.lock().unwrap().record = Some(Record {
@@ -1049,7 +1063,12 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
             );
             let vault = Arc::new(SubcSecretVault::new(Arc::new(transport)));
             let command = f.curl().replace("--max-time 2", "--max-time 60");
-            let id = f.task(&f.launch_with_vault(vault, &command, false, json!({"timeout": 4000})));
+            let id = f.task(&f.launch_with_vault(
+                vault.clone(),
+                &command,
+                false,
+                json!({"timeout": 6000}),
+            ));
             f.wait_terminal(&id);
             let snapshot = f
                 .ctx
@@ -1062,12 +1081,14 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
                     8192,
                 )
                 .unwrap();
-            // AFT stops the proxy before it ends the command, so curl can see
-            // the closed connection first and fail by itself.
-            assert!(matches!(
+            assert_eq!(
                 snapshot.info.status,
-                crate::protocol::BgTaskStatus::TimedOut | crate::protocol::BgTaskStatus::Failed
-            ));
+                crate::protocol::BgTaskStatus::TimedOut
+            );
+            assert_eq!(snapshot.exit_code, Some(124));
+            let note = "It was still waiting for the person's answer to the card.";
+            // The replies add the sentence to the output. The state only says so.
+            assert!(snapshot.timeout_waiting_on_local_approval, "{snapshot:?}");
             let lines: Vec<_> = snapshot
                 .output_preview
                 .lines()
@@ -1079,7 +1100,38 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
                 "{}",
                 snapshot.output_preview
             );
-            assert_eq!(detached.load(Ordering::SeqCst), 1);
+
+            let foreground = f.launch_with_vault(
+                vault.clone(),
+                &command,
+                false,
+                json!({"background":false, "wait":true, "timeout":6000}),
+            );
+            assert!(foreground.success, "{foreground:?}");
+            assert_eq!(foreground.data["status"], "timed_out", "{foreground:?}");
+            assert_eq!(foreground.data["exit_code"], 124);
+            assert_eq!(
+                foreground.data["output"]
+                    .as_str()
+                    .unwrap()
+                    .matches(note)
+                    .count(),
+                1
+            );
+            assert_eq!(detached.load(Ordering::SeqCst), 2);
+
+            approvals.expire.store(true, Ordering::SeqCst);
+            let expired = f.launch_with_vault(
+                vault,
+                &command,
+                false,
+                json!({"background":false, "wait":true, "timeout":30_000}),
+            );
+            assert!(expired.success, "{expired:?}");
+            assert_eq!(expired.data["status"], "failed", "{expired:?}");
+            assert!(expired.data["output"].as_str().unwrap().contains(
+                "The saved key `test` wasn't filled in for localhost: nobody answered the card in time. The request wasn't sent."
+            ), "{expired:?}");
             assert!(f.seen.lock().unwrap().is_empty());
         },
     );

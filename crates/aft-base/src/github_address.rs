@@ -14,7 +14,14 @@ pub const GITHUB_RESOURCE_NOT_FILE: &str = "github_resource_not_file";
 /// into a project path: joined onto the root it becomes `<root>/issue:/N` and
 /// a file or directory would be created there instead of a comment.
 pub fn github_resource_not_file_message(_operation: &str, _path: &str) -> String {
-    "Nothing changed: this tool requires a local file. To post a GitHub comment, use `write`; to edit a comment, use `edit` with one find/replace entry on the comment address. If comment writes are unavailable, ask the person to enable them and reconnect the session.".into()
+    use crate::tool_gate::reply_tool_available;
+    let hint = match (reply_tool_available("write"), reply_tool_available("edit")) {
+        (true, true) => " To post a GitHub comment, use `write`; to edit a comment, use `edit` with one find/replace entry on the comment address.",
+        (true, false) => " To post a GitHub comment, use `write`.",
+        (false, true) => " To edit a comment, use `edit` with one find/replace entry on the comment address.",
+        (false, false) => "",
+    };
+    format!("Nothing changed: this tool requires a local file.{hint} If comment writes are unavailable, ask the person to enable them and reconnect the session.")
 }
 
 /// Returns an error response when `path` is a GitHub address. Mutating

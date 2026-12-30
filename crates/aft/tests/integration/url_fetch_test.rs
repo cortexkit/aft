@@ -1147,7 +1147,7 @@ fn body_size_cap() {
         response.success,
         "bounded outline should succeed: {response:?}"
     );
-    assert_eq!(response.data["complete"], false);
+    assert_eq!(response.data["complete"], false, "{response:?}");
     assert!(response.data["text"]
         .as_str()
         .unwrap_or_default()

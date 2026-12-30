@@ -85,32 +85,47 @@ app="$work/Agent Foundational Toolkit.app"
 new_app() {
   rm -rf "$app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-  cp "$work/original" "$app/Contents/MacOS/${1:-ck-aft}"
+  cp "$app_program" "$app/Contents/MacOS/${1:-ck-aft}"
   echo notices > "$app/Contents/Resources/THIRD-PARTY-NOTICES.md"
   /usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string ${1:-ck-aft}" -c 'Add :CFBundlePackageType string APPL' \
     -c "Add :CFBundleIdentifier string ${2:-$CK_AFT_APP_IDENTIFIER}" "$app/Contents/Info.plist" >/dev/null
   codesign --force --sign - -o runtime --entitlements "$CK_AFT_ENTITLEMENTS" "$app" 2>/dev/null
 }
 
-new_app
-accept 'ad-hoc app of a rehearsal' ck_aft_check_rehearsal_app_signature "$app" test
-accept 'signed app starts' "$app/Contents/MacOS/ck-aft"
-reject 'release rejects an ad-hoc app' 'signed ad hoc (no TeamIdentifier)' ck_aft_check_release_signature "$app" test
-reject 'daemon rejects an ad-hoc app' 'signed ad hoc (no TeamIdentifier)' ck_aft_check_signature "$app" test
 mkdir -p "$work/bin"
-ln -sf "$app/Contents/MacOS/ck-aft" "$work/bin/ck-aft"
-for placed in "$app" "$work/bin/ck-aft"; do
-  reject "placed app is checked as an app: ${placed##*/}" 'signed ad hoc (no TeamIdentifier)' bash "$ROOT/scripts/verify-placed-card.sh" "$placed"
+native_arch="$(uname -m)"
+for arch in arm64 x86_64; do
+  app_program="$work/program-$arch"
+  clang -arch "$arch" "$work/main.c" -framework CoreFoundation -o "$app_program"
+  new_app
+  accept "$arch ad-hoc app of a rehearsal" ck_aft_check_rehearsal_app_signature "$app" test
+  # Checking the other architecture's signature does not require emulation.
+  if [ "$arch" = "$native_arch" ]; then
+    accept "$arch signed app starts" "$app/Contents/MacOS/ck-aft"
+  fi
+  accept "$arch app links only macOS libraries" ck_aft_check_system_libraries "$app/Contents/MacOS/ck-aft"
+  reject "$arch release rejects an ad-hoc app" 'signed ad hoc (no TeamIdentifier)' ck_aft_check_release_signature "$app" test
+  reject "$arch daemon rejects an ad-hoc app" 'signed ad hoc (no TeamIdentifier)' ck_aft_check_signature "$app" test
+  ln -sf "$app/Contents/MacOS/ck-aft" "$work/bin/ck-aft"
+  for placed in "$app" "$work/bin/ck-aft"; do
+    reject "$arch placed app is checked as an app: ${placed##*/}" 'signed ad hoc (no TeamIdentifier)' bash "$ROOT/scripts/verify-placed-card.sh" "$placed"
+  done
+  echo changed > "$app/Contents/Resources/THIRD-PARTY-NOTICES.md"
+  reject "$arch changed file in the app" 'signature invalid' ck_aft_check_rehearsal_app_signature "$app" test
+  new_app
+  touch "$app/Contents/Resources/extra"
+  reject "$arch file added to the app" 'signature invalid' ck_aft_check_rehearsal_app_signature "$app" test
+  new_app ck-aft ck-aft
+  reject "$arch app with the bare program identifier" "signature identifier is not $CK_AFT_APP_IDENTIFIER" ck_aft_check_rehearsal_app_signature "$app" test
+  new_app other
+  reject "$arch app with another program" "the app's program is not Contents/MacOS/ck-aft" ck_aft_check_rehearsal_app_signature "$app" test
+  CK_AFT_ENTITLEMENTS="$work/extra.plist" new_app
+  reject "$arch app with an extra entitlement" 'unexpected entitlement' ck_aft_check_rehearsal_app_signature "$app" test
 done
-echo changed > "$app/Contents/Resources/THIRD-PARTY-NOTICES.md"
-reject 'changed file in the app' 'signature invalid' ck_aft_check_rehearsal_app_signature "$app" test
-new_app
-touch "$app/Contents/Resources/extra"
-reject 'file added to the app' 'signature invalid' ck_aft_check_rehearsal_app_signature "$app" test
-new_app ck-aft ck-aft
-reject 'app with the bare program identifier' "signature identifier is not $CK_AFT_APP_IDENTIFIER" ck_aft_check_rehearsal_app_signature "$app" test
-new_app other
-reject 'app with another program' "the app's program is not Contents/MacOS/ck-aft" ck_aft_check_rehearsal_app_signature "$app" test
-CK_AFT_ENTITLEMENTS="$work/extra.plist" new_app
-reject 'app with an extra entitlement' 'unexpected entitlement' ck_aft_check_rehearsal_app_signature "$app" test
+
+printf 'int extra(void) { return 0; }\n' > "$work/extra.c"
+printf 'int extra(void); int main(void) { return extra(); }\n' > "$work/link-extra.c"
+clang -arch x86_64 -dynamiclib -install_name @rpath/libextra.dylib "$work/extra.c" -o "$work/libextra.dylib"
+clang -arch x86_64 "$work/link-extra.c" "$work/libextra.dylib" -o "$work/linked-extra"
+reject 'Intel program links a non-system library' 'unexpected linked library:' ck_aft_check_system_libraries "$work/linked-extra"
 echo "signature tests: $passed passed"

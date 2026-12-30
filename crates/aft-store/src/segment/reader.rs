@@ -368,10 +368,19 @@ impl Segment {
     ///
     /// On the first failed read or checksum.
     pub fn verify(&self) -> Result<(), SegmentError> {
+        self.verify_while(|| true).map(|_| ())
+    }
+
+    /// Like [`Self::verify`], but returns `false` if the caller runs out of
+    /// time before all blocks can be checked.
+    pub fn verify_while(&self, mut keep_going: impl FnMut() -> bool) -> Result<bool, SegmentError> {
         let mut buf = vec![0; BLOCK_LEN];
         for section in &self.sections {
             let mut whole = blake3::Hasher::new();
             for (block_index, expected) in section.block_digests.iter().enumerate() {
+                if !keep_going() {
+                    return Ok(false);
+                }
                 let bytes = self.read_block_uncached(section, block_index as u64, &mut buf)?;
                 if Digest128::of(bytes) != *expected {
                     return Err(self.error(ErrorKind::Corrupt(Region::Block {
@@ -385,7 +394,7 @@ impl Segment {
                 return Err(self.error(ErrorKind::Corrupt(Region::Section(section.info.id))));
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn open_section(&self, handle: SectionHandle) -> &OpenSection {

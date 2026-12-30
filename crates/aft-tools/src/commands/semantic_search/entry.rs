@@ -175,9 +175,7 @@ fn pattern_param(req: &RawRequest) -> Result<Option<(&str, AgentPattern)>, Respo
         Err(PatternRefusal::Unsupported(feature)) => Err(Response::error_with_data(
             &req.id,
             "unsupported_pattern",
-            format!(
-                "Pattern uses regex syntax not supported by AFT's engine: {feature}. Rewrite without {feature} or use grep for explicit regex control."
-            ),
+            super::reply_hints::unsupported_regex(&feature),
             serde_json::json!({ "pattern": pattern, "feature": feature }),
         )),
     }

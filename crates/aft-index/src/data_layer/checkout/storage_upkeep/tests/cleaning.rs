@@ -1,0 +1,577 @@
+use super::*;
+use aft_store::ids::Generation;
+
+struct Fixture {
+    store: Store,
+    roots: [PathBuf; 2],
+    victim: PathBuf,
+    bytes: u64,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with_unused_code(180)
+    }
+
+    /// `code_files` of the files that no checkout has any more are code, so
+    /// they left extracted records behind.
+    fn with_unused_code(code_files: u32) -> Self {
+        let mut store = Store::new();
+        store.upkeep.limits = clean::Limits {
+            min_segment: 16 << 10,
+            min_freed: 24 << 10,
+            max_written: 64 << 10,
+            grace: Duration::ZERO,
+        };
+        let original = store.project("original");
+        for side in ["left", "right"] {
+            write(
+                &original,
+                &format!("src/{side}.rs"),
+                &format!("pub fn {side}() {{ crate::util::callee(); }}\n"),
+            );
+        }
+        for n in 0..180u32 {
+            // Distinct, ordinary text leaves enough real posting bytes for
+            // the ratio check without allocating production-sized files.
+            let mut word = n + 1;
+            let text: String = (0..640)
+                .map(|_| {
+                    word = word.wrapping_mul(1664525).wrapping_add(1013904223);
+                    char::from(b'a' + (word >> 20) as u8 % 26)
+                })
+                .collect();
+            write(&original, &format!("unused/{n}.txt"), &text);
+            if n < code_files {
+                write(
+                    &original,
+                    &format!("unused/stale_{n}.rs"),
+                    &format!("pub fn stale_{n}() -> u32 {{ {n} }}\n"),
+                );
+            }
+        }
+        let checkout = store.bind(&original);
+        checkout.build().unwrap();
+        assert!(matches!(checkout.fold().unwrap(), fold::Folded::Done(_)));
+        drop(checkout);
+        let family = store.family();
+        let snapshot = family.snapshot().unwrap();
+        let largest = snapshot
+            .manifest()
+            .segments()
+            .iter()
+            .max_by_key(|entry| entry.len)
+            .unwrap();
+        let victim = snapshot.segment_path(largest.id).unwrap();
+        let bytes = largest.len;
+        let state = snapshot
+            .checkout_state(checkout_id(&original))
+            .unwrap()
+            .unwrap();
+        let mut writer = family.try_write().unwrap().unwrap();
+        let roots = ["left", "right"].map(|side| {
+            let root = store.project(side);
+            let own = format!("src/{side}.rs");
+            write(
+                &root,
+                &own,
+                &format!("pub fn {side}() {{ crate::util::callee(); }}\n"),
+            );
+            root
+        });
+        let states = roots
+            .iter()
+            .zip(["left", "right"])
+            .map(|(root, side)| {
+                let other = if side == "left" {
+                    b"src/right.rs".as_slice()
+                } else {
+                    b"src/left.rs".as_slice()
+                };
+                let (records, fragments) = state
+                    .paths()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, path)| {
+                        !path.path.starts_with(b"unused/") && path.path.as_slice() != other
+                    })
+                    .map(|(i, path)| (path.clone(), state.fragment(i)))
+                    .unzip();
+                let reduced = CheckoutState::new(state.git.clone(), state.conversion, records)
+                    .unwrap()
+                    .with_root(root)
+                    .with_fragments_for(fragments, state.graph_extractor().unwrap())
+                    .unwrap();
+                writer
+                    .write_state(checkout_id(root), &reduced.encode())
+                    .unwrap()
+            })
+            .collect();
+        let publication = writer
+            .publish(&Publication {
+                states,
+                retire_checkouts: vec![checkout_id(&original)],
+                ..Publication::default()
+            })
+            .unwrap();
+        assert_eq!(publication.sync, aft_store::family::PublishSync::Synced);
+        drop(snapshot);
+        writer.reclaim().unwrap();
+        Self {
+            store,
+            roots,
+            victim,
+            bytes,
+        }
+    }
+
+    fn pass(&mut self) -> UpkeepReport {
+        self.store.pass(SystemTime::now(), &self.roots)
+    }
+
+    fn generation(&self) -> Generation {
+        self.store.family().snapshot().unwrap().generation()
+    }
+}
+
+fn visible(view: &CheckoutView) -> (Vec<String>, Vec<String>, String, Vec<PathBuf>) {
+    (
+        candidates_for(view, "left"),
+        candidates_for(view, "right"),
+        callers_of(view, "src/util.rs", "callee"),
+        view.dead_code_snapshot_shared(&NoEntryPoints)
+            .unwrap()
+            .files
+            .clone(),
+    )
+}
+
+#[test]
+fn cleaning_preserves_different_units_read_by_two_checkouts_and_matches_cold_builds() {
+    let mut fixture = Fixture::new();
+    let states = fixture
+        .store
+        .family()
+        .snapshot()
+        .unwrap()
+        .manifest()
+        .checkouts()
+        .to_vec();
+    let before = fixture
+        .roots
+        .each_ref()
+        .map(|root| visible(&fixture.store.bind(root).view().unwrap()));
+    assert!(before[0].0.iter().any(|file| file == "src/left.rs"));
+    assert!(before[1].1.iter().any(|file| file == "src/right.rs"));
+    let pass = fixture.pass();
+    assert_eq!(pass.cleaned, 1, "{pass:?}");
+    assert!(pass.freed_bytes >= fixture.bytes, "{pass:?}");
+    assert!(!fixture.victim.exists());
+    let snapshot = fixture.store.family().snapshot().unwrap();
+    assert_eq!(snapshot.manifest().checkouts(), states);
+    let replacement = snapshot.manifest().segments().last().unwrap();
+    assert!(replacement.len * 10 < fixture.bytes);
+    for (root, expected) in fixture.roots.iter().zip(before) {
+        let view = fixture.store.bind(root).view().unwrap();
+        assert_eq!(visible(&view), expected);
+        let cold = Store::new();
+        let checkout = cold.bind(root);
+        checkout.build().unwrap();
+        assert_eq!(visible(&checkout.view().unwrap()), expected);
+    }
+    drop(snapshot);
+    let generation = fixture.generation();
+    assert!(!fixture.pass().changed());
+    assert_eq!(fixture.generation(), generation);
+}
+
+/// Every record that some segment of the family still holds.
+fn records(snapshot: &Snapshot) -> BTreeSet<aft_store::content::RecordKey> {
+    let cache = Arc::new(BlockCache::new(1 << 20));
+    let mut keys = BTreeSet::new();
+    for entry in snapshot.manifest().segments() {
+        let segment = snapshot
+            .open_shared_segment(entry.id, &known_sections(), &cache)
+            .unwrap();
+        if let Some(content) = aft_store::content::ContentSegment::open(&segment).unwrap() {
+            keys.extend((0..content.len()).map(|ordinal| content.key(ordinal).unwrap()));
+        }
+    }
+    keys
+}
+
+#[test]
+fn cleaning_keeps_every_record_while_a_checkout_has_another_extractors_graph() {
+    // Few enough records that keeping them all still leaves the segment mostly unread.
+    let mut fixture = Fixture::with_unused_code(10);
+    let family = fixture.store.family();
+    let snapshot = family.snapshot().unwrap();
+    let checkout = checkout_id(&fixture.roots[0]);
+    let state = snapshot.checkout_state(checkout).unwrap().unwrap();
+    let fragments = (0..state.paths().len())
+        .map(|position| state.fragment(position))
+        .collect();
+    let earlier = CheckoutState::new(state.git.clone(), state.conversion, state.paths().to_vec())
+        .unwrap()
+        .with_root(&fixture.roots[0])
+        .with_fragments_for(fragments, "an earlier extractor")
+        .unwrap();
+    let mut writer = family.try_write().unwrap().unwrap();
+    let earlier = writer.write_state(checkout, &earlier.encode()).unwrap();
+    let _ = writer
+        .publish(&Publication {
+            states: vec![earlier],
+            ..Publication::default()
+        })
+        .unwrap();
+    drop(writer);
+    let held = records(&snapshot);
+    drop(snapshot);
+    assert!(held.len() > 10);
+    let before = visible(&fixture.store.bind(&fixture.roots[1]).view().unwrap());
+
+    let pass = fixture.pass();
+    assert_eq!(pass.cleaned, 1, "{pass:?}");
+    assert!(!fixture.victim.exists());
+    let snapshot = family.snapshot().unwrap();
+    assert_eq!(records(&snapshot), held);
+    let now = snapshot.checkout_state(checkout).unwrap().unwrap();
+    assert_eq!(now.graph_extractor(), Some("an earlier extractor"));
+    drop(snapshot);
+    assert_eq!(
+        visible(&fixture.store.bind(&fixture.roots[1]).view().unwrap()),
+        before
+    );
+}
+
+#[test]
+fn cleaning_keeps_a_held_view_until_the_next_reclaim() {
+    let mut fixture = Fixture::new();
+    let hold = fixture.store.bind(&fixture.roots[0]).view().unwrap();
+    let before = visible(&hold);
+    assert_eq!(fixture.pass().cleaned, 1);
+    assert!(fixture.victim.exists());
+    assert_eq!(visible(&hold), before);
+    drop(hold);
+    assert!(fixture.pass().freed_bytes >= fixture.bytes);
+    assert!(!fixture.victim.exists());
+}
+
+struct NoEntryPoints;
+impl crate::data_layer::dead_code_snapshot::EntryPoints for NoEntryPoints {
+    fn resolve(&self, _: &Path, _: &[PathBuf]) -> BTreeSet<PathBuf> {
+        BTreeSet::new()
+    }
+}
+
+#[test]
+fn cleaning_keeps_the_live_engine_overlay_and_dead_code_memos() {
+    let mut fixture = Fixture::new();
+    let checkout = fixture.store.bind(&fixture.roots[0]);
+    let base = checkout.view().unwrap();
+    base.dead_code_snapshot_shared(&NoEntryPoints).unwrap();
+    assert!(base.dead_code_snapshot_held());
+    write(
+        &fixture.roots[0],
+        "src/lib.rs",
+        "mod util;\npub fn overlay() { util::callee(); }\n",
+    );
+    checkout.record_paths(&[b"src/lib.rs".to_vec()]).unwrap();
+    assert!(checkout.refresh_callgraph().unwrap().is_some());
+    let old = checkout.view().unwrap();
+    let before = visible(&old);
+    assert!(before.2.contains("src/lib.rs"));
+    old.dead_code_snapshot_shared(&NoEntryPoints).unwrap();
+    assert!(old.dead_code_snapshot_held());
+    let work = source_work_for_test(&fixture.roots[0]);
+
+    assert_eq!(fixture.pass().cleaned, 1);
+    checkout
+        .advance_idle_publication(fixture.generation())
+        .unwrap();
+    let next = checkout.view().unwrap();
+    assert_eq!(next.published.snapshot().generation(), fixture.generation());
+    assert_eq!(visible(&next), before);
+    assert!(next.dead_code_snapshot_held());
+    assert!(Arc::ptr_eq(
+        &base.published.dead_code,
+        &next.published.dead_code
+    ));
+    assert!(Arc::ptr_eq(
+        old.refreshed.as_ref().unwrap(),
+        next.refreshed.as_ref().unwrap()
+    ));
+    let engine = checkout.engine.lock().unwrap();
+    let engine = engine
+        .as_ref()
+        .expect("cleaning must not discard the engine");
+    assert!(Arc::ptr_eq(&engine.published, &next.published));
+    assert!(engine.applied.contains_key(b"src/lib.rs".as_slice()));
+    assert_eq!(source_work_for_test(&fixture.roots[0]), work);
+}
+
+#[test]
+fn cleaning_stands_down_if_a_publication_wins_or_a_builder_holds_scratch() {
+    let fixture = Fixture::new();
+    let family = fixture.store.family();
+    let plan = |snapshot: &Snapshot| match clean::survey(
+        snapshot,
+        fixture.store.upkeep.limits,
+        SystemTime::now(),
+        &|| false,
+    )
+    .unwrap()
+    {
+        clean::Survey::Ready(plan) => plan,
+        _ => panic!("expected a plan"),
+    };
+    let snapshot = family.snapshot().unwrap();
+    let old_plan = plan(&snapshot);
+    let state = snapshot
+        .checkout_state(checkout_id(&fixture.roots[0]))
+        .unwrap()
+        .unwrap();
+    let mut writer = family.try_write().unwrap().unwrap();
+    let published_state = writer
+        .write_state(checkout_id(&fixture.roots[0]), &state.encode())
+        .unwrap();
+    let published = writer
+        .publish(&Publication {
+            states: vec![published_state],
+            ..Publication::default()
+        })
+        .unwrap();
+    drop(writer);
+    assert!(matches!(
+        old_plan
+            .publish(
+                &family,
+                snapshot,
+                &fixture.store.layer,
+                Instant::now() + PASS_TIME,
+                &|| false
+            )
+            .unwrap(),
+        clean::Written::Busy
+    ));
+    let snapshot = family.snapshot().unwrap();
+    assert_eq!(snapshot.generation(), published.generation);
+    assert_eq!(
+        snapshot.manifest().checkout(published_state.checkout),
+        Some(&published_state)
+    );
+    let planned = plan(&snapshot);
+    let mut writer = family.try_write().unwrap().unwrap();
+    let claim = writer.claim_scratch(published_state.checkout).unwrap();
+    drop(writer);
+    assert!(matches!(
+        planned
+            .publish(
+                &family,
+                snapshot,
+                &fixture.store.layer,
+                Instant::now() + PASS_TIME,
+                &|| false
+            )
+            .unwrap(),
+        clean::Written::Busy
+    ));
+    assert_eq!(fixture.generation(), published.generation);
+    drop(claim);
+}
+
+#[test]
+fn cleaning_skips_small_young_and_vector_bearing_segments() {
+    let mut fixture = Fixture::new();
+    let real_limits = fixture.store.upkeep.limits;
+    fixture.store.upkeep.limits.min_segment = fixture.bytes + 1;
+    assert_eq!(fixture.pass().cleaned, 0);
+    fixture.store.upkeep.no_cleaning.clear();
+    fixture.store.upkeep.limits = clean::Limits {
+        grace: DAY,
+        ..real_limits
+    };
+    let now = SystemTime::now();
+    assert_eq!(fixture.store.pass(now, &fixture.roots).cleaned, 0);
+    assert!(fixture.victim.exists());
+    assert_eq!(fixture.store.pass(now + DAY, &fixture.roots).cleaned, 1);
+
+    use aft_store::vector::{ModelIdentity, TextDigest, VectorSectionsBuilder};
+    let family = fixture.store.family();
+    let mut writer = family.try_write().unwrap().unwrap();
+    let mut pending = writer.create_segment().unwrap();
+    let mut vectors = VectorSectionsBuilder::new(ModelIdentity {
+        name: "cleaning test".into(),
+        revision: "1".into(),
+        dimensions: 8192,
+        normalized: false,
+        text_template: 1,
+        chunk_template: 1,
+    })
+    .unwrap();
+    vectors
+        .add_vector(
+            TextDigest::from_digest(Digest128::of(b"unused")),
+            &vec![1.0; 8192],
+        )
+        .unwrap();
+    vectors.write(pending.writer()).unwrap();
+    let id = writer.finish_segment(pending).unwrap();
+    let publication = writer
+        .publish(&Publication {
+            add_segments: vec![id],
+            ..Publication::default()
+        })
+        .unwrap();
+    assert_eq!(publication.sync, aft_store::family::PublishSync::Synced);
+    drop(writer);
+    let snapshot = family.snapshot().unwrap();
+    assert!(snapshot.manifest().segment(id).unwrap().len > real_limits.min_freed);
+    assert_eq!(fixture.store.pass(now + 2 * DAY, &fixture.roots).cleaned, 0);
+    assert!(family.snapshot().unwrap().manifest().segment(id).is_some());
+}
+
+#[test]
+fn cleaning_recovers_after_writer_exits_with_a_complete_staged_segment() {
+    const ENV: &str = "AFT_CLEANING_CRASH_COPY";
+    if let Some(dir) = std::env::var_os(ENV) {
+        let family = Family::open(Path::new(&dir), family()).unwrap();
+        let snapshot = family.snapshot().unwrap();
+        let limits = clean::Limits {
+            min_segment: 16 << 10,
+            min_freed: 24 << 10,
+            max_written: 64 << 10,
+            grace: Duration::ZERO,
+        };
+        let clean::Survey::Ready(plan) =
+            clean::survey(&snapshot, limits, SystemTime::now(), &|| false).unwrap()
+        else {
+            panic!("expected a plan")
+        };
+        let _ = plan.publish(
+            &family,
+            snapshot,
+            &DataLayer::new(1 << 20, 1),
+            Instant::now() + PASS_TIME,
+            &|| false,
+        );
+        panic!("writer should have exited before publishing");
+    }
+    let mut fixture = Fixture::new();
+    let before = fixture.generation();
+    let answer = visible(&fixture.store.bind(&fixture.roots[0]).view().unwrap());
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(
+            concat!(
+                module_path!(),
+                "::cleaning_recovers_after_writer_exits_with_a_complete_staged_segment"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+        )
+        .env(ENV, fixture.store.family_dir())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    assert_eq!(fixture.generation(), before);
+    assert_eq!(
+        visible(&fixture.store.bind(&fixture.roots[0]).view().unwrap()),
+        answer
+    );
+    let tmp = fixture.store.family_dir().join("tmp");
+    assert!(std::fs::read_dir(&tmp).unwrap().next().is_some());
+    fixture.store.upkeep.limits.min_segment = u64::MAX;
+    assert_eq!(fixture.pass().cleaned, 0);
+    assert!(std::fs::read_dir(&tmp).unwrap().next().is_none());
+}
+
+#[test]
+fn cleaning_leaves_a_damaged_victim_and_logs_once() {
+    use std::io::{Read as _, Seek, SeekFrom, Write as _};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SkipEvents(Arc<AtomicUsize>);
+    impl tracing::Subscriber for SkipEvents {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.fields().field("cleaning_skipped").is_some()
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            assert_eq!(*event.metadata().level(), tracing::Level::INFO);
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let mut store = Store::new();
+    let root = store.indexed("healthy");
+    let before = answers(&store.bind(&root));
+    let family = store.family();
+    let mut writer = family.try_write().unwrap().unwrap();
+    let mut pending = writer.create_segment().unwrap();
+    let mut text = aft_store::text::TextSectionsBuilder::new();
+    for n in 0..1024u32 {
+        text.add_unindexed(
+            ContentKey::of(&n.to_le_bytes()),
+            7,
+            aft_store::text::TextStatus::Binary,
+        );
+    }
+    text.write(pending.writer()).unwrap();
+    let id = writer.finish_segment(pending).unwrap();
+    let installed = writer
+        .publish(&Publication {
+            add_segments: vec![id],
+            ..Publication::default()
+        })
+        .unwrap();
+    drop(writer);
+    let victim = family.snapshot().unwrap().segment_path(id).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&victim)
+        .unwrap();
+    // Break the checksum on the last block of this unreferenced segment.
+    let mut byte = [0];
+    file.seek(SeekFrom::End(-1)).unwrap();
+    file.read_exact(&mut byte).unwrap();
+    file.seek(SeekFrom::End(-1)).unwrap();
+    file.write_all(&[!byte[0]]).unwrap();
+    drop(file);
+    store.upkeep.limits = clean::Limits {
+        min_segment: 16 << 10,
+        min_freed: 24 << 10,
+        max_written: 64 << 10,
+        grace: Duration::ZERO,
+    };
+    let count = Arc::new(AtomicUsize::new(0));
+    tracing::subscriber::with_default(SkipEvents(Arc::clone(&count)), || {
+        assert_eq!(
+            store
+                .pass(SystemTime::now(), std::slice::from_ref(&root))
+                .cleaned,
+            0
+        );
+        assert_eq!(
+            store
+                .pass(SystemTime::now(), std::slice::from_ref(&root))
+                .cleaned,
+            0
+        );
+    });
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        family.snapshot().unwrap().generation(),
+        installed.generation
+    );
+    assert!(victim.is_file());
+    assert_eq!(answers(&store.bind(&root)), before);
+}

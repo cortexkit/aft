@@ -1018,6 +1018,18 @@ impl BgTaskRegistry {
                     if disk.task_id == metadata.task_id
                         && disk.session_id == metadata.session_id =>
                 {
+                    // JSON is written before the database mirror. Read the
+                    // first helper-loss time from either record so a stale DB
+                    // row cannot replace it with a later restart time.
+                    let secret_helpers_lost_at = (metadata.started_at == disk.started_at)
+                        .then(|| {
+                            metadata
+                                .secret_helpers_lost_at
+                                .into_iter()
+                                .chain(disk.secret_helpers_lost_at)
+                                .min()
+                        })
+                        .flatten();
                     // Output, cursor and direct terminal acknowledgement can
                     // commit to the task file before its database mirror.
                     if (disk.is_terminal()
@@ -1032,6 +1044,9 @@ impl BgTaskRegistry {
                             && (disk.child_pid.is_some() || disk.pgid.is_some()))
                     {
                         metadata = disk;
+                    }
+                    if secret_helpers_lost_at.is_some() {
+                        metadata.secret_helpers_lost_at = secret_helpers_lost_at;
                     }
                 }
                 Err(error) if skip_unread_task(&metadata.task_id, "replay", &error) => continue,
@@ -1341,7 +1356,21 @@ impl BgTaskRegistry {
                 metadata.sudo_refusal = Some(root);
             }
         }
+        #[cfg(unix)]
+        let awaiting_reader = !metadata.is_terminal()
+            && !super::super::detached_output::replay_status(&mut metadata, &paths);
+        #[cfg(not(unix))]
+        let awaiting_reader = false;
         match metadata.status {
+            // While output is still arriving, keep the task in the watchdog
+            // even if its exit marker is already on disk.
+            BgTaskStatus::Starting | BgTaskStatus::Running | BgTaskStatus::Killing
+                if memory_reason.is_none()
+                    && ((metadata.detached_output && marker.is_some())
+                        || (awaiting_reader && !process_alive)) =>
+            {
+                self.insert_rehydrated_task(metadata, paths, true)?;
+            }
             BgTaskStatus::Starting => {
                 let completion_was_delivered = metadata.completion_delivered;
                 metadata = scope_runtime::replay_starting_metadata(
@@ -1352,6 +1381,7 @@ impl BgTaskRegistry {
                     memory_reason,
                 );
                 metadata.completion_delivered |= completion_was_delivered;
+                metadata.record_secret_helper_loss();
                 let _ = self.persist_task(&paths, &metadata);
                 self.enqueue_replay_completion_if_needed(&mut metadata, &paths, session_id)?;
                 self.insert_rehydrated_task(metadata, paths, true)?;
@@ -1390,8 +1420,9 @@ impl BgTaskRegistry {
                         self.insert_rehydrated_task(metadata, paths, true)?;
                     }
                 } else if let Some(marker) = marker {
-                    let reason = (metadata.status == BgTaskStatus::Killing)
-                        .then(|| "recovered from inconsistent killing state on replay".to_string());
+                    let reason = (metadata.status == BgTaskStatus::Killing
+                        && !metadata.has_committed_approval_timeout())
+                    .then(|| "recovered from inconsistent killing state on replay".to_string());
                     if reason.is_some() {
                         crate::slog_warn!("background task {} had killing state with exit marker; preferring marker",
                             metadata.task_id);
@@ -1422,6 +1453,16 @@ impl BgTaskRegistry {
                     self.enqueue_replay_completion_if_needed(&mut metadata, &paths, session_id)?;
                     self.insert_rehydrated_task(metadata, paths, true)?;
                 } else if process_alive {
+                    if metadata.record_secret_helper_loss() {
+                        // Keep the first adoption time even if AFT restarts
+                        // again before the command writes its exit marker.
+                        if let Err(error) = self.persist_task(&paths, &metadata) {
+                            crate::slog_warn!(
+                                "could not save sign-in helper loss for {}: {error}",
+                                metadata.task_id
+                            );
+                        }
+                    }
                     self.insert_rehydrated_task(metadata, paths, true)?;
                 } else {
                     let completion_was_delivered = metadata.completion_delivered;

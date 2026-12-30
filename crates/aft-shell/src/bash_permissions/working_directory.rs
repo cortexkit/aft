@@ -373,7 +373,7 @@ fn tree_reads(program: &str, parsed: Parsed<'_>, unquoted: bool) -> Result<Optio
 
 /// Interpret an executed grep's argv using the same BSD/GNU reader rules as
 /// the permission scan. The returned indexes select the original byte words.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 pub(super) fn grep_argv_starts(program: &str, args: &[&[u8]]) -> Option<(bool, Vec<usize>)> {
     let options = reader_options::for_program(program)?;
     let texts: Vec<_> = args

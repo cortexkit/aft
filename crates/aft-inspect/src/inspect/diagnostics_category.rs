@@ -47,7 +47,8 @@ pub const RUST_CHECK_CERTIFICATION_PENDING_REASON: &str =
 /// meanwhile ran out of time. The next request reuses the saved result.
 fn explicit_check_unverified_reason() -> String {
     let inspect = reply_tool_name("aft_inspect");
-    format!("cargo check for {inspect} completed, but Rust inputs could not be re-verified before the inspect deadline; retry {inspect}")
+    let hint = aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", "");
+    format!("cargo check for {inspect} completed, but Rust inputs could not be re-verified before the inspect deadline{hint}")
 }
 
 fn explicit_check_running_reason() -> String {
@@ -62,6 +63,9 @@ fn explicit_check_running_reason() -> String {
 /// Agents see this text, so changing it needs product approval.
 #[doc(hidden)]
 pub fn current_content_unverified_reason() -> &'static str {
+    if !aft_base::tool_gate::reply_tool_available("inspect") {
+        return "no diagnostics for the current file content arrived in time";
+    }
     // Coverage rows borrow the same reason for many files. Keep one copy per
     // spelling rather than allocating a separate reason string for each row.
     static TEXT: std::sync::LazyLock<[String; 2]> = std::sync::LazyLock::new(|| {
@@ -100,11 +104,12 @@ pub enum InspectProducerWaitGap {
 
 #[doc(hidden)]
 pub fn indexing_wait_reason(elapsed: Duration) -> String {
-    format!(
-        "still indexing after {:.1}s; retry {} after the server settles",
-        elapsed.as_secs_f64(),
-        reply_tool_name("aft_inspect")
-    )
+    let hint = aft_base::host_tool_names::reply_tool_hint(
+        "aft_inspect",
+        "; retry ",
+        " after the server settles",
+    );
+    format!("still indexing after {:.1}s{hint}", elapsed.as_secs_f64(),)
 }
 
 #[cfg(test)]
@@ -489,8 +494,13 @@ fn collect_diagnostics_category(
                 explicit_check_reasons.insert(
                     check.key,
                     format!(
-                        "{inspect}: cargo check stopped without a result; retry {inspect}",
-                        inspect = reply_tool_name("aft_inspect")
+                        "{inspect}: cargo check stopped without a result{hint}",
+                        inspect = reply_tool_name("aft_inspect"),
+                        hint = aft_base::host_tool_names::reply_tool_hint(
+                            "aft_inspect",
+                            "; retry ",
+                            ""
+                        ),
                     ),
                 );
             }
@@ -1111,8 +1121,8 @@ fn collect_warm_batch(
                         .insert(server_id(server));
                 } else if !reported {
                     let reason = format!(
-                        "producer exited without an authoritative diagnostic result; retry {}",
-                        reply_tool_name("aft_inspect")
+                        "producer exited without an authoritative diagnostic result{}",
+                        aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", "")
                     );
                     collection
                         .producer_failures
@@ -1324,7 +1334,7 @@ pub fn scope_walk_gap() -> Value {
     serde_json::json!({
         "kind": "analysis_incomplete",
         "producer": "scoped file walk",
-        "reason": format!("scope_walk_truncated: the scoped file walk reached its entry limit or deadline; file counts are lower bounds and unvisited files remain unchecked; narrow scope or retry {}", reply_tool_name("aft_inspect")),
+        "reason": format!("scope_walk_truncated: the scoped file walk reached its entry limit or deadline; file counts are lower bounds and unvisited files remain unchecked; narrow scope{}", aft_base::host_tool_names::reply_tool_hint("aft_inspect", " or retry ", "")),
     })
 }
 

@@ -86,13 +86,15 @@ pub(crate) fn end_with_meaning_off(body: &mut Value, session: &str, off: Meaning
 }
 
 /// Drops the note that reranking was skipped when nothing is broken: the Local
-/// AI Engine has no reranking model, or it isn't installed. The first also
+/// AI Engine has no reranking model, or it isn't here. The first also
 /// happens while search by meaning works, because downloading its model
 /// doesn't bring a reranking model along. Any other reason stays.
 pub(super) fn rerank_note(note: Option<String>) -> Option<String> {
     use crate::search_state::rerank::synapse::MODEL_REQUIRED;
     note.filter(|note| {
-        !note.contains(MODEL_REQUIRED) && !note.contains(MeaningOff::EngineNotInstalled.reason())
+        !note.contains(MODEL_REQUIRED)
+            && !note.contains(MeaningOff::EngineNotInstalled.reason())
+            && !note.contains(MeaningOff::UnusableGraphics.reason())
     })
 }
 

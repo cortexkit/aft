@@ -654,9 +654,13 @@ pub fn handle_deferred_yieldable(
         },
     };
     let interrupted_id = id.clone();
+    let reply_availability = crate::tool_gate::ReplyToolAvailability::current();
+    let thread_availability = reply_availability.clone();
+    let shutdown_availability = reply_availability.clone();
     if let Err(error) = crate::bash_background::worker_thread::spawn(
         crate::bash_background::worker_thread::Worker::Watch,
         move || {
+            let _availability = thread_availability.as_ref().map(|tools| tools.enter());
             let _watch_exit = watch_exit;
             let _ask_route = ask_route.install();
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
@@ -846,6 +850,7 @@ pub fn handle_deferred_yieldable(
         "bash_watch".to_string(),
         rx,
         move |_, completion| {
+            let _availability = reply_availability.as_ref().map(|tools| tools.enter());
             if settled {
                 return None;
             }
@@ -859,7 +864,7 @@ pub fn handle_deferred_yieldable(
                     Some(Response::error(
                         &disconnect_id,
                         "watch_interrupted",
-                        "bash_watch: the watch ended without a result; the task keeps running. Call bash_watch again to keep waiting.",
+                        format!("bash_watch: the watch ended without a result; the task keeps running.{}", watch_again_hint()),
                     ))
                 }
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -867,7 +872,14 @@ pub fn handle_deferred_yieldable(
         },
     )
     .with_cancellation(cancellation)
-    .with_shutdown(Box::new(move |_| interrupted.reply(&interrupted_id))))
+    .with_shutdown(Box::new(move |_| {
+        let _availability = shutdown_availability.as_ref().map(|tools| tools.enter());
+        interrupted.reply(&interrupted_id)
+    })))
+}
+
+fn watch_again_hint() -> &'static str {
+    crate::tool_gate::reply_hint("bash_watch", " Call bash_watch again to keep waiting.")
 }
 
 /// What a watch last saw of its command, and when AFT will kill that command.
@@ -1506,7 +1518,11 @@ impl WatchJob {
                     if let Some(ms) = time_run(snapshot) {
                         text.push_str(&format!(" It has run for {}.", format_wait_limit(ms)));
                     }
-                    text.push_str(" Call bash_watch again to keep waiting; don't report a result until the command finishes.");
+                    text.push_str(if crate::tool_gate::reply_tool_available("bash_watch") {
+                        " Call bash_watch again to keep waiting; don't report a result until the command finishes."
+                    } else {
+                        " Don't report a result until the command finishes."
+                    });
                     if let Some(output) = output {
                         text.push('\n');
                         text.push_str(output);
@@ -1519,7 +1535,7 @@ impl WatchJob {
             }
             WaitReason::Timeout if snapshot.phase == Some("submitting") => {
                 text.push_str(&format!(
-                    "\n{waited_text}; timeout reached without match. The task is still submitting; the runner has not confirmed input capture. Call bash_watch again to keep waiting."
+                    "\n{waited_text}; timeout reached without match. The task is still submitting; the runner has not confirmed input capture.{}", watch_again_hint()
                 ));
             }
             // A terminal task can still time out here when the watch ran out of
@@ -1610,8 +1626,20 @@ impl WatchJob {
             "is still running"
         };
         let output = output.map(|text| format!("\n{text}")).unwrap_or_default();
+        use crate::tool_gate::reply_tool_available;
+        let mut next = String::new();
+        if reply_tool_available("bash_watch") {
+            next.push_str(&format!(" Call bash_watch({{ {task_arg}: \"{task_id}\" }}) again to keep waiting (without {timeout_arg} a watch waits up to the worker wait limit, then reports it is still running)"));
+        }
+        if reply_tool_available("bash_kill") {
+            let join = if next.is_empty() { " Use " } else { ", or " };
+            next.push_str(&format!("{join}bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now"));
+        }
+        if !next.is_empty() {
+            next.push('.');
+        }
         format!(
-            "The command {state} after {} of watching; this is not a failure.{ran} Call bash_watch({{ {task_arg}: \"{task_id}\" }}) again to keep waiting (without {timeout_arg} a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.{output}",
+            "The command {state} after {} of watching; this is not a failure.{ran}{next} Don't report a result until it finishes.{output}",
             format_wait_limit(waited_ms)
         )
     }

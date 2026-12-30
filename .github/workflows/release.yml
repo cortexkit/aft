@@ -32,7 +32,7 @@ env:
   # GitHub's servers have let one hang until the job's time limit.
   GIT_HTTP_LOW_SPEED_LIMIT: "1000"
   GIT_HTTP_LOW_SPEED_TIME: "60"
-  # The switch for ck-aft-darwin-arm64.zip. "false": the bare ck-aft program.
+  # The switch for both macOS installer ZIPs. "false": the bare ck-aft program.
   # "true": the app folder "Agent Foundational Toolkit.app" around it, so that macOS's permission
   # windows show a readable name and a reason. All other files stay the same.
   # Turn it on only when released CortexKit services can install apps, and raise
@@ -759,9 +759,11 @@ jobs:
           - arch: arm64
             target: aarch64-apple-darwin
             built: ${{ needs.build-macos.outputs.darwin_arm64_hold_granted }}
+            rust: ${{ needs.build-macos.outputs.rust_version }}
           - arch: x64
             target: x86_64-apple-darwin
             built: ${{ needs.build-macos.outputs.darwin_x64_hold_granted }}
+            rust: ${{ needs.build-macos.outputs.darwin_x64_rust_version }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: matrix.built == 'true'
@@ -776,18 +778,18 @@ jobs:
       # The app carries its notices inside, under its signature, so they are
       # generated here. The certificate isn't on the machine yet.
       - name: Install the shipped Rust version for the app's notices
-        if: matrix.built == 'true' && matrix.arch == 'arm64' && env.AFT_MACOS_APP == 'true'
+        if: matrix.built == 'true' && env.AFT_MACOS_APP == 'true'
         env:
-          RUST_VERSION: ${{ needs.build-macos.outputs.rust_version }}
+          RUST_VERSION: ${{ matrix.rust }}
         run: rustup toolchain install "$RUST_VERSION" --profile minimal
       - name: Generate the app's notices
-        if: matrix.built == 'true' && matrix.arch == 'arm64' && env.AFT_MACOS_APP == 'true'
+        if: matrix.built == 'true' && env.AFT_MACOS_APP == 'true'
         uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
         env:
-          RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.rust_version }}
+          RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
         with:
           manifest-paths: crates/aft/Cargo.toml
-          target: aarch64-apple-darwin
+          target: ${{ matrix.target }}
           features: wasm-grammars
           program-name: ck-aft
           output: app-notices/THIRD-PARTY-NOTICES.md
@@ -812,12 +814,12 @@ jobs:
         run: bash scripts/release-sign-macos.sh "${{ matrix.target }}" "$RUNNER_TEMP/shipped/release.tar" "$RUNNER_TEMP/signed/release.tar"
       - name: Take the signed program for the app
         id: program
-        if: matrix.built == 'true' && matrix.arch == 'arm64' && env.AFT_MACOS_APP == 'true'
-        run: bash scripts/release-macos-app.sh program "$RUNNER_TEMP/signed/release.tar" "$RUNNER_TEMP/app-program"
+        if: matrix.built == 'true' && env.AFT_MACOS_APP == 'true'
+        run: bash scripts/release-macos-app.sh program "${{ matrix.target }}" "$RUNNER_TEMP/signed/release.tar" "$RUNNER_TEMP/app-program"
       # The shared step itself doesn't stop waiting for Apple.
       - name: Make, sign and notarize the app
         id: app
-        if: matrix.built == 'true' && matrix.arch == 'arm64' && env.AFT_MACOS_APP == 'true'
+        if: matrix.built == 'true' && env.AFT_MACOS_APP == 'true'
         timeout-minutes: 35
         uses: ./.github/actions/macos-app
         with:
@@ -841,7 +843,7 @@ jobs:
           compression-level: 1
           if-no-files-found: error
       - name: Check the app's finished ZIP
-        if: matrix.built == 'true' && matrix.arch == 'arm64' && env.AFT_MACOS_APP == 'true'
+        if: matrix.built == 'true' && env.AFT_MACOS_APP == 'true'
         uses: ./.github/actions/macos-app
         with:
           mode: check
@@ -850,10 +852,10 @@ jobs:
           archive: ${{ steps.app.outputs.archive }}
           team-id: 5R5846NBPW
       - name: Upload the signed app
-        if: matrix.built == 'true' && matrix.arch == 'arm64' && env.AFT_MACOS_APP == 'true'
+        if: matrix.built == 'true' && env.AFT_MACOS_APP == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: signed-app-darwin-arm64-${{ github.sha }}
+          name: signed-app-darwin-${{ matrix.arch }}-${{ github.sha }}
           retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
           path: |
             ${{ steps.app.outputs.archive }}
@@ -861,45 +863,64 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  # Make and check the app without a certificate, whatever the switch says. It
-  # shows that the next release could carry the app; no other job uses it.
+  # Make and check both apps without a certificate, whatever the switch says.
+  # No other job uses the ad-hoc ZIPs.
   rehearse-macos-app:
-    name: Rehearse the macOS app
+    name: Rehearse the macOS ${{ matrix.arch }} app
     needs: build-macos
     if: >-
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
-      needs.build-macos.outputs.darwin_arm64_hold_granted == 'true'
+      (needs.build-macos.outputs.darwin_arm64_hold_granted == 'true' ||
+       needs.build-macos.outputs.darwin_x64_hold_granted == 'true')
     runs-on: macos-26
     # No rehearsal timing yet. Generating the notices takes a few minutes.
     timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            built: ${{ needs.build-macos.outputs.darwin_arm64_hold_granted }}
+            rust: ${{ needs.build-macos.outputs.rust_version }}
+          - arch: x64
+            target: x86_64-apple-darwin
+            built: ${{ needs.build-macos.outputs.darwin_x64_hold_granted }}
+            rust: ${{ needs.build-macos.outputs.darwin_x64_rust_version }}
     steps:
       - uses: actions/checkout@v5
+        if: matrix.built == 'true'
       - name: Download the build's bundle
+        if: matrix.built == 'true'
         uses: actions/download-artifact@v4
         with:
-          name: shipped-darwin-arm64-${{ github.sha }}
+          name: shipped-darwin-${{ matrix.arch }}-${{ github.sha }}
           path: ${{ runner.temp }}/shipped
       - name: Install the shipped Rust version for the app's notices
+        if: matrix.built == 'true'
         env:
-          RUST_VERSION: ${{ needs.build-macos.outputs.rust_version }}
+          RUST_VERSION: ${{ matrix.rust }}
         run: rustup toolchain install "$RUST_VERSION" --profile minimal
       - name: Generate the app's notices
+        if: matrix.built == 'true'
         uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
         env:
-          RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.rust_version }}
+          RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
         with:
           manifest-paths: crates/aft/Cargo.toml
-          target: aarch64-apple-darwin
+          target: ${{ matrix.target }}
           features: wasm-grammars
           program-name: ck-aft
           output: app-notices/THIRD-PARTY-NOTICES.md
       - name: Take the built program for the app
         id: program
-        run: bash scripts/release-macos-app.sh program "$RUNNER_TEMP/shipped/release.tar" "$RUNNER_TEMP/app-program"
+        if: matrix.built == 'true'
+        run: bash scripts/release-macos-app.sh program "${{ matrix.target }}" "$RUNNER_TEMP/shipped/release.tar" "$RUNNER_TEMP/app-program"
       - name: Make the app
         id: app
+        if: matrix.built == 'true'
         uses: ./.github/actions/macos-app
         with:
           mode: build
@@ -908,6 +929,7 @@ jobs:
           program: ${{ steps.program.outputs.program }}
           identity: ad-hoc
       - name: Check the app's finished ZIP
+        if: matrix.built == 'true'
         uses: ./.github/actions/macos-app
         with:
           mode: check
@@ -916,9 +938,10 @@ jobs:
           archive: ${{ steps.app.outputs.archive }}
           team-id: ad-hoc
       - name: Check the app's signature, debug symbols and grammar loading
+        if: matrix.built == 'true'
         env:
           ARCHIVE: ${{ steps.app.outputs.archive }}
-        run: bash scripts/release-macos-app.sh check "$ARCHIVE" "$RUNNER_TEMP/shipped/release.tar" ad-hoc
+        run: bash scripts/release-macos-app.sh check "${{ matrix.target }}" "$ARCHIVE" "$RUNNER_TEMP/shipped/release.tar" ad-hoc
 
   # E2E consumers never compile or mutate release binaries. They verify the
   # producer's checksum before and after testing and upload the original bundle
@@ -1023,7 +1046,7 @@ jobs:
         run: |
           source scripts/lib/ck-aft-signature.sh
           (cd "$RUNNER_TEMP/signed-app" && shasum -a 256 -c ck-aft-darwin-arm64.zip.sha256)
-          bash scripts/release-macos-app.sh check "$RUNNER_TEMP/signed-app/ck-aft-darwin-arm64.zip" \
+          bash scripts/release-macos-app.sh check aarch64-apple-darwin "$RUNNER_TEMP/signed-app/ck-aft-darwin-arm64.zip" \
             "$RUNNER_TEMP/signed-darwin-arm64/release.tar" release
           # The runtime and the models that the smoke above has downloaded.
           smoke="$RUNNER_TEMP/npm-hardened-smoke"
@@ -1049,6 +1072,47 @@ jobs:
           retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
           path: ${{ runner.temp }}/aft-e2e-data/cortexkit/aft/logs/aft-plugin.log
           if-no-files-found: warn
+
+  e2e-darwin-x64:
+    name: Shipped app smoke (macOS x64)
+    needs: [build-macos, sign-macos]
+    if: needs.build-macos.outputs.darwin_x64_hold_granted == 'true'
+    # Signing can start the app through Rosetta, but the shipped ZIP must also
+    # start on Intel hardware. The offline grammar smoke doesn't need ONNX.
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        if: env.AFT_MACOS_APP == 'true'
+      - name: Download the signed macOS x64 artifact
+        if: env.AFT_MACOS_APP == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-darwin-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/signed-darwin-x64
+      - name: Download the signed app
+        if: env.AFT_MACOS_APP == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-app-darwin-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/signed-app
+      - name: Check the app's signature, debug symbols and library loading
+        if: env.AFT_MACOS_APP == 'true'
+        run: |
+          (cd "$RUNNER_TEMP/signed-app" && shasum -a 256 -c ck-aft-darwin-x64.zip.sha256)
+          bash scripts/release-macos-app.sh check x86_64-apple-darwin "$RUNNER_TEMP/signed-app/ck-aft-darwin-x64.zip" \
+            "$RUNNER_TEMP/signed-darwin-x64/release.tar" release
+      - name: Upload the tested app
+        if: env.AFT_MACOS_APP == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-app-darwin-x64-${{ github.sha }}
+          retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
+          path: ${{ runner.temp }}/signed-app
+          compression-level: 0
+          if-no-files-found: error
 
   e2e-win32-x64:
     # Windows release builds run on GitHub-hosted runners.
@@ -1285,6 +1349,7 @@ jobs:
       - build-win32-x64
       - sign-macos
       - e2e-darwin-arm64
+      - e2e-darwin-x64
       - e2e-win32-x64
       - e2e-linux-x64
       - installer-assets
@@ -1759,6 +1824,7 @@ jobs:
       - build-win32-x64
       - sign-macos
       - e2e-darwin-arm64
+      - e2e-darwin-x64
       - e2e-win32-x64
       - e2e-linux-x64
     steps:
@@ -1799,7 +1865,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: tested-app-darwin-arm64-${{ github.sha }}
-          path: ${{ runner.temp }}/tested-app
+          path: ${{ runner.temp }}/tested-app-darwin-arm64
+      - name: Download the tested macOS x64 app
+        if: env.AFT_MACOS_APP == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: tested-app-darwin-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/tested-app-darwin-x64
 
       - name: Verify tested macOS binary for the installer
         run: python3 scripts/native-release-artifact.py unpack-published --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary release-assets/aft-darwin-arm64
@@ -1922,21 +1994,19 @@ jobs:
       # archive root. The Windows ZIPs carry the sandbox launcher
       # (aft-mxc-launch.exe) next to ck-aft.exe for people who unpack them by
       # hand. The installer takes only ck-aft.exe, which carries it in itself.
-      # Every ZIP also carries
-      # THIRD-PARTY-NOTICES.md at its root. Each <name>.zip.sha256 holds
-      # the shasum -a 256 line for the whole ZIP. The gate keys on these exact
-      # names. With AFT_MACOS_APP, ck-aft-darwin-arm64.zip holds only the app
-      # folder, which carries its notices inside. Additive: the release job still publishes the bare aft-* binary
-      # assets for existing consumers (npm resolver, binary downloader, fleet
-      # staging).
+      # Bare-program ZIPs carry THIRD-PARTY-NOTICES.md at the root; with
+      # AFT_MACOS_APP, both macOS ZIPs hold only the app folder, with notices
+      # inside it. Each <name>.zip.sha256 holds the shasum -a 256 line for the
+      # whole ZIP. The release still publishes the bare aft-* binary assets
+      # for existing consumers (npm resolver, binary downloader, fleet staging).
       - name: Package alpha distribution zips
         run: |
           mkdir installer-assets
           cd installer-assets
           for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
-            if [ "$target" = darwin-arm64 ] && [ "$AFT_MACOS_APP" = true ]; then
+            if [[ "$target" == darwin-* && "$AFT_MACOS_APP" == true ]]; then
               # A Mac packed and checked this ZIP. Its bytes must stay as they are.
-              cp "$RUNNER_TEMP/tested-app/ck-aft-$target.zip" "$RUNNER_TEMP/tested-app/ck-aft-$target.zip.sha256" .
+              cp "$RUNNER_TEMP/tested-app-$target/ck-aft-$target.zip"{,.sha256} .
               continue
             fi
             mkdir -p "zip-stage-$target"
@@ -2183,10 +2253,9 @@ jobs:
           sha256sum aft-* > checksums.sha256
           cat checksums.sha256
 
-      # The ZIPs, AFT's documentation page, cause list, their checksums,
-      # release-manifest.json and the notices for the bare binaries. No other
-      # step may make them: what people installed from the tested run is what gets
-      # published.
+      # Publish the tested installer ZIPs (including both macOS apps),
+      # module-aft.md, causes-aft.json, their checksums, release-manifest.json,
+      # and the bare binaries' notices. Don't regenerate these files here.
       - name: Download installer assets
         uses: actions/download-artifact@v4
         with:

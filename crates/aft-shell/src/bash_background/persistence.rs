@@ -662,12 +662,16 @@ pub struct PersistedTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_temp_delete_at: Option<u64>,
     pub status_reason: Option<String>,
-    /// A local-secret card was still open when the command's timeout fired.
+    /// The timeout was committed before closing a helper with an open card.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) timeout_waiting_on_local_approval: bool,
     /// Captured stderr showed an SSH disconnect after a local sign-in question.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) ssh_disconnect_after_question: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) secret_helpers: Option<super::secret_restart::Helpers>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) secret_helpers_lost_at: Option<u64>,
     /// What a local stop could verify about the command's processes, distinct
     /// from the command's exit status. Saved records already use this name, from
     /// when only time limits checked.
@@ -676,6 +680,8 @@ pub struct PersistedTask {
     /// Capture did not finish cleanly; independent of the command's exit status.
     #[serde(default, skip_serializing_if = "is_false")]
     pub output_incomplete: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) detached_output: bool,
     /// Who started the task and the key they gave the call. Absent on records
     /// written before AFT recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -879,6 +885,8 @@ impl PersistedTask {
             timeout_cleanup: None,
             timeout_waiting_on_local_approval: false,
             ssh_disconnect_after_question: false,
+            secret_helpers: None,
+            secret_helpers_lost_at: None,
             group_member_identities: Vec::new(),
             group_member_identities_truncated: false,
             completion_delivered: !notify_on_completion,
@@ -913,6 +921,7 @@ impl PersistedTask {
             sandbox_temp_delete_at: None,
             status_reason: None,
             output_incomplete: false,
+            detached_output: false,
             call_key,
             schema_pin: super::current_schema_pin(),
             display: crate::bash_background::frames::current_task(),
@@ -980,6 +989,10 @@ impl PersistedTask {
         self.pgid = Some(pgid);
         self.record_child_identity(child_pid);
         crate::gh_shim_ticket::seal_spawn(self);
+    }
+
+    pub(crate) fn has_committed_approval_timeout(&self) -> bool {
+        self.status == BgTaskStatus::Killing && self.timeout_waiting_on_local_approval
     }
 
     pub fn mark_terminal(
@@ -1117,6 +1130,8 @@ impl From<BashTaskRow> for PersistedTask {
             timeout_cleanup: None,
             timeout_waiting_on_local_approval: false,
             ssh_disconnect_after_question: false,
+            secret_helpers: None,
+            secret_helpers_lost_at: None,
             group_member_identities: Vec::new(),
             group_member_identities_truncated: false,
             completion_delivered: row.completion_delivered,
@@ -1151,6 +1166,7 @@ impl From<BashTaskRow> for PersistedTask {
             sandbox_temp_delete_at: None,
             status_reason: None,
             output_incomplete: false,
+            detached_output: false,
             call_key: None,
             schema_pin: None,
             display: None,

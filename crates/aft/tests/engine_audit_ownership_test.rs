@@ -100,6 +100,7 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/query_embedding_tests.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/recall_audit.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/regex_route.rs"),
+                FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/reply_hints.rs"),
                 FenceRule::Exact("crates/aft-index/src/search_state/request_files.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/snippet_bounds.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/split_query.rs"),
@@ -140,6 +141,7 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-tools/src/commands/semantic_search/query_embedding_tests.rs",
                 "crates/aft-tools/src/commands/semantic_search/recall_audit.rs",
                 "crates/aft-tools/src/commands/semantic_search/regex_route.rs",
+                "crates/aft-tools/src/commands/semantic_search/reply_hints.rs",
                 "crates/aft-index/src/search_state/request_files.rs",
                 "crates/aft-tools/src/commands/semantic_search/snippet_bounds.rs",
                 "crates/aft-tools/src/commands/semantic_search/split_query.rs",
@@ -618,7 +620,7 @@ fn semantic_stage_modules_have_one_owner_and_the_first_slice_owns_the_seam() {
         .collect::<BTreeSet<_>>();
     assert_eq!(
         modules.len(),
-        62,
+        63,
         "every semantic lane/stage module is inventoried"
     );
     for module in modules {

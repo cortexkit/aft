@@ -1,4 +1,5 @@
 use super::*;
+use crate::bash_background::secret_restart::Helpers;
 
 /// Clean up partially launched tasks until a durable task owns the resources.
 pub(super) struct SecretLaunchGuard<'a> {
@@ -23,6 +24,19 @@ impl<'a> SecretLaunchGuard<'a> {
     }
     pub(super) fn commit(&mut self) {
         self.committed = true;
+    }
+
+    pub(super) fn helpers(&self) -> Option<Helpers> {
+        let runtime = self
+            .runtime
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Some(if runtime.is_local() {
+            Helpers::SignIns
+        } else {
+            Helpers::SavedKeys
+        })
     }
 }
 

@@ -18,7 +18,7 @@ use super::command_ask::{push_bash_ask, stable_always};
 use super::git_subcommand::GitCommand;
 use super::{Directories, PermissionAsk, PermissionKind};
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 pub mod guarded_search;
 
 type OmittedTargets = Vec<AccessGrant>;

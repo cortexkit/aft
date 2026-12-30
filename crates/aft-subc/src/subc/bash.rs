@@ -30,6 +30,7 @@ mod handoff;
 mod held_wait;
 mod wait_limit;
 pub(super) use self::finished_reply::deliver_bash_completion;
+use self::finished_reply::{bash_result_from_response, observe_completed_bash_result};
 pub(super) use self::handoff::build_drain_detach_reply;
 use self::held_wait::{
     finish_bash_poll_done, foreground_bash_poll_interval, observe_deferred_bash_wait,
@@ -1100,6 +1101,7 @@ fn retained_release_body(
 }
 
 fn detach_held_bash_sync(target: drain::BashDetachTarget, cancelled: bool) -> bool {
+    let _availability = target.format_context.enter_reply_availability();
     let mut stopped = false;
     if cancelled && target.server_completion {
         stopped = target
@@ -1501,6 +1503,7 @@ pub(super) fn finalized_bash_result(
     allow_bg_completions: bool,
     repeat: Option<crate::run_tool_call::RepeatObservation>,
 ) -> ToolCallResult {
+    let _availability = format_context.enter_reply_availability();
     response.notices.route = format_context.runner_notice.clone().map(|route| route as _);
     if let Some(wait) = response.data["task_id"]
         .as_str()
@@ -1508,6 +1511,7 @@ pub(super) fn finalized_bash_result(
     {
         crate::commands::bash_orchestrate::append_program_door_wait(&mut response, &wait.line);
     }
+    response.notices.reply_availability = format_context.reply_availability.clone();
     crate::subc::runner_notices::notice_templates::deliver(&mut response, None);
     if let Some(hint) = &format_context.bash_code_search_hint {
         let root = ctx.config().project_root.clone().unwrap_or_default();
@@ -1531,42 +1535,6 @@ pub(super) fn finalized_bash_result(
     );
     ctx.bash_background().capture_display_reply(&response.data);
     ToolCallResult { text, response }
-}
-
-fn bash_result_from_response(
-    mut response: Response,
-    format_context: &crate::subc_format::FormatContext,
-) -> ToolCallResult {
-    response.notices.route = format_context.runner_notice.clone().map(|route| route as _);
-    crate::subc::runner_notices::notice_templates::deliver(&mut response, None);
-    let mut text =
-        crate::subc_format::format_response_with_context("bash", &response, format_context);
-    sync_input_advice(&mut text, &response);
-    ToolCallResult { text, response }
-}
-
-fn observe_completed_bash_result(
-    mut result: ToolCallResult,
-    ctx: &AppContext,
-    format_context: &crate::subc_format::FormatContext,
-    repeat: Option<crate::run_tool_call::RepeatObservation>,
-) -> ToolCallResult {
-    // Only the reply selected for delivery records the call in the repeat breaker.
-    // Hash its bare command output, then restore the status bar and warning text
-    // that the executor already appended, so changing counts do not change the hash.
-    let mut text =
-        crate::subc_format::format_response_with_context("bash", &result.response, format_context);
-    let suffix = result
-        .text
-        .strip_prefix(&text)
-        .unwrap_or_default()
-        .to_owned();
-    if let Some(repeat) = repeat {
-        repeat.observe(ctx, &mut result.response, &mut text);
-    }
-    text.push_str(&suffix);
-    result.text = text;
-    result
 }
 
 fn bash_background_launch_response(
@@ -2279,10 +2247,16 @@ fn submit_admitted_bash(
             .as_ref()
             .is_some_and(|identity| identity.reply_policy().model_only);
     // Reuse the admitted context so formatting a hint cannot wait on the scheduler lock.
-    let disabled = secret_identity
-        .as_ref()
-        .map(|identity| identity.disabled_tools.as_slice())
-        .unwrap_or_default();
+    let offers = |tool| {
+        format_context.reply_availability.as_ref().map_or_else(
+            || {
+                secret_identity.as_ref().is_none_or(|identity| {
+                    crate::tool_gate::catalog_keeps(tool, &identity.disabled_tools)
+                })
+            },
+            |availability| availability.offers(tool),
+        )
+    };
     let search_registered = server_completion || spawn_ctx.config().aft_search_registered;
     format_context.bash_code_search_hint = arguments
         .get("command")
@@ -2298,17 +2272,15 @@ fn submit_admitted_bash(
                     .get("workdir")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                (search_registered && crate::tool_gate::catalog_keeps("search", disabled)).then(
-                    || {
-                        if worker_preset || server_completion {
-                            "search"
-                        } else {
-                            "aft_search"
-                        }
-                        .into()
-                    },
-                ),
-                crate::tool_gate::catalog_keeps("grep", disabled).then(|| "grep".into()),
+                (search_registered && offers("search")).then(|| {
+                    if worker_preset || server_completion {
+                        "search"
+                    } else {
+                        "aft_search"
+                    }
+                    .into()
+                }),
+                offers("grep").then(|| "grep".into()),
                 format_context
                     .host_tool_names
                     .as_ref()
@@ -2644,6 +2616,7 @@ fn submit_admitted_bash(
             &door_cancel,
             &door_metrics,
         );
+        let _availability = format_context_for_spawn.enter_reply_availability();
         submit_executor.submit_tool_call_with_cancellation_async(
             root_for_spawn,
             Lane::Mutating,
@@ -3110,7 +3083,9 @@ fn submit_admitted_bash(
     let poll_touch_tx = poll_touch_tx.clone();
     let task_metrics = Arc::clone(metrics);
     let root_for_task = root.clone();
-    tokio::spawn(async move {
+    use crate::tool_gate::ReplyToolAvailability;
+    let availability = format_context.reply_availability.clone();
+    let finish = async move {
         let _response_task = ResponseTaskGuard::new(&task_metrics);
         // A task exists before the runner copies inputs. Publish its detach
         // target now so cancellation and module replacement can return its ID.
@@ -3653,7 +3628,10 @@ fn submit_admitted_bash(
                 // a background task id: a later panic must still stop the module.
                 // Dropping a JoinHandle leaves that observer running, unlike
                 // dropping the future itself. Reserve the reply only once ready.
-                let mut wait_task = tokio::spawn(wait_future);
+                let mut wait_task = tokio::spawn(ReplyToolAvailability::scope(
+                    ReplyToolAvailability::current(),
+                    wait_future,
+                ));
                 let reply_deadline = if server_completion {
                     reply_budget.deadline
                 } else {
@@ -3732,7 +3710,8 @@ fn submit_admitted_bash(
                 .await;
             }
         }
-    });
+    };
+    tokio::spawn(ReplyToolAvailability::scope(availability, finish));
 }
 
 fn log_runon_refusal(route: RouteChannel, session: &str, response: &Response) {
@@ -3956,7 +3935,8 @@ fn startup_deadline_response(
             request_id,
             "outcome_unknown_startup_deadline",
             format!(
-                "bash startup exceeded its reply budget after the command started as task {task_id}; a server-owned call cannot be handed off, so a local task is stopped and may have run partly. Inspect it with bash_status {task_id}; never rerun the command automatically"
+                "bash startup exceeded its reply budget after the command started as task {task_id}; a server-owned call cannot be handed off, so a local task is stopped and may have run partly. {hint}",
+                hint = if crate::tool_gate::reply_tool_available("bash_status") { format!("Inspect it with bash_status {task_id}; never rerun the command automatically") } else { "Never rerun the command automatically".into() },
             ),
             json!({ "task_id": task_id }),
         ),

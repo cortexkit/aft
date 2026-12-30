@@ -1,0 +1,10 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [],
+  "note": "Index clean-up by unread bytes, a shorter life of fetched web pages, repairs around saved keys, sign-ins and Git hooks, larger page bundles, and hints that only name tools the caller has. The search files change storage upkeep and the wording around results; candidates, scoring and order stay. Ranked rows must stay byte-identical to the committed reference."
+}

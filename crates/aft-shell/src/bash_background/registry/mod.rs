@@ -741,6 +741,8 @@ pub struct BgTaskSnapshot {
     #[serde(skip)]
     pub saved_key_write_refused: bool,
     #[serde(skip)]
+    pub secret_restart_notice_at: Option<u64>,
+    #[serde(skip)]
     pub macos_exec_refusal: Option<super::sandbox_refusal::MacosExecRefusal>,
     #[serde(skip)]
     pub windows_msys_refusal: Option<super::sandbox_refusal::WindowsMsysRefusal>,
@@ -2491,6 +2493,8 @@ impl BgTaskRegistry {
         self.save_all_live_secret_lines();
         self.inner.detached.store(true, Ordering::SeqCst);
         self.inner.shutdown.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        self.inner.local_secret_masks.forget_detached_readers();
         {
             let proxies = std::mem::take(
                 &mut *self

@@ -96,6 +96,7 @@ pub fn settings_declaration() -> Value {
         .expect("program rules");
     programs.remove("propertyNames");
     programs.remove("patternProperties");
+    programs.remove("maxProperties");
     schema["properties"]["dev"] = json!({
         "type": "object",
         "description": "Development settings for AFT benchmarks.",

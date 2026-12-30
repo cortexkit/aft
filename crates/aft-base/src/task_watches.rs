@@ -23,7 +23,13 @@ pub const MORE_MATCHES_TEXT: &str =
 
 /// [`MORE_MATCHES_TEXT`] for `more` further matches, or `None` for none.
 pub fn more_matches_line(more: u64) -> Option<String> {
-    (more > 0).then(|| MORE_MATCHES_TEXT.replace("{n}", &more.to_string()))
+    (more > 0).then(|| {
+        if crate::tool_gate::reply_tool_available("bash_status") {
+            MORE_MATCHES_TEXT.replace("{n}", &more.to_string())
+        } else {
+            format!("{more} more matches followed in the same output.")
+        }
+    })
 }
 
 #[derive(Debug, Clone)]

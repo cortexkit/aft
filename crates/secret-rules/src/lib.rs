@@ -3,7 +3,8 @@
 //! An agent writes `{{ck-secret:<label>}}` instead of a key. The vault maps a
 //! label to a rule (host, port, path prefix, location); this crate decides
 //! whether a request may carry the key, where it goes, what a key may be, how
-//! to remove it from responses, and what an audit record may say.
+//! to remove it from responses, what an audit record may say, and which
+//! programs a person may choose to receive a saved password on stdin.
 //!
 //! The crate is pure: it performs no I/O and holds key material only for the
 //! duration of a call. The committed vectors under `vectors/` are the
@@ -13,6 +14,7 @@ pub mod audit;
 pub mod location;
 pub mod material;
 pub mod placeholder;
+pub mod program_place;
 pub mod redirect;
 pub mod scope;
 pub mod scrub;

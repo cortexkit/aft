@@ -212,7 +212,7 @@ tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-
 cortexkit-role-tool-provider = "=0.15.46"
 cortexkit-role-llm-runner = "=0.10.102"
 cortexkit-role-tool-display = "=0.1.19"
-cortexkit-doctor = "=0.7.8"
+cortexkit-doctor = "=0.7.9"
 cortexkit-causes = "=0.1.3"
 cortexkit-store = "=0.5.15"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
@@ -269,7 +269,7 @@ cortexkit-role-tool-provider-conformance = "=0.15.51"
 cortexkit-role-tool-provider = { version = "=0.15.46", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.5.5", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.1"
-cortexkit-doctor-conformance = "=0.7.8"
+cortexkit-doctor-conformance = "=0.7.9"
 cortexkit-log = "=0.3.11"
 cortexkit-log-manifest = "=0.3.5"
 async-trait = "0.1"

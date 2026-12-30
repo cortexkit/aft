@@ -267,6 +267,7 @@ impl BgTaskRegistry {
             compressed,
         );
         metadata.harness = metadata.harness.or_else(|| self.fallback_db_harness());
+        metadata.secret_helpers = secret_launch.helpers();
         metadata.default_hard_kill = hard_kill.renewable();
         let completion_secrets = crate::sandbox_spawn::completion_secrets(&spawn_plan, &env);
         metadata.completion_has_env_secrets = Some(!completion_secrets.values.is_empty());

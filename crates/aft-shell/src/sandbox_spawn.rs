@@ -3869,9 +3869,9 @@ fn configured_git_path_values(
     )
     .map_err(|error| format!("failed to query worktree config extension: {error}"))?;
     let worktree_config = worktree_config.status.success() && worktree_config.stdout == b"true\n";
-    // AFT injects core.hooksPath through command-scope GIT_CONFIG_* settings.
-    // Its hooks then query repository scopes to run the configured policy.
-    // Resolve those same scopes so the injected path cannot hide that policy.
+    // Protect the repository's own hook paths, including worktree settings.
+    // In the legacy Git lane, a command-scope core.hooksPath only selects AFT's
+    // dispatcher; it does not replace the repository paths we need to protect.
     let mut values = vec![None; keys.len()];
     for scope in ["--worktree", "--local", "--global", "--system"] {
         if scope == "--worktree" && !worktree_config {
@@ -4746,7 +4746,7 @@ pub(crate) fn with_spawn_plan_for_test<R>(plan: SpawnPlan, run: impl FnOnce() ->
 }
 
 #[cfg(unix)]
-mod marker_fds;
+pub(crate) mod marker_fds;
 #[cfg(unix)]
 pub(crate) use marker_fds::*;
 

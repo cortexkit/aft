@@ -95,6 +95,18 @@ pub fn repeat_instruction(
     bash_watch_available: bool,
     escalated: bool,
 ) -> &'static str {
+    use aft_base::tool_gate::reply_tool_available;
+    let bash_watch_available = bash_watch_available && reply_tool_available("bash_watch");
+    if worker_session && !bash_watch_available {
+        match (reply_tool_available("bash_status"), reply_tool_available("bash_kill"), escalated) {
+            (true, true, _) => {}
+            (true, false, true) => return "Stop now: make no further call with these arguments. If you are waiting on a task or CI run, use bash_status on the task ID you already hold to inspect it, instead of repeating this call.",
+            (true, false, false) => return "If you are waiting on a task or CI run, use bash_status on the task ID you already hold to inspect it, instead of repeating this call.",
+            (false, true, true) => return "Stop now: make no further call with these arguments. If you are waiting on a task or CI run, use bash_kill to stop it, instead of repeating this call.",
+            (false, true, false) => return "If you are waiting on a task or CI run, use bash_kill to stop it, instead of repeating this call.",
+            (false, false, _) => return "Stop now: make no further call with these arguments.",
+        }
+    }
     match (worker_session, bash_watch_available, escalated) {
         (false, _, true) => "The turn must end now with no further tool call. If you are waiting on a task or CI run, use a background task with a watch (or the background handle you already hold) and end the turn. If you are already watching, let the watch return before calling again.",
         (false, _, false) => "If you are waiting on a task or CI run, use a background task with a watch (or the background handle you already hold) and end the turn. If you are already watching, let the watch return before calling again.",

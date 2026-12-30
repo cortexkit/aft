@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 pub struct Sessions {
     sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
     pipes: Mutex<HashMap<String, Arc<PipeReaders>>>,
+    #[cfg(unix)]
+    detached_drain: Mutex<HashMap<String, Instant>>,
+    #[cfg(unix)]
+    reply_masked_sessions: std::sync::atomic::AtomicUsize,
     withheld: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -52,6 +56,10 @@ struct Session {
     masks: Scrubber,
     scope: Option<subc_protocol::scope::ScopeStamp>,
     sinks: Vec<Weak<Mutex<SinkState>>>,
+    #[cfg(unix)]
+    detached: detached::SessionReaders,
+    #[cfg(unix)]
+    reply_masks: Option<crate::log_redact::LocalOutputMasks>,
 }
 
 struct SinkState {
@@ -81,6 +89,10 @@ impl Sessions {
                     masks: Scrubber::new(vec![]).expect("empty masks"),
                     scope: None,
                     sinks: vec![],
+                    #[cfg(unix)]
+                    detached: detached::SessionReaders::default(),
+                    #[cfg(unix)]
+                    reply_masks: None,
                 }))
             })
             .clone()
@@ -134,10 +146,7 @@ impl Sessions {
         if !matches!(
             scope.kind,
             subc_protocol::scope::ScopeKind::Head | subc_protocol::scope::ScopeKind::Worker
-        ) || request_id.len() != 32
-            || !request_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        ) || !valid_mask_id(request_id)
         {
             return Err(refused());
         }
@@ -172,6 +181,11 @@ impl Sessions {
             }
             updates.push(updated);
         }
+        #[cfg(unix)]
+        owner
+            .detached
+            .register(request_id, value)
+            .map_err(|_| refused())?;
         for (sink, updated) in guards.iter_mut().zip(updates) {
             if updated.is_suppressed() {
                 if let Some(id) = &sink.task_id {
@@ -182,7 +196,43 @@ impl Sessions {
         }
         owner.masks = masks;
         owner.scope = Some(scope.clone());
+        #[cfg(unix)]
+        {
+            // Replies mask exact values, including their literal encodings.
+            // The streaming matcher on disk additionally
+            // recognizes spellings such as base64 with interleaved whitespace.
+            let first = owner.reply_masks.is_none();
+            owner
+                .reply_masks
+                .get_or_insert_with(Default::default)
+                .install(matcher.patterns());
+            if first {
+                self.reply_masked_sessions.fetch_add(1, Ordering::Release);
+            }
+        }
         Ok(label)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn reply_masks(&self, session_id: &str) -> crate::log_redact::LocalOutputMasks {
+        if self.reply_masked_sessions.load(Ordering::Acquire) == 0 {
+            return Default::default();
+        }
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        session
+            .and_then(|session| {
+                session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reply_masks
+                    .clone()
+            })
+            .unwrap_or_default()
     }
 
     /// Session teardown wipes all masks, including copies in live readers.
@@ -195,6 +245,12 @@ impl Sessions {
             owner.ended = true;
             owner.scope = None;
             owner.masks = Scrubber::new(vec![]).unwrap();
+            #[cfg(unix)]
+            owner.detached.clear();
+            #[cfg(unix)]
+            if owner.reply_masks.take().is_some() {
+                self.reply_masked_sessions.fetch_sub(1, Ordering::Release);
+            }
             for state in owner.sinks.iter().filter_map(Weak::upgrade) {
                 let mut state = state.lock().unwrap();
                 state.retired_tail = state.scrubber.finish();
@@ -216,6 +272,13 @@ impl Sessions {
             .collect::<Vec<_>>();
         for id in ids {
             self.end(&id);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn forget_detached_readers(&self) {
+        for session in self.sessions.lock().unwrap().values() {
+            session.lock().unwrap().detached.clear();
         }
     }
 
@@ -292,6 +355,7 @@ impl Sessions {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_pipe_drain(&self, task_id: &str, grace: Duration) -> PipeDrain {
         loop {
             match self.poll_pipe_drain(task_id, grace) {
@@ -302,9 +366,20 @@ impl Sessions {
     }
 
     pub(crate) fn retire_pipe_capture(&self, task_id: &str) {
+        #[cfg(unix)]
+        self.detached_drain.lock().unwrap().remove(task_id);
         if let Some(readers) = self.pipes.lock().unwrap().remove(task_id) {
             readers.stop.store(true, Ordering::Release);
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn detached_drain_elapsed(&self, task_id: &str) -> Duration {
+        let mut deadlines = self.detached_drain.lock().unwrap();
+        deadlines
+            .entry(task_id.to_owned())
+            .or_insert_with(Instant::now)
+            .elapsed()
     }
 
     /// Return write ends for the child's spawn. Only AFT's readers ever write
@@ -316,8 +391,13 @@ impl Sessions {
         stdout: std::fs::File,
         stderr: std::fs::File,
     ) -> io::Result<(std::fs::File, std::fs::File)> {
-        let (read_out, write_out) = output_pipe()?;
-        let (read_err, write_err) = output_pipe()?;
+        #[cfg(unix)]
+        let [(read_out, write_out), (read_err, write_err)] =
+            crate::process_spawn::with_spawn_lock(|_| {
+                Ok::<_, io::Error>([output_pipe()?, output_pipe()?])
+            })?;
+        #[cfg(not(unix))]
+        let [(read_out, write_out), (read_err, write_err)] = [output_pipe()?, output_pipe()?];
         let readers = Arc::new(PipeReaders {
             remaining: std::sync::atomic::AtomicUsize::new(2),
             stop: AtomicBool::new(false),
@@ -343,6 +423,18 @@ impl Sessions {
         Ok((write_out, write_err))
     }
 }
+
+fn valid_mask_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(unix)]
+mod detached;
+#[cfg(unix)]
+pub(crate) use detached::{LaunchMasks, ReaderProcess};
 
 impl Sink {
     fn record_withheld(&self, state: &SinkState) {
@@ -381,13 +473,7 @@ impl Sink {
             return Err(io::Error::other("output mask already finished"));
         }
         self.record_withheld(&state);
-        if state.scrubber.is_suppressed() {
-            Ok(())
-        } else if state.scrubber.is_empty() {
-            output.write_all(chunk)
-        } else {
-            output.write_all(&state.scrubber.push(chunk))
-        }
+        write_masked(&mut state.scrubber, output, chunk)
     }
 
     pub fn finish(&self, output: &mut impl Write) -> io::Result<()> {
@@ -407,6 +493,20 @@ impl Sink {
 
     pub fn ended(&self) -> bool {
         self.session.lock().unwrap().ended
+    }
+}
+
+pub(super) fn write_masked(
+    scrubber: &mut Scrubber,
+    output: &mut impl Write,
+    chunk: &[u8],
+) -> io::Result<()> {
+    if scrubber.is_suppressed() {
+        Ok(())
+    } else if scrubber.is_empty() {
+        output.write_all(chunk)
+    } else {
+        output.write_all(&scrubber.push(chunk))
     }
 }
 
@@ -484,7 +584,7 @@ fn raw_output_pipe() -> io::Result<[std::os::fd::OwnedFd; 2]> {
 }
 
 #[cfg(unix)]
-fn output_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
+pub(super) fn output_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
     let [read, write] = raw_output_pipe()?;
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
     for fd in [&read, &write] {

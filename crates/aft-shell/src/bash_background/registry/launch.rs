@@ -553,6 +553,7 @@ impl BgTaskRegistry {
         if host_sudo {
             metadata.execution_mode = Some("host_sudo".into());
         }
+        metadata.secret_helpers = secret_launch.helpers();
         metadata.default_hard_kill = hard_kill.renewable();
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
         // Pipeline-status capture is a Unix-only mechanism: the wrapper needs
@@ -665,7 +666,9 @@ impl BgTaskRegistry {
         self.dual_write_task(&paths, &metadata);
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
         replay_liveness::test_hook::before_child_identity(&paths.json);
-        let mut spawn_child = |scope: Option<&super::super::task_scope::ScopeLaunch>| {
+        let mut reader = None;
+        let mut spawn_child = |scope: Option<&super::super::task_scope::ScopeLaunch>,
+                               reader: &mut Option<_>| {
             spawn_detached_child(
                 &spawn_plan,
                 command,
@@ -684,14 +687,20 @@ impl BgTaskRegistry {
                 LocalIdentityGate::Required,
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 door.as_ref().map(|door| door.path.as_os_str()),
+                reader,
             )
         };
-        let child_result = spawn_child(scope.as_ref()).and_then(|mut child| {
+        let child_result = spawn_child(scope.as_ref(), &mut reader).and_then(|mut child| {
             if let (Some(launch), Some(marks)) = (scope.as_ref(), &capture_marks) {
-                if self.place_task_scope(&mut child, launch, marks)? {
+                if self.place_task_scope(
+                    &mut child,
+                    launch,
+                    marks,
+                    reader.as_ref().map(|reader| (&paths, reader)),
+                )? {
                     scope = None;
                     memory_monitor = Self::prepare_memory_limit(memory_limit_mib, &task_id)?;
-                    return spawn_child(None);
+                    return spawn_child(None, &mut reader);
                 }
                 #[cfg(target_os = "linux")]
                 self.weigh_task_scopes(&task_id, &env);
@@ -789,6 +798,7 @@ impl BgTaskRegistry {
         metadata.child_pid = Some(child_pid);
         metadata.pgid = Some(child_pid as i32);
         metadata.record_child_identity(child_pid);
+        metadata.detached_output = reader.is_some();
         #[cfg(target_os = "linux")]
         {
             metadata.task_scope_runtime_ms = scope.as_ref().map(|scope| scope.runtime_ms());
@@ -1202,6 +1212,7 @@ impl BgTaskRegistry {
             None,
         );
         metadata.mode = BgMode::Pty;
+        metadata.secret_helpers = secret_launch.helpers();
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
         let defer_bootstrap = crate::gh_shim_ticket::pty_seal_required();
         if defer_bootstrap {

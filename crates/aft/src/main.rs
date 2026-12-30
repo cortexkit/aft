@@ -388,6 +388,17 @@ fn main() -> std::process::ExitCode {
             std::process::exit(aft::local_secret::program_door::run_supervisor());
         }
     }
+    #[cfg(unix)]
+    {
+        use aft::local_secret::output_reader;
+        let mut args = std::env::args_os().skip(1);
+        if args
+            .next()
+            .is_some_and(|arg| arg == output_reader::ENTRY_ARG)
+        {
+            return output_reader::run_entry(args);
+        }
+    }
     aft_base::awake_time::mark_process_start();
     #[cfg(windows)]
     clear_stdio_inheritance();

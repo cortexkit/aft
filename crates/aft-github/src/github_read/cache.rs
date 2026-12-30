@@ -540,11 +540,21 @@ impl GithubReadEngine {
         self.require_enabled(github)?;
         if request.resource.diff_path.is_some() {
             if view != GithubReadView::Document {
-                return Err(GithubReadError::invalid_resource(format!(
-                    "Use read for diffs; {} and {} do not support diff links",
-                    aft_base::host_tool_names::reply_tool_name("aft_outline"),
-                    aft_base::host_tool_names::reply_tool_name("aft_zoom")
-                )));
+                use aft_base::host_tool_names::offered_reply_name;
+                let read = aft_base::tool_gate::reply_hint("read", "Use read for diffs; ");
+                let reason = match (
+                    offered_reply_name("aft_outline"),
+                    offered_reply_name("aft_zoom"),
+                ) {
+                    (Some(outline), Some(zoom)) => {
+                        format!("{outline} and {zoom} do not support diff links")
+                    }
+                    (Some(tool), None) | (None, Some(tool)) => {
+                        format!("{tool} does not support diff links")
+                    }
+                    (None, None) => "diff links are not supported".into(),
+                };
+                return Err(GithubReadError::invalid_resource(format!("{read}{reason}")));
             }
             // Diff requests bypass cache lookup and shared document flights.
             // Every page must reflect a fresh PR head, even after a failed fetch.

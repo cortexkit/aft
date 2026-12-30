@@ -54,6 +54,13 @@ pub(super) fn remote_running_duration(queued_ms: u64, running_ms: u64) -> String
     )
 }
 
+pub(super) fn secret_restart(adopted_at_ms: u64) -> String {
+    let minutes = adopted_at_ms / 60_000;
+    let hour = minutes / 60 % 24;
+    let minute = minutes % 60;
+    format!("AFT restarted at {hour:02}:{minute:02} UTC while this command ran. Its saved keys and sign-ins stopped working then; run it again if it still needed them.")
+}
+
 pub fn completion(value: &Value) -> String {
     let raw_status = string(value, "status");
     let reason = value["status_reason"].as_str();
@@ -132,7 +139,10 @@ pub fn completion(value: &Value) -> String {
     {
         lines.push(changes.into());
     }
-    let tail = if value["output_truncated"] == true && !names_the_full_output(&raw) {
+    let tail = if value["output_truncated"] == true
+        && !names_the_full_output(&raw)
+        && aft_base::tool_gate::reply_tool_available("bash_status")
+    {
         "\n\nFor truncated tasks, use bash_status({ taskId: \"...\" }) to retrieve full output."
     } else {
         ""
@@ -247,8 +257,21 @@ pub fn long_running(value: &Value) -> String {
     } else {
         ""
     };
-    wrap("BACKGROUND BASH STILL RUNNING", &format!("- {} still running after {}{timing}: {command}\nUse bash_status({{ taskId: \"...\" }}) to inspect output or bash_kill({{ taskId: \"...\" }}) to terminate.{wait}",
-        string(value, "task_id"), duration(value["elapsed_ms"].as_f64().unwrap_or(0.0))))
+    use aft_base::tool_gate::reply_tool_available;
+    let hint = match (reply_tool_available("bash_status"), reply_tool_available("bash_kill")) {
+        (true, true) => "\nUse bash_status({ taskId: \"...\" }) to inspect output or bash_kill({ taskId: \"...\" }) to terminate.",
+        (true, false) => "\nUse bash_status({ taskId: \"...\" }) to inspect output.",
+        (false, true) => "\nUse bash_kill({ taskId: \"...\" }) to terminate.",
+        (false, false) => "",
+    };
+    wrap(
+        "BACKGROUND BASH STILL RUNNING",
+        &format!(
+            "- {} still running after {}{timing}: {command}{hint}{wait}",
+            string(value, "task_id"),
+            duration(value["elapsed_ms"].as_f64().unwrap_or(0.0))
+        ),
+    )
 }
 
 pub fn watch(value: &Value) -> String {
@@ -324,7 +347,18 @@ fn watch_batch(task: &str, batch: &Value) -> String {
         } else {
             "output"
         };
-        lines.push(format!("{} matching lines dropped.{incomplete} Read them with bash_status({{ taskId: {task}, {cursor}Offset: {} }}).", number("dropped_lines"), number("first_dropped_offset")));
+        let hint = aft_base::tool_gate::reply_tool_available("bash_status")
+            .then(|| {
+                format!(
+                    " Read them with bash_status({{ taskId: {task}, {cursor}Offset: {} }}).",
+                    number("first_dropped_offset")
+                )
+            })
+            .unwrap_or_default();
+        lines.push(format!(
+            "{} matching lines dropped.{incomplete}{hint}",
+            number("dropped_lines")
+        ));
     }
     let gap = &batch["retry_gap"];
     if gap["dropped_notifications"].as_u64().unwrap_or(0) > 0 {
@@ -338,7 +372,8 @@ fn watch_batch(task: &str, batch: &Value) -> String {
         } else {
             "output"
         };
-        lines.push(format!("Some watch notices were lost: a stalled connection dropped {} of them, and they cannot be recovered. {missing} Read the task output with bash_status({{ taskId: {task}, {cursor}Offset: {} }}).", gap["dropped_notifications"], gap["first_offset"].as_u64().unwrap_or(0)));
+        let hint = aft_base::tool_gate::reply_tool_available("bash_status").then(|| format!(" Read the task output with bash_status({{ taskId: {task}, {cursor}Offset: {} }}).", gap["first_offset"].as_u64().unwrap_or(0))).unwrap_or_default();
+        lines.push(format!("Some watch notices were lost: a stalled connection dropped {} of them, and they cannot be recovered. {missing}{hint}", gap["dropped_notifications"]));
     }
     lines.join("\n")
 }

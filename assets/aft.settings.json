@@ -1380,39 +1380,34 @@
         "programs": {
           "description": "These programs use your logins or work outside the sandbox. When a Fonso's command starts one, you're asked. Add your own programs, or let one run inside the sandbox without a question.",
           "type": "object",
-          "additionalProperties": {
-            "type": "string",
-            "oneOf": [
-              {
-                "title": "Ask me",
-                "const": "ask"
-              },
-              {
-                "title": "Run inside the sandbox",
-                "const": "inside"
-              }
-            ]
-          },
-          "maxProperties": 200,
-          "propertyNames": {
-            "minLength": 1,
-            "maxLength": 64,
-            "not": {
-              "pattern": "[^A-Za-z0-9._+-]"
-            }
-          },
-          "patternProperties": {
-            "^(sudo|su|doas|pkexec)$": {
-              "const": "ask"
-            }
-          },
+          "unevaluatedProperties": false,
           "title": "Programs that ask before they start",
-          "x-ck-kind": "json",
           "x-ck-layers": [
             "user"
           ],
           "x-ck-apply": "live",
           "default": {},
+          "patternProperties": {
+            "^[A-Za-z0-9._+-]{1,64}$": {
+              "type": "string",
+              "oneOf": [
+                {
+                  "title": "Ask me",
+                  "const": "ask"
+                },
+                {
+                  "title": "Run inside the sandbox",
+                  "const": "inside"
+                }
+              ],
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "description": "These programs use your logins or work outside the sandbox. When a Fonso's command starts one, you're asked. Add your own programs, or let one run inside the sandbox without a question."
+            }
+          },
           "x-ck-level": "advanced"
         },
         "worker_escape_route": {

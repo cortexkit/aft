@@ -44,6 +44,17 @@ impl MeaningOff {
         Self::EngineNotInstalled,
     ];
 
+    /// The case for a computer without the engine. The engine has no version for
+    /// Intel Macs, because their graphics can't run its models, so nobody there
+    /// may be told to install it.
+    pub fn without_engine(os: &str, arch: &str) -> Self {
+        if (os, arch) == ("macos", "x86_64") {
+            Self::UnusableGraphics
+        } else {
+            Self::EngineNotInstalled
+        }
+    }
+
     /// The machine-readable cause carried in lane payloads.
     pub const fn code(self) -> &'static str {
         match self {

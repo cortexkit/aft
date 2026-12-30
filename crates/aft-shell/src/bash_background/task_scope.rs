@@ -907,6 +907,8 @@ mod linux {
                 "--property=TimeoutStopSec=2s".into(),
             ]);
             if let Some(bytes) = self.memory_bytes {
+                // A detached output reader lives in this scope and shares its
+                // cap. A group OOM can stop it before it saves the last bytes.
                 wrapped.extend([
                     format!("--property=MemoryMax={bytes}").into(),
                     "--property=MemorySwapMax=0".into(),
@@ -919,6 +921,29 @@ mod linux {
             wrapped.push(executable.as_os_str().to_owned());
             wrapped.extend_from_slice(args);
             (self.launcher.path.clone(), wrapped)
+        }
+
+        pub(crate) fn attach_output_reader(&self, pid: u32) -> Result<(), String> {
+            successful(run(
+                user_manager_command(Path::new("/usr/bin/busctl")).args([
+                    "--user",
+                    "call",
+                    "org.freedesktop.systemd1",
+                    "/org/freedesktop/systemd1",
+                    "org.freedesktop.systemd1.Manager",
+                    "AttachProcessesToUnit",
+                    "ssau",
+                    &self.unit,
+                    "",
+                    "1",
+                    &pid.to_string(),
+                ]),
+                Duration::from_secs(1),
+            )?)?;
+            if membership_path(&self.task_id, &read_membership(pid, &self.task_id)?).is_none() {
+                return Err("output reader did not enter the task scope".into());
+            }
+            Ok(())
         }
 
         pub(crate) fn await_placement(

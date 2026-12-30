@@ -8,6 +8,8 @@ pub mod approval;
 pub mod eligibility;
 pub mod helper;
 pub mod known_hosts;
+#[cfg(unix)]
+pub mod output_reader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod program_door;
 pub mod scrub;

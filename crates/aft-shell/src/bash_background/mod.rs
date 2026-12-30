@@ -14,6 +14,8 @@ pub mod closed_login;
 #[cfg(target_os = "linux")]
 mod control_rollback;
 pub(crate) mod counted_mutex;
+#[cfg(unix)]
+mod detached_output;
 mod earlier_step_call;
 pub use earlier_step_call::EarlierStepCall;
 mod exit_observer;
@@ -60,6 +62,7 @@ mod saved_key_write;
 pub(crate) mod scope_start;
 #[doc(hidden)]
 pub mod scoped_tasks;
+mod secret_restart;
 #[doc(hidden)]
 pub mod shell_metadata;
 pub mod start_error;
@@ -1913,6 +1916,7 @@ pub fn spawn_with_secrets(
             hard_kill,
             config.bash.memory_limit_mib,
             storage_dir.clone(),
+            &child_storage_root,
             slot,
             notify_on_completion,
             compressed,

@@ -1068,12 +1068,12 @@ only when the query has no semantic lane (identifier-shaped prose, or the semant
 still building) or when it is relevant to the query on its own (semantic or lexical score);
 otherwise the summary line still names it. The reply
 opens with a pattern summary line: how many files matched, how many
-the query also found, up to three definition sites (or "no definition found"), and "examined N
-of M candidate files" when the pattern's examination hit its bound. Each result carries
+the query also found, up to three definition sites (or "no definition found" and, for up to ten
+matching files, where the first three match), and "examined N of M candidate files" when the
+pattern's examination hit its bound. Each result carries
 `matched_by` (`query`, `pattern` or `both`). A reply is marked incomplete when either input
 was bounded. An invalid regex is refused with grep's `invalid_pattern` error and position.
-`pattern` alone ranks the files it matches, definitions first, one result per file. `pattern`
-cannot yet be combined with `path`.
+`pattern` alone ranks the files it matches, definitions first, one result per file.
 
 #### Cross-project search
 
