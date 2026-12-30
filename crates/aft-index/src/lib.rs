@@ -33,6 +33,7 @@ pub mod luau;
 pub mod memory_census;
 mod model_download;
 mod ort_install;
+pub use ort_install::managed::{with_install_lock, MANAGED_RUNTIME_MARKER};
 pub mod ort_pin;
 pub mod query_shape;
 pub mod search_b2;
