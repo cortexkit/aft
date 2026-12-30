@@ -398,7 +398,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::TimeLimit,
                 kind: ReasonKind::Bounding,
-                predicate_name: "outline_batch_deadline_reached, stop_at_deadline, take_back_last_file, build_outline_structure_envelope",
+                predicate_name: "outline_batch_deadline_reached, stop_at_deadline, take_back_last_file, handle_outline_files_mode, near_deadline, build_outline_structure_envelope",
             },
             ReasonEntry {
                 reason: Reason::Budget,
@@ -1627,8 +1627,8 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "a type API preview with an exact '(N more)' count; single-file outlines list every product member, and the outer file budget carries the list trailer",
     },
     ExclusionEntry {
-        file: "commands/outline.rs",
-        enclosing_item: "inspect_outline_file_content",
+        file: "commands/outline/files_read.rs",
+        enclosing_item: "inspect",
         location_or_primitive: "bounded line-count byte reader",
         reason: "caps bytes inspected for a file's line-count statistic; the file remains in the outline with an unknown line count, so no agent-visible list items are removed",
     },

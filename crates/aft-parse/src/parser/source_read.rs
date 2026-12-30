@@ -3,6 +3,40 @@ use std::{io, path::Path};
 use crate::bounded_io;
 use crate::large_read_counts::{allow_whole, record_whole, Site};
 
+impl super::FileParser {
+    /// Parse the same checked source and metadata used for a file-table row.
+    /// The cache stamp describes the opened handle, not a later path lookup.
+    #[doc(hidden)]
+    pub fn parse_read_snapshot(
+        path: &Path,
+        source: String,
+        metadata: &std::fs::Metadata,
+        lang: super::LangId,
+    ) -> Result<super::ParsedFile, crate::error::AftError> {
+        use super::{
+            content_hash_for_source, parse_resolved_source, rust_modules, ParsedFile, Stamp,
+        };
+        use std::{sync::Arc, time::SystemTime};
+
+        let (tree, lang) = parse_resolved_source(path, &source, lang)?;
+        let modules = (lang == super::LangId::Rust)
+            .then(|| Arc::new(rust_modules(tree.root_node(), &source)));
+        let size = source.len() as u64;
+        Ok(ParsedFile {
+            content_hash: content_hash_for_source(&source),
+            source: Arc::new(source),
+            tree,
+            lang,
+            modules,
+            mtime: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            stamp: (size == metadata.len())
+                .then(|| Stamp::of(metadata))
+                .flatten(),
+            size,
+        })
+    }
+}
+
 pub fn read_source(path: &Path) -> io::Result<String> {
     #[cfg(any(test, feature = "test-support"))]
     super::work_counters::SOURCE_READS.with(|count| count.set(count.get() + 1));

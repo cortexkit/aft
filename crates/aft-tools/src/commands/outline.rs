@@ -1489,6 +1489,8 @@ struct OutlineFileEntry {
     // A replan must not retry a failed parse or report the same skip again.
     #[serde(skip)]
     parse_failed: bool,
+    #[serde(skip)]
+    unread_at_deadline: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1582,6 +1584,10 @@ struct OutlineFileContentStats {
     lines: Option<usize>,
 }
 
+mod files_read;
+#[cfg(test)]
+mod files_tests;
+
 #[derive(Debug, Clone, Default)]
 struct OutlineFileDiscovery {
     entries_examined: usize,
@@ -1591,6 +1597,7 @@ struct OutlineFileDiscovery {
     collection_truncated: bool,
     skipped_foreign_mounts: usize,
     ignored_entries: usize,
+    deadline_reached: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1749,11 +1756,19 @@ fn handle_outline_files_mode(
     let mut empty_targets = Vec::new();
     let mut skipped_files = Vec::new();
     let mut names_folder = false;
+    let mut reads = files_read::Reads::default();
+    let mut unchecked_targets = 0;
     // Files that already have their row. Folders of one call can overlap, and
     // a file can be named beside a folder that holds it.
     let mut listed_files = HashSet::<PathBuf>::new();
 
-    for target in targets {
+    let mut targets = targets.into_iter();
+    while let Some(target) = targets.next() {
+        if names_folder && files_read::near_deadline() {
+            reads.stopped = true;
+            unchecked_targets = 1 + targets.len();
+            break;
+        }
         capture::next_files_target();
         if is_http_url(&target) {
             return Response::error(
@@ -1808,6 +1823,7 @@ fn handle_outline_files_mode(
                 true,
                 &mut file_entries,
                 &mut directory_nodes,
+                &mut reads,
             );
             capture::files_group_range(
                 root,
@@ -1833,20 +1849,39 @@ fn handle_outline_files_mode(
             &dir_path
         };
         let mut discovery = discover_outline_files_for_files_mode(&dir_path);
+        reads.stopped |= discovery.deadline_reached;
         capture::files_group(&dir_path, &discovery);
         discovery
             .files
             .retain(|file| !is_read_excluded(&excluded, Path::new(file)));
         let mut admitted_files = Vec::new();
         for file in std::mem::take(&mut discovery.files) {
-            match ctx.validate_discovered_outline_path(&req.id, req.session(), Path::new(&file)) {
-                Ok(_) => admitted_files.push(file),
-                Err(response) if crate::access_policy::closes_path(&response) => {
+            let path = Path::new(&file);
+            let result = (!files_read::near_deadline())
+                .then(|| {
+                    crate::bounded_io::with_optional_read(|| {
+                        ctx.validate_discovered_outline_path(&req.id, req.session(), path)
+                    })
+                })
+                .flatten();
+            match result {
+                Some(Ok(_)) => admitted_files.push(file),
+                Some(Err(response)) if crate::access_policy::closes_path(&response) => {
                     capture::files_problem(false);
                     skipped_files.push(SkippedFile::new(file, "denied_floor"));
                     discovery.ignored_entries += 1;
                 }
-                Err(response) => return response,
+                Some(Err(response)) => return response,
+                None => {
+                    // The walk is not the final leaf-policy check. Count
+                    // pending names without exposing names not yet admitted.
+                    reads.stopped = true;
+                    if !listed_files.contains(path)
+                        && outline_includes_file(ctx, path, include_tests)
+                    {
+                        reads.omitted += 1;
+                    }
+                }
             }
         }
         // A file listed for an earlier target keeps its one row, and a folder
@@ -1895,6 +1930,7 @@ fn handle_outline_files_mode(
             include_tests,
             &mut file_entries,
             &mut directory_nodes,
+            &mut reads,
         );
         capture::files_group_range(
             root,
@@ -1906,7 +1942,7 @@ fn handle_outline_files_mode(
                 .iter()
                 .map(|entry| entry.absolute_path.clone()),
         );
-        if file_entries.len() == files_before && !listed_before {
+        if file_entries.len() == files_before && !listed_before && !reads.stopped {
             empty_targets.push(format!(
                 "0 files under {} ({empty_reason})\n",
                 display_path(&dir_path, &target, project_root.as_deref())
@@ -1929,7 +1965,7 @@ fn handle_outline_files_mode(
         ctx,
         &mut skipped_files,
         |language| language != "systemverilog",
-        None,
+        files_read::deadline(),
     );
     for root in &tree_roots {
         aggregate_outline_directory(*root, &mut directory_nodes, &file_entries);
@@ -1948,7 +1984,13 @@ fn handle_outline_files_mode(
     let table = loop {
         // Count ordinary symbols first so optional SystemVerilog work cannot
         // exhaust the read budget before these rows are ready.
-        populate_rendered_file_symbols(&rows, &mut file_entries, ctx, &mut skipped_files);
+        populate_rendered_file_symbols(
+            &rows,
+            &mut file_entries,
+            ctx,
+            &mut skipped_files,
+            &mut reads,
+        );
         let file_rows = rows.iter().filter_map(|row| match row {
             OutlineTableRow::File(id) if analyzed_hdl.insert(*id) => Some(*id),
             _ => None,
@@ -1985,7 +2027,9 @@ fn handle_outline_files_mode(
     }
     let unknown_lines = file_entries
         .iter()
-        .filter(|entry| entry.lines.is_none() && entry.language != "binary")
+        .filter(|entry| {
+            !entry.unread_at_deadline && entry.lines.is_none() && entry.language != "binary"
+        })
         .map(|entry| entry.path.clone())
         .collect::<Vec<_>>();
     if !unknown_lines.is_empty() {
@@ -2016,14 +2060,24 @@ fn handle_outline_files_mode(
         }
     }
 
-    let envelope = crate::list_surfaces::outline::build_outline_files_envelope(
-        shown,
-        budget_rollup_files,
-        budget_rollups_present,
-        collection_truncated,
-        walk_truncated,
-        skipped_foreign_mounts,
-    );
+    let envelope = if reads.stopped {
+        crate::list_surfaces::outline::build_outline_structure_envelope(
+            files_read::rows_with_counts(&rows, &file_entries),
+            file_entries.len() + reads.omitted,
+            budget_rollups_present,
+            collection_truncated || walk_truncated || skipped_foreign_mounts > 0,
+            true,
+        )
+    } else {
+        crate::list_surfaces::outline::build_outline_files_envelope(
+            shown,
+            budget_rollup_files,
+            budget_rollups_present,
+            collection_truncated,
+            walk_truncated,
+            skipped_foreign_mounts,
+        )
+    };
 
     let mut unchecked_files = Vec::new();
     if walk_truncated {
@@ -2044,7 +2098,8 @@ fn handle_outline_files_mode(
         .filter_map(|row| match row {
             OutlineTableRow::File(file_id) => {
                 let entry = &file_entries[*file_id];
-                (downloaded_language(&entry.absolute_path).is_none() || entry.symbols.is_some())
+                (!entry.unread_at_deadline
+                    && (downloaded_language(&entry.absolute_path).is_none() || entry.symbols.is_some()))
                     .then(|| entry.absolute_path.clone())
             }
             OutlineTableRow::Rollup(_) => None,
@@ -2070,6 +2125,7 @@ fn handle_outline_files_mode(
         "files": file_entries,
         "complete": !walk_truncated
             && !collection_truncated
+            && !reads.stopped
             && skipped_foreign_mounts == 0
             && skipped_files.is_empty()
             && unknown_lines.is_empty()
@@ -2106,6 +2162,9 @@ fn handle_outline_files_mode(
         response_data["gaps"] = serde_json::json!(grammar_gaps);
     }
     if let Some(env) = envelope {
+        if reads.stopped {
+            reads.disclose(&mut response_data, &env, unchecked_targets);
+        }
         response_data["files_list_envelope"] = serde_json::to_value(&env).unwrap();
     }
     crate::context::confinement::disclose_denied(&mut response_data);
@@ -2184,6 +2243,18 @@ fn discover_outline_files_for_files_mode(directory: &Path) -> OutlineFileDiscove
     discover_outline_files_with_options(directory, true)
 }
 
+fn outline_includes_file(ctx: &AppContext, path: &Path, include_tests: bool) -> bool {
+    include_tests
+        || !is_test_file(
+            &ctx.config()
+                .project_root
+                .as_deref()
+                .and_then(|root| relative_path_from_root(path, root))
+                .unwrap_or_else(|| path_to_slash(path)),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_outline_directory_tree(
     target_root: &Path,
     display_root: &Path,
@@ -2192,6 +2263,7 @@ fn append_outline_directory_tree(
     include_tests: bool,
     file_entries: &mut Vec<OutlineFileEntry>,
     directory_nodes: &mut Vec<OutlineDirectoryNode>,
+    reads: &mut files_read::Reads,
 ) -> usize {
     let root_path = relative_path_from_root(target_root, display_root).unwrap_or_default();
     let root_id = directory_nodes.len();
@@ -2238,18 +2310,9 @@ fn append_outline_directory_tree(
 
     for file in discovery.files {
         let path = PathBuf::from(file);
-        let test_path = ctx
-            .config()
-            .project_root
-            .as_deref()
-            .and_then(|root| relative_path_from_root(&path, root))
-            .unwrap_or_else(|| path_to_slash(&path));
-        if !include_tests && is_test_file(&test_path) {
+        if !outline_includes_file(ctx, &path, include_tests) {
             continue;
         }
-        let Some(entry) = outline_file_entry(&path, display_root) else {
-            continue;
-        };
         let Some(parent_id) = path
             .parent()
             .and_then(|parent| directory_ids.get(parent).copied())
@@ -2257,7 +2320,7 @@ fn append_outline_directory_tree(
             continue;
         };
         let file_id = file_entries.len();
-        file_entries.push(entry);
+        file_entries.push(outline_file_entry(&path, display_root, reads.read(&path)));
         directory_nodes[parent_id].direct_files.push(file_id);
     }
 
@@ -2475,7 +2538,11 @@ fn plan_outline_file_rows_with_length(
     rows
 }
 
-fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEntry> {
+fn outline_file_entry(
+    path: &Path,
+    display_root: &Path,
+    (content, unread_at_deadline): (OutlineFileContentStats, bool),
+) -> OutlineFileEntry {
     let rel_path =
         relative_path_from_root(path, display_root).unwrap_or_else(|| path_to_slash(path));
     let ambiguous = crate::parser::downloaded::ambiguous_hdl_path(path);
@@ -2484,10 +2551,6 @@ fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEnt
     } else {
         crate::parser::detect_language_any(path, cfg!(feature = "wasm-grammars"))
     };
-    let content = inspect_outline_file_content(path).unwrap_or(OutlineFileContentStats {
-        binary: false,
-        lines: None,
-    });
     let language = if content.binary {
         "binary"
     } else {
@@ -2498,7 +2561,7 @@ fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEnt
     // for rollup planning, without claiming a language until a rendered file's
     // source has been checked.
     let hdl_candidate = ambiguous && !content.binary && downloaded_language(path).is_some();
-    Some(OutlineFileEntry {
+    OutlineFileEntry {
         path: rel_path,
         language: language.to_string(),
         symbols: None,
@@ -2507,7 +2570,8 @@ fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEnt
         data_doc: !hdl_candidate && is_data_doc_outline_file(path, detected_language),
         recovery: None,
         parse_failed: false,
-    })
+        unread_at_deadline,
+    }
 }
 
 fn hdl_file_symbol_budget() -> Duration {
@@ -2541,7 +2605,8 @@ fn populate_downloaded_file_symbols(
         .with_dynamic_languages(cfg!(feature = "wasm-grammars"));
     for file_id in file_ids {
         let entry = &mut file_entries[file_id];
-        if !downloaded_language(&entry.absolute_path).is_some_and(&include_language)
+        if entry.unread_at_deadline
+            || !downloaded_language(&entry.absolute_path).is_some_and(&include_language)
             || entry.symbols.is_some()
         {
             continue;
@@ -2645,6 +2710,7 @@ fn populate_rendered_file_symbols(
     file_entries: &mut [OutlineFileEntry],
     ctx: &AppContext,
     skipped_files: &mut Vec<SkippedFile>,
+    reads: &mut files_read::Reads,
 ) {
     let mut parser = outline_provider_parser(ctx).unwrap_or_else(|| {
         FileParser::new().with_dynamic_languages(cfg!(feature = "wasm-grammars"))
@@ -2655,25 +2721,43 @@ fn populate_rendered_file_symbols(
         };
         let entry = &mut file_entries[file_id];
         let path = &entry.absolute_path;
-        if entry.symbols.is_some() || entry.parse_failed || downloaded_language(path).is_some() {
+        if entry.unread_at_deadline
+            || entry.symbols.is_some()
+            || entry.parse_failed
+            || downloaded_language(path).is_some()
+        {
             continue;
         }
-        if entry.language == "binary" || detect_language(path).is_none() {
-            entry.symbols = Some(0);
-            continue;
-        }
-        let Ok(metadata) = crate::bounded_io::metadata(path) else {
+        let Some(lang) = detect_language(path).filter(|_| entry.language != "binary") else {
             entry.symbols = Some(0);
             continue;
         };
-        if metadata.len() > MAX_OUTLINE_FILE_BYTES {
-            entry.symbols = Some(cached_symbol_count(ctx, path, &metadata).unwrap_or(0));
+        if files_read::near_deadline() {
+            reads.stopped = true;
+            entry.parse_failed = true;
+            skipped_files.push(SkippedFile::new(&entry.path, ANALYSIS_INCOMPLETE));
             continue;
         }
-        let outline = outline_snapshot(path, &mut parser, false);
+        let snapshot = reads.sources.remove(path);
+        let outline = crate::bounded_io::with_optional_read(|| {
+            if let Some(snapshot) = snapshot {
+                let parsed =
+                    FileParser::parse_read_snapshot(path, snapshot.text, &snapshot.metadata, lang)?;
+                return outline_from_parsed(path, &mut parser, parsed).map(Some);
+            }
+            let Ok(metadata) = crate::bounded_io::metadata(path) else {
+                entry.symbols = Some(0);
+                return Ok(None);
+            };
+            if metadata.len() > MAX_OUTLINE_FILE_BYTES {
+                entry.symbols = Some(cached_symbol_count(ctx, path, &metadata).unwrap_or(0));
+                return Ok(None);
+            }
+            outline_snapshot(path, &mut parser, false).map(Some)
+        });
         parser.evict_parse_tree(path);
         match outline {
-            Ok(outline) => {
+            Some(Ok(Some(outline))) => {
                 entry.recovery = OutlineRecovery::from_outline(&outline);
                 entry.symbols = Some(
                     if entry.recovery.is_none()
@@ -2690,11 +2774,18 @@ fn populate_rendered_file_symbols(
                     },
                 );
             }
-            Err(error) if outline_error_reason(&error) == "parse_error" => {
+            Some(Err(error)) if outline_error_reason(&error) == "parse_error" => {
                 entry.parse_failed = true;
                 skipped_files.push(SkippedFile::new(&entry.path, "parse_error"));
             }
-            Err(_) => entry.symbols = Some(0),
+            Some(Err(_)) => entry.symbols = Some(0),
+            Some(Ok(None)) => {}
+            None => {
+                reads.stopped |= files_read::near_deadline();
+                entry.symbols = None;
+                entry.parse_failed = true;
+                skipped_files.push(SkippedFile::new(&entry.path, ANALYSIS_INCOMPLETE));
+            }
         }
     }
 }
@@ -2725,56 +2816,6 @@ fn cached_symbol_count(
     let size = metadata.len();
     let symbol_cache = ctx.symbol_cache();
     crate::parser::cached_symbol_count_shared(&symbol_cache, path, mtime, size)
-}
-
-fn inspect_outline_file_content(path: &Path) -> std::io::Result<OutlineFileContentStats> {
-    #[cfg(all(test, unix))]
-    crate::bounded_io::tests::note_open(path);
-    let mut file = aft_base::call_places::open(path)?;
-    let mut sample = [0u8; BINARY_SAMPLE_BYTES];
-    let sample_len = file.read(&mut sample)?;
-    if sample_len > 0 && content_inspector::inspect(&sample[..sample_len]).is_binary() {
-        return Ok(OutlineFileContentStats {
-            binary: true,
-            lines: None,
-        });
-    }
-
-    if file.metadata()?.len() > LINE_COUNT_BYTES {
-        return Ok(OutlineFileContentStats {
-            binary: false,
-            lines: None,
-        });
-    }
-    let mut file = file.take(LINE_COUNT_BYTES + 1 - sample_len as u64);
-    let mut newline_count = sample[..sample_len]
-        .iter()
-        .filter(|byte| **byte == b'\n')
-        .count();
-    let mut total_bytes = sample_len;
-    let mut last_byte = sample_len.checked_sub(1).map(|index| sample[index]);
-    let mut buffer = [0u8; 16 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        newline_count += buffer[..read].iter().filter(|byte| **byte == b'\n').count();
-        total_bytes += read;
-        last_byte = Some(buffer[read - 1]);
-    }
-
-    if total_bytes as u64 > LINE_COUNT_BYTES {
-        return Ok(OutlineFileContentStats {
-            binary: false,
-            lines: None,
-        });
-    }
-    let lines = newline_count + usize::from(total_bytes > 0 && last_byte != Some(b'\n'));
-    Ok(OutlineFileContentStats {
-        binary: false,
-        lines: Some(lines),
-    })
 }
 
 fn outline_file_language(path: &Path, detected_language: Option<LangId>) -> &'static str {
@@ -3106,14 +3147,19 @@ thread_local! {
 /// long batch from starting another file it has no time for; a file already
 /// being parsed can still run past the deadline.
 fn outline_batch_deadline_reached(files_examined: usize) -> bool {
+    outline_test_deadline(files_examined)
+        || crate::bounded_io::current().is_some_and(|budget| {
+            std::time::Instant::now() + OUTLINE_BATCH_RETURN_MARGIN >= budget.deadline
+        })
+}
+
+fn outline_test_deadline(files_examined: usize) -> bool {
     #[cfg(test)]
     if let Some(limit) = OUTLINE_BATCH_DEADLINE_AFTER_FILES.with(std::cell::Cell::get) {
         return files_examined >= limit;
     }
     let _ = files_examined;
-    crate::bounded_io::current().is_some_and(|budget| {
-        std::time::Instant::now() + OUTLINE_BATCH_RETURN_MARGIN >= budget.deadline
-    })
+    false
 }
 
 /// The string entries of an outline `files` list, cut at
@@ -3566,6 +3612,14 @@ fn outline_snapshot(
         }
     }
     let parsed = parser.parse_snapshot(path)?;
+    outline_from_parsed(path, parser, parsed)
+}
+
+fn outline_from_parsed(
+    path: &Path,
+    parser: &mut FileParser,
+    parsed: ParsedFile,
+) -> Result<CachedOutline, AftError> {
     let symbols = parser.extract_symbols_from_snapshot(path, &parsed)?;
     let facts = Arc::new(outline_parse_facts(path, &parsed));
     parser.store_outline_facts(path, &parsed, Arc::clone(&facts));
@@ -3703,27 +3757,10 @@ fn discover_outline_files_with_options(
     // confined walk checks it here, before anything under it is opened. A
     // refused directory is an empty, complete discovery.
     if !crate::context::confinement::admits_walk_root(directory) {
-        return OutlineFileDiscovery {
-            entries_examined: 0,
-            files: Vec::new(),
-            directories: Vec::new(),
-            walk_truncated: false,
-            collection_truncated: false,
-            skipped_foreign_mounts: 0,
-            ignored_entries: 0,
-        };
+        return OutlineFileDiscovery::default();
     }
-    let initial = OutlineFileDiscovery {
-        entries_examined: 0,
-        files: Vec::new(),
-        directories: Vec::new(),
-        walk_truncated: false,
-        collection_truncated: false,
-        skipped_foreign_mounts: 0,
-        ignored_entries: 0,
-    };
-    let deadline = crate::bounded_io::current().map(|budget| budget.deadline);
-    let deadline = deadline.and_then(|at| at.checked_sub(std::time::Duration::from_millis(100)));
+    let initial = OutlineFileDiscovery::default();
+    let deadline = files_read::deadline();
     let (mut discovery, partial) =
         crate::bounded_io::run_walk(directory, deadline, initial, move |directory, progress| {
             Ok(discover_outline_files_unbounded(
@@ -3735,6 +3772,7 @@ fn discover_outline_files_with_options(
     if partial.incomplete {
         discovery.collection_truncated = true;
     }
+    discovery.deadline_reached = partial.time_limit;
     discovery.files.sort();
     discovery.directories.sort();
     discovery
@@ -3808,6 +3846,7 @@ fn discover_outline_files_unbounded(
         collection_truncated,
         skipped_foreign_mounts,
         ignored_entries,
+        deadline_reached: false,
     }
 }
 
@@ -6270,6 +6309,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 data_doc: false,
                 recovery: None,
                 parse_failed: false,
+                unread_at_deadline: false,
             })
             .collect::<Vec<_>>();
         let mut nodes = vec![OutlineDirectoryNode {
@@ -6340,13 +6380,20 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 data_doc: false,
                 recovery: None,
                 parse_failed: false,
+                unread_at_deadline: false,
             })
             .collect::<Vec<_>>();
         let rows = (0..entries.len())
             .map(OutlineTableRow::File)
             .collect::<Vec<_>>();
         let before = crate::parser::work_counters::OWNED_SYMBOL_COPIES.with(|count| count.get());
-        populate_rendered_file_symbols(&rows, &mut entries, &ctx, &mut Vec::new());
+        populate_rendered_file_symbols(
+            &rows,
+            &mut entries,
+            &ctx,
+            &mut Vec::new(),
+            &mut files_read::Reads::default(),
+        );
         assert!(entries.iter().all(|entry| entry.symbols == Some(2)));
         assert_eq!(
             crate::parser::work_counters::OWNED_SYMBOL_COPIES.with(|count| count.get()) - before,
@@ -9162,7 +9209,12 @@ impl<T> Boxed for GenericBox<T> { pub fn boxed(&self) {} }
             data_doc,
             recovery: None,
             parse_failed: false,
+            unread_at_deadline: false,
         }
+    }
+
+    fn inspect_outline_file_content(path: &Path) -> std::io::Result<OutlineFileContentStats> {
+        files_read::inspect(path, None, false).map(|(stats, _)| stats)
     }
 
     #[test]
