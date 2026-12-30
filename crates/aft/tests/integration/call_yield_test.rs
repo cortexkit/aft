@@ -637,12 +637,18 @@ fn assert_foreground_bash_handoff(test_name: &'static str, request: Vec<u8>) {
                         "foreign task status",
                     )
                     .await;
-                assert_eq!(
-                    answer(&denied)["errorCode"],
-                    "task_not_found",
-                    "{}",
-                    body(&denied)
-                );
+                if channel == 2 {
+                    // The Basal route admits file reads only, not shell status.
+                    assert_eq!(denied.header.ty, FrameType::Error);
+                    assert_eq!(body(&denied)["code"], "file_read_exact_route_not_admitted");
+                } else {
+                    assert_eq!(
+                        answer(&denied)["errorCode"],
+                        "task_not_found",
+                        "{}",
+                        body(&denied)
+                    );
+                }
                 assert!(
                     !result_text(&denied).contains("released"),
                     "{}",

@@ -8,10 +8,11 @@ use tokio::time::Instant;
 use crate::test_helpers::{hold_bash_until_release_command, ReleaseOnDrop};
 
 use super::super::repeat_breaker_test as fixture;
+use super::personal::{approved_tool, bind_chat_configured, CH};
 use super::{
-    assert_tool_success, bridge_executor_config, call_tool_response, expect_route_bind_ack,
-    open_fake_daemon_session, remove_test_env, run_subc_bridge_test_inner, send_connection_goodbye,
-    send_route_bind_with_session_and_doc, wait_for_path_event, FakeDaemonInput, FakeDaemonSession,
+    assert_tool_success, bridge_executor_config, open_fake_daemon_session, remove_test_env,
+    run_subc_bridge_test_inner, send_connection_goodbye, tool_response_json, tool_result_text,
+    wait_for_path_event, FakeDaemonInput, FakeDaemonSession,
 };
 
 const PROMOTED_DONE: &str = "repeat-native-promoted";
@@ -61,11 +62,13 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
         ..
     } = open_fake_daemon_session(input).await;
     fixture::write_rewritten_grep_fixture(&root1);
-    send_route_bind_with_session_and_doc(
+    bind_chat_configured(
         &mut stream,
-        1,
-        10,
         &root1,
+        CH,
+        10,
+        "opencode",
+        "head",
         "repeat-breaker-bash-session",
         json!({
             "bash": { "rewrite": true },
@@ -73,10 +76,9 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
         }),
     )
     .await;
-    expect_route_bind_ack(&mut stream, 10).await;
     fixture::shorten_repeat_span(&executor, &root1);
 
-    let gate = tempfile::tempdir().expect("repeat promotion gate");
+    let gate = tempfile::tempdir_in(&root1).expect("repeat promotion gate");
     let started = gate.path().join("started");
     let release = gate.path().join("release");
     let _release_on_drop = ReleaseOnDrop::new(release.clone());
@@ -113,13 +115,10 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
             ),
         ] {
             let corr = 900 + offset + index as u64;
-            let response =
-                call_tool_response(&mut stream, 1, corr, "bash", arguments, "repeated bash").await;
+            let frame = approved_tool(&mut stream, corr, "bash", arguments).await;
+            let response = tool_response_json(&frame);
             assert_tool_success(&response, kind);
-            let text = response["text"]
-                .as_str()
-                .expect("bash reply text")
-                .to_string();
+            let text = tool_result_text(&frame);
             let task_id = match kind {
                 "rewritten" => {
                     fixture::assert_answered_by_rewrite(&text);
@@ -141,15 +140,14 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
                 }
             };
             if let Some(task_id) = task_id {
-                let completion = call_tool_response(
+                let completion = approved_tool(
                     &mut stream,
-                    1,
                     corr * 1_000,
                     "bash_watch",
                     json!({"taskId":task_id,"timeoutMs":30000}),
-                    "promoted repeat command completion",
                 )
                 .await;
+                let completion = tool_response_json(&completion);
                 assert_tool_success(&completion, "promoted repeat command completion");
                 assert_eq!(completion["task_id"], task_id, "{completion}");
                 assert!(

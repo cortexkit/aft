@@ -1,7 +1,7 @@
 use super::super::*;
 
 const META: &str = "cortexkit/harness-permission";
-const CH: u16 = 21;
+pub(super) const CH: u16 = 21;
 
 #[cfg(unix)]
 #[path = "personal/vectors.rs"]
@@ -14,7 +14,7 @@ mod outside;
 #[path = "personal/read_rules.rs"]
 mod read_rules;
 
-async fn bind(stream: &mut tokio::net::TcpStream, root: &std::path::Path) {
+pub(super) async fn bind(stream: &mut tokio::net::TcpStream, root: &std::path::Path) {
     bind_at(stream, root, CH, 410).await;
 }
 
@@ -69,7 +69,7 @@ async fn bind_chat(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn bind_chat_configured(
+pub(super) async fn bind_chat_configured(
     stream: &mut tokio::net::TcpStream,
     root: &std::path::Path,
     channel: u16,
@@ -715,6 +715,10 @@ async fn question(stream: &mut tokio::net::TcpStream) -> (u64, Value) {
 
 async fn question_at(stream: &mut tokio::net::TcpStream, channel: u16) -> (u64, Value) {
     let frame = read_frame_timeout(stream, "personal permission question").await;
+    decode_question(frame, channel)
+}
+
+fn decode_question(frame: Frame, channel: u16) -> (u64, Value) {
     assert_eq!(
         frame.header.ty,
         FrameType::Request,
@@ -730,6 +734,27 @@ async fn question_at(stream: &mut tokio::net::TcpStream, channel: u16) -> (u64, 
         json!(["allow", "deny"])
     );
     (frame.header.corr, body["params"]["_meta"][META].clone())
+}
+
+pub(super) async fn approved_tool(
+    stream: &mut tokio::net::TcpStream,
+    corr: u64,
+    name: &str,
+    args: Value,
+) -> Frame {
+    send(stream, corr, name, args, None).await;
+    loop {
+        let frame = read_frame_timeout(stream, "personal repeat tool reply").await;
+        if frame.header.ty == FrameType::Request {
+            let (ask_corr, question) = decode_question(frame, CH);
+            assert_eq!(question["in_reply_to"], corr, "{question}");
+            allow(stream, ask_corr).await;
+        } else {
+            assert_eq!(frame.header.ty, FrameType::Response);
+            assert_eq!((frame.header.channel, frame.header.corr), (CH, corr));
+            return frame;
+        }
+    }
 }
 
 fn answer(action: &str, outcome: &str, decision: &str) -> Value {

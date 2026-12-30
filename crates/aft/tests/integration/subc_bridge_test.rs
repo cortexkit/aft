@@ -4386,7 +4386,7 @@ async fn drive_repeat_breaker_daemon(input: FakeDaemonInput) {
     } = open_fake_daemon_session(input).await;
     std::fs::write(root1.join("stable.repeat-fixture"), "stable")
         .expect("write subc repeat fixture");
-    bind_route1(&mut stream, &root1).await;
+    personal::bind(&mut stream, &root1).await;
     super::repeat_breaker_test::shorten_repeat_span(&executor, &root1);
     let mut texts = Vec::new();
 
@@ -4395,29 +4395,32 @@ async fn drive_repeat_breaker_daemon(input: FakeDaemonInput) {
         .enumerate()
     {
         let corr = 800 + index as u64;
-        send_tool_call(
+        let frame = personal::approved_tool(
             &mut stream,
-            1,
             corr,
             "glob",
             super::repeat_breaker_test::transport_fixture_arguments(&root1, description),
         )
         .await;
-        let frame = read_frame_timeout(&mut stream, "repeat breaker glob response").await;
-        assert_eq!(frame.header.corr, corr);
         assert!(!tool_result_is_error(&frame));
         texts.push(tool_result_text(&frame));
-        // The plugin drains completions after every agent tool call on the
-        // same route; the breaker must not count that plumbing as a call.
-        let _drain = call_tool_response(
+        // A catalog query on the same route must not count as a model call.
+        let catalog = personal::approved_tool(
             &mut stream,
-            1,
             corr + 50,
-            "bash_drain_completions",
-            json!({}),
-            "repeat breaker drain between agent calls",
+            "tool.catalog",
+            json!({"preset":"head","params":{"tools":["glob"]}}),
         )
         .await;
+        let catalog: Value = serde_json::from_slice(&catalog.body).unwrap();
+        assert!(
+            catalog["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == "glob"),
+            "{catalog}"
+        );
         if index < 2 {
             tokio::time::sleep(super::repeat_breaker_test::REPEAT_PAUSE).await;
         }
