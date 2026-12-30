@@ -756,7 +756,7 @@ fn runon_uncaptured_reply_reports_terminal_outcome_not_starting() {
     assert_eq!(ended.data["task_id"], task_id.as_str());
     let output = ended.data["output"].as_str().unwrap();
     assert!(
-        output.contains("remote outcome unknown; the remote job could not affect this machine or the network, so rerunning is safe"),
+        output.contains("remote outcome unknown; the job may have had outside effects through outbound network access, so check before rerunning"),
         "{output}"
     );
     assert!(!output.contains("moved to the background"), "{output}");

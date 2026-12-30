@@ -664,7 +664,7 @@ fn secret_bash_legacy_remote_is_refused_before_any_job() {
         requested_platform: None,
         requested_vcpus: None,
         requested_memory_mib: None,
-        requested_network: false,
+        requested_network: None,
         configured_env_names: vec![],
         return_paths: Vec::new(),
         approved_workdir_folders: Vec::new(),

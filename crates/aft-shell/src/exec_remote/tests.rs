@@ -55,7 +55,7 @@ fn vector_cases(directory: &str) -> Vec<(String, serde_json::Value)> {
         .filter(|package| package["name"].as_str() == Some("cortexkit-exec-remote-types"))
         .map(|package| package["version"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(versions, ["0.2.26"], "exactly one caller contract version");
+    assert_eq!(versions, ["0.2.27"], "exactly one caller contract version");
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../fixtures/exec-remote/published-v0.2.0.json"
     ))
@@ -757,11 +757,16 @@ fn windows_runon_request_carries_memory_on_the_wire() {
 fn linux_request_retains_the_pre_platform_wire_bytes() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path().real_path().unwrap();
-    for (demand, options) in [
-        ("linux", ""),
-        ("linux,4c", ",\"weight_hint\":4"),
-        ("linux,net", ""),
-        ("linux,4c,net", ",\"weight_hint\":4"),
+    for (demand, options, network) in [
+        ("linux", "", ""),
+        ("linux,4c", ",\"weight_hint\":4", ""),
+        ("linux,net", "", ",\"network\":\"outbound\""),
+        (
+            "linux,4c,net",
+            ",\"weight_hint\":4",
+            ",\"network\":\"outbound\"",
+        ),
+        ("linux,offline", "", ",\"network\":\"offline\""),
     ] {
         let resolved = policy::parse_demand(demand).unwrap();
         let request = build_request(
@@ -774,7 +779,7 @@ fn linux_request_retains_the_pre_platform_wire_bytes() {
             &PresetParams {
                 platform: resolved.platform,
                 weight_hint: resolved.weight_hint,
-                network: resolved.network.then_some(Network::Outbound),
+                network: resolved.network,
                 ..Default::default()
             },
         )
@@ -783,11 +788,6 @@ fn linux_request_retains_the_pre_platform_wire_bytes() {
         let wire = serde_json::to_string(&request)
             .unwrap()
             .replace(&encoded_root, r#""/Users/u/repo""#);
-        let network = if resolved.network {
-            ",\"network\":\"outbound\""
-        } else {
-            ""
-        };
         let expected = format!(
             r#"{{"workspace_key":"/Users/u/repo","repository_root":"/Users/u/repo","cwd":"/Users/u/repo","command":"cargo test","env":{{}}{options},"timeout":23,"siblings":[]{network}}}"#
         );

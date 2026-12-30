@@ -1042,7 +1042,8 @@ const GhShimConfigSchema = z.object({
  * `remote_exec`: whether bash calls may ask, with `runon`, to run on the remote
  * build server. USER-tier only, except that a project may turn it off for
  * itself (never on). `default_demand` is the runner demand a `runon` call
- * without specifics runs under; it never makes a call remote by itself.
+ * without specifics runs under; it never makes a call remote by itself. Add
+ * `,net` or `,offline` to override the Remote Builds network default on Linux.
  */
 const RemoteExecConfigSchema = z.object({
   enabled: z.boolean().optional(),

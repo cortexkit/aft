@@ -8,6 +8,8 @@ use aft_base::test_links::{bash_word, native, RealPath};
 mod admission;
 #[path = "bookkeeping_probe.rs"]
 mod bookkeeping_probe;
+#[path = "remote_tests/offline.rs"]
+mod offline;
 mod placement_cancel;
 #[path = "remote_tests/windows_caller.rs"]
 mod windows_caller;
@@ -654,6 +656,7 @@ fn remote_execution_header_without_a_job_id_keeps_its_existing_text() {
         requested_platform: None,
         requested_vcpus: Some(4),
         requested_network: false,
+        requested_offline: false,
         granted_network: false,
         accepted: true,
         started: None,
@@ -698,35 +701,6 @@ fn remote_execution_header_without_a_job_id_keeps_its_existing_text() {
     );
     remote.requested_vcpus = None;
     assert_eq!(remote_execution_note(&remote), "ran remotely on ck-motor");
-}
-
-#[test]
-fn runon_network_lost_acceptance_does_not_claim_rerun_safe() {
-    let dir = tempfile::tempdir().unwrap();
-    let (registry, task_id, _) =
-        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "printf unused");
-    let task = registry.task(&task_id).unwrap();
-    {
-        let mut state = task.state.lock().unwrap();
-        let remote = state.metadata.remote.as_mut().unwrap();
-        remote.job_id = None;
-        remote.requested_network = true;
-        remote.accepted = false;
-    }
-    registry.remote_terminal(
-        &task,
-        Verdict::OutcomeUnknown,
-        Some("remote acceptance lost".into()),
-    );
-    let done = registry.observed_status(&task_id, "session", 8192).unwrap();
-    assert!(
-        done.output_preview.contains("check before rerunning"),
-        "{done:?}"
-    );
-    assert!(
-        !done.output_preview.contains("rerunning is safe"),
-        "{done:?}"
-    );
 }
 
 #[test]
@@ -2371,6 +2345,7 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
         requested_platform: None,
         requested_vcpus: None,
         requested_network: false,
+        requested_offline: false,
         granted_network: false,
         accepted: true,
         started: None,
@@ -4382,6 +4357,7 @@ fn remote_phase_comes_from_runner_evidence() {
         requested_platform: None,
         requested_vcpus: None,
         requested_network: false,
+        requested_offline: false,
         granted_network: false,
         accepted: false,
         started: None,
@@ -4768,6 +4744,7 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
         requested_platform: None,
         requested_vcpus: None,
         requested_network: false,
+        requested_offline: false,
         granted_network: false,
         accepted: false,
         started: None,
@@ -7325,6 +7302,7 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
         requested_platform: None,
         requested_vcpus: None,
         requested_network: false,
+        requested_offline: false,
         granted_network: false,
         accepted: false,
         started: None,

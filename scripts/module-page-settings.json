@@ -323,7 +323,7 @@
     "note": "Remote Builds decides which of them you have."
   },
   "/remote_exec/default_demand": {
-    "values": "`linux`, `windows` or `macos`, with options such as `linux,4c`",
+    "values": "`linux`, `windows` or `macos`, with Linux options such as `linux,4c`, `linux,net` or `linux,offline`",
     "default": "not set: `linux`"
   },
   "/restrict_to_project_root": { "only": "An old setting. Use `/file_access/outside_project` instead." },

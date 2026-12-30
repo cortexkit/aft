@@ -150,6 +150,24 @@ async fn remote_progress_is_requested_only_with_the_advertised_capability() {
 }
 
 #[tokio::test]
+async fn runon_offline_without_capability_refuses_before_submitting() {
+    let daemon = daemon(Script::Utf8, client::CAPABILITY).await;
+    let client = client(&daemon).await;
+    let request = RunRequest::new("/workspace", "/src/repo", "/workspace", "test")
+        .with_network(Network::Offline);
+    let Err(Error::Protocol(reason)) = client.run(&request).await else {
+        panic!("expected a refusal before submitting the offline job");
+    };
+    assert_eq!(reason, "runon \"linux,offline\" is unavailable: this computer's Remote Builds is too old for it. Use plain linux, or update CortexKit.");
+    assert!(!daemon
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, body)| body["method"] == "exec.run"));
+}
+
+#[tokio::test]
 async fn catalog_state_gates_exec_remote_provider_and_route_capabilities() {
     let daemon = daemon_with_catalog_states((Some("stopped"), None)).await;
     let connect =

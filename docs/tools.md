@@ -329,7 +329,7 @@ unless `disabled_tools` lists it; the settings under `bash` control its features
 | `pty` | boolean | Run in a real PTY for interactive programs. Implies `background: true`. |
 | `ptyRows` / `ptyCols` | number | PTY dimensions (max 60 rows / 140 cols). Soft-ignored on non-PTY calls. |
 | `escape_sandbox` | string | If the sandbox blocks this command, ask to run it outside. It runs without asking if every program is on the project's allowed list; otherwise the person approves it. Give a one-line reason (160 characters maximum). Not with runon. |
-| `runon` | string | Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). |
+| `runon` | string | Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" when the command needs the internet, or ",offline" when it surely doesn't: an offline job can start on more servers. `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). |
 
 Runner heads and eligible daemon-stamped workers are offered `escape_sandbox` on macOS, Linux and Windows, even if the sandbox is off when the session starts. If there is no active sandbox when the command runs, the argument has no effect. The plugins offer it only on macOS and Linux and register their schema using the head's sandbox level; plugin-hosted subagents cannot file approval cards.
 
@@ -399,9 +399,11 @@ Returns combined stdout/stderr plus `exit_code`, `duration_ms`, truncation statu
 line, exactly as written (pipes, lists, environment prefixes and all), to the remote Linux
 build server (ck-motor, reached through the Subconscious daemon's `exec-remote/v1`). `runon:
 "linux,4c"` requests exactly four vCPUs; the runner refuses counts it cannot serve before the
-command starts. Without a count, the job gets 2 vCPUs. Add `,net` for outbound internet:
-`linux,net`, `linux,4c,net` and `linux,net,4c` are accepted; remote jobs are offline by default. A plan's
-`default_demand` may include these options too. `runon: "windows"` sends the command to a Windows
+command starts. Without a count, the job gets 2 vCPUs. Add `,net` when the command needs the internet,
+or `,offline` when it surely doesn't: an offline job can start on more servers. Without either word,
+your Remote Builds settings decide. Either word can appear before or after a size, as in
+`linux,offline,4c` or `linux,4c,offline`, but not together. `,offline` requires Remote Builds 0.1.1
+or newer. A plan's `default_demand` may include these options too. `runon: "windows"` sends the command to a Windows
 build machine and runs it in Git Bash; it does not accept vCPU or network options. `runon: "macos"`
 sends the command to a macOS machine; it takes no vCPU or network options. Use it for builds and
 tests that need macOS (its sandbox, code signing or file watching) instead of running them on this

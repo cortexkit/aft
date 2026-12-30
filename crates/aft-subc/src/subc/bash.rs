@@ -6944,7 +6944,7 @@ mod grant_path_tests {
             requested_platform: None,
             requested_vcpus: None,
             requested_memory_mib: None,
-            requested_network: false,
+            requested_network: None,
             configured_env_names: Vec::new(),
             return_paths: Vec::new(),
             approved_workdir_folders: Vec::new(),
@@ -10148,7 +10148,7 @@ mod grant_path_tests {
                 assert_ne!(response.data["phase"], "submitting", "{response:?}");
                 assert!(!text.contains(REMOTE_INPUT_CAPTURE_WARNING), "{text}");
                 assert!(
-                text.contains("remote outcome unknown; the remote job could not affect this machine or the network, so rerunning is safe"),
+                text.contains("remote outcome unknown; the job may have had outside effects through outbound network access, so check before rerunning"),
                 "{text}"
             );
             }
@@ -10199,7 +10199,7 @@ mod grant_path_tests {
             let result = bash_result_from_response(reply, &Default::default());
             assert_eq!(result.response.data["status"], "fate_unknown");
             assert!(
-                result.text.contains("remote outcome unknown; the remote job could not affect this machine or the network, so rerunning is safe"),
+                result.text.contains("remote outcome unknown; the job may have had outside effects through outbound network access, so check before rerunning"),
                 "{}",
                 result.text
             );
@@ -10300,7 +10300,7 @@ mod grant_path_tests {
         assert!(swapped.text.starts_with(&body), "{}", swapped.text);
         assert!(swapped.text.ends_with(additions), "{}", swapped.text);
         assert!(
-            swapped.text.contains("rerunning is safe"),
+            swapped.text.contains("check before rerunning"),
             "{}",
             swapped.text
         );

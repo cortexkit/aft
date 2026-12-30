@@ -441,7 +441,7 @@ describe("OpenCode bash adapter", () => {
     };
     expect(jsonSchema.description).toBe(BASH_RUNON_DESCRIPTION);
     expect(jsonSchema.description).toContain(
-      'add ",net" for outbound internet (offline by default)',
+      'add ",net" when the command needs the internet, or ",offline" when it surely doesn\'t: an offline job can start on more servers',
     );
     expect(bash.description).toContain(BASH_RUNON_GUIDANCE);
   });
