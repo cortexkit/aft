@@ -954,6 +954,37 @@
       "code": "sandbox_escape_agent_writable",
       "as": "sentence",
       "about": "Note below an outside-the-sandbox command when a Fonso could change a program it might start."
+    },
+    {
+      "code": "sudo_consent_dont_run",
+      "as": "label",
+      "about": "Choice not to run an administrator command."
+    },
+    {
+      "code": "sudo_consent_fingerprint",
+      "as": "sentence",
+      "about": "Warning about administrator access and the Mac's authentication window."
+    },
+    {
+      "code": "sudo_consent_full_access",
+      "as": "sentence",
+      "about": "Warning about the access given to an administrator command."
+    },
+    {
+      "code": "sudo_consent_run_once",
+      "as": "label",
+      "about": "Choice to run one administrator command."
+    },
+    {
+      "code": "sudo_consent_title",
+      "as": "title",
+      "about": "Title asking to run one command as administrator on a computer.",
+      "values": [
+        {
+          "name": "computer",
+          "type": "name"
+        }
+      ]
     }
   ]
 }

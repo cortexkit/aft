@@ -211,12 +211,12 @@ impl Module {
         let vercel = root.join("bin/vercel");
         fs::write(
             &vercel,
-            format!("#!/bin/sh\ncat {login} 2>/dev/null || exit 44\n"),
+            format!("#!/bin/sh\ncat \"{login}\" 2>/dev/null || exit 44\n"),
         )
         .unwrap();
         fs::set_permissions(&vercel, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(root.join("project/launch.sh"), format!(
-            "vercel \"$1\"\nprintf 'program-status=%s\\n' \"$?\"\nif (read -r ignored < {login}) 2>/dev/null; then echo shell=opened; else echo shell=blocked; fi\n"
+            "vercel \"$1\"\nprintf 'program-status=%s\\n' \"$?\"\nif (read -r ignored < \"{login}\") 2>/dev/null; then echo shell=opened; else echo shell=blocked; fi\n"
         )).unwrap();
         fs::write(
             root.join("project/sudo.sh"),
