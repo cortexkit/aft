@@ -199,6 +199,14 @@ pub trait SecretUseTransport: Send + Sync {
     /// `{"result": …}` or an error object (§15, §1a).
     fn secret_use(&self, params: serde_json::Value) -> Result<zeroize::Zeroizing<Vec<u8>>, String>;
 
+    /// End one program-input start on its original scoped vault route.
+    fn secret_cancel(
+        &self,
+        _request: &crate::local_secret::statement::Request,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        Err("secret.cancel unavailable".into())
+    }
+
     /// Send `params` as a `secret.targets` call and return the reply body.
     fn secret_targets(
         &self,

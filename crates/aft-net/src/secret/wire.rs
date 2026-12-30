@@ -539,7 +539,7 @@ pub(super) fn decode_key(text: &str) -> Result<Vec<u8>, ReplyError> {
 /// characters from the 32-symbol Crockford alphabet, uppercase, with no
 /// padding. The first character is bounded to `0..=7` because the leading
 /// 128-bit timestamp field may not overflow.
-pub(super) fn is_ulid(text: &str) -> bool {
+pub(crate) fn is_ulid(text: &str) -> bool {
     const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let bytes = text.as_bytes();
     bytes.len() == 26

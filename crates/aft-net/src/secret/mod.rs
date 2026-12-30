@@ -24,7 +24,7 @@ pub mod transport;
 pub mod vault;
 pub mod vault_card;
 pub mod wire;
-mod wire_owned;
+pub(crate) mod wire_owned;
 
 pub use consent::{
     file_consent, request_params, withhold_consent, ConsentOutcome, SecretConsentRequest,

@@ -1,31 +1,18 @@
-//! The wait for the person's answer to a sudo card.
+//! The held wait for the person's answer to a command's password card.
 //!
-//! A sudo command is checked first and answers with a plan instead of waiting
+//! The command is checked first and answers with a plan instead of waiting
 //! for the person. The held call waits here, under the same stop signals as
 //! every other permission card, and then dispatches the command again with the
 //! approval. No executor worker, project lane or startup budget is held while
 //! the person decides: only the card's own expiry limits the wait.
 
 use super::*;
-use aft_engine::local_secret::refusal::{NothingGiven, Program, Refusal};
+pub(in crate::subc) use aft_engine::local_secret::password_approval::{
+    is_input_grant, is_sudo_grant, requested, Plan,
+};
+use aft_engine::local_secret::password_approval::{Approval, Failure, Grant};
+use aft_engine::local_secret::refusal::NothingGiven;
 use aft_engine::local_secret::sudo;
-use aft_engine::local_secret::sudo_approval::{SudoGrant, SudoPlan};
-use aft_engine::secret::vault::Material;
-
-pub(in crate::subc) use aft_engine::local_secret::sudo_approval::{is_grant, requested};
-
-type Approved = aft_engine::local_secret::approval::Approved<Material>;
-
-/// The approval a checked sudo command answered that it needs.
-pub(in crate::subc) fn plan(response: &Response) -> Option<SudoPlan> {
-    SudoPlan::from_response(response)
-}
-
-/// The ordinary refusal inside that answer, for a call that can't be held.
-pub(in crate::subc) fn without_plan(mut response: Response) -> Response {
-    SudoPlan::remove_from(&mut response);
-    response
-}
 
 /// Whether a reply can still reach this call after the person answered. A
 /// program that can't receive its result later than its request's first reply
@@ -38,29 +25,15 @@ fn can_wait(call: &HeldCall) -> bool {
         )
 }
 
-fn refused(call: &HeldCall, refusal: Refusal<'_>) -> Option<(Response, Option<String>)> {
-    Some((
-        Response::error(
-            &call.request_id,
-            refusal.code(),
-            refusal.render_for(Program::Sudo),
-        ),
-        None,
-    ))
-}
-
-pub(super) fn unavailable(call: &HeldCall) -> Option<(Response, Option<String>)> {
-    refused(call, Refusal::SecretApprovalUnavailable)
-}
-
-fn not_started() -> Refusal<'static> {
-    Refusal::nothing(Program::Sudo, NothingGiven::SudoNotStarted)
+pub(super) fn unavailable(call: &HeldCall, plan: &Plan) -> Option<(Response, Option<String>)> {
+    Some((plan.refused(&call.request_id, plan.unavailable()), None))
 }
 
 /// Ask the person about `plan` and, if they approve, run the command once.
 pub(super) async fn run<F, Fut>(
     call: &HeldCall,
-    plan: SudoPlan,
+    mut plan: Plan,
+    ordinary: Option<(AskRoute, Vec<String>)>,
     rerun: &mut F,
 ) -> Option<(Response, Option<String>)>
 where
@@ -68,17 +41,32 @@ where
     Fut: Future<Output = Option<(Response, String)>>,
 {
     if !can_wait(call) {
-        return unavailable(call);
+        return unavailable(call, &plan);
     }
     let route_hold = Arc::new(RouteHold::for_call(call));
     // The time a program's person takes counts toward its run's allowance for
     // later permission cards, but doesn't cut this card short.
     let waiting = run_permission_budget(call).map(|budget| budget.wait(call.route, call.corr));
-    let answer = answer(call, plan.clone(), &route_hold).await;
+    let mut answer_result = answer(call, plan.clone(), &route_hold).await;
+    let retry = match &answer_result {
+        Answer::Refused(failure) => plan.stale_retry(failure),
+        _ => None,
+    };
+    if let Some(retry) = retry {
+        // A stale-image retry can hash a file, but does not occupy a project lane.
+        match tokio::task::spawn_blocking(retry).await {
+            Ok(Ok(refreshed)) => {
+                plan = refreshed;
+                answer_result = answer(call, plan.clone(), &route_hold).await;
+            }
+            Ok(Err(failure)) => answer_result = Answer::Refused(failure),
+            Err(_) => answer_result = Answer::Refused(plan.stopped(NothingGiven::SudoNotStarted)),
+        }
+    }
     drop(waiting);
-    let approved = match answer {
+    let approved = match answer_result {
         Answer::Approved(approved) => approved,
-        Answer::Refused(refusal) => return refused(call, refusal),
+        Answer::Refused(refusal) => return Some((plan.refused(&call.request_id, refusal), None)),
         Answer::Abandoned => return None,
     };
     let may_start = {
@@ -86,55 +74,62 @@ where
         let route_hold = Arc::clone(&route_hold);
         move || stop_signal(&call, &route_hold).is_none()
     };
-    let grant = match SudoGrant::new(plan, approved, may_start) {
+    let grant = match Grant::new(plan.clone(), approved, may_start) {
         Ok(grant) => grant,
-        Err(refusal) => return refused(call, refusal),
+        Err(refusal) => return Some((plan.refused(&call.request_id, refusal), None)),
     };
     if approved_command_started(call, grant.id()).await.is_err() {
-        return refused(call, not_started());
+        return Some((
+            plan.refused(&call.request_id, plan.stopped(NothingGiven::SudoNotStarted)),
+            None,
+        ));
     }
-    let route = match access_grants::ask_route(&call.identity) {
-        AskRoute::Consent { .. } => approved_route(call, Vec::new()),
-        other => other,
-    };
-    let running = rerun(route, vec![grant.id().to_owned()]);
+    let (route, mut permissions) = ordinary.unwrap_or_else(|| {
+        let route = match access_grants::ask_route(&call.identity) {
+            AskRoute::Consent { .. } => approved_route(call, Vec::new()),
+            other => other,
+        };
+        (route, Vec::new())
+    });
+    permissions.push(grant.id().to_owned());
+    let running = rerun(route, permissions);
     // The grant outlives the dispatch: an approval that the command didn't take
     // is withdrawn when this call ends, however it ends.
     let result = finish_approved_run(call, &route_hold, running).await;
     drop(grant);
-    result.map(|(response, text)| (response, Some(text)))
+    result.map(|(response, text)| (Plan::without_plan(response), Some(text)))
 }
 
 enum Answer {
-    Approved(Approved),
-    Refused(Refusal<'static>),
+    Approved(Approval),
+    Refused(Failure),
     /// Nobody waits for this call any more; the caller sends nothing.
     Abandoned,
 }
 
-async fn answer(call: &HeldCall, plan: SudoPlan, route_hold: &RouteHold) -> Answer {
+async fn answer(call: &HeldCall, plan: Plan, route_hold: &RouteHold) -> Answer {
     // File no card for a call that ended while its command was being checked.
     if let Some(stop) = stop_signal(call, route_hold) {
-        return stopped(stop);
+        return stopped(&plan, stop);
     }
     let Some(db) = call
         .executor
         .actor_context(&call.identity.root)
         .and_then(|ctx| ctx.db())
     else {
-        return Answer::Refused(Refusal::SecretApprovalUnavailable);
+        return Answer::Refused(plan.unavailable());
     };
     let identity = call.identity.clone();
-    // Every early return below drops this wait, which wipes a password that
-    // arrived meanwhile and withdraws the card. Only a card with the vault's
-    // statement stays open: a late yes counts for the next identical command,
-    // and the vault keeps the password until that command asks for it.
+    let asking = plan.clone();
+    // Dropping the wait wipes anything that arrived meanwhile. The broker
+    // also ends the question unless the vault's signed sudo request can be
+    // reused: a late yes to that card can count for the next identical sudo.
     let mut waiting = sudo::wait_for_person(async move {
-        let (broker, request) = {
+        let wait = {
             let _identity = super::super::secret_consent::SecretIdentityGuard::install(identity);
-            plan.broker(db)?
+            asking.ask(db)?
         };
-        broker.sudo(request).await
+        wait.await
     });
     loop {
         tokio::select! {
@@ -144,34 +139,33 @@ async fn answer(call: &HeldCall, plan: SudoPlan, route_hold: &RouteHold) -> Answ
                     Ok(Ok(approved)) => match stop_signal(call, route_hold) {
                         Some(stop) => {
                             sudo::discard(approved);
-                            stopped(stop)
+                            stopped(&plan, stop)
                         }
                         None => Answer::Approved(approved),
                     },
                     Ok(Err(refusal)) => Answer::Refused(refusal),
                     Err(error) => {
-                        log::warn!("sudo approval wait failed: {error}");
-                        Answer::Refused(not_started())
+                        if matches!(plan, Plan::Sudo(_)) {
+                            log::warn!("sudo approval wait failed: {error}");
+                        }
+                        Answer::Refused(plan.stopped(NothingGiven::SudoNotStarted))
                     }
                 };
             }
             _ = tokio::time::sleep(SIGNAL_POLL) => {
                 if let Some(stop) = stop_signal(call, route_hold) {
-                    return stopped(stop);
+                    return stopped(&plan, stop);
                 }
             }
         }
     }
 }
 
-/// A card for a typed password goes away with the call for every kind of stop. A
-/// dropped connection or a restart can't keep it for a retry as other cards do,
-/// because the key that opens the password exists only in this wait.
-fn stopped(stop: Stop) -> Answer {
+/// Stops drop the current wait. Only a stop that still has a reply route
+/// returns a refusal to the caller.
+fn stopped(plan: &Plan, stop: Stop) -> Answer {
     match stop {
-        Stop::RunEnded => {
-            Answer::Refused(Refusal::nothing(Program::Sudo, NothingGiven::AskerEnded))
-        }
+        Stop::RunEnded => Answer::Refused(plan.stopped(NothingGiven::AskerEnded)),
         Stop::Withdraw | Stop::Detach => Answer::Abandoned,
     }
 }

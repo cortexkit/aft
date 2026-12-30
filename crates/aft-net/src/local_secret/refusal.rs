@@ -8,6 +8,9 @@ pub const OUTPUT_WITHHELD_NOTICE: &str =
     "Output withheld: it could contain an approved secret that AFT can't mask safely here.";
 pub(crate) const COMPUTER_REMOVED: &str = "This computer isn't in the person's CortexKit account any more, so saved keys given for all their computers can't be used here.";
 
+#[path = "program_input_lines.rs"]
+pub mod program_input;
+
 /// The vault takes a limited number of open questions, for each chat and in all.
 /// Its refusal doesn't say which limit was reached.
 const TOO_MANY_OPEN: &str = "Too many questions about saved keys and logins are still open, so nothing was sent. Ask the person to answer or decline them, then try again.";

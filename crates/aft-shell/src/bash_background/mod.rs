@@ -44,6 +44,8 @@ pub mod persistence;
 pub mod process;
 #[cfg(unix)]
 pub(crate) mod profile_steps;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod program_input;
 pub(crate) mod pty_input;
 #[cfg(unix)]
 pub(crate) mod pty_launch_gate;

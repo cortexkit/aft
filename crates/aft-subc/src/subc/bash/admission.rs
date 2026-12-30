@@ -93,15 +93,14 @@ pub fn submit_deferred_bash(
     } else {
         false
     };
-    // A sudo command waits for the person before it starts. Submit it as a call
-    // that can be held, so the wait takes no startup time and no executor lane.
+    // A password card can wait without holding a startup budget or executor lane.
     #[cfg(unix)]
-    let sudo = consent::sudo::requested(&arguments);
+    let password_card = consent::password::requested(&arguments);
     #[cfg(not(unix))]
-    let sudo = false;
+    let password_card = false;
     let program = identity.filter(|identity| {
         escape
-            || sudo
+            || password_card
             || program_approval::may_ask_about_returned_files(executor, identity, &root, &arguments)
             || (identity
                 .run_owner

@@ -2715,7 +2715,12 @@ fn submit_admitted_bash(
                         // Every head keeps the scanner, including a head whose
                         // route has nobody to answer shell questions: its
                         // outside-project and host deny rules still apply.
-                        if (!program_call && !worker_escape) || matches!(bind_trust, BindTrust::Untrusted) {
+                        #[cfg(unix)]
+                        let input = translated.args.get("command").and_then(Value::as_str)
+                            .is_some_and(aft_engine::local_secret::password_approval::is_input_command);
+                        #[cfg(not(unix))]
+                        let input = false;
+                        if (!program_call && !worker_escape && !input) || matches!(bind_trust, BindTrust::Untrusted) {
                             translated.args.insert("permissions_requested".to_string(), Value::Bool(true));
                         }
                         let head = !program_call
