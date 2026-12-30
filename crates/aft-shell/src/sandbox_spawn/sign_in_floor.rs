@@ -15,9 +15,40 @@ struct State {
     generation: u64,
     offers: Vec<Weak<RevokeOffer>>,
     #[cfg(target_os = "linux")]
-    bubblewrap: Option<bool>,
-    #[cfg(target_os = "linux")]
+    bubblewrap: Bubblewrap,
+}
+
+/// What this process has seen of bubblewrap.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Bubblewrap {
+    works: bool,
+    /// Stays set once bubblewrap has worked. A command can make bubblewrap fail,
+    /// for example by using up the user namespaces, and must not thereby get the
+    /// weaker sandbox for the commands after it.
+    required: bool,
     last_probe: Option<Instant>,
+}
+
+#[cfg(target_os = "linux")]
+impl Bubblewrap {
+    /// Look once at the start, then at most once a minute: after a refused
+    /// launch, or while it doesn't work.
+    fn probe_due(&self, refused: bool, now: Instant) -> bool {
+        self.last_probe.is_none_or(|last| {
+            (refused || !self.works)
+                && now.saturating_duration_since(last) >= Duration::from_secs(60)
+        })
+    }
+
+    /// Returns whether bubblewrap has stopped working since the last look.
+    fn record(&mut self, works: bool, now: Instant) -> bool {
+        let lost = self.works && !works;
+        self.works = works;
+        self.required |= works;
+        self.last_probe = Some(now);
+        lost
+    }
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -25,9 +56,11 @@ static STATE: Mutex<State> = Mutex::new(State {
     generation: 0,
     offers: Vec::new(),
     #[cfg(target_os = "linux")]
-    bubblewrap: None,
-    #[cfg(target_os = "linux")]
-    last_probe: None,
+    bubblewrap: Bubblewrap {
+        works: false,
+        required: false,
+        last_probe: None,
+    },
 });
 #[cfg(target_os = "linux")]
 static SANDBOX_REFUSAL: AtomicBool = AtomicBool::new(false);
@@ -72,7 +105,7 @@ pub(crate) fn eligibility() -> Eligibility {
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(target_os = "linux")]
-    if state.bubblewrap != Some(true) {
+    if !state.bubblewrap.works {
         return Eligibility::Refused;
     }
     match state.user_confined {
@@ -106,7 +139,7 @@ pub(crate) fn register(generation: u64, offer: &Arc<RevokeOffer>) -> bool {
         return false;
     }
     #[cfg(target_os = "linux")]
-    if state.bubblewrap != Some(true) {
+    if !state.bubblewrap.works {
         return false;
     }
     state.offers.retain(|offer| offer.strong_count() > 0);
@@ -137,34 +170,64 @@ pub fn probe_bubblewrap() -> bool {
     probe.is_ok_and(|output| output.status.success())
 }
 
+/// Whether commands may start only inside bubblewrap.
 #[cfg(target_os = "linux")]
 pub(crate) fn require_bubblewrap() -> bool {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    match state.bubblewrap {
-        None => {
-            state.bubblewrap = Some(probe_bubblewrap());
-            state.last_probe = Some(Instant::now());
+    let now = Instant::now();
+    if state
+        .bubblewrap
+        .probe_due(SANDBOX_REFUSAL.load(Ordering::Acquire), now)
+    {
+        // Cleared before the look, so that a refusal during it counts for the next.
+        SANDBOX_REFUSAL.store(false, Ordering::Release);
+        if state.bubblewrap.record(probe_bubblewrap(), now) {
+            state.revoke();
         }
-        Some(true)
-            if SANDBOX_REFUSAL.load(Ordering::Acquire)
-                && state
-                    .last_probe
-                    .is_some_and(|last| last.elapsed() >= Duration::from_secs(60)) =>
-        {
-            SANDBOX_REFUSAL.store(false, Ordering::Release);
-            state.last_probe = Some(Instant::now());
-            if !probe_bubblewrap() {
-                state.revoke();
-                state.bubblewrap = Some(false);
-            }
-        }
-        _ => {}
     }
-    state.bubblewrap == Some(true)
+    state.bubblewrap.required
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn note_sandbox_refusal() {
     // The next launch or recovery refreshes the probe outside task locks.
     SANDBOX_REFUSAL.store(true, Ordering::Release);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bubblewrap_that_worked_once_stays_required_when_it_fails() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut bubblewrap = Bubblewrap::default();
+        assert!(bubblewrap.probe_due(false, start));
+        assert!(!bubblewrap.record(true, start));
+        assert!(bubblewrap.required);
+        // While it works, only a refused launch is a reason to look again.
+        assert!(!bubblewrap.probe_due(false, after(600)));
+        assert!(!bubblewrap.probe_due(true, after(59)));
+        assert!(bubblewrap.probe_due(true, after(60)));
+
+        assert!(bubblewrap.record(false, after(60)), "offers are withdrawn");
+        assert!(bubblewrap.required && !bubblewrap.works);
+        assert!(!bubblewrap.probe_due(true, after(119)));
+        assert!(bubblewrap.probe_due(false, after(120)));
+        assert!(!bubblewrap.record(true, after(120)));
+        assert!(bubblewrap.required && bubblewrap.works);
+    }
+
+    #[test]
+    fn a_computer_without_bubblewrap_keeps_the_other_sandbox_until_it_appears() {
+        let start = Instant::now();
+        let mut bubblewrap = Bubblewrap::default();
+        assert!(!bubblewrap.record(false, start));
+        assert!(!bubblewrap.required);
+        let later = start + Duration::from_secs(60);
+        assert!(bubblewrap.probe_due(false, later));
+        assert!(!bubblewrap.record(true, later));
+        assert!(bubblewrap.required);
+    }
 }
