@@ -277,6 +277,7 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 scripts/test-ci-rust-quality.py
           python3 -m unittest discover -s scripts/lib -p test_module_page.py -v
+          python3 -m unittest discover -s scripts/lib -p test_version_sync.py -v
           python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/telemetry -p test_mac_cost_gate.py -v

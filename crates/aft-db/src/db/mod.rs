@@ -514,6 +514,19 @@ impl OpenError {
         }
         Self::Sqlite(error).recorded_at(path)
     }
+
+    /// The error of a start-up step that ran on `pool` before it was published.
+    /// The step's own guard may have noted the damage as one part of an open
+    /// database, but this database never becomes usable.
+    pub fn before_publishing(pool: &DbMutex, path: &Path, error: rusqlite::Error) -> Self {
+        if !damage::is_damage(&error) {
+            return Self::Sqlite(error);
+        }
+        if let Ok(conn) = pool.lock() {
+            conn.stop_writes();
+        }
+        Self::Damaged(damage::record_unpublished(path, &error.to_string()))
+    }
 }
 
 impl std::error::Error for OpenError {}

@@ -160,7 +160,8 @@ impl Found {
             || metadata.remote.is_some()
             || !(paths
                 || windows_msys
-                || failed && (app_launch || login || saved_key_write || macos_exec))
+                || saved_key_write
+                || failed && (app_launch || login || macos_exec))
         {
             return Self::default();
         }
@@ -189,7 +190,7 @@ impl Found {
                 };
             }
         }
-        if !failed && !paths {
+        if !failed && !paths && !saved_key_write {
             return Self::default();
         }
         let output = buffer
@@ -205,7 +206,9 @@ impl Found {
                 })
                 .flatten()
                 .or_else(|| closed_login::find_place(metadata, &lines, enforced, failed)),
-            saved_key_write: failed && saved_key_write && saved_key_write::shown(&lines),
+            // A script can go on after a refused write and still end well. Why
+            // the write was refused is the same then.
+            saved_key_write: saved_key_write && saved_key_write::shown(&lines),
             macos_exec_refusal: (failed && macos_exec)
                 .then(|| MacosExecRefusal::find(buffer, can_ask))
                 .flatten(),

@@ -31,6 +31,9 @@ _operator_gh_resolve_path() {
 _operator_gh_is_shim_path() {
   case "$1" in
     */cortexkit/aft/shims/*) return 0 ;;
+    # The folder that AFT gives one command or one of its own processes; the
+    # same names as in aft_base::pinned_executable::is_image_shims_dir.
+    */startup-image/shims/* | */aft-pinned-*/shims/*) return 0 ;;
     *) return 1 ;;
   esac
 }

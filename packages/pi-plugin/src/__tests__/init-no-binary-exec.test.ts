@@ -329,7 +329,16 @@ describe.serial.skipIf(process.platform === "win32")(
         ...(scenario === "OMP with marker" ? { registerFileWriteFallback: () => {} } : {}),
       });
 
+      const shared = globalThis as Record<symbol, unknown>;
+      const stepsAside = Symbol.for("cortexkit.steps-aside/v1");
+      // An earlier start in this process stepped aside.
+      shared[stepsAside] = new Set(["@cortexkit/aft-pi"]);
       await (await loadPlugin())(pi);
+      const announced = shared[stepsAside];
+      delete shared[stepsAside];
+      if (scenario !== "OMP with marker") {
+        expect(announced).toEqual(new Set(scenario === "Pi takeover" ? ["@cortexkit/aft-pi"] : []));
+      }
       if (scenario === "Pi takeover") {
         expect(notify.mock.calls).toEqual([
           [

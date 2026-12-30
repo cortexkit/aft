@@ -210,7 +210,7 @@ impl App {
         .map_err(|error| OpenError::after_open(&opened, path, error))?;
         let conn = Arc::new(DbMutex::new(opened));
         crate::db::call_ledger::recover_pool_once(&conn)
-            .map_err(|error| OpenError::from(error).recorded_at(path))?;
+            .map_err(|error| OpenError::before_publishing(&conn, path, error))?;
         crate::db::deferred_checkpoint::register_shared(&conn);
         // Take the App slot before the configure-epoch mutex. The epoch mutex
         // orders the swap against a newer configure, but never covers SQLite
@@ -571,6 +571,39 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(saved.command, "test command");
+        });
+    }
+
+    /// The recovery of lost calls runs on a connection that isn't published
+    /// yet. If it meets damage, no part of the database is usable: AFT must not
+    /// call it partly damaged, open it again and again, or write to it.
+    #[test]
+    fn damage_met_by_the_start_up_recovery_closes_the_database_until_the_next_start() {
+        use crate::db::call_ledger as ledger;
+
+        ledger::with_provider_for_test(|| {
+            let storage = tempfile::tempdir().unwrap();
+            let path = storage.path().join("aft.db");
+            let key = ledger::Key {
+                carrier: "direct".into(),
+                call_key: "key".into(),
+            };
+            let db = crate::db::open(&path).unwrap();
+            ledger::admit(&db, &key, "args", None, ledger::State::DispatchStarted).unwrap();
+            drop(db);
+            damage::overwrite_root_page_for_test(&path, "call_ledger");
+            drop(crate::db::open(&path).expect("opening alone doesn't read this page"));
+            let before = std::fs::read(&path).unwrap();
+
+            let app = App::default_shared();
+            for _ in 0..2 {
+                let Err(OpenError::Damaged(found)) = app.open_db(&path) else {
+                    panic!("the damaged journal must stop the opening");
+                };
+                assert!(!found.opened, "{found:?}");
+            }
+            assert!(damage::unusable(&path).is_some());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
         });
     }
 

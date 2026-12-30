@@ -1,9 +1,10 @@
 {
-  "slice_class": "non_ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": [
-    "harness-goldens"
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
   ],
-  "note": "Folder choice on file cards, saved passwords for programs, delete guards, fewer file questions, and less memory after many edits. Search itself is untouched."
+  "fenced_files": [],
+  "note": "Folder choice on file cards, saved passwords for programs, delete guards, fewer file questions, less memory after many edits, and a damaged database that closes only its own calls. In the search files only a test names its setting; candidates, scoring, order and rendering stay. Ranked rows must stay byte-identical to the committed reference."
 }
