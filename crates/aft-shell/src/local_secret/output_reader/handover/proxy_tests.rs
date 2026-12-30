@@ -123,6 +123,8 @@ async fn output_reader_handover_keeps_periodic_https_requests_working_across_two
         });
     }
     let mut client = command.spawn().unwrap();
+    // The command builder still owns copies of both pipe writers after spawn.
+    drop(command);
     let leader = ProcessIdentity::from_peer_pid(client.id()).unwrap();
     proxy.arm_command(client.id()).unwrap();
     let (listener, bytes) = proxy.export_setup().unwrap();
@@ -168,14 +170,32 @@ async fn output_reader_handover_keeps_periodic_https_requests_working_across_two
         .unwrap();
         lease = replacement;
     }
-    assert!(client.wait().unwrap().success());
+    assert!(wait_for_exit(&mut client, Duration::from_secs(60)).success());
     drop((proxy, lease, started.control, started.writers));
     let mut child = started.child;
-    assert!(child.wait().unwrap().success());
+    assert!(wait_for_exit(&mut child, Duration::from_secs(5)).success());
     let output = std::fs::read_to_string(path("out")).unwrap();
     assert!(!output.contains(std::str::from_utf8(K1).unwrap()));
     let ok = output.matches("REQUEST-OK").count();
     let failed = output.matches("REQUEST-FAILED").count();
     assert_eq!(ok + failed, 12, "{output}");
     assert!(failed <= 2, "{output}");
+}
+
+fn wait_for_exit(child: &mut std::process::Child, limit: Duration) -> std::process::ExitStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "handover fixture child {} did not exit within {limit:?}",
+                child.id()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
