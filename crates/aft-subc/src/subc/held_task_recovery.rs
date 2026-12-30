@@ -258,7 +258,9 @@ pub(super) fn start(
     // recovery and bounded registry replay scans all stay off the route loop.
     tokio::task::spawn_blocking(move || {
         let replayed = recover(&app, &executor, &push_senders, &storage).unwrap_or_else(|error| {
-            log::warn!("held task startup recovery failed: {error}");
+            if app.database_damage().is_none() {
+                log::warn!("held task startup recovery failed: {error}");
+            }
             Vec::new()
         });
         on_replayed(&replayed);

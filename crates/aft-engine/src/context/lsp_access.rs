@@ -56,6 +56,7 @@ impl App {
         Self {
             local_secret_masks: Arc::default(),
             db: parking_lot::Mutex::new(None),
+            db_path: parking_lot::Mutex::new(None),
             grant_revokes: Arc::default(),
             subc_connection: Default::default(),
             history_roots: Default::default(),

@@ -173,14 +173,16 @@ pub(super) fn begin_approved_call(
             crate::db::store_journal::append(journal);
             Ok(())
         }
-        result => Err(crate::protocol::Response::error(
-            request_id,
-            "database_unavailable",
-            match result {
-                Err(error) => error,
-                _ => "Durable authorization transition was not applied".to_owned(),
-            },
-        )),
+        result => Err(ctx.database_damage_refusal(request_id).unwrap_or_else(|| {
+            crate::protocol::Response::error(
+                request_id,
+                "database_unavailable",
+                match result {
+                    Err(error) => error,
+                    _ => "Durable authorization transition was not applied".to_owned(),
+                },
+            )
+        })),
     }
 }
 

@@ -2,6 +2,7 @@
 
 mod causes;
 mod config;
+mod damaged_database;
 mod plugins;
 #[cfg(any(target_os = "linux", test))]
 mod sandbox;
@@ -50,7 +51,7 @@ fn run_module(args: &[OsString]) -> ExitCode {
         .as_deref()
         .zip(user_file)
         .map(|(home, name)| home.join("cortexkit").join(name));
-    let check = |_: cortexkit_doctor::Mode| {
+    let check = |mode: cortexkit_doctor::Mode| {
         let mut findings = Vec::new();
         // Index pauses live in the daemon, not on disk. The human doctor can
         // ask the daemon about them; doctor/v1 must not connect to it.
@@ -66,6 +67,7 @@ fn run_module(args: &[OsString]) -> ExitCode {
             )));
             if let Ok(module) = module {
                 findings.extend(store::finding(&module));
+                findings.extend(damaged_database::finding(module.path(), mode));
             }
         }
         if let Some((home, name)) = config_home

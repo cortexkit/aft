@@ -134,9 +134,13 @@ pub fn register_shared(pool: &Arc<DbMutex>) {
     let stats = conn.checkpoint_stats();
     let feedback = conn.checkpoint_feedback();
     conn.set_checkpoint_owner(Box::new(move || {
-        let Some(_resident) = weak.upgrade() else {
+        // Held until the checkpoint ends, so that it is never the only connection.
+        let Some(resident) = weak.upgrade() else {
             return true;
         };
+        if resident.is_damaged() {
+            return true;
+        }
         let ticket = feedback.begin();
         let (finished, result) = checkpoint_shared(&path, identity, &stats);
         #[cfg(any(test, feature = "test-support"))]

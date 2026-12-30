@@ -37,6 +37,31 @@ impl BgTaskRegistry {
         self.dual_write_task_tracked(paths, metadata, self.task_row_ticket(paths, metadata));
     }
 
+    /// Writing the task's row, before its process exists, can be what finds
+    /// aft.db damaged. A command doesn't run without its record in the
+    /// database, so end the task here, like a process that couldn't start.
+    pub(in crate::bash_background) fn refuse_unrecorded_start(
+        &self,
+        metadata: &mut PersistedTask,
+        paths: &TaskPaths,
+        canonical_project_root: &Path,
+    ) -> Option<RegistryError> {
+        let pool = self.inner.db_pool.read().ok()?.clone()?;
+        if !pool.is_damaged() {
+            return None;
+        }
+        let error = crate::db::damage::REFUSAL.to_owned();
+        if super::super::spawn_receipt_committed() {
+            metadata.notify_on_completion = true;
+            metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
+            let _ = self.persist_task(paths, metadata);
+            self.register_failed_local_launch(metadata, paths, canonical_project_root.into());
+        } else {
+            let _ = delete_task_bundle(paths);
+        }
+        Some(error.into())
+    }
+
     pub(super) fn task_row_ticket(
         &self,
         paths: &TaskPaths,

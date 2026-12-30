@@ -6,6 +6,7 @@ use cortexkit_causes::{Causes, Value, MAX_CAUSES, MAX_SAFE_INTEGER};
 /// and an actual degradation outranks a notice on an otherwise healthy report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::subc) enum Reason {
+    DatabaseDamaged,
     DiskFull,
     WatchGap,
     WatchGapUnconfirmed,
@@ -33,6 +34,7 @@ pub(in crate::subc) enum Reason {
 impl Reason {
     pub(in crate::subc) fn text(self) -> &'static str {
         match self {
+            Self::DatabaseDamaged => crate::db::damage::SUMMARY,
             Self::DiskFull => "The disk is full. Agent Foundational Toolkit works, but its search may miss the newest changes until there's space again.",
             Self::WatchGap => "Agent Foundational Toolkit may have missed a message about a command. The command isn't affected; check its output directly.",
             Self::WatchGapUnconfirmed => "Agent Foundational Toolkit is checking whether it missed a message about a running command. There's nothing to do.",
@@ -57,6 +59,26 @@ impl Reason {
             Self::PreparingIndexes => "Agent Foundational Toolkit is preparing indexes for your projects. You can keep using its tools meanwhile.",
         }
     }
+}
+
+/// A damaged database outranks every other state: edits and commands are
+/// refused until the next start. The file's place is for operators only.
+pub(super) fn apply_database_damage(
+    app: &crate::context::App,
+    report: &mut HealthReport,
+) -> Option<Reason> {
+    let damage = app.database_damage()?;
+    report.status = subc_protocol::session::HealthStatus::Failing;
+    let found = format!(
+        "The database {} is damaged ({}); it was not changed.",
+        damage.path.display(),
+        damage.error
+    );
+    report.detail = Some(match report.detail.take() {
+        Some(detail) => format!("{found} {detail}"),
+        None => found,
+    });
+    Some(Reason::DatabaseDamaged)
 }
 
 fn pick(reasons: impl IntoIterator<Item = Reason>) -> Vec<Reason> {
@@ -157,7 +179,8 @@ impl Reason {
                 .with_value("model", Value::thing("qwen3-embedding-0.6b"))
                 .with_value("download", Value::size(1_203_010_848)),
             Self::MeaningNeedsEngine => cause.with_value("module", Value::thing("synapse")),
-            Self::DiskFull
+            Self::DatabaseDamaged
+            | Self::DiskFull
             | Self::WatchGap
             | Self::WatchGapUnconfirmed
             | Self::BusUnavailable

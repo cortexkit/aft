@@ -1727,6 +1727,7 @@ pub struct App {
     /// actor points at this handle so roots do not open duplicate SQLite/WAL
     /// descriptors for the same database.
     db: parking_lot::Mutex<database_retry::AppDbSlot>,
+    db_path: parking_lot::Mutex<Option<PathBuf>>,
     grant_revokes: Arc<aft_shell::late_result_bus::grant_revokes::Gate>,
     /// The authenticated module connection's endpoint, independent of model
     /// backend configuration. Consumer routes must use this same daemon.
@@ -1873,35 +1874,10 @@ impl App {
         }
     }
 
-    pub fn db(&self) -> Option<Arc<DbMutex>> {
-        self.db.lock().as_ref().map(|(_, conn)| Arc::clone(conn))
-    }
-
-    /// [`Self::db`] without waiting for the handle slot: the outer `None`
-    /// means another thread holds it right now. The subc frame loop's
-    /// maintenance sweep uses this and skips its database chores for the tick.
-    pub fn try_db(&self) -> Option<Option<Arc<DbMutex>>> {
-        self.db
-            .try_lock()
-            .map(|slot| slot.as_ref().map(|(_, conn)| Arc::clone(conn)))
-    }
-
     #[cfg(feature = "test-support")]
     pub(crate) fn with_database_slot_locked_for_test(&self, f: impl FnOnce()) {
         let _slot = self.db.lock();
         f();
-    }
-
-    /// The resident handle only when it was opened for `path`. Callers that must
-    /// not open a second connection to a file this process already holds use
-    /// this to tell "holding it" from "holding some other database".
-    pub fn db_for_path(&self, path: &Path) -> Option<Arc<DbMutex>> {
-        let key = database_path_key(path);
-        self.db
-            .lock()
-            .as_ref()
-            .filter(|(existing_path, _)| existing_path == &key)
-            .map(|(_, conn)| Arc::clone(conn))
     }
 
     pub(crate) fn watcher_started(&self) {
@@ -4736,27 +4712,6 @@ impl AppContext {
             .take();
         if let Some(hook) = hook {
             hook();
-        }
-    }
-
-    pub fn database_runtime_failed(&self) -> bool {
-        matches!(
-            self.database_runtime_state.load(Ordering::Acquire),
-            3 | 4 | 5
-        )
-    }
-
-    pub fn database_runtime_unavailable_reason(&self) -> Option<String> {
-        match self.database_runtime_state.load(Ordering::Acquire) {
-            1 => Some("project persistence is still initializing".into()),
-            3 | 4 | 5 => Some(
-                self.database_runtime_failure
-                    .lock()
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "project persistence could not be opened".into()),
-            ),
-            _ => None,
         }
     }
 
@@ -12529,6 +12484,8 @@ pub fn start_runner_harness_copy(
         .spawn(move || {
             let db = match app.open_db(&path) {
                 Ok(db) => db,
+                // Whoever finds the file damaged logs it once.
+                Err(crate::db::OpenError::Damaged(_)) => return,
                 Err(error) => {
                     log::warn!("canonical runner harness key copy skipped: {error}");
                     return;

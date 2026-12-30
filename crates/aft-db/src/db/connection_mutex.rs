@@ -16,6 +16,7 @@ use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::panic::Location;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,7 @@ pub struct DbMutex {
     policy_uses: super::remote_exec::PendingPolicyUses,
     /// How far this process has swept the database's call ledger.
     ledger_swept: super::call_ledger::SweptThrough,
+    damaged: AtomicBool,
 }
 
 impl DbMutex {
@@ -65,7 +67,25 @@ impl DbMutex {
             identity: OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             policy_uses: Default::default(),
             ledger_swept: Default::default(),
+            damaged: AtomicBool::new(false),
         }
+    }
+
+    /// Whether SQLite met a damaged part of the file on this connection. It
+    /// takes no more writes from then on; see [`super::damage`].
+    pub fn is_damaged(&self) -> bool {
+        self.damaged.load(Ordering::Acquire)
+    }
+
+    fn close_damaged(&self, connection: &TrackedConnection, error: &str) {
+        if self.is_damaged() {
+            return;
+        }
+        connection.stop_writes();
+        if let Some(path) = connection.path().filter(|path| !path.is_empty()) {
+            super::damage::record(Path::new(path), error);
+        }
+        self.damaged.store(true, Ordering::Release);
     }
 
     /// The folder holding the primary database, without waiting for SQLite.
@@ -93,8 +113,12 @@ impl DbMutex {
     pub fn lock(&self) -> LockResult<DbGuard<'_>> {
         let site = Location::caller();
         match self.inner.lock() {
-            Ok(guard) => Ok(DbGuard::new(guard, site)),
-            Err(poisoned) => Err(PoisonError::new(DbGuard::new(poisoned.into_inner(), site))),
+            Ok(guard) => Ok(DbGuard::new(guard, site, self)),
+            Err(poisoned) => Err(PoisonError::new(DbGuard::new(
+                poisoned.into_inner(),
+                site,
+                self,
+            ))),
         }
     }
 
@@ -104,9 +128,9 @@ impl DbMutex {
     pub fn try_lock(&self) -> TryLockResult<DbGuard<'_>> {
         let site = Location::caller();
         match self.inner.try_lock() {
-            Ok(guard) => Ok(DbGuard::new(guard, site)),
+            Ok(guard) => Ok(DbGuard::new(guard, site, self)),
             Err(TryLockError::Poisoned(poisoned)) => Err(TryLockError::Poisoned(PoisonError::new(
-                DbGuard::new(poisoned.into_inner(), site),
+                DbGuard::new(poisoned.into_inner(), site, self),
             ))),
             Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
         }
@@ -153,6 +177,7 @@ pub struct DbGuard<'a> {
     /// Released by hand in `drop`, before the warning is written, so logging
     /// never extends the hold it reports.
     guard: ManuallyDrop<MutexGuard<'a, TrackedConnection>>,
+    owner: &'a DbMutex,
     site: &'static Location<'static>,
     acquired: Instant,
     /// Identifies this guard's own record among the thread's active ones, so
@@ -161,7 +186,11 @@ pub struct DbGuard<'a> {
 }
 
 impl<'a> DbGuard<'a> {
-    fn new(guard: MutexGuard<'a, TrackedConnection>, site: &'static Location<'static>) -> Self {
+    fn new(
+        guard: MutexGuard<'a, TrackedConnection>,
+        site: &'static Location<'static>,
+        owner: &'a DbMutex,
+    ) -> Self {
         let hold_id = NEXT_HOLD_ID
             .try_with(|next| {
                 let id = next.get();
@@ -176,6 +205,7 @@ impl<'a> DbGuard<'a> {
         });
         Self {
             guard: ManuallyDrop::new(guard),
+            owner,
             site,
             acquired: Instant::now(),
             hold_id,
@@ -217,6 +247,13 @@ impl Drop for DbGuard<'_> {
             .flatten()
             .unwrap_or_default();
         let store = self.guard.store().label();
+        if let Some(error) = sql
+            .damage
+            .filter(|_| self.guard.store() == super::SqliteStore::AftDb)
+        {
+            // Before the release, so that no other thread writes in between.
+            self.owner.close_damaged(&self.guard, error);
+        }
         // SAFETY: `guard` is dropped exactly once, here, and never used again.
         unsafe { ManuallyDrop::drop(&mut self.guard) };
         let hold = Hold {
@@ -241,6 +278,8 @@ pub struct SqlDuringHold {
     pub slowest: Duration,
     /// The start of the slowest statement's SQL text, whitespace collapsed.
     pub slowest_sql: String,
+    /// SQLite's words for a damaged part of the file that a statement met.
+    pub damage: Option<&'static str>,
 }
 
 impl SqlDuringHold {
@@ -260,6 +299,20 @@ thread_local! {
     /// finished; a released guard removes only its own entry.
     static ACTIVE_HOLDS: RefCell<Vec<(u64, SqlDuringHold)>> = const { RefCell::new(Vec::new()) };
     static NEXT_HOLD_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Called from SQLite's error log, on the thread whose statement met a damaged
+/// part of a file. It runs inside SQLite, so it only leaves a note for the
+/// release of the guard taken last. A database that this thread uses without a
+/// guard has its own error handling.
+pub(super) fn note_damage(error: &'static str) {
+    let _ = ACTIVE_HOLDS.try_with(|holds| {
+        if let Ok(mut holds) = holds.try_borrow_mut() {
+            if let Some((_, hold)) = holds.last_mut() {
+                hold.damage.get_or_insert(error);
+            }
+        }
+    });
 }
 
 /// Called by the SQLite profile hook of a tracked `aft.db` connection when a

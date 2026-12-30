@@ -589,6 +589,16 @@ fn handle_projected(
                     }
                 }
             }
+            if ctx.app().database_damage().is_some() {
+                return Response::error(
+                    &req.id,
+                    "database_unavailable",
+                    format!(
+                        "No finished record of {task_id} can be read. {}",
+                        crate::db::damage::REFUSAL
+                    ),
+                );
+            }
             if let Some(reason) = &store_unavailable {
                 return Response::error(&req.id, "database_unavailable", format!(
                     "Store unavailable: {reason}; no readable finished task bundle for {task_id}. Running tasks require the store to recover.",

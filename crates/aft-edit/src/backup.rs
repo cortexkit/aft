@@ -22,6 +22,7 @@ pub mod boundary;
 mod bridge_fixture;
 mod capture_reads;
 mod case_changes;
+mod database;
 mod depth;
 mod entry_meta;
 mod history_reads;
@@ -1249,12 +1250,6 @@ impl BackupStore {
     }
 
     #[doc(hidden)]
-    pub fn uses_db_pool(&self, conn: &Arc<DbMutex>) -> bool {
-        self.db_pool
-            .read()
-            .is_ok_and(|slot| slot.as_ref().is_some_and(|pool| Arc::ptr_eq(pool, conn)))
-    }
-
     pub fn set_db_pool(&self, conn: Arc<DbMutex>) {
         crate::db::deferred_checkpoint::register_shared(&conn);
         if let Ok(mut slot) = self.db_pool.write() {
@@ -2339,12 +2334,6 @@ impl BackupStore {
         (format!("backup-{}", n), order)
     }
 
-    fn db_pool_and_harness(&self) -> Option<(Arc<DbMutex>, String)> {
-        let pool = self.db_pool.read().ok().and_then(|slot| slot.clone())?;
-        let harness = self.effective_db_harness()?;
-        Some((pool, harness))
-    }
-
     /// Harness namespace of the on-disk store for the current request: the
     /// issuing route's harness when one is installed, else the configured one.
     /// A store configured without a harness keeps its unscoped layout.
@@ -2868,6 +2857,7 @@ impl BackupStore {
         if std::mem::take(&mut self.release_after_next_snapshot) {
             self.release_session_memory(session);
         }
+        self.refuse_damaged_database()?;
         Ok(true)
     }
 

@@ -19,14 +19,17 @@ use super::{accept_fake_module, ack_catalog_update};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
+const SUMMARY: &str = "Agent Foundational Toolkit's database is damaged, so it can't edit files or run commands. Run `ck doctor`.";
+const REFUSAL: &str = "Agent Foundational Toolkit's database is damaged, so it can't edit files or run commands. Reading and searching still work. Run `ck doctor`.";
+
 #[derive(Clone, Copy, Debug)]
 enum Damage {
+    /// Rubbish instead of the first 100 bytes.
     Header,
-    /// The root page of a table that is read while a project is bound.
-    Page,
-    /// The root page of a table that is first read by a later call.
-    LatePage,
+    /// Rubbish instead of the root page of this table or index.
+    Page(&'static str),
     Empty,
+    /// Only the first half of the file is left.
     Truncated,
 }
 
@@ -82,15 +85,14 @@ fn seed_database(path: &Path, damage: Damage) {
     let page_size: i64 = conn
         .pragma_query_value(None, "page_size", |r| r.get(0))
         .unwrap();
-    let table = if matches!(damage, Damage::LatePage) {
-        "backups"
-    } else {
-        "bash_tasks"
+    let object = match damage {
+        Damage::Page(object) => object,
+        _ => "bash_tasks",
     };
     let page: i64 = conn
         .query_row(
             "SELECT rootpage FROM sqlite_schema WHERE name = ?1",
-            [table],
+            [object],
             |r| r.get(0),
         )
         .unwrap();
@@ -100,7 +102,7 @@ fn seed_database(path: &Path, damage: Damage) {
     assert!(bytes.starts_with(b"SQLite format 3\0"));
     match damage {
         Damage::Header => bytes[..100].fill(0xa7),
-        Damage::Page | Damage::LatePage => {
+        Damage::Page(_) => {
             assert!(page > 1 && page * page_size < bytes.len());
             bytes[(page - 1) * page_size..page * page_size].fill(0xa7);
         }
@@ -192,19 +194,9 @@ async fn health(stream: &mut TcpStream, corr: u64, ready: &mut Option<bool>) -> 
     body
 }
 
-const CALLS: [&str; 7] = [
-    "read",
-    "grep",
-    "edit",
-    "bash",
-    "bash_status",
-    "undo",
-    "read",
-];
-
-fn arguments(name: &str, fixture: &Fixture) -> Value {
+fn arguments(tool: &str, fixture: &Fixture) -> Value {
     let probe = fixture.root.join("probe.txt");
-    match name {
+    match tool {
         "read" => json!({ "path": probe }),
         "grep" => json!({ "pattern": "alpha" }),
         "edit" => {
@@ -212,90 +204,200 @@ fn arguments(name: &str, fixture: &Fixture) -> Value {
         }
         "bash" => json!({ "command": "echo ran > ran.txt", "description": "Writing a marker" }),
         "bash_status" => json!({ "taskId": "bash-0000000000000001" }),
-        "undo" => json!({ "op": "undo", "path": probe }),
+        "safety" => json!({ "op": "undo", "path": probe }),
         other => unreachable!("{other}"),
     }
 }
 
-fn clip(value: &Value) -> String {
-    value.to_string().chars().take(700).collect()
+/// The shipped program behind a stand-in daemon, with one project bound.
+struct Session {
+    module: Module,
+    stream: TcpStream,
+    ready: Option<bool>,
+    corr: u64,
 }
 
-async fn observe(damage: Damage) {
-    let fixture = Fixture::new(damage);
-    let before = fixture.checksum();
-    let (mut module, listener, key, daemon_id) = spawn_module(&fixture).await;
-    let (mut stream, hello) = tokio::time::timeout(
-        DEADLINE,
-        accept_fake_module(
-            &listener,
-            &key,
-            &daemon_id,
-            &["scope.describe", "catalog.update"],
-            &[],
-        ),
-    )
-    .await
-    .expect("module registers");
-    let mut ready = hello.manifest.ready;
-    println!("## {damage:?}: registered ready={ready:?}");
-    for corr in 10..14 {
-        println!(
-            "health before bind: {}",
-            clip(&health(&mut stream, corr, &mut ready).await)
-        );
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+impl Session {
+    async fn start(fixture: &Fixture) -> Self {
+        let (module, listener, key, daemon_id) = spawn_module(fixture).await;
+        let (stream, hello) = tokio::time::timeout(
+            DEADLINE,
+            accept_fake_module(
+                &listener,
+                &key,
+                &daemon_id,
+                &["scope.describe", "catalog.update"],
+                &[],
+            ),
+        )
+        .await
+        .expect("the module registers");
+        Self {
+            module,
+            stream,
+            ready: hello.manifest.ready,
+            corr: 10,
+        }
     }
-    println!(
-        "ready={ready:?} files={:?} unchanged={}",
-        fixture.files(),
-        before == fixture.checksum()
-    );
-    send_route_bind(&mut stream, 1, 20, &fixture.root).await;
-    let frame = reply(&mut stream, 20, &mut ready).await;
-    println!(
-        "bind: {:?} {}",
-        frame.header.ty,
-        clip(&tool_result_body(&frame))
-    );
-    for (index, name) in CALLS.into_iter().enumerate() {
-        let corr = 100 + index as u64;
-        let tool = if name == "undo" { "safety" } else { name };
-        send_registered_tool_call(&mut stream, 1, corr, tool, arguments(name, &fixture), true)
-            .await;
-        let frame = reply(&mut stream, corr, &mut ready).await;
-        println!(
-            "{name}: {:?} {}",
-            frame.header.ty,
-            clip(&tool_result_body(&frame))
-        );
+
+    async fn health(&mut self) -> Value {
+        self.corr += 1;
+        health(&mut self.stream, self.corr, &mut self.ready).await
     }
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    println!(
-        "health after: {}",
-        clip(&health(&mut stream, 200, &mut ready).await)
-    );
-    println!(
-        "alive={:?} files={:?} unchanged={} probe={:?} ran={}",
-        module.0.try_wait().unwrap(),
-        fixture.files(),
-        before == fixture.checksum(),
-        fs::read_to_string(fixture.root.join("probe.txt")),
-        fixture.root.join("ran.txt").exists()
-    );
+
+    /// Ask until the answer says `failing`. The database is opened beside the
+    /// connection, so the first answer can come before that.
+    async fn failing_health(&mut self, fixture: &Fixture) {
+        let started = std::time::Instant::now();
+        let health = loop {
+            let health = self.health().await;
+            if health["status"] == "failing" {
+                break health;
+            }
+            assert!(started.elapsed() < DEADLINE, "{health}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(health["summary"], SUMMARY);
+        assert_eq!(health["causes"][0]["code"], "database_damaged");
+        let detail = health["detail"].as_str().unwrap();
+        assert!(detail.contains(fixture.db.to_str().unwrap()), "{detail}");
+    }
+
+    async fn bind(&mut self, fixture: &Fixture) {
+        self.corr += 1;
+        send_route_bind(&mut self.stream, 1, self.corr, &fixture.root).await;
+        let frame = reply(&mut self.stream, self.corr, &mut self.ready).await;
+        assert_eq!(frame.header.ty, FrameType::Response);
+    }
+
+    async fn call(&mut self, tool: &str, fixture: &Fixture) -> Value {
+        self.corr += 1;
+        let arguments = arguments(tool, fixture);
+        send_registered_tool_call(&mut self.stream, 1, self.corr, tool, arguments, true).await;
+        let frame = reply(&mut self.stream, self.corr, &mut self.ready).await;
+        tool_result_body(&frame)["structuredContent"].clone()
+    }
+}
+
+fn assert_refused(answer: &Value) {
+    assert_eq!(answer["success"], false, "{answer}");
+    assert_eq!(answer["code"], "database_unavailable", "{answer}");
+    assert_eq!(answer["message"], REFUSAL, "{answer}");
+}
+
+/// The damage is logged once, and nothing else repeats SQLite's words.
+fn assert_logged_once(fixture: &Fixture) {
     let log = fs::read_to_string(fixture.home.path().join("module.log")).unwrap();
-    for line in log
+    let lines: Vec<_> = log
         .lines()
-        .filter(|l| l.contains("database") || l.contains("aft.db") || l.contains("malformed"))
-        .take(40)
-    {
-        println!("  log: {}", line.chars().take(400).collect::<String>());
+        .filter(|line| {
+            ["database is damaged", "malformed", "not a database"]
+                .iter()
+                .any(|words| line.contains(words))
+        })
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+async fn damaged_at_the_start(damage: Damage) {
+    let fixture = Fixture::new(damage);
+    let before = fixture.checksum();
+    let mut session = Session::start(&fixture).await;
+    session.failing_health(&fixture).await;
+    session.bind(&fixture).await;
+    assert_eq!(session.ready, Some(true), "reading needs routes");
+    for tool in ["read", "grep"] {
+        let answer = session.call(tool, &fixture).await;
+        assert_eq!(answer["success"], true, "{tool}: {answer}");
+    }
+    for tool in ["edit", "bash", "safety", "bash", "edit"] {
+        assert_refused(&session.call(tool, &fixture).await);
+    }
+    let status = session.call("bash_status", &fixture).await;
+    assert_eq!(status["code"], "database_unavailable", "{status}");
+    assert!(status["message"].as_str().unwrap().ends_with(REFUSAL));
+    session.failing_health(&fixture).await;
+
+    assert!(session.module.0.try_wait().unwrap().is_none());
+    assert_eq!(fixture.checksum(), before);
+    let probe = fs::read_to_string(fixture.root.join("probe.txt")).unwrap();
+    assert_eq!(probe, "alpha\nbeta\n");
+    assert!(!fixture.root.join("ran.txt").exists());
+    assert_logged_once(&fixture);
+    drop(session);
+    assert_eq!(fixture.checksum(), before);
+    for name in fixture.files() {
+        assert!(
+            ["aft.db", "aft.db-wal", "aft.db-shm"].contains(&name.as_str()),
+            "{name}"
+        );
     }
 }
 
-fn observe_standalone(damage: Damage) {
-    let fixture = Fixture::new(damage);
-    let before = fixture.checksum();
+#[test]
+fn damaged_database_header_keeps_the_module_reading() {
+    runtime().block_on(damaged_at_the_start(Damage::Header));
+}
+
+#[test]
+fn damaged_database_page_met_at_the_start_keeps_the_module_reading() {
+    runtime().block_on(damaged_at_the_start(Damage::Page("bash_tasks")));
+}
+
+#[test]
+fn damaged_database_cut_in_half_keeps_the_module_reading() {
+    runtime().block_on(damaged_at_the_start(Damage::Truncated));
+}
+
+#[test]
+fn damaged_database_test_accepts_an_empty_file_as_a_new_database() {
+    runtime().block_on(async {
+        let fixture = Fixture::new(Damage::Empty);
+        let mut session = Session::start(&fixture).await;
+        session.bind(&fixture).await;
+        for tool in ["edit", "bash"] {
+            let answer = session.call(tool, &fixture).await;
+            assert_eq!(answer["success"], true, "{tool}: {answer}");
+        }
+        assert_ne!(session.health().await["status"], "failing");
+    });
+}
+
+/// Nothing at the start reads this index, so the first command finds the damage
+/// while it writes its record, before its process exists.
+#[test]
+fn damaged_database_page_met_late_refuses_the_command_that_met_it() {
+    runtime().block_on(async {
+        let fixture = Fixture::new(Damage::Page("idx_bash_tasks_status"));
+        let before = fixture.checksum();
+        let mut session = Session::start(&fixture).await;
+        session.bind(&fixture).await;
+        let read = session.call("read", &fixture).await;
+        assert_eq!(read["success"], true, "{read}");
+        assert_ne!(session.health().await["status"], "failing");
+
+        for _ in 0..3 {
+            assert_refused(&session.call("bash", &fixture).await);
+        }
+        assert_refused(&session.call("edit", &fixture).await);
+        session.failing_health(&fixture).await;
+        let read = session.call("read", &fixture).await;
+        assert_eq!(read["success"], true, "{read}");
+        assert!(!fixture.root.join("ran.txt").exists());
+        assert_logged_once(&fixture);
+        drop(session);
+        assert_eq!(fixture.checksum(), before);
+    });
+}
+
+fn standalone(fixture: &Fixture) -> AftProcess {
     let mut aft = AftProcess::spawn_with_env(&[
         ("AFT_STORAGE_DIR", fixture.storage.as_os_str()),
         (
@@ -303,43 +405,79 @@ fn observe_standalone(damage: Damage) {
             fixture.home.path().join("cache").as_os_str(),
         ),
     ]);
-    println!("## standalone {damage:?}");
-    println!("configure: {}", clip(&aft.configure(&fixture.root)));
-    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(aft.configure(&fixture.root)["success"], true);
+    aft
+}
+
+fn edit_request(fixture: &Fixture) -> String {
     let probe = fixture.root.join("probe.txt");
-    for request in [
-        json!({"id": "1", "command": "read", "file": probe}),
-        json!({"id": "2", "command": "edit_match", "file": probe, "match": "beta", "replacement": "gamma"}),
-        json!({"id": "3", "command": "bash", "params": {"command": "echo ran > ran.txt"}}),
-        json!({"id": "4", "command": "bash_status", "params": {"task_id": "bash-0000000000000001"}}),
-        json!({"id": "5", "command": "undo", "file": probe}),
-        json!({"id": "6", "command": "status"}),
-    ] {
-        let answer = aft.send(&request.to_string());
-        println!("{}: {}", request["command"], clip(&answer));
-    }
-    println!(
-        "files={:?} unchanged={}",
-        fixture.files(),
-        before == fixture.checksum()
-    );
-    println!("exit={:?}", aft.shutdown());
+    json!({"id": "edit", "command": "edit_match", "file": probe, "match": "beta", "replacement": "gamma"})
+        .to_string()
 }
 
 #[test]
-fn damaged_database_observed() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    for damage in [
-        Damage::Header,
-        Damage::Page,
-        Damage::LatePage,
-        Damage::Empty,
-        Damage::Truncated,
-    ] {
-        runtime.block_on(observe(damage));
-        observe_standalone(damage);
+fn damaged_database_is_refused_in_standalone_mode() {
+    for damage in [Damage::Header, Damage::Truncated, Damage::Page("backups")] {
+        let fixture = Fixture::new(damage);
+        let before = fixture.checksum();
+        let mut aft = standalone(&fixture);
+        let probe = fixture.root.join("probe.txt");
+        let read = json!({"id": "read", "command": "read", "file": probe}).to_string();
+        assert_eq!(aft.send(&read)["success"], true);
+        // With the damaged `backups` table the edit itself finds the damage,
+        // while it saves the copy for undo and before it writes the file.
+        assert_refused(&aft.send(&edit_request(&fixture)));
+        assert_refused(
+            &aft.send(
+                r#"{"id":"bash","command":"bash","params":{"command":"echo ran > ran.txt"}}"#,
+            ),
+        );
+        assert_refused(
+            &aft.send(&json!({"id": "undo", "command": "undo", "file": probe}).to_string()),
+        );
+        assert_eq!(aft.send(&read)["success"], true);
+        assert!(aft.shutdown().success());
+        assert_eq!(
+            fs::read_to_string(&probe).unwrap(),
+            "alpha\nbeta\n",
+            "{damage:?}"
+        );
+        assert!(!fixture.root.join("ran.txt").exists());
+        assert_eq!(fixture.checksum(), before, "{damage:?}");
     }
+}
+
+#[test]
+fn damaged_database_set_aside_observed() {
+    let fixture = Fixture::new(Damage::Empty);
+    let mut aft = standalone(&fixture);
+    println!("edit: {}", aft.send(&edit_request(&fixture)));
+    let bash =
+        aft.send(r#"{"id":"bash","command":"bash","params":{"command":"echo ran > ran.txt"}}"#);
+    println!("bash: {bash}");
+    std::thread::sleep(Duration::from_secs(3));
+    let status =
+        json!({"id": "s", "command": "bash_status", "params": {"task_id": bash["task_id"]}})
+            .to_string();
+    println!("status: {}", aft.send(&status));
+    aft.shutdown();
+    for name in fixture.files() {
+        fs::rename(
+            fixture.storage.join(&name),
+            fixture.storage.join(format!("{name}.damaged")),
+        )
+        .unwrap();
+    }
+    let mut aft = standalone(&fixture);
+    std::thread::sleep(Duration::from_secs(2));
+    println!("status after: {}", aft.send(&status));
+    let undo = json!({"id": "undo", "command": "undo", "file": fixture.root.join("probe.txt")})
+        .to_string();
+    println!("undo after: {}", aft.send(&undo));
+    println!(
+        "files: {:?} probe: {:?}",
+        fixture.files(),
+        fs::read_to_string(fixture.root.join("probe.txt"))
+    );
+    aft.shutdown();
 }

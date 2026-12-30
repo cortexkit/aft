@@ -319,6 +319,11 @@ impl BgTaskRegistry {
         }
         layout_cleanup.disarm();
         self.dual_write_task(&paths, &metadata);
+        if let Some(error) =
+            self.refuse_unrecorded_start(&mut metadata, &paths, &canonical_project_root)
+        {
+            return Err(error);
+        }
 
         // The command can edit the checkout as soon as it runs, so a build job
         // must see it from here. An early return drops this and ends that.
