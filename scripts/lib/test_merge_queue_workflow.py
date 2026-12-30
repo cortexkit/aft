@@ -102,15 +102,20 @@ class MergeQueueWorkflowTests(unittest.TestCase):
                 self.assertNotIn("github.ref", condition)
         self.assertEqual(jobs["e2e"]["with"]["cargo_profile"], "stage")
 
-    def test_pr_checks_keep_format_lint_types_and_script_guards_without_native_builds(self) -> None:
-        job = self.workflow["jobs"]["pr-checks"]
+    def test_pr_checks_keep_rust_and_package_coverage_in_independent_jobs(self) -> None:
+        jobs = self.workflow["jobs"]
+        job = jobs["pr-checks"]
+        packages = jobs["pr-package-checks"]
         self.assertEqual(job["if"], "${{ github.event_name == 'pull_request' }}")
+        self.assertEqual(packages["if"], job["if"])
+        for lane in (job, packages):
+            self.assertNotIn("needs", lane)
+            self.assertNotIn("continue-on-error", lane)
         commands = "\n".join(step.get("run", "") for step in job["steps"])
         for command in (
             "cargo fmt --all -- --check",
-            "bun run lint",
-            "bun run --cwd packages/aft-bridge build",
-            "bun run typecheck",
+            "python3 scripts/check-crate-source-paths.py",
+            "python3 crates/aft-engine/checks/dependency-direction.py",
             "python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v",
             "python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v",
             "bash scripts/train-push.test.sh",
@@ -118,6 +123,17 @@ class MergeQueueWorkflowTests(unittest.TestCase):
             self.assertIn(command, commands)
         self.assertNotIn("cargo build", commands)
         self.assertNotIn("cargo test", commands)
+        self.assertNotRegex(commands, r"\bbun (run|test|install)\b")
+        self.assertFalse(any("bun" in step.get("uses", "") for step in job["steps"]))
+        for command in (
+            "bun run lint",
+            "bun run --cwd packages/aft-bridge build",
+            "bun run typecheck",
+            "node scripts/validate-packages.mjs",
+        ):
+            step, = [step for step in packages["steps"] if step.get("run") == command]
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
 
     def test_search_quality_prs_validate_descriptors_without_builds_or_corpora(self) -> None:
         jobs = self.workflow["jobs"]

@@ -7,6 +7,7 @@ from collections import Counter
 import gzip
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -1652,7 +1653,7 @@ class LightPREventGateTests(unittest.TestCase):
     def test_native_schema_gate_reuses_the_wasm_debug_build(self) -> None:
         root = Path(__file__).resolve().parents[2]
         suite = workflow_gates.parse_workflow(str(root / ".github/workflows/_unit-suite.yml"))
-        steps = suite["jobs"]["unit-linux"]["steps"]
+        steps = suite["jobs"]["unit-linux-bun"]["steps"]
         build = next(
             step for step in steps if step.get("run") == "cargo build --features wasm-grammars -p agent-file-tools"
         )
@@ -1661,6 +1662,8 @@ class LightPREventGateTests(unittest.TestCase):
         self.assertEqual(gate["run"], "bun packages/opencode-plugin/scripts/build-tool-schemas.ts --check")
         self.assertEqual(gate["env"]["AFT_HASHLINE_SCHEMA_GENERATOR"],
                          "${{ github.workspace }}/target/debug/hashline-schema-artifact")
+        self.assertNotIn("if", gate)
+        self.assertNotIn("continue-on-error", gate)
 
     def test_worker_payload_probe_label_names_the_explicit_stdio_contract(self) -> None:
         root = Path(__file__).resolve().parents[2]
@@ -2346,12 +2349,34 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         download = next(step for step in shard["steps"] if step.get("uses") == "./.github/actions/download-artifact-retry")
         self.assertEqual(download["with"]["name"], "linux-nextest-archive")
 
+    def test_linux_unit_shards_require_the_pinned_typescript_servers(self) -> None:
+        steps = self.jobs["unit-linux-libtest-shard"]["steps"]
+        installer, = [step for step in steps if step.get("name") == "Install TypeScript test servers (pinned)"]
+        gate, = [step for step in steps if step.get("run") == "./scripts/rust-test-gate.sh"]
+        self.assertLess(steps.index(installer), steps.index(gate))
+        self.assertEqual(installer["run"], './scripts/install-typescript-test-servers.sh "${{ runner.temp }}/typescript-test-servers"')
+        self.assertEqual(gate["env"]["AFT_TEST_REQUIRE_TS5"], "1")
+        for step in (installer, gate):
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+
+        root = Path(__file__).resolve().parents[2]
+        integration = workflow_gates.parse_workflow(str(root / ".github/actions/integration-shard/action.yml"))["runs"]["steps"]
+        shared, = [step for step in integration if step.get("name") == installer["name"]]
+        run, = [step for step in integration if step.get("name") == "Rust integration shard (nextest archive, Unix)"]
+        self.assertEqual(shared["run"], installer["run"])
+        self.assertEqual(shared["if"], "inputs.platform != 'windows'")
+        self.assertEqual(shared["if"], run["if"])
+        self.assertLess(integration.index(shared), integration.index(run))
+        self.assertNotIn("continue-on-error", shared)
+        self.assertNotIn("continue-on-error", run)
+
     def test_required_linux_check_aggregates_shards_and_preserves_isolated_phases(self) -> None:
         summary = self.jobs["unit-linux-summary"]
         self.assertEqual(summary["name"], "Unit tests (Linux)")
         self.assertEqual(workflow_gates.landing_condition(summary["if"]), "${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         self.assertEqual(set(summary["needs"]), {
-            "unit-linux", "unit-linux-nextest-archive", "unit-linux-libtest-shard",
+            "unit-linux", "unit-linux-bun", "unit-linux-nextest-archive", "unit-linux-libtest-shard",
             "unit-linux-nextest", "unit-linux-nextest-2", "unit-linux-nextest-3",
             "unit-linux-native-inputs", "unit-linux-default-guards",
             "unit-linux-archive-probes", "unit-linux-inventory-proof",
@@ -2360,17 +2385,28 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         check = next(step for step in summary["steps"] if "needs" in step.get("env", {}).get("NEEDS", ""))
         self.assertIn("result", check["run"])
         self.assertIn("success", check["run"])
-        for result in ("success", "failure", "cancelled", "skipped"):
-            with self.subTest(result=result):
+        for lane, result in itertools.product(summary["needs"], ("success", "failure", "cancelled", "skipped")):
+            with self.subTest(lane=lane, result=result):
                 needs = {name: {"result": "success"} for name in summary["needs"]}
-                needs["unit-linux-libtest-shard"]["result"] = result
+                needs[lane]["result"] = result
                 proc = subprocess.run(
                     ["bash", "-c", check["run"]], capture_output=True, text=True,
                     env={**os.environ, "NEEDS": json.dumps(needs)},
                 )
                 self.assertEqual(proc.returncode == 0, result == "success", proc.stdout + proc.stderr)
-        gate = next(step for step in self.jobs["unit-linux"]["steps"] if step.get("run") == "./scripts/rust-test-gate.sh")
+        rust, packages = self.jobs["unit-linux"], self.jobs["unit-linux-bun"]
+        self.assertEqual(packages["if"], rust["if"])
+        for lane in (rust, packages):
+            self.assertNotIn("needs", lane)
+            self.assertNotIn("continue-on-error", lane)
+        self.assertNotRegex(json.dumps(rust), r"(?i)\bbunx?\b")
+        gate, = [step for step in rust["steps"] if step.get("run") == "./scripts/rust-test-gate.sh"]
         self.assertEqual(gate["env"]["AFT_GATE_PHASES"], "watcher,conformance")
+        self.assertNotIn("if", gate)
+        self.assertNotIn("continue-on-error", gate)
+        package_tests, = [step for step in packages["steps"] if step.get("run") == "bun run test:unit"]
+        self.assertNotIn("if", package_tests)
+        self.assertNotIn("continue-on-error", package_tests)
 
 
 WINDOWS_PAGEFILE_ACTION = "./.github/actions/windows-ci-pagefile"
@@ -2409,7 +2445,7 @@ class TrainResultWorkflowTests(unittest.TestCase):
     """Main skips its heavy jobs only for a train's result, and nothing else ever does."""
 
     # These look at the commit or at the pull request itself, or run a manual comparison.
-    ALWAYS = {"landing-policy", "release-notices", "pr-checks", "train-result"}
+    ALWAYS = {"landing-policy", "release-notices", "pr-checks", "pr-package-checks", "train-result"}
     MANUAL = {"unit-linux-storm-profile-probe"}
 
     def setUp(self) -> None:
@@ -3401,6 +3437,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
             "unit-macos-nextest-3",
             "unit-macos-watcher",
             "unit-macos-conformance",
+            "unit-macos-bun",
         }
 
         self.assertIn("name: Unit tests (macOS)", summary)
@@ -3412,13 +3449,24 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         self.assertIn('if [[ "$result" != "success" ]]', summary)
         root = Path(__file__).resolve().parents[2]
         suite = workflow_gates.parse_workflow(str(root / ".github/workflows/_unit-suite.yml"))
-        aggregate = suite["jobs"]["unit-macos"]["steps"][0]
+        summary_job = suite["jobs"]["unit-macos"]
+        self.assertEqual(set(summary_job["needs"]), expected_lanes)
+        aggregate = summary_job["steps"][0]
         loop = re.search(r"for lane in (.*); do", aggregate["run"])
-        self.assertIsNotNone(loop)
+        assert loop is not None, "the summary must check every lane"
         self.assertEqual(
             set(loop.group(1).split()),
             {key.removesuffix("_RESULT") for key in aggregate["env"]},
         )
+        for lane, result in itertools.product(aggregate["env"], ("success", "failure", "cancelled", "skipped")):
+            with self.subTest(lane=lane, result=result):
+                results = dict.fromkeys(aggregate["env"], "success")
+                results[lane] = result
+                proc = subprocess.run(
+                    ["bash", "-c", aggregate["run"]], capture_output=True, text=True,
+                    env={**os.environ, **results},
+                )
+                self.assertEqual(proc.returncode == 0, result == "success", proc.stdout + proc.stderr)
 
     def test_macos_rust_buckets_and_bun_suite_keep_separate_coverage(self) -> None:
         integration_archive = workflow_job("unit-macos-nextest-archive")
@@ -3467,7 +3515,17 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
 
         conformance = workflow_job("unit-macos-conformance")
         self.assertIn("AFT_GATE_PHASES: conformance", conformance)
-        self.assertIn("bun run test:unit", conformance)
+        self.assertNotRegex(conformance, r"(?i)\bbunx?\b")
+
+        root = Path(__file__).resolve().parents[2]
+        jobs = workflow_gates.parse_workflow(str(root / ".github/workflows/_unit-suite.yml"))["jobs"]
+        packages = jobs["unit-macos-bun"]
+        self.assertEqual(packages["if"], jobs["unit-macos-conformance"]["if"])
+        self.assertNotIn("needs", packages)
+        self.assertNotIn("continue-on-error", packages)
+        tests, = [step for step in packages["steps"] if "bun run test:unit" in step.get("run", "")]
+        self.assertNotIn("if", tests)
+        self.assertNotIn("continue-on-error", tests)
 
     def test_bash_timeout_contract_reuses_the_macos_conformance_build(self) -> None:
         root = Path(__file__).resolve().parents[2]
@@ -3489,6 +3547,9 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
             if step.get("name") == "Bash reply timeout contract (test-timing-hooks)"
         )
         self.assertLess(gate_index, timeout_index)
+        for index in (gate_index, timeout_index):
+            self.assertNotIn("if", conformance_steps[index])
+            self.assertNotIn("continue-on-error", conformance_steps[index])
         timeout_step = conformance_steps[timeout_index]["run"]
         self.assertIn("--features test-timing-hooks --test integration", timeout_step)
         self.assertIn(
@@ -3616,13 +3677,16 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
 
     def test_macos_conformance_starts_with_its_own_build_not_archive_artifacts(self) -> None:
         conformance = workflow_job("unit-macos-conformance")
-        dependencies = conformance.split("    steps:", 1)[0]
-
-        self.assertNotIn("needs:", dependencies)
-        self.assertNotIn("actions/download-artifact", conformance)
         self.assertIn("python3 scripts/check-path-deps.py", conformance)
-        self.assertIn("cargo rustc --features wasm-grammars -p agent-file-tools", conformance)
-        self.assertIn("AFT_BINARY_PATH: ${{ env.AFT_CI_JOB_DIR }}/aft", conformance)
+        self.assertIn("./scripts/rust-test-gate.sh", conformance)
+        self.assertNotIn("AFT_BINARY_PATH", conformance)
+
+        packages = workflow_job("unit-macos-bun")
+        self.assertIn("cargo rustc --features wasm-grammars -p agent-file-tools", packages)
+        self.assertIn("AFT_BINARY_PATH: ${{ env.AFT_CI_JOB_DIR }}/aft", packages)
+        for job in (conformance, packages):
+            self.assertNotIn("needs:", job.split("    steps:", 1)[0])
+            self.assertNotIn("actions/download-artifact", job)
 
 
 class StageAftTests(unittest.TestCase):
@@ -3763,7 +3827,7 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
         jobs = {**self.suites[0]["jobs"], **self.suites[1]["jobs"]}
         for job, binary, command in (
             ("unit-windows-bash", "aft.exe", "bun test src/__tests__/e2e/bash.test.ts"),
-            ("unit-macos-conformance", "aft", "bun run test:unit"),
+            ("unit-macos-bun", "aft", "bun run test:unit"),
             ("e2e-windows", "aft.exe", "tests/windows-e2e/run.ps1"),
             ("e2e-macos", "aft", "tests/macos-e2e/run.sh"),
         ):
@@ -3778,7 +3842,7 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
 
     def test_hosted_native_jobs_prepare_job_local_state_without_machine_cleanup(self) -> None:
         jobs = self.native_jobs()
-        self.assertEqual(len(jobs), 23)
+        self.assertEqual(len(jobs), 24)
         for name, job in jobs:
             with self.subTest(job=name):
                 steps = job["steps"]
@@ -3836,8 +3900,11 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
         for name, job in self.native_jobs():
             with self.subTest(job=name):
                 steps = job["steps"]
-                self.assertEqual(steps[3]["uses"], "./.github/actions/setup-bun")
-                self.assertEqual(steps[4]["uses"], "actions/setup-node@v5")
+                if name == "unit-macos-conformance":
+                    self.assertFalse(any(re.search(r"setup-(?:bun|node)", step.get("uses", "")) for step in steps))
+                else:
+                    self.assertEqual(steps[3]["uses"], "./.github/actions/setup-bun")
+                    self.assertEqual(steps[4]["uses"], "actions/setup-node@v5")
                 rust = [step for step in steps if step.get("uses") in (rust_action, windows_rust)]
                 if not rust:
                     platform = next(step["with"]["platform"] for step in steps
@@ -3853,15 +3920,15 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
                     first_use = next((i for i, step in enumerate(steps)
                                       if re.search(r"\bcargo\b|scripts/check-path-deps.py", step.get("run", ""))), len(steps))
                     self.assertLess(steps.index(rust[0]), first_use)
-        conformance = self.suites[0]["jobs"]["unit-macos-conformance"]["steps"]
-        gh = next(step for step in conformance if step.get("name") == "Install GitHub CLI for pinned helper downloads")
-        fetch = next(step for step in conformance if step.get("name") == "Fetch pinned subc-core")
+        packages = self.suites[0]["jobs"]["unit-macos-bun"]["steps"]
+        gh = next(step for step in packages if step.get("name") == "Install GitHub CLI for pinned helper downloads")
+        fetch = next(step for step in packages if step.get("name") == "Fetch pinned subc-core")
         self.assertNotIn("brew", gh["run"])
-        self.assertLess(conformance.index(gh), conformance.index(fetch))
+        self.assertLess(packages.index(gh), packages.index(fetch))
 
     def test_macos_gh_install_checks_the_version_and_zip_digest_before_use(self) -> None:
-        conformance = self.suites[0]["jobs"]["unit-macos-conformance"]["steps"]
-        step = next(step for step in conformance if step.get("name") == "Install GitHub CLI for pinned helper downloads")
+        packages = self.suites[0]["jobs"]["unit-macos-bun"]["steps"]
+        step = next(step for step in packages if step.get("name") == "Install GitHub CLI for pinned helper downloads")
         script = step["run"]
         version = re.search(r"(?m)^gh_version=([\d.]+)$", script)
         pin = re.search(r"(?m)^gh_sha256=([0-9a-f]{64})$", script)
