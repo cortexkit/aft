@@ -258,7 +258,7 @@ fn management_operations_stay_out_of_schema_derived_agent_surfaces() {
 
 #[test]
 fn plugin_hashline_native_calls_have_main_dispatch_arms() {
-    let main_dispatch = include_str!("../../src/main.rs");
+    let main_dispatch = include_str!("../../src/dispatch.rs");
     for name in PLUGIN_HASHLINE_NATIVE_CALLS {
         let dispatch_arm = format!("\"{name}\" =>");
         assert!(

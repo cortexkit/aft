@@ -63,7 +63,11 @@ fn a_read_sent_directly_is_compared_with_its_check() {
     });
     for request in [direct_read(), shell] {
         let reply = read_while_replacing(OutsideProject::Refuse, request, |request, ctx| {
-            immediate(super::dispatch_outcome(request, ctx))
+            immediate(crate::pipe::dispatch_outcome(
+                request,
+                ctx,
+                crate::dispatch::dispatch,
+            ))
         });
         assert!(!reply.success, "{reply:?}");
         assert!(!reply.data.to_string().contains("SECRET"), "{reply:?}");
@@ -80,8 +84,10 @@ fn a_confined_call_stays_confined_through_the_dispatcher() {
     ] {
         let reply = read_while_replacing(setting, direct_read(), |request, ctx| {
             let _judged = ctx.judged_call_guard(false);
-            confinement::with_root(ctx, "judged-read", || Ok(super::dispatch(request, ctx)))
-                .unwrap()
+            confinement::with_root(ctx, "judged-read", || {
+                Ok(crate::dispatch::dispatch(request, ctx))
+            })
+            .unwrap()
         });
         assert!(!reply.success, "{setting:?} {reply:?}");
         assert!(!reply.data.to_string().contains("SECRET"), "{reply:?}");

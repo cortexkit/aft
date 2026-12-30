@@ -146,7 +146,7 @@ fn doctor_log_report_includes_the_failure_but_not_its_private_values() {
 fn emit_attach_failure() {
     let cache_dir = std::env::var_os("AFT_CACHE_DIR").expect("isolated log directory");
     aft::logging::init();
-    crate::log_subc_attach_failure(
+    crate::startup::log_subc_attach_failure(
         &Path::new(&cache_dir).join(CONNECTION_FILE),
         &aft::subc::SubcError::Connect {
             endpoint: "private endpoint".into(),
