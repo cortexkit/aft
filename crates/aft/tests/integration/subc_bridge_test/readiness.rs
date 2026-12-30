@@ -16,6 +16,9 @@ use super::{
     send_control_request, send_frame, FakeDaemonInput, FakeDaemonSession, FAKE_DAEMON_VERSION,
 };
 
+#[path = "damaged_database.rs"]
+mod damaged_database;
+
 pub(super) async fn open_healthy_fake_daemon_session(input: FakeDaemonInput) -> FakeDaemonSession {
     open_fake_daemon_with_user_view(
         input,
@@ -410,11 +413,40 @@ pub(super) async fn open_fake_daemon_session_with_features(
         lifecycle_events,
         ..
     } = input;
+    let (stream, hello_body) =
+        accept_fake_module(&listener, &key, &daemon_id, advertised_ops, capabilities).await;
+
+    (
+        FakeDaemonSession {
+            stream,
+            root1,
+            root2,
+            failed_root,
+            push_burst_root,
+            slow_root,
+            callgraph_root,
+            callgraph_file,
+            state,
+            app,
+            executor,
+            lifecycle_events,
+        },
+        hello_body,
+    )
+}
+
+async fn accept_fake_module(
+    listener: &tokio::net::TcpListener,
+    key: &[u8],
+    daemon_id: &[u8; subc_transport::DAEMON_ID_LEN],
+    advertised_ops: &[&str],
+    capabilities: &[&str],
+) -> (TcpStream, ModuleHelloBody) {
     let (mut stream, _) = listener.accept().await.expect("accept aft client");
     authenticate_server(
         &mut stream,
-        &key,
-        &daemon_id,
+        key,
+        daemon_id,
         FAKE_DAEMON_VERSION,
         Duration::from_secs(5),
     )
@@ -449,23 +481,7 @@ pub(super) async fn open_fake_daemon_session_with_features(
     )
     .await;
 
-    (
-        FakeDaemonSession {
-            stream,
-            root1,
-            root2,
-            failed_root,
-            push_burst_root,
-            slow_root,
-            callgraph_root,
-            callgraph_file,
-            state,
-            app,
-            executor,
-            lifecycle_events,
-        },
-        hello_body,
-    )
+    (stream, hello_body)
 }
 
 pub(super) async fn read_ready_catalog_update(stream: &mut TcpStream) -> (u64, Vec<ProviderRole>) {
