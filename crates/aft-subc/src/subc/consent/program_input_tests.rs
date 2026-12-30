@@ -1,5 +1,9 @@
 use super::*;
-use aft_engine::local_secret::statement::Request;
+use aft_db::local_secret::program_inputs::{self, PendingStart};
+use aft_engine::local_secret::statement::{
+    program_input::{Cancel, CancelAnswer},
+    Request,
+};
 use aft_engine::secret::vault::{now_ms, SecretUseTransport};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
@@ -17,6 +21,7 @@ enum Reply {
 
 struct Vault {
     reply: StdMutex<Reply>,
+    cancel_answer: StdMutex<CancelAnswer>,
     uses: StdMutex<Vec<Value>>,
     cancels: StdMutex<Vec<Value>>,
     seen: tokio::sync::Notify,
@@ -31,6 +36,7 @@ impl Vault {
     fn new(aft_files: bool, slow_cancel: bool) -> Self {
         Self {
             reply: StdMutex::new(Reply::Open),
+            cancel_answer: StdMutex::new(CancelAnswer::Cancelled),
             uses: StdMutex::default(),
             cancels: StdMutex::default(),
             seen: Default::default(),
@@ -101,11 +107,8 @@ impl SecretUseTransport for Vault {
         Ok(bytes(result))
     }
 
-    fn secret_cancel(&self, request: &Request) -> Result<Zeroizing<Vec<u8>>, String> {
-        self.cancels
-            .lock()
-            .unwrap()
-            .push(request.program_input_cancel().unwrap());
+    fn secret_cancel(&self, request: &Cancel) -> CancelAnswer {
+        self.cancels.lock().unwrap().push(json!(request));
         self.cancelled.notify_one();
         let (ready, wake) = &self.finish_cancel;
         let _done = wake
@@ -113,7 +116,7 @@ impl SecretUseTransport for Vault {
                 !*ready
             })
             .unwrap();
-        Ok(bytes(json!({"status":"cancelled"})))
+        *self.cancel_answer.lock().unwrap()
     }
 }
 
@@ -197,6 +200,28 @@ fn args(program: &std::path::Path) -> Value {
     json!({"command":format!("'{}' <<< '{{{{ck-secret:backup}}}}'", program.display()), "wait":true})
 }
 
+fn starts(f: &Fixture) -> Vec<PendingStart> {
+    let db = f
+        .ctx
+        .app()
+        .open_db(&f.dir.path().join("storage/aft.db"))
+        .unwrap();
+    let conn = db.lock().unwrap();
+    program_inputs::pending(&conn).unwrap()
+}
+
+fn assert_start_is_recorded(f: &Fixture, vault: &Vault) {
+    let rows = starts(f);
+    assert_eq!(rows.len(), 1);
+    let asked = &vault.uses.lock().unwrap()[0];
+    assert_eq!(
+        rows[0].start_id.as_str(),
+        asked["target"]["start_id"].as_str().unwrap()
+    );
+    assert_eq!(json!(rows[0].stamp), asked["stamp"]);
+    assert_eq!(rows[0].owner.as_ref().unwrap().pid, std::process::id());
+}
+
 async fn opened(f: &Fixture, vault: &Vault, call: &mut Call) {
     tokio::select! {
         () = vault.wait_open() => {},
@@ -219,6 +244,7 @@ async fn program_input_stop_withdraws_without_waiting_for_the_vault() {
         let mut call = f.submit(args(&compile(&f, "reader")));
         opened(&f, &vault, &mut call).await;
         check_project_progress(&f, &mut call).await;
+        assert_start_is_recorded(&f, &vault);
 
         let session = crate::subc::stop_session::key_for_route(&f.identity).unwrap();
         assert_eq!(f.metrics.held_bash_calls.stop_approvals(&session).len(), 1);
@@ -236,15 +262,51 @@ async fn program_input_stop_withdraws_without_waiting_for_the_vault() {
             before,
             "a stopped call polled again"
         );
-        let asked = &vault.uses.lock().unwrap()[0];
-        assert_eq!(
-            *vault.cancels.lock().unwrap(),
-            [json!({"start_id":asked["target"]["start_id"],"stamp":asked["stamp"]})]
-        );
+        {
+            let asked = &vault.uses.lock().unwrap()[0];
+            assert_eq!(
+                *vault.cancels.lock().unwrap(),
+                [json!({"start_id":asked["target"]["start_id"],"stamp":asked["stamp"]})]
+            );
+        }
         assert!(!f.identity.project_root.join("entered").exists());
+        assert_eq!(starts(&f).len(), 1, "no answer yet to the cancel");
         *vault.finish_cancel.0.lock().unwrap() = true;
         vault.finish_cancel.1.notify_one();
+        within(async {
+            while !starts(&f).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
     }
+}
+
+#[tokio::test]
+async fn program_input_refuses_before_sending_when_the_start_cannot_be_recorded() {
+    let f = Fixture::new("input-no-record");
+    let vault = Arc::new(Vault::new(false, false));
+    let _vault = install(&f, vault.clone());
+    let db = f
+        .ctx
+        .app()
+        .open_db(&f.dir.path().join("storage/aft.db"))
+        .unwrap();
+    db.lock()
+        .unwrap()
+        .execute("DROP TABLE local_secret_pending_program_inputs", [])
+        .unwrap();
+    let reply = f.submit(args(&compile(&f, "reader"))).reply().await;
+    assert_eq!(
+        reply.data["code"], "secret_approval_unavailable",
+        "{reply:?}"
+    );
+    assert!(reply.data["message"]
+        .as_str()
+        .unwrap()
+        .contains("The approval service is not reachable"));
+    assert!(vault.uses.lock().unwrap().is_empty());
+    assert!(vault.cancels.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -255,6 +317,7 @@ async fn program_input_stop_cancels_even_the_first_in_flight_vault_request() {
     let _vault = install(&f, vault.clone());
     let mut call = f.submit(args(&compile(&f, "reader")));
     opened(&f, &vault, &mut call).await;
+    assert_start_is_recorded(&f, &vault);
     assert!(f
         .metrics
         .held_bash_calls
@@ -276,6 +339,33 @@ async fn program_input_stop_cancels_even_the_first_in_flight_vault_request() {
 }
 
 #[tokio::test]
+async fn program_input_stop_without_a_vault_answer_leaves_the_row_for_restart() {
+    let f = Fixture::new("input-cancel-retry");
+    let vault = Arc::new(Vault::new(false, false));
+    *vault.cancel_answer.lock().unwrap() = CancelAnswer::Unavailable;
+    let _vault = install(&f, vault.clone());
+    let mut call = f.submit(args(&compile(&f, "reader")));
+    opened(&f, &vault, &mut call).await;
+    check_project_progress(&f, &mut call).await;
+    let session = crate::subc::stop_session::key_for_route(&f.identity).unwrap();
+    assert_eq!(f.metrics.held_bash_calls.stop_approvals(&session).len(), 1);
+    call.ended_silently().await;
+    vault.wait_cancel().await;
+    within(async {
+        loop {
+            let rows = starts(&f);
+            assert_eq!(rows.len(), 1);
+            if rows[0].owner.is_none() {
+                assert_eq!(rows[0].expires_at_ms, vault.expires as i64);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn program_input_decline_and_expiry_do_not_send_cancel() {
     for outcome in [Reply::Decline, Reply::Expire] {
         let f = Fixture::new("input-terminal");
@@ -283,6 +373,7 @@ async fn program_input_decline_and_expiry_do_not_send_cancel() {
         let _vault = install(&f, vault.clone());
         let mut call = f.submit(args(&compile(&f, "reader")));
         opened(&f, &vault, &mut call).await;
+        assert_start_is_recorded(&f, &vault);
         *vault.reply.lock().unwrap() = outcome;
         let reply = call.reply().await;
         assert!(!reply.success, "{reply:?}");
@@ -299,6 +390,7 @@ async fn program_input_decline_and_expiry_do_not_send_cancel() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(vault.cancels.lock().unwrap().is_empty());
+        assert!(starts(&f).is_empty());
         assert!(!f.identity.project_root.join("entered").exists());
     }
 }
@@ -312,12 +404,17 @@ async fn program_input_refuses_the_replaced_image_on_the_approved_dispatch() {
     let replacement = compile(&f, "replacement");
     let mut call = f.submit(args(&program));
     opened(&f, &vault, &mut call).await;
+    assert_start_is_recorded(&f, &vault);
     std::fs::rename(replacement, program).unwrap();
     *vault.reply.lock().unwrap() = Reply::Release;
     let reply = call.reply().await;
     assert_eq!(reply.data["code"], "program_input_unverified", "{reply:?}");
     assert!(f.ctx.bash_background().list(0).is_empty());
     assert!(!f.identity.project_root.join("entered").exists());
+    assert!(
+        starts(&f).is_empty(),
+        "the vault has already released the value"
+    );
     assert!(
         vault.cancels.lock().unwrap().is_empty(),
         "the vault already released the value"

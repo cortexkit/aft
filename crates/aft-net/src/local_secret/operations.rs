@@ -19,6 +19,10 @@ pub trait Consent: Send + Sync {
     fn runtime(&self) -> Option<tokio::runtime::Handle> {
         None
     }
+    /// Do not open a question until the broker has recovered older starts and cards.
+    fn ready(&self) -> ApprovalFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn request<'a>(
         &'a self,
         params: Value,

@@ -83,6 +83,7 @@ pub struct State {
     pub catalog_asks: usize,
     pub advertises_program_input: bool,
     pub cancels: Vec<(Value, Value)>,
+    pub cancel_error: Option<&'static str>,
     filed: HashSet<PendingKey>,
     approved: HashSet<PendingKey>,
     pub(super) pending: HashMap<PendingKey, Value>,
@@ -481,8 +482,12 @@ impl FakeClaustrum {
                                         let matching_scope = !scope.is_null() && ["owner", "ref", "scope_epoch"].iter().all(|key| scope[*key] == stamp[*key]);
                                         let first = !state.cancels.iter().any(|(previous_scope, previous)| *previous_scope == scope && previous == &params);
                                         state.cancels.push((scope.clone(), params));
-                                        let status = if matching_scope && first { "cancelled" } else { "not_open" };
-                                        (json!({"result":{"status":status}}), false)
+                                        if let Some(code) = state.cancel_error {
+                                            (json!({"code":code,"message":"cancel refused"}), true)
+                                        } else {
+                                            let status = if matching_scope && first { "cancelled" } else { "not_open" };
+                                            (json!({"result":{"status":status}}), false)
+                                        }
                                     } else if value["method"] == "secret.targets" {
                                         let mut state = state.lock().unwrap();
                                         state.port_asks += 1;

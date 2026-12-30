@@ -1,17 +1,25 @@
 //! Durable local-secret authorization identities and rule leases.
 
 pub mod cards;
+pub mod program_inputs;
 pub mod rules;
 
 use rusqlite::Connection;
 
 // Only authorization metadata is durable. Per-card decryption keys and answers
-// belong to the live approval broker, never either of these tables.
+// belong to the live approval broker, never to these tables.
 const DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS local_secret_pending_cards (
   elicitation_id TEXT NOT NULL PRIMARY KEY,
   scope_stamp TEXT NOT NULL,
   expires_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS local_secret_pending_program_inputs (
+  start_id TEXT NOT NULL PRIMARY KEY,
+  scope_stamp TEXT NOT NULL,
+  expires_at_ms INTEGER NOT NULL,
+  owner_pid INTEGER,
+  owner_birth TEXT
 );
 CREATE TABLE IF NOT EXISTS local_secret_source_a_rules (
   scope_owner TEXT NOT NULL,
@@ -29,7 +37,7 @@ CREATE TABLE IF NOT EXISTS local_secret_source_a_rules (
 );
 "#;
 
-/// Writable opens create both tables without a schema version bump, so the
+/// Writable opens create these tables without a schema version bump, so the
 /// database stays at schema 29 and older readers open it and ignore them.
 /// Read paths must tolerate their absence: a read-only open of a database no
 /// writable open has touched since then does not have them.
