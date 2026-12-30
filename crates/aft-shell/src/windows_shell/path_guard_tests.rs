@@ -92,7 +92,15 @@ fn powershell_path_guard_refuses_explicit_empty_locations_and_preserves_bare_cd(
                 );
             }
         }
-        let command = "try { cd $null } catch { if ($PWD.Path -ne $expected) { throw 'moved' }; 'caught' }; cd; if ($PWD.Path -eq $HOME) { 'home' }";
+        let command = r"
+            try { cd $null } catch { if ($PWD.Path -ne $expected) { throw 'moved' }; 'caught' }
+            Microsoft.PowerShell.Management\Set-Location
+            $nativeBare = (Get-Location).Path
+            Microsoft.PowerShell.Management\Set-Location -LiteralPath $expected
+            cd
+            if ((Get-Location).Path -ne $nativeBare) { throw 'bare cd changed behavior' }
+            'bare unchanged'
+        ";
         let script = format!(
             "{preamble}$expected = $PWD.Path; {}",
             powershell_payload(command, None)
@@ -103,7 +111,7 @@ fn powershell_path_guard_refuses_explicit_empty_locations_and_preserves_bare_cd(
             String::from_utf8_lossy(&output.stdout)
                 .lines()
                 .collect::<Vec<_>>(),
-            ["caught", "home"],
+            ["caught", "bare unchanged"],
             "{engine:?}: {output:?}"
         );
 
