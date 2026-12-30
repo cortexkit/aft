@@ -48,7 +48,11 @@ const GUARD: &str = concat!(
     "command rm \"$@\"; }; ",
 );
 
-pub(super) fn guard<'a>(source: &'a str, command: Cow<'a, str>) -> Cow<'a, str> {
+pub(super) fn guard<'a>(
+    source: &'a str,
+    command: Cow<'a, str>,
+    home: Option<&str>,
+) -> Cow<'a, str> {
     if !source.contains("rm") || !(source.contains(['/', '~']) || source.contains("HOME")) {
         return command;
     }
@@ -59,7 +63,7 @@ pub(super) fn guard<'a>(source: &'a str, command: Cow<'a, str>) -> Cow<'a, str> 
     };
 
     let mut expanded = false;
-    let mut written = empty_rm_written::Checks::new(source);
+    let mut written = empty_rm_written::Checks::new(source, home);
     for node in heredoc::preorder(tree.root_node()) {
         if !matches!(node.kind(), "command" | "function_definition") {
             continue;
@@ -80,10 +84,14 @@ pub(super) fn guard<'a>(source: &'a str, command: Cow<'a, str>) -> Cow<'a, str> 
             continue;
         };
         args.extend(heredoc_args::after_opener(node));
-        expanded |= args
-            .iter()
-            .any(|&arg| starts_with_expanded_dir(source, arg));
-        written.add(name, args);
+        written.add(
+            name,
+            args.into_iter().map(|arg| {
+                let expansion = starts_with_expanded_dir(source, arg);
+                expanded |= expansion;
+                (arg, expansion)
+            }),
+        );
     }
     written.apply(command, if expanded { GUARD } else { "" })
 }

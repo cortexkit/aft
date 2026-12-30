@@ -165,8 +165,15 @@ pub fn no_shell_permission_responder() -> bool {
 // Apply guards only to the launch payload. Test both against the original
 // text so neither guard's generated shell function affects the other.
 pub(crate) fn guard_empty_paths(source: &str) -> std::borrow::Cow<'_, str> {
+    guard_empty_paths_with_home(source, None)
+}
+
+pub(crate) fn guard_empty_paths_with_home<'a>(
+    source: &'a str,
+    home: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
     let command = empty_cd::guard(source);
-    empty_rm::guard(source, command)
+    empty_rm::guard(source, command, home)
 }
 
 pub fn permission_required(

@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use crate::bash_permissions::guard_empty_paths as guard;
+use crate::bash_permissions::{guard_empty_paths as guard, guard_empty_paths_with_home};
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -226,7 +226,7 @@ fn empty_rm_only_interposes_written_paths_on_suspicious_direct_calls() {
         "rm -rf /; rm() { printf custom; }",
     ] {
         assert!(
-            matches!(guard(script), Cow::Borrowed(s) if s == script),
+            matches!(guard_empty_paths_with_home(script, Some("/home/agent")), Cow::Borrowed(s) if s == script),
             "{script}"
         );
     }
@@ -241,8 +241,8 @@ fn empty_rm_refuses_written_paths_without_reaching_the_stand_in() {
     let contents = "everything in the home folder";
     let path = f.home.display();
     let parent = f.home.parent().unwrap().display();
-    let explicit_home = format!("HOME=\"$HOME\"; rm -rf '{path}'");
-    let explicit_parent = format!("HOME=\"$HOME\"; rm -rf '{parent}'");
+    let explicit_home = format!("rm -rf '{path}'");
+    let explicit_parent = format!("rm -rf '{parent}'");
     let mut cases = vec![
         ("rm -rf /", "/", root),
         ("rm -rf /*", "/*", root),
@@ -270,7 +270,7 @@ fn empty_rm_refuses_written_paths_without_reaching_the_stand_in() {
     cases.push(("rm -rf /Volumes/*", "/Volumes/*", system));
     for shell in shells() {
         for &(script, operand, reason) in &cases {
-            let result = f.run(shell, &guard(script));
+            let result = f.run(shell, &guard_empty_paths_with_home(script, Some(&path)));
             let label = format!("{shell:?}: {script}: {result:?}");
             assert_eq!(result.status.code(), Some(1), "{label}");
             assert!(result.stdout.is_empty(), "{label}");
@@ -280,6 +280,30 @@ fn empty_rm_refuses_written_paths_without_reaching_the_stand_in() {
                 "{label}"
             );
         }
+    }
+}
+
+#[test]
+fn empty_rm_uses_the_launch_home_for_written_paths_but_respects_later_changes() {
+    let f = Fixture::new();
+    let home = f.home.to_str().unwrap();
+    let parent = f.home.parent().unwrap().to_str().unwrap();
+    let plain = format!("rm -rf '{parent}'");
+    let changed = format!("HOME=/different/home; {plain}");
+    assert!(matches!(
+        guard_empty_paths_with_home(&plain, Some("/different/home")),
+        Cow::Borrowed(_)
+    ));
+    for shell in shells() {
+        let output = f.run(shell, &guard_empty_paths_with_home(&plain, Some(home)));
+        assert_eq!(output.status.code(), Some(1), "{shell:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{shell:?}: {output:?}");
+        let output = f.run(shell, &guard_empty_paths_with_home(&changed, Some(home)));
+        assert!(output.status.success(), "{shell:?}: {output:?}");
+        assert_eq!(
+            output.stdout,
+            format!("stand-in\0-rf\0{parent}\0").as_bytes()
+        );
     }
 }
 

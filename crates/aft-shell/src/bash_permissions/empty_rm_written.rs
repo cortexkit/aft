@@ -43,22 +43,32 @@ pub(super) struct Checks<'a> {
 }
 
 impl<'a> Checks<'a> {
-    pub(super) fn new(source: &'a str) -> Self {
+    pub(super) fn new(source: &'a str, home: Option<&str>) -> Self {
         Self {
             source,
-            home: std::env::var("HOME")
-                .ok()
+            home: home
+                .map(Cow::Borrowed)
+                .or_else(|| std::env::var("HOME").ok().map(Cow::Owned))
                 .filter(|home| home.starts_with('/'))
                 .map(|home| format!("/{}", reduce(&home, false).join("/"))),
             edits: Vec::new(),
         }
     }
 
-    pub(super) fn add(&mut self, head: Node<'_>, args: Vec<Node<'_>>) {
+    pub(super) fn add<'tree>(
+        &mut self,
+        head: Node<'tree>,
+        args: impl Iterator<Item = (Node<'tree>, bool)>,
+    ) {
         let mut metadata = String::new();
-        for arg in args {
+        for (arg, expansion) in args {
             let raw = &self.source[arg.byte_range()];
             let Some(word) = word(raw) else { continue };
+            // The argv check already handles a variable followed by a slash.
+            // It only loses information when the shell expands a wildcard.
+            if expansion && word.star.is_none() {
+                continue;
+            }
             let Some((reason, path)) = self.classify(&word) else {
                 continue;
             };
@@ -121,8 +131,7 @@ impl<'a> Checks<'a> {
                             .strip_prefix(&path)
                             .is_some_and(|tail| tail.starts_with('/'))
                 });
-                (known_home || self.source.contains("HOME"))
-                    .then_some((if contents { "contents" } else { "home" }, path))
+                known_home.then_some((if contents { "contents" } else { "home" }, path))
             }
         }
     }
