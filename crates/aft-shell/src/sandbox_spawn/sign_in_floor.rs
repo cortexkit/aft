@@ -118,7 +118,7 @@ pub(crate) fn register(generation: u64, offer: &Arc<RevokeOffer>) -> bool {
 pub fn probe_bubblewrap() -> bool {
     use crate::process_spawn::CommandExt as _;
     use std::process::{Command, Stdio};
-    Command::new("/usr/bin/bwrap")
+    let probe = Command::new("/usr/bin/bwrap")
         .args([
             "--unshare-user",
             "--disable-userns",
@@ -133,8 +133,8 @@ pub fn probe_bubblewrap() -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .output_locked()
-        .is_ok_and(|output| output.status.success())
+        .output_locked();
+    probe.is_ok_and(|output| output.status.success())
 }
 
 #[cfg(target_os = "linux")]
