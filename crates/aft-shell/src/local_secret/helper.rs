@@ -39,6 +39,10 @@ struct Shared {
     check: CallerCheck,
     #[cfg(unix)]
     directory: PathBuf,
+    #[cfg(unix)]
+    preserve_endpoint: std::sync::atomic::AtomicBool,
+    #[cfg(unix)]
+    armed: watch::Sender<bool>,
     #[cfg(test)]
     logs: Arc<Mutex<Vec<String>>>,
 }
@@ -49,6 +53,9 @@ impl Shared {
         gate.active = false;
         self.stop.send_replace(true);
         #[cfg(unix)]
+        if !self
+            .preserve_endpoint
+            .load(std::sync::atomic::Ordering::Acquire)
         {
             let _ = std::fs::remove_file(self.directory.join("agent.sock"));
             let _ = std::fs::remove_file(self.directory.join("owner.json"));
@@ -96,6 +103,18 @@ pub struct Listener {
     announced_inbox: tokio::sync::mpsc::Sender<announced::Announced>,
     #[cfg(windows)]
     capability: Option<Arc<CallCapability>>,
+    #[cfg(unix)]
+    inherited: UnixDescriptors,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct UnixDescriptors {
+    listener: Option<std::os::fd::OwnedFd>,
+    #[cfg(target_os = "linux")]
+    announced: Mutex<Option<std::os::fd::OwnedFd>>,
+    #[cfg(target_os = "linux")]
+    router_stop: Mutex<Option<watch::Sender<bool>>>,
 }
 
 impl Listener {
@@ -122,6 +141,8 @@ impl Listener {
             program,
             check,
             handler,
+            #[cfg(unix)]
+            None,
             #[cfg(windows)]
             capability,
         )
@@ -140,6 +161,8 @@ impl Listener {
             program,
             check,
             handler,
+            #[cfg(unix)]
+            None,
             #[cfg(windows)]
             None,
         )
@@ -150,6 +173,7 @@ impl Listener {
         program: Program,
         check: CallerCheck,
         handler: Handler,
+        #[cfg(unix)] inherited_sockets: Option<Vec<std::os::fd::OwnedFd>>,
         #[cfg(windows)] capability: Option<Arc<CallCapability>>,
     ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -160,7 +184,42 @@ impl Listener {
         getrandom::fill(&mut random).map_err(io::Error::other)?;
         let name = format!("aft-secret-{:032x}", u128::from_le_bytes(random));
         #[cfg(unix)]
-        let (endpoint, directory, server) = {
+        let restoring = inherited_sockets.is_some();
+        #[cfg(unix)]
+        let (endpoint, directory, server, inherited_channel) = if let Some(mut sockets) =
+            inherited_sockets
+        {
+            use std::os::unix::net::UnixListener;
+            if sockets.is_empty() || sockets.len() > if cfg!(target_os = "linux") { 2 } else { 1 } {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let listener = UnixListener::from(sockets.remove(0));
+            let endpoint = listener
+                .local_addr()?
+                .as_pathname()
+                .ok_or(io::ErrorKind::InvalidData)?
+                .to_path_buf();
+            let directory = endpoint
+                .parent()
+                .ok_or(io::ErrorKind::InvalidData)?
+                .to_path_buf();
+            if endpoint.file_name() != Some(std::ffi::OsStr::new("agent.sock"))
+                || directory.parent() != Some(parent)
+                || !directory
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("aft-secret-"))
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            listener.set_nonblocking(true)?;
+            (
+                endpoint,
+                directory,
+                Server::from_std(listener)?,
+                sockets.pop(),
+            )
+        } else {
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
             if !parent.is_absolute() {
                 return Err(io::Error::other("helper parent must be absolute"));
@@ -186,13 +245,20 @@ impl Listener {
                 let _ = std::fs::remove_dir(&directory);
                 return Err(error);
             }
-            (endpoint, directory, server)
+            (endpoint, directory, server, None)
+        };
+        #[cfg(unix)]
+        let inherited_listener = {
+            use std::os::fd::AsFd;
+            server.as_fd().try_clone_to_owned().ok()
         };
         #[cfg(target_os = "linux")]
         let (announced_inbox, routed) = tokio::sync::mpsc::channel(32);
         #[cfg(unix)]
         let server = Doors {
             server,
+            #[cfg(unix)]
+            restoring,
             #[cfg(target_os = "linux")]
             announced: None,
             #[cfg(target_os = "linux")]
@@ -201,7 +267,16 @@ impl Listener {
         // SSH-only launches retain their original channel; launches with a
         // program door use a separate indexed channel for both listeners.
         #[cfg(target_os = "linux")]
-        let (server, launchers_end) = if program == Program::Ssh {
+        let (server, launchers_end) = if let Some(inherited_channel) = inherited_channel {
+            let announced = Some(announced::Channel::from_descriptor(inherited_channel)?);
+            (
+                Doors {
+                    announced,
+                    ..server
+                },
+                None,
+            )
+        } else if program == Program::Ssh && !restoring {
             let (channel, launchers_end) = announced::channel()?;
             let announced = Some(channel);
             (
@@ -214,6 +289,13 @@ impl Listener {
         } else {
             (server, None)
         };
+        #[cfg(target_os = "linux")]
+        let inherited_channel = server
+            .announced
+            .as_ref()
+            .and_then(announced::Channel::duplicate);
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let _ = inherited_channel;
         #[cfg(windows)]
         let (endpoint, server) = {
             let _ = parent;
@@ -232,6 +314,10 @@ impl Listener {
             check,
             #[cfg(unix)]
             directory,
+            #[cfg(unix)]
+            preserve_endpoint: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(unix)]
+            armed: watch::channel(false).0,
             #[cfg(test)]
             logs: Arc::new(Mutex::new(Vec::new())),
         });
@@ -284,6 +370,14 @@ impl Listener {
             announced_inbox,
             #[cfg(windows)]
             capability,
+            #[cfg(unix)]
+            inherited: UnixDescriptors {
+                listener: inherited_listener,
+                #[cfg(target_os = "linux")]
+                announced: Mutex::new(inherited_channel),
+                #[cfg(target_os = "linux")]
+                router_stop: Mutex::new(None),
+            },
         })
     }
 
@@ -295,6 +389,79 @@ impl Listener {
 
     pub fn endpoint(&self) -> &Path {
         &self.endpoint
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn restore_ssh(
+        sockets: Vec<std::os::fd::OwnedFd>,
+        handler: Handler,
+    ) -> io::Result<Self> {
+        Self::bind_for_call(
+            &local_secret_temp_root()?,
+            Program::Ssh,
+            Arc::new(|_, _| Ok(())),
+            handler,
+            Some(sockets),
+        )
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn retain_for_reader(&self, pid: u32) -> io::Result<Vec<std::os::fd::OwnedFd>> {
+        let listener = self
+            .inherited
+            .listener
+            .as_ref()
+            .ok_or(io::ErrorKind::NotFound)?;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut sockets = vec![listener.try_clone()?];
+        #[cfg(target_os = "linux")]
+        if let Some(channel) = self
+            .inherited
+            .announced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            sockets.push(channel.try_clone()?);
+        }
+        write_owner_for(&self.shared.directory, pid)?;
+        Ok(sockets)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn detach_for_reader(&self) {
+        self.shared
+            .preserve_endpoint
+            .store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "linux")]
+        if let Some(stop) = self
+            .inherited
+            .router_stop
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            stop.send_replace(true);
+        }
+        self.revoke();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_routed_channel(
+        &self,
+        copy: Option<std::os::fd::OwnedFd>,
+        stop: watch::Sender<bool>,
+    ) {
+        *self
+            .inherited
+            .router_stop
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(stop);
+        *self
+            .inherited
+            .announced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = copy;
     }
 
     #[cfg(target_os = "linux")]
@@ -345,6 +512,8 @@ impl Listener {
         }
         session.verify_session(leader.pid, self.shared.program)?;
         gate.session = Some(session);
+        #[cfg(unix)]
+        self.shared.armed.send_replace(true);
         Ok(())
     }
 
@@ -381,6 +550,21 @@ pub fn socket_parent() -> PathBuf {
     {
         PathBuf::from("/tmp")
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn is_local_agent_directory(path: &Path) -> bool {
+    let Ok(parent) = local_secret_temp_root() else {
+        return false;
+    };
+    path.parent() == Some(parent.as_path())
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("aft-secret-"))
+            .is_some_and(|suffix| {
+                suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
 }
 
 #[cfg(unix)]
@@ -422,7 +606,11 @@ struct Owner {
 fn write_owner(directory: &Path) -> io::Result<()> {
     // The daemon need not have a session leader visible in its PID namespace.
     // Record its birth time without the call-session checks required of clients.
-    let pid = std::process::id();
+    write_owner_for(directory, std::process::id())
+}
+
+#[cfg(unix)]
+fn write_owner_for(directory: &Path, pid: u32) -> io::Result<()> {
     let start_time = crate::process_identity::process_start_time_ms(pid)
         .ok_or_else(|| io::Error::other("helper owner unavailable"))?;
     let bytes = serde_json::to_vec(&Owner {
@@ -486,6 +674,11 @@ fn cleanup_dead_entries(parent: &Path) -> CleanupReport {
             continue;
         };
         let name = entry.file_name();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if crate::bash_background::secret_handover::stale_alias(&entry.path()) {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
         let Some(suffix) = name
             .to_str()
             .and_then(|name| name.strip_prefix("aft-secret-"))
@@ -576,6 +769,8 @@ fn pipe_from_handle(pipe: std::os::windows::io::OwnedHandle) -> io::Result<Serve
 #[cfg(unix)]
 struct Doors {
     server: Server,
+    #[cfg(unix)]
+    restoring: bool,
     /// Connections that the sandbox launcher passes on instead of making them.
     #[cfg(target_os = "linux")]
     announced: Option<announced::Channel>,
@@ -606,7 +801,12 @@ impl Doors {
                 Some(routed) = self.routed.recv() => Some(Arrival::Announced(routed)),
                 announced = async {
                     match &mut self.announced {
-                        Some(channel) => channel.next(program).await,
+                        Some(channel) => loop {
+                            let next = channel.next(program).await;
+                            if !self.restoring || !matches!(&next, Ok(passed) if passed.index != 0) {
+                                break next;
+                            }
+                        },
                         None => std::future::pending().await,
                     }
                 } => Some(announced.map_or_else(Arrival::Refused, Arrival::Announced)),
@@ -668,6 +868,17 @@ impl Shared {
 #[cfg(unix)]
 async fn serve(mut doors: Doors, shared: Arc<Shared>, handler: Handler) {
     let mut stop = shared.stop.subscribe();
+    #[cfg(unix)]
+    if doors.restoring {
+        let mut armed = shared.armed.subscribe();
+        let ready = tokio::select! {
+            _ = stop.wait_for(|stopped| *stopped) => false,
+            ready = armed.wait_for(|armed| *armed) => ready.is_ok(),
+        };
+        if !ready {
+            return;
+        }
+    }
     let mut tasks = tokio::task::JoinSet::new();
     let mut timer = tokio::time::interval(Duration::from_millis(25));
     loop {
@@ -1650,6 +1861,8 @@ mod tests {
             program: Program::Ssh,
             check: Arc::new(|_, _| Ok(())),
             directory: directory.path().to_path_buf(),
+            preserve_endpoint: std::sync::atomic::AtomicBool::new(false),
+            armed: watch::channel(true).0,
             logs: Arc::new(Mutex::new(Vec::new())),
         });
         let connection = Connection {

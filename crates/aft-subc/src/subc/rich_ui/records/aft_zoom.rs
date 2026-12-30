@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 
 pub(super) fn schema() -> RecordSchema {
-    RecordSchema::new(
+    let mut schema = RecordSchema::new(
         "aft/zoom/1",
         1,
         [
@@ -19,7 +19,9 @@ pub(super) fn schema() -> RecordSchema {
         .into_iter()
         .map(|(name, kind)| (name.to_owned(), kind))
         .collect(),
-    )
+    );
+    fields::add_file_origin_schema(&mut schema, Some("absolutePath"));
+    schema
 }
 
 pub(super) fn build(input: Build<'_>) -> Option<Value> {
@@ -37,7 +39,7 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
     if let Some(path) = facts.project_path.as_deref().and_then(|path| {
         fields::project_relative(fields::Target::Local(Path::new(path)), input.root)
     }) {
-        body.insert("path".into(), json!(path));
+        fields::set_file_path(body, ("path", "absolutePath"), path);
     }
     if !input.error {
         body.insert(

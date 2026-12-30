@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const RECORD_BYTES: usize = 16 * 1024;
 const RECORD_SYMBOLS: usize = 64;
@@ -42,6 +42,7 @@ struct PendingTarget {
 struct Capture {
     facts: ZoomFacts,
     root: Option<PathBuf>,
+    revision: bool,
     targets: Vec<PendingTarget>,
     target: Option<usize>,
     leaf: usize,
@@ -140,6 +141,7 @@ pub(super) fn followed_path(input: &Path, found: &Path) {
 
 pub(super) fn use_logical_paths(revision: &RevisionSession) {
     with_capture(|capture| {
+        capture.revision = true;
         for target in &mut capture.targets {
             target.resolved = target
                 .resolved
@@ -209,6 +211,7 @@ impl Capture {
                 .project_root
                 .as_deref()
                 .map(crate::path_identity::normalize_path),
+            revision: false,
             targets: Vec::new(),
             target: None,
             leaf: 0,
@@ -254,7 +257,7 @@ impl Capture {
             if remote {
                 file.map(str::to_owned)
             } else {
-                relative(path)
+                capture::display_file_path(path, Path::new(""))
             }
         });
         if !fits {
@@ -321,7 +324,8 @@ impl Capture {
         let mapper = ReadManifestPaths::for_context(ctx);
         let project_path = |path: &Path| {
             let mapped = mapper.map(path);
-            relative(mapped.strip_prefix(self.root.as_deref()?).ok()?)
+            capture::display_file_path(&mapped, self.root.as_deref()?)
+                .filter(|path| !self.revision || !Path::new(path).is_absolute())
         };
         if self.facts.target_count == 1 {
             self.facts.project_path = self
@@ -361,7 +365,9 @@ impl Capture {
             let path = if let Some(resolved) = target.resolved {
                 project_path(&resolved)
             } else {
-                target.input
+                target
+                    .input
+                    .filter(|path| !self.revision || !Path::new(path).is_absolute())
             };
             let mut result = TargetResult::default();
             let mut add = |position, leaf: &Value| {
@@ -415,18 +421,6 @@ impl Capture {
         }
         self.facts
     }
-}
-
-fn relative(path: &Path) -> Option<String> {
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_str()?),
-            Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 fn timed_out(data: &Value) -> bool {

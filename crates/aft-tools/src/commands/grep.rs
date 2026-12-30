@@ -634,7 +634,6 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         let folder = (!scope.multi_root && file_roots.is_empty())
             .then(|| scope.roots.first())
             .flatten()
-            .filter(|root| !root.is_external)
             .map(|root| root.search_root.clone());
         slot.store_with("grep", || {
             Some(crate::capture::Facts::Grep(page.finish(
@@ -3470,6 +3469,7 @@ mod tests {
         assert_eq!(hit["text"], row["line_text"]);
         assert!(hit.get("spans").is_none());
         assert_eq!(hit["spansIncomplete"], true);
+        assert_eq!(hit["cut"], true);
     }
 
     #[test]
@@ -3532,6 +3532,7 @@ mod tests {
         assert_eq!(hit["spans"], serde_json::json!([[163, 169]]));
         assert_eq!(&text[163..169], "needle");
         assert!(hit.get("spansIncomplete").is_none());
+        assert_eq!(hit["cut"], true);
     }
 
     #[test]

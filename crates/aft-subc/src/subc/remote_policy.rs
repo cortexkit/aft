@@ -1078,7 +1078,7 @@ pub(super) fn lookup(
                     requested_platform: None,
                     requested_vcpus: None,
                     requested_memory_mib: None,
-                    requested_network: false,
+                    requested_network: None,
                     configured_env_names: Vec::new(),
                     return_paths: Vec::new(),
                     approved_workdir_folders: if project_folder_id.is_some() {
@@ -1102,7 +1102,7 @@ pub(super) fn lookup(
                 requested_platform: None,
                 requested_vcpus: None,
                 requested_memory_mib: None,
-                requested_network: false,
+                requested_network: None,
                 configured_env_names: Vec::new(),
                 return_paths: Vec::new(),
                 approved_workdir_folders: Vec::new(),

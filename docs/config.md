@@ -699,7 +699,7 @@ Omit an optional setting instead of using `null`.
   "remote_exec": {
     // User config only; a project config may set false to turn them off.
     "enabled": false,
-    // The runner demand a `runon` call without specifics runs under. User config only.
+    // The runner demand a `runon` call without specifics runs under. Linux accepts ,net or ,offline. User config only.
     "default_demand": "linux"
   },
 

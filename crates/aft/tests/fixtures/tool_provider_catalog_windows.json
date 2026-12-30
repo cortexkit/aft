@@ -66,10 +66,10 @@
     "digest": "389dff9935b947fc14b21c852ca5b319c003aa6f7124f5cb58507818d051575d"
   },
   "worker_preset_remote_runs_no_pwsh": {
-    "digest": "b8e9a8de204aa22a65f38a27b50c82a8266d28eeb4bae0557a3b749d3a5d5b84"
+    "digest": "c0551db69e8c74a4883dca6c556a61d6a1a9f98a9f31c003d229e325591835e0"
   },
   "worker_preset_remote_runs_pwsh": {
-    "digest": "e66159205f116699c42d0769a8420d065033f2ad6e3949c6cd1d4d0e4602df24"
+    "digest": "c5c4c00ff1c0d9fe2e4f59284e2997aa9e020d6c1eb33785454434bca251baff"
   },
   "head_preset_without_model_no_pwsh": {
     "digest": "c3e518f44e42ca913fa40935fd3a3ae12fc030894384de413847b1786b4ed829"

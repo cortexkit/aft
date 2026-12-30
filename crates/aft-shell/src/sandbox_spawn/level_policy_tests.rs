@@ -476,6 +476,8 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
     }
     // What approved programs left behind is closed like a login.
     floor.insert(base.join("store/door-results"));
+    // So are the records of sign-ins that a restarted AFT takes over.
+    floor.insert(base.join("store/sign-in"));
     let prefixes = BTreeSet::from([
         home.join(".cargo/credentials"),
         home_alias.join(".cargo/credentials"),

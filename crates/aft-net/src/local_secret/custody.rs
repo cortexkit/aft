@@ -40,6 +40,7 @@ pub struct Approved<T> {
     now_ms: fn() -> i64,
     spawned: bool,
     rule: Option<RuleLease>,
+    git_source: Option<super::operations::GitCredentialSource>,
 }
 
 impl<T> Approved<T> {
@@ -66,6 +67,7 @@ impl<T> Approved<T> {
             now_ms,
             spawned: false,
             rule: None,
+            git_source: None,
         }
     }
 
@@ -76,6 +78,14 @@ impl<T> Approved<T> {
 
     pub fn set_rule(&mut self, rule: Option<RuleLease>) {
         self.rule = rule;
+    }
+
+    pub fn set_git_source(&mut self, source: super::operations::GitCredentialSource) {
+        self.git_source = Some(source);
+    }
+
+    pub fn git_source(&self) -> Option<super::operations::GitCredentialSource> {
+        self.git_source
     }
 
     pub fn set_card_log(&mut self, log: CardLog) {

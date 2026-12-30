@@ -65,6 +65,8 @@ mod saved_key_write;
 pub(crate) mod scope_start;
 #[doc(hidden)]
 pub mod scoped_tasks;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod secret_handover;
 mod secret_restart;
 #[doc(hidden)]
 pub mod shell_metadata;
@@ -415,8 +417,10 @@ impl SpawnReceipt {
     }
 
     #[doc(hidden)]
-    pub fn with_launch_reply(mut self, track: bool) -> Self {
-        self.launch_reply = track.then(Default::default);
+    pub fn with_launch_reply(mut self, track_explicit_runon: bool) -> Self {
+        self.launch_reply = Some(registry::launch_reply::LaunchReply::new(
+            track_explicit_runon,
+        ));
         self
     }
 
@@ -901,7 +905,7 @@ pub struct RemoteLaunch {
     pub session: String,
     pub requested_vcpus: Option<u32>,
     pub requested_memory_mib: Option<u64>,
-    pub requested_network: bool,
+    pub requested_network: Option<crate::exec_remote::types::Network>,
     /// Configured `bash.env` names carried in the launch environment, with the
     /// map they came from. The remote request drops those names from the shell
     /// environment before it is sent, so only `bash.runon_env` can send a user
@@ -1983,6 +1987,10 @@ pub fn spawn_with_secrets(
             config.bash.linux_scope,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             door,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            (config.sandbox.profile.head != crate::config::SandboxMode::Off
+                && config.sandbox.profile.worker != crate::config::SandboxMode::Off)
+                .then_some(child_storage_root.as_path()),
             #[cfg(windows)]
             provider_task,
         )

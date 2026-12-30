@@ -27,6 +27,8 @@ export const applied = outcome == "success" && reason != "no_match" && !invalidS
 
 {view.detail.truncated == true ? <ToolText text="Only part of the diff was kept." tone="warning" /> : null}
 
+$FILE_LINKS
+
 {Count(view.detail.hunks ?? []) > 0 ? <Diff hunks={view.detail.hunks} /> : null}
 
 {view.call.phase == "answered" && view.call.isError != true && view.detail.truncated != true && Count(view.detail.hunks ?? []) == 0

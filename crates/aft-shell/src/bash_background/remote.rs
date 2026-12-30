@@ -426,6 +426,8 @@ fn remote_execution_note(remote: &RemoteTask) -> String {
     }
     if remote.requested_network {
         details.push("network".to_string());
+    } else if remote.requested_offline {
+        details.push("offline".to_string());
     }
     let execution = if remote
         .terminal
@@ -813,6 +815,8 @@ pub struct RemoteTask {
     pub requested_vcpus: Option<u32>,
     #[serde(default)]
     pub requested_network: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requested_offline: bool,
     #[serde(default)]
     pub granted_network: bool,
     #[serde(default)]
@@ -2265,7 +2269,8 @@ impl BgTaskRegistry {
             harness: launch.harness,
             session: launch.session,
             requested_vcpus,
-            requested_network: launch.requested_network,
+            requested_network: launch.requested_network == Some(Network::Outbound),
+            requested_offline: launch.requested_network == Some(Network::Offline),
             granted_network: false,
             accepted: false,
             started: None,
@@ -2432,7 +2437,7 @@ impl BgTaskRegistry {
                         weight_hint: requested_vcpus,
                         memory_mib: launch.requested_memory_mib,
                         queue_wait_limit_s: Some(admission::QUEUE_WAIT_S),
-                        network: launch.requested_network.then_some(Network::Outbound),
+                        network: launch.requested_network,
                         return_paths: launch.return_paths,
                         ..Default::default()
                     },
@@ -3990,9 +3995,14 @@ impl BgTaskRegistry {
                     let job_id = remote
                         .job_id
                         .or_else(|| remote.terminal.as_ref().map(|record| record.job_id));
-                    // A lost acceptance cannot prove that a requested network mode was denied.
-                    let network_risk =
-                        remote.granted_network || (remote.requested_network && !remote.accepted);
+                    // If the reply was lost before the runner reported what it granted,
+                    // plain Linux might have used an online default.
+                    let network_risk = remote.granted_network
+                        || (!remote.accepted
+                            && (remote.requested_network
+                                || (remote.explicit_runon
+                                    && remote.requested_platform.is_none()
+                                    && !remote.requested_offline)));
                     // Keep recovery diagnostics with the network advice; local fallback drops remote metadata.
                     if let Some(detail) = reason.as_deref() {
                         state

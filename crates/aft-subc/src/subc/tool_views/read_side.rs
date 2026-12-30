@@ -49,9 +49,40 @@ fn template(tool: &str, icon: &str) -> Value {
         " subtitle={second}"
     };
     let page = if tool == "read" {
-        include_str!("read_side/picture.page.ui")
+        include_str!("read_side/picture.page.ui").to_owned()
     } else {
+        let (links, list, page_cap, page_declarations) = match tool {
+            "grep" => (include_str!("read_side/grep.links.ui"), "files", 200, "export const more = (hits ?? 0) - (view.completion.shownHits ?? view.record.shownHits ?? 0) - (view.completion.offset ?? view.record.offset ?? 0)"),
+            "search" => (include_str!("read_side/search.links.ui"), "files", 200, "export const more = (results ?? 0) - (view.completion.shownResults ?? view.record.shownResults ?? 0) - (view.completion.offset ?? view.record.offset ?? 0)"),
+            "glob" => (include_str!("read_side/glob.links.ui"), "names", 500, "export const more = (names ?? 0) - (view.completion.shownNames ?? view.record.shownNames ?? 0)"),
+            "outline" => (include_str!("read_side/outline.links.ui"), "targets", 0, "export const namedFile = !folder && (view.completion.targetCount ?? view.record.targetCount ?? 0) == 1"),
+            "zoom" => (include_str!("read_side/symbol.links.ui"), "", 0, ""),
+            _ => ("", "", 0, ""),
+        };
+        let links = links.replace("$LOCAL",
+            "(view.detail.isRevision != true && !Contains(file.path, \"://\") && file.status != \"error\" && file.status != \"skipped\")");
+        let (page_declarations, raw_output) = if list.is_empty() {
+            (String::new(), "")
+        } else {
+            let extra_cut = if page_cap == 0 {
+                String::new()
+            } else {
+                format!(" || Count(view.detail.{list} ?? []) > {page_cap}")
+            };
+            (format!("export const structured = (view.detail.root ?? view.record.root) != null && view.detail.{list} != null\n\nexport const detailCut = view.detail.truncated == true{extra_cut}\n\n{page_declarations}\n\n"), " && (!structured || detailCut)")
+        };
         include_str!("read_side/page.ui")
+            .replace("$PAGE_DECLARATIONS\n\n", &page_declarations)
+            .replace("$RAW_OUTPUT_WHEN", raw_output)
+            .replace(
+                "$FILE_LINKS\n\n",
+                if links.is_empty() {
+                    ""
+                } else {
+                    "$FILE_LINKS\n\n"
+                },
+            )
+            .replace("$FILE_LINKS", links.trim_end())
     };
     json!({
         "row": document(

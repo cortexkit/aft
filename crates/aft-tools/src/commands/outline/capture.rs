@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::{
     cell::RefCell,
     ops::Range,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 pub struct OutlineFacts {
@@ -109,6 +109,7 @@ struct Draft {
     status: &'static str,
     bytes: usize,
     symbols: Vec<(usize, Value)>,
+    more_members: usize,
     omitted: bool,
 }
 
@@ -127,6 +128,7 @@ struct Page {
     count: usize,
     project_count: usize,
     project_path: Option<String>,
+    revision: bool,
     cuts: Cuts,
     incomplete: bool,
     single_dir: bool,
@@ -141,13 +143,13 @@ struct Page {
     url_rendered_bytes: usize,
     symbol_count: usize,
     file_count: usize,
+    more_files: usize,
 }
 
 // Reserve cut metadata and one separator per entry before visiting results.
 // Escaped strings and integers use the same byte lengths in JSON and
 // canonical JSON. Sorting keys cannot change those lengths.
-const FRAME_BYTES: usize =
-    b"{\"targets\":[],\"truncated\":true,\"omittedItems\":18446744073709551615}".len();
+const FRAME_BYTES: usize = b"{\"targets\":[],\"truncated\":true,\"omittedItems\":18446744073709551615,\"moreFiles\":18446744073709551615}".len();
 
 fn json_bytes(value: &Value) -> usize {
     serde_json::to_vec(value)
@@ -156,20 +158,7 @@ fn json_bytes(value: &Value) -> usize {
 }
 
 fn project_label(root: Option<&Path>, path: &Path) -> Option<String> {
-    let path = path.strip_prefix(root?).ok()?;
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_str()?),
-            Component::CurDir => (),
-            _ => return None,
-        }
-    }
-    Some(if parts.is_empty() {
-        ".".into()
-    } else {
-        parts.join("/")
-    })
+    crate::capture::display_file_path(path, root?)
 }
 
 impl Page {
@@ -182,6 +171,7 @@ impl Page {
             count: 0,
             project_count: 0,
             project_path: None,
+            revision: false,
             cuts: Cuts::default(),
             incomplete: false,
             single_dir: false,
@@ -196,6 +186,7 @@ impl Page {
             url_rendered_bytes: 0,
             symbol_count: 0,
             file_count: 0,
+            more_files: 0,
         }
     }
 
@@ -209,6 +200,7 @@ impl Page {
 
     fn targets(&mut self, count: usize, mode: &str, include_tests: bool, reference: Option<&str>) {
         self.count = count;
+        self.revision = reference.is_some();
         let mut requested = json!({"mode":mode});
         if include_tests {
             requested["includeTests"] = json!(true);
@@ -263,11 +255,19 @@ impl Page {
 
     fn local(&mut self, index: usize, path: &Path) {
         let label = project_label(self.root.as_deref(), path);
-        if let Some(label) = &label {
+        if let Some(label) = label
+            .as_ref()
+            .filter(|label| !self.revision || !Path::new(label).is_absolute())
+        {
             self.project_count += 1;
             self.project_path = (self.project_count == 1).then(|| label.clone());
         }
-        self.label(index, label.as_deref());
+        self.label(
+            index,
+            label
+                .as_deref()
+                .filter(|label| !self.revision || !Path::new(label).is_absolute()),
+        );
     }
 
     fn missing(&mut self, index: usize, error: bool) {
@@ -295,33 +295,46 @@ impl Page {
             status,
             bytes,
             symbols: Vec::new(),
+            more_members: 0,
             omitted,
         });
     }
 
-    fn symbol(&mut self, entry: &OutlineEntry, end: usize) {
+    fn symbol(&mut self, entry: &OutlineEntry, output: &str, start: usize) {
         let Some(file) = &mut self.draft else { return };
-        if entry.kind == "test_summary" {
-            return;
-        }
-        self.symbol_count += 1;
+        let is_summary = entry.kind == "test_summary";
+        self.symbol_count += usize::from(!is_summary);
         if file.omitted || file.label.is_none() {
             return;
         }
-        if entry.name.len().saturating_add(entry.kind.len())
+        let row = output[start..].trim_end_matches('\n');
+        let label = if is_summary {
+            row
+        } else {
+            row.rsplit_once(' ').map_or(row, |(label, _)| label)
+        };
+        if entry
+            .name
+            .len()
+            .saturating_add(entry.kind.len())
+            .saturating_add(label.len())
             > self.remaining.saturating_sub(file.bytes)
         {
             file.omitted = true;
             return;
         }
-        let value = json!({"kind":entry.kind,"name":entry.name,
-            "startLine":entry.range.start_line + 1, "endLine":entry.range.end_line + 1});
+        let value = if is_summary {
+            json!({"kind":entry.kind,"label":label})
+        } else {
+            json!({"kind":entry.kind,"name":entry.name,"label":label,"line":entry.range.start_line + 1,
+                "startLine":entry.range.start_line + 1, "endLine":entry.range.end_line + 1})
+        };
         let bytes = json_bytes(&value) + 1;
         if file.bytes + bytes > self.remaining {
             file.omitted = true;
         } else {
             file.bytes += bytes;
-            file.symbols.push((end, value));
+            file.symbols.push((output.len(), value));
         }
     }
 
@@ -336,8 +349,12 @@ impl Page {
             target.shown += usize::from(shown);
             if kept {
                 let i = target.files.len();
-                target.files.push(json!({"path":file.label,"status":file.status,
-                    "symbols":file.symbols.into_iter().map(|(_, symbol)| symbol).collect::<Vec<_>>()}));
+                let mut row = json!({"path":file.label,"status":file.status,
+                    "symbols":file.symbols.into_iter().map(|(_, symbol)| symbol).collect::<Vec<_>>()});
+                if file.more_members != 0 {
+                    row["moreMembers"] = json!(file.more_members);
+                }
+                target.files.push(row);
                 Some(i)
             } else {
                 None
@@ -402,6 +419,9 @@ impl Page {
                 row
             }).collect::<Vec<_>>();
             let mut detail = json!({"targets":targets});
+            if self.more_files != 0 {
+                detail["moreFiles"] = json!(self.more_files);
+            }
             if omitted != 0 || self.omitted_results {
                 detail["truncated"] = json!(true);
                 if omitted != 0 && !self.omitted_results { detail["omittedItems"] = json!(omitted); }
@@ -499,8 +519,24 @@ pub(super) fn single_file() {
     });
 }
 
-pub(super) fn symbol(entry: &OutlineEntry, output: &str) {
-    active(|page| page.symbol(entry, output.len()));
+pub(super) fn symbol(entry: &OutlineEntry, output: &str, start: usize) {
+    active(|page| page.symbol(entry, output, start));
+}
+
+pub(super) fn more_members(additional: usize) {
+    active(|page| {
+        let Some(file) = &mut page.draft else { return };
+        // Charge the optional counter once, reserving room for any integer value.
+        let bytes = b",\"moreMembers\":18446744073709551615".len();
+        if file.more_members == 0 {
+            if file.bytes + bytes > page.remaining {
+                file.omitted = true;
+                return;
+            }
+            file.bytes += bytes;
+        }
+        file.more_members += additional;
+    });
 }
 
 pub(super) fn url_rendered(text: &str) {
@@ -644,6 +680,7 @@ pub(super) fn revoke_file() {
 
 pub(super) fn batch_done(rendered: &RenderedOutline) {
     active(|page| {
+        page.more_files = rendered.more_files;
         page.cuts.bytes |= rendered.truncated;
         page.cuts.time |= rendered.deadline_reached;
         for file in std::mem::take(&mut page.accepted) {
@@ -792,10 +829,10 @@ mod tests {
         assert_eq!(facts.cut_reasons, ["time_limit"]);
         assert_eq!(
             facts.detail.unwrap(),
-            json!({"targets":[
+            json!({"moreFiles":1,"targets":[
                 {"target":"beta.rs","status":"skipped","requested":{"mode":"structure"},"files":[]},
                 {"target":"alpha.rs","status":"shown","requested":{"mode":"structure"},"files":[
-                    {"path":"alpha.rs","status":"shown","symbols":[{"kind":"function","name":"alpha","startLine":1,"endLine":1}]}
+                    {"path":"alpha.rs","status":"shown","symbols":[{"kind":"function","name":"alpha","label":"  - fn   alpha","line":1,"startLine":1,"endLine":1}]}
                 ]}
             ]})
         );
@@ -803,9 +840,8 @@ mod tests {
 
     #[test]
     fn outline_files_mode_counts_listed_files_without_detail_room() {
-        // A call under a served view pin publishes no detail, so its detail
-        // limit is zero. The row's file count must still be every file the
-        // reply listed, the same as when the detail has room.
+        // The row's file count must describe the reply even when the detail
+        // has no room for any files.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("src")).unwrap();

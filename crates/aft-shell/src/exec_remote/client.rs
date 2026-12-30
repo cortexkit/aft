@@ -29,6 +29,7 @@ pub(super) const EVENT_BUFFER: usize = 1_024;
 // Agent-visible text, approved by Ufuk; change it only with his approval.
 const MEMORY_UNSUPPORTED_REFUSAL: &str =
     "This build server can't take a memory size yet; run the job without one.";
+const OFFLINE_UNSUPPORTED_REFUSAL: &str = "runon \"linux,offline\" is unavailable: this computer's Remote Builds is too old for it. Use plain linux, or update CortexKit.";
 
 /// Local, monotonic launch timings. Phase labels are static so diagnostics
 /// cannot accidentally include command text, paths, or environment values.
@@ -372,6 +373,22 @@ impl ExecRemoteClient {
         diagnostics: &mut Option<RunDiagnostics<'_>>,
         negotiated_return_cap: bool,
     ) -> Result<RunRequest, Error> {
+        if request.network == Some(Network::Offline) {
+            if let Some(diagnostics) = diagnostics.as_mut() {
+                diagnostics.timings.enter("advertises_offline");
+            }
+            if !self
+                .advertises(route, NETWORK_OFFLINE_CAPABILITY)
+                .await
+                .map_err(|error| {
+                    Error::Protocol(format!(
+                        "runon \"linux,offline\" capability discovery failed before launch: {error}"
+                    ))
+                })?
+            {
+                return Err(Error::Protocol(OFFLINE_UNSUPPORTED_REFUSAL.into()));
+            }
+        }
         if request.submission_key().is_some() || request.resume_from_seq().is_some() {
             if let Some(diagnostics) = diagnostics.as_mut() {
                 diagnostics.timings.enter("run_supports_submission_key");

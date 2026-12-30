@@ -591,17 +591,6 @@
     },
     {
       "path": "crates/aft-subc/src/subc/rich_ui/records/read.rs",
-      "line": 48,
-      "column": 20,
-      "token": "filePath",
-      "text": "let target = [\"filePath\", \"path\", \"file\"]",
-      "location": "line 48, column 20",
-      "ordinal": 1,
-      "class": "internal-compatibility",
-      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
-    },
-    {
-      "path": "crates/aft-subc/src/subc/rich_ui/records/read.rs",
       "line": 204,
       "column": 32,
       "token": "filePath",

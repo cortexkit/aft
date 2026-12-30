@@ -16,7 +16,7 @@ These modules give AFT's tools to agents:
 
 - [Model Runner](https://docs.cortexkit.io/modules/broca), for Fonsos and their workers. A worker is a helper that a Fonso gives a task to.
 - [Third-Party Harnesses](https://docs.cortexkit.io/modules/thalamus-harness), for Fonsos and workers that run in OpenCode, Pi or Claude Code.
-- [MCP Gateway](https://docs.cortexkit.io/modules/subc-mcp), for other apps that you connect.
+- [MCP Gateway](https://docs.cortexkit.io/modules/subc-mcp), for other apps that you connect. By default, the gateway offers the AFT tools that the app doesn't already have.
 
 AFT uses these modules when they are there:
 
@@ -155,6 +155,10 @@ The part after `vault:` is the credential's name in Credential Vault. AFT refuse
 An agent can use a secret from Credential Vault in a web request without ever seeing it. It writes a placeholder such as `{{ck-secret:weather-api}}` where the key belongs. When the command sends the request, AFT asks you if needed, and puts the real value in on the way out. This works on macOS and Linux, only for `https` requests, and only to the web address that the secret is meant for. A secret can also be meant for a server at another port or at an IP address. The card stays open for up to a day, also when the command has ended or AFT restarts. If you allow it later, the agent gets a message and can run the command again. The same goes for SSH, Git and `sudo` with a secret from Credential Vault. If AFT couldn't put the value in, the agent sees that in the command's result.
 
 If your company inspects encrypted traffic, it can read these keys, too.
+
+On macOS and on Linux with bubblewrap, a running sandboxed command without a terminal can keep using saved keys, Git over HTTPS and SSH when AFT restarts or is updated. This works at `credentials`, `standard` and `strict` when neither the main-agent nor the worker sandbox is set to `off`. With only Landlock, or without a sandbox, a running command's sign-ins stop when AFT restarts. AFT doesn't resume a request that was in progress. It asks Credential Vault again on the next request, and the vault may return a card that's still open.
+
+A command still running from before this protection was added may be able to read or change the files AFT uses to restore sign-ins. A command running outside the sandbox can also reach those files, including when you turn the sandbox off for just one project.
 
 ### When a program starts
 
@@ -1457,9 +1461,9 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/remote_exec/default_demand`
 
-**Default runner.** Choose the runner that a remote run uses when the agent names none.
+**Default runner.** Choose the runner that a remote run uses when the agent names none. For Linux, add ,net to request internet access or ,offline to rule it out; otherwise Remote Builds settings decide.
 
-- **Values:** `linux`, `windows` or `macos`, with options such as `linux,4c`
+- **Values:** `linux`, `windows` or `macos`, with Linux options such as `linux,4c`, `linux,net` or `linux,offline`
 - **Default:** not set: `linux`
 - **Set in:** your user settings only
 - **Applies:** after AFT restarts

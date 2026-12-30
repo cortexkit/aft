@@ -5,7 +5,7 @@ use occipital_lang::{Profile, TreeNode, TreeValue};
 
 const FIXTURE: &str = "../aft/tests/fixtures/tool_views/file-page-samples.json";
 
-fn capture(tool: &str, name: &str, input: Value) -> Value {
+pub(super) fn capture(tool: &str, name: &str, input: Value) -> Value {
     let mut sample = capture_with_setup(tool, name, input, |_, _| {});
     render_page(&mut sample);
     sample
@@ -92,6 +92,12 @@ pub(super) fn capture_with_setup(
         sample[field] = publication.body;
     }
     assert!(sample["record"].is_object(), "{name}: {response:?}");
+    if sample["record"].get("root").is_some() {
+        sample["record"]["root"] = json!("/sample/marsh-survey");
+    }
+    if sample["detail"].get("root").is_some() {
+        sample["detail"]["root"] = json!("/sample/marsh-survey");
+    }
     sample
 }
 
@@ -113,7 +119,7 @@ fn render_page(sample: &mut Value) {
     sample["page"] = json!(tree.blocks.iter().map(component).collect::<Vec<_>>());
 }
 
-fn component(node: &TreeNode) -> Value {
+pub(super) fn component(node: &TreeNode) -> Value {
     match node {
         TreeNode::Component {
             name,
@@ -189,8 +195,8 @@ fn write_page_shows_the_formatter_output_instead_of_the_requested_text() {
     render_page(&mut sample);
     assert_eq!(sample["record"]["addedLines"], 2, "{sample}");
     assert_eq!(
-        sample["page"][1],
-        json!({"component":"FileContent","props":{
+        sample["page"].as_array().unwrap().last().unwrap(),
+        &json!({"component":"FileContent","props":{
             "path":"src/new.ts","text":"const answer = 42;\nconst extra = 1;\n"
         }})
     );
@@ -211,8 +217,8 @@ fn write_page_uses_bounded_input_code_when_saved_text_does_not_fit() {
     assert_eq!(sample["detail"], json!(without_preview));
     render_page(&mut sample);
     assert_eq!(
-        sample["page"][1],
-        json!({"component":"CodeBlock","props":{"codeString":sample["input"]["content"]}})
+        sample["page"].as_array().unwrap().last().unwrap(),
+        &json!({"component":"CodeBlock","props":{"codeString":sample["input"]["content"]}})
     );
 }
 
@@ -399,8 +405,14 @@ fn capture_file_failure(
             pin,
             records::object(publication.body.clone()),
         );
-        let bytes = validate_write(&write, &crate::subc::rich_ui::outbox::ceilings()).unwrap();
-        assert!(!String::from_utf8_lossy(&bytes).contains(root.to_str().unwrap()));
+        validate_write(&write, &crate::subc::rich_ui::outbox::ceilings()).unwrap();
+        let mut diagnostic = publication.body.clone();
+        let origin = diagnostic.as_object_mut().unwrap().remove("root").unwrap();
+        assert_eq!(
+            origin,
+            aft_tools::capture::native_path(&f.capture.lock().unwrap().root).unwrap()
+        );
+        assert!(!diagnostic.to_string().contains(root.to_str().unwrap()));
     }
 
     let format = crate::subc_format::FormatContext::from_tool_call(tool, &input, root);
@@ -457,7 +469,10 @@ fn capture_file_failure(
         assert!(!bytes.contains("hunkIndex"));
         bytes
     });
-    (detail.body.clone(), replies)
+    let mut diagnostic = detail.body.clone();
+    diagnostic.as_object_mut().unwrap().remove("root");
+    diagnostic.as_object_mut().unwrap().remove("root_computer");
+    (diagnostic, replies)
 }
 
 fn legacy_patch_failures(detail: &Value, budget_exhausted: bool) -> Value {
@@ -743,6 +758,12 @@ fn samples() -> Vec<Value> {
             } else {
                 &page[1..]
             };
+            // The new file list sits alongside the existing diff and diagnostics.
+            // Keep checking those blocks independently of the link rows.
+            let body: Vec<_> = body
+                .iter()
+                .filter(|block| block["component"] != "Rows")
+                .collect();
             assert_eq!(
                 body.first().and_then(|block| block["component"].as_str()),
                 first_body,

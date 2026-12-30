@@ -28,6 +28,7 @@ use super::*;
 mod finished_reply;
 mod handoff;
 mod held_wait;
+mod runon_launch;
 mod wait_limit;
 pub(super) use self::finished_reply::deliver_bash_completion;
 use self::finished_reply::{bash_result_from_response, observe_completed_bash_result};
@@ -35,6 +36,14 @@ pub(super) use self::handoff::build_drain_detach_reply;
 use self::held_wait::{
     finish_bash_poll_done, foreground_bash_poll_interval, observe_deferred_bash_wait,
     send_bash_deferred_completion, DeferredWaitObservation,
+};
+#[cfg(test)]
+use self::runon_launch::{
+    accepted_runon_launch_reply, cached_runon_launch_reply, REMOTE_ADMISSION_PENDING_NOTE,
+};
+use self::runon_launch::{
+    await_runon_launch_reply, foreground_runon_reply, warn_if_runon_capture_missing,
+    RUNON_CAPTURE_READ_GRACE,
 };
 use self::wait_limit::{unread_wait_limit_message, BlockingCapHandoff};
 #[cfg(all(test, unix))]
@@ -1706,368 +1715,12 @@ pub(crate) fn detach_bash_for_module_drain(
     )
 }
 
-async fn warn_if_runon_capture_missing(
-    registry: crate::bash_background::BgTaskRegistry,
-    task_id: String,
-    session: String,
-    response: Response,
-) -> Response {
-    let fallback = copy_response(&response);
-    tokio::task::spawn_blocking(move || {
-        crate::commands::bash_orchestrate::with_runon_capture_state(
-            &registry, &task_id, &session, response,
-        )
-    })
-    .await
-    .unwrap_or(fallback)
-}
-
 fn copy_response(response: &Response) -> Response {
     Response {
         id: response.id.clone(),
         success: response.success,
         data: response.data.clone(),
         notices: response.notices.clone(),
-    }
-}
-
-/// Chooses a launch reply from state observed after dispatch returns. An accepted
-/// background task gets a fresh task-handle response instead of reusing an older
-/// `starting` response; foreground calls keep their normal wait path.
-fn settled_runon_launch_reply(
-    registry: &crate::bash_background::BgTaskRegistry,
-    task_id: &str,
-    session: &str,
-    response: &Response,
-    background_runon: bool,
-) -> Option<Response> {
-    if registry.runon_inputs_captured(task_id, session) == Some(true) {
-        if let Some(snapshot) = registry
-            .observed_status(
-                task_id,
-                session,
-                crate::bash_background::output::RUNNING_OUTPUT_PREVIEW_BYTES,
-            )
-            .filter(|snapshot| snapshot.remote_refusal.is_some())
-        {
-            let now = Instant::now();
-            return match crate::commands::bash_orchestrate::decide_bash_step(
-                snapshot,
-                now,
-                false,
-                false,
-                now,
-                &response.id,
-            ) {
-                crate::commands::bash_orchestrate::BashStep::Done(reply) => Some(reply),
-                _ => None,
-            };
-        }
-        return background_runon.then(|| {
-            let line = registry
-                .runon_launch_state(task_id, session)
-                .and_then(|launch| launch.admission_note);
-            crate::commands::bash_orchestrate::with_waiting_line(
-                accepted_runon_launch_reply(registry.remote_progress(task_id, session), response),
-                line,
-            )
-        });
-    }
-    // Without Accepted, a task that already ended (refused, failed, outcome
-    // unknown, killed) reports that saved outcome; only a live task says
-    // `starting`.
-    Some(crate::commands::bash_orchestrate::runon_uncaptured_reply(
-        registry, task_id, session, response,
-    ))
-}
-
-fn accepted_runon_launch_reply(
-    progress: Option<crate::bash_background::registry::remote::RemoteProgress>,
-    response: &Response,
-) -> Response {
-    let mut reply = copy_response(response);
-    let admission_note = reply.data["remote_admission_note"]
-        .as_str()
-        .map(str::to_owned);
-    if let Some(data) = reply.data.as_object_mut() {
-        data.remove("remote_admission_note");
-        data.remove("remote_phase_note");
-    }
-    reply.data["status"] = json!("running");
-    if let Some(progress) = progress {
-        let phase = progress.phase.tag();
-        reply.data["phase"] = json!(phase);
-        reply.data["remote_phase"] = json!(phase);
-        reply.data["remote_job_id"] = progress
-            .job_id
-            .map(|job_id| json!(job_id.to_string()))
-            .unwrap_or(Value::Null);
-    }
-    let output_field =
-        if reply.data.get("output").is_none() && reply.data.get("output_preview").is_some() {
-            "output_preview"
-        } else {
-            "output"
-        };
-    if let Some(output) = reply.data[output_field].as_str() {
-        let mut output = output.to_owned();
-        for warning in [
-            REMOTE_INPUT_CAPTURE_WARNING,
-            REMOTE_INPUTS_COPIED_NOTE,
-            admission_note.as_deref().unwrap_or(""),
-            REMOTE_ADMISSION_PENDING_NOTE,
-        ] {
-            if let Some(prefix) = output.strip_suffix(warning) {
-                output = prefix.trim_end_matches('\n').to_owned();
-            }
-        }
-        reply.data[output_field] = json!(output);
-    }
-    reply
-}
-
-/// A deadline cannot wait for the blocking pool or task/artifact locks. Remote
-/// commits publish this small in-memory projection before releasing task state,
-/// so a delayed read never turns a saved Accepted or refusal into `starting`.
-fn cached_runon_launch_reply(
-    registry: &crate::bash_background::BgTaskRegistry,
-    task_id: &str,
-    session: &str,
-    response: &Response,
-    background_runon: bool,
-) -> Option<Response> {
-    let mut inputs_copied = false;
-    if let Some(launch) = registry.runon_launch_state(task_id, session) {
-        inputs_copied = launch.inputs_copied;
-        if let Some(terminal) = launch.terminal {
-            let now = Instant::now();
-            if let crate::commands::bash_orchestrate::BashStep::Done(reply) =
-                crate::commands::bash_orchestrate::decide_bash_step(
-                    terminal,
-                    now,
-                    false,
-                    false,
-                    now,
-                    &response.id,
-                )
-            {
-                return Some(reply);
-            }
-        }
-        if launch.accepted {
-            return background_runon.then(|| {
-                crate::commands::bash_orchestrate::with_waiting_line(
-                    accepted_runon_launch_reply(Some(launch.progress), response),
-                    launch.admission_note,
-                )
-            });
-        }
-        if let Some(note) = launch.admission_note {
-            let mut reply = copy_response(response);
-            reply.data["remote_admission_note"] = json!(note);
-            return Some(with_input_advice(&reply, inputs_copied));
-        }
-    }
-    Some(with_input_advice(response, inputs_copied))
-}
-
-/// The launch reply when a deadline or module drain ends the capture wait.
-/// Read the published launch state without waiting for task locks or the
-/// blocking pool: accepted foreground calls keep their normal wait path,
-/// accepted background calls get a refreshed task handle, and saved refusals
-/// remain errors.
-async fn unsettled_runon_launch_reply(
-    registry: crate::bash_background::BgTaskRegistry,
-    task_id: String,
-    session: String,
-    response: &Response,
-    background_runon: bool,
-) -> Option<Response> {
-    cached_runon_launch_reply(&registry, &task_id, &session, response, background_runon)
-}
-
-/// The least time one capture-state read gets, even when the capture deadline
-/// has already passed before the read starts (a slow dispatch can use up the
-/// whole budget). Without it the first read after a late start always lost the
-/// race against an expired deadline and answered with the capture warning for
-/// a job the runner had already accepted. A read still stuck after this long
-/// is treated as unreadable.
-const RUNON_CAPTURE_READ_GRACE: Duration = Duration::from_secs(1);
-
-/// Added to the promotion reply of a foreground `runon` call whose window
-/// closed before the runner accepted the job.
-pub(super) const REMOTE_ADMISSION_PENDING_NOTE: &str = "The remote job is queued for remote admission: the runner has not accepted it yet. It was not killed and keeps going, and its completion arrives on this task, so do not rerun the command.";
-
-/// The reply for a runon task handed to the background before the runner has
-/// accepted it. Foreground calls reach this at the end of their wait window;
-/// explicit background calls reach it as soon as the task is registered and
-/// keep background launch wording rather than claiming a foreground wait. Both
-/// show the latest admission progress, or the admission-pending note if none
-/// arrived. Every other reply passes through unchanged:
-/// a finished or refused task, an accepted job, or a reply returned early because
-/// AFT is restarting.
-fn foreground_runon_reply(
-    response: Response,
-    window_end: Option<Instant>,
-    background_runon: bool,
-    cancel: &BashWaitCancel,
-    timeout: Option<u64>,
-    window_ms: u64,
-    worker_session: bool,
-    bash_watch_available: bool,
-    hints: BashHintNames,
-) -> (Response, bool) {
-    if (!background_runon && window_end.is_none_or(|end| Instant::now() < end))
-        || cancel.drain.is_active()
-        || !response.success
-        || response.data["status"] != "starting"
-    {
-        return (response, false);
-    }
-    let Some(task_id) = response.data["task_id"].as_str() else {
-        return (response, false);
-    };
-    let guidance = if background_runon {
-        crate::commands::bash_orchestrate::format_background_launch(
-            task_id,
-            false,
-            worker_session,
-            bash_watch_available,
-            hints,
-        )
-    } else {
-        crate::commands::bash_orchestrate::format_promotion_message(
-            task_id,
-            timeout,
-            window_ms,
-            worker_session,
-            bash_watch_available,
-            hints,
-        )
-    };
-    let admission_note = response.data["remote_admission_note"]
-        .as_str()
-        .unwrap_or(REMOTE_ADMISSION_PENDING_NOTE);
-    let reply = Response::success(
-        &response.id,
-        json!({
-            "output": format!("{guidance}\n{admission_note}"),
-            "remote_admission_note": response.data["remote_admission_note"],
-            "task_id": task_id,
-            "status": "starting",
-            "remote_phase": crate::bash_background::registry::remote::RemotePhase::Submitting.tag(),
-            "remote_job_id": Value::Null,
-        }),
-    );
-    let inputs_copied = response.data["output"]
-        .as_str()
-        .is_some_and(|output| output.ends_with(REMOTE_INPUTS_COPIED_NOTE));
-    (with_input_advice(&reply, inputs_copied), !background_runon)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn await_runon_launch_reply(
-    registry: crate::bash_background::BgTaskRegistry,
-    session: &str,
-    response: &Response,
-    deadline: Option<Instant>,
-    cancel: &BashWaitCancel,
-    claim: &drain::BashCallClaim,
-    server_completion: bool,
-    reply_deadline: Option<Instant>,
-    background_runon: bool,
-    reply_budget: crate::blocking_wait::ReplyBudget,
-) -> Option<Response> {
-    let deadline = deadline?;
-    let task_id = response.data.get("task_id")?.as_str()?.to_owned();
-    let capture = async {
-        if background_runon {
-            return cached_runon_launch_reply(&registry, &task_id, session, response, true);
-        }
-        loop {
-            let observed_registry = registry.clone();
-            let observed_task = task_id.clone();
-            let observed_session = session.to_owned();
-            let launch = copy_response(response);
-            // Task-state and artifact access can block on disk or mutexes. Keep it
-            // off the frame runtime and release every lock before polling again.
-            // Wait for the worker to settle before reading a terminal state, so a
-            // refusal is rendered from what the worker finished recording.
-            let observation = tokio::task::spawn_blocking(move || {
-                (observed_registry.runon_launch_pending(&observed_task, &observed_session)
-                    != Some(true))
-                .then(|| {
-                    settled_runon_launch_reply(
-                        &observed_registry,
-                        &observed_task,
-                        &observed_session,
-                        &launch,
-                        background_runon,
-                    )
-                })
-            });
-            let read_deadline = if background_runon {
-                reply_budget.now() + Duration::from_millis(100)
-            } else {
-                deadline.max(reply_budget.now() + RUNON_CAPTURE_READ_GRACE)
-            };
-            match reply_budget.timeout_at(read_deadline, observation).await {
-                Ok(Ok(Some(reply))) => return reply,
-                Ok(Ok(None)) if background_runon => {
-                    return Some(with_capture_warning(response));
-                }
-                Ok(Ok(None)) if reply_budget.now() < deadline => {
-                    // tool-provider CONTRACT.md §4.4: a completed pending-state
-                    // read proves the local supervisor of the remote job is live.
-                    if let Some(progress) = &cancel.keepalive {
-                        progress.report();
-                    }
-                    reply_budget
-                        .sleep_until((reply_budget.now() + Duration::from_millis(20)).min(deadline))
-                        .await;
-                }
-                // The state read itself overran the deadline and its grace;
-                // reading it again could block the reply just as long.
-                Err(_) => {
-                    return cached_runon_launch_reply(
-                        &registry,
-                        &task_id,
-                        session,
-                        response,
-                        background_runon,
-                    )
-                }
-                _ => {
-                    return unsettled_runon_launch_reply(
-                        registry.clone(),
-                        task_id.clone(),
-                        session.to_owned(),
-                        response,
-                        background_runon,
-                    )
-                    .await;
-                }
-            }
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = claim.module_loop_claimed() => None,
-        _ = cancel.cancelled() => None,
-        _ = async { reply_budget.sleep_until(reply_deadline.unwrap()).await }, if reply_deadline.is_some() => cached_runon_launch_reply(&registry, &task_id, session, response, background_runon),
-        _ = async {
-            while !cancel.drain.is_active() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }, if !server_completion => unsettled_runon_launch_reply(
-            registry.clone(),
-            task_id.clone(),
-            session.to_owned(),
-            response,
-            background_runon,
-        )
-        .await,
-        reply = capture => reply,
     }
 }
 
@@ -3509,6 +3162,10 @@ fn submit_admitted_bash(
                 || capture_target.is_some()
                     && (cancel.connection.is_cancelled() || cancel.route.is_cancelled()))
         {
+            // The held call was answered elsewhere. Release any local launch
+            // failure now rather than waiting for the reply watchdog to drop
+            // its reference to the startup timing data.
+            receipt.select_launch_reply(None);
             if claim.try_claim_for_wait_task() {
                 if let Some(target) = capture_target.take() {
                     let _ =
@@ -3755,8 +3412,9 @@ fn submit_admitted_bash(
                 }
             }
             Err(_) => {
-                let result = bash_result_from_response(spawn_response, &format_context);
+                let mut result = bash_result_from_response(spawn_response, &format_context);
                 let fatal = response_is_fatal_panic(&result.response);
+                receipt.select_launch_reply(Some(&mut result.response));
                 send_bash_deferred_completion(
                     &completion_tx,
                     &task_metrics,
@@ -6972,7 +6630,7 @@ mod grant_path_tests {
             requested_platform: None,
             requested_vcpus: None,
             requested_memory_mib: None,
-            requested_network: false,
+            requested_network: None,
             configured_env_names: Vec::new(),
             return_paths: Vec::new(),
             approved_workdir_folders: Vec::new(),
@@ -9100,63 +8758,119 @@ mod grant_path_tests {
     }
 
     #[cfg(unix)]
-    fn failing_local_background_stub(req: RawRequest, ctx: &AppContext) -> Response {
-        crate::bash_background::spawn_with_secrets(
-            &req.id,
-            req.session(),
-            req.worker_session(),
-            "printf must-not-run",
-            crate::bash_background::BashShell::default(),
-            "/bin/bash".into(),
-            Some(
-                ctx.config()
-                    .project_root
-                    .as_ref()
-                    .unwrap()
-                    .join("missing-workdir"),
-            ),
-            None,
-            crate::bash_background::HardKill::Default,
-            ctx,
-            true,
-            true,
-            false,
-            false,
-            24,
-            80,
-            vec![],
-            false,
-            None,
-            None,
-            None,
+    fn failing_local_start_stub(req: RawRequest, ctx: &AppContext) -> Response {
+        let timing = BASH_TIMING_FOR_TEST.with(|slot| slot.borrow().clone().unwrap());
+        crate::bash_background::start_error::fault::with_errno_at_start(
+            move || {
+                timing.committed.notify_one();
+                BashTimingForTest::wait(&timing.result, "failed start release");
+                libc::EAGAIN
+            },
+            || crate::commands::bash::handle(&req, ctx),
         )
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn background_local_spawn_failure_is_not_pushed_to_the_plugin_again() {
-        let (_dir, root) = super::super::test_support::test_root("local-spawn-refusal");
+    async fn bash_local_spawn_failure_reaches_the_service_client_once() {
+        for (background, handed_off, message) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            for scrub in [false, true] {
+                assert_local_start_failure_delivery(background, handed_off, message, scrub).await;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn assert_local_start_failure_delivery(
+        background: bool,
+        handed_off: bool,
+        message: bool,
+        scrub: bool,
+    ) {
+        use crate::bash_background::persistence::read_task;
+        use aft_engine::test_bridge::bash_remote::BgTaskTestExt as _;
+        const SESSION: &str = "deadline-session";
+
+        let (dir, root) = super::super::test_support::test_root("local-spawn-refusal");
         let ctx = super::super::test_support::test_ctx();
         ctx.update_config(|config| {
             config.project_root = Some(root.as_path().into());
+            config.storage_dir = Some(dir.path().join("storage"));
             config.sandbox.profile.head = crate::config::SandboxMode::Off;
             config.experimental_bash_background = true;
         });
+        let (push_tx, mut pushes) = mpsc::unbounded_channel();
+        ctx.set_progress_sender(Some(Arc::new(Box::new(move |frame| {
+            if let crate::protocol::PushFrame::BashCompleted(completion) = frame {
+                let _ = push_tx.send(completion);
+            }
+        }))));
         let executor = Arc::new(Executor::new());
         executor.register_actor(root.clone(), ctx.clone());
-        let mut replies = deadline_test_call(
-            &executor,
-            &root,
-            failing_local_background_stub,
-            json!({"command":"printf must-not-run", "background":true}),
-        );
+        let timing = BashTimingForTest::new(Instant::now());
+        BashTimingForTest::release(&timing.admission);
+        let mut replies = with_bash_timing_for_test(Some(timing.clone()), || {
+            deadline_test_call(
+                &executor,
+                &root,
+                failing_local_start_stub,
+                json!({"command":"printf must-not-run", "background":background, "wait":message}),
+            )
+        });
+        tokio::select! {
+            _ = BashTimingForTest::event(&timing.committed, "process creation attempted") => {},
+            early = replies.recv() => panic!("launch did not reach the injected error: {:?}", early.map(|reply| copy_response(reply.response_for_test()))),
+        }
+        if scrub {
+            // Register before the failure is recorded. Registering earlier
+            // would require starting the output-reader binary, which this
+            // service unit test (unlike the shell fixture) does not provide.
+            let registry = ctx.bash_background();
+            registry.set_local_secret_scrubbing(true);
+            let scope = serde_json::from_value(json!({
+                "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+                "ref":"start-test", "scope_epoch":1, "kind":"head", "owner_authorized":true
+            }))
+            .unwrap();
+            registry
+                .register_local_secret_mask(
+                    SESSION,
+                    &scope,
+                    "0123456789abcdef0123456789abcdef",
+                    b"chat-value-2571",
+                )
+                .unwrap();
+        }
+        if message {
+            // While starting, there is no foreground wait to detach. A pending
+            // message cannot turn a subsequent inline failure into a handoff.
+            assert!(!ctx.bash_background().request_wait_mode_detach(SESSION));
+        }
+        if handed_off {
+            timing.startup.fire.notify_one();
+        } else {
+            BashTimingForTest::release(&timing.result);
+        }
         let done = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
         let response = done.response_for_test();
-        assert_eq!(response.data["code"], "execution_failed", "{response:?}");
-        assert!(response.data.get("task_id").is_none());
+        let io_reason = std::io::Error::from_raw_os_error(libc::EAGAIN).to_string();
+        if handed_off {
+            assert!(response.success, "{response:?}");
+            assert!(response.data["task_id"].is_string());
+            assert!(!done.text_for_test().unwrap().contains(&io_reason));
+        } else {
+            assert_eq!(response.data["code"], "execution_failed", "{response:?}");
+            assert_eq!(done.text_for_test().unwrap().matches(&io_reason).count(), 1);
+        }
         assert!(
             response.data.get("bg_completions").is_none(),
             "{response:?}"
@@ -9164,21 +8878,41 @@ mod grant_path_tests {
         let mut frame = done.reply_frame_for_test(BindTrust::FirstParty.into());
         drop(done);
         frame.prepare_client_delivery().unwrap();
-        // The failure did not expose a task ID. Check the registry's task,
-        // not an ID inferred from the refusal text.
+        frame.finish_ack_write(true);
+        if handed_off {
+            BashTimingForTest::release(&timing.result);
+            let notice = tokio::time::timeout(Duration::from_secs(30), pushes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let text =
+                super::super::bash_notice_text::completion(&serde_json::to_value(notice).unwrap());
+            assert!(text.contains("Command did not run:"), "{text}");
+            assert_eq!(text.matches(&io_reason).count(), 1, "{text}");
+            assert!(!text.contains("withheld"), "{text}");
+        }
         let tasks = ctx.bash_background().list(0);
         assert_eq!(tasks.len(), 1);
         let task = &tasks[0].info.task_id;
-        frame.finish_ack_write(true);
-        wait_for_task_state(&ctx, "local failure acknowledged", |registry| {
-            registry
-                .notice_metadata(task)
-                .is_some_and(|meta| meta.completion_delivered)
-        })
-        .await;
-        assert!(!ctx
-            .bash_background()
-            .has_completions_for_session(Some("deadline-session")));
+        if !handed_off {
+            wait_for_task_state(&ctx, "local failure acknowledged", |registry| {
+                registry
+                    .notice_metadata(task)
+                    .is_some_and(|meta| meta.completion_delivered)
+            })
+            .await;
+            assert!(!ctx
+                .bash_background()
+                .has_completions_for_session(Some(SESSION)));
+        }
+        let task = ctx.bash_background().test_task(task).unwrap();
+        let record = read_task(&task.paths().json).unwrap();
+        assert_eq!(record.completion_delivered, !handed_off);
+        assert!(record
+            .no_start_completion_text()
+            .unwrap()
+            .contains(&io_reason));
+        assert!(pushes.try_recv().is_err(), "duplicate completion push");
     }
 
     /// The runner refuses a background job while the launch reply is on its way
@@ -10176,7 +9910,7 @@ mod grant_path_tests {
                 assert_ne!(response.data["phase"], "submitting", "{response:?}");
                 assert!(!text.contains(REMOTE_INPUT_CAPTURE_WARNING), "{text}");
                 assert!(
-                text.contains("remote outcome unknown; the remote job could not affect this machine or the network, so rerunning is safe"),
+                text.contains("remote outcome unknown; the job may have had outside effects through outbound network access, so check before rerunning"),
                 "{text}"
             );
             }
@@ -10227,7 +9961,7 @@ mod grant_path_tests {
             let result = bash_result_from_response(reply, &Default::default());
             assert_eq!(result.response.data["status"], "fate_unknown");
             assert!(
-                result.text.contains("remote outcome unknown; the remote job could not affect this machine or the network, so rerunning is safe"),
+                result.text.contains("remote outcome unknown; the job may have had outside effects through outbound network access, so check before rerunning"),
                 "{}",
                 result.text
             );
@@ -10328,7 +10062,7 @@ mod grant_path_tests {
         assert!(swapped.text.starts_with(&body), "{}", swapped.text);
         assert!(swapped.text.ends_with(additions), "{}", swapped.text);
         assert!(
-            swapped.text.contains("rerunning is safe"),
+            swapped.text.contains("check before rerunning"),
             "{}",
             swapped.text
         );

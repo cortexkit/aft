@@ -16,9 +16,9 @@ use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, ProxyRefusal>;
 
-struct ApprovalWait(Arc<crate::secret::requests::RequestActivity>);
+pub(super) struct ApprovalWait(Arc<crate::secret::requests::RequestActivity>);
 impl ApprovalWait {
-    fn new(state: &State) -> Self {
+    pub(super) fn new(state: &State) -> Self {
         let counter = state.approvals.activity();
         counter.begin_wait();
         Self(counter)
@@ -43,6 +43,10 @@ pub(super) async fn forward(
         .get::<GitPeer>()
         .filter(|peer| local.recheck(peer))
         .cloned();
+    #[cfg(unix)]
+    let mut restarted = state
+        .git_after_restart(authority, peer.is_some() && endpoint.is_some())
+        .await?;
     let websocket = request
         .headers()
         .get("upgrade")
@@ -93,7 +97,12 @@ pub(super) async fn forward(
             .position(|operation| operation.key == key)
             .unwrap_or_else(|| {
                 first = true;
-                operations.push(Operation { key, header: None });
+                operations.push(Operation {
+                    key,
+                    header: None,
+                    #[cfg(unix)]
+                    selector: None,
+                });
                 operations.len() - 1
             });
         Some(index)
@@ -120,6 +129,13 @@ pub(super) async fn forward(
         {
             return Err(ProxyRefusal::new(Reason::GenerationInvalid));
         }
+        #[cfg(unix)]
+        if let Some(selector) = operations.as_ref().unwrap()[index.unwrap()]
+            .selector
+            .clone()
+        {
+            state.note_dispatch(authority, selector)?;
+        }
         dispatch(upstream, outbound, authority, cached.unwrap())?
     } else {
         if let (Some(index), Some(operations)) = (index, &mut operations) {
@@ -145,13 +161,26 @@ pub(super) async fn forward(
         if let (Some(peer), Some(endpoint), Some(index)) = (&peer, &endpoint, index) {
             if first {
                 let _waiting = ApprovalWait::new(state);
+                #[cfg(unix)]
+                let expected_source = restarted.source(endpoint)?;
+                #[cfg(not(unix))]
+                let expected_source = None;
                 let approval = match &local.sources {
-                    Some(sources) => sources.approve(peer, &authority.host, endpoint).await,
+                    Some(sources) => {
+                        sources
+                            .approve(peer, &authority.host, endpoint, expected_source)
+                            .await
+                    }
                     None => Err(Refusal::SecretApprovalUnavailable),
                 };
                 match approval {
-                    Ok(Some(approved)) => {
+                    Ok(Some(approved))
+                        if expected_source.is_none()
+                            || expected_source == approved.git_source() =>
+                    {
                         let log = approved.card_log();
+                        #[cfg(unix)]
+                        let source = approved.git_source();
                         let upstream = super::request::connect_upstream(authority, state, false)
                             .await
                             .inspect_err(|_| {
@@ -181,6 +210,23 @@ pub(super) async fn forward(
                                 state
                                     .install_basic_payload("git", &header[6..])
                                     .map_err(|_| Refusal::SecretNotMaskable)?;
+                                #[cfg(unix)]
+                                if let Some(source) = source {
+                                    let selector = super::CredentialSelector::Git {
+                                        path: endpoint.request_path().to_owned(),
+                                        push: endpoint.operation()
+                                            == crate::local_secret::GitOperation::Push,
+                                        source,
+                                    };
+                                    state
+                                        .note_dispatch(authority, selector.clone())
+                                        .map_err(|_| Refusal::SecretNotMaskable)?;
+                                    operations.as_mut().unwrap()[index].selector = Some(selector);
+                                } else {
+                                    state
+                                        .disable_handover()
+                                        .map_err(|_| Refusal::SecretNotMaskable)?;
+                                }
                                 let reply = dispatch(
                                     upstream,
                                     retry,
@@ -196,6 +242,8 @@ pub(super) async fn forward(
                             .await;
                         match reply {
                             Ok(Ok(reply)) => {
+                                #[cfg(unix)]
+                                restarted.released(endpoint);
                                 log.delivered();
                                 // Keep the original challenge until dispatch succeeds;
                                 // denial or no answer must preserve its status/body.
@@ -212,6 +260,7 @@ pub(super) async fn forward(
                             Ok(Err(error)) | Err(error) => local.refused(log.refuse(error)),
                         }
                     }
+                    Ok(Some(_)) => return Err(ProxyRefusal::new(Reason::ConnectCaller)),
                     Ok(None) => {}
                     Err(error) => local.refused(error),
                 }
@@ -221,6 +270,8 @@ pub(super) async fn forward(
         }
     }
     drop(operations);
+    #[cfg(unix)]
+    drop(restarted);
     super::response::forward(response, state.clone(), client_upgrade, lease)
         .await
         .map_err(|_| ProxyRefusal::new(Reason::ResponseInvalid))

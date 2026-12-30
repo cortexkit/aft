@@ -809,8 +809,9 @@ pub struct RemoteExecConfig {
     /// when the user config enables it and the project config does not turn
     /// it off.
     pub enabled: bool,
-    /// The runner demand a `runon` call without specifics runs under. User
-    /// configuration only; it never makes a call remote by itself.
+    /// The runner demand a `runon` call without specifics runs under. Linux
+    /// accepts `,net` or `,offline`; without either, Remote Builds settings
+    /// decide. User configuration only; it never makes a call remote by itself.
     pub default_demand: Option<String>,
     /// The project config turned remote runs off, so a `runon` call in this
     /// project is refused with that reason rather than run anywhere.

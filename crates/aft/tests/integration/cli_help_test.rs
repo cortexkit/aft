@@ -590,6 +590,11 @@ fn offline_manifest_matches_the_base_registration_manifest() {
     );
     let expected = serde_json::to_value(aft::subc::manifest::build_manifest()).unwrap();
     assert_eq!(actual, expected);
+    let read_tags = actual["tool_tags"]["read"]
+        .as_array()
+        .expect("read tool tags");
+    assert!(read_tags.contains(&serde_json::json!("host_group.files/v1")));
+    assert!(read_tags.contains(&serde_json::json!("host_group.search/v1")));
     assert_no_startup_files(&invocation);
 }
 

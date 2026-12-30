@@ -1,5 +1,41 @@
 use super::*;
 
+impl SpawnPlan {
+    #[cfg(unix)]
+    pub(crate) fn enable_secret_proxy(&mut self, port: u16) -> Result<(), ()> {
+        match self {
+            Self::Prepared { plan, .. } => plan.enable_secret_proxy(port),
+            Self::Launcher { profile, .. } => {
+                if cfg!(target_os = "macos") && profile.loopback_tcp_connect_deny.contains(&port) {
+                    return Err(());
+                }
+                profile.secret_proxy = true;
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn protects_sign_in_root(&self, storage: &Path) -> bool {
+        let Self::Launcher { profile, .. } = self.policy() else {
+            return false;
+        };
+        let Ok(root) = crate::bash_background::secret_handover::prepare_root(storage) else {
+            return false;
+        };
+        if profile.mode == SandboxMode::Off || !profile.read_deny.contains(&root) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        return profile.linux_mounts.as_ref().is_some_and(|mounts| {
+            mounts.require_bubblewrap && mounts.credential_masks.contains(&root)
+        });
+        #[cfg(target_os = "macos")]
+        return profile.write_deny.contains(&root);
+    }
+}
+
 #[cfg(unix)]
 impl PreparedTask {
     pub(crate) fn set_key_raised_sandbox(&mut self, raised: bool) {
@@ -79,6 +115,11 @@ impl PreparedTask {
             return Err(());
         }
         let mut destinations = Vec::new();
+        let runtime = self.secret_runtime();
+        let runtime = runtime
+            .as_ref()
+            .map(|runtime| runtime.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut ssh_listener = None;
         // Keep the same order as SandboxProfile::helper_sockets. Do not assign
         // an index to a socket without the listener that owns it.
         if let Some(socket) = profile
@@ -86,16 +127,25 @@ impl PreparedTask {
             .as_ref()
             .and_then(|local| local.helper_socket.as_ref())
         {
-            let runtime = self.secret_runtime().ok_or(())?;
-            let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
-            let ssh = runtime.ssh_listener().ok_or(())?;
+            let ssh = runtime
+                .as_ref()
+                .and_then(|runtime| runtime.ssh_listener())
+                .ok_or(())?;
             if ssh.endpoint().canonicalize().as_ref().ok() != Some(socket) {
                 return Err(());
             }
             destinations.push(ssh.announced_inbox());
+            ssh_listener = Some(ssh);
         }
         destinations.push(listener.announced_inbox());
-        *channel = Some(crate::local_secret::announced::route(destinations).map_err(|_| ())?);
+        let (launcher, copy, stop) =
+            crate::local_secret::announced::route_with_copy(destinations).map_err(|_| ())?;
+        if let Some(ssh) = ssh_listener {
+            // SSH remains slot zero in the launcher's fixed index. The
+            // replacement never reinstates the separate program door.
+            ssh.retain_routed_channel(copy, stop);
+        }
+        *channel = Some(launcher);
         Ok(())
     }
 }

@@ -57,6 +57,342 @@ thread_local! {
 }
 
 impl BgTaskRegistry {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn defer_secret_recovery(&self, metadata: &PersistedTask) -> bool {
+        use crate::sandbox_spawn::sign_in_floor::{eligibility, Eligibility};
+        if metadata.secret_continuity.is_none()
+            || metadata.secret_helpers_lost_at.is_some()
+            || metadata.status != BgTaskStatus::Running
+            || self.inner.saved_task_recovery.load(Ordering::Acquire)
+            || self.inner.shutdown.load(Ordering::Acquire)
+            || !matches!(eligibility(), Eligibility::Pending)
+        {
+            return false;
+        }
+        let mut slot = self
+            .inner
+            .deferred_sign_ins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let start = slot.is_none();
+        slot.get_or_insert_with(HashMap::new)
+            .entry(metadata.task_id.clone())
+            .or_insert_with(|| Instant::now() + Duration::from_secs(120));
+        if !start {
+            return true;
+        }
+        let registry = self.clone();
+        if std::thread::Builder::new()
+            .name("aft-sign-in-replay".into())
+            .spawn(move || registry.finish_deferred_sign_ins())
+            .is_err()
+        {
+            *slot = None;
+            return false;
+        }
+        true
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn finish_deferred_sign_ins(&self) {
+        use crate::sandbox_spawn::sign_in_floor::{eligibility, Eligibility};
+        let mut database_deadline = None;
+        loop {
+            let now = Instant::now();
+            let pending = matches!(eligibility(), Eligibility::Pending);
+            let batch = {
+                let mut slot = self
+                    .inner
+                    .deferred_sign_ins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let jobs = slot
+                    .as_mut()
+                    .expect("only the active replay worker drains this queue");
+                if jobs.is_empty() || self.inner.shutdown.load(Ordering::Acquire) {
+                    *slot = None;
+                    return;
+                }
+                let mut batch = Vec::new();
+                jobs.retain(|id, deadline| {
+                    if pending && now < *deadline {
+                        return true;
+                    }
+                    if let Some(task) = self.task(id) {
+                        batch.push((task, now >= *deadline));
+                        return false;
+                    }
+                    // Replay queues the task just before adding it to the index.
+                    now < *deadline
+                });
+                batch
+            };
+            for (task, timed_out) in batch {
+                let metadata = match task.lock_state() {
+                    Ok(state) if state.metadata.status == BgTaskStatus::Running => {
+                        state.metadata.clone()
+                    }
+                    _ => continue,
+                };
+                if !timed_out
+                    && self.continue_secret_proxy(
+                        &metadata,
+                        &task.paths,
+                        *database_deadline
+                            .get_or_insert_with(|| Instant::now() + Duration::from_secs(10)),
+                    )
+                {
+                    continue;
+                }
+                if self.inner.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut writes = DeferredDbWrites::new(self, &task);
+                if let Ok(mut state) = task.lock_state() {
+                    if state.metadata.status != BgTaskStatus::Running
+                        || !state.metadata.record_secret_helper_loss()
+                    {
+                        continue;
+                    }
+                    // On timeout there wasn't an authoritative user setting;
+                    // leave the reader alone and let its own lease timer expire.
+                    let _ = self.persist_task_locked(&task, &state.metadata, &mut writes);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn continue_secret_proxy(
+        &self,
+        metadata: &PersistedTask,
+        paths: &TaskPaths,
+        database_deadline: Instant,
+    ) -> bool {
+        use crate::local_secret::caller::ProcessIdentity as ReaderIdentity;
+        use crate::local_secret::refusal::Program;
+        let Some(pid) = metadata.child_pid else {
+            return false;
+        };
+        if metadata.secret_helpers.is_none()
+            || metadata.secret_helpers_lost_at.is_some()
+            || !metadata.detached_output
+            || metadata.status != BgTaskStatus::Running
+        {
+            return false;
+        }
+        let Ok(task) = resolve_task_layout(&paths.session_dir, &paths.task_id) else {
+            return false;
+        };
+        let shutting_down = || self.inner.shutdown.load(Ordering::Acquire);
+        let storage = door_result_storage(metadata, &paths.session_dir);
+        let retract = |force| {
+            if !shutting_down() {
+                if let Some(storage) = storage {
+                    let _ = super::super::secret_handover::request_close(storage, &task, force);
+                }
+            }
+        };
+        if self.inner.saved_task_recovery.load(Ordering::Acquire) {
+            retract(true);
+            return false;
+        }
+        if shutting_down() {
+            return false;
+        }
+        use crate::sandbox_spawn::sign_in_floor::{eligibility, Eligibility};
+        let generation = match eligibility() {
+            Eligibility::Allowed(generation) => generation,
+            Eligibility::Refused => {
+                retract(false);
+                return false;
+            }
+            Eligibility::Pending => return false,
+        };
+        let holds_proxy = || {
+            self.inner
+                .secret_proxies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&paths.task_id)
+        };
+        if holds_proxy() {
+            return true;
+        }
+        let Some(storage) = storage else {
+            retract(false);
+            return false;
+        };
+        if metadata.secret_continuity.is_none() {
+            retract(false);
+            return false;
+        }
+        if !super::super::secret_handover::offered(storage, &task) {
+            retract(false);
+            return false;
+        }
+        let Ok(leader) = ReaderIdentity::of_pid(pid, Program::Ssh) else {
+            retract(false);
+            return false;
+        };
+        let db = if metadata.secret_helpers == Some(Helpers::SignIns) {
+            self.wait_for_secret_database(database_deadline)
+        } else {
+            None
+        };
+        // An on-demand recovery and the startup scan can discover the same
+        // task. Serialize their hand-overs without blocking unrelated tasks.
+        let flight = {
+            let mut flights = self
+                .inner
+                .secret_recoveries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(flight) = flights
+                .get(&paths.task_id)
+                .and_then(std::sync::Weak::upgrade)
+            {
+                flight
+            } else {
+                flights.retain(|_, flight| flight.strong_count() > 0);
+                let flight = Arc::new(Mutex::new(()));
+                flights.insert(paths.task_id.clone(), Arc::downgrade(&flight));
+                flight
+            }
+        };
+        let _claim = flight.lock().unwrap_or_else(|p| p.into_inner());
+        if shutting_down() {
+            return false;
+        }
+        if holds_proxy() {
+            return true;
+        }
+        if metadata.secret_helpers == Some(Helpers::SignIns) && db.is_none() {
+            retract(false);
+            return false;
+        }
+        let allowed = |policy: &super::super::secret_handover::Policy| {
+            self.secret_scope_available(&policy.lifetime, &policy.authorization)
+                && policy.matches_task(metadata, &task)
+        };
+        let runtime = match super::super::secrets::Runtime::recover(
+            storage,
+            &task,
+            leader,
+            db,
+            allowed,
+            shutting_down,
+            generation,
+        ) {
+            Ok(runtime) => runtime,
+            Err(_) => {
+                if holds_proxy() {
+                    return true;
+                }
+                retract(false);
+                return false;
+            }
+        };
+        let mut proxies = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if proxies.contains_key(&paths.task_id) {
+            drop(proxies);
+            runtime
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .detach_for_restart();
+            return true;
+        }
+        let mut proxy = runtime.lock().unwrap_or_else(|p| p.into_inner());
+        if shutting_down() {
+            proxy.detach_for_restart();
+            return false;
+        }
+        if ReaderIdentity::from_peer_pid(pid) != Some(leader)
+            || !self.secret_scope_available(proxy.lifetime.stamp(), proxy.authorization.stamp())
+        {
+            drop(proxies);
+            if shutting_down() {
+                proxy.detach_for_restart();
+            } else {
+                proxy.stop();
+            }
+            return false;
+        }
+        drop(proxy);
+        proxies.insert(paths.task_id.clone(), runtime);
+        drop(proxies);
+        aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
+        true
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_for_secret_database(
+        &self,
+        deadline: Instant,
+    ) -> Option<crate::local_secret::cards::CardDb> {
+        // The card database is attached by a separate startup job. The replay
+        // batch shares a deadline whether one task or several hundred need it.
+        loop {
+            if let Some(db) = self.inner.db_pool.read().ok()?.clone() {
+                return Some(db);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.inner.shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn secret_scope_available(
+        &self,
+        lifetime: &subc_protocol::scope::ScopeStamp,
+        authorization: &subc_protocol::scope::ScopeStamp,
+    ) -> bool {
+        !self.inner.shutdown.load(Ordering::Acquire)
+            && !self.scope_revoked(lifetime)
+            && !self.scope_revoked(authorization)
+            && !self
+                .inner
+                .revoked_secret_authorizations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&(
+                    serde_json::to_string(&authorization.owner).expect("principal is JSON"),
+                    authorization.scope_ref.clone(),
+                    authorization.scope_epoch,
+                ))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn offer_secret_proxy(
+        &self,
+        storage: &Path,
+        task: &super::super::persistence::ResolvedTask,
+        pid: u32,
+        reader: &crate::local_secret::scrub::ReaderProcess,
+        generation: u64,
+    ) -> Option<super::super::secret_handover::Authority> {
+        let runtime = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&task.paths.task_id)
+            .cloned();
+        runtime?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .install_handover(storage, task, reader, pid, generation)
+            .ok()
+    }
+
     pub fn set_local_secret_scrubbing(&self, enabled: bool) {
         self.inner
             .local_secret_scrubbing

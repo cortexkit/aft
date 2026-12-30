@@ -1,0 +1,2 @@
+{(view.detail.root ?? view.record.root) != null ? Each(view.detail.files ?? [], "file", file.path != null && file.change != "deleted"
+  ? <Rows rows={[{label: file.path, open: "file:" + file.path}]} /> : null) : null}

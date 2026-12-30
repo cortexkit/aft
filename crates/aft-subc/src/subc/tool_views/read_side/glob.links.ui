@@ -1,0 +1,7 @@
+{structured && Count(view.detail.names ?? []) > 0 && (Count(view.detail.names) != 1 || First(view.detail.names) != title)
+  ? <Rows rows={Each(Slice(view.detail.names, 0, 500), "name", {label: name, open: "file:" + name})} /> : null}
+
+{structured && more > 0 ? <ToolText text={FormatNumber(more, 0, true) + (exact == null ? "+" : "") + " more"} tone="muted" /> : null}
+
+{structured && detailCut
+  ? <ToolText text="Some names are only in the output below." tone="muted" /> : null}

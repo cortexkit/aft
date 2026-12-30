@@ -3528,8 +3528,8 @@
     "powershell_available": false,
     "remote_runs": true,
     "reply": {
-      "generation": "abe05bda56d6834de660b051cf5652263ae01f837386b10a2cba903d0e7e56c9",
-      "catalog_digest": "abe05bda56d6834de660b051cf5652263ae01f837386b10a2cba903d0e7e56c9",
+      "generation": "725be907574376d9046eb69b98f1dab8b92a4d2b7be3db830f02a9c1b6fc2a00",
+      "catalog_digest": "725be907574376d9046eb69b98f1dab8b92a4d2b7be3db830f02a9c1b6fc2a00",
       "tools": [
         {
           "remote": true,
@@ -3611,7 +3611,7 @@
               },
               "runon": {
                 "type": "string",
-                "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`."
+                "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" when the command needs the internet, or \",offline\" when it surely doesn't: an offline job can start on more servers. `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`."
               }
             },
             "required": [
@@ -4789,8 +4789,8 @@
     "powershell_available": true,
     "remote_runs": true,
     "reply": {
-      "generation": "ef5da15be5ee4fee214a6422c0768a3c0c1bca63982bbf6c78692ad64705ba98",
-      "catalog_digest": "ef5da15be5ee4fee214a6422c0768a3c0c1bca63982bbf6c78692ad64705ba98",
+      "generation": "8212e0528d13f656d4d7ea169c20625497d457cc189799e8c9d6ad86ca5a0de6",
+      "catalog_digest": "8212e0528d13f656d4d7ea169c20625497d457cc189799e8c9d6ad86ca5a0de6",
       "tools": [
         {
           "remote": true,
@@ -4872,7 +4872,7 @@
               },
               "runon": {
                 "type": "string",
-                "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`."
+                "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" when the command needs the internet, or \",offline\" when it surely doesn't: an offline job can start on more servers. `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`."
               }
             },
             "required": [

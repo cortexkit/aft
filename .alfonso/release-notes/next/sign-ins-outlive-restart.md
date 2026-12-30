@@ -1,0 +1,2 @@
+- Saved keys, Git over HTTPS and SSH can keep working when AFT restarts. On Mac and on Linux with bubblewrap, keep both the main-agent and worker sandboxes on.
+- Linux: where bubblewrap works, a command no longer starts with the weaker sandbox if bubblewrap fails once; it's refused, and the Fonso can try again.

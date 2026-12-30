@@ -38,6 +38,32 @@ const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub struct KnownHosts(String);
 
 impl KnownHosts {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn snapshot(&self) -> String {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        // Keep only parsed public trust entries; comments and other text have
+        // no bearing on the servers this particular command already trusted.
+        for entry in entries(&self.0).flatten() {
+            if !entry.marker.is_empty() {
+                let _ = write!(text, "{} ", entry.marker);
+            }
+            let _ = writeln!(
+                text,
+                "{} {} {}",
+                entry.hosts,
+                entry.algorithm,
+                STANDARD.encode(entry.key)
+            );
+        }
+        text
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn from_snapshot(text: String) -> Self {
+        Self(text)
+    }
+
     /// Call this before the call's command starts.
     pub fn read(home: &Path, plan: &SpawnPlan) -> Self {
         Self::read_with(home, plan.local_secret_strict_write_roots().as_deref())

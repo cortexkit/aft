@@ -30,6 +30,12 @@ pub(super) struct Shell {
 }
 
 impl Shell {
+    pub(super) fn sign_in_record_dir(&self) -> PathBuf {
+        let control = self.storage.join("sign-in/bash-ffffffffffffffff");
+        fs::create_dir_all(&control).unwrap();
+        control
+    }
+
     /// Let each command run longer than the default 45 seconds.
     pub(super) fn with_limit(mut self, limit: Duration) -> Self {
         self.limit = limit;

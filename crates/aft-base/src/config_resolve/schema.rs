@@ -319,6 +319,14 @@ mod tests {
             if key == (String::new(), "description") {
                 continue;
             }
+            if key.1 == "description" && key.0.ends_with(".remote_exec.default_demand") {
+                assert!(actual.get(&key).is_some_and(|description| {
+                    description.starts_with(&text)
+                        && description.contains(",net")
+                        && description.contains(",offline")
+                }));
+                continue;
+            }
             // The index of an idle checkout leaves the disk now, too. The others
             // said less, or something else, than the program does.
             if key.1 == "description"

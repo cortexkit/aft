@@ -21,7 +21,7 @@ const BASH_RUNON_MEMORY_DESCRIPTION =
 
 /** The bash `runon` description shared by OpenCode, Pi and the module catalog. */
 export const BASH_RUNON_DESCRIPTION =
-  'Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options).' +
+  'Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" when the command needs the internet, or ",offline" when it surely doesn\'t: an offline job can start on more servers. `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options).' +
   ` ${BASH_RUNON_MEMORY_DESCRIPTION}`;
 
 /**

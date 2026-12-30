@@ -9,6 +9,10 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "sign_in_restart_tests.rs"]
+mod sign_in_restart;
+
 const ROOT: &str = "AFT_KNOWN_SERVERS_TEST_ROOT";
 const LEVELS: [SandboxMode; 3] = [
     SandboxMode::Strict,

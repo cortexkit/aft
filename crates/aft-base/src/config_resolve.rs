@@ -970,7 +970,7 @@ pub struct RawRemoteExec {
     #[schemars(description = "Let agents run commands on a Linux, Windows or macOS build server.")]
     pub enabled: Option<bool>,
     #[schemars(
-        description = "Choose the runner that a remote run uses when the agent names none."
+        description = "Choose the runner that a remote run uses when the agent names none. For Linux, add ,net to request internet access or ,offline to rule it out; otherwise Remote Builds settings decide."
     )]
     pub default_demand: Option<String>,
 }

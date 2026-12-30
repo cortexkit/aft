@@ -165,9 +165,29 @@ pub(super) fn filter_manifest_tools(
         }
     }
     manifest
+        .tool_tags
+        .retain(|name, _| crate::tool_gate::catalog_keeps(name, disabled));
+    manifest
 }
 
 pub(crate) use crate::host_tool_names::{tool_call_is_mutating, tool_execution_mode};
+
+/// A tool's host groups describe which built-ins it can replace in an external
+/// app. They do not change the tools available in CortexKit sessions.
+fn host_groups(name: &str) -> &'static [&'static str] {
+    match name {
+        "read" => &["host_group.files/v1", "host_group.search/v1"],
+        "write" | "edit" | "patch" | "delete" | "move" | "conflicts" | "safety" | "ast_replace" => {
+            &["host_group.files/v1"]
+        }
+        "bash" | "powershell" | "bash_status" | "bash_kill" | "bash_write" | "bash_watch" => {
+            &["host_group.commands/v1"]
+        }
+        "grep" | "glob" => &["host_group.search/v1"],
+        "search" | "outline" | "zoom" | "inspect" | "callgraph" | "ast_search" => &[],
+        _ => panic!("decide which host groups, if any, tool `{name}` replaces in the MCP gateway"),
+    }
+}
 
 /// Builds the manifest for a host where PowerShell is or is not runnable.
 ///
@@ -569,6 +589,23 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
             },
         ])
         .build();
+    manifest.tool_tags = manifest
+        .provides
+        .iter()
+        .filter_map(|role| match role {
+            ProviderRole::ToolProvider { tools, .. } => Some(tools),
+            _ => None,
+        })
+        .flatten()
+        .map(|tool| {
+            let groups = host_groups(&tool.name);
+            let tags = super::tool_provider::catalog_capability_tags(&tool.name)
+                .chain(groups.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            (tool.name.clone(), tags)
+        })
+        .collect();
     // AFT loads no plugin or user-supplied code into its own process.
     // Downloaded grammars run in a WebAssembly sandbox and are
     // signature-checked; ONNX Runtime is a pinned library AFT ships; language
@@ -656,6 +693,92 @@ mod tests {
 
     fn is_bare_placeholder_schema(schema: &Value) -> bool {
         schema == &json!({ "type": "object" })
+    }
+
+    #[test]
+    fn manifest_tool_tags_match_host_groups_and_catalog() {
+        let files = [
+            "read",
+            "write",
+            "edit",
+            "patch",
+            "delete",
+            "move",
+            "conflicts",
+            "safety",
+            "ast_replace",
+        ];
+        let commands = [
+            "bash",
+            "powershell",
+            "bash_status",
+            "bash_kill",
+            "bash_write",
+            "bash_watch",
+        ];
+        let search = ["grep", "glob", "read"];
+        let no_group = [
+            "search",
+            "outline",
+            "zoom",
+            "inspect",
+            "callgraph",
+            "ast_search",
+        ];
+
+        for manifest in [
+            build_manifest_for_host(true),
+            filter_manifest_tools(
+                build_manifest_for_host(false),
+                &["read".into(), "bash".into()],
+            ),
+        ] {
+            let names: HashSet<_> = manifest
+                .provides
+                .iter()
+                .filter_map(|role| match role {
+                    ProviderRole::ToolProvider { tools, .. } => Some(tools),
+                    _ => None,
+                })
+                .flatten()
+                .map(|tool| tool.name.as_str())
+                .collect();
+            let wire = serde_json::to_value(&manifest).unwrap();
+            let rejected: Vec<_> = manifest.rejected_tool_tags(wire.get("tool_tags")).collect();
+            assert!(
+                rejected.is_empty(),
+                "invalid manifest tool tags: {rejected:?}"
+            );
+            assert_eq!(
+                names,
+                manifest.tool_tags.keys().map(String::as_str).collect()
+            );
+
+            for name in names {
+                let expected_groups: Vec<_> = [
+                    (files.as_slice(), "host_group.files/v1"),
+                    (commands.as_slice(), "host_group.commands/v1"),
+                    (search.as_slice(), "host_group.search/v1"),
+                ]
+                .into_iter()
+                .filter_map(|(tools, group)| tools.contains(&name).then_some(group))
+                .collect();
+                assert!(
+                    !expected_groups.is_empty() || no_group.contains(&name),
+                    "decide which host groups, if any, tool `{name}` replaces and update this test",
+                );
+                let (groups, shared): (Vec<_>, Vec<_>) = manifest.tool_tags[name]
+                    .iter()
+                    .map(String::as_str)
+                    .partition(|tag| tag.starts_with("host_group."));
+                assert_eq!(groups, expected_groups, "host groups for `{name}`");
+                assert_eq!(
+                    shared,
+                    super::super::tool_provider::catalog_capability_tags(name).collect::<Vec<_>>(),
+                    "catalog tags for `{name}`"
+                );
+            }
+        }
     }
 
     #[test]

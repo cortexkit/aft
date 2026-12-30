@@ -112,6 +112,43 @@ pub(super) fn completion_note(metadata: &PersistedTask) -> Option<String> {
     note
 }
 
+impl PersistedTask {
+    /// There is no payload output to render. Use only the reason that was
+    /// masked when AFT ended the launch, even when replaying this record.
+    #[doc(hidden)]
+    pub fn no_start_completion_text(&self) -> Option<String> {
+        self.command_not_started.then(|| {
+            let reason = self.status_reason.as_deref().unwrap_or("launch aborted");
+            let first_words = reason.to_ascii_lowercase();
+            let first_words = first_words.strip_prefix("the ").unwrap_or(&first_words);
+            if [
+                "command didn't run",
+                "command did not run",
+                "command didn't start",
+                "command did not start",
+                "command was not started",
+            ]
+            .iter()
+            .any(|prefix| first_words.starts_with(prefix))
+            {
+                reason.to_owned()
+            } else {
+                format!("Command did not run: {reason}")
+            }
+        })
+    }
+
+    pub(super) fn completion_status_reason(&self) -> Option<String> {
+        // Notice renderers print both fields. The preview already explains a
+        // failed start; bash_status still uses the reason from the task record.
+        if self.command_not_started {
+            None
+        } else {
+            self.status_reason.clone()
+        }
+    }
+}
+
 /// Add AFT's own lines about how the command ended after its output is masked,
 /// so their wording stays intact. The list trailer remains the last line.
 pub(super) fn append_ending_notices(
@@ -509,6 +546,13 @@ impl BgTaskRegistry {
         render: Option<&TerminalOutputCache>,
         paths: Option<&TaskPaths>,
     ) -> crate::bash_background::persistence::PersistedCompletionPreview {
+        if let Some(output_preview) = metadata.no_start_completion_text() {
+            return crate::bash_background::persistence::PersistedCompletionPreview {
+                output_preview,
+                output_truncated: false,
+                bash_output_list_envelope: None,
+            };
+        }
         let (mut output_preview, output_truncated, blob_lines) = render
             .map(|cache| self.completion_preview_for_notice(metadata, cache, paths))
             .unwrap_or_else(|| (String::new(), false, None));
@@ -554,7 +598,8 @@ impl BgTaskRegistry {
         &self,
         metadata: &PersistedTask,
     ) -> Option<crate::bash_background::persistence::PersistedCompletionPreview> {
-        if metadata.completion_has_non_ticket_env_secrets.is_none() {
+        if !metadata.command_not_started && metadata.completion_has_non_ticket_env_secrets.is_none()
+        {
             return None;
         }
         self.task(&metadata.task_id)

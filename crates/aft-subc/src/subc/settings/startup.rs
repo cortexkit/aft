@@ -270,6 +270,7 @@ pub(in crate::subc) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unp
             ty => return Err(SubcError::UnexpectedFrame { ty }),
         },
     };
+    rich_ui::records::refresh_root_computer(ack.as_ref().and_then(|ack| ack.machine_id.as_deref()));
     // A malformed acknowledgement cannot establish whether the daemon supports config.gate.
     if manage_settings && ack.is_none() {
         return Err(SubcError::UnexpectedFrame {

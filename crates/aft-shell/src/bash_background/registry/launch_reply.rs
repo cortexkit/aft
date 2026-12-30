@@ -18,17 +18,24 @@ pub(in crate::bash_background) enum LaunchKind {
 /// Keeps a launch's completion off the notice path while the caller can still
 /// receive that same failure inline. The hold follows the selected reply, not
 /// the remote worker; handing back a live task or losing the reply releases it.
-pub(in crate::bash_background) struct LaunchReply(Mutex<ReplyState>);
-
-impl Default for LaunchReply {
-    fn default() -> Self {
-        Self(Mutex::new(ReplyState::Open))
-    }
+pub(in crate::bash_background) struct LaunchReply {
+    state: Mutex<ReplyState>,
+    track_explicit_runon: bool,
 }
 
 impl LaunchReply {
+    pub(in crate::bash_background) fn new(track_explicit_runon: bool) -> Self {
+        Self {
+            state: Mutex::new(ReplyState::Open),
+            track_explicit_runon,
+        }
+    }
+
     pub(super) fn hold(&self, registry: &BgTaskRegistry, task: Arc<BgTask>, kind: LaunchKind) {
-        let mut state = self.0.lock().unwrap();
+        if matches!(kind, LaunchKind::ExplicitRunon) && !self.track_explicit_runon {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
         if matches!(*state, ReplyState::Open) {
             if let Some(hold) = registry.hold_inline_result(task) {
                 *state = ReplyState::Holding(hold, kind);
@@ -37,37 +44,70 @@ impl LaunchReply {
     }
 
     pub(in crate::bash_background) fn select(&self, response: Option<&mut Response>) {
-        let state = std::mem::replace(&mut *self.0.lock().unwrap(), ReplyState::Closed);
+        let state = std::mem::replace(&mut *self.state.lock().unwrap(), ReplyState::Closed);
         let (ReplyState::Holding(hold, kind), Some(response)) = (state, response) else {
             return;
         };
         let code = response.data["code"].as_str().unwrap_or_default();
+        let Some(message) = response.data["message"].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
         let is_failure = match kind {
             LaunchKind::ExplicitRunon => {
                 super::RemoteRefusal::is_code(code)
                     && response.data["task_id"].as_str() == Some(hold.task.task_id.as_str())
             }
-            LaunchKind::LocalFailure => matches!(
-                code,
-                "execution_failed"
-                    | "sandbox_unavailable"
-                    | "internal_error"
-                    | crate::process_spawn::NO_FILE_HANDLES_CODE
-            ),
+            LaunchKind::LocalFailure => {
+                matches!(
+                    code,
+                    "execution_failed"
+                        | "sandbox_unavailable"
+                        | "internal_error"
+                        | crate::process_spawn::NO_FILE_HANDLES_CODE
+                ) || hold.task.lock_state().is_ok_and(|state| {
+                    // The sudo handler unwraps a refusal into its original
+                    // code and message. A handoff error is not that refusal.
+                    state
+                        .metadata
+                        .status_reason
+                        .as_deref()
+                        .and_then(|reason| reason.split_once(": "))
+                        == Some((code, message))
+                })
+            }
         };
         if response.success || !is_failure {
             return;
         }
-        if let Some(message) = response.data["message"].as_str().filter(|s| !s.is_empty()) {
-            response.notices.launch_failure = Some(Arc::new(FailureReceipt {
-                hold: Arc::new(hold),
-                message: message.to_owned(),
-            }));
-        }
+        response.notices.launch_failure = Some(Arc::new(FailureReceipt {
+            hold: Arc::new(hold),
+            message: message.to_owned(),
+        }));
     }
 }
 
 impl BgTaskRegistry {
+    pub(super) fn finish_local_launch_failure(
+        &self,
+        metadata: &mut PersistedTask,
+        paths: &TaskPaths,
+        canonical_project_root: std::path::PathBuf,
+        reason: &str,
+        secrets: &crate::log_redact::SecretValues,
+    ) -> String {
+        let secrets = self.with_chat_output_masks(&metadata.session_id, secrets.clone());
+        let reason = crate::log_redact::aft_redactor(&secrets.redact(reason)).into_owned();
+        if super::super::spawn_receipt_committed() {
+            metadata.notify_on_completion = true;
+            metadata.mark_terminal(super::BgTaskStatus::Failed, None, Some(reason.clone()));
+            let _ = self.persist_task(paths, metadata);
+            self.register_failed_local_launch(metadata, paths, canonical_project_root);
+        } else {
+            let _ = super::delete_task_bundle(paths);
+        }
+        reason
+    }
+
     pub(super) fn register_failed_local_launch(
         &self,
         metadata: &PersistedTask,
