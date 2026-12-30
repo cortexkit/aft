@@ -20,6 +20,7 @@ mod project_controls;
 mod protected_folders;
 #[cfg(target_os = "linux")]
 mod root_listing;
+mod sign_in_record;
 mod socket;
 
 use aft_base::config::SandboxMode;

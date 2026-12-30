@@ -50,6 +50,7 @@ pub(super) fn spawn_detached_child(
     env: &HashMap<String, String>,
     io_handles: &mut TaskIoHandles,
     masks: Option<&crate::local_secret::scrub::Sessions>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] wants_handover: bool,
     session_id: &str,
     capture_pipeline_status: bool,
     #[cfg(unix)] guard_empty_paths: bool,
@@ -113,17 +114,35 @@ pub(super) fn spawn_detached_child(
             );
         }
         let launch = |mut masks: Option<crate::local_secret::scrub::LaunchMasks<'_>>| {
-            let [stdout, stderr] = if let Some(masks) = masks.as_mut().filter(|m| m.has_mask()) {
-                let (lock, probe) = super::super::detached_output::create(paths)
-                    .map_err(|error| format!("failed to create output reader lock: {error}"))?;
-                let (writers, process) = masks
-                    .capture([stdout, stderr], lock, probe)
-                    .map_err(|error| format!("failed to start masked output reader: {error}"))?;
-                *reader = Some(process);
-                writers
-            } else {
-                [stdout, stderr]
-            };
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let wants_handover = false;
+            let [stdout, stderr] =
+                if let Some(masks) = masks.as_mut().filter(|m| m.has_mask() || wants_handover) {
+                    let required = masks.has_mask();
+                    let mut capture = |outputs| {
+                        let (lock, probe) = super::super::detached_output::create(paths)?;
+                        masks.capture(outputs, lock, probe)
+                    };
+                    if required {
+                        let (writers, process) = capture([stdout, stderr]).map_err(|error| {
+                            format!("failed to start masked output reader: {error}")
+                        })?;
+                        *reader = Some(process);
+                        writers
+                    } else {
+                        // Keep the original handles for the ordinary launch
+                        // if the optional reader cannot be started.
+                        match (|| capture([stdout.try_clone()?, stderr.try_clone()?]))() {
+                            Ok((writers, process)) => {
+                                *reader = Some(process);
+                                writers
+                            }
+                            Err(_) => [stdout, stderr],
+                        }
+                    }
+                } else {
+                    [stdout, stderr]
+                };
             let identity_gate = if reader.is_some() {
                 LocalIdentityGate::Required
             } else {

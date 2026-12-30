@@ -1,7 +1,7 @@
 use super::*;
 
 #[cfg(unix)]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum SavedSpawnPolicy {
     Unsandboxed,
     Host {
@@ -18,6 +18,85 @@ enum SavedSpawnPolicy {
         #[serde(default)]
         report_file: bool,
     },
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RecordedProbePlan(SavedSpawnPolicy);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl RecordedProbePlan {
+    pub(crate) fn for_sign_in(plan: &SpawnPlan) -> Option<Self> {
+        let policy = match plan.policy() {
+            SpawnPlan::Unsandboxed => SavedSpawnPolicy::Unsandboxed,
+            SpawnPlan::Host { shell_path, .. } => SavedSpawnPolicy::Host {
+                shell_path: shell_path.clone(),
+            },
+            SpawnPlan::Launcher {
+                profile,
+                launcher_path,
+                ..
+            } => SavedSpawnPolicy::Launcher {
+                profile: profile.clone(),
+                launcher_path: launcher_path.clone(),
+                #[cfg(target_os = "linux")]
+                launcher_identity: Some(super::launcher_image::LauncherIdentity::capture(
+                    launcher_path,
+                )?),
+                report_file: true,
+            },
+            _ => return None,
+        };
+        Some(Self(policy))
+    }
+
+    pub(crate) fn sign_in_plan(self) -> Option<SpawnPlan> {
+        #[cfg(target_os = "linux")]
+        if let SavedSpawnPolicy::Launcher {
+            launcher_path,
+            launcher_identity,
+            ..
+        } = &self.0
+        {
+            super::launcher_image::LauncherIdentity::validate_saved(
+                launcher_identity.clone(),
+                launcher_path,
+            )
+            .ok()?;
+        }
+        match self.0 {
+            SavedSpawnPolicy::Unsandboxed => Some(SpawnPlan::Unsandboxed),
+            SavedSpawnPolicy::Host { shell_path } => Some(SpawnPlan::Host {
+                shell_path,
+                environment: ChildEnvironment::new(),
+            }),
+            SavedSpawnPolicy::Launcher {
+                profile,
+                launcher_path,
+                ..
+            } => Some(SpawnPlan::Launcher {
+                profile,
+                launcher_path,
+                task_launcher: None,
+                #[cfg(any(test, feature = "test-support"))]
+                test_trust_anchor: None,
+            }),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn recovered_environment(
+    task: &crate::bash_background::persistence::ResolvedTask,
+) -> Option<HashMap<String, String>> {
+    use crate::bash_background::persistence::{open_control_file, ENVIRONMENT_FILE};
+    let mut file = open_control_file(task, ENVIRONMENT_FILE).ok()?;
+    let bytes = read_held_payload(&mut file).ok()?;
+    decode_environment(&bytes)
+        .ok()?
+        .into_iter()
+        .map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
 }
 
 /// How to call the saved launcher, which can be older than this program.

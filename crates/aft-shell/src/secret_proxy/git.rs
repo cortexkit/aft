@@ -9,6 +9,7 @@ use crate::local_secret::statement::ProxyTarget;
 use crate::local_secret::trusted_binary::TrustedBinary;
 use crate::secret::vault::{Material, SecretUseTransport};
 use aft_net::local_secret::git_proxy::Endpoint;
+use aft_net::local_secret::operations::GitCredentialSource;
 use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, Refusal<'static>>;
@@ -34,9 +35,26 @@ impl Sources {
         git: TrustedBinary,
         plan: crate::sandbox_spawn::SpawnPlan,
     ) -> Option<Self> {
+        Self::with_transport(
+            context,
+            db,
+            lifetime,
+            git,
+            plan,
+            Arc::new(crate::secret::transport::for_current_command()?),
+        )
+    }
+
+    pub(crate) fn with_transport(
+        context: approval::Context,
+        db: CardDb,
+        lifetime: &subc_protocol::scope::ScopeStamp,
+        git: TrustedBinary,
+        plan: crate::sandbox_spawn::SpawnPlan,
+        vault: Arc<dyn SecretUseTransport>,
+    ) -> Option<Self> {
         let authorization = crate::local_secret::authorization::for_call(&context.stamp, lifetime)?;
         let (consent, lost) = approval::production_consent(&context).ok()?;
-        let vault = Arc::new(crate::secret::transport::for_current_command()?);
         Some(Self {
             context,
             authorization,
@@ -84,6 +102,7 @@ impl Sources {
         peer: &super::GitPeer,
         host: &str,
         endpoint: &Endpoint,
+        only_source: Option<GitCredentialSource>,
     ) -> Result<Option<approval::Approved<Credential>>> {
         let mut context = self.context.clone();
         context.argv = peer.argv().to_owned();
@@ -93,7 +112,11 @@ impl Sources {
             .ok_or(Refusal::SecretNotDelivered)?
             .to_owned();
         context.purpose.clear();
-        let helper = self.helper(host, endpoint.credential_path()).await?;
+        let helper = if only_source == Some(GitCredentialSource::Vault) {
+            Arc::new(NoHelper) as Arc<dyn CredentialHelper>
+        } else {
+            self.helper(host, endpoint.credential_path()).await?
+        };
         let broker = Broker::new(
             context,
             self.db.clone(),
@@ -113,6 +136,7 @@ impl Sources {
                 request_path: endpoint.request_path().to_owned(),
                 credential_path: endpoint.credential_path().to_owned(),
                 operation: endpoint.operation(),
+                only_source,
             })
             .await
     }
@@ -167,8 +191,23 @@ impl super::GitApproval for Sources {
         peer: &'a super::GitPeer,
         host: &'a str,
         endpoint: &'a Endpoint,
+        only_source: Option<GitCredentialSource>,
     ) -> ApprovalFuture<'a, Option<approval::Approved<Credential>>> {
-        Box::pin(self.approve_for_peer(peer, host, endpoint))
+        Box::pin(self.approve_for_peer(peer, host, endpoint, only_source))
+    }
+}
+
+struct NoHelper;
+impl CredentialHelper for NoHelper {
+    fn configured(&self) -> bool {
+        false
+    }
+    fn fill<'a>(
+        &'a self,
+        _: &'a ProxyTarget,
+        _: &'a str,
+    ) -> ApprovalFuture<'a, Option<Credential>> {
+        Box::pin(async { Ok(None) })
     }
 }
 

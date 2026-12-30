@@ -65,6 +65,8 @@ mod saved_key_write;
 pub(crate) mod scope_start;
 #[doc(hidden)]
 pub mod scoped_tasks;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod secret_handover;
 mod secret_restart;
 #[doc(hidden)]
 pub mod shell_metadata;
@@ -1983,6 +1985,10 @@ pub fn spawn_with_secrets(
             config.bash.linux_scope,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             door,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            (config.sandbox.profile.head != crate::config::SandboxMode::Off
+                && config.sandbox.profile.worker != crate::config::SandboxMode::Off)
+                .then_some(child_storage_root.as_path()),
             #[cfg(windows)]
             provider_task,
         )

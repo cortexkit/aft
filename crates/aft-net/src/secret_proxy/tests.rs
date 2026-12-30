@@ -184,6 +184,12 @@ impl Drop for Server {
     }
 }
 
+impl Server {
+    pub fn root_pem(&self) -> &str {
+        &self.root_pem
+    }
+}
+
 pub type TestUpstream = Arc<
     dyn Fn(
             Request<Incoming>,
@@ -1428,6 +1434,124 @@ async fn proxy_literal_responses_only_gain_matchers_after_material() {
     );
     assert_eq!(server.seen.lock().len(), 2);
     assert_eq!(vault.calls.load(Ordering::SeqCst), 1);
+}
+
+#[derive(Default)]
+struct RecordedDispatches(Mutex<Vec<DispatchUse>>);
+
+impl DispatchJournal for RecordedDispatches {
+    fn record(&self, dispatch: DispatchUse) -> std::io::Result<()> {
+        self.0.lock().push(dispatch);
+        Ok(())
+    }
+
+    fn disable(&self) -> std::io::Result<()> {
+        unreachable!("saved keys always have a selector")
+    }
+}
+
+struct StopAfterNote(Arc<RecordedDispatches>);
+
+impl DispatchJournal for StopAfterNote {
+    fn record(&self, dispatch: DispatchUse) -> std::io::Result<()> {
+        self.0.record(dispatch)?;
+        Err(std::io::ErrorKind::Interrupted.into())
+    }
+
+    fn disable(&self) -> std::io::Result<()> {
+        self.0.disable()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_handover_interrupted_after_the_note_does_not_dispatch() {
+    let server = Server::new("plain").await;
+    let vault = Vault::new();
+    let noted = Arc::new(RecordedDispatches::default());
+    let proxy = SecretProxy::start_with_tls(
+        config(vault, server.address.port(), &[("test", Location::Bearer)]),
+        server.client_tls.clone(),
+    )
+    .unwrap();
+    proxy
+        .set_continuity(Continuity::new(
+            Arc::new(StopAfterNote(noted.clone())),
+            Vec::new(),
+        ))
+        .unwrap();
+    let mut client = Client::spawn(&proxy, &server);
+    proxy.arm_command(client.process.id()).unwrap();
+    client.connect(false);
+    let response = client.request(
+        "/approved",
+        json!({"authorization":format!("Bearer {MARKER}")}),
+        "",
+    );
+    assert_eq!(response["status"], 403);
+    assert!(server.seen.lock().is_empty());
+    let records = noted.0.lock();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].host, "localhost");
+    assert!(
+        matches!(&records[0].credential, CredentialSelector::Saved { label, target } if label == "test" && target.path == "/approved")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_handover_releases_each_prior_key_before_a_literal_request() {
+    use crate::local_secret::caller::ProcessIdentity;
+    let server = Server::new("plain").await;
+    let vault = Vault::new();
+    let journal = Arc::new(RecordedDispatches::default());
+    let make_config = || {
+        config(
+            vault.clone(),
+            server.address.port(),
+            &[("test", Location::Bearer), ("other", Location::Bearer)],
+        )
+    };
+    let mut proxy = SecretProxy::start_with_tls(make_config(), server.client_tls.clone()).unwrap();
+    proxy
+        .set_continuity(Continuity::new(journal.clone(), Vec::new()))
+        .unwrap();
+    let mut client = Client::spawn(&proxy, &server);
+    proxy.arm_command(client.process.id()).unwrap();
+    client.connect(false);
+    for label in ["test", "other"] {
+        let value = format!("Bearer {{{{ck-secret:{label}}}}}");
+        assert_eq!(
+            client.request("/approved", json!({"authorization": value}), "")["status"],
+            200
+        );
+    }
+    let old = journal.0.lock().clone();
+    assert_eq!(old.len(), 2);
+    assert!(!serde_json::to_string(&old)
+        .unwrap()
+        .contains(std::str::from_utf8(K1).unwrap()));
+    let leader = ProcessIdentity::from_peer_pid(client.process.id()).unwrap();
+    let (listener, setup) = proxy.export_setup().unwrap();
+    let mut keep_open = listener;
+    proxy.stop();
+    for denied in [true, false] {
+        let mut bound = handover::decode(leader, keep_open, &setup).unwrap();
+        bound.continuity = Some(Continuity::new(journal.clone(), old.clone()));
+        let mut replacement =
+            SecretProxy::start_bound(make_config(), server.client_tls.clone(), None, Some(bound))
+                .unwrap();
+        *vault.refused_label.lock() = denied.then(|| "other".to_owned());
+        let previous = vault.calls.load(Ordering::SeqCst);
+        client.connect(false);
+        let result = client.request("/outside", json!({}), "");
+        assert_eq!(result["status"], if denied { 403 } else { 200 });
+        assert_eq!(server.seen.lock().len(), if denied { 2 } else { 3 });
+        assert_eq!(vault.calls.load(Ordering::SeqCst) - previous, 2);
+        assert!(!result
+            .to_string()
+            .contains(std::str::from_utf8(K1).unwrap()));
+        keep_open = replacement.export_setup().unwrap().0;
+        replacement.stop();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -203,6 +203,10 @@ pub struct SandboxProfile {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinuxMountPolicy {
+    /// AFT positively probed bubblewrap. A failed launch must not silently
+    /// replace its mount fences with only the direct Landlock policy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_bubblewrap: bool,
     pub credential_masks: Vec<PathBuf>,
     pub read_masks: Vec<PathBuf>,
     pub read_only: Vec<PathBuf>,

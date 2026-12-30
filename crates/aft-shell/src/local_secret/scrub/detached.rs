@@ -2,6 +2,7 @@ use super::{Session, Sessions};
 use crate::local_secret::output_reader::{self, Control, ReaderStatus};
 use std::fs::File;
 use std::io;
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -11,7 +12,7 @@ pub(super) struct SessionReaders {
 }
 
 struct LiveReader {
-    control: Control,
+    control: Arc<Mutex<Control>>,
     probe: File,
 }
 
@@ -31,7 +32,7 @@ impl SessionReaders {
     pub(super) fn register(&mut self, id: &str, value: &[u8]) -> io::Result<()> {
         self.readers.retain(LiveReader::alive);
         for reader in &mut self.readers {
-            if let Err(error) = reader.control.install(id, value) {
+            if let Err(error) = reader.control.lock().unwrap().install(id, value) {
                 if reader.alive() {
                     return Err(error);
                 }
@@ -52,18 +53,29 @@ pub(crate) struct LaunchMasks<'a>(&'a mut Session);
 
 /// Own the child through scope placement so its PID cannot be reused while
 /// the manager is being asked to move it. Waiting never stops the reader.
-pub(crate) struct ReaderProcess(Option<std::process::Child>);
+pub(crate) struct ReaderProcess {
+    child: Option<std::process::Child>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    control: Arc<Mutex<Control>>,
+}
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ReaderProcess {
     pub(crate) fn id(&self) -> u32 {
-        self.0.as_ref().expect("owned reader").id()
+        self.child.as_ref().expect("owned reader").id()
+    }
+
+    pub(crate) fn install_handover(
+        &self,
+        setup: output_reader::handover::Bootstrap<'_>,
+    ) -> io::Result<output_reader::handover::Lease> {
+        self.control.lock().unwrap().install_handover(setup)
     }
 }
 
 impl Drop for ReaderProcess {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        if let Some(mut child) = self.child.take() {
             let _ = std::thread::Builder::new()
                 .name("aft-output-reap".into())
                 .spawn(move || {
@@ -107,10 +119,18 @@ impl LaunchMasks<'_> {
             }
         }
         self.0.detached.readers.retain(LiveReader::alive);
+        let control = Arc::new(Mutex::new(reader.control));
         self.0.detached.readers.push(LiveReader {
-            control: reader.control,
+            control: control.clone(),
             probe,
         });
-        Ok((reader.writers, ReaderProcess(Some(reader.child))))
+        Ok((
+            reader.writers,
+            ReaderProcess {
+                child: Some(reader.child),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                control,
+            },
+        ))
     }
 }

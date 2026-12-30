@@ -61,6 +61,10 @@ pub struct Starter {
 }
 
 /// The public half of a key in `~/.ssh` that the call names.
+#[cfg_attr(
+    any(target_os = "linux", target_os = "macos"),
+    derive(Clone, serde::Serialize, serde::Deserialize)
+)]
 struct KeyCopy {
     /// The file name in `~/.ssh`.
     name: String,
@@ -74,6 +78,19 @@ struct KeyCopy {
     original: String,
     /// The text after `-o` that names the key file itself.
     real: String,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StarterSnapshot {
+    folder: PathBuf,
+    copy: PathBuf,
+    keys: Vec<KeyCopy>,
+    programs: Vec<PathBuf>,
+    ssh: String,
+    option: String,
+    starts: PathBuf,
 }
 
 impl KeyCopy {
@@ -104,6 +121,47 @@ impl KeyCopy {
 }
 
 impl Starter {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn snapshot(&self) -> StarterSnapshot {
+        StarterSnapshot {
+            folder: self.folder.clone(),
+            copy: self.copy.clone(),
+            keys: self.keys.clone(),
+            programs: self.programs.clone(),
+            ssh: self.ssh.clone(),
+            option: self.option.clone(),
+            starts: self.starts.clone(),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn from_snapshot(snapshot: StarterSnapshot, control: &Path) -> Option<Self> {
+        let control = control.canonicalize().ok()?;
+        if snapshot.folder != control.join(PROGRAMS)
+            || snapshot.copy != control.join("known_hosts")
+            || snapshot
+                .programs
+                .iter()
+                .any(|path| path.parent() != Some(&snapshot.folder))
+            || snapshot
+                .keys
+                .iter()
+                .any(|key| key.copy.parent() != Some(&control.join(KEYS)))
+        {
+            return None;
+        }
+        Some(Self {
+            folder: snapshot.folder,
+            copy: snapshot.copy,
+            keys: snapshot.keys,
+            programs: snapshot.programs,
+            ssh: snapshot.ssh,
+            option: snapshot.option,
+            starts: snapshot.starts,
+            at_agent: Mutex::default(),
+        })
+    }
+
     /// Call this before the command starts. `temp` is a folder that the command can
     /// write. `copying` holds the programs that start `ssh` by its full path but pass
     /// `-o` and `-i` on to it, such as scp.

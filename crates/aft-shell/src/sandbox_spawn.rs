@@ -111,6 +111,9 @@ use checkout_controls::checkout_control_denies;
 pub use checkout_controls::remote_control_denies;
 #[cfg(any(unix, windows))]
 pub(crate) mod credential_floor;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[doc(hidden)]
+pub mod sign_in_floor;
 #[cfg(unix)]
 use aft_db::login_files::operator_ssh_agent;
 #[cfg(all(test, unix))]
@@ -610,21 +613,6 @@ impl SpawnPlan {
             Some(requirement::SecretMemoryRefusal::Cause(
                 "this platform cannot protect vault memory with a strict native sandbox".into(),
             ))
-        }
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn enable_secret_proxy(&mut self, port: u16) -> Result<(), ()> {
-        match self {
-            Self::Prepared { plan, .. } => plan.enable_secret_proxy(port),
-            Self::Launcher { profile, .. } => {
-                if cfg!(target_os = "macos") && profile.loopback_tcp_connect_deny.contains(&port) {
-                    return Err(());
-                }
-                profile.secret_proxy = true;
-                Ok(())
-            }
-            _ => Err(()),
         }
     }
 

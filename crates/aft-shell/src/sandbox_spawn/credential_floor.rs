@@ -39,7 +39,18 @@ pub(super) fn add_local_credential_floor(
     }
     let results = crate::local_secret::program_door::results::prepare_root(&storage)
         .map_err(|error| format!("cannot protect the program door results directory: {error}"))?;
-    apply_floor(profile, home, &account, roots, Some(results))?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let sign_in = crate::bash_background::secret_handover::prepare_root(&storage)
+        .map_err(|error| format!("cannot protect the sign-in directory: {error}"))?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let protected = [results, sign_in];
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let protected = [results];
+    apply_floor(profile, home, &account, roots, protected)?;
+    #[cfg(target_os = "linux")]
+    if let Some(mounts) = &mut profile.linux_mounts {
+        mounts.require_bubblewrap = super::sign_in_floor::require_bubblewrap();
+    }
     #[cfg(target_os = "macos")]
     // Take only the daemon's inherited socket, not sockets set up for a call.
     // The final canonicalization retains both spellings.
@@ -108,7 +119,7 @@ fn apply_floor(
     home: &Path,
     account: &Path,
     roots: &[PathBuf],
-    results: Option<PathBuf>,
+    results: impl IntoIterator<Item = PathBuf>,
 ) -> Result<(), String> {
     let (mut denies, cargo_homes) =
         credential_floor_paths(home, Some(account), roots, |key| std::env::var_os(key))?;

@@ -156,6 +156,10 @@ An agent can use a secret from Credential Vault in a web request without ever se
 
 If your company inspects encrypted traffic, it can read these keys, too.
 
+On macOS and on Linux with bubblewrap, a running sandboxed command without a terminal can keep using saved keys, Git over HTTPS and SSH when AFT restarts or is updated. This works at `credentials`, `standard` and `strict` when neither the main-agent nor the worker sandbox is set to `off`. With only Landlock, or without a sandbox, a running command's sign-ins stop when AFT restarts. AFT doesn't resume a request that was in progress. It asks Credential Vault again on the next request, and the vault may return a card that's still open.
+
+A command still running from before this protection was added may be able to read or change the files AFT uses to restore sign-ins. A command running outside the sandbox can also reach those files, including when you turn the sandbox off for just one project.
+
 ### When a program starts
 
 On macOS and Linux, a local Fonso command that can show approval cards starts in its usual sandbox. When the command calls a listed program by name, such as `docker ps`, AFT can ask before the program starts. The card shows the call and its working folder. As the card says: “Only this program runs outside the sandbox. The rest of the command stays inside.” If you decline, the program doesn't start. **Run once** covers only that start, even in a loop.
