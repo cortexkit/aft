@@ -165,9 +165,10 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export XDG_RUNTIME_DIR
           timeout 60 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 1; done'
-          # Expand the cgroup path within the new scope, not in this shell.
+          # Only the shell in the new scope may expand the cgroup path, neither
+          # this one nor systemd-run.
           # shellcheck disable=SC2016
-          systemd-run --user --scope --quiet --property=MemoryMax=256M /bin/sh -c '
+          systemd-run --user --scope --quiet --expand-environment=no --property=MemoryMax=256M /bin/sh -c '
             group=$(cut -d: -f3 /proc/self/cgroup)
             test "$(cat "/sys/fs/cgroup${group}/memory.max")" = 268435456
           '
