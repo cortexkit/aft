@@ -81,6 +81,9 @@ fn outside_environment_only_picks_up_permitted_command_changes() {
         ("AWS_CONFIG_FILE".into(), "/closed/aws".into()),
         ("HTTPS_PROXY".into(), "call-proxy".into()),
         ("LC_TIME".into(), "".into()),
+        ("AFT_MANAGED_GIT_PROXY".into(), "0".into()),
+        ("GIT_CONFIG_COUNT".into(), "1".into()),
+        ("GIT_CONFIG_KEY_0".into(), "http.proxy".into()),
     ]
     .into();
     let sources = EnvironmentSources {

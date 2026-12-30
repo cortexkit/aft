@@ -108,6 +108,15 @@ impl EnvironmentSources {
             }
         }
         let changed: BTreeSet<_> = start.request.changed_names().collect();
+        // AFT adds its Git proxy's settings only when the command starts, so they
+        // look like the command's own changes. They get no notice.
+        let git_proxy = changed.contains(OsStr::new("AFT_MANAGED_GIT_PROXY"));
+        let from_aft = |name: &OsStr| {
+            git_proxy
+                && name
+                    .to_str()
+                    .is_some_and(crate::agent_child_env::is_git_config_env)
+        };
         for &name in &changed {
             let value = start.environment.get(name);
             if name.to_str().is_some_and(allowed) {
@@ -116,7 +125,7 @@ impl EnvironmentSources {
                 }
             } else if value.is_none() && name.to_str().is_some_and(carrying) {
                 values.remove(name);
-            } else {
+            } else if !from_aft(name) {
                 omitted.push(name.to_owned());
             }
         }

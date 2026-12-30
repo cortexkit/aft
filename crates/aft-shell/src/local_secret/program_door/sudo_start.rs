@@ -12,7 +12,7 @@ use super::super::{
 use super::*;
 use crate::local_secret::approval::{Approved, SudoDoorDisplay};
 use crate::local_secret::cards::CardDb;
-use crate::local_secret::refusal::{Program, Refusal};
+use crate::local_secret::refusal::{Program, Refusal, SudoShapeReason};
 use crate::local_secret::{sudo, sudo_approval, sudo_shape};
 use crate::secret::vault::Material;
 use std::ffi::OsString;
@@ -49,6 +49,24 @@ impl SudoOptions {
 fn not_started(error: std::io::Error) -> Stop {
     crate::local_secret::program_door::decision::log_not_started("sudo", &error);
     Stop::Protocol
+}
+
+/// The texts of `Refusal` speak of `sudo` as the whole command. Here it may
+/// stand in a script, and a shell has already put its arguments together.
+fn shape_line(reason: SudoShapeReason) -> &'static str {
+    use SudoShapeReason::*;
+    match reason {
+        NoCommand => "`sudo` has no command to run here. It didn't start.",
+        UnsupportedOption => {
+            "`sudo` didn't start, because AFT can use only its option `-u <account>`."
+        }
+        PreserveEnvironment | EnvironmentArgument | PrecedingAssignment => {
+            "`sudo` didn't start, because AFT passes no variables to it."
+        }
+        LongerCommand | TimeoutWatchOrScript | VariablesOrSubstitutions => {
+            "`sudo` didn't start, because AFT doesn't run a shell or a program such as `env` or `timeout` as the administrator. Put `sudo` in front of the program itself."
+        }
+    }
 }
 
 enum Next {
@@ -139,6 +157,9 @@ pub(super) async fn adjudicate(
         .collect();
     let command = match sudo_shape::parse_invocation(&args) {
         Ok(command) => command,
+        Err(Refusal::SudoShapeRefused { reason }) => {
+            return refuse(&mut connection, shape_line(reason).to_owned()).await
+        }
         Err(error) => return refuse(&mut connection, error.render_for(Program::Sudo)).await,
     };
     if let Err(error) = sudo::validate_account(&command) {

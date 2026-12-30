@@ -55,6 +55,11 @@ pub(super) fn run<'a>(
 ) -> Option<i32> {
     let rule = asked_programs::lookup(&launch.program);
     let words: Vec<_> = arguments.iter().map(|arg| arg.to_string_lossy()).collect();
+    // Scripts start with this to forget an earlier sign-in. Outside the level Open
+    // AFT asks at every start, so there is none.
+    if launch.program == "sudo" && !launch.open && only_forgets_sign_in(&words) {
+        return Some(0);
+    }
     if launch.program != "sudo"
         && !rule.map_or_else(
             || !asked_programs::harmless_call(&words, false),
@@ -235,6 +240,13 @@ fn may_fall_back_with(
                 .keys()
                 .filter_map(|name| name.to_str())
                 .any(|name| rule.program.pointing_kind(name).is_some()))
+}
+
+fn only_forgets_sign_in(words: &[impl AsRef<str>]) -> bool {
+    matches!(words, [word] if matches!(
+        word.as_ref(),
+        "-k" | "-K" | "--reset-timestamp" | "--remove-timestamp"
+    ))
 }
 
 pub(super) fn exec_inside(launch: &ClientLaunch, arguments: &[OsString]) -> i32 {
@@ -426,6 +438,16 @@ mod tests {
             no_login: false,
             open: false,
         }
+    }
+
+    #[test]
+    fn forgetting_the_sudo_sign_in_needs_no_question() {
+        for words in [["-k"], ["-K"], ["--reset-timestamp"]] {
+            assert!(only_forgets_sign_in(&words));
+        }
+        assert!(!only_forgets_sign_in(&["-k", "id"]));
+        assert!(!only_forgets_sign_in(&["-v"]));
+        assert!(!only_forgets_sign_in::<&str>(&[]));
     }
 
     #[test]
