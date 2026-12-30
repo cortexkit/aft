@@ -92,6 +92,14 @@ pub(crate) trait RemoteOomKillText {
     fn message(&self) -> String;
 }
 
+fn memory_size(mib: u64) -> String {
+    if mib % 1024 == 0 {
+        format!("{} GiB", mib / 1024)
+    } else {
+        format!("{mib} MiB")
+    }
+}
+
 impl RemoteOomKillText for RemoteOomKill {
     fn message(&self) -> String {
         let peak = self
@@ -100,14 +108,24 @@ impl RemoteOomKillText for RemoteOomKill {
             .unwrap_or_default();
         match self.cause.as_str() {
             OOM_KILL_CAUSE_JOB_LIMIT => {
-                let limit = self.memory_stated_mib.map_or_else(String::new, |mib| {
-                    if mib % 1024 == 0 {
-                        format!(" of {} GiB", mib / 1024)
-                    } else {
-                        format!(" of {mib} MiB")
-                    }
-                });
+                let limit = self
+                    .memory_stated_mib
+                    .map_or_else(String::new, |mib| format!(" of {}", memory_size(mib)));
                 format!("killed: it went over its memory limit{limit}{peak}; rerun with a larger limit")
+            }
+            // A job may use memory that others leave free. When the server runs
+            // short, a job above its own reservation would be stopped again.
+            OOM_KILL_CAUSE_HOST_PRESSURE | OOM_KILL_CAUSE_HOST_OOM
+                if self
+                    .memory_peak_working_mib
+                    .zip(self.memory_stated_mib)
+                    .is_some_and(|(peak, stated)| peak > stated) =>
+            {
+                format!(
+                    "killed: the build server ran short of memory, and this job used {} of the {} it asked for; ask for more memory, or check why it needs so much",
+                    memory_size(self.memory_peak_working_mib.unwrap_or_default()),
+                    memory_size(self.memory_stated_mib.unwrap_or_default()),
+                )
             }
             OOM_KILL_CAUSE_HOST_PRESSURE | OOM_KILL_CAUSE_HOST_OOM => format!(
                 "killed: the build server ran out of memory, not this job's limit{peak}; rerun as is"
