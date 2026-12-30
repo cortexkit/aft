@@ -73,6 +73,10 @@ pub(crate) fn run_with_history<R>(
 }
 
 fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
+    AppContext::explain_damage(dispatch_on_route_inner(req, ctx))
+}
+
+fn dispatch_on_route_inner(req: RawRequest, ctx: &AppContext) -> Response {
     #[cfg(feature = "test-hooks")]
     {
         conformance_read_gate::wait(&req);

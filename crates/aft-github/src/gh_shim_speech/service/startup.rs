@@ -82,6 +82,7 @@ impl StartupOwner {
 pub(super) fn open_schema(root: &Path) -> Option<crate::db::TrackedConnection> {
     match crate::db::open(&root.join("aft.db")) {
         Ok(conn) => Some(conn),
+        Err(crate::db::OpenError::Damaged(_)) => None,
         Err(error) => {
             log::warn!("speech authority initialization unavailable: {error}");
             None

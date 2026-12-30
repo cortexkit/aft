@@ -697,7 +697,7 @@ impl BgTaskRegistry {
             return Err(RegistryError::StartupDeadline(error));
         }
         layout_cleanup.disarm();
-        self.dual_write_task(&paths, &metadata);
+        self.record_start(&mut metadata, &paths, &canonical_project_root)?;
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
         replay_liveness::test_hook::before_child_identity(&paths.json);
         let mut reader = None;
@@ -1334,7 +1334,7 @@ impl BgTaskRegistry {
             return Err(RegistryError::StartupDeadline(error));
         }
         layout_cleanup.disarm();
-        self.dual_write_task(&paths, &metadata);
+        self.record_start(&mut metadata, &paths, &canonical_project_root)?;
 
         let settings_watch = aft_base::settings_notes::take_command();
         if let Some(watch) = &settings_watch {

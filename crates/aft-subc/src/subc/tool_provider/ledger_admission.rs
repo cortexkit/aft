@@ -164,7 +164,7 @@ pub(super) fn run(
         include_body,
         ledger::now_ms(),
     )
-    .map_err(|error| unavailable(error.to_string()))?;
+    .map_err(|error| AppContext::explain_damage(unavailable(error.to_string())))?;
     drop(conn);
     Ok(write.finish().map(|(admission, event_id)| {
         (

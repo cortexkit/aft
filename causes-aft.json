@@ -100,6 +100,16 @@
       "about": "Some data needs a newer Agent Foundational Toolkit. Install the newest release."
     },
     {
+      "code": "database_damaged",
+      "group": "disk",
+      "about": "The database of Agent Foundational Toolkit is damaged, so it cannot edit files or run commands. Its doctor says what to do."
+    },
+    {
+      "code": "database_part_damaged",
+      "group": "disk",
+      "about": "Part of the database of Agent Foundational Toolkit is damaged, so some edits or commands may be refused. Its doctor says what to do."
+    },
+    {
       "code": "disk_almost_full",
       "group": "disk",
       "about": "Little space is left on the disk that holds Agent Foundational Toolkit data. Free some space.",

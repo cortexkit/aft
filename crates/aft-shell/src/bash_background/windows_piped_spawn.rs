@@ -318,7 +318,7 @@ impl BgTaskRegistry {
             return Err(RegistryError::StartupDeadline(error));
         }
         layout_cleanup.disarm();
-        self.dual_write_task(&paths, &metadata);
+        self.record_start(&mut metadata, &paths, &canonical_project_root)?;
 
         // The command can edit the checkout as soon as it runs, so a build job
         // must see it from here. An early return drops this and ends that.

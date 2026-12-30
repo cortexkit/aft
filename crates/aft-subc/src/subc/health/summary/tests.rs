@@ -185,6 +185,8 @@ fn health_summary_prefers_outages_to_notices_and_leaves_the_report_verdict_alone
 fn health_summary_checks_every_reason_against_the_catalog_and_prioritizes_the_wire_list() {
     use Reason::*;
     let all = [
+        DatabaseDamaged,
+        DatabasePartDamaged,
         DiskFull,
         WatchGap,
         WatchGapUnconfirmed,

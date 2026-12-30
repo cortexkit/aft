@@ -1,0 +1,1 @@
+- If AFT's database is damaged, AFT keeps running and refuses only the edits and commands that need the damaged part. `ck doctor` names the file and says what you can do.

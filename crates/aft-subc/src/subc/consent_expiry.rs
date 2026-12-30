@@ -567,6 +567,7 @@ pub fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
                             super::secret_consent::recover_local_cards(&db, pending).map(Box::pin);
                         Some(db)
                     }
+                    Ok(Err(crate::db::OpenError::Damaged(_))) => None,
                     Ok(Err(error)) => {
                         log::warn!("idle consent sweep could not open aft.db: {error}");
                         None
