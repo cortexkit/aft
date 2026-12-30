@@ -136,15 +136,22 @@ async fn program_door_real_binary() {
 }
 
 fn trusted_noninteractive_sudo() -> bool {
-    aft::local_secret::sudo_approval::verify_binary("program-door-fixture").is_ok()
-        && Command::new("/usr/bin/sudo")
-            .args(["-k", "-n", "-ll", "/usr/bin/true"])
+    let listing = |arguments: &[&str]| {
+        Command::new("/usr/bin/sudo")
+            .args(["-k", "-n"])
+            .args(arguments)
             .env("LC_ALL", "C")
             .output()
-            .is_ok_and(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("!authenticate")
-            })
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    // sudo-rs (Ubuntu 26.04) names no rule for a single command, so AFT reads
+    // its plain listing there.
+    aft::local_secret::sudo_approval::verify_binary("program-door-fixture").is_ok()
+        && (listing(&["-ll", "/usr/bin/true"]).contains("!authenticate")
+            || listing(&["-l"]).trim_end().ends_with("NOPASSWD: ALL"))
 }
 
 fn scope(kind: &str, reference: &str) -> Value {
