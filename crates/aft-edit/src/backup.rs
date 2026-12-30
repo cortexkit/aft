@@ -10898,12 +10898,12 @@ mod edit_latency_tests {
         fs::write(&path, "original").unwrap();
         let database = storage.path().join("aft.db");
         drop(crate::db::open(&database).unwrap());
-        crate::db::damage::overwrite_root_page_for_test(&database, "remote_tool_audit");
+        crate::db::damage::overwrite_root_page_for_test(&database, "standing_roots");
         let pool = Arc::new(crate::db::DbMutex::new(crate::db::open(&database).unwrap()));
         let _ =
             pool.lock()
                 .unwrap()
-                .query_row("SELECT count(*) FROM remote_tool_audit", [], |row| {
+                .query_row("SELECT count(*) FROM standing_roots", [], |row| {
                     row.get::<_, i64>(0)
                 });
         assert!(crate::db::damage::known(&database).is_some_and(|damage| damage.opened));
