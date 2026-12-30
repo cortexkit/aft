@@ -371,6 +371,23 @@ mod local_secret_helper_dispatch_tests {
 const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> std::process::ExitCode {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(code) = aft::local_secret::program_door::dispatch_shim(std::env::args_os()) {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args
+            .next()
+            .is_some_and(|arg| arg == aft::local_secret::program_door::SUPERVISOR_ARG)
+            && args.next().is_none()
+        {
+            // Linux's parent-death signal follows the thread that forks the
+            // program; its supervisor stays on the process's main thread.
+            std::process::exit(aft::local_secret::program_door::run_supervisor());
+        }
+    }
     #[cfg(unix)]
     {
         use aft::local_secret::output_reader;
@@ -578,6 +595,10 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     aft_index::ort_pin::capture_spawn_ort_dylib_path();
 
     let Some(invocation) = invocation else {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        aft::gh_shim::native_guard::install_program_door(
+            aft::local_secret::program_door::dispatch_managed_gh,
+        );
         std::process::exit(aft::gh_shim::run_from_env());
     };
 

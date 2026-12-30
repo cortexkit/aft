@@ -86,6 +86,16 @@ pub fn verify_binary() -> Result<(), std::path::PathBuf> {
         .ok_or(canonical)
 }
 
+#[cfg(unix)]
+mod input;
+#[cfg(unix)]
+mod output;
+#[cfg(unix)]
+mod sign;
+
+#[cfg(unix)]
+const SUDO_COMMAND_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
 /// Only kernel metadata, not setuid-process arguments, environment or executable.
 #[derive(Clone, Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -428,7 +438,7 @@ struct Marker {
 
 #[cfg_attr(not(unix), allow(dead_code))]
 impl Marker {
-    fn feed(&mut self, bytes: &[u8]) -> (usize, Vec<u8>) {
+    fn feed(&mut self, bytes: &[u8], release_available: bool) -> (usize, Vec<u8>) {
         self.pending.extend_from_slice(bytes);
         let mut count = 0;
         let mut output = Vec::new();
@@ -442,7 +452,13 @@ impl Marker {
         }
         // Output filtering starts only after the caller has handled the first
         // marker. Keeping the final marker-length suffix also hides split retries.
-        if self.pending.len() >= self.bytes.len() {
+        if release_available {
+            let keep = (1..self.bytes.len().min(self.pending.len() + 1))
+                .rev()
+                .find(|&n| self.pending.ends_with(&self.bytes[..n]))
+                .unwrap_or(0);
+            output.extend(self.pending.drain(..self.pending.len() - keep));
+        } else if self.pending.len() >= self.bytes.len() {
             let end = self.pending.len() - self.bytes.len() + 1;
             output.extend(self.pending.drain(..end));
         }
@@ -476,6 +492,9 @@ mod execution {
         drain_deadline: OnceLock<Instant>,
         stop_delivery: tokio::sync::Notify,
         refusal: Mutex<Option<super::super::refusal::SudoRefusal>>,
+        stalled_input: Mutex<Option<File>>,
+        input_accounting: Option<Arc<super::input::Accounting>>,
+        forwarding: Option<Arc<output::Forwarding>>,
     }
 
     impl Capture {
@@ -532,11 +551,20 @@ mod execution {
             return Poll::Ready(None);
         };
         let done = capture.done.load(Ordering::Acquire);
-        if !done && Instant::now() < capture.request_drain() {
+        if (!done
+            || capture
+                .forwarding
+                .as_ref()
+                .is_some_and(|relay| !relay.done()))
+            && Instant::now() < capture.request_drain()
+        {
             return Poll::Pending;
         }
         let capture = captures.remove(&pid).expect("capture is registered");
         drop(captures);
+        if let Some(input) = &capture.input_accounting {
+            input.finish();
+        }
         // A monitor delayed by I/O cannot hold up the exit or stop reply.
         if !done {
             return Poll::Ready(None);
@@ -554,6 +582,34 @@ mod execution {
             match poll_capture_drain(pid) {
                 Poll::Ready(refusal) => return refusal,
                 Poll::Pending => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn take_stalled_input(pid: u32) -> Option<File> {
+        let capture = CAPTURES.get()?.lock().ok()?.get(&pid)?.clone();
+        let pipe = capture.stalled_input.lock().ok()?.take();
+        pipe
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn finish_door_input(pid: u32) -> bool {
+        let accounting = CAPTURES
+            .get()
+            .and_then(|captures| captures.lock().ok()?.get(&pid)?.input_accounting.clone());
+        accounting.is_some_and(|input| input.finish())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn stop_door_input(pid: u32) {
+        if let Some(capture) = CAPTURES
+            .get()
+            .and_then(|captures| captures.lock().ok()?.get(&pid).cloned())
+        {
+            let deadline = capture.request_drain();
+            if let Some(relay) = &capture.forwarding {
+                relay.stop_at(deadline);
             }
         }
     }
@@ -626,6 +682,15 @@ mod execution {
         // Mask lifetime is the agent's authorization scope, not the ephemeral
         // program: detached output may still contain the password afterwards.
         pub mask_scope: subc_protocol::scope::ScopeStamp,
+    }
+
+    pub(crate) struct StartIo<'a> {
+        pub workdir: &'a Path,
+        pub directory: Option<File>,
+        pub stdin: Option<File>,
+        pub stdout: File,
+        pub stderr: File,
+        pub give_way: bool,
     }
 
     thread_local! { static HANDOFF: RefCell<Option<Handoff>> = const { RefCell::new(None) }; }
@@ -704,22 +769,60 @@ mod execution {
             return Ok(None);
         };
         let log = handoff.approved.card_log();
-        start(handoff, command, workdir, stdout, stderr_output, give_way)
-            .map(Some)
-            .map_err(|refusal| log.refuse(refusal))
+        if crate::local_secret::statement::quote_argv(&handoff.argv)? != command {
+            discard(handoff);
+            return Err(log.refuse(nothing(NothingGiven::SudoNotStarted)));
+        }
+        start(
+            handoff,
+            StartIo {
+                workdir,
+                directory: None,
+                stdin: None,
+                stdout,
+                stderr: stderr_output,
+                give_way,
+            },
+        )
+        .map(Some)
     }
 
-    fn start(
-        mut handoff: Handoff,
-        command: &str,
-        workdir: &Path,
-        stdout: File,
-        stderr_output: File,
-        give_way: bool,
+    pub(crate) fn start(handoff: Handoff, io: StartIo<'_>) -> Result<crate::posix_spawn::Child> {
+        start_with(handoff, io, || Ok(()))
+    }
+
+    pub(crate) fn start_with(
+        handoff: Handoff,
+        io: StartIo<'_>,
+        before_spawn: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<crate::posix_spawn::Child> {
-        if crate::local_secret::statement::quote_argv(&handoff.argv)? != command
-            || handoff.argv.first().map(String::as_str)
-                != Some(crate::local_secret::sudo_shape::SUDO_PATH)
+        let log = handoff.approved.card_log();
+        // If a start fails, dropping the approval may still withdraw its card.
+        let _runtime = runtime().enter();
+        start_inner(handoff, io, None, before_spawn).map_err(|refusal| log.refuse(refusal))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn start_at_door(
+        handoff: Handoff,
+        io: StartIo<'_>,
+        task_id: &str,
+        before_spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<crate::posix_spawn::Child> {
+        let log = handoff.approved.card_log();
+        let _runtime = runtime().enter();
+        start_inner(handoff, io, Some(task_id), before_spawn).map_err(|refusal| log.refuse(refusal))
+    }
+
+    fn start_inner(
+        mut handoff: Handoff,
+        io: StartIo<'_>,
+        door_task_id: Option<&str>,
+        before_spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<crate::posix_spawn::Child> {
+        use std::os::fd::{AsRawFd, OwnedFd};
+        if handoff.argv.first().map(String::as_str)
+            != Some(crate::local_secret::sudo_shape::SUDO_PATH)
         {
             return Err(nothing(NothingGiven::SudoNotStarted));
         }
@@ -741,19 +844,52 @@ mod execution {
                 ),
                 None => (executable, observer),
             };
+        let (stdout, stderr, door, direct) = if let Some(task_id) = door_task_id {
+            let failed = || nothing(NothingGiven::SudoNotStarted);
+            let sink = || {
+                handoff
+                    .registry
+                    .local_secret_output_sink(&handoff.session, task_id)
+                    .filter(|sink| !sink.ended())
+                    .ok_or_else(failed)
+            };
+            let output::Prepared {
+                stdout,
+                stderr,
+                error,
+                relay,
+                forwarding,
+            } = output::Prepared::new(io.stdout, io.stderr, sink()?, sink()?)
+                .map_err(|_| failed())?;
+            (
+                stdout,
+                Stdio::from(stderr),
+                Some((error, relay, forwarding)),
+                None,
+            )
+        } else {
+            (io.stdout, Stdio::piped(), None, Some(io.stderr))
+        };
         let mut cmd = Command::new(executable);
         cmd.args(&handoff.argv[1..])
-            .current_dir(workdir)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("PATH", SUDO_COMMAND_PATH)
             .env("LC_ALL", "C")
             .env("SUDO_PROMPT", &marker)
             .stdin(Stdio::piped())
             .stdout(stdout)
-            .stderr(Stdio::piped());
+            .stderr(stderr);
+        if io.directory.is_none() {
+            cmd.current_dir(io.workdir);
+        }
         use std::os::unix::process::CommandExt;
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
+                if let Some(directory) = &io.directory {
+                    if libc::fchdir(directory.as_raw_fd()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -762,13 +898,40 @@ mod execution {
         }
         // Lowered before sudo starts: once it runs as root, AFT may no longer
         // change its priority.
-        crate::privacy_spawn::install_for_command(&mut cmd, false, give_way, true)
+        crate::privacy_spawn::install_for_command(&mut cmd, false, io.give_way, true)
             .map_err(|_| nothing(NothingGiven::SudoNotStarted))?;
+        let command_input = io
+            .stdin
+            .map(|source| {
+                let mut args = handoff.argv.iter();
+                let command = args
+                    .find(|arg| *arg == "--")
+                    .and_then(|_| args.next())
+                    .ok_or(nothing(NothingGiven::SudoNotStarted))?;
+                Ok::<_, Refusal<'static>>((
+                    source,
+                    sign::CommandNames::for_command(command, io.workdir, &handoff.session),
+                ))
+            })
+            .transpose()?;
+        let mut door_pipe = None;
         let mut child = run_async(handoff.approved.spawn_sudo(|| {
             // Includes std's creation of stdin/stderr pipes, not merely fork.
-            crate::process_spawn::with_spawn_lock(|held| held.spawn(&mut cmd))
+            crate::process_spawn::with_spawn_lock(|held| {
+                if command_input.is_some() {
+                    // Retain a close-on-exec read descriptor for backlog
+                    // accounting, not for reading passwords or input.
+                    let (reader, writer) = std::io::pipe()?;
+                    door_pipe = Some((File::from(OwnedFd::from(writer)), reader.try_clone()?));
+                    cmd.stdin(Stdio::from(reader));
+                }
+                before_spawn()?;
+                held.spawn(&mut cmd)
+            })
         }))?
         .map_err(|_| nothing(NothingGiven::SudoNotStarted))?;
+        drop(cmd);
+        let started = Instant::now();
         let pid = child.id();
         #[cfg(test)]
         TEST_DIAGNOSTICS
@@ -786,14 +949,34 @@ mod execution {
                 .insert(pid, writes.clone());
             writes
         };
-        let input = child
-            .stdin
-            .take()
-            .ok_or(nothing(NothingGiven::HandoffFailed))?;
-        let error = child
-            .stderr
-            .take()
-            .ok_or(nothing(NothingGiven::HandoffFailed))?;
+        let (input, command_input) = match command_input.zip(door_pipe) {
+            Some(((source, names), (input, reader))) => (
+                input,
+                Some(super::input::Input::new(
+                    source,
+                    sign::Sign::new(pid, names),
+                    reader,
+                )),
+            ),
+            None => (
+                child
+                    .stdin
+                    .take()
+                    .map(OwnedFd::from)
+                    .map(File::from)
+                    .ok_or(nothing(NothingGiven::HandoffFailed))?,
+                None,
+            ),
+        };
+        let (error, relay, forwarding) = if let Some((error, relay, forwarding)) = door {
+            (error, Some(relay), Some(forwarding))
+        } else {
+            let error = child
+                .stderr
+                .take()
+                .ok_or(nothing(NothingGiven::HandoffFailed))?;
+            (File::from(OwnedFd::from(error)), None, None)
+        };
         let mut initial_latch = Latch {
             pid,
             start: None,
@@ -806,6 +989,9 @@ mod execution {
             drain_deadline: OnceLock::new(),
             stop_delivery: tokio::sync::Notify::new(),
             refusal: Mutex::new(None),
+            stalled_input: Mutex::new(None),
+            input_accounting: command_input.as_ref().map(super::input::Input::accounting),
+            forwarding,
         });
         CAPTURES
             .get_or_init(Mutex::default)
@@ -835,7 +1021,10 @@ mod execution {
                 marker,
                 input,
                 error,
-                stderr_output,
+                direct,
+                relay,
+                command_input,
+                started,
                 latch,
                 &capture,
                 &*observer,
@@ -858,9 +1047,12 @@ mod execution {
     fn monitor(
         handoff: Handoff,
         marker: String,
-        input: std::process::ChildStdin,
-        mut error: std::process::ChildStderr,
-        mut output: File,
+        input: File,
+        error: File,
+        mut output: Option<File>,
+        mut relay_output: Option<output::Stderr>,
+        mut command_input: Option<super::input::Input>,
+        started: Instant,
         latch: Arc<Mutex<Latch>>,
         capture: &Capture,
         observer: &dyn ProcessObserver,
@@ -869,9 +1061,12 @@ mod execution {
     ) -> Option<Refusal<'static>> {
         use std::os::fd::AsRawFd;
         let fd = error.as_raw_fd();
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        let door = capture.forwarding.as_deref();
+        if door.is_none() && unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
             return Some(nothing(NothingGiven::HandoffFailed));
         }
+        let mut error = Some(error);
+        let mut registry = Some(handoff.registry);
         let mut approved = Some(handoff.approved);
         let mut input = Some(input);
         let mut parser = Marker {
@@ -881,27 +1076,69 @@ mod execution {
         let mut prompted = false;
         let mut asked = false;
         let mut before = Vec::new();
-        let started = Instant::now();
+        let mut password_written = None;
+        let mut stderr_eof = false;
+        let mut seen = false;
         let mut chunk = [0u8; 4096];
         let mut failure = None;
         loop {
-            if capture
-                .drain_deadline
-                .get()
-                .is_some_and(|deadline| Instant::now() >= *deadline)
+            let draining_door = door.is_some() && capture.draining();
+            if door.is_some_and(output::Forwarding::stopped)
+                || (door.is_none()
+                    && capture
+                        .drain_deadline
+                        .get()
+                        .is_some_and(|deadline| Instant::now() >= *deadline))
             {
                 break;
             }
-            let safe = latch
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .check(observer);
+            if draining_door {
+                // The direct child was reaped (or Stop was requested). Only
+                // the pipe may outlive that start; stop inspecting its PID.
+                drop(registry.take());
+                drop(command_input.take());
+            }
+            let safe = !draining_door
+                && latch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .check(observer);
             if !safe || capture.draining() {
                 drop(approved.take());
-                drop(input.take());
+                if command_input.is_none() || capture.draining() {
+                    drop(input.take());
+                }
             }
-            match error.read(&mut chunk) {
-                Ok(0) => break,
+            if let Some(relay) = command_input.as_mut().filter(|_| !capture.draining()) {
+                seen |= relay.saw_command();
+                if relay.sample(seen).is_err() {
+                    failure = Some(nothing(NothingGiven::HandoffFailed));
+                    break;
+                }
+            }
+            if let Some(door) = door.filter(|_| approved.is_none() || seen) {
+                door.ready();
+            }
+            if relay_output.as_ref().is_some_and(output::Stderr::closed) {
+                // Closing the read end, not just discarding bytes, propagates
+                // a closed client stderr to the program that is writing it.
+                drop(error.take());
+                stderr_eof = true;
+            }
+            let stderr = if !relay_output.as_mut().is_none_or(output::Stderr::ready) {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            } else if stderr_eof {
+                if draining_door {
+                    Ok(0)
+                } else {
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                }
+            } else {
+                error.as_mut().expect("stderr is open").read(&mut chunk)
+            };
+            match stderr {
+                Ok(0) if command_input.is_none() || capture.draining() => break,
+                Ok(0) => stderr_eof = true,
                 Ok(n) => {
                     #[cfg(test)]
                     test_diagnostics(latch.lock().unwrap().pid, |diagnostics| {
@@ -923,9 +1160,9 @@ mod execution {
                             before.drain(..before.len() - 4096);
                         }
                     }
-                    let (markers, tail) = parser.feed(&chunk[..n]);
+                    let (markers, tail) = parser.feed(&chunk[..n], door.is_some());
                     asked |= markers > 0;
-                    if markers > 0 && (prompted || !capture.draining()) {
+                    if markers > 0 && (prompted || !capture.draining()) && !seen {
                         if prompted || markers > 1 {
                             failure = Some(Refusal::SudoPasswordRejected);
                             break;
@@ -951,12 +1188,15 @@ mod execution {
                                 return Err(nothing(NothingGiven::SudoUnverified));
                             }
                             if !password.is_empty() {
-                                handoff.registry.register_local_secret_mask(
-                                    &handoff.session,
-                                    &handoff.mask_scope,
-                                    &marker,
-                                    password.expose(),
-                                )?;
+                                registry
+                                    .as_ref()
+                                    .expect("mask registration precedes drain")
+                                    .register_local_secret_mask(
+                                        &handoff.session,
+                                        &handoff.mask_scope,
+                                        &marker,
+                                        password.expose(),
+                                    )?;
                             }
                             if capture.draining() {
                                 return Err(log.refused(
@@ -964,11 +1204,15 @@ mod execution {
                                     nothing(NothingGiven::HandoffFailed),
                                 ));
                             }
+                            if let Some(door) = door {
+                                door.ready();
+                            }
                             let failed = nothing(NothingGiven::HandoffFailed);
                             let mut pipe = input.take().ok_or(failed)?;
                             pipe.write_all(password.expose())
                                 .and_then(|()| pipe.write_all(b"\n"))
                                 .map_err(|_| failed)?;
+                            password_written = Some(Instant::now());
                             log.delivered();
                             #[cfg(test)]
                             writes.fetch_add(1, Ordering::Release);
@@ -976,7 +1220,9 @@ mod execution {
                             test_diagnostics(latch.lock().unwrap().pid, |diagnostics| {
                                 diagnostics.writes += 1
                             });
-                            drop(pipe);
+                            if command_input.is_some() {
+                                input = Some(pipe);
+                            }
                             drop(password);
                             Ok(())
                         });
@@ -998,10 +1244,15 @@ mod execution {
                             }
                         }
                     }
-                    if prompted || !safe {
-                        let _ = output.write_all(&tail);
+                    if prompted || !safe || seen {
+                        if let Some(relay) = &mut relay_output {
+                            relay.push(tail);
+                        } else if let Some(output) = &mut output {
+                            let _ = output.write_all(&tail);
+                        }
                     }
                 }
+                Err(e) if door.is_some() && e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if capture.draining() {
                         std::thread::sleep(Duration::from_millis(1));
@@ -1010,7 +1261,13 @@ mod execution {
                     // A code/PIN prompt cannot be answered. Thirty seconds is
                     // deliberately shorter than the ten minutes of an approval for sudo,
                     // avoiding an unattended authentication conversation.
-                    if !prompted && safe && started.elapsed() >= Duration::from_secs(30) {
+                    if !prompted
+                        && safe
+                        && !seen
+                        && !stderr_eof
+                        && !command_input.as_ref().is_some_and(|input| input.waiting())
+                        && started.elapsed() >= super::input::PROMPT_LIMIT
+                    {
                         failure = Some(Refusal::SudoNonPasswordPrompt);
                         break;
                     }
@@ -1018,7 +1275,8 @@ mod execution {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .pid;
-                    if unsafe { libc::kill(pid as i32, 0) } < 0
+                    if door.is_none()
+                        && unsafe { libc::kill(pid as i32, 0) } < 0
                         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
                     {
                         break;
@@ -1036,6 +1294,24 @@ mod execution {
                     break;
                 }
             }
+            if let Some(relay) = command_input.as_mut().filter(|_| !capture.draining()) {
+                if seen {
+                    drop(approved.take());
+                }
+                if relay.relay(&mut input, seen, approved.is_none()).is_err() {
+                    failure = Some(nothing(NothingGiven::HandoffFailed));
+                    break;
+                }
+                if !seen && relay.timed_out(started, password_written) {
+                    // The waiter signals and reaps before closing this pipe.
+                    // Closing it here would deliver EOF to an unverified reader.
+                    *capture
+                        .stalled_input
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = input.take();
+                    break;
+                }
+            }
         }
         drop(approved.take());
         drop(input.take());
@@ -1048,13 +1324,26 @@ mod execution {
                 libc::kill(-(pid as i32), libc::SIGTERM);
             }
             return Some(failure);
-        } else if prompted
+        } else if seen
+            || prompted
             || latch
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .never_write
         {
-            let _ = output.write_all(&parser.pending);
+            if let Some(relay) = &mut relay_output {
+                while !relay.ready() && !door.is_some_and(output::Forwarding::stopped) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if !door.is_some_and(output::Forwarding::stopped) {
+                    relay.push(parser.pending);
+                    while !relay.ready() && !door.is_some_and(output::Forwarding::stopped) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            } else if let Some(output) = &mut output {
+                let _ = output.write_all(&parser.pending);
+            }
         }
         if !asked {
             log.ended(CardEnd::NotAskedFor);
@@ -1068,6 +1357,10 @@ pub use execution::{discard, run_async, wait_for_person, with_handoff, Handoff, 
 #[cfg(unix)]
 pub(crate) use execution::{
     finish_capture, name_task, pending, poll_capture_drain, record_spawn_refusal, spawn,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use execution::{
+    finish_door_input, start_at_door, stop_door_input, take_stalled_input, StartIo,
 };
 
 /// Reports a stand-in program as sudo holding root, so tests can deliver an
@@ -1277,16 +1570,16 @@ mod tests {
                 bytes: marker.to_vec(),
                 pending: Vec::new(),
             };
-            assert_eq!(reader.feed(b"lecture and untrusted PAM text").0, 0);
-            let first = reader.feed(&marker[..split]);
-            let second = reader.feed(&marker[split..]);
+            assert_eq!(reader.feed(b"lecture and untrusted PAM text", false).0, 0);
+            let first = reader.feed(&marker[..split], false);
+            let second = reader.feed(&marker[split..], false);
             assert_eq!(first.0 + second.0, 1);
-            let (count, mut text) = reader.feed(b"command output after prompt");
+            let (count, mut text) = reader.feed(b"command output after prompt", false);
             text.extend_from_slice(&reader.pending);
             assert_eq!(count, 0);
             assert_eq!(text, b"command output after prompt");
             assert_eq!(
-                reader.feed(marker).0,
+                reader.feed(marker, false).0,
                 1,
                 "a retry is independently detected"
             );
@@ -1309,7 +1602,7 @@ mod tests {
                 b"command stderr".as_slice(),
             ] {
                 diagnostics.stderr(&parser, bytes);
-                let _ = parser.feed(bytes);
+                let _ = parser.feed(bytes, false);
             }
             assert_eq!(diagnostics.raw_lengths(), (17, 14));
             assert_eq!(diagnostics.raw_stderr_bytes, 17 + 32 + 14);

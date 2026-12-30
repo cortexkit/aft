@@ -1482,6 +1482,10 @@ pub fn spawn_with_secrets(
     let prepare_environment = |plan: &mut crate::sandbox_spawn::SpawnPlan,
                                env: &mut HashMap<String, String>|
      -> Result<_, String> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let before = (local_provider
+            && crate::local_secret::program_door::CallDoor::current().is_some())
+        .then(|| env.clone());
         let failure = crate::shell_env_provider::apply(
             config
                 .shell
@@ -1493,6 +1497,10 @@ pub fn spawn_with_secrets(
             env,
             remote.is_some(),
         );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(before) = before.as_ref() {
+            crate::local_secret::program_door::EnvironmentOrigin::note_provider(before, env);
+        }
         Ok((inject_environment(env)?, failure))
     };
     // With no provider, preserve the original preparation order: profile builders
@@ -1527,6 +1535,40 @@ pub fn spawn_with_secrets(
         SandboxTaskKind::BashForeground
     };
     let principal = current_authenticated_principal();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let door = crate::local_secret::program_door::CallDoor::current().and_then(|call| {
+        if worker_session || host_escalation.is_some() || crate::local_secret::sudo::pending() {
+            return None;
+        }
+        let level = crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal);
+        let eligible = crate::local_secret::program_door::EligibleDoor::for_call(
+            level,
+            remote.is_some(),
+            pty,
+            secret_launch.is_some(),
+        )?;
+        Some(crate::local_secret::program_door::DoorLaunch {
+            eligible,
+            call,
+            policies: config.sandbox.programs.clone(),
+            result_storage: child_storage_root.clone(),
+            escape: config.sandbox.escape,
+            background: require_background_flag,
+            description: shell_metadata::current().and_then(|call| call.description),
+            #[cfg(feature = "test-support")]
+            test_image: crate::sandbox_spawn::native_launcher_path(ctx).ok(),
+        })
+    });
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if door.as_ref().is_some_and(|door| door.eligible.is_open())
+        && crate::bash_permissions::synthetic_load::starts_absolute_sudo(command)
+    {
+        return start_error::reply(
+            request_id,
+            "sudo_shape_refused",
+            "Start `sudo` by its name, without a path, so that the person can be asked.",
+        );
+    }
     let sandbox_requirement = crate::sandbox_spawn::SandboxRequirement::for_command(command);
     let requested_tier = if host_escalation.is_some() {
         RequestedSandboxTier::Host
@@ -1655,6 +1697,27 @@ pub fn spawn_with_secrets(
                 return start_error::reply(request_id, "child_environment_unavailable", error);
             }
             let mut environment = crate::sandbox_spawn::approved_environment_for_plan(&plan, &env);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let mut program_floor = None;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if remote.is_none()
+                && !crate::sandbox_spawn::principal_requires_strict(&principal)
+                && (closed_login::can_ask() || door.is_some())
+            {
+                match crate::sandbox_spawn::credential_floor::apply_program_floor(
+                    &mut plan,
+                    &workdir,
+                    &config.bash.env,
+                    &environment,
+                ) {
+                    Ok(floor) => program_floor = floor,
+                    Err(error) => {
+                        plan.cleanup_unspawned();
+                        let _ = persistence::delete_resolved_task(&task);
+                        return start_error::reply(request_id, "sandbox_unavailable", error);
+                    }
+                }
+            }
             crate::agent_child_env::cargo_git_fetch::use_git_command(
                 &plan,
                 &workdir,
@@ -1674,6 +1737,8 @@ pub fn spawn_with_secrets(
                 &environment,
             ) {
                 Ok(mut prepared) => {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    prepared.set_program_floor(program_floor);
                     if let Some(launch) = secret_launch.as_ref() {
                         prepared.set_secret_runtime(launch.runtime.clone());
                         prepared.set_key_raised_sandbox(launch.preflight.key_raised_sandbox);
@@ -1891,7 +1956,7 @@ pub fn spawn_with_secrets(
         )
     } else {
         #[cfg(not(windows))]
-        let spawn = BgTaskRegistry::spawn_with_shell_in_slot_typed;
+        let spawn = BgTaskRegistry::spawn_with_shell_and_door;
         #[cfg(windows)]
         let spawn = BgTaskRegistry::spawn_with_shell_and_layout;
         #[cfg(windows)]
@@ -1913,6 +1978,8 @@ pub fn spawn_with_secrets(
             compressed,
             project_root,
             config.bash.linux_scope,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            door,
             #[cfg(windows)]
             provider_task,
         )

@@ -127,6 +127,7 @@ impl SudoPlan {
                 computer,
                 expects: self.expects.clone(),
                 undoable: self.undoable,
+                door_display: None,
             },
         ))
     }
@@ -257,6 +258,60 @@ pub mod test_support {
         pub consent: Arc<dyn Consent>,
         pub vault: Arc<dyn SecretUseTransport>,
         pub lost: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl FakeSudo {
+        pub fn without_approval_sources(
+            executable: PathBuf,
+        ) -> (Self, tokio::sync::watch::Sender<bool>) {
+            let (keep, lost) = tokio::sync::watch::channel(false);
+            (
+                Self {
+                    executable,
+                    trusted: Arc::new(AtomicBool::new(true)),
+                    consent: Arc::new(UnexpectedApproval),
+                    vault: Arc::new(UnexpectedApproval),
+                    lost,
+                },
+                keep,
+            )
+        }
+    }
+
+    struct UnexpectedApproval;
+
+    impl Consent for UnexpectedApproval {
+        fn request<'a>(
+            &'a self,
+            _: serde_json::Value,
+            _: Option<&'a super::super::sealed_text::SealedText>,
+        ) -> super::super::approval::ApprovalFuture<'a, String> {
+            panic!("the test did not install a password card transport")
+        }
+        fn read<'a>(
+            &'a self,
+            _: &'a str,
+            _: bool,
+        ) -> super::super::approval::ApprovalFuture<'a, serde_json::Value> {
+            panic!("the test did not install a password card transport")
+        }
+        fn withdraw<'a>(
+            &'a self,
+            _: &'a super::super::cards::PendingCard,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = super::super::cards::Withdrawal> + Send + 'a>,
+        > {
+            panic!("the test did not install a password card transport")
+        }
+    }
+
+    impl SecretUseTransport for UnexpectedApproval {
+        fn secret_use(
+            &self,
+            _: serde_json::Value,
+        ) -> std::result::Result<zeroize::Zeroizing<Vec<u8>>, String> {
+            panic!("the test did not install a vault transport")
+        }
     }
 
     static FAKES: Mutex<Option<HashMap<String, FakeSudo>>> = Mutex::new(None);

@@ -156,6 +156,8 @@ mod pascal_test;
 mod powershell_refusal_test;
 mod preview_diff_test;
 mod profile_memory_test;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod program_door_test;
 mod protocol_test;
 mod quarto_test;
 mod query_shape_test;

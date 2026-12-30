@@ -18,7 +18,7 @@ pub use super::route_state::{route_key, RouteChannel, RouteIdentityData};
 pub use super::route_trust::principal_id;
 pub use super::shutdown::ModuleLoopExit;
 pub use super::stop_session::cancel_active_tool_call;
-pub use super::task_scope_runtime::run_module_loop;
+pub use super::task_scope_runtime::{run_module_loop, MODULE_RUNTIME_STACK_BYTES};
 pub use super::tool_dispatch::handle_tool_call;
 pub use super::BindTrust;
 pub use aft_engine::sandbox_spawn::{AuthenticatedPrincipal, PrincipalTrust};

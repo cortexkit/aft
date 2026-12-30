@@ -803,6 +803,11 @@ pub fn build_bash_outcome_with_wake(
     // A capped blocking wait detaches at its deadline instead of blocking on.
     let block_to_completion =
         (params.block_to_completion || params.wait) && worker_cap_ms.is_none();
+    let ordinary_promotion_at = (!block_to_completion).then_some(deadline);
+    let door_can_promote = params.block_to_completion || params.wait;
+    let door_wait_window = Duration::from_millis(resolve_foreground_wait_window_ms(
+        ctx.config().foreground_wait_window_ms,
+    ));
     let flush_budget = (ctx.config().bash.changed_files != crate::config::BashChangedFiles::Off)
         .then(|| {
             ctx.bash_background()
@@ -845,6 +850,9 @@ pub fn build_bash_outcome_with_wake(
         }
         // Foreground polls only need task state. Terminal snapshots still
         // return cached output.
+        let door_wait = ctx
+            .bash_background()
+            .program_door_wait(&task_id_for_poll, &session_id_for_poll);
         let response = if let Some(snapshot) = poll_bash_status(
             ctx,
             &task_id_for_poll,
@@ -892,10 +900,16 @@ pub fn build_bash_outcome_with_wake(
                     hints,
                 ))
             } else {
+                let door_deadline = program_door_handback_deadline(
+                    door_can_promote,
+                    door_wait.as_ref().map(|wait| wait.opened_at),
+                    door_wait_window,
+                );
+                let promotion_at = ordinary_promotion_at.into_iter().chain(door_deadline).min();
                 match decide_bash_step(
                     snapshot,
-                    deadline,
-                    block_to_completion,
+                    promotion_at.unwrap_or(deadline),
+                    promotion_at.is_none(),
                     worker_cap_ms.is_some()
                         && worker_kill_deadline_within_handoff_margin(
                             ctx.bash_background()
@@ -910,7 +924,11 @@ pub fn build_bash_outcome_with_wake(
                         &task_id_for_poll,
                         &session_id_for_poll,
                         timeout,
-                        wait_window_ms,
+                        if door_deadline.is_some() && door_deadline == promotion_at {
+                            door_wait_window.as_millis() as u64
+                        } else {
+                            wait_window_ms
+                        },
                         &request_id_for_poll,
                         wait_limit_caller,
                         bash_watch_available,
@@ -927,6 +945,9 @@ pub fn build_bash_outcome_with_wake(
             ))
         };
         let response = response.map(|mut response| {
+            if let Some(wait) = door_wait {
+                append_program_door_wait(&mut response, &wait.line);
+            }
             if crate::bash_rewrite::bash_hints::is_terminal_native_reply(&response) {
                 if let Some(hint) = crate::bash_rewrite::bash_hints::code_search_nudge(
                     response.data["output"].as_str().unwrap_or_default(),
@@ -978,6 +999,25 @@ pub fn build_bash_outcome_with_wake(
         attach_command,
         poll,
     ))
+}
+
+pub fn program_door_handback_deadline(
+    blocking: bool,
+    opened_at: Option<Instant>,
+    window: Duration,
+) -> Option<Instant> {
+    blocking.then_some(opened_at?).map(|opened| opened + window)
+}
+
+pub fn append_program_door_wait(response: &mut Response, line: &str) {
+    if response.success && reply_announces_live_task(response) {
+        let field = live_output_field(response);
+        let mut output = response.data[field].as_str().unwrap_or_default().to_owned();
+        if !output.lines().any(|existing| existing == line) {
+            push_line(&mut output, line);
+            response.data[field] = json!(output);
+        }
+    }
 }
 
 /// Read foreground task state and the requested output preview.
@@ -1579,6 +1619,12 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
             push_line(&mut output, &task_line);
             (output, None)
         };
+    if let Some(note) = snapshot.program_door_result_note.as_deref() {
+        let trailer = foreground_envelope
+            .as_ref()
+            .map(crate::list_surfaces::bash::envelope_trailer);
+        crate::local_secret::refusal::append_ending_line(&mut output, note, trailer.as_deref());
+    }
     if snapshot.settings_protection_notice {
         let trailer = foreground_envelope
             .as_ref()
@@ -2142,6 +2188,7 @@ mod tests {
         exit_code: Option<i64>,
     ) -> BgTaskSnapshot {
         BgTaskSnapshot {
+            program_door_result_note: None,
             execution_mode: None,
             sudo_refusal: None,
             app_launch_blocked: false,
@@ -2390,6 +2437,26 @@ mod tests {
         );
         crate::commands::bash_status::append_ending_notices(&mut snapshot);
         assert_eq!(snapshot.output_preview, format!("listing\n{line}"));
+    }
+
+    #[test]
+    fn program_floor_hint_replaces_the_old_line_in_foreground_and_status() {
+        use crate::bash_background::closed_login::MissedLogin;
+        let line = "The login of `vercel` is closed to commands in the sandbox. Start `vercel` by its name, without a path: the person is asked, and only it runs outside.";
+        let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
+        snapshot.missed_login = Some(MissedLogin::ProgramFloor {
+            floor_program: "vercel".into(),
+            socket: false,
+            by_name: true,
+            can_ask: true,
+        });
+        let foreground = foreground_result_response("closed", snapshot.clone());
+        assert_eq!(
+            foreground.data["output"],
+            format!("command output\n[exit code: 1]\n{line}\n[task bash-test]")
+        );
+        crate::commands::bash_status::append_ending_notices(&mut snapshot);
+        assert_eq!(snapshot.output_preview, format!("command output\n{line}"));
     }
 
     #[test]
@@ -2661,6 +2728,63 @@ mod tests {
             BashStep::Done(_) => panic!("running snapshot should not finish"),
             BashStep::Promote => panic!("block_to_completion should suppress promotion"),
         }
+    }
+
+    #[test]
+    fn program_door_queue_gives_each_foreground_card_its_own_wait_window() {
+        use crate::bash_background::registry::ProgramDoorWait;
+        let started = Instant::now();
+        let window = Duration::from_secs(8);
+        let first = ProgramDoorWait {
+            opened_at: started + Duration::from_secs(10),
+            line: "Waiting for the person to allow `vercel one`.".into(),
+        };
+        let second = ProgramDoorWait {
+            opened_at: started + Duration::from_secs(15),
+            line: "Waiting for the person to allow `vercel two`.".into(),
+        };
+        let step = |wait: Option<&ProgramDoorWait>, now| {
+            let deadline =
+                program_door_handback_deadline(true, wait.map(|card| card.opened_at), window);
+            decide_bash_step(
+                snapshot("running", false, None, BgTaskStatus::Running, None),
+                deadline.unwrap_or(started + window),
+                deadline.is_none(),
+                false,
+                now,
+                "door-wait",
+            )
+        };
+        assert!(matches!(
+            step(Some(&first), started + Duration::from_secs(14)),
+            BashStep::Wait
+        ));
+        assert!(matches!(
+            step(None, started + Duration::from_secs(14)),
+            BashStep::Wait
+        ));
+        assert!(matches!(
+            step(Some(&first), started + Duration::from_secs(18)),
+            BashStep::Promote
+        ));
+        assert!(matches!(
+            step(Some(&second), started + Duration::from_secs(18)),
+            BashStep::Wait
+        ));
+        assert!(matches!(
+            step(Some(&second), started + Duration::from_secs(23)),
+            BashStep::Promote
+        ));
+        assert!(program_door_handback_deadline(false, Some(first.opened_at), window).is_none());
+        let mut reply = Response::success(
+            "door-wait",
+            json!({"task_id": "bash-door", "status": "running", "output": "background"}),
+        );
+        append_program_door_wait(&mut reply, &second.line);
+        assert_eq!(
+            reply.data["output"],
+            "background\nWaiting for the person to allow `vercel two`."
+        );
     }
 
     #[test]

@@ -29,6 +29,44 @@ export function dropSandboxEscapeOverride(
   return tier === "user_harness" ? TOP_LEVEL_ONLY_CONFIG_REASON : USER_ONLY_CONFIG_REASON;
 }
 
+export type SandboxPrograms = Record<string, "ask" | "inside">;
+
+const PRIVILEGED_PROGRAMS = new Set(["sudo", "su", "doas", "pkexec"]);
+
+export function isSandboxPrograms(value: unknown): value is SandboxPrograms {
+  const programs = object(value);
+  if (!programs) return false;
+  const entries = Object.entries(programs);
+  return (
+    entries.length <= 200 &&
+    entries.every(
+      ([name, policy]) =>
+        name.length >= 1 &&
+        name.length <= 64 &&
+        !/[^A-Za-z0-9._+-]/.test(name) &&
+        (policy === "ask" || policy === "inside"),
+    )
+  );
+}
+
+export function resolveSandboxPrograms(programs: SandboxPrograms): SandboxPrograms {
+  return Object.fromEntries(
+    Object.entries(programs).filter(
+      ([name, policy]) => policy !== "inside" || !PRIVILEGED_PROGRAMS.has(name),
+    ),
+  );
+}
+
+/** Discard ignored tiers before validation so they cannot reject the user's configuration. */
+export function dropSandboxProgramsOverrides(config: ConfigObject, tier: "user" | "project"): void {
+  const remove = (block: ConfigObject | undefined) => {
+    const sandbox = object(block?.sandbox);
+    if (sandbox) delete sandbox.programs;
+  };
+  if (tier === "project") remove(config);
+  for (const block of Object.values(object(config.harnesses) ?? {})) remove(object(block));
+}
+
 export const PROJECT_FILTERS_VALUES = ["always", "trusted_only"] as const;
 export type ProjectFilters = (typeof PROJECT_FILTERS_VALUES)[number];
 export const DEFAULT_PROJECT_FILTERS: ProjectFilters = "trusted_only";

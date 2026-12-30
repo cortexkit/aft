@@ -5,6 +5,8 @@ use crate::bash_background::{BashHintNames, TaskIdentityAuth};
 mod admission;
 pub use admission::submit_deferred_bash;
 mod harness_display;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod program_door;
 
 #[cfg(all(test, unix))]
 #[path = "bash_keepalive_tests.rs"]
@@ -31,8 +33,8 @@ pub(super) use self::finished_reply::deliver_bash_completion;
 use self::finished_reply::{bash_result_from_response, observe_completed_bash_result};
 pub(super) use self::handoff::build_drain_detach_reply;
 use self::held_wait::{
-    foreground_bash_poll_interval, observe_deferred_bash_wait, send_bash_deferred_completion,
-    DeferredWaitObservation,
+    finish_bash_poll_done, foreground_bash_poll_interval, observe_deferred_bash_wait,
+    send_bash_deferred_completion, DeferredWaitObservation,
 };
 use self::wait_limit::{unread_wait_limit_message, BlockingCapHandoff};
 #[cfg(all(test, unix))]
@@ -1503,6 +1505,12 @@ pub(super) fn finalized_bash_result(
 ) -> ToolCallResult {
     let _availability = format_context.enter_reply_availability();
     response.notices.route = format_context.runner_notice.clone().map(|route| route as _);
+    if let Some(wait) = response.data["task_id"]
+        .as_str()
+        .and_then(|id| ctx.bash_background().program_door_wait(id, session_id))
+    {
+        crate::commands::bash_orchestrate::append_program_door_wait(&mut response, &wait.line);
+    }
     response.notices.reply_availability = format_context.reply_availability.clone();
     crate::subc::runner_notices::notice_templates::deliver(&mut response, None);
     if let Some(hint) = &format_context.bash_code_search_hint {
@@ -2042,35 +2050,6 @@ fn finish_bash_spawn_immediate(
     }
     if let Some(tx) = control_tx.take() {
         let _ = tx.send(BashSpawnControl::Immediate);
-    }
-    response
-}
-
-fn finish_bash_poll_done(
-    response: Response,
-    ctx: &AppContext,
-    session_id: &str,
-    format_context: &crate::subc_format::FormatContext,
-    text_tx: &mut Option<oneshot::Sender<String>>,
-    control_tx: &mut Option<oneshot::Sender<BashPollControl>>,
-    allow_bg_completions: bool,
-    control: BashPollControl,
-) -> Response {
-    let terminal = matches!(control, BashPollControl::Done);
-    let result = finalized_bash_result(
-        response,
-        ctx,
-        session_id,
-        format_context,
-        terminal && allow_bg_completions,
-        None,
-    );
-    let ToolCallResult { text, response } = result;
-    if let Some(tx) = text_tx.take() {
-        let _ = tx.send(text);
-    }
-    if let Some(tx) = control_tx.take() {
-        let _ = tx.send(control);
     }
     response
 }
@@ -2621,9 +2600,22 @@ fn submit_admitted_bash(
     let identity_for_reply = task_identity.clone();
     let step_order = Arc::clone(&metrics.step_order);
     let step_background_shell = super::step_order::shell_starts_in_background(raw_args);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let (door_ctx, door_cancel, door_metrics) =
+        (spawn_ctx.clone(), cancel.clone(), metrics.clone());
     // Even submission can wait for a scheduler lock. The reply timer below
     // lives on the frame runtime; submission and every spawn syscall do not.
     let spawn_submission = tokio::task::spawn_blocking(move || {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let door = program_door::Admission::discover(
+            &door_ctx,
+            secret_identity.as_ref(),
+            &bind_trust,
+            worker_session || worker_jail,
+            &arguments,
+            &door_cancel,
+            &door_metrics,
+        );
         let _availability = format_context_for_spawn.enter_reply_availability();
         submit_executor.submit_tool_call_with_cancellation_async(
             root_for_spawn,
@@ -2766,13 +2758,9 @@ fn submit_admitted_bash(
                         }
                     }
                     let settings = bash_settings_from_translated(&translated.args);
-                    // The scope a command is recorded under decides which scope's
-                    // confirmed end stops it. A codemode program usually returns
-                    // right after starting a background command, and its run
-                    // scope ends with it, so a background command belongs to the
-                    // agent the program ran for: the owner route's scope, whose
-                    // own end still stops it. A foreground command stays under
-                    // the run, which is waiting for it.
+                    // A program can exit after launching a background command.
+                    // That command follows the owner's scope; a foreground
+                    // command follows the run that waits for it.
                     let task_scope = match &program_owner_scope {
                         Some(owner_scope) if settings.background => Some(owner_scope.clone()),
                         _ => scope_stamp.clone(),
@@ -2811,12 +2799,15 @@ fn submit_admitted_bash(
                             let _awaited = awaited_for_spawn.as_ref().map(|item| item.prepare(ctx.bash_background()));
                             let _can_ask = super::consent::sandbox_escape::offered_scope(ctx, secret_identity.as_ref());
                             let _head_default = super::consent::sandbox_escape::head_launch_scope(ctx, secret_identity.as_ref(), worker_jail);
-                            // Declared first so its test-only drop check runs after
-                            // both guards restore this exact executor thread.
+                            // Check restoration after both guards drop.
                             #[cfg(test)]
                             let _secret_restored = super::secret_consent::SecretContextRestoreCheck::new();
                             let _secret_identity = super::secret_consent::SecretIdentityGuard::install_optional(secret_identity);
                             let _secret_scopes = super::secret_consent::SecretScopeGuard::install(secret_scopes);
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            let _program_door = aft_engine::local_secret::program_door::scope(
+                                door.and_then(|door| door.bind(ctx, &project_root_for_spawn, &door_metrics)),
+                            );
                             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
                             let _grants = crate::access_policy::scope_grants_guard(grant_denial);
                             let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
@@ -4103,6 +4094,11 @@ async fn run_deferred_bash_wait(
     // spawn's initial status read and arming: an exit, the end of a job or a
     // message in that gap announces itself to nobody.
     let mut initial_observation = true;
+    let door_window_ms = crate::commands::bash_orchestrate::resolve_foreground_wait_window_ms(
+        wait_ctx.config().foreground_wait_window_ms,
+    );
+    let ordinary_promotion_at = (!block_to_completion).then_some(deadline);
+    let mut promotion_at = ordinary_promotion_at;
     let announcements = || held_wait::Announcements::new(&registry, &cancel.drain);
     let mut announced = announcements();
     // False while nothing would announce the end of the command.
@@ -4239,7 +4235,7 @@ async fn run_deferred_bash_wait(
                     held_wait::until_something_may_have_changed(
                         &mut exit_rx,
                         &mut announced,
-                        (!block_to_completion).then_some(deadline),
+                        promotion_at,
                         remote_handback.map(|(at, _)| at),
                         &reply_budget,
                         foreground_bash_poll_interval(
@@ -4263,7 +4259,7 @@ async fn run_deferred_bash_wait(
                 )
                 .await
             } => {
-                let DeferredWaitObservation { target_finished, detach_pending, remote_handback_due, runs_on_build_server } = observation;
+                let DeferredWaitObservation { target_finished, detach_pending, remote_handback_due, runs_on_build_server, door_opened_at } = observation;
                 // Once the observer reported the exit, what is left of the
                 // command (its last output, its exit marker) is not announced.
                 end_is_announced =
@@ -4295,7 +4291,12 @@ async fn run_deferred_bash_wait(
                         progress.report();
                     }
                 }
-                let promotion_due = !block_to_completion && reply_budget.now() >= deadline;
+                let door_promotion_at = crate::commands::bash_orchestrate::program_door_handback_deadline(
+                    block_to_completion || worker_cap_ms.is_some(), door_opened_at, Duration::from_millis(door_window_ms),
+                );
+                promotion_at = ordinary_promotion_at.into_iter().chain(door_promotion_at).min();
+                let door_promotion_wins = door_promotion_at.is_some() && door_promotion_at == promotion_at;
+                let promotion_due = promotion_at.is_some_and(|at| reply_budget.now() >= at);
                 // While the module drains, every foreground wait (wait:true,
                 // block_to_completion, or a plain wait window) is detached into
                 // a background task so its request can answer before the drain
@@ -4497,10 +4498,14 @@ async fn run_deferred_bash_wait(
                                     BashPollControl::AwaitedHandback,
                                 );
                             }
+                            let door_deadline = door_promotion_at.filter(|at| ctx.bash_background()
+                                .program_door_wait(&task_id_for_poll, &session_for_poll)
+                                .is_some_and(|wait| wait.opened_at + Duration::from_millis(door_window_ms) == *at));
+                            let live_promotion_at = ordinary_promotion_at.into_iter().chain(door_deadline).min();
                             match crate::commands::bash_orchestrate::decide_bash_step(
                                 snapshot,
-                                deadline,
-                                block_to_completion,
+                                live_promotion_at.unwrap_or(deadline),
+                                live_promotion_at.is_none(),
                                 worker_cap_ms.is_some()
                                     && crate::commands::bash_orchestrate::worker_kill_deadline_within_handoff_margin(
                                         ctx.bash_background().hard_kill_remaining(
@@ -4668,7 +4673,7 @@ async fn run_deferred_bash_wait(
                             session_id.clone(),
                             log_issuer.as_deref(),
                             timeout,
-                            wait_window_ms,
+                            if door_promotion_wins { door_window_ms } else { wait_window_ms },
                             wait_limit_caller,
                             worker_cap_ms.is_some(),
                             format_context.clone(),

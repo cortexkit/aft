@@ -35,13 +35,21 @@ impl PreparedTask {
             .take()
     }
 
-    /// The channel's end that the call's sandbox launcher must inherit. Without a
-    /// sandbox the call's ssh reaches the agent itself, and a saved launcher doesn't
-    /// know the option.
+    /// What the sandbox launcher must inherit to announce helper connections.
+    /// Open launches connect to listeners directly; saved launchers never get a
+    /// new announcement channel.
     #[cfg(target_os = "linux")]
-    pub(super) fn agent_channel(&self, profile: &SandboxProfile) -> Option<std::os::fd::OwnedFd> {
+    pub(super) fn helper_channel(&self, profile: &SandboxProfile) -> Option<std::os::fd::OwnedFd> {
         if profile.mode == SandboxMode::Off || self.1 != LauncherWireMode::Current {
             return None;
+        }
+        if profile.program_door.is_some() {
+            let channel = self
+                .0
+                .program_door_channel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            return channel.as_ref()?.try_clone().ok();
         }
         let runtime = self.secret_runtime()?;
         let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
@@ -49,18 +57,73 @@ impl PreparedTask {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn agent_channel(&self, _: &SandboxProfile) -> Option<std::os::fd::OwnedFd> {
+    pub(super) fn helper_channel(&self, _: &SandboxProfile) -> Option<std::os::fd::OwnedFd> {
         None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn setup_program_door_channel(
+        &self,
+        profile: &SandboxProfile,
+        listener: &crate::local_secret::helper::Listener,
+    ) -> Result<(), ()> {
+        if self.1 != LauncherWireMode::Current {
+            return Err(());
+        }
+        let mut channel = self
+            .0
+            .program_door_channel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if channel.is_some() {
+            return Err(());
+        }
+        let mut destinations = Vec::new();
+        // Keep the same order as SandboxProfile::helper_sockets. Do not assign
+        // an index to a socket without the listener that owns it.
+        if let Some(socket) = profile
+            .local_secret
+            .as_ref()
+            .and_then(|local| local.helper_socket.as_ref())
+        {
+            let runtime = self.secret_runtime().ok_or(())?;
+            let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
+            let ssh = runtime.ssh_listener().ok_or(())?;
+            if ssh.endpoint().canonicalize().as_ref().ok() != Some(socket) {
+                return Err(());
+            }
+            destinations.push(ssh.announced_inbox());
+        }
+        destinations.push(listener.announced_inbox());
+        *channel = Some(crate::local_secret::announced::route(destinations).map_err(|_| ())?);
+        Ok(())
     }
 }
 
 impl SpawnPlan {
     /// What a piped launch of this plan hands over as [`CHILD_CHANNEL_FD`].
     #[cfg(unix)]
-    pub(crate) fn agent_channel(&self) -> Option<std::os::fd::OwnedFd> {
+    pub(crate) fn helper_channel(&self) -> Option<std::os::fd::OwnedFd> {
         match self.policy() {
-            Self::Launcher { profile, .. } => self.prepared_task()?.agent_channel(profile),
+            Self::Launcher { profile, .. } => self.prepared_task()?.helper_channel(profile),
             _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn finish_helper_launch(&self) {
+        if !matches!(self.policy(), Self::Launcher { profile, .. } if profile.program_door.is_some())
+        {
+            return;
+        }
+        if let Some(task) = self.prepared_task() {
+            // Only the launcher should hold this end after spawn. Its exit
+            // then closes the receiver, even if a copy of the plan survives.
+            task.0
+                .program_door_channel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
         }
     }
 
@@ -203,6 +266,10 @@ impl SpawnPlan {
             Self::Launcher { profile, .. } => {
                 #[cfg(unix)]
                 {
+                    // The announcement table is fixed when the door is registered.
+                    if profile.program_door.is_some() {
+                        return Err(());
+                    }
                     let socket = listener.endpoint().canonicalize().map_err(|_| ())?;
                     profile
                         .local_secret
@@ -229,6 +296,71 @@ impl SpawnPlan {
             #[cfg(windows)]
             Self::WindowsHost(_) => Err(()),
             Self::Refused { .. } => Err(()),
+        }
+    }
+
+    /// Let the shell read and execute only the task image files made for the door.
+    /// The shim reads the executable paths from a manifest; the daemon uses
+    /// the paths it kept in memory instead.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn grant_program_door_image(
+        &mut self,
+        image_dir: &Path,
+        files: &[PathBuf],
+    ) -> std::io::Result<()> {
+        let policy = match self {
+            Self::Prepared { plan, .. } => plan.as_mut(),
+            policy => policy,
+        };
+        let Self::Launcher { profile, .. } = policy else {
+            return Ok(());
+        };
+        let image_dir = image_dir.canonicalize()?;
+        if !profile.write_deny.contains(&image_dir) {
+            profile.write_deny.push(image_dir);
+        }
+        #[cfg(target_os = "linux")]
+        if profile.mode == SandboxMode::Strict {
+            return add_linux_payload_read_grants(profile, files).map_err(std::io::Error::other);
+        }
+        for file in files {
+            profile.data_policy.read_files.push(file.canonicalize()?);
+        }
+        Ok(())
+    }
+
+    /// Register the AFT-owned listener, after any SSH helper and before building
+    /// launcher arguments. The caller still owns and arms the door listener.
+    /// This does not change `SSH_AUTH_SOCK` or add any credential denies.
+    #[cfg(unix)]
+    pub fn enable_program_door(
+        &mut self,
+        listener: &crate::local_secret::helper::Listener,
+    ) -> Result<(), ()> {
+        let (policy, _prepared) = match self {
+            Self::Prepared { plan, task } => (plan.as_mut(), Some(task)),
+            policy => (policy, None),
+        };
+        match policy {
+            Self::Launcher { profile, .. } if profile.mode != SandboxMode::Off => {
+                let socket = listener.endpoint().canonicalize().map_err(|_| ())?;
+                if profile.program_door.is_some()
+                    || profile.helper_sockets().any(|existing| existing == socket)
+                {
+                    return Err(());
+                }
+                #[cfg(target_os = "linux")]
+                _prepared
+                    .ok_or(())?
+                    .setup_program_door_channel(profile, listener)?;
+                profile.program_door = Some(crate::sandbox_profile::ProgramDoorProfile {
+                    socket,
+                    announced_channel: None,
+                });
+                Ok(())
+            }
+            Self::Launcher { .. } | Self::Unsandboxed | Self::Unenforced { .. } => Ok(()),
+            _ => Err(()),
         }
     }
 }

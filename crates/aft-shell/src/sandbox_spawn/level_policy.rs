@@ -134,3 +134,16 @@ pub fn with_implicit_profile_availability_for_test<R>(
     let _restore = Restore(TEST_IMPLICIT_PROFILE_AVAILABILITY.replace(Some(available)));
     run()
 }
+
+#[cfg(any(unix, windows))]
+/// The ports of compiler caches that a coding worker may not connect to: the
+/// default one, and the one that is set in the environment.
+pub(super) fn sccache_server_ports(configured: Option<&str>) -> Vec<u16> {
+    let mut ports = vec![4226];
+    if let Some(port) = configured.and_then(|value| value.parse::<u16>().ok()) {
+        if port != 0 && port != 4226 {
+            ports.push(port);
+        }
+    }
+    ports
+}

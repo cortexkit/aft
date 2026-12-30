@@ -191,6 +191,26 @@ fn handle_with_preflight(
         params.pty,
         has_secrets,
     );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let has_program_door = !req.worker_session()
+        && params.escape_sandbox.is_none()
+        && !params
+            .permissions_granted
+            .iter()
+            .any(|grant| grant.starts_with("esc_"))
+        && crate::local_secret::program_door::EligibleDoor::for_scoped_call(
+            crate::sandbox_spawn::effective_sandbox_mode(
+                ctx,
+                &crate::sandbox_spawn::current_authenticated_principal(),
+            ),
+            remote_requested,
+            params.pty,
+            has_secrets,
+        )
+        .is_some()
+        && crate::local_secret::sudo_approval::verify_binary(req.session()).is_ok();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let has_program_door = false;
     if crate::local_secret::setting::enabled(&ctx.config()) {
         use crate::local_secret::sudo_shape::RouteContext;
         #[cfg(unix)]
@@ -200,6 +220,7 @@ fn handle_with_preflight(
             RouteContext {
                 feature_on: true,
                 has_sudo_fields: params.sudo.is_some(),
+                has_program_door,
                 runon: remote_requested,
                 legacy_remote: false,
                 pty: params.pty,
@@ -378,6 +399,8 @@ fn handle_with_preflight(
             tier: configured.tier,
         });
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::local_secret::program_door::note_environment(&request_env, &applied_env);
     if local_secret_call.eligible().is_some() {
         // Mask the daemon's upstream socket until exec-time injection replaces
         // it with the listener created for this call.

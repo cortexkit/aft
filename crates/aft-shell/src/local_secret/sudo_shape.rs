@@ -28,6 +28,7 @@ pub enum SudoRoute {
 pub struct RouteContext {
     pub feature_on: bool,
     pub has_sudo_fields: bool,
+    pub has_program_door: bool,
     pub runon: bool,
     pub legacy_remote: bool,
     pub pty: bool,
@@ -61,7 +62,8 @@ pub fn route(command: &str, context: RouteContext) -> Result<SudoRoute, Refusal<
         None
     };
     if !context.has_sudo_fields {
-        if unavailable.is_none()
+        if !context.has_program_door
+            && unavailable.is_none()
             && context.unix
             && first_literal_word(command).as_deref() == Some("sudo")
         {
@@ -158,71 +160,89 @@ pub fn parse(command: &str) -> Result<SudoCommand, Refusal<'static>> {
         }
     }
 
+    if first == Some("sudo") {
+        return parse_words(&words[1..], reasons);
+    }
+    Err(Refusal::SudoShapeRefused {
+        reason: SudoShapeReason::first_applicable(reasons).unwrap_or(LongerCommand),
+    })
+}
+
+/// Apply the same sudo option and command policy after a shell has formed argv.
+#[cfg(unix)]
+pub(crate) fn parse_invocation(arguments: &[String]) -> Result<SudoCommand, Refusal<'static>> {
+    let words: Vec<_> = arguments.iter().cloned().map(Some).collect();
+    parse_words(&words, Vec::new())
+}
+
+fn parse_words(
+    words: &[Option<String>],
+    mut reasons: Vec<SudoShapeReason>,
+) -> Result<SudoCommand, Refusal<'static>> {
+    use SudoShapeReason::*;
     let mut account = "root".to_owned();
     let mut explicit_account = false;
-    let mut index = 1;
-    if first == Some("sudo") {
-        while let Some(Some(word)) = words.get(index) {
-            if word == "--" {
-                index += 1;
-                break;
-            }
-            if word == "-u" {
-                if explicit_account {
-                    reasons.push(UnsupportedOption);
-                }
-                explicit_account = true;
-                index += 1;
-                match words.get(index) {
-                    Some(Some(value)) if !value.is_empty() && !value.starts_with('-') => {
-                        if is_assignment(value) {
-                            reasons.push(EnvironmentArgument);
-                        }
-                        account = value.clone();
-                        index += 1;
-                    }
-                    Some(Some(value)) if value.is_empty() => {
-                        reasons.push(UnsupportedOption);
-                        index += 1;
-                    }
-                    _ => reasons.push(UnsupportedOption),
-                }
-                continue;
-            }
-            if word == "-E" || word == "--preserve-env" || word.starts_with("--preserve-env=") {
-                reasons.push(PreserveEnvironment);
-                index += 1;
-            } else if word.starts_with('-') {
-                reasons.push(UnsupportedOption);
-                index += 1;
-            } else if is_assignment(word) {
-                reasons.push(EnvironmentArgument);
-                index += 1;
-            } else {
-                break;
-            }
+    let mut index = 0;
+    while let Some(Some(word)) = words.get(index) {
+        if word == "--" {
+            index += 1;
+            break;
         }
-        // sudo still recognizes environment assignments after its option terminator.
-        while words
-            .get(index)
-            .and_then(Option::as_deref)
-            .is_some_and(is_assignment)
-        {
+        if word == "-u" {
+            if explicit_account {
+                reasons.push(UnsupportedOption);
+            }
+            explicit_account = true;
+            index += 1;
+            match words.get(index) {
+                Some(Some(value)) if !value.is_empty() && !value.starts_with('-') => {
+                    if is_assignment(value) {
+                        reasons.push(EnvironmentArgument);
+                    }
+                    account = value.clone();
+                    index += 1;
+                }
+                Some(Some(value)) if value.is_empty() => {
+                    reasons.push(UnsupportedOption);
+                    index += 1;
+                }
+                _ => reasons.push(UnsupportedOption),
+            }
+            continue;
+        }
+        if word == "-E" || word == "--preserve-env" || word.starts_with("--preserve-env=") {
+            reasons.push(PreserveEnvironment);
+            index += 1;
+        } else if word.starts_with('-') {
+            reasons.push(UnsupportedOption);
+            index += 1;
+        } else if is_assignment(word) {
             reasons.push(EnvironmentArgument);
             index += 1;
+        } else {
+            break;
         }
-        match words.get(index) {
-            None => reasons.push(NoCommand),
-            Some(Some(word)) if word.is_empty() => reasons.push(NoCommand),
-            Some(Some(word)) if is_wrapper(word) => reasons.push(TimeoutWatchOrScript),
-            Some(Some(word)) if forbidden_root(word) => reasons.push(LongerCommand),
-            _ => {}
-        }
+    }
+    // sudo still recognizes environment assignments after its option terminator.
+    while words
+        .get(index)
+        .and_then(Option::as_deref)
+        .is_some_and(is_assignment)
+    {
+        reasons.push(EnvironmentArgument);
+        index += 1;
+    }
+    match words.get(index) {
+        None => reasons.push(NoCommand),
+        Some(Some(word)) if word.is_empty() => reasons.push(NoCommand),
+        Some(Some(word)) if is_wrapper(word) => reasons.push(TimeoutWatchOrScript),
+        Some(Some(word)) if forbidden_root(word) => reasons.push(LongerCommand),
+        _ => {}
     }
     if let Some(reason) = SudoShapeReason::first_applicable(reasons) {
         return Err(Refusal::SudoShapeRefused { reason });
     }
-    let command_words: Vec<_> = words.into_iter().skip(index).flatten().collect();
+    let command_words: Vec<_> = words[index..].iter().flatten().cloned().collect();
     let mut argv = vec![SUDO_PATH.to_owned(), "-S".to_owned(), "-k".to_owned()];
     if explicit_account {
         argv.extend(["-u".to_owned(), account.clone()]);
@@ -408,6 +428,75 @@ fn names_sudo(source: &str, tree: Option<&Tree>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn sudo_shape_checks_already_expanded_argv_and_preserves_every_operand() {
+        let parse = |args: &[&str]| {
+            parse_invocation(
+                &args
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let approved = parse(&["-u", "operator", "/bin/echo", "a | b\n", "$literal"]).unwrap();
+        assert_eq!(
+            approved.argv,
+            [
+                SUDO_PATH,
+                "-S",
+                "-k",
+                "-u",
+                "operator",
+                "--",
+                "/bin/echo",
+                "a | b\n",
+                "$literal"
+            ]
+        );
+        for args in [
+            vec!["-E", "true"],
+            vec!["-u", "-n", "true"],
+            vec!["--", "A=B", "true"],
+            vec!["/bin/sh", "-c", "true"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn sudo_shape_only_skips_legacy_missing_fields_when_the_door_exists() {
+        let context = RouteContext {
+            has_program_door: true,
+            has_sudo_fields: false,
+            ..eligible()
+        };
+        assert_eq!(
+            route("sudo /bin/echo hello", context),
+            Ok(SudoRoute::Unchanged)
+        );
+        assert!(matches!(
+            route(
+                "sudo /bin/echo hello",
+                RouteContext {
+                    has_program_door: false,
+                    ..context
+                }
+            ),
+            Err(Refusal::SudoFieldsMissing)
+        ));
+        assert!(matches!(
+            route(
+                "sudo -E /bin/echo hello",
+                RouteContext {
+                    has_sudo_fields: true,
+                    ..context
+                }
+            ),
+            Err(Refusal::SudoShapeRefused { .. })
+        ));
+    }
     use SudoShapeReason::*;
 
     fn assert_refused(commands: &[&str], reason: SudoShapeReason, reason_text: &str) {
@@ -715,6 +804,7 @@ mod tests {
 
     fn eligible() -> RouteContext {
         RouteContext {
+            has_program_door: false,
             feature_on: true,
             has_sudo_fields: true,
             runon: false,

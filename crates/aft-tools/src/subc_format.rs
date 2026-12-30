@@ -399,6 +399,8 @@ pub(crate) fn format_response_unbounded(
             );
             for key in [
                 "folder_wait_note",
+                "program_door_wait_note",
+                "program_door_result_note",
                 "timeout_cleanup_warning",
                 "timeout_extension",
             ] {

@@ -17,6 +17,7 @@ import {
   deliverMigrationNoticeOnce,
   dropProjectFiltersOverride,
   dropSandboxEscapeOverride,
+  dropSandboxProgramsOverrides,
   hasMalformedCacheDirChoice,
   hasPendingWindowsUserConfigMove,
   IDLE_CHECKOUT_HOURS_MAX,
@@ -24,6 +25,7 @@ import {
   isBlockedBashEnvKey,
   isCacheDirChoice,
   isProjectBlockedBashEnvKey,
+  isSandboxPrograms,
   keepValidSettings,
   legacyConfigNoticeMessage,
   legacyProjectConfigLocationNotice,
@@ -50,8 +52,10 @@ import {
   resolveIndexes,
   resolveLegacyAftConfigSources,
   resolveProjectConfigReadPath,
+  resolveSandboxPrograms,
   SANDBOX_ESCAPE_VALUES,
   SANDBOX_MODES,
+  type SandboxPrograms,
   semanticCostNotice,
   sortedUnique,
   stripHarnessSpecificConfigKeys,
@@ -475,6 +479,10 @@ const ShellConfigSchema = z.object({ env_provider: ShellEnvProviderSchema.option
 
 const SandboxConfigSchema = z.object({
   escape: z.enum(SANDBOX_ESCAPE_VALUES).optional(),
+  programs: z
+    .custom<SandboxPrograms>(isSandboxPrograms)
+    .transform(resolveSandboxPrograms)
+    .optional(),
   /** Project overrides may only harden a role's user-selected profile. */
   profile: z
     .object({
@@ -1440,6 +1448,7 @@ function loadConfigFromPath(configPath: string, tier: "user" | "project"): AftCo
     }
   }
   warnIgnoredNestedHarnesses(cleanConfig, configPath);
+  dropSandboxProgramsOverrides(cleanConfig, tier);
   const result = AftConfigSchema.safeParse(cleanConfig);
   const normalized = normalizeConfigForActiveHarness(cleanConfig);
   const invalidNull = nullSettingPath(normalized);

@@ -72,10 +72,11 @@ impl BgTaskRegistry {
         plan: &SpawnPlan,
         env: &HashMap<String, String>,
         powershell: bool,
+        door: Option<&crate::bash_background::closed_login::DoorHints>,
     ) {
         let git_cards = self.inner.local_secret_scrubbing.load(Ordering::Acquire);
         crate::bash_background::closed_login::note_launch(
-            metadata, plan, env, git_cards, powershell,
+            metadata, plan, env, git_cards, powershell, door,
         );
     }
 

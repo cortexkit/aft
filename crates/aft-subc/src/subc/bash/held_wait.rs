@@ -8,8 +8,37 @@ use tokio::sync::futures::Notified;
 #[path = "held_wait_tests.rs"]
 mod wake_tests;
 
-/// The changes that announce themselves to a held call: a task of its registry
-/// finished, a message asked the call to let go, or the daemon began to drain.
+pub(super) fn finish_bash_poll_done(
+    response: Response,
+    ctx: &AppContext,
+    session_id: &str,
+    format_context: &crate::subc_format::FormatContext,
+    text_tx: &mut Option<oneshot::Sender<String>>,
+    control_tx: &mut Option<oneshot::Sender<BashPollControl>>,
+    allow_bg_completions: bool,
+    control: BashPollControl,
+) -> Response {
+    let terminal = matches!(control, BashPollControl::Done);
+    let result = finalized_bash_result(
+        response,
+        ctx,
+        session_id,
+        format_context,
+        terminal && allow_bg_completions,
+        None,
+    );
+    let ToolCallResult { text, response } = result;
+    if let Some(tx) = text_tx.take() {
+        let _ = tx.send(text);
+    }
+    if let Some(tx) = control_tx.take() {
+        let _ = tx.send(control);
+    }
+    response
+}
+
+/// A task or its card changed, a message asked the call to let go, or the
+/// daemon began to drain.
 ///
 /// They count from the creation of this value. Create it before looking at the
 /// task, and a change during the look ends the next wait at once.
@@ -77,6 +106,7 @@ pub(super) struct DeferredWaitObservation {
     pub(super) detach_pending: bool,
     pub(super) remote_handback_due: bool,
     pub(super) runs_on_build_server: bool,
+    pub(super) door_opened_at: Option<Instant>,
 }
 
 /// Reads a deferred bash wait's task state on the blocking pool.
@@ -114,6 +144,7 @@ pub(super) async fn observe_deferred_bash_wait(
             detach_pending,
             remote_handback_due,
             runs_on_build_server: registry.runs_on_build_server(&task_id, &session_id),
+            door_opened_at: registry.program_door_wait(&task_id, &session_id).map(|wait| wait.opened_at),
         }
     })
     .await
@@ -124,6 +155,7 @@ pub(super) async fn observe_deferred_bash_wait(
         detach_pending: false,
         remote_handback_due: false,
         runs_on_build_server: false,
+        door_opened_at: None,
     })
 }
 

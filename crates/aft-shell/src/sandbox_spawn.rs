@@ -110,12 +110,12 @@ use checkout_controls::checkout_control_denies;
 
 pub use checkout_controls::remote_control_denies;
 #[cfg(any(unix, windows))]
-mod credential_floor;
+pub(crate) mod credential_floor;
 #[cfg(unix)]
 use aft_db::login_files::operator_ssh_agent;
 #[cfg(all(test, unix))]
 use aft_db::login_files::{credential_floor_paths, relaxed_credential_paths};
-#[cfg(any(unix, windows))]
+#[cfg(windows)]
 use credential_floor::add_credential_floor;
 #[cfg(target_os = "linux")]
 use credential_floor::add_credential_floor_with_account_home;
@@ -363,7 +363,10 @@ pub enum SandboxTaskKind {
 #[cfg(unix)]
 struct PreparedTaskInner {
     secret_runtime: Mutex<Option<crate::bash_background::secrets::SharedRuntime>>,
+    #[cfg(target_os = "linux")]
+    program_door_channel: Mutex<Option<std::os::fd::OwnedFd>>,
     provider_preflight: Mutex<Option<Arc<crate::shell_env_provider::PreflightLayout>>>,
+    program_floor: Option<crate::bash_background::closed_login::ProgramFloor>,
     paths: crate::bash_background::persistence::TaskPaths,
     dirs: crate::bash_background::persistence::TaskDirs,
     digest: blake3::Hash,
@@ -407,12 +410,6 @@ impl PartialEq for PreparedTask {
 impl Eq for PreparedTask {}
 
 #[cfg(unix)]
-pub(crate) struct PayloadInvocation {
-    pub(crate) wrapper_text: OsString,
-    pub(crate) command_text: OsString,
-}
-
-#[cfg(unix)]
 impl PreparedTask {
     pub(crate) fn take_provider_preflight(
         &self,
@@ -447,15 +444,6 @@ impl PreparedTask {
     pub(crate) fn payload_read_grants(&self) -> Vec<PathBuf> {
         control_payload_read_grants(&self.0.paths.io_dir)
             .expect("prepared task paths already passed strict validation")
-    }
-
-    pub(crate) fn invocation(&self) -> Result<PayloadInvocation, String> {
-        let wrapper = std::str::from_utf8(&self.0.wrapper_bytes)
-            .map_err(|error| format!("verified wrapper payload is not UTF-8: {error}"))?;
-        Ok(PayloadInvocation {
-            wrapper_text: OsString::from(wrapper),
-            command_text: OsString::from(self.command_text()?),
-        })
     }
 }
 
@@ -1054,8 +1042,11 @@ fn verify_payload(
         .map_err(|error| format!("failed to rewind environment payload: {error}"))?;
     Ok(PreparedTask(
         Arc::new(PreparedTaskInner {
+            #[cfg(target_os = "linux")]
+            program_door_channel: Mutex::new(None),
             secret_runtime: Mutex::new(None),
             provider_preflight: Mutex::new(None),
+            program_floor: None,
             paths: task.paths,
             dirs: task.dirs,
             digest,
@@ -1548,9 +1539,12 @@ fn build_native_profile(
                 linux_mount_policy::permissive(&mut profile, ctx, &home, &project_roots)?;
             }
             enter_profile_step(ProfileStep::Credentials);
-            add_credential_floor(&mut profile, &env_home, &project_roots)?;
-            #[cfg(target_os = "macos")]
-            deny_macos_operator_ssh_agent(&mut profile);
+            credential_floor::add_local_credential_floor(
+                &mut profile,
+                &env_home,
+                &project_roots,
+                ctx.storage_dir(),
+            )?;
             enter_profile_step(ProfileStep::Canonicalize);
             let profile = profile
                 .canonicalize_for_launch()
@@ -1759,10 +1753,14 @@ fn build_native_profile(
             )?;
         }
         enter_profile_step(ProfileStep::Credentials);
-        add_credential_floor(&mut profile, &env_home, &project_roots)?;
+        credential_floor::add_local_credential_floor(
+            &mut profile,
+            &env_home,
+            &project_roots,
+            ctx.storage_dir(),
+        )?;
         #[cfg(target_os = "macos")]
         {
-            deny_macos_operator_ssh_agent(&mut profile);
             // Seatbelt can deny writes to configured read-deny paths inside
             // a writable subtree. Landlock cannot subtract paths that way.
             let denies = configured_shell_read_denies(ctx, &env_home)?;
@@ -1888,13 +1886,6 @@ fn verify_worker_gh_fence(profile: &SandboxProfile) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn deny_macos_operator_ssh_agent(profile: &mut SandboxProfile) {
-    // Take only the daemon's inherited socket, not sockets set up for a call.
-    // Add it before the final canonicalization, which retains both spellings.
-    profile.socket_deny.extend(operator_ssh_agent());
 }
 
 /// Mark only authenticated, sandboxed workers for credential-service isolation.
@@ -2112,19 +2103,6 @@ fn relaxed_compile_environment_key(key: &str) -> bool {
             | "CARGO_BUILD_RUSTC_WRAPPER"
     )
 }
-
-#[cfg(any(unix, windows))]
-fn sccache_server_ports(configured: Option<&str>) -> Vec<u16> {
-    let mut ports = vec![4226];
-    if let Some(port) = configured.and_then(|value| value.parse::<u16>().ok()) {
-        if port != 0 && port != 4226 {
-            ports.push(port);
-        }
-    }
-    ports
-}
-
-/// What a jailed worker's shell may write outside its worktree.
 
 #[cfg(unix)]
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -4727,7 +4705,7 @@ fn observation_key(project_root: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn native_launcher_path(ctx: &dyn SandboxHost) -> std::io::Result<PathBuf> {
+pub(crate) fn native_launcher_path(ctx: &dyn SandboxHost) -> std::io::Result<PathBuf> {
     #[cfg(any(test, feature = "test-hooks", feature = "test-support"))]
     if let Some(launchers) = TEST_LAUNCHERS.get() {
         if let Some(root) = ctx.config().project_root.as_deref() {
@@ -8562,6 +8540,7 @@ mod read_allow_tests {
         let profile = SandboxProfile {
             secret_proxy: false,
             local_secret: None,
+            program_door: None,
             linux_mounts: None,
             v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
@@ -9215,6 +9194,7 @@ mod worker_gh_fence_tests {
         SandboxProfile {
             secret_proxy: false,
             local_secret: None,
+            program_door: None,
             linux_mounts: None,
             v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,

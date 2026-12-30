@@ -92,13 +92,13 @@ pub struct Row {
     pub holder: GrantHolder,
 }
 
-fn wire_path(path: &Path) -> rusqlite::Result<&str> {
+pub(super) fn wire_path(path: &Path) -> rusqlite::Result<&str> {
     path.to_str()
         .filter(|text| path.is_absolute() && text.len() <= 1024 && !text.contains('\0'))
         .ok_or(rusqlite::Error::InvalidQuery)
 }
 
-fn encode_paths(paths: &[PathBuf]) -> rusqlite::Result<String> {
+pub(super) fn encode_paths(paths: &[PathBuf]) -> rusqlite::Result<String> {
     if paths.len() > 32 {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -151,7 +151,10 @@ pub fn insert(conn: &Connection, grant: &NewGrant<'_>) -> rusqlite::Result<Strin
     })
 }
 
-fn decode_paths(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<PathBuf>> {
+pub(super) fn decode_paths(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Vec<PathBuf>> {
     serde_json::from_str(&row.get::<_, String>(index)?).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(
             index,
@@ -265,17 +268,14 @@ pub fn rows_cover(
     }
     let mut remaining: HashSet<&Path> = programs.iter().map(PathBuf::as_path).collect();
     for row in rows {
-        if !project.permits(&row.project_root, row.project_id.as_deref()) {
-            continue;
-        }
-        let source_root = project.worktree_of();
-        let registered_root = project.names_root(&row.project_root);
-        if row.project_root == session_root
-            || (source_root.is_none() && registered_root)
-            || (row.worktrees.iter().any(|tree| tree == session_root)
-                && (project.id().is_none() || (registered_root && source_root.is_some()))
-                && is_registered_worktree_of(source_root.unwrap_or(&row.project_root)))
-        {
+        if project_covers(
+            &row.project_root,
+            row.project_id.as_deref(),
+            &row.worktrees,
+            session_root,
+            project,
+            &mut is_registered_worktree_of,
+        ) {
             for program in &row.programs {
                 remaining.remove(program.as_path());
             }
@@ -287,8 +287,28 @@ pub fn rows_cover(
     false
 }
 
-/// Every project folder this database records: saved program grants (root
-/// and worktrees), session launch parameters, macOS permission cards, and
+pub(super) fn project_covers(
+    grant_root: &Path,
+    grant_project_id: Option<&str>,
+    worktrees: &[PathBuf],
+    session_root: &Path,
+    project: &ProjectLookup,
+    is_registered_worktree_of: impl FnOnce(&Path) -> bool,
+) -> bool {
+    if !project.permits(grant_root, grant_project_id) {
+        return false;
+    }
+    let source_root = project.worktree_of();
+    let registered_root = project.names_root(grant_root);
+    grant_root == session_root
+        || (source_root.is_none() && registered_root)
+        || (worktrees.iter().any(|tree| tree == session_root)
+            && (project.id().is_none() || (registered_root && source_root.is_some()))
+            && is_registered_worktree_of(source_root.unwrap_or(grant_root)))
+}
+
+/// Every project folder this database records: saved program and door grants
+/// (root and worktrees), session launch parameters, macOS permission cards, and
 /// standing roots. Another project's sandboxed agents can write there, so a
 /// program or PATH folder under one of them cannot be trusted for any
 /// project. Tables an older schema lacks contribute nothing.
@@ -298,6 +318,7 @@ pub fn known_project_roots(conn: &Connection) -> rusqlite::Result<Vec<PathBuf>> 
         roots.push(row.project_root);
         roots.extend(row.worktrees);
     }
+    super::door_grants::append_project_roots(conn, &mut roots)?;
     for (table, query) in [
         (
             "access_launch_params",

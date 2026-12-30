@@ -86,8 +86,8 @@ pub struct CardFields {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandNote {
-    text: String,
-    words: cortexkit_causes::Text,
+    pub text: String,
+    pub words: cortexkit_causes::Text,
 }
 
 fn present_command_note<'de, D: serde::Deserializer<'de>>(
@@ -120,11 +120,22 @@ pub struct CardRequest {
 
 impl CardFields {
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_for(false)
+    }
+
+    pub(in crate::subc) fn validate_for(&self, door: bool) -> Result<(), &'static str> {
         if self.call_key.trim().is_empty() {
             return Err("call_key must be nonblank");
         }
-        aft_engine::sandbox_spawn::sandbox_escape::validate_fields(&self.command, &self.reason)
-            .map_or(Ok(()), |refusal| Err(refusal.message))?;
+        use aft_engine::sandbox_spawn::sandbox_escape::{validate_door_fields, validate_fields};
+        let invalid = if door {
+            validate_door_fields(&self.command, &self.reason)
+        } else {
+            validate_fields(&self.command, &self.reason)
+        };
+        if let Some(refusal) = invalid {
+            return Err(refusal.message);
+        }
         // The folder and the shell are in the spelling Approvals accepts, not
         // merely in one that this system would open.
         let agreed = |path: &str| consent_path_text(Path::new(path)).as_deref() == Some(path);
@@ -162,9 +173,14 @@ impl CardFields {
             }
             if note.text.trim().is_empty()
                 || note.text.chars().count() > 500
+                || note.text.chars().any(|ch| {
+                    ch.is_control()
+                        || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}')
+                        || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
                 || note.words.check().is_err()
             {
-                return Err("command_note must carry a short sentence and valid words");
+                return Err("command_note must carry one short readable line and valid words");
             }
         }
         Ok(())
@@ -967,7 +983,7 @@ pub(in crate::subc) async fn resume_live_escape(call: &HeldCall) -> Option<(Resp
     ))
 }
 
-fn answered_by_person(metadata: &serde_json::Map<String, Value>) -> bool {
+pub(in crate::subc) fn answered_by_person(metadata: &serde_json::Map<String, Value>) -> bool {
     match metadata.get("answered_by") {
         Some(answerer) => answerer.as_str() == Some("user"),
         // Ordinary cards can omit `answered_by`. For a local Desktop approval,

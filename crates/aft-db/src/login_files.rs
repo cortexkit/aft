@@ -18,10 +18,14 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 mod places;
+mod program_places;
 mod programs;
 mod vault;
 
 pub use places::CredentialPlaces;
+#[cfg(unix)]
+pub use program_places::program_service_groups;
+pub use program_places::{program_login_paths, program_login_place_paths};
 pub use programs::LoginProgram;
 
 use crate::policy_path::{contains_resolved, PolicyPaths};
@@ -194,10 +198,15 @@ pub struct LoginFloor {
 }
 
 impl LoginFloor {
-    /// Read the list for `home`, the account's own home and the credential
-    /// settings in AFT's environment. `roots` are the folders that relative
-    /// settings start from.
-    pub fn load(home: &Path, roots: &[PathBuf], resolved: &mut PolicyPaths) -> Self {
+    /// Read the list for `home`, the account's own home and the operator's
+    /// environment settings. `roots` are the folders that relative settings
+    /// start from.
+    pub fn load(
+        home: &Path,
+        roots: &[PathBuf],
+        resolved: &mut PolicyPaths,
+        user_env: &std::collections::BTreeMap<String, String>,
+    ) -> Self {
         #[cfg(any(unix, windows))]
         let account = crate::production_storage::account_home().ok();
         #[cfg(not(any(unix, windows)))]
@@ -206,9 +215,26 @@ impl LoginFloor {
         let agent = operator_ssh_agent();
         #[cfg(not(unix))]
         let agent = None;
-        Self::with_environment(home, account.as_deref(), roots, agent, resolved, |key| {
-            std::env::var_os(key)
-        })
+        let mut floor =
+            Self::with_environment(home, account.as_deref(), roots, agent, resolved, |key| {
+                std::env::var_os(key)
+            });
+        let user_home = user_env
+            .get("HOME")
+            .map(Path::new)
+            .filter(|path| path.is_absolute());
+        let homes = [Some(home), account.as_deref(), user_home]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        for path in program_login_paths(&homes, roots, |key| user_env.get(key).map(OsString::from))
+        {
+            floor.paths.push(resolved.resolve(&path));
+            floor.paths.extend(resolved.entry(&path));
+        }
+        floor.paths.sort_unstable();
+        floor.paths.dedup();
+        floor
     }
 
     fn with_environment(
@@ -222,11 +248,16 @@ impl LoginFloor {
         let mut logins = BTreeSet::new();
         let mut vaults = BTreeSet::new();
         let mut cargo_homes = BTreeSet::new();
-        for home in [Some(home), account].into_iter().flatten() {
+        let homes = [Some(home), account]
+            .into_iter()
+            .flatten()
+            .collect::<BTreeSet<_>>();
+        for home in homes {
             if !home.is_absolute() {
                 continue;
             }
             logins.extend(home_logins(home, &getenv));
+            logins.extend(program_login_paths(&[home], roots, &getenv));
             vaults.extend(vault::locations(home, &getenv));
             // `resolved` below resolves the links, and falls back to the
             // written path where the sandbox would refuse to start.

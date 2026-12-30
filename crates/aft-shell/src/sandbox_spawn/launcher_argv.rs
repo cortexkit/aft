@@ -41,17 +41,23 @@ pub(super) fn launcher_argv(
     prepared: Option<&PreparedTask>,
 ) -> Result<(OsString, Vec<OsString>, Option<LaunchReport>), String> {
     let wire_mode = prepared.map_or(LauncherWireMode::Current, |task| task.1);
-    // Only a launch with marker descriptors also inherits the channel to the call's
-    // SSH agent. A terminal gets neither, so its profile must not name one.
+    // Only a launch with marker descriptors also inherits the announcement
+    // channel. A terminal gets neither, so its profile must not name one.
     let with_channel = marker_fds
-        .and_then(|_| prepared?.agent_channel(profile))
+        .and_then(|_| prepared?.helper_channel(profile))
         .map(|_| {
             let mut profile = profile.clone();
-            if let Some(local) = &mut profile.local_secret {
+            if let Some(door) = &mut profile.program_door {
+                door.announced_channel = Some(super::CHILD_CHANNEL_FD);
+            } else if let Some(local) = &mut profile.local_secret {
                 local.agent_channel = Some(super::CHILD_CHANNEL_FD);
             }
             profile
         });
+    #[cfg(target_os = "linux")]
+    if profile.program_door.is_some() && with_channel.is_none() {
+        return Err(super::sandbox_escape::UNAVAILABLE.to_owned());
+    }
     let profile_json = wire_mode.profile_json(with_channel.as_ref().unwrap_or(profile))?;
     // The profile's temporary folder belongs to this task alone.
     let report = (wire_mode == LauncherWireMode::Current)

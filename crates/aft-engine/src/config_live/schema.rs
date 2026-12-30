@@ -89,7 +89,14 @@ pub fn settings_declaration() -> Value {
         idle.insert("type".into(), json!("integer"));
     }
     annotate_cache_dir(&mut schema["properties"]["storage"]["properties"]["cache_dir"]);
-    // AFT reports invalid names individually, so the daemon passes the map through intact.
+    // Settings can show one rule per map. The editor's rules for the number of
+    // programs and for sudo are checked in AFT's review of a change instead.
+    let programs = schema["properties"]["sandbox"]["properties"]["programs"]
+        .as_object_mut()
+        .expect("program rules");
+    programs.remove("propertyNames");
+    programs.remove("patternProperties");
+    programs.remove("maxProperties");
     schema["properties"]["dev"] = json!({
         "type": "object",
         "description": "Development settings for AFT benchmarks.",
@@ -383,10 +390,16 @@ fn declare(
     if structural {
         node.insert("unevaluatedProperties".into(), json!(false));
         let additional = node.remove("additionalProperties");
+        // One pattern holds the whole rule for names, because Settings offers a row
+        // only for a map with a single pattern and checks a new name against it.
+        let key = match path {
+            "sandbox.programs" => crate::config_resolve::SANDBOX_PROGRAM_NAME,
+            _ => MAP_KEY,
+        };
         // The resolver only warns about unknown index entry fields when it
         // reads a file directly. Subconscious accepts only path and indexes.
         if let Some(values) = additional.filter(|v| v.is_object() && path != "index.roots.*") {
-            node.insert("patternProperties".into(), json!({MAP_KEY: values}));
+            node.insert("patternProperties".into(), json!({key: values}));
         }
     } else {
         node.entry("description").or_insert(json!(description));
@@ -419,13 +432,13 @@ fn declare(
         } else {
             (format!("{path}.*"), harness)
         };
-        declare(
-            &mut patterns[MAP_KEY],
-            &child_path,
-            None,
-            &description,
-            is_harness,
-        );
+        for child in patterns.values_mut() {
+            declare(child, &child_path, None, &description, is_harness);
+        }
+    }
+    // The branches of a string only name its values; they aren't settings.
+    if node.get("type") == Some(&json!("string")) {
+        return;
     }
     if let Some(branches) = node.get_mut("oneOf").and_then(Value::as_array_mut) {
         for branch in branches {

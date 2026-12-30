@@ -715,6 +715,11 @@
       "about": "The Fonso says the command can be undone."
     },
     {
+      "code": "only_this_program_runs_outside",
+      "as": "sentence",
+      "about": "First line of the note under the command on a sandbox escape card for one program."
+    },
+    {
       "code": "permission_bash",
       "as": "sentence",
       "about": "Reason for permission to run a shell command."
@@ -891,9 +896,95 @@
       "about": "Reason for permission to read and change a folder tree."
     },
     {
+      "code": "program_door_can_change_whole_login",
+      "as": "sentence",
+      "about": "Warning in the note under the command on a sandbox escape card for a program with all of the person's login privileges.",
+      "values": [
+        {
+          "name": "program",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "program_door_can_open_any_folder",
+      "as": "sentence",
+      "about": "Warning in the note under the command on a sandbox escape card for a program that can open any folder.",
+      "values": [
+        {
+          "name": "program",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "program_door_pin_changed",
+      "as": "sentence",
+      "about": "Last line of the note on a sandbox escape card when a previously allowed program has changed.",
+      "values": [
+        {
+          "name": "program",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "program_door_runs_project_code",
+      "as": "sentence",
+      "about": "Warning in the note under the command on a sandbox escape card for a program that can run project code.",
+      "values": [
+        {
+          "name": "program",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "program_door_runs_project_files",
+      "as": "sentence",
+      "about": "Warning in the note under the command on a sandbox escape card for a program that can run project code, when the card does not offer to allow it always.",
+      "values": [
+        {
+          "name": "program",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "sandbox_escape_agent_writable",
       "as": "sentence",
       "about": "Note below an outside-the-sandbox command when a Fonso could change a program it might start."
+    },
+    {
+      "code": "sudo_consent_dont_run",
+      "as": "label",
+      "about": "Choice not to run an administrator command."
+    },
+    {
+      "code": "sudo_consent_fingerprint",
+      "as": "sentence",
+      "about": "Warning about administrator access and the Mac's authentication window."
+    },
+    {
+      "code": "sudo_consent_full_access",
+      "as": "sentence",
+      "about": "Warning about the access given to an administrator command."
+    },
+    {
+      "code": "sudo_consent_run_once",
+      "as": "label",
+      "about": "Choice to run one administrator command."
+    },
+    {
+      "code": "sudo_consent_title",
+      "as": "title",
+      "about": "Title asking to run one command as administrator on a computer.",
+      "values": [
+        {
+          "name": "computer",
+          "type": "name"
+        }
+      ]
     }
   ]
 }

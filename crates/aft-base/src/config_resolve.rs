@@ -16,8 +16,8 @@ use crate::config::{
     expand_index_root_path, normalize_git_co_author, ApiKeyReference, BackupConfig, Config,
     GhShimConfig, GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig,
     IndexesConfig, InspectCategories, InspectConfig, OutsideProject, ProjectFilters,
-    RemoteExecConfig, RerankBackendKind, RerankConfig, SandboxConfig, SearchConfig,
-    SemanticBackend, SemanticBackendConfig, UserServerDef, VaultApiKey,
+    RemoteExecConfig, RerankBackendKind, RerankConfig, SandboxConfig, SandboxProgramPolicy,
+    SearchConfig, SemanticBackend, SemanticBackendConfig, UserServerDef, VaultApiKey,
     DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS, DEFAULT_IDLE_ROOT_TTL_MINUTES,
     DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES,
     MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS,
@@ -31,9 +31,11 @@ use crate::jsonc::strip_jsonc;
 mod local_history;
 mod parsed;
 mod provider_env;
+mod sandbox_programs;
 pub mod schema;
 pub use local_history::{read_local_history_switch, LocalHistorySwitch, SwitchValue};
 pub(crate) use parsed::ParsedConfigDocument;
+pub use sandbox_programs::{privileged_program_inside, SANDBOX_PROGRAM_NAME};
 
 const FOREGROUND_WAIT_WINDOW_DEFAULT_MS: u64 = 15_000;
 const FOREGROUND_WAIT_WINDOW_MIN_MS: u64 = 5_000;
@@ -1040,6 +1042,12 @@ pub struct RawSandbox {
         description = "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`."
     )]
     pub escape: Option<crate::config::SandboxEscape>,
+    #[serde(deserialize_with = "sandbox_programs::deserialize")]
+    #[schemars(
+        schema_with = "sandbox_programs::schema",
+        description = "These programs use your logins or work outside the sandbox. When a Fonso's command starts one, you're asked. Add your own programs, or let one run inside the sandbox without a question."
+    )]
+    pub programs: Option<BTreeMap<String, SandboxProgramPolicy>>,
     #[schemars(
         description = "Who first sees a worker's request to run one command outside its sandbox. \"Ask the worker's Fonso\" sends it to the Fonso that started the worker when that Fonso's sandbox is looser than the worker's. The Fonso can run the command itself, decline, or pass the request to you, but it can never approve it. Otherwise the request comes to you. A project can choose \"Ask you\" but not \"Ask the worker's Fonso\"."
     )]
@@ -1388,6 +1396,16 @@ fn resolve_parsed_config<'a>(
                     .get_or_insert_with(RawSandbox::default)
                     .escape = Some(escape);
             }
+            if let Some(programs) = raw
+                .sandbox
+                .as_mut()
+                .and_then(|sandbox| sandbox.programs.take())
+            {
+                merged
+                    .sandbox
+                    .get_or_insert_with(RawSandbox::default)
+                    .programs = Some(programs);
+            }
             if let Some(close) = raw.sandbox.as_ref().and_then(|s| s.close_cortexkit_data) {
                 merged
                     .sandbox
@@ -1726,6 +1744,7 @@ fn parse_tier_document(
         .translated
         .clone()
         .ok_or_else(|| vec!["invalid_config_document".to_string()])?;
+    sandbox_programs::drop_overrides(&mut map, tier, dropped);
     // Machine limits cannot be selected by repositories or harness blocks.
     // Drop even malformed values before validating neighbouring security keys.
     if tier.tier != "user" && map.remove("memory").is_some() {
@@ -2835,6 +2854,7 @@ fn merge_project_sandbox(
         || sandbox.read_deny.is_some()
         || sandbox.close_cortexkit_data.is_some()
         || sandbox.escape.is_some()
+        || sandbox.programs.is_some()
         || sandbox.worker_escape_route.is_some())
     .then_some(sandbox)
 }
@@ -4309,6 +4329,7 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
         read_deny: raw.read_deny.clone().unwrap_or_default(),
         close_cortexkit_data: raw.close_cortexkit_data.unwrap_or_default(),
         escape: raw.escape.unwrap_or_default(),
+        programs: raw.programs.clone().unwrap_or_default(),
         worker_escape_route: raw.worker_escape_route.unwrap_or_default(),
     }
 }
@@ -7941,6 +7962,73 @@ mod tests {
         );
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(result.config.sandbox.escape, SandboxEscape::Allow);
+    }
+
+    #[test]
+    fn sandbox_programs_ignores_overrides_before_validating_tiers() {
+        let result = resolve_config_for_harness(
+            &[
+                tier(
+                    "user",
+                    r#"{"sandbox":{"programs":{"docker":"inside"}},"harnesses":{"opencode":{"sandbox":{"programs":{"docker":"ask"}}}}}"#,
+                ),
+                tier(
+                    "project",
+                    r#"{"sandbox":{"programs":{"illegal/name":"unknown"},"profile":{"worker":"strict"}},"harnesses":{"opencode":{"sandbox":{"programs":null}}}}"#,
+                ),
+            ],
+            Some(&Harness::Opencode),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.config.sandbox.programs,
+            BTreeMap::from([("docker".into(), SandboxProgramPolicy::Inside)])
+        );
+        assert_eq!(
+            result.config.sandbox.profile.worker,
+            crate::config::SandboxMode::Strict
+        );
+        assert_eq!(
+            result
+                .dropped
+                .iter()
+                .filter(|drop| drop.key == "sandbox.programs")
+                .count(),
+            3,
+        );
+    }
+
+    #[test]
+    fn sandbox_programs_validates_names_values_and_count() {
+        use serde_json::json;
+
+        let resolve = |programs| {
+            resolve_config(&[tier(
+                "user",
+                &json!({"sandbox": {"programs": programs}}).to_string(),
+            )])
+        };
+        let at_limit = (0..200)
+            .map(|i| (format!("prog-{i:057}.+"), json!("ask")))
+            .collect::<Map<_, _>>();
+        let result = resolve(Value::Object(at_limit.clone()));
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.config.sandbox.programs.len(), 200);
+
+        let mut too_many = at_limit;
+        too_many.insert("extra".into(), json!("ask"));
+        for invalid in [
+            Value::Object(too_many),
+            json!({("a".repeat(65)): "inside"}),
+            json!({"": "ask"}),
+            json!({"bin/custom": "ask"}),
+            json!({"tool\n": "ask"}),
+            json!({"café": "ask"}),
+            json!({"docker": "allow"}),
+            json!(["docker"]),
+        ] {
+            assert_eq!(resolve(invalid).errors, ["invalid_security_config:sandbox"]);
+        }
     }
 
     #[test]

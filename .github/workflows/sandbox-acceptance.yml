@@ -30,8 +30,7 @@ jobs:
       - name: Install the sandbox probe tools
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y -o Acquire::Retries=5 bubblewrap openssh-client openssh-server python3
+          bash scripts/apt-install.sh bubblewrap openssh-client openssh-server python3
           test -x /usr/bin/python3
       - name: Probe bubblewrap on the stock hosted image
         id: stock-bwrap
@@ -119,6 +118,26 @@ jobs:
             cargo test -p aft-subc --lib -- known_servers_tests --include-ignored --test-threads=1 | tee "$log"
           # One skipped or renamed test would leave a part of the proof out.
           grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored;' "$log"
+      - name: Reach the program door and SSH helper with active bubblewrap
+        shell: bash
+        env:
+          AFT_REQUIRE_LANDLOCK: '1'
+          AFT_TEST_REQUIRE_BWRAP: '1'
+        run: |
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- \
+            program_door::native_program_door_coexists_with_both_kinds_of_ssh_agent --exact --nocapture
+      - name: Ask before a listed program starts, with the program as it ships
+        shell: bash
+        env:
+          AFT_TEST_REQUIRE_DOOR_SUDO: '1'
+        run: |
+          # Keep the build without test features: the test build replaces target/debug/aft.
+          cargo build -p agent-file-tools --bin aft
+          export AFT_PROGRAM_DOOR_PRODUCTION_BIN="$RUNNER_TEMP/aft-as-shipped"
+          cp "${CARGO_TARGET_DIR:-$PWD/target}/debug/aft" "$AFT_PROGRAM_DOOR_PRODUCTION_BIN"
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test --features test-hooks -p agent-file-tools --test integration -- program_door_real_binary --nocapture
       - name: Run active bubblewrap launcher and shell regressions
         shell: bash
         run: |
@@ -196,3 +215,14 @@ jobs:
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
             cargo test --features test-hooks -p agent-file-tools --test worker_jail -- \
             worker_gh_read_t8_first_bound_read_uses_broker_with_credentials_denied --exact --nocapture
+      - name: Ask before a listed program starts, with the program as it ships
+        shell: bash
+        env:
+          AFT_TEST_REQUIRE_DOOR_SUDO: '1'
+        run: |
+          # Keep the build without test features: the test build replaces target/debug/aft.
+          cargo build -p agent-file-tools --bin aft
+          export AFT_PROGRAM_DOOR_PRODUCTION_BIN="$RUNNER_TEMP/aft-as-shipped"
+          cp "${CARGO_TARGET_DIR:-$PWD/target}/debug/aft" "$AFT_PROGRAM_DOOR_PRODUCTION_BIN"
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test --features test-hooks -p agent-file-tools --test integration -- program_door_real_binary --nocapture

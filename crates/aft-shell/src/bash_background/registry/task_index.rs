@@ -114,6 +114,9 @@ impl BgTask {
     /// [`Self::elapsed_for_metadata`], this leaves out time in which the
     /// computer slept.
     pub(crate) fn time_used(&self, metadata: &PersistedTask) -> Duration {
+        if let Some(used) = metadata.program_door_paused_ms {
+            return Duration::from_millis(used);
+        }
         metadata.time_used.as_ref().map_or_else(
             || self.elapsed_for_metadata(metadata),
             |time| time.elapsed(),
@@ -193,6 +196,13 @@ impl BgTask {
             (None, None)
         };
         BgTaskSnapshot {
+            #[cfg(unix)]
+            program_door_result_note: metadata
+                .is_terminal()
+                .then(|| super::program_starts::rendered_door_results(metadata, Some(&self.paths)))
+                .flatten(),
+            #[cfg(not(unix))]
+            program_door_result_note: None,
             execution_mode: metadata.execution_mode.clone(),
             sudo_refusal: metadata.sudo_refusal.clone(),
             app_launch_blocked: metadata.app_launch_blocked,
@@ -667,10 +677,15 @@ impl BgTaskRegistry {
         let task_id = metadata.task_id.clone();
         let session_id = metadata.session_id.clone();
         let started = started_instant_from_unix_millis(metadata.started_at);
-        let time_used = match metadata.time_used.take() {
-            Some(time) => time.resumed(),
+        let time_used = match (
+            metadata.program_door_paused_ms.take(),
+            metadata.time_used.take(),
+        ) {
+            // The new process cannot resume the card or authorize its waiting client.
+            (Some(used), _) => AwakeTime::with_used(Duration::from_millis(used)),
+            (None, Some(time)) => time.resumed(),
             // An older AFT saved only the start.
-            None => AwakeTime::with_used(started.elapsed()),
+            (None, None) => AwakeTime::with_used(started.elapsed()),
         };
         let renewable = metadata.default_hard_kill;
         // A worker may have been waiting on this task when AFT stopped, and
@@ -883,6 +898,7 @@ impl BgTaskRegistry {
                 launch_failure_written: false,
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
+                program_door_wait: None,
                 buffer: BgBuffer::registered(&paths, mode),
                 display_text_cache: Default::default(),
                 terminal_output_cache: None,

@@ -498,7 +498,16 @@ impl BgTaskRegistry {
                     && task.lock_state().is_ok_and(|state| {
                         remote::unknown_remote_cancel_job(&state.metadata).is_some()
                     });
-                if task.is_terminal() && !cancel_unknown && !task.has_live_windows_job() {
+                #[cfg(unix)]
+                let door_starts =
+                    task.is_terminal() && super::program_starts::has_door_records(&task.paths);
+                #[cfg(not(unix))]
+                let door_starts = false;
+                if task.is_terminal()
+                    && !cancel_unknown
+                    && !task.has_live_windows_job()
+                    && !door_starts
+                {
                     // A member the pause's own recorded intent already ended
                     // (its worker settled the pause first) was stopped by this
                     // pause, not finished before it.

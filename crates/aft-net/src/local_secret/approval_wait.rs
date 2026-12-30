@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 pub struct ApprovalWaits {
     open: Arc<Mutex<Vec<Arc<i64>>>>,
     on_ssh_filed: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_sudo_filed: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub struct ApprovalWait {
@@ -15,6 +16,16 @@ pub struct ApprovalWait {
 }
 
 impl ApprovalWaits {
+    pub fn observing_sudo_filings(on_sudo_filed: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            on_sudo_filed: Some(Arc::new(on_sudo_filed)),
+            ..Self::default()
+        }
+    }
+
+    pub fn holds_sudo_queue(&self) -> bool {
+        self.on_sudo_filed.is_some()
+    }
     pub fn observing_ssh_filings(on_ssh_filed: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
             on_ssh_filed: Some(Arc::new(on_ssh_filed)),
@@ -31,6 +42,11 @@ impl ApprovalWaits {
         // Git over SSH also signs through the SSH agent, not the Git HTTPS helper.
         if program == Program::Ssh {
             if let Some(observe) = &self.on_ssh_filed {
+                observe();
+            }
+        }
+        if program == Program::Sudo {
+            if let Some(observe) = &self.on_sudo_filed {
                 observe();
             }
         }

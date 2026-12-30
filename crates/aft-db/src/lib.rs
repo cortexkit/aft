@@ -50,6 +50,7 @@ use aft_base::*;
 pub mod access_policy;
 #[doc(hidden)]
 pub mod artifact_publish_epoch;
+pub mod asked_programs;
 #[doc(hidden)]
 pub mod cache_location;
 pub mod db;

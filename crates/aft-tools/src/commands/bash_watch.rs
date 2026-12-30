@@ -732,6 +732,14 @@ pub fn handle_deferred_yieldable(
                     let mut response = watch.reply(&thread_id, snapshot, waited);
                     if terminal {
                         response.notices.terminal_watch = completion_hold.clone();
+                    } else if let Some(wait) = watch
+                        .registry
+                        .program_door_wait(&watch.task_id, &watch.session)
+                    {
+                        super::bash_orchestrate::append_program_door_wait(
+                            &mut response,
+                            &wait.line,
+                        );
                     }
                     response
                 };
@@ -1412,6 +1420,10 @@ impl WatchJob {
                 .apply_terminal_watch_preview(&self.session, &mut snapshot);
         }
         let mut text = self.render(&snapshot, waited);
+        if let Some(note) = snapshot.program_door_result_note.as_deref() {
+            text.push('\n');
+            text.push_str(note);
+        }
         if matches!(waited.reason, WaitReason::Timeout)
             && !snapshot.info.status.is_terminal()
             && !self.observation_only

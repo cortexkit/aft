@@ -22,6 +22,7 @@ fn logged<R, F: Future<Output = R>>(run: impl FnOnce() -> F) -> (R, Vec<String>)
 /// Asks as the command does, up to the point where it would hold the secret.
 async fn ask(f: &Fixture, program: Program) -> Result<()> {
     match program {
+        Program::Door => unreachable!("the door does not use vault delivery"),
         Program::Sudo => hand_over(f.broker.sudo(sudo()).await?).await,
         Program::Ssh => hand_over(f.broker.ssh_sign(ssh()).await?).await,
         Program::Git => match f.broker.git(git()).await? {

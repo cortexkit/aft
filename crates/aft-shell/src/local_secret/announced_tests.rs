@@ -2,6 +2,7 @@ use super::*;
 use crate::local_secret::caller::{CallSession, ProcessIdentity};
 use crate::local_secret::helper::{Handler, Listener};
 use std::io::{Read, Write};
+use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -181,7 +182,7 @@ fn anything_else_is_refused_and_leaves_no_descriptor_open() {
     for text in [
         "",
         "ck-peer/1",
-        &format!("ck-peer/1 1 {pid}"),
+        &format!("ck-peer/1 +1 {pid}"),
         &format!("ck-peer/1 00 {pid}"),
         &format!("ck-peer/2 0 {pid}"),
         &format!("ck-peer/1 0 +{pid}"),
@@ -220,7 +221,7 @@ fn anything_else_is_refused_and_leaves_no_descriptor_open() {
     };
     refused("no pidfd", &valid, &[], true);
     refused("one more", &valid, &[&proof, &null], true);
-    refused("more than fit", &valid, &[&proof; MOST_DESCRIPTORS], true);
+    refused("more than fit", &valid, &[&proof; 40], true);
     refused("the wrong order", &valid, &[&proof], false);
     refused("no pidfd in its place", &valid, &[&null], true);
     refused("another process", &valid, &[&other.pidfd()], true);
@@ -366,4 +367,80 @@ fn the_channel_goes_with_the_listener() {
     // SAFETY: the pointer and the count describe `state`.
     assert_eq!(unsafe { libc::poll(&mut state, 1, 10_000) }, 1);
     assert_ne!(state.revents & libc::POLLHUP, 0);
+}
+
+#[test]
+fn program_door_routes_only_to_the_listener_at_the_announced_index() {
+    let ssh = agent();
+    ssh.arm();
+    let door = Listener::bind(
+        ssh._directory.path(),
+        Program::Git,
+        Arc::new(|_, _| Ok(())),
+        Arc::new(|mut connection| Box::pin(async move { connection.send(b"D").await })),
+    )
+    .unwrap();
+    let leader = ProcessIdentity::of_spawned(&ssh.leader.0, Program::Git).unwrap();
+    // SAFETY: the call has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    door.arm(CallSession::new(leader, uid, Program::Git).unwrap())
+        .unwrap();
+    let channel = route(vec![ssh.listener.announced_inbox(), door.announced_inbox()]).unwrap();
+    let announce = |index| {
+        let (client, helper) = pair();
+        send(
+            &channel,
+            &format!("ck-peer/1 {index} {}", leader.pid),
+            &[&helper, &ssh.leader.pidfd()],
+        );
+        client
+    };
+    let answer = |mut client: UnixStream| {
+        let mut byte = [0];
+        client.read_exact(&mut byte).unwrap();
+        byte[0]
+    };
+    let mut ssh_connection = announce(0);
+    ssh_connection.write_all(b"?").unwrap();
+    assert_eq!(answer(announce(1)), b'D');
+    assert_eq!(answer(ssh_connection), b'!');
+    assert!(closed(&announce(2)));
+    assert_eq!(ssh.served.load(Ordering::SeqCst), 1);
+
+    ssh.listener.revoke();
+    assert_eq!(answer(announce(1)), b'D');
+    assert!(closed(&announce(0)));
+}
+
+#[test]
+fn program_door_drops_full_and_closed_mailboxes_without_blocking_others() {
+    let (ssh, mut ssh_inbox) = mpsc::channel(1);
+    let (door, mut door_inbox) = mpsc::channel(1);
+    let channel = route(vec![ssh, door]).unwrap();
+    let caller = Process::start(false);
+    let announce = |index| {
+        let (client, helper) = pair();
+        send(
+            &channel,
+            &format!("ck-peer/1 {index} {}", caller.0.id()),
+            &[&helper, &caller.pidfd()],
+        );
+        client
+    };
+    let first = announce(0);
+    let not_queued = announce(0);
+    let delivered_to_door = announce(1);
+    assert!(closed(&not_queued));
+    runtime().block_on(async {
+        let accepted = tokio::time::timeout(Duration::from_secs(10), door_inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.index, 1);
+    });
+    assert!(closed(&delivered_to_door));
+    assert_eq!(ssh_inbox.try_recv().unwrap().index, 0);
+    assert!(closed(&first));
+    drop(ssh_inbox);
+    assert!(closed(&announce(0)));
 }

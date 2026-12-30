@@ -1223,6 +1223,7 @@ mod tests {
         let profile = SandboxProfile {
             secret_proxy: false,
             local_secret: None,
+            program_door: None,
             v: 1,
             mode: aft::config::SandboxMode::Strict,
             worker_jail: false,
@@ -1269,6 +1270,7 @@ mod tests {
         let mut profile = SandboxProfile {
             secret_proxy: false,
             local_secret: None,
+            program_door: None,
             v: 1,
             mode: aft::config::SandboxMode::Strict,
             worker_jail: false,

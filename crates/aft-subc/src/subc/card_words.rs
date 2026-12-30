@@ -139,6 +139,12 @@ wordings! {
     WRITE_TREE: "permission_write_tree", "sentence", "Reason for permission to read and change a folder tree.", ["Covers reading and changing everything in this folder and the folders in it. Places that are always closed, such as saved logins, stay closed."], [];
     WRITE_FILE: "permission_write_file", "sentence", "Reason for permission to read and change one file.", ["Covers reading and changing this file only."], [];
     SHELL: "permission_bash", "sentence", "Reason for permission to run a shell command.", ["This command needs your permission."], [];
+    ONLY_THIS_PROGRAM_RUNS_OUTSIDE: "only_this_program_runs_outside", "sentence", "First line of the note under the command on a sandbox escape card for one program.", ["Only this program runs outside the sandbox. The rest of the command stays inside."], [];
+    PROGRAM_DOOR_ANY_FOLDER: "program_door_can_open_any_folder", "sentence", "Warning in the note under the command on a sandbox escape card for a program that can open any folder.", ["`", "` can open any folder on this computer for a command."], [name("program")];
+    PROGRAM_DOOR_WHOLE_LOGIN: "program_door_can_change_whole_login", "sentence", "Warning in the note under the command on a sandbox escape card for a program with all of the person's login privileges.", ["`", "` can change everything that your login can change."], [name("program")];
+    PROGRAM_DOOR_PROJECT_CODE: "program_door_runs_project_code", "sentence", "Warning in the note under the command on a sandbox escape card for a program that can run project code.", ["`", "` runs files from this project. With \"Always allow\", a Fonso can run anything outside the sandbox through it."], [name("program")];
+    PROGRAM_DOOR_PROJECT_FILES: "program_door_runs_project_files", "sentence", "Warning in the note under the command on a sandbox escape card for a program that can run project code, when the card does not offer to allow it always.", ["`", "` runs files from this project."], [name("program")];
+    PROGRAM_DOOR_PIN_CHANGED: "program_door_pin_changed", "sentence", "Last line of the note on a sandbox escape card when a previously allowed program has changed.", ["`", "` has changed since you allowed it."], [name("program")];
     ROW_READ_FILE: "permission_row_read_file", "label", "Line below the path of a read-only file grant on the Permissions page.", ["read the file ", ""], [name("file")];
     ROW_READ_TREE: "permission_row_read_tree", "label", "Line below the path of a read-only folder grant on the Permissions page.", ["read files in ", ""], [name("folder")];
     ROW_WRITE_FILE: "permission_row_write_file", "label", "Line below the path of a read-and-write file grant on the Permissions page.", ["read and change the file ", ""], [name("file")];
@@ -161,6 +167,11 @@ wordings! {
     SUDO_TITLE: "local_secret_sudo_title", "title", "Title asking for a one-use sudo password on a computer.", ["Type the password to run a command as the administrator on ", "?"], [name("computer")];
     SUDO_PROMPT: "local_secret_sudo_prompt", "sentence", "Warning shown when asking for a sudo password.", ["Runs as the administrator and outside the sandbox, with full access to the whole computer. The password is used for this command only, and the Fonso never sees it."], [];
     SUDO_PASSWORD: "local_secret_sudo_password", "label", "Label of the password input for a sudo user on a computer.", ["Password for ", " on ", ""], [name("user"), name("computer")];
+    SUDO_CONSENT_TITLE: "sudo_consent_title", "title", "Title asking to run one command as administrator on a computer.", ["Run a command as the administrator on ", "?"], [name("computer")];
+    SUDO_CONSENT_ACCESS: "sudo_consent_full_access", "sentence", "Warning about the access given to an administrator command.", ["The command gets full access to the whole computer."], [];
+    SUDO_CONSENT_FINGERPRINT: "sudo_consent_fingerprint", "sentence", "Warning about administrator access and the Mac's authentication window.", ["The command gets full access to the whole computer. After your yes, your Mac asks for your fingerprint or password there."], [];
+    SUDO_CONSENT_RUN: "sudo_consent_run_once", "label", "Choice to run one administrator command.", ["Run once"], [];
+    SUDO_CONSENT_DENY: "sudo_consent_dont_run", "label", "Choice not to run an administrator command.", ["Don't run"], [];
     SSH_TITLE: "local_secret_ssh_title", "title", "Title asking to allow an ssh login.", ["Allow logging in with SSH?"], [];
     SSH_PROMPT: "local_secret_ssh_prompt", "sentence", "Question asking to use an ssh key to log in as the named user at the named host.", ["Log in to ", "@", " with your SSH key?"], [name("user"), name("host")];
     SSH_ALLOWS: "local_secret_ssh_allows", "label", "Label for the fact explaining the access an ssh login gives.", ["What a yes allows"], [];

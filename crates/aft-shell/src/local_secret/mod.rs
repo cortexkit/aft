@@ -1,13 +1,17 @@
 //! Shell-owned launch and source handling for local secret delivery.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod ancillary;
 #[cfg(target_os = "linux")]
-mod announced;
+pub(crate) mod announced;
 pub mod approval;
 pub mod eligibility;
 pub mod helper;
 pub mod known_hosts;
 #[cfg(unix)]
 pub mod output_reader;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod program_door;
 pub mod scrub;
 pub mod ssh_agent;
 pub(crate) mod ssh_host_failure;

@@ -68,6 +68,9 @@ fi
 # limits how many new crates one account can create in a short time and answers
 # 429 with the time to try again; wait for that time instead of failing the
 # release (0.69.0 was the first release of aft-engine, aft-tools and aft-subc).
+# The index can also show a crate that was just uploaded minutes later, longer
+# than Cargo waits for it. The next crate then can't find this release's version
+# of its dependency (0.80.0), so that is tried again as well.
 publish_crate() {
   local package="$1" output until wait_s attempt ec
   for attempt in 1 2 3 4 5 6; do
@@ -81,6 +84,13 @@ publish_crate() {
       return 0
     fi
     until=$(printf '%s\n' "$output" | grep -oE 'try again after [A-Za-z]{3}, [0-9]{1,2} [A-Za-z]{3} [0-9]{4} [0-9:]{8} GMT' | tail -1 | sed 's/^try again after //' || true)
+    if [[ -z "$until" && "$attempt" != 6 ]] &&
+      grep -qF "\"=$CARGO_VERSION\"\`" <<<"$output" &&
+      grep -qF "candidate versions found which didn't match" <<<"$output"; then
+      echo "::notice::crates.io's index doesn't show a dependency of $package yet; trying again"
+      sleep 30
+      continue
+    fi
     if [[ -z "$until" || "$attempt" = 6 ]]; then
       return "$ec"
     fi

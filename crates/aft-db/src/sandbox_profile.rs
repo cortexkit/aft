@@ -140,6 +140,9 @@ pub struct SandboxProfile {
     /// Per-call resources created by AFT, never taken from the shell environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_secret: Option<LocalSecretProfile>,
+    /// The per-call program door, independent of Sign-in cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_door: Option<ProgramDoorProfile>,
     pub v: u32,
     #[serde(default)]
     pub mode: crate::config::SandboxMode,
@@ -325,33 +328,42 @@ pub struct LocalSecretProxy {
     pub ca_bundle: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramDoorProfile {
+    pub socket: PathBuf,
+    /// On direct Landlock launches this one channel carries both the SSH helper
+    /// and the door. It is filled in only on the launcher's copy of the profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announced_channel: Option<i32>,
+}
+
+fn validate_helper_socket(path: &Path, field: &str) -> Result<(), SandboxProfileError> {
+    validate_absolute(path, field)?;
+    validate_normalized(path, field)?;
+    let canonical = canonicalize_required_paths(vec![path.to_owned()], field)?.remove(0);
+    if canonical != path {
+        return Err(SandboxProfileError::new(
+            "helper socket changed canonical path",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if !std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+            return Err(SandboxProfileError::new(
+                "helper endpoint is not a Unix socket",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl LocalSecretProfile {
     fn canonicalize(self) -> Result<Self, SandboxProfileError> {
-        let helper_socket = self
-            .helper_socket
-            .map(|path| {
-                validate_absolute(&path, "local_secret.helper_socket")?;
-                validate_normalized(&path, "local_secret.helper_socket")?;
-                let canonical =
-                    canonicalize_required_paths(vec![path.clone()], "local_secret.helper_socket")?
-                        .remove(0);
-                if canonical != path {
-                    return Err(SandboxProfileError::new(
-                        "helper socket changed canonical path",
-                    ));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::FileTypeExt;
-                    if !std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
-                        return Err(SandboxProfileError::new(
-                            "helper endpoint is not a Unix socket",
-                        ));
-                    }
-                }
-                Ok(path)
-            })
-            .transpose()?;
+        if let Some(path) = &self.helper_socket {
+            validate_helper_socket(path, "local_secret.helper_socket")?;
+        }
         let proxy = self
             .proxy
             .map(|proxy| {
@@ -390,7 +402,7 @@ impl LocalSecretProfile {
             ));
         }
         Ok(Self {
-            helper_socket,
+            helper_socket: self.helper_socket,
             agent_channel: self.agent_channel,
             proxy,
             read_only_files: self.read_only_files,
@@ -543,6 +555,7 @@ impl SandboxProfile {
         Ok(Self {
             secret_proxy: false,
             local_secret: None,
+            program_door: None,
             v: SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
             worker_jail: false,
@@ -578,6 +591,22 @@ impl SandboxProfile {
         })
     }
 
+    /// Socket order on the launcher's announcement channel: SSH first if it
+    /// exists, then the program door. With only one socket its index is zero.
+    pub fn helper_sockets(&self) -> impl Iterator<Item = &Path> {
+        self.local_secret
+            .iter()
+            .filter_map(|local| local.helper_socket.as_deref())
+            .chain(self.program_door.iter().map(|door| door.socket.as_path()))
+    }
+
+    pub fn announced_socket_channel(&self) -> Option<i32> {
+        match &self.program_door {
+            Some(door) => door.announced_channel,
+            None => self.local_secret.as_ref()?.agent_channel,
+        }
+    }
+
     /// Revalidate an inherited profile and canonicalize it in the launcher.
     ///
     /// Missing deny targets remain enforceable by resolving their nearest
@@ -590,6 +619,16 @@ impl SandboxProfile {
                 "unsupported sandbox profile version {}; expected {SANDBOX_PROFILE_VERSION}",
                 self.v
             )));
+        }
+        if let Some(door) = &self.program_door {
+            validate_helper_socket(&door.socket, "program_door.socket")?;
+            if self.local_secret.as_ref().is_some_and(|local| {
+                local.agent_channel.is_some() || local.helper_socket.as_ref() == Some(&door.socket)
+            }) {
+                return Err(SandboxProfileError::new(
+                    "conflicting helper socket registration",
+                ));
+            }
         }
 
         let mut deny_paths = HashMap::new();
@@ -610,6 +649,7 @@ impl SandboxProfile {
                 .local_secret
                 .map(LocalSecretProfile::canonicalize)
                 .transpose()?,
+            program_door: self.program_door,
             linux_mounts,
             saved_grants: self.saved_grants,
             v: self.v,
@@ -931,9 +971,10 @@ fn canonicalize_optional_paths(
                 validate_normalized(&path, field)?;
                 canonicalize_missing_path(path.clone(), field)?
             }
-            Err(error) => {
-                return Err(canonicalization_error(&path, field, &error));
-            }
+            Err(error) => match place_in_the_way(&path) {
+                Some(place) => place,
+                None => return Err(canonicalization_error(&path, field, &error)),
+            },
         };
         resolved.insert(path, normalized.clone());
         canonical.push(normalized);
@@ -958,7 +999,12 @@ pub fn resolve_env_deny_paths(
             // In particular, do not remove `..` before following symlinks.
             canonicalize_missing_path(path.clone(), variable)?
         }
-        Err(error) => return Err(canonicalization_error(&path, variable, &error)),
+        Err(error) => {
+            return match place_in_the_way(&path) {
+                Some(place) => Ok(vec![place]),
+                None => Err(canonicalization_error(&path, variable, &error)),
+            }
+        }
     };
     validate_normalized(&resolved, variable)?;
     let mut paths = vec![resolved];
@@ -1014,6 +1060,67 @@ fn canonicalize_missing_path(path: PathBuf, field: &str) -> Result<PathBuf, Sand
             Err(error) => return Err(canonicalization_error(&original, field, &error)),
         }
     }
+}
+
+/// The folder that this user may not enter, or the file that stands where a
+/// folder should be, on the way to `path`, links followed as the system does.
+/// A sandboxed command runs as the same user and gets no further either, so
+/// denying that place covers `path`. Typical is a `~/.docker` that belongs to
+/// root after `sudo docker login`, or root's `/run/podman`.
+#[cfg(unix)]
+fn place_in_the_way(path: &Path) -> Option<PathBuf> {
+    // As many links as Linux follows in one lookup.
+    const MAX_SYMLINKS: usize = 40;
+    let mut pending: VecDeque<_> = path
+        .components()
+        .map(|component| component.as_os_str().to_owned())
+        .collect();
+    let mut reached = PathBuf::new();
+    let mut links = 0;
+    while let Some(component) = pending.pop_front() {
+        match Path::new(&component).components().next()? {
+            Component::ParentDir => {
+                reached.pop();
+                continue;
+            }
+            Component::CurDir => continue,
+            _ => {}
+        }
+        let next = reached.join(&component);
+        match std::fs::symlink_metadata(&next) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                links += 1;
+                if links > MAX_SYMLINKS {
+                    return None;
+                }
+                let target = std::fs::read_link(&next).ok()?;
+                if target.is_absolute() {
+                    reached.clear();
+                }
+                for part in target.components().rev() {
+                    pending.push_front(part.as_os_str().to_owned());
+                }
+            }
+            Ok(_) => reached = next,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Some(reached);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Windows lets a user open a file by its path below a folder that they can't
+/// open, so there a closed folder says nothing about what lies in it.
+#[cfg(not(unix))]
+fn place_in_the_way(_path: &Path) -> Option<PathBuf> {
+    None
 }
 
 fn resolve_dangling_symlinks(path: &Path, field: &str) -> Result<PathBuf, SandboxProfileError> {
@@ -1418,6 +1525,40 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_deny_behind_a_closed_folder_or_a_file_covers_what_is_in_the_way() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let resolve = |path: &str| resolve_env_deny_paths(base.join(path), "login").unwrap();
+
+        std::fs::write(base.join("file"), "").unwrap();
+        assert_eq!(resolve("file/config.json"), [base.join("file")]);
+
+        let closed = base.join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("config.json"), "login").unwrap();
+        std::os::unix::fs::symlink("closed/config.json", base.join("link")).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root enters every folder, so there is nothing in its way.
+        if std::fs::symlink_metadata(closed.join("config.json")).is_err() {
+            for path in ["closed/config.json", "closed/a/b", "link", "closed/../link"] {
+                assert_eq!(resolve(path), [closed.as_path()], "{path}");
+            }
+            let mut resolved = HashMap::new();
+            let again = canonicalize_denies(
+                vec![closed.join("config.json"), closed.clone()],
+                "read_deny",
+                &mut resolved,
+                false,
+            )
+            .unwrap();
+            assert!(again.iter().all(|path| *path == closed), "{again:?}");
+        }
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
     fn dangling_deny_profile(root: &Path, deny: &Path) -> SandboxProfile {
         SandboxProfile {
             secret_proxy: false,
@@ -1817,6 +1958,7 @@ mod tests {
         let profile = SandboxProfile {
             secret_proxy: false,
             local_secret: None,
+            program_door: None,
             v: SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
             worker_jail: false,
