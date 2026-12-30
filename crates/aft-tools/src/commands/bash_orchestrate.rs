@@ -488,7 +488,7 @@ pub fn format_wait_detach_message(
     hints: BashHintNames,
 ) -> String {
     format!(
-        "Foreground bash is running in background as {}\nDetached because a user message arrived.",
+        "Foreground bash is running in background as {}\nDetached because a message arrived.",
         format_background_handoff_tail(task_id, worker_session, bash_watch_available, hints)
     )
 }
@@ -3226,7 +3226,7 @@ mod tests {
     fn wait_detach_message_mentions_user_message() {
         assert_eq!(
             format_wait_detach_message("bash-123", false, false, CATALOG),
-            "Foreground bash is running in background as bash-123. A completion reminder will be delivered automatically; use bash_status({ taskId: \"bash-123\" }) to inspect output or bash_kill({ taskId: \"bash-123\" }) to terminate.\nDetached because a user message arrived."
+            "Foreground bash is running in background as bash-123. A completion reminder will be delivered automatically; use bash_status({ taskId: \"bash-123\" }) to inspect output or bash_kill({ taskId: \"bash-123\" }) to terminate.\nDetached because a message arrived."
         );
     }
 
@@ -3380,7 +3380,7 @@ mod tests {
             with_watch[2]
         );
         assert!(
-            with_watch[2].ends_with("Detached because a user message arrived."),
+            with_watch[2].ends_with("Detached because a message arrived."),
             "{}",
             with_watch[2]
         );

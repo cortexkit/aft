@@ -572,7 +572,7 @@ fn assert_foreground_bash_handoff(test_name: &'static str, request: Vec<u8>) {
             assert_eq!(reply.header.ty, FrameType::Response);
             let text = result_text(&reply);
             assert!(
-                text.contains("Detached because a user message arrived."),
+                text.contains("Detached because a message arrived."),
                 "{text}"
             );
             let task = handed_back_task(&text);
@@ -683,7 +683,7 @@ fn assert_bash_watch_handoff(test_name: &'static str, reason: &'static str) {
                     .await,
             );
             assert!(
-                text.contains("Detached because a user message arrived."),
+                text.contains("Detached because a message arrived."),
                 "{text}"
             );
             let task = handed_back_task(&text);

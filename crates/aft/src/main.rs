@@ -3481,7 +3481,7 @@ mod pending_response_tests {
         assert_eq!(response["id"], serde_json::json!("wait-detach"));
         assert_eq!(response["status"], serde_json::json!("running"));
         assert!(output.contains(&task_id));
-        assert!(output.contains("Detached because a user message arrived."));
+        assert!(output.contains("Detached because a message arrived."));
         assert!(output.contains("AFT kills this task at "), "{output}");
         assert!(
             output.contains("when it has run 10s (the `timeout` you passed)"),

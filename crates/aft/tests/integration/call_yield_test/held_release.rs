@@ -88,7 +88,7 @@ fn held_release_after_runner_restart_uses_fresh_route() {
         assert!(result.get("held").is_none(), "{result}");
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(
-            text.contains("Detached because a user message arrived."),
+            text.contains("Detached because a message arrived."),
             "{text}"
         );
         assert_eq!(handed_back_task(text), task);
@@ -293,7 +293,7 @@ fn held_release_and_completion_have_one_terminal_result() {
                 assert!(!settled_first, "release replaced a committed result");
                 assert!(result["content"]
                     .to_string()
-                    .contains("Detached because a user message arrived."));
+                    .contains("Detached because a message arrived."));
             } else {
                 assert_eq!(yielded, json!({"answer":"unknown_call"}));
                 assert!(

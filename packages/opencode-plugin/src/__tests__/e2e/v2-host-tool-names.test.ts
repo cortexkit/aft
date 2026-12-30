@@ -106,7 +106,7 @@ async function checkHost(label: string, removeBuiltins: boolean) {
     console.log(
       `[v2-tool-names:${label}] waiting result after ${elapsed}ms=${JSON.stringify(detached)}`,
     );
-    expect(detached).toContain("Detached because a user message arrived.");
+    expect(detached).toContain("Detached because a message arrived.");
     expect(detached).not.toContain("waited-out\n");
     expect(elapsed).toBeLessThan(40_000);
   } catch (error) {

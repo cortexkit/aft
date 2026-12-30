@@ -6607,7 +6607,7 @@ mod grant_path_tests {
                 response
                     .data
                     .to_string()
-                    .contains("Detached because a user message arrived"),
+                    .contains("Detached because a message arrived"),
                 wait,
                 "{response:?}"
             );
