@@ -11,8 +11,9 @@ from scenario import Scenario
 
 def model_message(model, block):
     is_tool = block["type"] == "tool_use"
+    # Claude Code merges replies that have the same message ID.
     return {
-        "id": "msg_cortexkit_test",
+        "id": f"msg_cortexkit_{block['id']}" if is_tool else "msg_cortexkit_done",
         "type": "message",
         "role": "assistant",
         "model": model,
