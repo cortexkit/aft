@@ -21,6 +21,28 @@ use subc_transport::{
 };
 use tokio::net::{TcpListener, TcpStream};
 
+fn runner_bind(channel: u16, root: &str) -> Value {
+    let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
+        route_channel: channel,
+        epoch: 1,
+        target: RouteTarget::ToolProvider {
+            module_id: "aft".into(),
+        },
+        identity: BindIdentity::new("broca", format!("views-perf-{channel}")),
+        consumer_capabilities: None,
+        principal: Some(Principal::Reserved {
+            module_id: "broca".into(),
+        }),
+        admission_facts: Default::default(),
+        scope: None,
+        role_versions: None,
+        call_mode: None,
+    })
+    .unwrap();
+    bind["identity"]["project_root"] = json!(PathBuf::from(root));
+    bind
+}
+
 // Blocking stdin on a current-thread runtime also blocks the socket reader.
 // Keep exactly one async reader and writer, and correlate every reply by ID.
 async fn pipeline(stream: TcpStream) {
@@ -55,28 +77,7 @@ async fn pipeline(stream: TcpStream) {
             .expect("numeric ID");
         let channel = command["channel"].as_u64().unwrap_or(0) as u16;
         let body = match command["op"].as_str().expect("operation") {
-            "bind" => serde_json::to_value({
-                let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
-                    route_channel: channel,
-                    epoch: 1,
-                    target: RouteTarget::ToolProvider {
-                        module_id: "aft".into(),
-                    },
-                    identity: BindIdentity::new("opencode", format!("views-perf-{channel}")),
-                    consumer_capabilities: None,
-                    principal: Some(Principal::Direct),
-                    admission_facts: Default::default(),
-                    scope: None,
-                    role_versions: None,
-                    call_mode: None,
-                })
-                .unwrap();
-                bind["identity"]["project_root"] =
-                    serde_json::json!(PathBuf::from(command["root"].as_str().unwrap()));
-
-                bind
-            })
-            .unwrap(),
+            "bind" => runner_bind(channel, command["root"].as_str().unwrap()),
             "tool" => json!({"name":command["name"], "arguments":command["arguments"]}),
             "health" => serde_json::to_value(ModuleControlRequest::HealthCheck {}).unwrap(),
             other => panic!("unsupported pipelined operation {other}"),
@@ -279,28 +280,7 @@ async fn main() {
         corr += 1;
         let channel = command["channel"].as_u64().unwrap_or(0) as u16;
         let body = match command["op"].as_str().unwrap() {
-            "bind" => serde_json::to_value({
-                let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
-                    route_channel: channel,
-                    epoch: 1,
-                    target: RouteTarget::ToolProvider {
-                        module_id: "aft".into(),
-                    },
-                    identity: BindIdentity::new("opencode", format!("views-perf-{channel}")),
-                    consumer_capabilities: None,
-                    principal: Some(Principal::Direct),
-                    admission_facts: Default::default(),
-                    scope: None,
-                    role_versions: None,
-                    call_mode: None,
-                })
-                .unwrap();
-                bind["identity"]["project_root"] =
-                    serde_json::json!(PathBuf::from(command["root"].as_str().unwrap()));
-
-                bind
-            })
-            .unwrap(),
+            "bind" => runner_bind(channel, command["root"].as_str().unwrap()),
             "health" => serde_json::to_value(ModuleControlRequest::HealthCheck {}).unwrap(),
             "tool" => json!({"name":command["name"],"arguments":command["arguments"]}),
             "unbind" => {

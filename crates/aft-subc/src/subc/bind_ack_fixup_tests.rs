@@ -50,7 +50,7 @@ fn bind(root: &Path, tool: bool, head: bool, epoch: u32, corr: u64) -> Frame {
                     module_id: "aft".into(),
                 }
             },
-            identity: subc_protocol::BindIdentity::new("opencode", "retracted-bind"),
+            identity: subc_protocol::BindIdentity::new("runner", "retracted-bind"),
             principal: Some(subc_protocol::Principal::Direct),
             consumer_capabilities: None,
             admission_facts: Default::default(),

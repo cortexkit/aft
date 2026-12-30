@@ -1953,7 +1953,7 @@ async fn bind_route_on_channel(stream: &mut TcpStream, root: &Path, v1: bool, ch
             target: RouteTarget::ToolProvider {
                 module_id: "aft".to_string(),
             },
-            identity: BindIdentity::new("opencode".to_string(), SESSION_ID.to_string()),
+            identity: BindIdentity::new("runner".to_string(), SESSION_ID.to_string()),
             principal: Some(Principal::Direct),
             consumer_capabilities: None,
             admission_facts: Default::default(),

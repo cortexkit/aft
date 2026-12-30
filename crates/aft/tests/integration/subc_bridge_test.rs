@@ -3125,7 +3125,7 @@ async fn drive_undecodable_control_request_daemon(input: FakeDaemonInput) {
             target: RouteTarget::ToolProvider {
                 module_id: "aft".to_string(),
             },
-            identity: BindIdentity::new("opencode".to_string(), "session-11".to_string()),
+            identity: BindIdentity::new("runner".to_string(), "session-11".to_string()),
             principal: Some(Principal::Direct),
             consumer_capabilities: None,
             admission_facts: Default::default(),
@@ -6244,7 +6244,7 @@ async fn drive_checkpoint_rebind_daemon(input: FakeDaemonInput) {
         &root1,
         "pi",
         session,
-        Some(Principal::Direct),
+        Some(personal::harness_host()),
         doc.clone(),
     )
     .await;
@@ -6284,7 +6284,7 @@ async fn drive_checkpoint_rebind_daemon(input: FakeDaemonInput) {
         2,
         103,
         &root1,
-        "opencode",
+        "runner",
         session,
         Some(Principal::Direct),
         doc.clone(),
@@ -6327,7 +6327,7 @@ async fn drive_checkpoint_rebind_daemon(input: FakeDaemonInput) {
         &nested,
         "pi",
         session,
-        Some(Principal::Direct),
+        Some(personal::harness_host()),
         doc,
     )
     .await;
@@ -6456,7 +6456,7 @@ async fn drive_higher_epoch_routebind_replace_daemon(input: FakeDaemonInput) {
         OLD_EPOCH,
         1300,
         &root1,
-        "opencode",
+        "runner",
         "implicit-replace-old",
         Some(Principal::Direct),
         minimal_bind_doc(),
@@ -6485,7 +6485,7 @@ async fn drive_higher_epoch_routebind_replace_daemon(input: FakeDaemonInput) {
         NEW_EPOCH,
         1303,
         &root2,
-        "opencode",
+        "runner",
         "implicit-replace-new",
         Some(Principal::Direct),
         minimal_bind_doc(),
@@ -6573,7 +6573,7 @@ async fn drive_same_or_lower_epoch_routebind_daemon(input: FakeDaemonInput) {
         INSTALLED_EPOCH,
         1400,
         &root1,
-        "opencode",
+        "runner",
         "epoch-negative-current",
         Some(Principal::Direct),
         minimal_bind_doc(),
@@ -6587,7 +6587,7 @@ async fn drive_same_or_lower_epoch_routebind_daemon(input: FakeDaemonInput) {
             epoch,
             corr,
             &root1,
-            "opencode",
+            "runner",
             "epoch-negative-rejected",
             Some(Principal::Direct),
             minimal_bind_doc(),
@@ -8238,7 +8238,7 @@ async fn drive_dropped_pattern_nudge_daemon(input: FakeDaemonInput) {
         .actor_context(&root_id)
         .expect("bound root actor context");
     ctx.update_config(|config| config.storage_dir = Some(root1.join("task-storage")));
-    ctx.bash_background().set_harness(Harness::Opencode);
+    ctx.bash_background().set_harness(Harness::Runner);
     let watch_db = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&root1.join("dropped-pattern-watch.db")).expect("open watch DB"),
     ));
@@ -8254,10 +8254,10 @@ async fn drive_dropped_pattern_nudge_daemon(input: FakeDaemonInput) {
         FOREIGN_BG_CHANNEL,
         796,
         &root1,
-        "opencode",
+        "runner",
         "session-1",
         Some(Principal::Reserved {
-            module_id: "thalamus-harness".into(),
+            module_id: "broca".into(),
         }),
         json!({"indexes":{"trigram":false,"semantic":false,"callgraph":false}}),
     )
@@ -8372,11 +8372,11 @@ async fn drive_dropped_pattern_nudge_daemon(input: FakeDaemonInput) {
     let first_deadline = Instant::now() + Duration::from_secs(30);
     let caller = aft::bash_background::TaskIdentity {
         principal: Some("direct".into()),
-        harness: "opencode".into(),
+        harness: "runner".into(),
         session: "session-1".into(),
     };
     let foreign_caller = aft::bash_background::TaskIdentity {
-        principal: Some("reserved:thalamus-harness".into()),
+        principal: Some("reserved:broca".into()),
         ..caller.clone()
     };
     loop {
@@ -9272,7 +9272,7 @@ async fn drive_deleted_root_reclaim_goodbyes_daemon(input: FakeDaemonInput) {
         2,
         1000,
         root_dir.path(),
-        "opencode",
+        "runner",
         "session-reclaimed-121",
         Some(Principal::Direct),
         minimal_bind_doc(),
@@ -10793,7 +10793,7 @@ async fn drive_bash_resolver_principal_daemon(input: FakeDaemonInput) {
         1,
         101,
         &root1,
-        "opencode",
+        "runner",
         "first-party-principal-session",
         Some(Principal::Direct),
     )
@@ -10879,7 +10879,7 @@ async fn drive_bash_resolver_principal_daemon(input: FakeDaemonInput) {
             assert_eq!(*route_channel, 1);
             assert_eq!(*route_epoch, 1);
             assert_eq!(project_root, &root1);
-            assert_eq!(harness, "opencode");
+            assert_eq!(harness, "runner");
             assert_eq!(session_id, "first-party-principal-session");
             assert_eq!(principal_id.as_deref(), Some("direct"));
         }
@@ -11282,7 +11282,7 @@ async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
         1,
         301,
         &root1,
-        "opencode",
+        "runner",
         "shared-session",
         Some(Principal::Direct),
     )
@@ -12766,7 +12766,7 @@ async fn send_route_bind_epoch(
         epoch,
         corr,
         root,
-        "opencode",
+        "runner",
         &format!("session-{route_channel}"),
         Some(Principal::Direct),
         json!({
@@ -12827,7 +12827,7 @@ async fn send_route_bind_with_session_and_doc(
         route_channel,
         corr,
         root,
-        "opencode",
+        "runner",
         session,
         Some(Principal::Direct),
         doc,

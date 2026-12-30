@@ -1581,7 +1581,13 @@ pub(super) async fn send_route_bind(
                 module_id: "aft".to_string(),
             },
             identity: BindIdentity::new(harness.to_string(), SESSION_ID.to_string()),
-            principal: Some(Principal::Direct),
+            principal: Some(if harness == "opencode" {
+                Principal::Reserved {
+                    module_id: "thalamus-harness".into(),
+                }
+            } else {
+                Principal::Direct
+            }),
             consumer_capabilities: None,
             admission_facts: Default::default(),
             scope: None,
@@ -1832,7 +1838,7 @@ fn scope_project_bind_034(project: &Path) -> Value {
     json!({
         "op": "route.bind", "route_channel": ROUTE_CHANNEL, "epoch": 1,
         "target": {"kind": "tool_provider", "module_id": "aft"},
-        "identity": {"harness": "opencode", "session": SESSION_ID},
+        "identity": {"harness": "runner", "session": SESSION_ID},
         "principal": {"kind": "direct"},
         "scope": {
             "owner": {"kind": "direct"}, "ref": "caller-owned",

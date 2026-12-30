@@ -732,6 +732,23 @@ pub(super) async fn handle_control_request(
         } => {
             let route_id = route_key(route_channel, epoch);
             let tool_provider = matches!(target, RouteTarget::ToolProvider { .. });
+            if tool_provider
+                && matches!(
+                    identity.harness.as_str(),
+                    "opencode" | "opencode2" | "pi" | "omp"
+                )
+                && !matches!(principal, Some(Principal::Reserved { .. }))
+                && !personal_permissions::marked(scope.as_ref())
+            {
+                return send_route_bind_error(
+                    tx,
+                    frame,
+                    "plugin_retired",
+                    "This version of AFT works with CortexKit's own plugin. Update it with \"ck setup --with aft\"; AFT's old plugin needs AFT 0.x.",
+                    metrics,
+                )
+                .await;
+            }
             let remote = if tool_provider {
                 match remote_calls::classify_tool_bind(
                     &identity.harness,

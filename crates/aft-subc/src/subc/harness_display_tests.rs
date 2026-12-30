@@ -143,8 +143,33 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
         (3, "pi", true, principal()),
         (4, "claude-code", true, principal()),
         (5, "claude-code", false, principal()),
-        (6, "opencode", true, Some(Principal::Unverified)),
+        (6, "runner", true, Some(Principal::Unverified)),
         (7, "pi", false, principal()),
+        (8, "antigravity", true, principal()),
+        (
+            9,
+            "pi",
+            true,
+            Some(Principal::Reserved {
+                module_id: "thalamus-pi".into(),
+            }),
+        ),
+        (
+            10,
+            "broca",
+            true,
+            Some(Principal::Reserved {
+                module_id: "broca".into(),
+            }),
+        ),
+        (
+            11,
+            "opencode",
+            true,
+            Some(Principal::Reserved {
+                module_id: "unlisted-module".into(),
+            }),
+        ),
     ] {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
             route_channel: channel,
@@ -188,7 +213,11 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
             call["consumer_capabilities"] = json!([CAPABILITY]);
         }
         send(&mut daemon, FrameType::Request, channel, 1, 21, call).await;
-        replies.push(receive(&mut daemon, channel, 21).await);
+        let reply = receive(&mut daemon, channel, 21).await;
+        assert_eq!(reply.header.ty, FrameType::Response);
+        let result: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(result["isError"], false, "{harness}: {result}");
+        replies.push(reply);
         if [2, 3, 7].contains(&channel) {
             send(
                 &mut daemon,
@@ -227,6 +256,11 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
     assert_eq!(replies[3].body, replies[4].body);
     assert!(values[5].get("_meta").is_none());
     assert!(values[6].get("_meta").is_none());
+    for value in &values[7..10] {
+        assert_eq!(value["structuredContent"]["content"], "note", "{value}");
+    }
+    assert!(values[10].get("_meta").is_none());
+    assert!(values[10].get("structuredContent").is_none());
     for (index, catalog) in catalogs.iter().enumerate() {
         let names: Vec<_> = catalog["tools"]
             .as_array()

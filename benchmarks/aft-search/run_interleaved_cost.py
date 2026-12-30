@@ -5,6 +5,10 @@ Each of the 20 ordered slots runs the same 108 requests with one caller and
 eight callers in separate fresh daemons, corpus copies and stores. All builds
 finish before measurement. Index setup is outside timing, but each query list
 is issued only once, without preliminary query warmup or a second query pass.
+
+Both revisions must have identical broker sources. A revision whose broker
+binds as the old OpenCode plugin cannot be compared with one that binds as a
+runner session.
 """
 from __future__ import annotations
 

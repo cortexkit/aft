@@ -3,6 +3,12 @@ use super::super::*;
 const META: &str = "cortexkit/harness-permission";
 const CH: u16 = 21;
 
+pub(super) fn harness_host() -> Principal {
+    Principal::Reserved {
+        module_id: "thalamus-harness".into(),
+    }
+}
+
 #[cfg(unix)]
 #[path = "personal/vectors.rs"]
 mod vectors;
@@ -80,9 +86,7 @@ async fn bind_chat_configured(
     config: Value,
 ) {
     write_bind_project_config(root, &config);
-    let host = Principal::Reserved {
-        module_id: "thalamus-harness".into(),
-    };
+    let host = harness_host();
     let mut stamp = json!({
         "kind":kind, "ref":session, "scope_epoch":1,
         "owner":host, "owner_authorized":false, "project_id":"ignored-personal-project",
@@ -129,20 +133,32 @@ async fn bind_chat_configured(
 
 #[test]
 fn personal_subagent_reads_and_asks_before_editing() {
-    run_subc_bridge_test(
+    personal_subagent_read_and_edit(
         "personal_subagent_reads_and_asks_before_editing",
+        "opencode2",
+    );
+}
+
+#[test]
+fn personal_pi_subagent_reads_and_asks_before_editing() {
+    personal_subagent_read_and_edit("personal_pi_subagent_reads_and_asks_before_editing", "pi");
+}
+
+fn personal_subagent_read_and_edit(name: &'static str, harness: &'static str) {
+    run_subc_bridge_test(
+        name,
         Duration::from_secs(60),
-        |input| async move {
+        move |input| async move {
             let FakeDaemonSession {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
-            bind_at(&mut stream, &root1, CH + 1, 410).await;
+            bind_personal(&mut stream, &root1, CH + 1, 410, harness).await;
             bind_chat(
                 &mut stream,
                 &root1,
                 CH,
                 411,
-                "opencode",
+                harness,
                 "worker",
                 "personal-subagent",
             )

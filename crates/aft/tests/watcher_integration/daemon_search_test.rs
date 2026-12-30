@@ -158,7 +158,7 @@ impl Daemon {
             target: RouteTarget::ToolProvider {
                 module_id: "aft".into(),
             },
-            identity: BindIdentity::new("opencode", session),
+            identity: BindIdentity::new("runner", session),
             principal: Some(Principal::Direct),
             consumer_capabilities: None,
             admission_facts: Default::default(),

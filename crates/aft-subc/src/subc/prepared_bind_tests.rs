@@ -128,7 +128,9 @@ async fn real_bind_dispatch_scope_survives_config_edits_before_executor_admissio
                 module_id: "aft".into(),
             },
             identity: subc_protocol::BindIdentity::new("pi", "prepared-bind"),
-            principal: Some(subc_protocol::Principal::Direct),
+            principal: Some(subc_protocol::Principal::Reserved {
+                module_id: "thalamus-harness".into(),
+            }),
             consumer_capabilities: None,
             admission_facts: Default::default(),
             scope: None,

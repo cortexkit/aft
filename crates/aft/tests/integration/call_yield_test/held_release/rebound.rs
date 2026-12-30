@@ -30,7 +30,7 @@ async fn bind_at(
         stream,
         root,
         channel,
-        BindIdentity::new("opencode", NOTICE_SESSION),
+        BindIdentity::new("runner", NOTICE_SESSION),
         broca(),
         consumer,
         head_at(epoch),

@@ -204,7 +204,7 @@ async fn remote_wire_admission_audit_read_and_pairing_custody() {
     );
     let exercise = async {
         let mut daemon = edit_lifetime::Peer::start(daemon).await;
-        let mut local = bind(90, "opencode", Value::Null, root.as_path(), "tool_provider");
+        let mut local = bind(90, "runner", Value::Null, root.as_path(), "tool_provider");
         local["principal"] = json!({"kind":"direct"});
         reply(daemon.call(0, 1, local).await);
         for (channel, pairing, caps) in [
@@ -615,7 +615,7 @@ async fn outside_project_does_not_change_remote_folder_consent() {
     );
     let exercise = async {
         let mut peer = edit_lifetime::Peer::start(daemon).await;
-        let mut local = bind(90, "opencode", Value::Null, root.as_path(), "tool_provider");
+        let mut local = bind(90, "runner", Value::Null, root.as_path(), "tool_provider");
         local["principal"] = json!({"kind":"direct"});
         reply(peer.call(0, 1, local).await);
         reply(

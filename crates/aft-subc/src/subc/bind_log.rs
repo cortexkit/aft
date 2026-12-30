@@ -400,7 +400,13 @@ mod tests {
                 &["tool-result/v1".into(), "held-reply/v1".into()],
             );
             bind(&None, "mcp", &[]);
-            bind(&Some(Principal::Direct), "pi", &["tool-result/v1".into()]);
+            bind(
+                &Some(Principal::Reserved {
+                    module_id: "thalamus-harness".into(),
+                }),
+                "pi",
+                &["tool-result/v1".into()],
+            );
             bind(&Some(Principal::Direct), "aft-gh-shim", &[]);
             bind(
                 &principal,

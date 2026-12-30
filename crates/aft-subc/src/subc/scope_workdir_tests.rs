@@ -132,7 +132,7 @@ pub(super) fn bind_observed_with_scope_setup(
                     target: RouteTarget::ToolProvider {
                         module_id: "aft".into(),
                     },
-                    identity: subc_protocol::BindIdentity::new("opencode", "folder-session"),
+                    identity: subc_protocol::BindIdentity::new("runner", "folder-session"),
                     principal: principal.clone(),
                     consumer_capabilities: None,
                     admission_facts: Default::default(),
@@ -241,7 +241,7 @@ pub(super) fn bind_observed_with_scope_setup(
             assert_eq!(completion.identity.scope, scope);
             assert_eq!(
                 completion.identity.trust,
-                trust_for_bind("opencode", &principal)
+                trust_for_bind("runner", &principal)
             );
             match &completion.identity.spawn_principal {
                 AuthenticatedPrincipal::RouteBind {
@@ -716,7 +716,7 @@ fn scope_workdir_stamp_selects_project_config_instead_of_bind_config() {
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(
             config_dir.join("aft.jsonc"),
-            json!({"harnesses": {"opencode": {"disabled_tools": [tool]}}}).to_string(),
+            json!({"harnesses": {"runner": {"disabled_tools": [tool]}}}).to_string(),
         )
         .unwrap();
     }
@@ -754,7 +754,7 @@ fn scope_workdir_stamp_recovers_legacy_catalog_state_for_same_path() {
     // The daemon's project id deliberately differs and must not become the key.
     let legacy_key = PolicyKey {
         project_root: project.display().to_string(),
-        harness: "opencode".into(),
+        harness: "runner".into(),
         session: "folder-session".into(),
         principal: "direct".into(),
         owner: serde_json::to_string(&Principal::Direct).unwrap(),

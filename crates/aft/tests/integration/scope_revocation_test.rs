@@ -253,7 +253,7 @@ async fn bind_route_as(
             target: RouteTarget::ToolProvider {
                 module_id: "aft".into(),
             },
-            identity: BindIdentity::new("opencode", session),
+            identity: BindIdentity::new("runner", session),
             principal: Some(principal),
             consumer_capabilities: None,
             admission_facts: Default::default(),

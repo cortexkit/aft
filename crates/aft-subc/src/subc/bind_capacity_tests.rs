@@ -46,7 +46,7 @@ async fn exhausted_bind(tool: bool, completion_capacity: bool) {
                     module_id: "aft".into(),
                 }
             },
-            identity: subc_protocol::BindIdentity::new("pi", "capacity"),
+            identity: subc_protocol::BindIdentity::new("runner", "capacity"),
             principal: Some(Principal::Direct),
             consumer_capabilities: None,
             admission_facts: Default::default(),

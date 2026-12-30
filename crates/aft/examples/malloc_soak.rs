@@ -86,6 +86,16 @@ async fn bind(
     corr: &mut u64,
     out: &Path,
 ) {
+    let (harness, principal) = if matches!(target, RouteTarget::ToolProvider { .. }) {
+        (
+            "broca",
+            Principal::Reserved {
+                module_id: "broca".into(),
+            },
+        )
+    } else {
+        ("aft", Principal::Direct)
+    };
     request(
         stream,
         0,
@@ -95,9 +105,9 @@ async fn bind(
                 route_channel: channel,
                 epoch: 1,
                 target,
-                identity: BindIdentity::new("opencode", format!("malloc-soak-{channel}")),
+                identity: BindIdentity::new(harness, format!("malloc-soak-{channel}")),
                 consumer_capabilities: None,
-                principal: Some(Principal::Direct),
+                principal: Some(principal),
                 admission_facts: Default::default(),
                 scope: None,
                 role_versions: None,

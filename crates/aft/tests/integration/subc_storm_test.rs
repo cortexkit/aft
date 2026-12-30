@@ -2362,7 +2362,7 @@ fn send_bind_epoch(
             target: RouteTarget::ToolProvider {
                 module_id: "aft".to_string(),
             },
-            identity: BindIdentity::new("opencode".to_string(), session.to_string()),
+            identity: BindIdentity::new("runner".to_string(), session.to_string()),
             consumer_capabilities: None,
             principal: Some(Principal::Direct),
             admission_facts: Default::default(),
@@ -2393,7 +2393,7 @@ async fn write_measure_bind(
             target: RouteTarget::ToolProvider {
                 module_id: "aft".to_string(),
             },
-            identity: BindIdentity::new("opencode".to_string(), session.to_string()),
+            identity: BindIdentity::new("runner".to_string(), session.to_string()),
             consumer_capabilities: None,
             principal: Some(Principal::Direct),
             admission_facts: Default::default(),

@@ -24,7 +24,7 @@ async fn bind_scoped_worker(stream: &mut tokio::net::TcpStream, root: &std::path
             target: RouteTarget::ToolProvider {
                 module_id: "aft".into(),
             },
-            identity: BindIdentity::new("opencode", "confine-admission-worker"),
+            identity: BindIdentity::new("runner", "confine-admission-worker"),
             principal: Some(Principal::Direct),
             consumer_capabilities: None,
             admission_facts: Default::default(),
