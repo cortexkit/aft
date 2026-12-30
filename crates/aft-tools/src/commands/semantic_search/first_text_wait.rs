@@ -271,6 +271,9 @@ mod tests {
             crate::config::Config {
                 project_root: Some(root.clone()),
                 storage_dir: Some(base.join("storage")),
+                file_access: crate::config::FileAccessConfig {
+                    outside_project: crate::config::OutsideProject::Ask,
+                },
                 ..Default::default()
             },
         ));
