@@ -1,7 +1,7 @@
 use super::super::*;
 
 const META: &str = "cortexkit/harness-permission";
-pub(super) const CH: u16 = 21;
+pub(in crate::subc_bridge_test) const CH: u16 = 21;
 
 #[cfg(unix)]
 #[path = "personal/vectors.rs"]
@@ -14,7 +14,10 @@ mod outside;
 #[path = "personal/read_rules.rs"]
 mod read_rules;
 
-pub(super) async fn bind(stream: &mut tokio::net::TcpStream, root: &std::path::Path) {
+pub(in crate::subc_bridge_test) async fn bind(
+    stream: &mut tokio::net::TcpStream,
+    root: &std::path::Path,
+) {
     bind_at(stream, root, CH, 410).await;
 }
 
@@ -69,7 +72,7 @@ async fn bind_chat(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn bind_chat_configured(
+pub(in crate::subc_bridge_test) async fn bind_chat_configured(
     stream: &mut tokio::net::TcpStream,
     root: &std::path::Path,
     channel: u16,
@@ -736,7 +739,7 @@ fn decode_question(frame: Frame, channel: u16) -> (u64, Value) {
     (frame.header.corr, body["params"]["_meta"][META].clone())
 }
 
-pub(super) async fn approved_tool(
+pub(in crate::subc_bridge_test) async fn approved_tool(
     stream: &mut tokio::net::TcpStream,
     corr: u64,
     name: &str,

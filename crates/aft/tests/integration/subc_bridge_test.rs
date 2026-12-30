@@ -44,6 +44,7 @@ mod management_surface;
 mod readiness;
 mod repeat_breaker;
 mod worker_wait_limit;
+use readiness::personal;
 use readiness::{ack_catalog_update, empty_hello_ack, read_ready_catalog_update};
 
 static BRIDGE_STATE: OnceLock<Mutex<Option<Arc<BridgeState>>>> = OnceLock::new();
