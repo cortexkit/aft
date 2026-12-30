@@ -31,6 +31,8 @@ use super::super::wire::Target;
 const GOLDENS: &str = include_str!("../../tests/fixtures/secret/secret-use-v1.jsonl");
 pub const NONCE: &str = "fake-aft-launch-nonce";
 
+pub type ReplyBytes = zeroize::Zeroizing<Vec<u8>>;
+
 type PendingKey = (String, String, String, String, String);
 
 pub fn golden(index: usize) -> Value {

@@ -2,6 +2,7 @@ use super::*;
 use aft::local_secret::sudo_approval::test_support;
 use aft::protocol::{RawRequest, Response};
 use aft::secret::vault::SecretUseTransport;
+use aft_net::secret::transport::fake::ReplyBytes;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -57,14 +58,14 @@ struct Vault {
 }
 
 impl SecretUseTransport for Vault {
-    fn secret_use(&self, _: Value) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    fn secret_use(&self, _: Value) -> Result<ReplyBytes, String> {
         panic!("the password request must stay in the typed local route")
     }
 
     fn secret_local_use(
         &self,
         request: &aft::local_secret::statement::Request,
-    ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    ) -> Result<ReplyBytes, String> {
         let body = request.to_params();
         let target = &body["target"];
         assert_eq!(body["name"], "backup");
@@ -85,13 +86,13 @@ impl SecretUseTransport for Vault {
             json!({"status":"approval_required","request_id":CARD_ID,"expires_at_ms":aft::secret::vault::now_ms() + 20_000})
         } else {
             match &self.mode {
-                ReplyMode::No => return Ok(zeroize::Zeroizing::new(json!({"result":{"error":{"code":"pending_limit","class":"transient","reason":"declined"}}}).to_string().into_bytes())),
+                ReplyMode::No => return Ok(ReplyBytes::new(json!({"result":{"error":{"code":"pending_limit","class":"transient","reason":"declined"}}}).to_string().into_bytes())),
                 ReplyMode::Replace(replacement) => fs::rename(replacement, &self.program).unwrap(),
                 ReplyMode::Yes => {}
             }
             json!({"status":"released","kind":"agent_api_key","use":"program_input","value":PASSWORD})
         };
-        Ok(zeroize::Zeroizing::new(
+        Ok(ReplyBytes::new(
             json!({"result":result}).to_string().into_bytes(),
         ))
     }
