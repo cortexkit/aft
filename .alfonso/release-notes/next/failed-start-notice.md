@@ -1,0 +1,1 @@
+- When a command can't start, the agent reads that once, with the reason, and no longer that its output is withheld.

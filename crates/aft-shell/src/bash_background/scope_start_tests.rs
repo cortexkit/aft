@@ -40,6 +40,84 @@ fn registry_with_fake_launcher(root: &Path) -> BgTaskRegistry {
     registry
 }
 
+#[test]
+fn task_scope_failed_placement_notice_and_saved_reason_hide_chat_secrets() {
+    use super::super::{with_spawn_receipt, SpawnReceipt, StartupOutcome, TaskSlot};
+
+    const SESSION: &str = "failed-placement";
+    const SECRET: &str = "placement-fixture-7821";
+    for scrub in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let registry = registry_with_fake_launcher(root.path());
+        let mask = if scrub {
+            registry.set_local_secret_scrubbing(true);
+            let scope = serde_json::from_value(serde_json::json!({
+                "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+                "ref":"failed-placement-head", "scope_epoch":1, "kind":"head", "owner_authorized":true
+            })).unwrap();
+            registry
+                .register_local_secret_mask(
+                    SESSION,
+                    &scope,
+                    "0123456789abcdef0123456789abcdef",
+                    SECRET.as_bytes(),
+                )
+                .unwrap();
+            crate::log_redact::SECRET_PLACEHOLDER
+        } else {
+            SECRET
+        };
+        let receipt = Arc::new(SpawnReceipt::new(Instant::now() + Duration::from_secs(30)));
+        let error = with_spawn_receipt(receipt.clone(), || {
+            super::super::task_scope::with_placement_reader_for_test(
+                |_, _| Err(format!("scope placement failed: {SECRET}")),
+                || {
+                    registry.spawn_with_shell_in_slot_typed(
+                        SpawnPlan::Unsandboxed,
+                        "touch payload-ran",
+                        super::super::BashShell::Bash,
+                        "/bin/bash".into(),
+                        SESSION.into(),
+                        root.path().into(),
+                        HashMap::new(),
+                        super::super::HardKill::Default,
+                        None,
+                        root.path().into(),
+                        TaskSlot::Foreground,
+                        false,
+                        false,
+                        Some(root.path().into()),
+                        true,
+                    )
+                },
+            )
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), format!("scope placement failed: {mask}"));
+        let StartupOutcome::Task(task_id) = receipt.expire() else {
+            panic!("scope placement runs after the receipt commits");
+        };
+        let notices = registry.drain_completions_for_session(Some(SESSION));
+        assert_eq!(notices.len(), 1);
+        let expected = format!("Command did not run: scope placement failed: {mask}");
+        assert_eq!(notices[0].output_preview, expected);
+        let task = registry.task(&task_id).unwrap();
+        let saved = super::super::persistence::read_task(&task.paths.json).unwrap();
+        assert_eq!(
+            saved.no_start_completion_text().as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(saved.status, BgTaskStatus::Failed);
+        // A watch can request a terminal snapshot without a saved notice.
+        task.lock_state().unwrap().metadata.completion_preview = None;
+        let snapshot = registry.completion_snapshot_for_task(&task).unwrap();
+        assert_eq!(snapshot.output_preview, expected);
+        assert!(snapshot.status_reason.is_none());
+        assert!(!root.path().join("payload-ran").exists());
+        registry.shutdown();
+    }
+}
+
 /// The plan of a command that the person approved to run outside the sandbox.
 fn host_plan(request: &HashMap<String, String>) -> SpawnPlan {
     SpawnPlan::Host {
@@ -428,6 +506,7 @@ fn task_scope_failed_start_keeps_the_unenforced_warning_once_in_a_terminal() {
             crossbeam_channel::unbounded().0,
             &mut handles,
             &mut None,
+            &mut false,
             &mut None,
             &mut |_| Ok(()),
             false,

@@ -1,6 +1,5 @@
 use super::super::{
-    commit_spawn_receipt, memory_limit::windows::Job, spawn_receipt_committed, BashShell, HardKill,
-    TaskSlot,
+    commit_spawn_receipt, memory_limit::windows::Job, BashShell, HardKill, TaskSlot,
 };
 use super::*;
 
@@ -365,19 +364,21 @@ impl BgTaskRegistry {
             Err(error) => {
                 tracing::warn!(task_id = %task_id, error = %error, "failed to spawn a background bash task");
                 let error = super::super::start_error::text(error, !slot.holds_slot());
-                if spawn_receipt_committed() {
-                    metadata.notify_on_completion = true;
-                    metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
-                    let _ = self.persist_task(&paths, &metadata);
-                    self.register_failed_local_launch(&metadata, &paths, canonical_project_root);
-                } else {
-                    let _ = delete_task_bundle(&paths);
-                }
+                metadata.command_not_started = true;
+                let error = self.finish_local_launch_failure(
+                    &mut metadata,
+                    &paths,
+                    canonical_project_root,
+                    &error,
+                    &completion_secrets.values,
+                );
                 return Err(error.into());
             }
         };
 
         let child_pid = child.id();
+        let mut payload_may_have_run =
+            !suspended && !matches!(&spawn_plan, SpawnPlan::WindowsHost(_));
         child.declare_agent();
         if let (Some(runtime), Some(job)) = (local_proxy, &local_secret_job) {
             if let Err(error) =
@@ -385,6 +386,14 @@ impl BgTaskRegistry {
             {
                 let _ = child.kill();
                 let _ = child.wait();
+                metadata.command_not_started = !payload_may_have_run;
+                let error = self.finish_local_launch_failure(
+                    &mut metadata,
+                    &paths,
+                    canonical_project_root,
+                    &error,
+                    &completion_secrets.values,
+                );
                 return Err(error.into());
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -392,11 +401,12 @@ impl BgTaskRegistry {
         }
         // A bot write counts only from the running process that this launch is
         // tied to, so tie it before the command may start.
-        let release = |metadata: &PersistedTask, child: &mut _| {
+        let mut release = |metadata: &PersistedTask, child: &mut _| {
             crate::gh_shim_ticket::seal_spawn(metadata);
             if let Some(watch) = settings_watch.as_ref().filter(|_| suspended) {
                 watch.starts();
             }
+            payload_may_have_run = true;
             release_piped_child(child, &spawn_plan, &paths, &env, suspended)
         };
         let released = if windows_job.is_some() {
@@ -456,7 +466,14 @@ impl BgTaskRegistry {
             }
             let _ = child.kill();
             let _ = child.wait();
-            self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
+            metadata.command_not_started = !payload_may_have_run;
+            let error = self.finish_local_launch_failure(
+                &mut metadata,
+                &paths,
+                canonical_project_root,
+                &error,
+                &completion_secrets.values,
+            );
             return Err(error.into());
         }
         if let Some(monitor) =

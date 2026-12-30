@@ -407,6 +407,12 @@ fn a_start_without_a_file_handle_says_so_and_other_causes_keep_their_text() {
             reply.data["message"],
             format!("failed to spawn {words} command: {other}")
         );
+        // The stdin dispatcher waits for the launch result and never hands
+        // back a starting task ID. There is no separate completion to send.
+        assert!(ctx.bash_background().list(0).is_empty());
+        assert!(!ctx
+            .bash_background()
+            .has_completions_for_session(Some("no-handles")));
     }
 }
 

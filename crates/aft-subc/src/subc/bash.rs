@@ -3468,6 +3468,10 @@ fn submit_admitted_bash(
                 || capture_target.is_some()
                     && (cancel.connection.is_cancelled() || cancel.route.is_cancelled()))
         {
+            // The held call was answered elsewhere. Release any local launch
+            // failure now rather than waiting for the reply watchdog to drop
+            // its reference to the startup timing data.
+            receipt.select_launch_reply(None);
             if claim.try_claim_for_wait_task() {
                 if let Some(target) = capture_target.take() {
                     let _ =
@@ -3713,8 +3717,9 @@ fn submit_admitted_bash(
                 }
             }
             Err(_) => {
-                let result = bash_result_from_response(spawn_response, &format_context);
+                let mut result = bash_result_from_response(spawn_response, &format_context);
                 let fatal = response_is_fatal_panic(&result.response);
+                receipt.select_launch_reply(Some(&mut result.response));
                 send_bash_deferred_completion(
                     &completion_tx,
                     &task_metrics,
@@ -9077,63 +9082,119 @@ mod grant_path_tests {
     }
 
     #[cfg(unix)]
-    fn failing_local_background_stub(req: RawRequest, ctx: &AppContext) -> Response {
-        crate::bash_background::spawn_with_secrets(
-            &req.id,
-            req.session(),
-            req.worker_session(),
-            "printf must-not-run",
-            crate::bash_background::BashShell::default(),
-            "/bin/bash".into(),
-            Some(
-                ctx.config()
-                    .project_root
-                    .as_ref()
-                    .unwrap()
-                    .join("missing-workdir"),
-            ),
-            None,
-            crate::bash_background::HardKill::Default,
-            ctx,
-            true,
-            true,
-            false,
-            false,
-            24,
-            80,
-            vec![],
-            false,
-            None,
-            None,
-            None,
+    fn failing_local_start_stub(req: RawRequest, ctx: &AppContext) -> Response {
+        let timing = BASH_TIMING_FOR_TEST.with(|slot| slot.borrow().clone().unwrap());
+        crate::bash_background::start_error::fault::with_errno_at_start(
+            move || {
+                timing.committed.notify_one();
+                BashTimingForTest::wait(&timing.result, "failed start release");
+                libc::EAGAIN
+            },
+            || crate::commands::bash::handle(&req, ctx),
         )
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn background_local_spawn_failure_is_not_pushed_to_the_plugin_again() {
-        let (_dir, root) = super::super::test_support::test_root("local-spawn-refusal");
+    async fn bash_local_spawn_failure_reaches_the_service_client_once() {
+        for (background, handed_off, message) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            for scrub in [false, true] {
+                assert_local_start_failure_delivery(background, handed_off, message, scrub).await;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn assert_local_start_failure_delivery(
+        background: bool,
+        handed_off: bool,
+        message: bool,
+        scrub: bool,
+    ) {
+        use crate::bash_background::persistence::read_task;
+        use aft_engine::test_bridge::bash_remote::BgTaskTestExt as _;
+        const SESSION: &str = "deadline-session";
+
+        let (dir, root) = super::super::test_support::test_root("local-spawn-refusal");
         let ctx = super::super::test_support::test_ctx();
         ctx.update_config(|config| {
             config.project_root = Some(root.as_path().into());
+            config.storage_dir = Some(dir.path().join("storage"));
             config.sandbox.profile.head = crate::config::SandboxMode::Off;
             config.experimental_bash_background = true;
         });
+        let (push_tx, mut pushes) = mpsc::unbounded_channel();
+        ctx.set_progress_sender(Some(Arc::new(Box::new(move |frame| {
+            if let crate::protocol::PushFrame::BashCompleted(completion) = frame {
+                let _ = push_tx.send(completion);
+            }
+        }))));
         let executor = Arc::new(Executor::new());
         executor.register_actor(root.clone(), ctx.clone());
-        let mut replies = deadline_test_call(
-            &executor,
-            &root,
-            failing_local_background_stub,
-            json!({"command":"printf must-not-run", "background":true}),
-        );
+        let timing = BashTimingForTest::new(Instant::now());
+        BashTimingForTest::release(&timing.admission);
+        let mut replies = with_bash_timing_for_test(Some(timing.clone()), || {
+            deadline_test_call(
+                &executor,
+                &root,
+                failing_local_start_stub,
+                json!({"command":"printf must-not-run", "background":background, "wait":message}),
+            )
+        });
+        tokio::select! {
+            _ = BashTimingForTest::event(&timing.committed, "process creation attempted") => {},
+            early = replies.recv() => panic!("launch did not reach the injected error: {:?}", early.map(|reply| copy_response(reply.response_for_test()))),
+        }
+        if scrub {
+            // Register before the failure is recorded. Registering earlier
+            // would require starting the output-reader binary, which this
+            // service unit test (unlike the shell fixture) does not provide.
+            let registry = ctx.bash_background();
+            registry.set_local_secret_scrubbing(true);
+            let scope = serde_json::from_value(json!({
+                "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+                "ref":"start-test", "scope_epoch":1, "kind":"head", "owner_authorized":true
+            }))
+            .unwrap();
+            registry
+                .register_local_secret_mask(
+                    SESSION,
+                    &scope,
+                    "0123456789abcdef0123456789abcdef",
+                    b"chat-value-2571",
+                )
+                .unwrap();
+        }
+        if message {
+            // While starting, there is no foreground wait to detach. A pending
+            // message cannot turn a subsequent inline failure into a handoff.
+            assert!(!ctx.bash_background().request_wait_mode_detach(SESSION));
+        }
+        if handed_off {
+            timing.startup.fire.notify_one();
+        } else {
+            BashTimingForTest::release(&timing.result);
+        }
         let done = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
         let response = done.response_for_test();
-        assert_eq!(response.data["code"], "execution_failed", "{response:?}");
-        assert!(response.data.get("task_id").is_none());
+        let io_reason = std::io::Error::from_raw_os_error(libc::EAGAIN).to_string();
+        if handed_off {
+            assert!(response.success, "{response:?}");
+            assert!(response.data["task_id"].is_string());
+            assert!(!done.text_for_test().unwrap().contains(&io_reason));
+        } else {
+            assert_eq!(response.data["code"], "execution_failed", "{response:?}");
+            assert_eq!(done.text_for_test().unwrap().matches(&io_reason).count(), 1);
+        }
         assert!(
             response.data.get("bg_completions").is_none(),
             "{response:?}"
@@ -9141,21 +9202,41 @@ mod grant_path_tests {
         let mut frame = done.reply_frame_for_test(BindTrust::FirstParty.into());
         drop(done);
         frame.prepare_client_delivery().unwrap();
-        // The failure did not expose a task ID. Check the registry's task,
-        // not an ID inferred from the refusal text.
+        frame.finish_ack_write(true);
+        if handed_off {
+            BashTimingForTest::release(&timing.result);
+            let notice = tokio::time::timeout(Duration::from_secs(30), pushes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let text =
+                super::super::bash_notice_text::completion(&serde_json::to_value(notice).unwrap());
+            assert!(text.contains("Command did not run:"), "{text}");
+            assert_eq!(text.matches(&io_reason).count(), 1, "{text}");
+            assert!(!text.contains("withheld"), "{text}");
+        }
         let tasks = ctx.bash_background().list(0);
         assert_eq!(tasks.len(), 1);
         let task = &tasks[0].info.task_id;
-        frame.finish_ack_write(true);
-        wait_for_task_state(&ctx, "local failure acknowledged", |registry| {
-            registry
-                .notice_metadata(task)
-                .is_some_and(|meta| meta.completion_delivered)
-        })
-        .await;
-        assert!(!ctx
-            .bash_background()
-            .has_completions_for_session(Some("deadline-session")));
+        if !handed_off {
+            wait_for_task_state(&ctx, "local failure acknowledged", |registry| {
+                registry
+                    .notice_metadata(task)
+                    .is_some_and(|meta| meta.completion_delivered)
+            })
+            .await;
+            assert!(!ctx
+                .bash_background()
+                .has_completions_for_session(Some(SESSION)));
+        }
+        let task = ctx.bash_background().test_task(task).unwrap();
+        let record = read_task(&task.paths().json).unwrap();
+        assert_eq!(record.completion_delivered, !handed_off);
+        assert!(record
+            .no_start_completion_text()
+            .unwrap()
+            .contains(&io_reason));
+        assert!(pushes.try_recv().is_err(), "duplicate completion push");
     }
 
     /// The runner refuses a background job while the launch reply is on its way

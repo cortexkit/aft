@@ -750,7 +750,11 @@ impl BgTaskRegistry {
                 reader,
             )
         };
+        // Direct sudo and program-input launches do not use the shell's
+        // identity gate. A setup error there need not mean nothing ran.
+        let mut payload_may_have_run = host_sudo || program_input;
         let child_result = spawn_child(scope.as_ref(), &mut reader).and_then(|mut child| {
+            payload_may_have_run |= child.stdin.is_none();
             if let (Some(launch), Some(marks)) = (scope.as_ref(), &capture_marks) {
                 let detached = reader.as_ref().map(|reader| (&paths, reader));
                 let retry = if program_input {
@@ -775,19 +779,33 @@ impl BgTaskRegistry {
             Err(error) => {
                 tracing::warn!(task_id = %task_id, error = %error, "failed to spawn a background bash task");
                 let error = super::super::start_error::text(error, !slot.holds_slot());
-                if super::super::spawn_receipt_committed() {
-                    metadata.notify_on_completion = true;
-                    metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
-                    let _ = self.persist_task(&paths, &metadata);
-                    self.register_failed_local_launch(&metadata, &paths, canonical_project_root);
-                } else {
-                    let _ = delete_task_bundle(&paths);
-                }
+                // These refusals come from checking that the approval still
+                // stands or from failing to create sudo, before its monitor runs.
+                let sudo_refused_before_spawn = host_sudo
+                    && error.split_once(": ").is_some_and(|(code, _)| {
+                        matches!(
+                            code,
+                            "sudo_not_started"
+                                | "secret_asker_ended"
+                                | "secret_card_withdrawn"
+                                | "secret_approval_ran_out"
+                                | "secret_route_lost"
+                        )
+                    });
+                metadata.command_not_started = !payload_may_have_run || sudo_refused_before_spawn;
+                let error = self.finish_local_launch_failure(
+                    &mut metadata,
+                    &paths,
+                    canonical_project_root,
+                    &error,
+                    &completion_secrets.values,
+                );
                 return Err(error.into());
             }
         };
 
         let child_pid = child.id();
+        payload_may_have_run |= child.stdin.is_none();
         child.declare_agent();
         #[cfg(target_os = "linux")]
         if scope.is_some() {
@@ -800,7 +818,14 @@ impl BgTaskRegistry {
                         let _ = scope.stop();
                     }
                     let _ = child.wait();
-                    self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
+                    metadata.command_not_started = !payload_may_have_run;
+                    let error = self.finish_local_launch_failure(
+                        &mut metadata,
+                        &paths,
+                        canonical_project_root,
+                        &error,
+                        &completion_secrets.values,
+                    );
                     return Err(error.into());
                 }
             }
@@ -824,6 +849,14 @@ impl BgTaskRegistry {
             {
                 tracing::warn!(error = %kill_error, "could not clean up the task scope after a failed launch");
             }
+            metadata.command_not_started = !payload_may_have_run;
+            let error = self.finish_local_launch_failure(
+                &mut metadata,
+                &paths,
+                canonical_project_root,
+                &error,
+                &completion_secrets.values,
+            );
             return Err(error.into());
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -848,7 +881,14 @@ impl BgTaskRegistry {
                 {
                     tracing::warn!(error = %kill_error, "could not clean up the task scope after a failed launch");
                 }
-                self.fail_memory_spawn(&mut metadata, &paths, &error, canonical_project_root);
+                metadata.command_not_started = !payload_may_have_run;
+                let error = self.finish_local_launch_failure(
+                    &mut metadata,
+                    &paths,
+                    canonical_project_root,
+                    &error,
+                    &completion_secrets.values,
+                );
                 return Err(error.into());
             }
             metadata.memory_policy = Some(monitor.policy.clone());
@@ -884,19 +924,15 @@ impl BgTaskRegistry {
                 super::super::process::terminate_pgid(child_pid as i32, None);
             }
             let _ = child.wait();
-            metadata.mark_terminal(
-                BgTaskStatus::Failed,
-                None,
-                Some("spawn aborted".to_string()),
-            );
-            let _ = self.persist_task(&paths, &metadata);
-            let _ = self.insert_rehydrated_task_with_root(
-                metadata,
-                paths.clone(),
-                true,
+            metadata.command_not_started = !payload_may_have_run;
+            let error = self.finish_local_launch_failure(
+                &mut metadata,
+                &paths,
                 canonical_project_root,
+                &format!("failed to persist background task metadata: {error}"),
+                &completion_secrets.values,
             );
-            return Err(format!("failed to persist background task metadata: {error}").into());
+            return Err(error.into());
         }
         metadata.mark_running(child_pid, child_pid as i32);
         if crate::privacy_spawn::requested(&env) {
@@ -1372,6 +1408,7 @@ impl BgTaskRegistry {
             watch.starts();
         }
         let mut spawned_pgid = None;
+        let mut payload_may_have_run = false;
         let spawned = loop {
             // Attach may choose sampling; publish that policy before opening the gate.
             #[cfg(unix)]
@@ -1400,6 +1437,7 @@ impl BgTaskRegistry {
                 self.inner.wake_tx.clone(),
                 &mut io_handles,
                 &mut spawned_pgid,
+                &mut payload_may_have_run,
                 #[cfg(unix)]
                 &mut memory_monitor,
                 #[cfg(unix)]
@@ -1418,7 +1456,10 @@ impl BgTaskRegistry {
                 && spawned.as_ref().err().map(String::as_str) == Some(PTY_SCOPE_RETRY)
             {
                 scope = None;
-                memory_monitor = Self::prepare_memory_limit(memory_limit_mib, &task_id)?;
+                match Self::prepare_memory_limit(memory_limit_mib, &task_id) {
+                    Ok(monitor) => memory_monitor = monitor,
+                    Err(error) => break Err(error),
+                }
                 continue;
             }
             break spawned;
@@ -1435,21 +1476,25 @@ impl BgTaskRegistry {
                     let _ = job.terminate();
                 }
                 tracing::warn!(task_id = %task_id, error = %error, "failed to spawn a background bash task with a PTY");
-                let error = if spawned_pgid.is_none() {
-                    RegistryError::Operation(super::super::start_error::text(error, false))
+                let error = if !payload_may_have_run {
+                    super::super::start_error::text(error, false)
                 } else {
-                    RegistryError::AfterStart(error)
+                    error
                 };
-                if super::super::spawn_receipt_committed() {
-                    metadata.notify_on_completion = true;
-                    metadata.pgid = spawned_pgid;
-                    metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.to_string()));
-                    let _ = self.persist_task(&paths, &metadata);
-                    self.register_failed_local_launch(&metadata, &paths, canonical_project_root);
+                metadata.pgid = spawned_pgid;
+                metadata.command_not_started = !payload_may_have_run;
+                let error = self.finish_local_launch_failure(
+                    &mut metadata,
+                    &paths,
+                    canonical_project_root,
+                    &error,
+                    &completion_secrets.values,
+                );
+                return Err(if payload_may_have_run {
+                    RegistryError::AfterStart(error)
                 } else {
-                    let _ = delete_task_bundle(&paths);
-                }
-                return Err(error);
+                    RegistryError::Operation(error)
+                });
             }
         };
 
@@ -1465,7 +1510,8 @@ impl BgTaskRegistry {
                     &mut runtime,
                     &mut metadata,
                     &paths,
-                    error.to_string(),
+                    &error.to_string(),
+                    &completion_secrets.values,
                 ));
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -1498,7 +1544,8 @@ impl BgTaskRegistry {
                     &mut runtime,
                     &mut metadata,
                     &paths,
-                    error.to_string(),
+                    &error.to_string(),
+                    &completion_secrets.values,
                 ));
             }
             crate::slog_warn!(
@@ -1511,7 +1558,8 @@ impl BgTaskRegistry {
                     &mut runtime,
                     &mut metadata,
                     &paths,
-                    error.agent_text(),
+                    &error.agent_text(),
+                    &completion_secrets.values,
                 ));
             }
         }
@@ -1683,7 +1731,8 @@ impl BgTaskRegistry {
         runtime: &mut super::super::pty_runtime::PtyRuntime,
         metadata: &mut PersistedTask,
         paths: &TaskPaths,
-        error: String,
+        error: &str,
+        secrets: &crate::log_redact::SecretValues,
     ) -> RegistryError {
         runtime.abort_bootstrap();
         self.inner
@@ -1691,20 +1740,15 @@ impl BgTaskRegistry {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&metadata.task_id);
-        metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
-        let _ = self.persist_task(paths, metadata);
         crate::gh_shim_ticket::revoke_task(&metadata.task_id);
-        if super::super::spawn_receipt_committed() {
-            let root = canonicalized_path(
-                metadata
-                    .project_root
-                    .as_deref()
-                    .unwrap_or(&metadata.workdir),
-            );
-            self.register_failed_local_launch(metadata, paths, root);
-        } else {
-            let _ = delete_task_bundle(paths);
-        }
-        error.into()
+        let root = canonicalized_path(
+            metadata
+                .project_root
+                .as_deref()
+                .unwrap_or(&metadata.workdir),
+        );
+        metadata.command_not_started = true;
+        self.finish_local_launch_failure(metadata, paths, root, error, secrets)
+            .into()
     }
 }
