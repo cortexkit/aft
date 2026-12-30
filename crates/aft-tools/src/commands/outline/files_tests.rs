@@ -132,7 +132,7 @@ fn outline_files_keeps_an_unreadable_leaf_with_its_line_count_gap() {
     let root = temp.path().canonicalize().unwrap();
     let file = root.join("unreadable.txt");
     std::fs::write(&file, "a line\n").unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::File::open(&file).is_ok() {
         eprintln!("skipped permission assertion: this test runs with privilege to read mode 000");
         return;

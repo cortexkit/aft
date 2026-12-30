@@ -44,7 +44,7 @@ impl Reads {
         listed_files: &HashSet<PathBuf>,
         include_tests: bool,
         skipped_files: &mut Vec<SkippedFile>,
-    ) -> Result<(), Response> {
+    ) -> Result<(), Box<Response>> {
         let config = ctx.config();
         for file in std::mem::take(&mut discovery.files) {
             let path = Path::new(&file);
@@ -54,6 +54,7 @@ impl Reads {
                 .then(|| {
                     crate::bounded_io::with_optional_read(|| {
                         ctx.validate_discovered_outline_path(&req.id, req.session(), path)
+                            .map_err(Box::new)
                     })
                 })
                 .flatten();
@@ -95,7 +96,7 @@ impl Reads {
         &mut self,
         path: &Path,
         leaf_request: Option<&str>,
-    ) -> Result<(OutlineFileContentStats, bool), Response> {
+    ) -> Result<(OutlineFileContentStats, bool), Box<Response>> {
         if self.stopped || super::outline_test_deadline(self.examined) || near_deadline() {
             self.stopped = true;
             self.unread += 1;
@@ -127,7 +128,9 @@ impl Reads {
                         }) {
                             // A leaf whose name can be reached but whose bytes
                             // cannot be read remains a row with an unknown count.
-                            crate::bounded_io::probe_access(&id, &path).map(|()| (unknown(), None))
+                            crate::bounded_io::probe_access(&id, &path)
+                                .map(|()| (unknown(), None))
+                                .map_err(Box::new)
                         } else {
                             Ok((unknown(), None))
                         }

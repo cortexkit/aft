@@ -1860,7 +1860,7 @@ fn handle_outline_files_mode(
             include_tests,
             &mut skipped_files,
         ) {
-            return response;
+            return *response;
         }
         // A file listed for an earlier target keeps its one row, and a folder
         // left with nothing but such files gets no row of its own.
