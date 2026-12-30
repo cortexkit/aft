@@ -260,7 +260,7 @@ jobs:
           # Also exercise Homebrew, Xcode and a caller replaced while a card is open.
           # A skipped case must not count.
           grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored;' "$log"
-          ! grep -q '^skipped: ' "$log"
+          ! grep -Eq '(^|[[:space:]])skipped: ' "$log"
       - name: Ask before a listed program starts, with the program as it ships
         shell: bash
         env:

@@ -74,7 +74,10 @@ impl OtherGit {
         ));
         fs::write(
             root.join("home/.gitconfig"),
-            format!("[credential]\n\thelper = !{}\n", quoted(&helper)),
+            format!(
+                "[credential]\n\thelper =\n\thelper = !{}\n",
+                quoted(&helper)
+            ),
         )
         .unwrap();
 

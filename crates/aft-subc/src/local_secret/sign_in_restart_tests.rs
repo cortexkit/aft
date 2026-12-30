@@ -395,6 +395,12 @@ fn ready(root: &Path, restart: Restart) -> bool {
         return true;
     }
     if !births_visible(root) {
+        assert_ne!(
+            std::env::var_os("AFT_TEST_REQUIRE_PEER_BIRTH").as_deref(),
+            Some(std::ffi::OsStr::new("1")),
+            "the confined sign-in fixture needs visible process births"
+        );
+        eprintln!("skipped: the confined sign-in fixture needs visible process births");
         return false;
     }
     #[cfg(target_os = "linux")]
