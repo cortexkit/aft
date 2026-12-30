@@ -4,7 +4,6 @@ use super::{fresh_file_stamp, CachedOutline, FileParser};
 use crate::symbols::{Range, Symbol};
 use serde::Serialize;
 use std::path::Path;
-use std::sync::Arc;
 
 /// A single entry in the outline tree.
 ///
