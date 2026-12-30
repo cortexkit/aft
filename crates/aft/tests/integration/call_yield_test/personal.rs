@@ -303,6 +303,13 @@ fn person_message_yield_uses_the_bound_harness_and_ignores_managed_settings() {
         "personal-yield-harnesses",
         Duration::from_secs(90),
         |input| async move {
+            // This in-process bridge runs in the test binary, which does not
+            // implement the sandbox launcher subcommand.
+            std::fs::write(
+                &input.user_config_path,
+                r#"{"sandbox":{"profile":{"head":"off"}}}"#,
+            )
+            .unwrap();
             let (mut daemon, _) = open_fake_daemon_session_with_ops(input, &[]).await;
             let stream = &mut daemon.stream;
             let (root, default_root) = (daemon.root1.clone(), daemon.root2.clone());
