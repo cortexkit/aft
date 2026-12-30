@@ -472,12 +472,12 @@ Omit an optional setting instead of using `null`.
                                         // Measured 2026-09: longer bodies did not improve retrieval.
   },
 
-  // Choose whether AFT allows access outside the project ("allow"), asks you
-  // ("ask"), or refuses access ("refuse"). This applies to reads and writes,
-  // of main agents under CortexKit too. A change counts at once.
+  // Outside the project a Fonso reads without asking and asks before a change
+  // ("ask_to_change", the default). Use "ask" to ask before reading too, or
+  // choose "allow" or "refuse". A setting change counts at once for new calls.
   // An existing grant can still permit access, and other safety checks still
-  // apply: file tools never open your login files. Default: "ask". Set this in user config only.
-  "file_access": { "outside_project": "ask" },
+  // apply: file tools never open your login files. Set this in user config only.
+  "file_access": { "outside_project": "ask_to_change" },
 
   "pi": {
     // Plain Pi: ask in Pi's own terminal UI before an AFT tool reaches a path
