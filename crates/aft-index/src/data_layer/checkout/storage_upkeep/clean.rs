@@ -55,7 +55,7 @@ pub(super) struct Plan {
     needed: Needed,
     pub bytes_before: u64,
     min_freed: u64,
-    max_written: u64,
+    pub max_written: u64,
 }
 
 #[derive(Debug)]
@@ -176,11 +176,13 @@ pub(super) fn survey(
         }
     }
     victims.sort_unstable_by_key(|victim| (std::cmp::Reverse(victim.freed()), victim.place));
+    // The estimate can be too low, so half of the limit stays free for that.
+    let estimate_limit = limits.max_written / 2;
     let mut copied = 0;
     let mut freed = 0;
     let mut selected = Vec::new();
     for victim in victims {
-        if victim.live > limits.max_written.saturating_sub(copied) {
+        if victim.live > estimate_limit.saturating_sub(copied) {
             break;
         }
         copied += victim.live;
@@ -219,7 +221,47 @@ pub(super) fn build_running(layer: &DataLayer, dir: &Path) -> bool {
         .any(|live| live.try_read().map_or(true, |live| live.building))
 }
 
+enum Replacement {
+    Finished(SegmentId),
+    TooLarge,
+    Stopped,
+}
+
 impl Plan {
+    /// Write what is still read from the segments at `places` into a new one.
+    fn write_replacement(
+        &self,
+        writer: &mut aft_store::family::WriteSession<'_>,
+        places: &HashSet<usize>,
+        deadline: Instant,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Replacement, DataError> {
+        let unfinished = |kind: &ErrorKind| match kind {
+            ErrorKind::TooLarge { .. } => Some(Replacement::TooLarge),
+            ErrorKind::WriteStopped => Some(Replacement::Stopped),
+            _ => None,
+        };
+        let mut pending = writer.create_segment().map_err(DataError::store)?;
+        pending.writer().limit_len(self.max_written);
+        pending
+            .writer()
+            .stop_when(move || Instant::now() >= deadline || checkpoint().is_err());
+        let units = self.needed.moved(places);
+        if let Err(error) = fold::write_units(pending.writer(), &self.segments, units) {
+            return unfinished(error.kind()).ok_or_else(|| DataError::store(error));
+        }
+        if stop() {
+            return Ok(Replacement::Stopped);
+        }
+        match writer.finish_segment(pending) {
+            Ok(id) => Ok(Replacement::Finished(id)),
+            Err(aft_store::family::FamilyError::Segment(error)) => {
+                unfinished(error.kind()).ok_or_else(|| DataError::store(error))
+            }
+            Err(error) => Err(DataError::store(error)),
+        }
+    }
+
     pub(super) fn publish(
         self,
         family: &Family,
@@ -248,44 +290,24 @@ impl Plan {
             if stop() {
                 return Ok(Written::Stopped);
             }
-            let victims: HashSet<_> = self.victims.iter().map(|victim| victim.place).collect();
-            let mut pending = writer.create_segment().map_err(DataError::store)?;
-            pending.writer().limit_len(self.max_written);
-            pending
-                .writer()
-                .stop_when(move || Instant::now() >= deadline || checkpoint().is_err());
-            if let Err(error) = fold::write_units(
-                pending.writer(),
-                &self.segments,
-                self.needed.moved(&victims),
-            ) {
-                return match error.kind() {
-                    ErrorKind::TooLarge { .. } => Ok(Written::TooLarge),
-                    ErrorKind::WriteStopped => Ok(Written::Stopped),
-                    _ => Err(DataError::store(error)),
-                };
-            }
-            if stop() {
-                return Ok(Written::Stopped);
-            }
-            let id = match writer.finish_segment(pending) {
-                Ok(id) => id,
-                Err(aft_store::family::FamilyError::Segment(error))
-                    if matches!(error.kind(), ErrorKind::TooLarge { .. }) =>
-                {
-                    return Ok(Written::TooLarge);
+            // When the replacement gets too large after all, clean fewer
+            // segments now. The next pass takes the others.
+            let mut chosen = &self.victims[..];
+            let (id, victims) = loop {
+                let places: HashSet<_> = chosen.iter().map(|victim| victim.place).collect();
+                match self.write_replacement(&mut writer, &places, deadline, stop)? {
+                    Replacement::Finished(id) => break (id, places),
+                    Replacement::Stopped => return Ok(Written::Stopped),
+                    Replacement::TooLarge if chosen.len() > 1 => {
+                        chosen = &chosen[..chosen.len() / 2];
+                    }
+                    Replacement::TooLarge => return Ok(Written::TooLarge),
                 }
-                Err(aft_store::family::FamilyError::Segment(error))
-                    if matches!(error.kind(), ErrorKind::WriteStopped) =>
-                {
-                    return Ok(Written::Stopped);
-                }
-                Err(error) => return Err(DataError::store(error)),
             };
             let (staged, bytes_written) = writer
                 .open_staged_segment(id, &known_sections(), Arc::clone(&self.cache))
                 .map_err(DataError::store)?;
-            let removed: u64 = self.victims.iter().map(|victim| victim.len).sum();
+            let removed: u64 = chosen.iter().map(|victim| victim.len).sum();
             if removed.saturating_sub(bytes_written) < self.min_freed {
                 return Ok(Written::TooLarge);
             }
@@ -308,8 +330,7 @@ impl Plan {
             {
                 std::process::exit(73);
             }
-            let victims: Vec<_> = self
-                .victims
+            let victims: Vec<_> = chosen
                 .iter()
                 .map(|victim| self.segments[victim.place].id())
                 .collect();

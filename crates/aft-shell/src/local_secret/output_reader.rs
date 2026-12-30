@@ -19,7 +19,11 @@ const ID_LEN: usize = 32;
 const READY: &[u8] = b"R";
 const INSTALLED: &[u8] = b"+";
 const REFUSED: &[u8] = b"-";
-const RESPONSE_LIMIT: Duration = Duration::from_secs(1);
+/// The reader is this program started anew. On a busy computer, or when the
+/// system checks a new program first, that can take many seconds, and without
+/// the reader the command doesn't run at all.
+const START_LIMIT: Duration = Duration::from_secs(30);
+const RESPONSE_LIMIT: Duration = Duration::from_secs(5);
 
 pub(super) fn valid_mask_id(id: &[u8]) -> bool {
     id.len() == ID_LEN
@@ -36,7 +40,7 @@ pub(crate) struct Control {
 
 impl Control {
     fn ready(socket: UnixDatagram) -> io::Result<Self> {
-        receive(&socket, READY, Instant::now() + RESPONSE_LIMIT)?;
+        receive(&socket, READY, Instant::now() + START_LIMIT)?;
         Ok(Self {
             socket: Some(socket),
         })
@@ -75,7 +79,16 @@ fn receive(socket: &UnixDatagram, expected: &[u8], deadline: Instant) -> io::Res
         match socket.recv(&mut reply) {
             Ok(n) if &reply[..n] == expected => return Ok(()),
             Ok(_) => return Err(io::Error::other("output reader refused the request")),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // The time limit of a socket ends with `WouldBlock` too. The next
+            // round finds the deadline passed and says so.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
             Err(error) => return Err(error),
         }
     }

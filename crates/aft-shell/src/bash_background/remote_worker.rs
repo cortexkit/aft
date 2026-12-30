@@ -137,6 +137,7 @@ pub(crate) fn remote_report(metadata: &PersistedTask) -> Option<String> {
             reports.push(return_files::render_report_with_cap(
                 returned,
                 remote.return_max_bytes,
+                disk_full(terminal),
             ));
         }
         reports.extend(render_terminal_report(terminal, &copied_back));

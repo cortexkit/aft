@@ -86,6 +86,10 @@ pub(super) fn stat_at(directory: &Directory, name: &OsStr) -> io::Result<Option<
     }
 }
 
+pub(super) fn open_existing(directory: &Directory, name: &OsStr) -> io::Result<fs::File> {
+    directory.open_file(name, false)
+}
+
 pub(super) fn stat_private(private: &PinnedDir, name: &OsStr) -> io::Result<Option<Entry>> {
     stat_at(private, name)
 }

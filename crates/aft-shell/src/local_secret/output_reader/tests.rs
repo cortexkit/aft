@@ -90,7 +90,7 @@ fn output_reader_does_not_accept_an_acknowledgment_after_timeout() {
     let mut control = Control::ready(parent).unwrap();
     let start = Instant::now();
     assert!(control.install(FIRST_ID, FIRST).is_err());
-    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(start.elapsed() < START_LIMIT);
     let _ = peer.send(INSTALLED);
     assert!(control.install(NEXT_ID, NEXT).is_err());
 }

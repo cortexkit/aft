@@ -12,9 +12,8 @@ pub struct ReturnedPath {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_path: Option<String>,
     pub outcome: ReturnOutcome,
-    /// Set when the local file is newer than the one in the job's copy. That
-    /// file stayed, so the outcome is `NotReturned`, and the returned file is
-    /// here. An older AFT doesn't know this field and shows the outcome.
+    /// Set when the local file was kept and the return was placed beside it.
+    /// An older AFT doesn't know this field and shows the `NotReturned` outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<ReturnedBeside>,
 }
