@@ -69,9 +69,11 @@ fn path_guard(command: &str) -> String {
         return String::new();
     }
     // Install functions in the caller's scope without modifying the source
-    // Invoke-Expression will execute and show in diagnostics.
+    // Invoke-Expression will execute and show in diagnostics. The checks catch
+    // accidents and protect nothing else, so where PowerShell refuses to install
+    // them, for example in a restricted language mode, the command runs without.
     format!(
-        ". {{\n{}\n}} {}; ",
+        "try {{ . {{\n{}\n}} {} }} catch {{ }}; ",
         include_str!("windows_shell/path_guards.ps1"),
         powershell_single_quote(command)
     )
