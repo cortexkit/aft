@@ -59,7 +59,8 @@ cleanup() {
   set +e
   if ((rc != 0)); then
     printf 'FAIL %s (exit %s)\n' "$phase" "$rc" >&2
-    for file in "$rig"/*.log "$home"/{runtime,data/cortexkit/run}/logs/subc.*.log; do
+    # Print the CLI failure before the daemon logs, which can be much longer.
+    for file in "$rig"/codex{,-events,-model,-npm}.log "$rig"/*.log "$home"/{runtime,data/cortexkit/run}/logs/subc.*.log; do
       [[ -f $file ]] || continue
       printf '\n--- %s ---\n' "${file##*/}" >&2
       tail -n 20 -- "$file" >&2
