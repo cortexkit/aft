@@ -996,7 +996,11 @@ pub fn unknown_bash_result(
             text.push('\n');
         }
     }
-    text.push_str("Check this task with bash_status before running the command again.");
+    if aft_base::tool_gate::reply_tool_available("bash_status") {
+        text.push_str("Check this task with bash_status before running the command again.");
+    } else {
+        text.push_str("Check this task before running the command again.");
+    }
     unknown_held_result_with_text(&text)
 }
 

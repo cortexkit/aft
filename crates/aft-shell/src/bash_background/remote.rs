@@ -7,6 +7,8 @@ use admission::{admission_progress_detail, admission_progress_line};
 mod crash;
 #[path = "remote/disclosures.rs"]
 mod disclosures;
+#[path = "remote/environment.rs"]
+mod environment;
 #[path = "remote/output_progress.rs"]
 mod output_progress;
 #[path = "remote/phase_timing.rs"]
@@ -131,6 +133,14 @@ pub(super) fn remote_oom_kill(metadata: &super::PersistedTask) -> Option<RemoteO
     })
 }
 
+const DISK_FULL: &str = "rule=disk_full;";
+
+fn disk_full(record: &TerminalRecord) -> bool {
+    record
+        .refusal_detail()
+        .is_some_and(|detail| detail.starts_with(DISK_FULL))
+}
+
 pub(crate) fn remote_result_warning(metadata: &super::PersistedTask) -> Option<String> {
     let terminal = metadata.remote.as_ref()?.terminal.as_ref()?;
     if matches!(
@@ -147,7 +157,7 @@ pub(crate) fn remote_result_warning(metadata: &super::PersistedTask) -> Option<S
     let detail = terminal.refusal_detail()?;
     let message = if detail.starts_with("rule=disk_full; output_incomplete=true;") {
         "This job reached its disk limit. Some output is missing. Files may be incomplete. Do not rely on the result."
-    } else if detail.starts_with("rule=disk_full;") {
+    } else if disk_full(terminal) {
         "This job reached its disk limit. Output and files may be incomplete. Do not rely on the result."
     } else if detail.starts_with("rule=output_incomplete;") {
         "Some job output is missing. Do not rely on the result."
@@ -1830,7 +1840,8 @@ impl TaskSink {
     /// Place the job's returned files, now that its end is known, and report
     /// each requested path. A command that was stopped, crashed or ran out of
     /// time can leave half a file, so that one never replaces a file that
-    /// exists here.
+    /// exists here. A full disk can do the same, even when the command exits
+    /// successfully. Live and replayed records both settle the files here.
     fn settle_returns(
         &mut self,
         record: &TerminalRecord,
@@ -1852,6 +1863,9 @@ impl TaskSink {
             && !crash::crashed(record, platform.as_ref());
         if !ended_by_itself {
             returns.keep_existing_files();
+        }
+        if disk_full(record) {
+            returns.return_after_disk_full();
         }
         Some(returns.manifest(&manifest, expired_replay, &mut |staging| {
             self.record_staging(staging)
@@ -2145,7 +2159,8 @@ impl BgTaskRegistry {
             env,
             hard_kill,
             memory_limit_mib,
-            storage_dir,
+            storage_dir.clone(),
+            &storage_dir,
             slot,
             notify,
             compressed,
@@ -2169,6 +2184,7 @@ impl BgTaskRegistry {
         hard_kill: super::super::HardKill,
         memory_limit_mib: Option<u64>,
         storage_dir: PathBuf,
+        child_storage_root: &Path,
         slot: super::super::TaskSlot,
         notify: bool,
         compressed: bool,
@@ -2359,47 +2375,13 @@ impl BgTaskRegistry {
         drop(admission);
         timings.enter("remote_environment");
         env.remove(super::LINUX_SCOPE_ENV);
-        // Configured `bash.env` values apply to local commands only: the
-        // ambient environment must not carry one to a build server just
-        // because it happens to be exported here. The request's own map is a
-        // different thing -- it holds the per-call `env` values plus the user
-        // names `bash.runon_env` forwarded -- so it is layered on top and
-        // never filtered. `commands::bash_remote_env` owns the disclosure of
-        // what a job does not receive.
-        let configured_env_names = launch.configured_env_names.clone();
-        // Windows takes `foo` and `FOO` for one variable.
-        let is_configured = |name: &str| {
-            configured_env_names.iter().any(|configured| {
-                configured == name || (cfg!(windows) && configured.eq_ignore_ascii_case(name))
-            })
-        };
-        let shell_environment: crate::sandbox_spawn::ChildEnvironment = if !plan
-            .is_native_launcher()
-            && plan.host_shell_path().is_none()
-        {
-            std::env::vars_os()
-                    .filter(|(key, _)| {
-                        !key.to_str()
-                            .is_some_and(|name| is_configured(name))
-                    })
-                    .chain(env.clone().into_iter().map(|(k, v)| (k.into(), v.into())))
-                    // Kept in `env` for a local fallback; it is no variable of the command.
-                    .filter(|(key, _)| key != crate::give_way::CONTROL_ENV)
-                    .collect()
-        } else {
-            let mut environment =
-                crate::sandbox_spawn::proxy_variables::environment_for_build_server(&plan, &env);
-            if !launch.explicit_runon {
-                crate::agent_child_env::managed_chat::restore_remote_override(
-                    &mut environment,
-                    &env,
-                );
-            }
-            environment
-        };
-        #[cfg(unix)]
-        let shell_environment =
-            crate::agent_child_env::cargo_git_fetch::without_added_value(shell_environment, &env);
+        let shell_environment = environment::for_build_server(
+            &plan,
+            &launch.configured_env_names,
+            launch.explicit_runon,
+            &env,
+            child_storage_root,
+        );
         let mut stripped = Vec::new();
         let environment = shell_environment
             .into_iter()

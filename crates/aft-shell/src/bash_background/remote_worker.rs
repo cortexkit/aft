@@ -68,7 +68,8 @@ pub(super) fn remote_unknown_outcome(
                 |ms| format!("for up to its run timeout of {}", retry_duration(ms)),
             );
             text.push_str(&format!(
-                "; job {job_id} may still be running on {RUNNER_ID} and holding this workspace {limit}, and AFT can no longer fetch its result: a rerun in this workspace waits behind it and can be refused with queue_wait_exceeded, so wait for it to end or cancel it with bash_kill, then rerun"
+                "; job {job_id} may still be running on {RUNNER_ID} and holding this workspace {limit}, and AFT can no longer fetch its result: a rerun in this workspace waits behind it and can be refused with queue_wait_exceeded, so wait for it to end{hint}, then rerun",
+                hint = aft_base::tool_gate::reply_hint("bash_kill", " or cancel it with bash_kill"),
             ));
         }
     }
@@ -136,6 +137,7 @@ pub(crate) fn remote_report(metadata: &PersistedTask) -> Option<String> {
             reports.push(return_files::render_report_with_cap(
                 returned,
                 remote.return_max_bytes,
+                disk_full(terminal),
             ));
         }
         reports.extend(render_terminal_report(terminal, &copied_back));

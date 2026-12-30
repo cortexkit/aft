@@ -618,20 +618,28 @@ pub fn render_outline_for_resource(document: &GithubDocument, resource: &GithubR
     if omitted > 0 {
         let first_omitted = first_count + 1;
         let last_omitted = items.len() - 180;
+        let read = aft_base::tool_gate::reply_hint("read", "read ");
         lines.push(format!(
-            "… ({omitted} omitted; read {}/comments/{first_omitted}-{last_omitted})",
+            "… ({omitted} omitted; {read}{}/comments/{first_omitted}-{last_omitted})",
             resource.base_spelling()
         ));
         for (index, item) in items.iter().enumerate().skip(items.len() - 180) {
             lines.push(render_outline_item(index + 1, item));
         }
     }
-    lines.push(format!(
-        "Zoom items: {} {} <k>[,k..] · full: read {}",
-        aft_base::host_tool_names::reply_tool_name("aft_zoom"),
-        resource.base_spelling(),
-        resource.base_spelling()
-    ));
+    let mut hints = Vec::new();
+    if let Some(zoom) = aft_base::host_tool_names::offered_reply_name("aft_zoom") {
+        hints.push(format!(
+            "Zoom items: {zoom} {} <k>[,k..]",
+            resource.base_spelling()
+        ));
+    }
+    if aft_base::tool_gate::reply_tool_available("read") {
+        hints.push(format!("full: read {}", resource.base_spelling()));
+    }
+    if !hints.is_empty() {
+        lines.push(hints.join(" · "));
+    }
     format!("{}\n", lines.join("\n"))
 }
 

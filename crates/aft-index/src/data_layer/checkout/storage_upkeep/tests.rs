@@ -1,6 +1,8 @@
 use super::super::composed_checks::{callers_of, candidates_for, family, write};
 use super::*;
 
+mod cleaning;
+
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const KEEP_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 

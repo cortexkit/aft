@@ -371,6 +371,17 @@ mod local_secret_helper_dispatch_tests {
 const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> std::process::ExitCode {
+    #[cfg(unix)]
+    {
+        use aft::local_secret::output_reader;
+        let mut args = std::env::args_os().skip(1);
+        if args
+            .next()
+            .is_some_and(|arg| arg == output_reader::ENTRY_ARG)
+        {
+            return output_reader::run_entry(args);
+        }
+    }
     aft_base::awake_time::mark_process_start();
     #[cfg(windows)]
     clear_stdio_inheritance();
@@ -479,6 +490,9 @@ fn run_entry() -> std::process::ExitCode {
 fn run_cache_command(path: &str, argv: Vec<std::ffi::OsString>) -> i32 {
     match path {
         "cache clean-old" => cli::clean_old::run(argv.into_iter().skip(3).collect()),
+        "cache clean-local-model" => {
+            cli::clean_local_model::run(argv.into_iter().skip(3).collect())
+        }
         _ => {
             cli::help::print_usage("cache");
             0

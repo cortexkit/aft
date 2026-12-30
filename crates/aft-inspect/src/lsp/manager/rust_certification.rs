@@ -20,7 +20,8 @@ impl LspManager {
     pub fn rust_check_running_reason(&self, key: &ServerKey) -> String {
         if self.rust_automatic_checks_disabled(key) {
             let inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect");
-            return format!("cargo check required for {inspect}; retry {inspect}");
+            let hint = aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", "");
+            return format!("cargo check required for {inspect}{hint}");
         }
         self.clients
             .get(key)

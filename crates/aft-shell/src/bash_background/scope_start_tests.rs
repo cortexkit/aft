@@ -376,7 +376,7 @@ fn task_scope_failed_start_keeps_the_unenforced_warning_once_in_pipes() {
     until(|| launcher.try_wait().unwrap().is_some());
     let retry = super::super::task_scope::with_stop_observer_for_test(
         |_| {},
-        || BgTaskRegistry::default().place_task_scope(&mut launcher, &launch, &marks),
+        || BgTaskRegistry::default().place_task_scope(&mut launcher, &launch, &marks, None),
     );
     assert_eq!(retry, Ok(true));
     shell("echo output; echo error >&2").wait().unwrap();

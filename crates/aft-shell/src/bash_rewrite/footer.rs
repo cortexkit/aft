@@ -8,7 +8,12 @@
 /// `shell_tool` is the name the host registered AFT's command tool under
 /// (`bash` everywhere except OpenCode 2, which calls it `shell`).
 pub fn add_footer(response_output: &str, replacement_tool: &str, shell_tool: &str) -> String {
-    format!("{response_output}\n\nPrefer `{replacement_tool}` tool over {shell_tool}.")
+    use aft_base::tool_gate::reply_tool_available;
+    if reply_tool_available(replacement_tool) && reply_tool_available("bash") {
+        format!("{response_output}\n\nPrefer `{replacement_tool}` tool over {shell_tool}.")
+    } else {
+        response_output.into()
+    }
 }
 
 /// Add the code-search redirect footer to a rewritten grep/rg output.
@@ -25,11 +30,12 @@ pub fn add_grep_footer(
     aft_search_registered: bool,
     shell_tool: &str,
 ) -> String {
-    let hint = grep_search_hint(
-        aft_search_registered.then_some("aft_search"),
-        "grep",
-        shell_tool,
-    );
+    use aft_base::tool_gate::reply_tool_available;
+    let search = (aft_search_registered && reply_tool_available("search")).then_some("aft_search");
+    if !reply_tool_available("bash") || (search.is_none() && !reply_tool_available("grep")) {
+        return response_output.into();
+    }
+    let hint = grep_search_hint(search, "grep", shell_tool);
     format!("{response_output}\n\n{hint}")
 }
 

@@ -1,0 +1,34 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [],
+  "note": "Index clean-up by unread bytes, a shorter life of fetched web pages, repairs around saved keys, sign-ins and Git hooks, larger page bundles, and hints that only name tools the caller has. The search files change storage upkeep and the wording around results; candidates, scoring and order stay. Ranked rows must stay byte-identical to the committed reference. The declared row's first line now also names where the pattern matches when no definition is found.",
+  "presentation_rows": {
+    "followup-census:910002": {
+      "before": [
+        "[pattern `subagent_type`: 1 file matched the regex; no definition found]",
+        "",
+        "benchmarks/codegraph-replication/corpora/codegraph.json:115",
+        "            \"query\": \"How are background bash tasks persisted and restored after restart?\",",
+        "",
+        "benchmarks/codegraph-replication/results/aft-grep-codegraph-2026-05-26T09-41-35-269Z.json:629",
+        "                \"text\": \"      \\\"query\\\": \\\"How are background bash tasks persisted and restored after restart?\\\",\"",
+        ""
+      ],
+      "after": [
+        "[pattern `subagent_type`: 1 file matched the regex; no definition found; it matches in crates/aft/tests/integration/query_shape_test.rs:47]",
+        "",
+        "benchmarks/codegraph-replication/corpora/codegraph.json:115",
+        "            \"query\": \"How are background bash tasks persisted and restored after restart?\",",
+        "",
+        "benchmarks/codegraph-replication/results/aft-grep-codegraph-2026-05-26T09-41-35-269Z.json:629",
+        "                \"text\": \"      \\\"query\\\": \\\"How are background bash tasks persisted and restored after restart?\\\",\"",
+        ""
+      ]
+    }
+  }
+}

@@ -91,7 +91,9 @@ pub(crate) mod staged_records;
 mod status_view;
 use segments_read::SegmentsRead;
 mod storage_upkeep;
-pub use storage_upkeep::{StorageUpkeep, UpkeepReport, UpkeepRequest};
+pub use storage_upkeep::{
+    clean_local_vectors, StorageUpkeep, UpkeepReport, UpkeepRequest, VectorCleanup,
+};
 mod stored_records;
 use stored_records::StoredRecords;
 mod indexing_scan;
@@ -2844,7 +2846,7 @@ struct Published {
     unparsed: BTreeSet<Vec<u8>>,
     /// The dead-code snapshot of the published call graph, built on first
     /// use.
-    dead_code: DeadCodeMemo,
+    dead_code: Arc<DeadCodeMemo>,
     /// Each published path's text standing as the lexical score reads it,
     /// by position, read from its segment on first use (see
     /// [`CheckoutView::published_path_text`]).

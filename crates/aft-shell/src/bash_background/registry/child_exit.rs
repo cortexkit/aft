@@ -86,6 +86,18 @@ pub(super) fn terminal_metadata_from_marker(
     marker: ExitMarker,
     reason: Option<String>,
 ) -> PersistedTask {
+    // On replay there is no in-memory override. The saved Killing row says
+    // that the timeout was already decided before the helpers closed.
+    if metadata.has_committed_approval_timeout() {
+        let reason = reason.or_else(|| metadata.status_reason.clone());
+        let status = BgTaskStatus::TimedOut;
+        metadata.mark_terminal(
+            status.clone(),
+            terminal_exit_code_for_status(&status),
+            reason,
+        );
+        return metadata;
+    }
     match marker {
         ExitMarker::Code(code) => {
             #[cfg(unix)]
@@ -255,11 +267,36 @@ impl BgTaskRegistry {
         if matches!(read_exit_marker(&task.paths), Ok(Some(_))) {
             return false;
         }
+        #[cfg(unix)]
+        if state.metadata.detached_output {
+            let (drain, withheld) = super::super::detached_output::poll(
+                &self.inner.local_secret_masks,
+                &task.paths,
+                super::super::process::TERMINATE_GRACE,
+            );
+            if drain == PipeDrain::Pending {
+                return false;
+            }
+            state.metadata.output_incomplete |= drain.gap().is_some();
+            state.metadata.output_withheld |= withheld;
+        }
         let child_exit_observed = state.child_exit_observed;
         let memory_reason = pending_resource_stop_reason(state);
+        let approval_timeout = state.metadata.has_committed_approval_timeout();
+        let timeout_reason = state.metadata.status_reason.clone();
+        let output_incomplete = state.metadata.output_incomplete;
+        let output_withheld = state.metadata.output_withheld;
         let updated = self.update_task_metadata_locked(task, &state.metadata, db, |metadata| {
+            metadata.output_incomplete |= output_incomplete;
+            metadata.output_withheld |= output_withheld;
             if let Some(reason) = &memory_reason {
                 metadata.mark_terminal(BgTaskStatus::Failed, Some(137), Some(reason.clone()));
+                super::super::persistence::persist_terminal_exit(&task.paths, metadata);
+                return;
+            }
+            if approval_timeout {
+                metadata.timeout_waiting_on_local_approval = true;
+                metadata.mark_terminal(BgTaskStatus::TimedOut, Some(124), timeout_reason);
                 super::super::persistence::persist_terminal_exit(&task.paths, metadata);
                 return;
             }
@@ -358,6 +395,37 @@ impl BgTaskRegistry {
         Ok(outcome)
     }
 
+    pub(super) fn poll_task_pipe_drain(&self, task: &BgTask) -> (PipeDrain, bool) {
+        let grace = super::super::process::TERMINATE_GRACE;
+        #[cfg(unix)]
+        if task
+            .lock_state()
+            .is_ok_and(|state| state.metadata.detached_output)
+        {
+            return super::super::detached_output::poll(
+                &self.inner.local_secret_masks,
+                &task.paths,
+                grace,
+            );
+        }
+        (
+            self.inner
+                .local_secret_masks
+                .poll_pipe_drain(&task.task_id, grace),
+            false,
+        )
+    }
+
+    pub(super) fn finish_task_pipe_drain(&self, task: &BgTask) -> (PipeDrain, bool) {
+        loop {
+            let outcome = self.poll_task_pipe_drain(task);
+            if outcome.0 != PipeDrain::Pending {
+                return outcome;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     pub(super) fn finalize_from_marker(
         &self,
         task: &Arc<BgTask>,
@@ -366,11 +434,8 @@ impl BgTaskRegistry {
     ) -> Result<(), String> {
         // A marker only proves the leader exited. Its pipes may still carry
         // teardown output, and the final scrubber tail belongs in the reply.
-        let pipe_gap = match self
-            .inner
-            .local_secret_masks
-            .poll_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE)
-        {
+        let (drain, output_withheld) = self.poll_task_pipe_drain(task);
+        let pipe_gap = match drain {
             PipeDrain::Pending => return Ok(()),
             drained => drained.gap(),
         };
@@ -436,10 +501,13 @@ impl BgTaskRegistry {
             let memory_reason = pending_resource_stop_reason(&state);
             let pending_override = state.pending_terminal_override.take();
             let is_pty = state.metadata.mode == BgMode::Pty;
+            let approval_timeout = state.metadata.has_committed_approval_timeout();
             let committed_piped_override = if is_pty {
                 None
             } else {
-                pending_override.clone()
+                pending_override
+                    .clone()
+                    .or_else(|| approval_timeout.then_some(BgTaskStatus::TimedOut))
             };
             // Before a piped kill commits, numeric markers remain natural exits.
             // A known resource-limit breach or committed signal outcome takes precedence
@@ -479,6 +547,7 @@ impl BgTaskRegistry {
                     metadata
                 } else if let Some(target_status) = committed_piped_override.clone() {
                     let mut metadata = metadata.clone();
+                    metadata.timeout_waiting_on_local_approval |= approval_timeout;
                     let exit_code = terminal_exit_code_for_status(&target_status);
                     metadata.mark_terminal(target_status, exit_code, reason.clone());
                     metadata
@@ -507,6 +576,7 @@ impl BgTaskRegistry {
                 // Capture uncertainty must not turn a successful command
                 // into a failure: retrying it could repeat side effects.
                 new_metadata.output_incomplete |= output_incomplete.is_some();
+                new_metadata.output_withheld |= output_withheld;
                 new_metadata.timeout_cleanup = cleanup;
                 *metadata = new_metadata;
             };

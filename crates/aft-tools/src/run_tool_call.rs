@@ -693,6 +693,7 @@ fn prepare_tool_call_inner(
     mut repeat: Option<&mut Option<RepeatObservation>>,
 ) -> Result<PreparedToolCall, ToolCallResult> {
     let _names = format_context.reply_tool_names.enter();
+    let _availability = enter_reply_availability(format_context, ctx, app_ctx);
     app_ctx.note_request();
     if let Some(trace) = phase_trace.as_mut() {
         trace.mark_setup_done();
@@ -978,6 +979,10 @@ pub fn finish_tool_call_response(
     mut phase_trace: Option<&mut PhaseTrace>,
 ) -> ToolCallResult {
     response.notices.route = format_context.runner_notice.clone().map(|route| route as _);
+    response.notices.reply_availability = format_context
+        .reply_availability
+        .clone()
+        .or_else(aft_base::tool_gate::ReplyToolAvailability::current);
     notices::deliver(&mut response, None);
     if surface_downgraded {
         attach_hashline_downgrade(&mut response);
@@ -1213,6 +1218,26 @@ enum CallOrigin {
     Carrier,
 }
 
+fn enter_reply_availability(
+    format_context: &crate::subc_format::FormatContext,
+    ctx: &ToolCallContext,
+    app_ctx: &AppContext,
+) -> aft_base::tool_gate::ReplyToolAvailabilityScope {
+    use aft_base::tool_gate::ReplyToolAvailability;
+    format_context
+        .reply_availability
+        .clone()
+        .or_else(ReplyToolAvailability::current)
+        .unwrap_or_else(|| {
+            let disabled = ctx
+                .disabled_tools
+                .clone()
+                .unwrap_or_else(|| std::sync::Arc::new(app_ctx.config().disabled_tools.clone()));
+            ReplyToolAvailability::new(disabled, Vec::new())
+        })
+        .enter()
+}
+
 fn run_tool_call_with_origin(
     bare_name: &str,
     args: Value,
@@ -1235,6 +1260,7 @@ fn run_tool_call_with_origin(
     // The preflight below and the dispatched command share one config
     // snapshot, even if a live config reload publishes in between.
     let _config_pin = app_ctx.pin_config();
+    let _availability = enter_reply_availability(format_context, ctx, app_ctx);
     let _shares = app_ctx.network_share_guard(&ctx.request_id);
     let mut write_scope = None;
     let mut repeat = None;

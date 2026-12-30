@@ -566,13 +566,18 @@ impl BgTaskRegistry {
                 .as_ref()
                 .and_then(|remote| remote.job_id);
             drop(state);
+            let hint = if aft_base::tool_gate::reply_tool_available("bash_status") {
+                "; inspect bash_status (never rerun)"
+            } else {
+                "; never rerun"
+            };
             let message = match job_id {
                 None => format!(
-                    "remote cancellation pending for task {}; no job id was received, so the job may still run; AFT will cancel it when its job id arrives; inspect bash_status (never rerun)",
+                    "remote cancellation pending for task {}; no job id was received, so the job may still run; AFT will cancel it when its job id arrives{hint}",
                     task.task_id,
                 ),
                 Some(job_id) => format!(
-                    "remote cancellation pending for job {job_id}; the job may still run until the build server confirms it stopped; inspect bash_status (never rerun)"
+                    "remote cancellation pending for job {job_id}; the job may still run until the build server confirms it stopped{hint}"
                 ),
             };
             let mut snapshot = self.snapshot_with_terminal_cache(task, 8 * 1024);

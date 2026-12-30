@@ -518,6 +518,20 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('ck_aft_smoke_onnx "$TMP" stage-card', stage_card)
         self.assertIn('ck_aft_smoke_grammar "$TMP" stage-card', stage_card)
 
+    def test_intel_smokes_the_signed_app_on_native_hardware_without_building(self):
+        job = self.workflow("release.yml")["jobs"]["e2e-darwin-x64"]
+        self.assertEqual(job["runs-on"], "macos-15-intel")
+        self.assertEqual(job["if"], "needs.build-macos.outputs.darwin_x64_hold_granted == 'true'")
+        self.assertLessEqual(int(job["timeout-minutes"]), 15)
+        self.assertTrue(all(step["if"] == "env.AFT_MACOS_APP == 'true'" for step in job["steps"]))
+        [run] = [step["run"] for step in job["steps"] if "run" in step]
+        self.assertIn('"$RUNNER_TEMP/signed-darwin-x64/release.tar" release', run)
+        self.assertNotRegex(json.dumps(job), r"setup-(?:bun|node)|rust-toolchain|cargo |ck_aft_smoke_onnx|continue-on-error")
+        helper = (ROOT / "scripts/release-macos-app.sh").read_text()
+        for check in ('ck_aft_check_release_signature', 'ck_aft_check_dsym',
+                      'ck_aft_check_system_libraries "$program"', '"$program" --version', 'ck_aft_smoke_grammar "$program"'):
+            self.assertIn(check, helper)
+
     def test_mac_and_windows_release_jobs_prepare_node_and_python_before_invoking_them(self):
         jobs = self.workflow("release.yml")["jobs"]
         self.assertFalse(any("self-hosted" in job.get("runs-on", []) for job in jobs.values()))
@@ -1098,7 +1112,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                 job = self.jobs[name]
                 if name in ("build-linux-arm64", "build-linux-x64", "build-win32-arm64", "build-win32-x64"):
                     self.assertEqual(job["if"], BUILD_GUARD)
-                elif name not in ("e2e-darwin-arm64", "build-macos"):
+                elif name not in ("e2e-darwin-arm64", "e2e-darwin-x64", "build-macos"):
                     self.assertNotIn("if", job)
                 if name != "build-macos":
                     self.assertNotIn("mac-mini-window", job.get("needs", ()))
@@ -1269,6 +1283,15 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
             self.assertTrue(any(fnmatch.fnmatchcase(name, artifact) for name in needed), artifact)
         for name in needed:
             self.assertTrue(any(fnmatch.fnmatchcase(name, artifact) for artifact in published), name)
+
+    def test_a_failed_mac_app_smoke_blocks_installer_assets_and_packaging_rehearsal(self):
+        event = {"event": "workflow_dispatch"}
+        self.assertLessEqual({"installer-assets", "rehearse-publish"}, jobs_that_run(self.jobs, **event))
+        for job in ("e2e-darwin-arm64", "e2e-darwin-x64"):
+            with self.subTest(job=job):
+                started = jobs_that_run(self.jobs, failed={job}, **event)
+                self.assertIn(job, started)
+                self.assertFalse(started & {"installer-assets", "rehearse-publish"})
 
     def test_files_for_publishing_outlive_a_manual_run_by_14_days(self):
         days = {}

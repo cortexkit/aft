@@ -319,7 +319,8 @@ fn fetch_diff_with(
     // with an old SHA. Refuse that race rather than inventing a stable snapshot.
     if query.head(&metadata_json(commands.run(query.args())?)?) != Some(sha) {
         return Err(GithubReadError::FetchFailed(format!(
-            "{header}\nPR head moved while fetching the diff; use read again."
+            "{header}\nPR head moved while fetching the diff{hint}.",
+            hint = aft_base::tool_gate::reply_hint("read", "; use read again"),
         )));
     }
     let raw = String::from_utf8_lossy(&bytes);

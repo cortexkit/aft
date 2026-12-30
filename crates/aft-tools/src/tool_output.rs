@@ -48,14 +48,15 @@ pub(crate) fn bounded_record_field(
     row[format!("{metadata_prefix}_original_bytes")] = serde_json::json!(text.len());
     row[format!("{metadata_prefix}_truncated")] = serde_json::Value::Bool(true);
 }
-const CUT_TRAILER: &str = "[output cut at 50 KB of <total> KB; full result saved to <path>; read it with read and a line range]";
+const CUT_TRAILER: &str = "[output cut at 50 KB of <total> KB; full result saved to <path><hint>]";
 // Agents see this trailer, and the project owner approved its exact wording;
 // keep it byte-identical, and get the owner's approval before changing it.
 const SAVE_FAILED_TRAILER: &str =
     "[output cut at 50 KB of <total> KB; the full result could not be saved: <reason>]";
 // The trailers for a cut made by the line limit rather than the byte limit.
 // This wording is proposed and awaits the project owner's approval.
-const LINE_CUT_TRAILER: &str = "[output cut at 2,000 lines of <total> lines; full result saved to <path>; read it with read and a line range]";
+const LINE_CUT_TRAILER: &str =
+    "[output cut at 2,000 lines of <total> lines; full result saved to <path><hint>]";
 const LINE_SAVE_FAILED_TRAILER: &str =
     "[output cut at 2,000 lines of <total> lines; the full result could not be saved: <reason>]";
 
@@ -167,6 +168,10 @@ pub fn cap_with_scope(scope: &OutputScope, tool: &str, response: &Response, text
         match &path {
             Ok(path) => saved
                 .replace("<total>", &total)
+                .replace(
+                    "<hint>",
+                    aft_base::tool_gate::reply_hint("read", "; read it with read and a line range"),
+                )
                 .replace("<path>", &path.display().to_string()),
             Err(error) => save_failed_trailer(failed, &total, error),
         }
@@ -814,6 +819,25 @@ mod tests {
     use super::*;
     use aft_engine::test_bridge::search_misc::output::OutputFilesTest as _;
     use serde_json::{json, Value};
+
+    #[test]
+    fn reply_availability_omits_the_saved_result_read_hint_but_keeps_the_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = context(temp.path(), &temp.path().join("store"));
+        let response = Response::success("cap", json!({"text": "result"}));
+        let original = "a line of output\n".repeat(3_000);
+        for (off, suffix) in [
+            (vec![], "; read it with read and a line range]"),
+            (vec!["read".into()], "]"),
+        ] {
+            let _scope = aft_base::tool_gate::ReplyToolAvailability::configured(off).enter();
+            let mut text = original.clone();
+            cap(&ctx, "owner", "grep", &response, &mut text);
+            let (_, path) = text.rsplit_once("; full result saved to ").unwrap();
+            let path = path.strip_suffix(suffix).unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        }
+    }
 
     fn context(root: &Path, storage: &Path) -> AppContext {
         let ctx = crate::test_context(

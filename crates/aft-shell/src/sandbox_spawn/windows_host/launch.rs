@@ -146,7 +146,7 @@ pub fn run_from_stdin() -> io::Result<i32> {
         .creation_flags(NO_WINDOW);
     match payload.kind {
         ShellKind::Posix => {
-            let script = crate::bash_permissions::empty_cd::guard(&payload.command);
+            let script = crate::bash_permissions::guard_empty_paths(&payload.command);
             command.arg("-c").arg(script.as_ref());
         }
         ShellKind::Cmd => {

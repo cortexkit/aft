@@ -45,6 +45,10 @@ static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
 impl DiskRetry {
     pub(super) fn for_family(family: &Family, root: &Path) -> Arc<Self> {
+        Self::for_store(family, Some(root))
+    }
+
+    fn for_store(family: &Family, root: Option<&Path>) -> Arc<Self> {
         let path = family
             .dir()
             .canonicalize()
@@ -60,8 +64,19 @@ impl DiskRetry {
         }
         let gate = registry.entries.entry((path, family.id())).or_default();
         // A paused gate can outlive every bound checkout for this family.
-        gate.0.lock().unwrap().roots.insert(root.to_path_buf());
+        if let Some(root) = root {
+            gate.0.lock().unwrap().roots.insert(root.to_path_buf());
+        }
         Arc::clone(gate)
+    }
+
+    fn record_success(&self, class: WriteClass) {
+        let mut state = self.0.lock().unwrap();
+        let class_state = state.class_mut(class);
+        class_state.pause = None;
+        class_state.retrying = None;
+        class_state.failures = 0;
+        class_state.recovery = class_state.recovery.wrapping_add(1);
     }
 
     fn paused(&self) -> bool {
@@ -219,7 +234,9 @@ struct Pause {
 }
 
 pub(in crate::data_layer) struct DiskWrite<'a> {
-    checkout: &'a Checkout,
+    checkout: Option<&'a Checkout>,
+    family: &'a Family,
+    gate: &'a DiskRetry,
     class: WriteClass,
     sampled: Option<u64>,
     retry: Option<u64>,
@@ -231,7 +248,7 @@ pub(in crate::data_layer) struct DiskWrite<'a> {
 
 impl Drop for DiskWrite<'_> {
     fn drop(&mut self) {
-        let mut state = self.checkout.disk_retry.0.lock().unwrap();
+        let mut state = self.gate.0.lock().unwrap();
         if self.recoveries.is_some() {
             for &class in self.class.affected_by_failure() {
                 state.class_mut(class).cleanups -= 1;
@@ -249,7 +266,10 @@ impl DiskWrite<'_> {
         if let Some(adopted) = self.adopted_state {
             return Ok(adopted);
         }
-        let adopted = self.checkout.adopt_newer_publication()?;
+        let Some(checkout) = self.checkout else {
+            return Ok(false);
+        };
+        let adopted = checkout.adopt_newer_publication()?;
         self.adopted_state = Some(adopted);
         Ok(adopted)
     }
@@ -261,14 +281,19 @@ impl DiskWrite<'_> {
     ) -> Result<Generation, DataError> {
         let outcome = session.publish(change).map_err(DataError::store)?;
         for &checkout in &change.retire_checkouts {
-            super::kept_graph::remove_checkout(&self.checkout.family, checkout);
+            super::kept_graph::remove_checkout(self.family, checkout);
         }
         self.published = Some(outcome.sync);
         self.generation = Some(outcome.generation);
         match outcome.sync {
             // Admit siblings as soon as the writer is released, even if
             // installing the new live view takes longer.
-            PublishSync::Synced => self.checkout.record_disk_write_success(self.class),
+            PublishSync::Synced => {
+                self.gate.record_success(self.class);
+                if let Some(checkout) = self.checkout {
+                    checkout.clear_disk_failure(self.class);
+                }
+            }
             PublishSync::DiskFull => self.fence_disk_full(),
             PublishSync::Unconfirmed => {}
         }
@@ -291,7 +316,7 @@ impl DiskWrite<'_> {
         change: &Publication,
     ) -> Result<Generation, DataError> {
         #[cfg(any(test, feature = "test-support"))]
-        crate::disk_full::inject_for_test(self.checkout.family.dir(), "publish")
+        crate::disk_full::inject_for_test(self.family.dir(), "publish")
             .map_err(DataError::store)?;
         let generation = self.publish(&mut session, change)?;
         #[cfg(test)]
@@ -304,7 +329,7 @@ impl DiskWrite<'_> {
         if self.recoveries.is_some() {
             return;
         }
-        let mut state = self.checkout.disk_retry.0.lock().unwrap();
+        let mut state = self.gate.0.lock().unwrap();
         for &affected in self.class.affected_by_failure() {
             state.class_mut(affected).cleanups += 1;
         }
@@ -313,19 +338,22 @@ impl DiskWrite<'_> {
 
     fn finish_disk_full(&mut self) {
         self.fence_disk_full();
-        super::kept_graph::evict(&self.checkout.family);
+        // A best-effort cleaning is not worth evicting a saved call graph.
+        if self.checkout.is_some() {
+            super::kept_graph::evict(self.family);
+        }
         // The operation has dropped its handles and session. Do not wait on
         // another writer or treat a cleanup error as a retry.
-        if let Ok(Some(mut writer)) = self.checkout.family.try_write() {
+        if let Ok(Some(mut writer)) = self.family.try_write() {
             writer.reclaim_dead_build_workspaces();
             let _ = writer.reclaim();
         }
-        let after = crate::disk_full::volume_space(self.checkout.family.dir());
+        let after = crate::disk_full::volume_space(self.family.dir());
         let baseline = self
             .sampled
             .zip(after)
             .map(|(before, after)| before.min(after.available));
-        let mut state = self.checkout.disk_retry.0.lock().unwrap();
+        let mut state = self.gate.0.lock().unwrap();
         let now = state.now();
         let recoveries = self.recoveries.expect("disk-full cleanup is fenced");
         // A newer success wins over this cleanup. A failed edit can start a
@@ -339,6 +367,59 @@ impl DiskWrite<'_> {
             }
         }
     }
+}
+
+impl<'a> DiskWrite<'a> {
+    fn begin(
+        family: &'a Family,
+        gate: &'a DiskRetry,
+        checkout: Option<&'a Checkout>,
+        class: WriteClass,
+    ) -> Result<Self, DataError> {
+        let sampled = crate::disk_full::volume_space(family.dir());
+        let mut state = gate.0.lock().unwrap();
+        if !state.class(class).ready(sampled, state.now()) {
+            return Err(DataError::DiskFullWaiting);
+        }
+        state.serial = state.serial.wrapping_add(1);
+        let serial = state.serial;
+        let class_state = state.class_mut(class);
+        // A no-op survey or cancelled job can finish without writing.
+        let retry = class_state.pause.as_ref().map(|_| serial);
+        if retry.is_some() {
+            class_state.retrying = retry;
+        }
+        Ok(Self {
+            checkout,
+            family,
+            gate,
+            class,
+            sampled: sampled.map(|space| space.available),
+            retry,
+            recoveries: None,
+            published: None,
+            generation: None,
+            adopted_state: None,
+        })
+    }
+}
+
+/// Upkeep has no checkout to adopt or refresh. It shares the family's write
+/// pause and recovery, but checks its own snapshot under a nonblocking writer.
+pub(super) fn family_write_attempt<T>(
+    family: &Family,
+    run: impl FnOnce(&mut DiskWrite<'_>) -> Result<T, DataError>,
+) -> Result<T, DataError> {
+    let gate = DiskRetry::for_store(family, None);
+    let mut write = DiskWrite::begin(family, &gate, None, WriteClass::Large)?;
+    let result = run(&mut write);
+    if write.published == Some(PublishSync::DiskFull) || matches!(result, Err(DataError::DiskFull))
+    {
+        write.finish_disk_full();
+        // A rename can have committed before the final sync failed. The
+        // caller still has to report the publication that readers can see.
+    }
+    result
 }
 
 impl ClassState {
@@ -518,31 +599,7 @@ impl Checkout {
     }
 
     fn begin_disk_write(&self, class: WriteClass) -> Result<DiskWrite<'_>, DataError> {
-        let sampled = crate::disk_full::volume_space(self.family.dir());
-        let mut state = self.disk_retry.0.lock().unwrap();
-        if !state.class(class).ready(sampled, state.now()) {
-            return Err(DataError::DiskFullWaiting);
-        }
-        state.serial = state.serial.wrapping_add(1);
-        let serial = state.serial;
-        let class_state = state.class_mut(class);
-        // A no-op survey or cancelled job can finish without writing.
-        // Releasing the in-flight mark then lets another operation use the
-        // same retry opportunity without waiting again.
-        let retry = class_state.pause.as_ref().map(|_| serial);
-        if retry.is_some() {
-            class_state.retrying = retry;
-        }
-        Ok(DiskWrite {
-            checkout: self,
-            class,
-            sampled: sampled.map(|space| space.available),
-            retry,
-            recoveries: None,
-            published: None,
-            generation: None,
-            adopted_state: None,
-        })
+        DiskWrite::begin(&self.family, &self.disk_retry, Some(self), class)
     }
 
     #[cfg(test)]
@@ -553,7 +610,8 @@ impl Checkout {
         self.disk_write_attempt(WriteClass::Large, |_| {
             let result = run();
             if result.is_ok() {
-                self.record_disk_write_success(WriteClass::Large);
+                self.disk_retry.record_success(WriteClass::Large);
+                self.clear_disk_failure(WriteClass::Large);
             }
             result
         })
@@ -590,15 +648,7 @@ impl Checkout {
         }
     }
 
-    fn record_disk_write_success(&self, class: WriteClass) {
-        {
-            let mut state = self.disk_retry.0.lock().unwrap();
-            let class_state = state.class_mut(class);
-            class_state.pause = None;
-            class_state.retrying = None;
-            class_state.failures = 0;
-            class_state.recovery = class_state.recovery.wrapping_add(1);
-        }
+    fn clear_disk_failure(&self, class: WriteClass) {
         let mut live = self.write_live();
         if live.failure.as_ref().and_then(family_pause_class) == Some(class) {
             live.failure = None;

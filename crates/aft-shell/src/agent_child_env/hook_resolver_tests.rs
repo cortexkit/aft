@@ -57,13 +57,15 @@ impl Fixture {
         config.github.shim = false;
         config.git.co_author = "Pair Agent <pair@example.test>".to_string();
         let mut environment = HashMap::new();
-        inject(
-            &config,
-            &temp.path().join("storage"),
-            &mut environment,
-            None,
-        )
-        .unwrap();
+        super::git_hook_version::with_answer(false, || {
+            inject(
+                &config,
+                &temp.path().join("storage"),
+                &mut environment,
+                None,
+            )
+            .unwrap();
+        });
         let managed = PathBuf::from(&environment["GIT_CONFIG_VALUE_0"]);
         assert_eq!(environment["GIT_CONFIG_KEY_0"], "core.hooksPath");
         let managed_hook = managed.join(HOOK);

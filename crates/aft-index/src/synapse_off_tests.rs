@@ -45,7 +45,7 @@ fn each_reason_for_search_by_meaning_being_off_is_told_apart() {
         (
             "no engine configured",
             Computer::without_engine(),
-            MeaningOff::EngineNotInstalled,
+            MeaningOff::without_engine(std::env::consts::OS, std::env::consts::ARCH),
         ),
     ] {
         assert_eq!(
@@ -53,6 +53,18 @@ fn each_reason_for_search_by_meaning_being_off_is_told_apart() {
             SynapseEmbeddingError::Off(off),
             "{what}"
         );
+    }
+}
+
+#[test]
+fn an_intel_mac_is_not_told_to_install_an_engine_that_has_no_version_for_it() {
+    for (os, arch, off) in [
+        ("macos", "x86_64", MeaningOff::UnusableGraphics),
+        ("macos", "aarch64", MeaningOff::EngineNotInstalled),
+        ("linux", "x86_64", MeaningOff::EngineNotInstalled),
+        ("windows", "x86_64", MeaningOff::EngineNotInstalled),
+    ] {
+        assert_eq!(MeaningOff::without_engine(os, arch), off, "{os} {arch}");
     }
 }
 

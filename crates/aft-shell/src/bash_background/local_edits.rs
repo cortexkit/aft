@@ -185,9 +185,8 @@ fn read_exact_at(mut file: &fs::File, bytes: &mut [u8], offset: u64) -> io::Resu
     file.read_exact(bytes)
 }
 
-/// Whether the file at `path` has the same bytes as the returned one.
-pub(crate) fn same_bytes(path: &Path, returned: &fs::File) -> io::Result<bool> {
-    let mut local = fs::File::open(path)?;
+/// Whether the open local file has the same bytes as the returned one.
+pub(crate) fn same_bytes(mut local: &fs::File, returned: &fs::File) -> io::Result<bool> {
     if local.metadata()?.len() != returned.metadata()?.len() {
         return Ok(false);
     }

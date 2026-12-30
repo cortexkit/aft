@@ -30,7 +30,7 @@ background is on, so stale arguments never produce an error.
 
 ## Tools
 
-In local POSIX shell commands, `cd $DIR` fails instead of going home if the unquoted expansion supplies no folder, unless the command text also contains a literal bare `cd` or defines its own `cd` function.
+In local POSIX shell commands, `cd $DIR` fails instead of going home if the unquoted expansion supplies no folder, unless the command text also contains a literal bare `cd` or defines its own `cd` function. When an `rm` path starts with an expansion followed by `/`, AFT refuses that `rm` if any operand names `/`, a top-level folder, the home folder, or an ancestor of the home folder.
 
 | Tool | Registered when |
 |---|---|

@@ -257,8 +257,13 @@ mod tests {
 // Agent-visible reasons for the TODO count, approved by Ufuk; change them
 // only with his approval.
 /// Why a root whose checkout builds no call graph has no TODO count.
-pub(crate) const TODOS_CALL_GRAPH_OFF: &str =
-    "TODO counts are unavailable because the call-graph index is off. Use grep to look for TODOs.";
+fn todos_call_graph_off() -> &'static str {
+    if aft_base::tool_gate::reply_tool_available("grep") {
+        "TODO counts are unavailable because the call-graph index is off. Use grep to look for TODOs."
+    } else {
+        "TODO counts are unavailable because the call-graph index is off."
+    }
+}
 /// Why a root the index store never indexes has no TODO count.
 pub(crate) const TODOS_NO_INDEX_STORE: &str =
     "this folder is not indexed (home folder, drive root, or all indexes off)";
@@ -547,7 +552,7 @@ fn stored_todos_read(
     if covering.is_empty() {
         let todos = match kind {
             RootKind::Withheld => StoredTodos::Unavailable(TODOS_NO_INDEX_STORE),
-            RootKind::Own if !indexes.callgraph => StoredTodos::Unavailable(TODOS_CALL_GRAPH_OFF),
+            RootKind::Own if !indexes.callgraph => StoredTodos::Unavailable(todos_call_graph_off()),
             // Not bound yet; a folder of repositories binds each one the
             // first time a query reaches it.
             RootKind::Own | RootKind::Repositories => StoredTodos::Pending,
@@ -558,7 +563,7 @@ fn stored_todos_read(
         .iter()
         .any(|(_, checkout)| !checkout.checkout().planes().callgraph)
     {
-        return Ok((StoredTodos::Unavailable(TODOS_CALL_GRAPH_OFF), false));
+        return Ok((StoredTodos::Unavailable(todos_call_graph_off()), false));
     }
     // Longest root first, so a file goes to the deepest checkout holding it.
     covering.sort_by_key(|(checkout_root, _)| std::cmp::Reverse(checkout_root.as_os_str().len()));

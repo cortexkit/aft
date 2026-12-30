@@ -100,6 +100,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     files_to_scan.push(shell_dir.join("output_store.rs"));
     files_to_scan.push(edit_dir.join("file_read_exact.rs"));
     files_to_scan.push(engine_dir.join("runtime_drain.rs"));
+    files_to_scan.push(engine_dir.join("page_collect/scan.rs"));
     files_to_scan.push(engine_dir.join("parent_search/mod.rs"));
     files_to_scan.push(parse_dir.join("parser/todo_markers.rs"));
     files_to_scan.push(parse_dir.join("parser/dead_code_facts.rs"));
@@ -110,6 +111,8 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
 
     let primitives: &[&'static str] = &[
         "budget.exhausted()",
+        "references.len() < MAX_REFERENCES_PER_FILE",
+        "copy_value(value, self.text_left, budget)",
         ".take(",
         "truncate(",
         "size >= BODY_LIMIT",
@@ -156,6 +159,14 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
             // Scan their explicit budget checks; this file's other maintenance
             // limits do not govern lists returned to callers.
             if rel_path == "runtime_drain.rs" && !trimmed.contains("budget.exhausted()") {
+                continue;
+            }
+            // URL normalization may trim whitespace, but only these bounds
+            // can leave a whole reference out of the bundle.
+            if rel_path == "page_collect/scan.rs"
+                && !trimmed.contains("references.len() < MAX_REFERENCES_PER_FILE")
+                && !trimmed.contains("copy_value(value, self.text_left, budget)")
+            {
                 continue;
             }
             if trimmed.starts_with("//") || trimmed.starts_with('*') {

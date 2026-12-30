@@ -280,6 +280,24 @@ fn empty_parse() -> (BlobKey, Arc<ParseBlob>) {
 }
 
 impl Parses {
+    /// Points only stored entries at an equivalent physical copy. A changed
+    /// parse, or one still shared by an in-flight reader, is left intact.
+    pub(crate) fn move_stored_base(&mut self, from: &Arc<StoredSlices>, to: &Arc<StoredSlices>) {
+        for slot in self.map.values_mut() {
+            if slot
+                .stored
+                .as_ref()
+                .is_some_and(|stored| Arc::ptr_eq(stored, from))
+            {
+                *slot = Arc::new(ParseSlot {
+                    value: slot.value.clone(),
+                    stored: Some(Arc::clone(to)),
+                    encoded: None,
+                    staged: None,
+                });
+            }
+        }
+    }
     /// Every file `stored` has a resolution for, each decoded on first read.
     pub(crate) fn stored(stored: &Arc<StoredSlices>) -> Self {
         Self {
@@ -786,6 +804,15 @@ impl EncodedResolution {
 }
 
 impl Resolutions {
+    pub(crate) fn move_stored_base(&mut self, from: &Arc<StoredSlices>, to: &Arc<StoredSlices>) {
+        for slot in self.map.values_mut() {
+            if let ResolutionSource::Stored(stored) = &mut slot.source {
+                if Arc::ptr_eq(stored, from) {
+                    *stored = Arc::clone(to);
+                }
+            }
+        }
+    }
     #[cfg(feature = "test-hooks")]
     pub(crate) fn profile_parts(&self) -> [usize; 5] {
         use aft_store::heap::HeapBytes as _;
@@ -3027,6 +3054,16 @@ impl MethodCallInputs {
             stored: Some(stored),
             ..Self::default()
         })
+    }
+
+    pub(crate) fn move_stored_base(&mut self, from: &Arc<StoredSlices>, to: &Arc<StoredSlices>) {
+        if self
+            .stored
+            .as_ref()
+            .is_some_and(|stored| Arc::ptr_eq(stored, from))
+        {
+            self.stored = Some(Arc::clone(to));
+        }
     }
 
     /// Files `path` in memory as declaring `file`'s methods.

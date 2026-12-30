@@ -14,9 +14,10 @@ use super::{
     AdvisoryLockGuard, Family, FamilyError, HORIZON_PREFIX, MANIFEST_PREFIX, STATE_PREFIX,
     numbered_desc,
 };
+use crate::cache::BlockCache;
 use crate::checkout::CheckoutState;
 use crate::ids::{CheckoutId, Digest128, Generation, SegmentId, WriterIncarnation};
-use crate::segment::{SegmentMeta, SegmentWriter};
+use crate::segment::{KnownSection, Segment, SegmentMeta, SegmentWriter};
 
 mod removal;
 
@@ -632,6 +633,37 @@ fn remove_dead_workspaces(dir: &Path) -> Result<(), FamilyError> {
     Ok(())
 }
 
+impl Family {
+    /// Checks without waiting whether a build holds its checkout lock while
+    /// working outside the family writer. Without the writer this is a hint:
+    /// a build can start just after the check.
+    pub fn has_live_build(&self) -> Result<bool, FamilyError> {
+        let builds = self.dir().join("builds");
+        let checkouts = match std::fs::read_dir(&builds) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(FamilyError::io(&builds)(error)),
+        };
+        for checkout in checkouts {
+            let checkout = checkout.map_err(FamilyError::io(&builds))?;
+            let path = checkout.path();
+            if checkout
+                .file_type()
+                .map_err(FamilyError::io(&path))?
+                .is_dir()
+            {
+                let lock = path.join(CHECKOUT_LOCK);
+                if lock.try_exists().map_err(FamilyError::io(&lock))?
+                    && try_checkout_lock(&path)?.is_none()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// Workspaces a test makes impossible to delete.
 #[cfg(test)]
 static UNDELETABLE_FOR_TEST: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -1101,6 +1133,28 @@ impl<'f> WriteSession<'f> {
         self.open_segments.remove(&pending.id);
         self.staged_segments.insert(pending.id, summary.len);
         Ok(pending.id)
+    }
+
+    /// Opens a finished but unpublished segment, so a caller can check what
+    /// readers would find in it before committing a replacement generation.
+    pub fn open_staged_segment(
+        &self,
+        id: SegmentId,
+        known: &[KnownSection],
+        cache: Arc<BlockCache>,
+    ) -> Result<(Segment, u64), FamilyError> {
+        let len = *self.staged_segments.get(&id).ok_or(FamilyError::Misuse(
+            "the session has no staged segment with that id",
+        ))?;
+        let path = self.family.layout.tmp_segment(id);
+        Ok((Segment::open(&path, self.family.id, known, cache)?, len))
+    }
+
+    /// A build can be working in its scratch area without holding the family
+    /// writer. Under the writer no new claim can start, so check the claims
+    /// rather than counting scratch directories left by stopped builds.
+    pub fn has_live_build(&self) -> Result<bool, FamilyError> {
+        self.family.has_live_build()
     }
 
     /// Writes a new state file for `checkout`, durably, and stages it.

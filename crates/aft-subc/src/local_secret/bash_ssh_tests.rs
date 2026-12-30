@@ -237,7 +237,10 @@ fn local_ssh_client() {
     if let Some(known_hosts) = &adds_server {
         std::fs::copy(path.with_extension("line"), known_hosts).unwrap();
     }
-    let mut socket = UnixStream::connect(socket).unwrap();
+    let mut socket = UnixStream::connect(&socket).unwrap_or_else(|error| {
+        let folder = Path::new(&socket).parent().map(std::fs::read_dir);
+        panic!("{error}: {socket:?}, its folder: {folder:?}")
+    });
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -287,7 +290,13 @@ fn local_ssh_client() {
     put_string(&mut sign, &public);
     put_string(&mut sign, &data);
     sign.extend_from_slice(&0u32.to_be_bytes());
-    let signed = exchange(&mut socket, &sign).unwrap();
+    let signed = exchange(&mut socket, &sign);
+    if path.with_extension("exit-on-refusal").exists() {
+        assert!(signed.as_ref().is_err() || matches!(signed.as_deref(), Ok([5])));
+        eprintln!("Permission denied (publickey).");
+        std::process::exit(255);
+    }
+    let signed = signed.unwrap();
     let mut reader = Reader::new(&signed);
     assert_eq!(reader.byte(), Some(14));
     verify_signature(&public, &data, reader.string().unwrap());
@@ -459,6 +468,24 @@ impl Wiring {
         rest: &str,
         timeout_ms: u64,
     ) -> (String, PathBuf) {
+        let (mut request, result) = self.login_request(name, rest, timeout_ms, true, false);
+        for (name, value) in env {
+            request.params["params"]["env"][*name] = json!(value);
+        }
+        let response = handle(&request, &self.ctx);
+        assert!(response.success, "{:?}", response.data);
+        let task = response.data["task_id"].as_str().unwrap().to_owned();
+        (task, result)
+    }
+
+    pub(super) fn login_request(
+        &self,
+        name: &str,
+        rest: &str,
+        timeout_ms: u64,
+        background: bool,
+        via_git: bool,
+    ) -> (RawRequest, PathBuf) {
         let result = self.root.path().join(name);
         std::fs::write(
             result.with_extension("host"),
@@ -469,20 +496,31 @@ impl Wiring {
         )
         .unwrap();
         let image = crate::local_secret::trusted_binary::TrustedBinary::test_fixture_image();
-        let command = format!(
-            "'{}' --exact local_secret::bash_ssh_tests::local_ssh_client --nocapture{rest}",
+        let client = format!(
+            "'{}' --exact local_secret::bash_ssh_tests::local_ssh_client --nocapture",
             image.path().display().to_string().replace('\'', "'\\''")
         );
-        let mut request = spawn_test_request("ssh-wiring", &command, true);
+        let command = if via_git {
+            let script = result.with_extension("ssh");
+            // Git reads stdout as its wire protocol, so the fixture's test
+            // harness writes to stderr. The script itself keeps stdout open
+            // until the login fails: Git gives up as soon as it's closed.
+            std::fs::write(&script, format!("#!/bin/sh\n{client} >&2\nexit $?\n")).unwrap();
+            format!(
+                "GIT_SSH_COMMAND='sh ./{}.ssh' GIT_SSH_VARIANT=ssh git ls-remote ssh://alice@example.com/repo{rest}",
+                name
+            )
+        } else {
+            format!("{client}{rest}")
+        };
+        let command = format!("echo starting-login; {command}");
+        let mut request = spawn_test_request("ssh-wiring", &command, background);
+        if !background {
+            request.params["params"]["wait"] = json!(true);
+        }
         request.params["params"]["timeout"] = json!(timeout_ms);
         request.params["params"]["env"] = json!({"AFT_SSH_WIRING_RESULT":result});
-        for (name, value) in env {
-            request.params["params"]["env"][*name] = json!(value);
-        }
-        let response = handle(&request, &self.ctx);
-        assert!(response.success, "{:?}", response.data);
-        let task = response.data["task_id"].as_str().unwrap().to_owned();
-        (task, result)
+        (request, result)
     }
 
     pub(crate) fn outcome(&self, task: &str, result: &Path) -> String {

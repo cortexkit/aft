@@ -64,19 +64,29 @@ fn wait_done(registry: &BgTaskRegistry, id: &str) {
 }
 
 #[test]
-fn empty_cd_is_guarded_in_local_pipes_and_pty_without_changing_the_task_record() {
+fn empty_rm_and_empty_cd_are_guarded_in_local_pipes_and_pty_without_changing_the_task_record() {
     use super::super::{BashShell, HardKill, TaskSlot};
+    use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
     let work = temp.path().canonicalize().unwrap();
     let home = work.join("home");
     std::fs::create_dir(&home).unwrap();
-    let env = HashMap::from([("HOME".to_owned(), home.to_str().unwrap().to_owned())]);
+    let stand_in = work.join("rm");
+    std::fs::write(&stand_in, "#!/bin/sh\nprintf 'stand-in ran\\n'\n").unwrap();
+    std::fs::set_permissions(stand_in, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let env = HashMap::from([
+        ("HOME".to_owned(), home.to_str().unwrap().to_owned()),
+        ("TEST_BIN".to_owned(), work.to_str().unwrap().to_owned()),
+    ]);
     let registry = BgTaskRegistry::default();
     let shell = PathBuf::from("/bin/bash");
-    let command = "D=; cd $D; result=$?; pwd; exit \"$result\"";
+    let command = "PATH=${TEST_BIN:?}; export PATH; D=; cd $D; test \"$?\" = 1 || exit 99; rm -rf $D/Applications; result=$?; pwd; exit \"$result\"";
     let expected_err = format!(
-        "cd: the folder's name is empty, so this command stays in {}. (AFT keeps a cd without a name from going to the home folder.)\n",
+        concat!(
+            "cd: the folder's name is empty, so this command stays in {}. (AFT keeps a cd without a name from going to the home folder.)\n",
+            "rm: \"/Applications\" is a top folder of this computer, so nothing was deleted. (AFT checks this when a path begins with a variable, because an empty one makes it start at /.)\n",
+        ),
         work.display()
     );
     let expected_out = format!("{}\n", work.display());
@@ -1043,8 +1053,57 @@ fn local_secret_scrub_spawn_paths_cover_prior_background_and_later_file_output()
     wait_done(&registry, &earlier);
     let expected = secret_rules::scrub::placeholder_for(&label);
     let earlier_task = registry.task(&earlier).unwrap();
-    assert_eq!(fs::read(&earlier_task.paths.stdout).unwrap(), expected);
-    assert_eq!(fs::read(&earlier_task.paths.stderr).unwrap(), expected);
+    // A task that started before the first mask writes directly to disk.
+    assert_eq!(fs::read(&earlier_task.paths.stdout).unwrap(), password);
+    assert_eq!(fs::read(&earlier_task.paths.stderr).unwrap(), password);
+    assert!(!earlier_task
+        .paths
+        .control_dir
+        .join("output-reader")
+        .exists());
+    let reply = registry
+        .status(
+            &earlier,
+            "spawn-contract",
+            Some(root.path()),
+            Some(root.path()),
+            8192,
+        )
+        .unwrap();
+    assert!(!reply.output_preview.contains("file-password-9387"));
+    assert!(reply
+        .output_preview
+        .contains(crate::log_redact::SECRET_PLACEHOLDER));
+    let page = registry.masked_status_page(&earlier, TaskArtifact::Stdout, 5, &password[5..]);
+    assert!(!page.contains("password-9387"));
+    let watch = registry
+        .masked_watch_match(
+            &earlier,
+            "spawn-contract",
+            password,
+            5..password.len(),
+            (true, true),
+            0,
+        )
+        .unwrap();
+    assert!(watch.contains(crate::log_redact::SECRET_PLACEHOLDER));
+    assert!(!watch.contains("password-9387"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let notice = loop {
+        if let Some(notice) = registry
+            .drain_completions_for_session(Some("spawn-contract"))
+            .into_iter()
+            .find(|notice| notice.task_id == earlier)
+        {
+            break notice;
+        }
+        assert!(Instant::now() < deadline, "earlier command's end notice");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(notice
+        .output_preview
+        .contains(crate::log_redact::SECRET_PLACEHOLDER));
+    assert!(!notice.output_preview.contains("file-password-9387"));
     for background in [false, true] {
         let id = spawn(
             &registry,
@@ -1102,14 +1161,18 @@ fn local_secret_scrub_spawn_off_and_empty_masks_preserve_bytes() {
         let registry = BgTaskRegistry::default();
         registry.set_local_secret_scrubbing(enabled);
         for background in [false, true] {
+            let _ = fs::remove_file(root.path().join("release"));
             let id = spawn(
                 &registry,
                 root.path(),
-                "printf 'plain\\000\\377\\r\\n'; printf 'error\\000\\377\\r\\n' >&2",
+                "until [ -f release ]; do sleep 0.02; done; printf 'plain\\000\\377\\r\\n'; printf 'error\\000\\377\\r\\n' >&2",
                 background,
             );
-            wait_done(&registry, &id);
             let task = registry.task(&id).unwrap();
+            assert!(!registry.inner.local_secret_masks.has_pipe_capture(&id));
+            assert!(!task.paths.control_dir.join("output-reader").exists());
+            fs::write(root.path().join("release"), b"").unwrap();
+            wait_done(&registry, &id);
             assert_eq!(fs::read(&task.paths.stdout).unwrap(), b"plain\0\xff\r\n");
             assert_eq!(fs::read(&task.paths.stderr).unwrap(), b"error\0\xff\r\n");
             assert!(
@@ -1118,6 +1181,140 @@ fn local_secret_scrub_spawn_off_and_empty_masks_preserve_bytes() {
             );
         }
         registry.shutdown();
+    }
+}
+
+#[test]
+fn local_secret_scrub_spawn_reader_survives_registry_restart_and_keeps_gap_output() {
+    use super::super::persistence::{read_exit_marker, ExitMarker};
+
+    let wait = |condition: &dyn Fn() -> bool, message: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !condition() {
+            assert!(Instant::now() < deadline, "{message}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    for finish_while_away in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let original = BgTaskRegistry::default();
+        original.set_local_secret_scrubbing(true);
+        let scope = serde_json::from_value(serde_json::json!({
+            "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+            "ref":"restart-head", "scope_epoch":1, "kind":"head", "owner_authorized":true
+        }))
+        .unwrap();
+        let first = b"previous-password-5939";
+        let next = b"registered-after-spawn-1947";
+        fs::write(root.path().join("previous"), first).unwrap();
+        fs::write(root.path().join("next"), next).unwrap();
+        let first_label = original
+            .register_local_secret_mask(
+                "spawn-contract",
+                &scope,
+                "0123456789abcdef0123456789abcdef",
+                first,
+            )
+            .unwrap();
+        let scope_for_helpers = crate::secret::SecretScope::from_stamp(&scope);
+        let helpers = super::super::secrets::local_call_scope(Some(
+            crate::local_secret::eligibility::EligibleCall {
+                scopes: crate::secret::eligibility::CallScopes {
+                    authorization: scope_for_helpers.clone(),
+                    lifetime: scope_for_helpers,
+                },
+                form: crate::secret::eligibility::EligibilityForm::DirectHead,
+                upstream_ssh_auth_sock: None,
+            },
+        ));
+        let id = spawn(&original, root.path(), concat!(
+            "set -eu; test ! -t 1; ",
+            "printf 'start\n' > /dev/stdout; ",
+            "if [ -d /proc/self/fd ]; then test -p /proc/self/fd/1; printf 'proc\n' > /proc/self/fd/1; fi; ",
+            "touch ready; for ((i=0;i<1500;i++)); do if [ -f gap ]; then break; fi; sleep 0.02; done; test -f gap; ",
+            "cat previous; head -c 262144 /dev/zero | tr '\\000' '.'; cat next >&2; ",
+            "touch wrote; for ((i=0;i<1500;i++)); do if [ -f finish ]; then break; fi; sleep 0.02; done; test -f finish; ",
+            "printf 'end\n'; exit 7",
+        ), true);
+        drop(helpers);
+        let paths = original.task(&id).unwrap().paths.clone();
+        wait(
+            &|| root.path().join("ready").is_file(),
+            "child never reached its first gate",
+        );
+        assert!(paths.control_dir.join("output-reader").is_file());
+        let next_label = original
+            .register_local_secret_mask(
+                "spawn-contract",
+                &scope,
+                "1123456789abcdef0123456789abcdef",
+                next,
+            )
+            .unwrap();
+        original.detach();
+        drop(original);
+        fs::write(root.path().join("gap"), b"").unwrap();
+        wait(
+            &|| root.path().join("wrote").exists(),
+            "child could not print more than a pipe buffer while AFT was away",
+        );
+        if finish_while_away {
+            fs::write(root.path().join("finish"), b"").unwrap();
+            wait(
+                &|| matches!(read_exit_marker(&paths), Ok(Some(ExitMarker::Code(7)))),
+                "child did not finish during the gap",
+            );
+        }
+        let replacement = BgTaskRegistry::default();
+        replacement.set_local_secret_scrubbing(true);
+        replacement
+            .replay_session(root.path(), "spawn-contract")
+            .unwrap();
+        if !finish_while_away {
+            assert!(!replacement.is_task_terminal(&id));
+            assert_eq!(
+                replacement
+                    .task(&id)
+                    .unwrap()
+                    .snapshot(0)
+                    .secret_restart_notice_at,
+                None
+            );
+            fs::write(root.path().join("finish"), b"").unwrap();
+        }
+        wait_done(&replacement, &id);
+        let status = replacement.task(&id).unwrap().snapshot(8192);
+        assert_eq!(status.exit_code, Some(7));
+        assert!(!status.output_incomplete);
+        let mut notices = Vec::new();
+        let until = Instant::now() + Duration::from_secs(5);
+        while notices.is_empty() && Instant::now() < until {
+            notices.extend(replacement.drain_completions_for_session(Some("spawn-contract")));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].task_id, id);
+        assert_eq!(notices[0].exit_code, Some(7));
+        assert!(!notices[0].output_incomplete);
+        let notice =
+            super::super::notice_text::completion(&serde_json::to_value(&notices[0]).unwrap());
+        assert_eq!(
+            notice.matches("AFT restarted at ").count(),
+            usize::from(!finish_while_away),
+            "{notice}"
+        );
+        let mut expected = b"start\n".to_vec();
+        #[cfg(target_os = "linux")]
+        expected.extend_from_slice(b"proc\n");
+        expected.extend(secret_rules::scrub::placeholder_for(&first_label));
+        expected.extend(std::iter::repeat_n(b'.', 262144));
+        expected.extend_from_slice(b"end\n");
+        assert_eq!(fs::read(&paths.stdout).unwrap(), expected);
+        assert_eq!(
+            fs::read(&paths.stderr).unwrap(),
+            secret_rules::scrub::placeholder_for(&next_label)
+        );
+        replacement.shutdown();
     }
 }
 

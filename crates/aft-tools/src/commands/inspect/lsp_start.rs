@@ -281,8 +281,8 @@ pub(super) fn prepare_inspect_lsp_batch(
 
 fn startup_timeout_reason() -> String {
     format!(
-        "startup wait budget exhausted; retry {}",
-        aft_base::host_tool_names::reply_tool_name("aft_inspect")
+        "startup wait budget exhausted{}",
+        aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", "")
     )
 }
 

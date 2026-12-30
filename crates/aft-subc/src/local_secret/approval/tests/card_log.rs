@@ -246,6 +246,12 @@ fn an_expired_card_is_logged() {
             CARD_OPEN_MS
         };
         assert_eq!(result, Err(expired(program, open_ms)));
+        if program == Program::Sudo {
+            assert_eq!(
+                result.unwrap_err().render(),
+                "No answer to the sudo request within 1 minute; the command did not run."
+            );
+        }
         assert_line(
             &lines,
             program,

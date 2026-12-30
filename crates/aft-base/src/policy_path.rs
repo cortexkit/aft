@@ -156,8 +156,25 @@ impl PolicyPaths {
         if let Some(resolved) = self.seen.get(folder) {
             return resolved.clone();
         }
-        let resolved = policy_path(folder);
-        if missing(&resolved) {
+        // A policy names many folders of programs that aren't installed. Below a
+        // resolved folder, one look tells that such a folder doesn't exist.
+        let below = match (folder.parent(), folder.file_name()) {
+            (Some(parent), Some(name)) if folder.is_absolute() => {
+                let parent = self.folder(parent);
+                let entry = parent.join(name);
+                (self.absent.contains(&parent) || missing(&entry)).then_some(entry)
+            }
+            _ => None,
+        };
+        let (resolved, absent) = match below {
+            Some(entry) => (entry, true),
+            None => {
+                let resolved = policy_path(folder);
+                let absent = missing(&resolved);
+                (resolved, absent)
+            }
+        };
+        if absent {
             self.absent.insert(resolved.clone());
         }
         self.seen.insert(folder.to_path_buf(), resolved.clone());
@@ -442,6 +459,10 @@ mod tests {
             "real/inner/../file",
             "none/../real/none",
             "real/file/below",
+            "real/file/below/deeper/leaf",
+            "none/deeper/still/leaf",
+            "none/deeper/../other/leaf",
+            "real/none/two/three",
         ]
         .map(|path| root.join(path))
         .into();
@@ -463,6 +484,9 @@ mod tests {
                     "dangling/none",
                     "loop",
                     "loop/none",
+                    "link/none/deeper/leaf",
+                    "dangling/none/deeper/leaf",
+                    "loop/none/deeper/leaf",
                 ]
                 .map(|path| root.join(path)),
             );

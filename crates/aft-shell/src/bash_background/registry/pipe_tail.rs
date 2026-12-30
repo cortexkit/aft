@@ -77,7 +77,7 @@ impl BgTaskRegistry {
             }
             metadata
         };
-        let values = agent_secret_values(&metadata, task.as_deref())?;
+        let values = agent_secret_values(self, &metadata, task.as_deref())?;
         let digest = metadata.completion_ticket_digest.as_deref();
         let mut gaps = Vec::new();
         let mut render = |sample: std::io::Result<_>,

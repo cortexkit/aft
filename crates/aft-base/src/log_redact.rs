@@ -1494,7 +1494,60 @@ fn is_short_password_name(key: &str) -> bool {
 #[derive(Clone, Default)]
 pub struct SecretValues {
     values: std::sync::Arc<Vec<String>>,
+    local: LocalOutputMasks,
     generation: u64,
+}
+
+/// A chat's in-memory additions to the exact output matcher. This has no
+/// minimum length and must not be persisted or used as launch credentials.
+#[derive(Clone, Default)]
+pub struct LocalOutputMasks(Option<std::sync::Arc<LocalOutputSpellings>>);
+
+#[derive(Clone, Default)]
+struct LocalOutputSpellings {
+    values: Vec<zeroize::Zeroizing<String>>,
+    replacement: String,
+}
+
+impl LocalOutputMasks {
+    pub fn install<'a>(&mut self, patterns: impl Iterator<Item = &'a [u8]>) {
+        use std::sync::Arc;
+        let spellings = Arc::make_mut(self.0.get_or_insert_with(Arc::default));
+        spellings.values.extend(
+            patterns
+                .filter(|pattern| !pattern.is_empty())
+                .map(|pattern| {
+                    zeroize::Zeroizing::new(String::from_utf8_lossy(pattern).into_owned())
+                }),
+        );
+        spellings
+            .values
+            .sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        spellings.values.dedup();
+        spellings.replacement = if spellings.values.iter().any(|value| {
+            SECRET_PLACEHOLDER.contains(value.as_str())
+                || value.starts_with('>')
+                || value.ends_with('<')
+                || value.contains(SECRET_PLACEHOLDER)
+        }) {
+            // A short value can occur in the generic marker itself. A
+            // separator outside all the spellings also prevents joining two
+            // neighbouring fragments into one of them.
+            let used: std::collections::HashSet<_> = spellings
+                .values
+                .iter()
+                .flat_map(|value| value.chars())
+                .collect();
+            ['*', '·', '…', '■']
+                .into_iter()
+                .chain((0xe000..=0x10ffff).filter_map(char::from_u32))
+                .find(|character| !used.contains(character))
+                .unwrap_or('\0')
+                .to_string()
+        } else {
+            SECRET_PLACEHOLDER.to_owned()
+        };
+    }
 }
 
 /// Whether an environment variable name marks its value as a completion secret.
@@ -1507,7 +1560,7 @@ pub fn is_secret_environment_key(key: &str) -> bool {
         return false;
     }
     // Git's numbered config variables carry a setting NAME in GIT_CONFIG_KEY_<n>
-    // (AFT itself injects core.hooksPath this way). The name is not a secret,
+    // (AFT itself injects its Git hook configuration this way). The name is not a secret,
     // and dropping it alone while GIT_CONFIG_COUNT and GIT_CONFIG_VALUE_<n>
     // stay makes every git child exit with "missing config key".
     if key
@@ -1549,8 +1602,7 @@ impl SecretValues {
     /// at least four characters so ordinary short suffixes don't hide output.
     pub fn unfinished_value_start(&self, bytes: &[u8]) -> Option<usize> {
         let last = *bytes.last()?;
-        self.values
-            .iter()
+        self.spellings()
             .filter_map(|value| {
                 let (prefix_min, _) = value.char_indices().nth(4)?;
                 let value = value.as_bytes();
@@ -1569,28 +1621,37 @@ impl SecretValues {
     }
 
     pub fn longest_value_len(&self) -> usize {
-        self.values.iter().map(String::len).max().unwrap_or(0)
+        self.spellings().map(str::len).max().unwrap_or(0)
     }
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.values.is_empty() && self.local.0.is_none()
     }
     /// Heap bytes the retained values occupy, for memory accounting.
     pub fn heap_bytes(&self) -> usize {
         self.values.capacity() * size_of::<String>()
             + self.values.iter().map(String::capacity).sum::<usize>()
+            + self.local.0.as_ref().map_or(0, |local| {
+                local.values.capacity() * size_of::<zeroize::Zeroizing<String>>()
+                    + local
+                        .values
+                        .iter()
+                        .map(|value| value.capacity())
+                        .sum::<usize>()
+                    + local.replacement.capacity()
+            })
     }
     /// Whether a value contains a newline, so it can cross a cut made at one.
     pub fn has_multiline_value(&self) -> bool {
-        self.values.iter().any(|value| value.contains('\n'))
+        self.spellings().any(|value| value.contains('\n'))
     }
 
     /// Byte ranges in `text` of every occurrence of a value that contains a
     /// newline. Only these occurrences can cross a cut made at a newline.
     pub fn cross_line_spans(&self, text: &str) -> Vec<std::ops::Range<usize>> {
         let mut spans = Vec::new();
-        for value in self.values.iter().filter(|value| value.contains('\n')) {
+        for value in self.spellings().filter(|value| value.contains('\n')) {
             let mut start = 0;
-            while let Some(offset) = text[start..].find(value.as_str()) {
+            while let Some(offset) = text[start..].find(value) {
                 let from = start + offset;
                 spans.push(from..from + value.len());
                 start = from + text[from..].chars().next().unwrap().len_utf8();
@@ -1616,19 +1677,28 @@ impl SecretValues {
         if values.is_empty() {
             return Self::default();
         }
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-        #[allow(deprecated)]
-        // fetch_update became try_update in Rust 1.99; the MSRV (1.92) lacks try_update
-        let generation = NEXT_GENERATION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(1)
-            })
-            .expect("secret values generation exhausted");
         Self {
             values: values.into(),
-            generation,
+            local: LocalOutputMasks::default(),
+            generation: next_secret_values_generation(),
         }
+    }
+
+    pub fn with_local_output_masks(mut self, masks: LocalOutputMasks) -> Self {
+        if masks.0.is_some() {
+            self.local = masks;
+            self.generation = next_secret_values_generation();
+        }
+        self
+    }
+
+    fn spellings(&self) -> impl Iterator<Item = &str> {
+        self.values.iter().map(String::as_str).chain(
+            self.local
+                .0
+                .iter()
+                .flat_map(|local| local.values.iter().map(|value| value.as_str())),
+        )
     }
 
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -1673,7 +1743,7 @@ impl SecretValues {
         // Exact matches run first: a format-based replacement inside an opaque
         // value must not leave the rest of that value visible.
         let mut spans = Vec::new();
-        for value in self.values.iter() {
+        for value in self.spellings() {
             let mut start = 0;
             while let Some(offset) = text[start..].find(value) {
                 let from = start + offset;
@@ -1701,6 +1771,11 @@ impl SecretValues {
                 spans.extend(url_spans);
             }
             spans.sort_unstable();
+            let replacement = self
+                .local
+                .0
+                .as_ref()
+                .map_or(SECRET_PLACEHOLDER, |local| local.replacement.as_str());
             let mut masked = String::new();
             let mut copied = 0;
             let mut spans = spans.into_iter().peekable();
@@ -1715,17 +1790,17 @@ impl SecretValues {
                             range,
                             masked.len(),
                             masked.len() + end - start,
-                            SECRET_PLACEHOLDER.len(),
+                            replacement.len(),
                         ),
                         RangeMapping::Stream => map_stream_range(
                             range,
                             masked.len(),
                             masked.len() + end - start,
-                            SECRET_PLACEHOLDER.len(),
+                            replacement.len(),
                         ),
                     }
                 }
-                masked.push_str(SECRET_PLACEHOLDER);
+                masked.push_str(replacement);
                 copied = end;
             }
             masked.push_str(&text[copied..]);
@@ -1736,6 +1811,30 @@ impl SecretValues {
             Cow::Owned(masked) => Cow::Owned(masked),
         }
     }
+}
+
+fn next_secret_values_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+    #[allow(deprecated)]
+    // Rust 1.92, the minimum supported version, does not have try_update.
+    let generation = NEXT_GENERATION
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        })
+        .expect("secret values generation exhausted");
+    generation
+}
+
+#[test]
+fn local_output_masks_cover_short_spellings_without_changing_environment_admission() {
+    use std::ffi::OsStr;
+    let values = SecretValues::from_environment([(OsStr::new("PASSWORD"), OsStr::new("no"))]);
+    assert!(values.is_empty());
+    let mut local = LocalOutputMasks::default();
+    local.install([b"B".as_slice(), b"%42".as_slice(), b"E".as_slice()].into_iter());
+    let values = values.with_local_output_masks(local);
+    assert_eq!(values.redact_output("begin B %42 E no"), "begin * * * no");
 }
 
 fn needs_github_token_scan(text: &str) -> bool {

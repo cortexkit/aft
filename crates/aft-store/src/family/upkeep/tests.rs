@@ -42,6 +42,28 @@ fn remove(family: &Family) -> Option<u64> {
 }
 
 #[test]
+fn staged_segment_can_be_checked_but_no_snapshot_can_see_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    let mut writer = family.try_write().unwrap().unwrap();
+    let pending = writer.create_segment().unwrap();
+    let id = writer.finish_segment(pending).unwrap();
+    let (staged, bytes) = writer
+        .open_staged_segment(
+            id,
+            &[],
+            std::sync::Arc::new(crate::cache::BlockCache::new(1 << 20)),
+        )
+        .unwrap();
+    assert_eq!(staged.id(), id);
+    assert!(bytes > 0);
+    assert!(family.snapshot().unwrap().manifest().segment(id).is_none());
+    drop(staged);
+    drop(writer);
+    assert!(!family.layout.tmp_segment(id).exists());
+}
+
+#[test]
 fn a_mark_is_renewed_once_an_hour_and_never_older_than_the_publication() {
     let dir = tempfile::tempdir().unwrap();
     let family = open(dir.path());

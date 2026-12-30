@@ -14,12 +14,20 @@ use crate::url_fetch::{
 /// Refusal for a placeholder fetch made outside an outline or zoom call, which
 /// would have no call end to delete its private document at.
 fn secret_fetch_needs_call() -> String {
-    use aft_base::host_tool_names::reply_tool_name;
-    format!(
-        "Secret placeholder URLs can only be fetched with {} or {}; nothing was fetched.",
-        reply_tool_name("aft_outline"),
-        reply_tool_name("aft_zoom")
-    )
+    use aft_base::host_tool_names::offered_reply_name;
+    let names = [
+        offered_reply_name("aft_outline"),
+        offered_reply_name("aft_zoom"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" or ");
+    if names.is_empty() {
+        "Nothing was fetched.".into()
+    } else {
+        format!("Secret placeholder URLs can only be fetched with {names}; nothing was fetched.")
+    }
 }
 
 #[cfg(test)]

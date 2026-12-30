@@ -1,4 +1,4 @@
-//! Gives back the disk space of checkouts nobody uses any more.
+//! Gives back the disk space of retired checkouts and mostly unread segments.
 //!
 //! A publication retires the family's checkouts whose folder is gone, and
 //! reclaims what no generation in use names. A family that nobody publishes
@@ -20,6 +20,232 @@ use super::*;
 use crate::data_layer::bound_checkouts::{newest_bound_checkouts, root_kind, RootKind};
 use crate::data_layer::refresh_memory::GROWTH_FILE;
 use crate::path_identity::{canonicalize_normalized, normalize_path};
+
+mod clean;
+
+#[derive(Default)]
+pub struct VectorCleanup {
+    pub bytes: u64,
+    pub kept: Vec<String>,
+}
+
+/// Retire the vector-only segments FastEmbed produced, without changing any
+/// checkout state. An unrecognized vector revision is not proof of its backend.
+pub fn clean_local_vectors(storage: &Path, yes: bool) -> VectorCleanup {
+    let data = storage.join("data");
+    let mut report = VectorCleanup::default();
+    match cleanup_metadata(&data) {
+        Ok(Some(metadata)) if metadata.is_dir() => {}
+        Ok(None) => return report,
+        Ok(Some(_)) => {
+            report
+                .kept
+                .push(format!("{} is not a directory", data.display()));
+            return report;
+        }
+        Err(error) => {
+            report.kept.push(format!("{}: {error}", data.display()));
+            return report;
+        }
+    }
+    let mut error = None;
+    for (name, id) in families_in(&data, &mut error) {
+        let dir = data.join(&name);
+        if let Err(reason) = clean_family_vectors(&dir, id, yes, &mut report.bytes) {
+            report.kept.push(format!("index family {name}: {reason}"));
+        }
+    }
+    report.kept.extend(error);
+    report
+}
+
+fn clean_family_vectors(
+    dir: &Path,
+    id: FamilyId,
+    yes: bool,
+    bytes: &mut u64,
+) -> Result<(), String> {
+    let candidates = local_vector_files(dir, id)?;
+    if !yes || candidates.is_empty() {
+        *bytes += candidates.iter().map(|(_, len, _)| len).sum::<u64>();
+        return Ok(());
+    }
+    // The writer and reclaimer also visit the family's states, locks and leases.
+    // Do not hand them a family with a path that redirects outside the store.
+    check_family_paths(dir).map_err(|error| error.to_string())?;
+    let family = Family::open(dir, id).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut writer = loop {
+        if let Some(writer) = family.try_write().map_err(|error| error.to_string())? {
+            break writer;
+        }
+        if Instant::now() >= deadline {
+            return Err("the writer lock is busy; try again later".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if writer.has_live_build().map_err(|error| error.to_string())? {
+        return Err("a checkout is building; try again later".into());
+    }
+    // Survey again under the writer lock: the files may have changed while waiting.
+    let candidates = local_vector_files(dir, id)?;
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let remove_segments: Vec<_> = candidates
+        .iter()
+        .filter_map(|(id, _, _)| writer.base().segment(*id).is_some().then_some(*id))
+        .collect();
+    if !remove_segments.is_empty() {
+        let publication = writer
+            .publish(&Publication {
+                remove_segments,
+                ..Publication::default()
+            })
+            .map_err(|error| error.to_string())?;
+        if publication.sync != aft_store::family::PublishSync::Synced {
+            return Err("the new index generation could not be synced; try again later".into());
+        }
+    }
+    // Use normal reclamation so leases protect every old reader. It also clears
+    // files already due for upkeep; only count the FastEmbed files it actually freed.
+    let reclaimed = writer.reclaim();
+    let mut remaining = false;
+    for (_, len, path) in candidates {
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => *bytes += len,
+            _ => remaining = true,
+        }
+    }
+    let reclaimed = reclaimed.map_err(|error| error.to_string())?;
+    if remaining {
+        use aft_store::family::ReclaimOutcome;
+        return Err(match reclaimed.outcome {
+            ReclaimOutcome::Complete if reclaimed.failed_removals == 0 => {
+                "some vectors are still in use; AFT removes them by itself later".into()
+            }
+            ReclaimOutcome::Complete => {
+                "some vector files could not be removed; try again later".into()
+            }
+            outcome => format!("vector reclamation could not finish: {outcome:?}"),
+        });
+    }
+    Ok(())
+}
+
+fn cleanup_metadata(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    use std::io::{Error, ErrorKind};
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            #[cfg(windows)]
+            let reparse =
+                std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 != 0;
+            #[cfg(not(windows))]
+            let reparse = false;
+            if metadata.is_symlink() || reparse {
+                return Err(Error::other(format!(
+                    "refusing to follow a link at {}",
+                    path.display()
+                )));
+            }
+            Ok(Some(metadata))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn check_family_paths(dir: &Path) -> std::io::Result<()> {
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        if !cleanup_metadata(&dir)?.is_some_and(|metadata| metadata.is_dir()) {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if let Some(metadata) = cleanup_metadata(&path)? {
+                if metadata.is_dir() {
+                    dirs.push(path);
+                } else if !metadata.is_file() {
+                    return Err(std::io::Error::other(format!(
+                        "{} is not a regular file",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn local_vector_files(
+    dir: &Path,
+    family: FamilyId,
+) -> Result<Vec<(SegmentId, u64, PathBuf)>, String> {
+    #[derive(serde::Deserialize)]
+    struct Revision<'a> {
+        backend: &'a str,
+    }
+
+    let segments = dir.join("segments");
+    for path in [dir, &segments] {
+        match cleanup_metadata(path).map_err(|error| error.to_string())? {
+            Some(metadata) if metadata.is_dir() => {}
+            None => return Ok(Vec::new()),
+            _ => return Err(format!("{} is not a directory", path.display())),
+        }
+    }
+    let known = known_sections();
+    let cache = Arc::new(BlockCache::new(PASS_CACHE));
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(&segments).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".seg"))
+            .and_then(|number| number.parse::<u64>().ok())
+            .map(SegmentId::new)
+            .filter(|id| path == segments.join(format!("{id}.seg")))
+        else {
+            continue;
+        };
+        let Some(metadata) = cleanup_metadata(&path).map_err(|error| error.to_string())? else {
+            continue;
+        };
+        if !metadata.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        let segment = match Segment::open(&path, family, &known, Arc::clone(&cache)) {
+            Ok(segment) => segment,
+            Err(error) if matches!(error.kind(), aft_store::segment::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::NotFound) => {
+                continue
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let model = aft_store::vector::VectorSegment::read_model(&segment)
+            .map_err(|error| error.to_string())?;
+        let local = model.is_some_and(|model| {
+            serde_json::from_str::<Revision<'_>>(&model.revision)
+                .is_ok_and(|revision| revision.backend == "fastembed")
+        });
+        if local {
+            if segment.id() != id || !segment.has_only_sections(aft_store::vector::KNOWN) {
+                return Err(format!(
+                    "{} is not a FastEmbed-only segment",
+                    path.display()
+                ));
+            }
+            candidates.push((id, metadata.len(), path));
+        }
+    }
+    Ok(candidates)
+}
 
 /// How many families one pass looks at. A pass an hour goes over a hundred
 /// families in less than a day, against days until a checkout counts as
@@ -68,13 +294,15 @@ pub struct UpkeepReport {
     pub unused: usize,
     pub removed_families: usize,
     pub freed_bytes: u64,
+    /// Families whose mostly unread segments were replaced with one segment.
+    pub cleaned: usize,
 }
 
 impl UpkeepReport {
     /// Whether the pass gave anything back.
     #[must_use]
     pub fn changed(&self) -> bool {
-        self.gone + self.unused + self.removed_families > 0 || self.freed_bytes > 0
+        self.gone + self.unused + self.removed_families + self.cleaned > 0 || self.freed_bytes > 0
     }
 }
 
@@ -83,6 +311,8 @@ impl UpkeepReport {
 pub struct StorageUpkeep {
     /// The name of the family the next pass starts at.
     resume_at: Option<String>,
+    no_cleaning: HashMap<PathBuf, clean::NoCleaning>,
+    limits: clean::Limits,
 }
 
 /// How a pass left one family.
@@ -140,12 +370,68 @@ struct Retiring {
 }
 
 impl StorageUpkeep {
+    /// Runs just the cleaner, with its normal budget, on a standalone family
+    /// copy. The measurement tool must reject live storage before calling it.
+    #[doc(hidden)]
+    pub fn measure_cleaning_on_copy(dir: &Path) -> Result<String, DataError> {
+        let id = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(Digest128::from_hex)
+            .map(FamilyId::from_digest)
+            .ok_or_else(|| {
+                DataError::Store("the copy must keep the original family directory name".into())
+            })?;
+        let family = Family::open(dir, id).map_err(DataError::store)?;
+        family.check_formats().map_err(DataError::store)?;
+        let snapshot = family.snapshot().map_err(DataError::store)?;
+        if snapshot.skipped_manifests() != 0 || snapshot.manifest().checkouts().is_empty() {
+            return Err(DataError::Store(
+                "the family copy has no usable named checkout".into(),
+            ));
+        }
+        if clean::could_free_enough(&snapshot, clean::Limits::default())
+            && family.has_live_build().map_err(DataError::store)?
+        {
+            return Ok("family busy".into());
+        }
+        let started = Instant::now();
+        let stop = || started.elapsed() >= PASS_TIME || checkpoint().is_err();
+        let plan = match clean::survey(
+            &snapshot,
+            clean::Limits::default(),
+            SystemTime::now(),
+            &stop,
+        )? {
+            clean::Survey::Ready(plan) => plan,
+            clean::Survey::Empty(_) => {
+                return Ok(format!("nothing to clean ({:.0}ms)", elapsed_ms(started)))
+            }
+            clean::Survey::Stopped => return Ok("survey stopped before finding victims".into()),
+        };
+        let layer = DataLayer::new(PASS_CACHE, 1);
+        match plan.publish(&family, snapshot, &layer, started + PASS_TIME, &stop)? {
+            clean::Written::Cleaned(cleaned) => {
+                Ok(format!(
+                "victims={:?}; bytes before={}; after={}; written={}; reclaimed={}; time={:.0}ms",
+                cleaned.victims, cleaned.bytes_before, cleaned.bytes_after, cleaned.bytes_written,
+                cleaned.reclaimed, elapsed_ms(started)
+            ))
+            }
+            clean::Written::Stopped => Ok("stopped before publishing".into()),
+            clean::Written::Busy => Ok("family busy or generation changed".into()),
+            clean::Written::TooLarge => Ok("replacement was too large to publish".into()),
+        }
+    }
+
     /// Runs one pass, unless the job it runs in is cancelled, and logs what
     /// it gave back. Never waits for another writer.
     pub fn run(&mut self, request: &UpkeepRequest<'_>) -> UpkeepReport {
         let deadline = Instant::now() + PASS_TIME;
         let report = self.run_checked_on(&crate::data_layer::runtime::layer(), request, deadline);
-        if report.changed() {
+        if report.gone + report.unused + report.removed_families > 0
+            || (report.cleaned == 0 && report.freed_bytes > 0)
+        {
             crate::slog_info!(
                 "index storage upkeep retired {} checkouts ({} with their folder gone, {} unused) and removed {} empty families, freeing {} bytes; looked at {} families, {} busy",
                 report.gone + report.unused,
@@ -215,11 +501,13 @@ impl StorageUpkeep {
             let (name, id) = &families[place];
             let next = (place + 1) % families.len();
             let visit = visit(
+                self,
                 layer,
                 &data.join(name),
                 *id,
                 request,
                 &in_use,
+                deadline,
                 &stop,
                 &mut report,
             );
@@ -295,15 +583,16 @@ fn families_in(data: &Path, error: &mut Option<String>) -> Vec<(String, FamilyId
     families
 }
 
-/// Looks at one family and gives back what it can. Everything that takes
-/// long happens before the writer's lock is taken, and holds only if no
-/// other writer published meanwhile.
+/// Looks at one family and gives back what it can. Plan before taking the
+/// writer, and apply the plan only if no other writer published meanwhile.
 fn visit(
+    upkeep: &mut StorageUpkeep,
     layer: &DataLayer,
     dir: &Path,
     id: FamilyId,
     request: &UpkeepRequest<'_>,
     in_use: &InUse,
+    deadline: Instant,
     stop: &dyn Fn() -> bool,
     report: &mut UpkeepReport,
 ) -> Result<Visit, DataError> {
@@ -333,8 +622,45 @@ fn visit(
     let older = family
         .holds_older_generations(newest)
         .map_err(DataError::store)?;
-    if !publishes && !older && !empty {
-        return Ok(Visit::Done);
+    if !publishes && !empty {
+        let started = Instant::now();
+        let expected = snapshot.generation();
+        match upkeep.clean_plan(&family, &snapshot, layer, request.now, stop) {
+            Ok(clean::Survey::Ready(plan)) => {
+                match plan.publish(&family, snapshot, layer, deadline, stop) {
+                    Ok(clean::Written::Cleaned(cleaned)) => {
+                        report.cleaned += 1;
+                        report.freed_bytes += cleaned.reclaimed;
+                        log_cleaned(id, &cleaned, started);
+                    }
+                    Ok(clean::Written::Busy) => return Ok(Visit::Busy),
+                    Ok(clean::Written::Stopped) => return Ok(Visit::Stopped),
+                    Ok(clean::Written::TooLarge) => upkeep.remember_cleaning(dir, expected, None),
+                    Err(error) => {
+                        log_cleaning_skipped(id, "replacement could not be written or verified");
+                        if !matches!(error, DataError::DiskFull | DataError::DiskFullWaiting) {
+                            upkeep.remember_cleaning(dir, expected, None);
+                        }
+                    }
+                }
+                return Ok(Visit::Done);
+            }
+            Ok(clean::Survey::Stopped) => return Ok(Visit::Stopped),
+            Ok(clean::Survey::Empty(_)) => {}
+            Err(error) => {
+                log_cleaning_skipped(
+                    id,
+                    "source segments or checkout states could not be verified",
+                );
+                if !matches!(error, DataError::DiskFull | DataError::DiskFullWaiting) {
+                    upkeep.remember_cleaning(dir, expected, None);
+                }
+                return Ok(Visit::Done);
+            }
+        }
+        if !older {
+            return Ok(Visit::Done);
+        }
     }
     let remove_segments = if publishes {
         unread_segments(layer, &snapshot, dir, &retiring)?
@@ -390,9 +716,73 @@ fn visit(
         {
             report.freed_bytes += bytes;
             report.removed_families += 1;
+            upkeep.no_cleaning.remove(dir);
         }
     }
     Ok(Visit::Done)
+}
+
+impl StorageUpkeep {
+    fn clean_plan(
+        &mut self,
+        family: &Family,
+        snapshot: &Snapshot,
+        layer: &DataLayer,
+        now: SystemTime,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<clean::Survey, DataError> {
+        let dir = family.dir();
+        let generation = snapshot.generation();
+        if clean::build_running(layer, dir)
+            || self
+                .no_cleaning
+                .get(dir)
+                .is_some_and(|memo| memo.holds(generation, now))
+            || snapshot.skipped_manifests() != 0
+        {
+            return Ok(clean::Survey::Empty(None));
+        }
+        if clean::could_free_enough(snapshot, self.limits)
+            && family.has_live_build().map_err(DataError::store)?
+        {
+            return Ok(clean::Survey::Empty(None));
+        }
+        let survey = clean::survey(snapshot, self.limits, now, stop)?;
+        if let clean::Survey::Empty(retry_at) = survey {
+            self.remember_cleaning(dir, generation, retry_at);
+            Ok(clean::Survey::Empty(retry_at))
+        } else {
+            Ok(survey)
+        }
+    }
+
+    fn remember_cleaning(
+        &mut self,
+        dir: &Path,
+        generation: aft_store::ids::Generation,
+        retry_at: Option<u64>,
+    ) {
+        self.no_cleaning.insert(
+            dir.to_path_buf(),
+            clean::NoCleaning {
+                generation,
+                retry_at,
+            },
+        );
+    }
+}
+
+fn log_cleaned(id: FamilyId, cleaned: &clean::Cleaned, started: Instant) {
+    tracing::info!(
+        family = %id.digest(), generation = %cleaned.generation, victims = cleaned.victims.len(),
+        bytes_before = cleaned.bytes_before, bytes_after = cleaned.bytes_after,
+        bytes_written = cleaned.bytes_written, bytes_reclaimed = cleaned.reclaimed,
+        elapsed_ms = elapsed_ms(started), "index storage cleaned mostly unread segments"
+    );
+}
+
+fn log_cleaning_skipped(id: FamilyId, reason: &str) {
+    tracing::info!(family = %id.digest(), cleaning_skipped = reason, "index storage left segments unchanged");
 }
 
 /// The checkouts of `snapshot` whose folder is gone or that nobody used for

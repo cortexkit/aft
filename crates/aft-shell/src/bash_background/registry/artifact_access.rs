@@ -441,7 +441,7 @@ impl BgTaskRegistry {
         {
             return Err(unavailable());
         }
-        let values = super::agent_output::agent_secret_values(&metadata, live)?;
+        let values = super::agent_output::agent_secret_values(self, &metadata, live)?;
         let mut opened;
         let sampled = source.is_some();
         let (file, len, removed) = if let Some(source) = source {

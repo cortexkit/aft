@@ -67,9 +67,9 @@ pub(crate) fn bounded_bash_names(
             .map(str::to_owned),
     );
     let config_count = git_config_count(overrides).unwrap_or(0);
-    // Managed Git config can add index 0 after cleaning up old managed entries,
-    // or append at the end of the validated request entries.
-    for index in [0, config_count] {
+    // Removing inherited entries can move the two managed hook settings to any
+    // index up to the end of the original request's numbered config.
+    for index in 0..=config_count + 1 {
         names.insert(format!("GIT_CONFIG_KEY_{index}"));
         names.insert(format!("GIT_CONFIG_VALUE_{index}"));
     }
@@ -125,6 +125,7 @@ const POSSIBLE_LAUNCH_ADDITIONS: &[&str] = &[
     crate::gh_shim::automatic::STATE_DIR_ENV,
     crate::gh_shim::automatic::UNWRITTEN_ENV,
     GIT_CO_AUTHOR_ENV,
+    super::CONFIGURED_HOOK_ENV,
     GIT_CO_AUTHOR_LINE_ENV,
     STORAGE_DIR_ENV,
     "AFT_GH_SPEECH_START_VIEW",

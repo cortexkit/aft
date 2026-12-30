@@ -423,9 +423,12 @@ fn cortexkit_floor_shim_and_managed_hooks_execute_read_only() {
         .unwrap()
         .success());
     std::fs::write(f.project.join("tracked"), "before").unwrap();
+    // From Git 2.54 on, AFT sets one hook by its command. For an older Git it sets
+    // the folder that holds all of its hooks.
+    let hook = "if [ -d \"$GIT_CONFIG_VALUE_0\" ]; then hook=\"$GIT_CONFIG_VALUE_0/prepare-commit-msg\"; else eval \"hook=$GIT_CONFIG_VALUE_1\"; fi";
     // Executing a Mach-O image does not by itself prove file-read access on
     // Seatbelt. Check the managed bytes too, before exercising both consumers.
-    let response = foreground(&mut f.aft, "governed-child", "cat \"$AFT_GH_SHIMS_DIR/gh\" > /dev/null && gh --status && cat \"$GIT_CONFIG_VALUE_0/prepare-commit-msg\" > /dev/null && git init -q --template= && printf tracked > tracked && git add tracked && git -c user.name='AFT Test' -c user.email=aft@example.invalid commit -qm initial && git log -1 --format=%B");
+    let response = foreground(&mut f.aft, "governed-child", &format!("{hook}; cat \"$AFT_GH_SHIMS_DIR/gh\" > /dev/null && gh --status && cat \"$hook\" > /dev/null && git init -q --template= && printf tracked > tracked && git add tracked && git -c user.name='AFT Test' -c user.email=aft@example.invalid commit -qm initial && git log -1 --format=%B"));
     if response["status"] != "completed" {
         let shim = f.storage.join("shims/gh");
         let target = std::fs::read_link(&shim);
@@ -440,7 +443,13 @@ fn cortexkit_floor_shim_and_managed_hooks_execute_read_only() {
         output.contains("Co-authored-by: Sandbox Test <sandbox@example.invalid>"),
         "managed hook did not run: {response:?}"
     );
-    let denied = foreground(&mut f.aft, "governed-writes", "printf tampered >> \"$AFT_GH_SHIMS_DIR/gh\"; printf tampered >> \"$GIT_CONFIG_VALUE_0/prepare-commit-msg\"");
+    let denied = foreground(
+        &mut f.aft,
+        "governed-writes",
+        &format!(
+            "{hook}; printf tampered >> \"$AFT_GH_SHIMS_DIR/gh\"; printf tampered >> \"$hook\""
+        ),
+    );
     assert_eq!(
         denied["status"], "failed",
         "managed executables were writable: {denied:?}"

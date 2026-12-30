@@ -199,6 +199,9 @@ pub(crate) struct PatternSummary {
     pub files: usize,
     pub overlap: usize,
     pub sites: Vec<(PathBuf, u32)>,
+    /// Where the pattern matched, one line per file, best first. Shown when no
+    /// file defines a matched name, because the results may then hold none of them.
+    pub mentions: Vec<(PathBuf, u32)>,
     pub examination: PatternExamination,
 }
 
@@ -207,6 +210,7 @@ impl PatternSummary {
         self.files += other.files;
         self.overlap += other.overlap;
         self.sites.extend(other.sites);
+        self.mentions.extend(other.mentions);
         self.examination.capped |= other.examination.capped;
         self.examination.files_examined += other.examination.files_examined;
         self.examination.candidate_files += other.examination.candidate_files;
@@ -217,6 +221,7 @@ impl PatternSummary {
         let Self {
             files,
             sites,
+            mentions,
             examination: examined,
             ..
         } = self;
@@ -234,22 +239,34 @@ impl PatternSummary {
             "[pattern `{pattern}`: {files} file{} matched the regex",
             if *files == 1 { "" } else { "s" }
         );
-        let sites = named_definition_sites(sites)
-            .iter()
-            .map(|(path, line)| {
-                format!(
-                    "{}:{line}",
-                    aft_base::windows_path::display_path_text(
-                        path.strip_prefix(project_root).unwrap_or(path)
+        let named = |places: &[(PathBuf, u32)]| {
+            named_definition_sites(places)
+                .iter()
+                .map(|(path, line)| {
+                    format!(
+                        "{}:{line}",
+                        aft_base::windows_path::display_path_text(
+                            path.strip_prefix(project_root).unwrap_or(path)
+                        )
                     )
-                )
-            })
-            .collect::<Vec<_>>();
-        if sites.is_empty() {
-            line.push_str("; no definition found");
-        } else {
+                })
+                .collect::<Vec<_>>()
+        };
+        let sites = named(sites);
+        if !sites.is_empty() {
             line.push_str("; defined in ");
             line.push_str(&sites.join(", "));
+        } else {
+            line.push_str("; no definition found");
+            // A few files of very many would say nothing about the pattern.
+            if *files <= SELECTIVITY_THRESHOLD && !mentions.is_empty() {
+                let mentions = named(mentions);
+                line.push_str("; it matches in ");
+                line.push_str(&mentions.join(", "));
+                if *files > mentions.len() {
+                    line.push_str(&format!(" and {} more", *files - mentions.len()));
+                }
+            }
         }
         if examined.capped {
             line.push_str(&format!(
@@ -284,6 +301,21 @@ impl PatternFile {
     /// else its first matching line.
     pub(crate) fn leading_line(&self) -> &GrepMatch {
         &self.file.lines[0]
+    }
+
+    /// The first matching line that isn't an import, because the import only says
+    /// that the name is used further down.
+    fn mention_line(&self) -> &GrepMatch {
+        let lines = &self.file.lines;
+        lines
+            .iter()
+            .find(|line| {
+                let text = line.line_text.trim_start();
+                !["use ", "import ", "from ", "#include"]
+                    .iter()
+                    .any(|start| text.starts_with(start))
+            })
+            .unwrap_or(&lines[0])
     }
 
     /// Use the pattern's source location, not the chunk the query scored.
@@ -598,6 +630,14 @@ impl PatternList {
                 .filter(|file| prose_found.contains(file.path()))
                 .count(),
             sites: self.sites.clone(),
+            mentions: self
+                .files
+                .iter()
+                .map(|file| {
+                    let line = file.mention_line();
+                    (line.file.clone(), line.line)
+                })
+                .collect(),
             examination: self.examination,
         }
     }
@@ -2097,7 +2137,44 @@ mod tests {
         );
         assert_eq!(
             list.summary_line(&HashSet::new(), Path::new("/p")),
-            "[pattern `old_name`: 1 file matched the regex; no definition found; examined 1 of 11 candidate files]"
+            "[pattern `old_name`: 1 file matched the regex; no definition found; it matches in src/e.rs:3; examined 1 of 11 candidate files]"
+        );
+    }
+
+    /// The query's results can hold none of the files that the pattern matched, so
+    /// the line names them. An import line is passed over for the first real use.
+    #[test]
+    fn summary_line_names_the_files_of_a_pattern_that_nothing_defines() {
+        let screenshot = |path: &str| {
+            matched_file(
+                path,
+                vec![
+                    grep_match(path, 2, "use kit::Screenshot;", "Screenshot"),
+                    grep_match(path, 9, "    Screenshot::take();", "Screenshot"),
+                ],
+                0,
+            )
+        };
+        let files = |count: usize| {
+            (0..count)
+                .map(|index| screenshot(&format!("/p/src/f{index:02}.rs")))
+                .collect::<Vec<_>>()
+        };
+        let line = |count: usize| {
+            PatternList::from_collection(
+                collection(files(count), false),
+                Path::new("/p"),
+                "Screenshot",
+            )
+            .summary_line(&HashSet::new(), Path::new("/p"))
+        };
+        assert_eq!(
+            line(4),
+            "[pattern `Screenshot`: 4 files matched the regex; no definition found; it matches in src/f00.rs:9, src/f01.rs:9, src/f02.rs:9 and 1 more]"
+        );
+        assert_eq!(
+            line(SELECTIVITY_THRESHOLD + 1),
+            "[pattern `Screenshot`: 11 files matched the regex; no definition found]"
         );
     }
 

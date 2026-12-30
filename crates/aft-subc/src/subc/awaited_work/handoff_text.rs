@@ -39,8 +39,17 @@ pub(in crate::subc) async fn finalize_timed_promotion_reply(
 pub(in crate::subc) fn set_awaited_handoff_text(result: &mut ToolCallResult, opened: bool) {
     let note = if opened {
         AWAITED_HANDOFF
-    } else {
+    } else if crate::tool_gate::reply_tool_available_with("bash_watch", || {
+        result
+            .response
+            .notices
+            .reply_availability
+            .as_ref()
+            .is_none_or(|tools| tools.offers("bash_watch"))
+    }) {
         AWAITED_HANDOFF_FALLBACK
+    } else {
+        "Its end won't wake you."
     };
     let data = &mut result.response.data;
     let field = if data.get("output").is_none() && data.get("output_preview").is_some() {
