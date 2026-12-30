@@ -342,7 +342,7 @@ else
 fi
 
 # --- required set sources ---------------------------------------------------
-# Readable protection wins over the list: here it requires a job the list
+# Readable protection counts beside the list: here it requires a job the list
 # does not name, and that job failed.
 reset_state
 write_runs "$(run_json 113 "$LANDED" main push completed success 1)"
@@ -355,8 +355,25 @@ printf '{"contexts":["Unit / Unit tests (Linux)","E2E / E2E (Linux Docker)","Uni
   > "$STATE/protection.json"
 gate "$LANDED"
 expect 1 "'Unit / Release storm (Linux)' failure" "readable branch protection supplies the required set"
-expect 1 "warning: .github/required-checks.txt differs from branch protection" "drift between protection and the committed list is reported"
-expect 1 "release-ci-gate:   < Unit / Release storm (Linux)" "the drift report names the differing check"
+expect 1 "warning: .github/required-checks.txt lacks checks that branch protection requires" "a required check that the committed list lacks is reported"
+expect 1 "release-ci-gate:   Unit / Release storm (Linux)" "the report names the missing check"
+
+# The list may name more than protection, and those checks count, too.
+reset_state
+write_runs "$(run_json 118 "$LANDED" main push completed success 1)"
+write_jobs 118 \
+  "Unit / Unit tests (Linux)=success" \
+  "E2E / E2E (Linux Docker)=success" \
+  "Unit / Bash permission e2e (Windows)=failure"
+printf '{"contexts":["Unit / Unit tests (Linux)","E2E / E2E (Linux Docker)"]}\n' \
+  > "$STATE/protection.json"
+gate "$LANDED"
+expect 1 "'Unit / Bash permission e2e (Windows)' failure" "a check that only the committed list names must be green as well"
+if [[ "$LAST_OUT" == *"warning: .github/required-checks.txt"* ]]; then
+  fail "a longer committed list is no reason for a warning"
+else
+  ok "a longer committed list is no reason for a warning"
+fi
 
 # No readable protection and no list: fail closed.
 reset_state
