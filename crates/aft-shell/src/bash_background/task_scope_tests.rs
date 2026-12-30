@@ -670,7 +670,8 @@ fn task_scope_takes_in_the_reader_that_masks_the_output() {
         let id = scope_spawn(
             &registry,
             root.path(),
-            "echo first known-pass-1230; until [ -e go ]; do sleep 0.05; done; echo last",
+            // The reader holds back the last bytes, which could begin the password.
+            "printf 'first %0400d known-pass-1230\\n' 0; until [ -e go ]; do sleep 0.05; done; echo last",
             HardKill::Default,
             cap,
         );
