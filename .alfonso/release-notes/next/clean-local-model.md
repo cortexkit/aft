@@ -1,1 +1,0 @@
-- After switching from FastEmbed, use `aft cache clean-local-model` to see what space you can recover. Add `--yes` to remove the old model, runtime, and vectors.
