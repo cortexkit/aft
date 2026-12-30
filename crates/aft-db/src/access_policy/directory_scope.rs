@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod choices;
+pub use choices::{file_folder_choices, recheck_folder_choice};
+
 /// Offer a file ask's immediate directory, for reads and writes alike, only
 /// when that directory passes `probe_directory_scope_with`: it is not the home
 /// folder, a home ancestor, a root-level or volume-level folder, or a protected

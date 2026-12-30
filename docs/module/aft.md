@@ -70,14 +70,14 @@ When an agent needs your approval, a card appears in the Alfonso apps on your de
 
 | Question | What your answer covers |
 | --- | --- |
-| Read or change files outside the project | This one call, or the shown file or folder until that agent's session ends. |
+| Read or change files outside the project | This one call, or the file or folder you allow until that agent's session ends. |
 | Run a command outside the sandbox | This one command, with the folders outside the project that the card shows. On macOS and Linux, the card can also offer **Always allow these programs for this project**. |
 | [Start a listed program outside the sandbox](#when-a-program-starts) | This one start, or future starts of the same program in this project if the card offers **Always allow in this project**. |
 | [Run `sudo`](#when-a-command-starts-sudo) | This one start. The card never offers **Always allow**. |
 | Use a saved secret | The use that the card describes. |
 | Let a Fonso on another of your computers work in a folder here | What the card shows. |
 
-When a Fonso asks to read or change a file in another Git repository, the card can offer the whole repository. Files directly in your home folder or in `/etc` still get a file-only card. A card for a file directly in a shared temporary folder can offer the folder, but that does not open files AFT normally refuses there, such as other sessions' scratch files.
+When a Fonso asks to read or change a file, **Always allow** can let you choose the file's folder or an eligible folder above it. The Git repository around the file is suggested if it is eligible; otherwise the suggestion is the file's folder. With older versions of Approvals or the app, you see only the suggested folder. Files directly in your home folder or in `/etc` still get a file-only card. A card for a file directly in a shared temporary folder can offer the folder, but that does not open files AFT normally refuses there, such as other sessions' scratch files.
 
 A worker's question about a folder goes to its Fonso first. The Fonso can answer it, or pass it on to you. A worker's request to leave the sandbox comes to you; with `/sandbox/worker_escape_route`, you can let its Fonso see it first. The Fonso can never approve such a request.
 

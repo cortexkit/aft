@@ -10,6 +10,8 @@ mod card_check_tests;
 use card_check_tests::demand_check;
 #[path = "consent_expiry_tests.rs"]
 mod expiry_tests;
+#[path = "folder_choice_cases.rs"]
+mod folder_choice;
 #[path = "consent_label_tests.rs"]
 mod labels;
 #[path = "consent_outside_setting_tests.rs"]
@@ -710,6 +712,8 @@ struct FakeState {
     sandbox_escape_always: bool,
     sandbox_escape_partly_read: bool,
     sandbox_escape_command_note: bool,
+    folder_choice: bool,
+    folder_requests: HashMap<String, Value>,
     report_refusal: Option<String>,
     /// An Approvals version that knows no Windows paths.
     unix_paths_only: bool,
@@ -984,7 +988,8 @@ impl FakeCingulate {
                         "paths must contain at most 16 absolute paths",
                     ));
                 }
-                let key = match FakeAccessRequest::decode(params)? {
+                let base = folder_choice::check_request(&mut state, params)?;
+                let key = match FakeAccessRequest::decode(base.as_ref())? {
                     FakeAccessRequest::SandboxEscape { sandbox_escape } => {
                         return Ok(Some(
                             state.file_sandbox_request(sandbox_escape.call_key, params),
@@ -1142,6 +1147,14 @@ struct SharedFake(Arc<FakeCingulate>);
 const ANSWER_APPLICATION_DELAY: Duration = Duration::ZERO;
 
 impl ConsentTransport for SharedFake {
+    fn supports_folder_choice(
+        &self,
+        _: Duration,
+    ) -> aft_subc::testing::consent::presence::CapabilityFuture {
+        let advertised = self.0.state.lock().unwrap().folder_choice;
+        Box::pin(async move { advertised })
+    }
+
     #[cfg(unix)]
     fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
         let advertised = self.0.state.lock().unwrap().sandbox_escape_always;
@@ -3422,6 +3435,13 @@ struct ReceiptGate {
 }
 
 impl ConsentTransport for ReceiptGate {
+    fn supports_folder_choice(
+        &self,
+        timeout: Duration,
+    ) -> aft_subc::testing::consent::presence::CapabilityFuture {
+        SharedFake(Arc::clone(&self.fake)).supports_folder_choice(timeout)
+    }
+
     fn call(&self, call: ConsentCall) -> ConsentFuture {
         self.call_with_receipt(call, Box::new(|record| Box::pin(async { Ok(record) })))
     }
