@@ -14,13 +14,14 @@ pub(in crate::subc) fn build_drain_detach_reply(
     let mut reply = if identity.role == tool_provider::RouteRole::ToolProviderV1 {
         let cached = target.reply_cache.snapshot();
         let text = detached_call_message(target, &cached);
-        let result = ToolCallResult {
+        let mut result = ToolCallResult {
             response: Response::success(
                 &target.request_id,
                 json!({"task_id": target.task_id, "status": "running", "output": text, "mode": cached.mode}),
             ),
             text,
         };
+        super::super::tool_dispatch::harness_display::attach_running_bash(identity, &mut result);
         build_tool_response_frame(
             target.ver,
             route,

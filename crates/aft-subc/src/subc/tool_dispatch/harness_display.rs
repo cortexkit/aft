@@ -30,6 +30,25 @@ pub(in crate::subc) fn decorate_catalog(form: Option<Harness>, answer: &mut Valu
     }
 }
 
+/// A handoff built on the frame loop has no native output to project. Its
+/// task ID is already in the authorized reply text.
+pub(in crate::subc) fn attach_running_bash(identity: &RouteIdentity, result: &mut ToolCallResult) {
+    if identity.harness_display() != Some(Harness::Pi)
+        || !result.response.success
+        || result.response.data["status"] != "running"
+    {
+        return;
+    }
+    if let Some(task_id) = result.response.data["task_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    {
+        result.response.notices.harness_display = Some(Box::new(json!({
+            "structured": {"task_id": task_id, "status": "running"},
+        })));
+    }
+}
+
 pub(in crate::subc) fn arguments(tool: &str, args: &Value) -> Value {
     let fields: &[&str] = match tool {
         "edit" | "write" | "read" => &["path", "filePath", "patch"],
