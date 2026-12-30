@@ -525,7 +525,7 @@ mod tests {
 
     #[test]
     fn served_read_side_pins_admit_their_own_tool_without_the_test_resolver() {
-        let (dir, route) = setup("display-served-read-side");
+        let (_dir, route) = setup("display-served-read-side");
         sink();
         let pin = crate::subc::tool_views::read_side_pin("read")
             .unwrap()
