@@ -328,7 +328,7 @@ mod tests {
         async fn elided_read_keeps_rendered_lines_and_the_elided_run() {
             let (dir, route) = setup("read-record-elided");
             let ctx = subc::test_support::inspect_context(route.project_root.as_path());
-            enable_hashline(&ctx, dir.path());
+            enable_hashline(&ctx, route.project_root.as_path());
             let line = "x".repeat(1800);
             let mut text = format!("{line}\n").repeat(60);
             text.push_str("suffix\n");
