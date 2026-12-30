@@ -124,7 +124,8 @@ pub(super) fn spawn_detached_child(
             } else {
                 [stdout, stderr]
             };
-            let identity_gate = if reader.is_some() {
+            let output_reader = reader.is_some();
+            let identity_gate = if output_reader {
                 LocalIdentityGate::Required
             } else {
                 identity_gate
@@ -192,7 +193,7 @@ pub(super) fn spawn_detached_child(
                 |program, args| match (scope, &manager_session) {
                     (Some(scope), Some(session)) => {
                         let (program, args) = session.with_command_environment(&program, args);
-                        scope.argv(&program, &args)
+                        scope.argv(&program, &args, output_reader)
                     }
                     _ => (program, args),
                 },

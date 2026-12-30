@@ -642,6 +642,61 @@ fn task_scope_timeout_extension_survives_real_replay() {
     );
 }
 
+/// Once a password is known in a chat, a process of AFT's masks what each of
+/// its commands prints. That process joins the command's scope.
+#[test]
+#[ignore = "requires a systemd user manager"]
+fn task_scope_takes_in_the_reader_that_masks_the_output() {
+    require_manager();
+    let root = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    registry.set_local_secret_scrubbing(true);
+    let lifetime = serde_json::from_value(serde_json::json!({
+        "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+        "ref": "scope-head", "scope_epoch": 1, "kind": "head", "owner_authorized": true
+    }))
+    .unwrap();
+    registry
+        .register_local_secret_mask(
+            "task-scope",
+            &lifetime,
+            &"0f".repeat(16),
+            b"known-pass-1230",
+        )
+        .unwrap();
+    for cap in [None, Some(64)] {
+        let marker = root.path().join("go");
+        let _ = std::fs::remove_file(&marker);
+        let id = scope_spawn(
+            &registry,
+            root.path(),
+            "echo first known-pass-1230; until [ -e go ]; do sleep 0.05; done; echo last",
+            HardKill::Default,
+            cap,
+        );
+        let _stop = StopOnDrop::new(id.clone());
+        let task = registry.task(&id).unwrap();
+        until(|| {
+            std::fs::read_to_string(&task.paths.stdout).is_ok_and(|text| text.contains("first"))
+        });
+        let scope = registry.inner.task_scopes.get(&id).unwrap();
+        let members = std::fs::read_to_string(scope.cgroup().join("cgroup.procs")).unwrap();
+        let readers = members
+            .lines()
+            .filter(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|args| args.contains("output_reader::spawn::entry_fixture"))
+            })
+            .count();
+        assert_eq!(readers, 1, "{members}");
+        std::fs::write(&marker, "").unwrap();
+        until(|| task.is_terminal());
+        let output = std::fs::read_to_string(&task.paths.stdout).unwrap();
+        assert!(output.contains("last"), "{output}");
+        assert!(!output.contains("known-pass-1230"), "{output}");
+    }
+}
+
 #[test]
 fn task_scope_stopped_requires_empty_or_missing_events() {
     let root = tempfile::tempdir().unwrap();
