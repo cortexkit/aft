@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 
 pub(super) fn schema() -> RecordSchema {
     use FieldKind::{Code, Integer, Label, ProjectPath};
-    RecordSchema::new(
+    let mut schema = RecordSchema::new(
         "aft/grep/1",
         1,
         [
@@ -24,7 +24,9 @@ pub(super) fn schema() -> RecordSchema {
         .into_iter()
         .map(|(key, kind)| (key.to_owned(), kind))
         .collect(),
-    )
+    );
+    fields::add_file_origin_schema(&mut schema, Some("absoluteFolder"));
+    schema
 }
 
 pub(super) fn build(input: Build<'_>) -> Option<Value> {
@@ -56,7 +58,11 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
         .as_deref()
         .and_then(|path| fields::project_relative(fields::Target::Local(path), root))
     {
-        body["folder"] = json!(folder);
+        fields::set_file_path(
+            body.as_object_mut().unwrap(),
+            ("folder", "absoluteFolder"),
+            folder,
+        );
     }
     body["shownFiles"] = json!(facts.shown_files);
     body["shownHits"] = json!(facts.shown_hits);
@@ -111,28 +117,14 @@ fn detail(facts: GrepFacts, leaving: Vec<(&'static str, Value)>, limit: usize) -
     let mut detail = fields::move_record_fields(base, leaving, limit)?;
     let mut room = limit - canonical_body(&detail).ok()?.len();
     let mut files = Vec::new();
-    for mut file in facts.files {
+    for file in facts.files {
         let separator = usize::from(!files.is_empty());
-        let cut = file.bytes + separator > room;
-        if cut {
-            let Some(hits) = file.body.get_mut("hits").and_then(Value::as_array_mut) else {
-                break;
-            };
-            while file.bytes + separator > room {
-                let Some(hit) = hits.pop() else { break };
-                file.bytes -= serde_json::to_vec(&hit).ok()?.len() + usize::from(!hits.is_empty());
-                file.items -= 1;
-            }
-            if hits.is_empty() {
-                break;
-            }
+        if file.bytes + separator > room {
+            break;
         }
         room -= file.bytes + separator;
         omitted -= file.items;
         files.push(file.body);
-        if cut {
-            break;
-        }
     }
     detail.insert("files".into(), Value::Array(files));
     detail.insert("omittedItems".into(), json!(omitted));

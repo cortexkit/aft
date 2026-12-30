@@ -13,7 +13,9 @@ mod aft_zoom;
 mod bash_kill;
 mod bash_status;
 mod bash_watch;
-mod fields;
+pub(super) mod fields;
+mod file_origin;
+pub(super) use file_origin::with_file_origin;
 mod glob;
 mod grep;
 mod read;
@@ -52,7 +54,9 @@ pub(crate) fn files_schema() -> RecordSchema {
         fields.insert(name.into(), FieldKind::Integer);
     }
     fields.insert("path".into(), FieldKind::ProjectPath);
-    RecordSchema::new("aft/files/1", 1, fields)
+    let mut schema = RecordSchema::new("aft/files/1", 1, fields);
+    self::fields::add_file_origin_schema(&mut schema, Some("absolutePath"));
+    schema
 }
 
 pub(crate) fn object(value: Value) -> Map<String, Value> {
@@ -262,6 +266,14 @@ pub(crate) fn cut_detail(mut body: Value, limit: usize) -> Option<Value> {
     }
     if body["schema"] == "aft/bash-detail/1" {
         return cut_bash_detail(body, limit);
+    }
+    if body.get("root").is_some()
+        && body.get("schema").is_none()
+        && ["files", "names", "targets"]
+            .iter()
+            .any(|key| body[*key].is_array())
+    {
+        return file_origin::cut_file_list(body, limit);
     }
     // A write preview is only accurate if kept whole. Omit it before cutting
     // any of the existing file details so the page can fall back to input code.

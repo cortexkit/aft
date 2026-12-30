@@ -1,12 +1,13 @@
-use std::path::{Component, Path};
+use std::path::Path;
 
-use cortexkit_role_tool_display::{schema::validate_project_path, FieldKind};
+use aft_tools::capture::{display_file_path, native_path};
+use cortexkit_role_tool_display::{FieldKind, RecordSchema};
 use serde_json::{json, Map, Value};
 
 const OVERFLOW_ORDER: [&str; 4] = ["symbols", "query", "pattern", "description"];
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Target<'a> {
+pub(in crate::subc::rich_ui) enum Target<'a> {
     Local(&'a Path),
     Url,
     Github,
@@ -35,28 +36,73 @@ pub(super) fn project_relative(target: Target<'_>, root: &Path) -> Option<String
     let Target::Local(path) = target else {
         return None;
     };
-    if path.as_os_str().is_empty() {
-        return None;
+    display_file_path(path, root)
+}
+
+pub(in crate::subc::rich_ui) fn set_file_path(body: &mut Body, fields: (&str, &str), path: String) {
+    let absolute = Path::new(&path).is_absolute();
+    let value = Value::String(path);
+    if absolute {
+        // The publication keeps the whole path in detail before validating the record.
+        body.insert(fields.1.into(), value);
+    } else if FieldKind::ProjectPath.validate_scalar(&value) {
+        body.insert(fields.0.into(), value);
     }
-    let path = if path.is_absolute() {
-        path.strip_prefix(root).ok()?
-    } else {
-        path
-    };
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_str()?),
-            Component::CurDir => {}
-            _ => return None,
+}
+
+pub(super) fn add_file_origin_schema(schema: &mut RecordSchema, absolute_field: Option<&str>) {
+    schema.revision += 1;
+    schema.fields.insert("root".into(), FieldKind::Label);
+    schema.fields.insert("root_computer".into(), FieldKind::Id);
+    if let Some(field) = absolute_field {
+        schema.fields.insert(field.into(), FieldKind::Label);
+    }
+}
+
+/// Return the computer's CortexKit id: the `machine_id` Agent Coordination uses
+/// for a Fonso's home computer.
+fn root_computer() -> Option<String> {
+    #[cfg(test)]
+    if let Some(id) = TEST_ROOT_COMPUTER.with(|id| id.borrow().clone()) {
+        return Some(id);
+    }
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ROOT_COMPUTER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(in crate::subc::rich_ui) fn set_file_origin(body: &mut Value, root: &Path) {
+    if let Some(path) = native_path(root).filter(|path| Path::new(path).is_absolute()) {
+        body["root"] = json!(path);
+        if let Some(id) = root_computer() {
+            body["root_computer"] = json!(id);
         }
     }
-    let path = if parts.is_empty() {
-        ".".to_owned()
-    } else {
-        parts.join("/")
-    };
-    validate_project_path(&path).then_some(path)
+}
+
+/// Copy the location into detail before dropping any unrepresentable record fields.
+pub(in crate::subc::rich_ui) fn take_file_origin(body: &mut Value) -> Body {
+    let mut origin = Body::new();
+    for (field, kind) in [
+        ("root", FieldKind::Label),
+        ("root_computer", FieldKind::Id),
+        ("absolutePath", FieldKind::Label),
+        ("absoluteFolder", FieldKind::Label),
+    ] {
+        if let Some(value) = body.get(field) {
+            origin.insert(field.into(), value.clone());
+            if !kind.validate_scalar(value) {
+                body.as_object_mut().unwrap().remove(field);
+            }
+        }
+    }
+    if let Some(path) = body.get("path") {
+        origin.insert("path".into(), path.clone());
+    }
+    origin
 }
 
 pub(super) fn label(value: &str) -> Option<&str> {

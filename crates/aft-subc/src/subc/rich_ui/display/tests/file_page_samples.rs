@@ -5,7 +5,7 @@ use occipital_lang::{Profile, TreeNode, TreeValue};
 
 const FIXTURE: &str = "../aft/tests/fixtures/tool_views/file-page-samples.json";
 
-fn capture(tool: &str, name: &str, input: Value) -> Value {
+pub(super) fn capture(tool: &str, name: &str, input: Value) -> Value {
     let mut sample = capture_with_setup(tool, name, input, |_, _| {});
     render_page(&mut sample);
     sample
@@ -92,6 +92,12 @@ pub(super) fn capture_with_setup(
         sample[field] = publication.body;
     }
     assert!(sample["record"].is_object(), "{name}: {response:?}");
+    if sample["record"].get("root").is_some() {
+        sample["record"]["root"] = json!("/sample/marsh-survey");
+    }
+    if sample["detail"].get("root").is_some() {
+        sample["detail"]["root"] = json!("/sample/marsh-survey");
+    }
     sample
 }
 
@@ -113,7 +119,7 @@ fn render_page(sample: &mut Value) {
     sample["page"] = json!(tree.blocks.iter().map(component).collect::<Vec<_>>());
 }
 
-fn component(node: &TreeNode) -> Value {
+pub(super) fn component(node: &TreeNode) -> Value {
     match node {
         TreeNode::Component {
             name,

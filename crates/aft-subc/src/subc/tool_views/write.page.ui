@@ -19,5 +19,7 @@ export const applied = outcome == "success" && !invalidSyntax
 
 {outcome == "error" && view.detail.failureKind == "write_directory" ? <ToolText text="That path is a folder." /> : null}
 
+$FILE_LINKS
+
 {applied && view.detail.savedText != null ? <FileContent path={input.path} text={view.detail.savedText} />
  : <CodeBlock codeString={input.content} />}

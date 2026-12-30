@@ -1,0 +1,11 @@
+{(view.detail.root ?? view.record.root) != null ? Each(view.detail.targets ?? [], "target", Each(target.files ?? [], "file", [
+  <Rows rows={[{label: file.path, open: $LOCAL ? "file:" + file.path : null}]} />,
+  Count(file.symbols ?? []) > 0 ? <Rows rows={Each(Slice(file.symbols, 0, 500), "symbol", {
+    label: symbol.name,
+    detail: symbol.startLine != null ? "Line " + Text(symbol.startLine) : null,
+    open: $LOCAL ? "file:" + file.path : null
+  })} /> : null
+])) : null}
+
+{(view.detail.root ?? view.record.root) != null && view.detail.truncated == true
+  ? <ToolText text="Some results are only in the output below." tone="muted" /> : null}

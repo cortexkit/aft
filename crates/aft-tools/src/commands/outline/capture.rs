@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::{
     cell::RefCell,
     ops::Range,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 pub struct OutlineFacts {
@@ -127,6 +127,7 @@ struct Page {
     count: usize,
     project_count: usize,
     project_path: Option<String>,
+    revision: bool,
     cuts: Cuts,
     incomplete: bool,
     single_dir: bool,
@@ -156,20 +157,7 @@ fn json_bytes(value: &Value) -> usize {
 }
 
 fn project_label(root: Option<&Path>, path: &Path) -> Option<String> {
-    let path = path.strip_prefix(root?).ok()?;
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_str()?),
-            Component::CurDir => (),
-            _ => return None,
-        }
-    }
-    Some(if parts.is_empty() {
-        ".".into()
-    } else {
-        parts.join("/")
-    })
+    crate::capture::display_file_path(path, root?)
 }
 
 impl Page {
@@ -182,6 +170,7 @@ impl Page {
             count: 0,
             project_count: 0,
             project_path: None,
+            revision: false,
             cuts: Cuts::default(),
             incomplete: false,
             single_dir: false,
@@ -209,6 +198,7 @@ impl Page {
 
     fn targets(&mut self, count: usize, mode: &str, include_tests: bool, reference: Option<&str>) {
         self.count = count;
+        self.revision = reference.is_some();
         let mut requested = json!({"mode":mode});
         if include_tests {
             requested["includeTests"] = json!(true);
@@ -263,11 +253,19 @@ impl Page {
 
     fn local(&mut self, index: usize, path: &Path) {
         let label = project_label(self.root.as_deref(), path);
-        if let Some(label) = &label {
+        if let Some(label) = label
+            .as_ref()
+            .filter(|label| !self.revision || !Path::new(label).is_absolute())
+        {
             self.project_count += 1;
             self.project_path = (self.project_count == 1).then(|| label.clone());
         }
-        self.label(index, label.as_deref());
+        self.label(
+            index,
+            label
+                .as_deref()
+                .filter(|label| !self.revision || !Path::new(label).is_absolute()),
+        );
     }
 
     fn missing(&mut self, index: usize, error: bool) {
@@ -314,7 +312,7 @@ impl Page {
             file.omitted = true;
             return;
         }
-        let value = json!({"kind":entry.kind,"name":entry.name,
+        let value = json!({"kind":entry.kind,"name":entry.name,"line":entry.range.start_line + 1,
             "startLine":entry.range.start_line + 1, "endLine":entry.range.end_line + 1});
         let bytes = json_bytes(&value) + 1;
         if file.bytes + bytes > self.remaining {

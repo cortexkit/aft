@@ -4,7 +4,7 @@ use cortexkit_role_tool_display::{FieldKind, RecordSchema};
 use serde_json::{json, Value};
 
 pub(super) fn schema() -> RecordSchema {
-    RecordSchema::new(
+    let mut schema = RecordSchema::new(
         "aft/outline/1",
         1,
         [
@@ -17,7 +17,9 @@ pub(super) fn schema() -> RecordSchema {
             ("cutReasons".into(), FieldKind::Code),
         ]
         .into(),
-    )
+    );
+    fields::add_file_origin_schema(&mut schema, Some("absolutePath"));
+    schema
 }
 
 pub(super) fn build(mut input: Build<'_>) -> Option<Value> {
@@ -29,7 +31,7 @@ pub(super) fn build(mut input: Build<'_>) -> Option<Value> {
         .as_deref()
         .and_then(|path| fields::project_relative(fields::classify_target(path, false), input.root))
     {
-        input.body["path"] = json!(path);
+        fields::set_file_path(input.body.as_object_mut()?, ("path", "absolutePath"), path);
     }
     if facts.target_count != 0 || !input.error {
         input.body["targetCount"] = json!(facts.target_count);

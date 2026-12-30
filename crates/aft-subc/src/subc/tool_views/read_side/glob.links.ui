@@ -1,0 +1,4 @@
+{(view.detail.root ?? view.record.root) != null && Count(view.detail.names ?? []) > 0 ? <Rows rows={Each(Slice(view.detail.names, 0, 500), "name", {label: name, open: "file:" + name})} /> : null}
+
+{(view.detail.root ?? view.record.root) != null && (view.detail.truncated == true || Count(view.detail.names ?? []) > 500)
+  ? <ToolText text="Some names are only in the output below." tone="muted" /> : null}

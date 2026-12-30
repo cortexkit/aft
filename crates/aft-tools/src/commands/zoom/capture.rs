@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const RECORD_BYTES: usize = 16 * 1024;
 const RECORD_SYMBOLS: usize = 64;
@@ -321,7 +321,7 @@ impl Capture {
         let mapper = ReadManifestPaths::for_context(ctx);
         let project_path = |path: &Path| {
             let mapped = mapper.map(path);
-            relative(mapped.strip_prefix(self.root.as_deref()?).ok()?)
+            capture::display_file_path(&mapped, self.root.as_deref()?)
         };
         if self.facts.target_count == 1 {
             self.facts.project_path = self
@@ -415,18 +415,6 @@ impl Capture {
         }
         self.facts
     }
-}
-
-fn relative(path: &Path) -> Option<String> {
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_str()?),
-            Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 fn timed_out(data: &Value) -> bool {

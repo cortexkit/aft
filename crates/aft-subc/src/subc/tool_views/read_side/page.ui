@@ -4,4 +4,6 @@
  : ended != null ? <ToolText text={ended} tone={warn ? "danger" : "muted"} />
  : null}
 
+$FILE_LINKS
+
 {(view.output ?? "") != "" ? <CodeBlock codeString={view.output} /> : null}

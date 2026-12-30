@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
@@ -147,7 +147,7 @@ impl SearchFacts {
             if budget_cut {
                 continue;
             }
-            let Some(path) = project_path(path, root) else {
+            let Some(path) = capture::display_file_path(Path::new(path), root) else {
                 continue;
             };
             // Only the first true text match becomes the file header. Nearest
@@ -162,24 +162,24 @@ impl SearchFacts {
                     .filter_map(|(i, row)| (Some(i) != promoted).then_some(row)),
             );
             let mut file = json!({"path": path, "results": []});
-            let file_bytes = bytes(&file) + usize::from(!files.items.is_empty());
+            let mut file_bytes = bytes(&file) + usize::from(!files.items.is_empty());
             let file_results = file["results"].as_array_mut().unwrap();
             for (index, (rank, row)) in in_render_order.enumerate() {
                 if index == shown_here {
                     break;
                 }
                 let result = result_entry(row, snippets.and_then(|snippets| snippets.get(&rank)));
-                let growth = bytes(&result) + if index == 0 { file_bytes } else { 1 };
-                let omitted = shown_results - files.kept - 1;
-                if EMPTY_DETAIL_BYTES + files.bytes + growth + cut_bytes(omitted) > limit {
+                file_bytes += bytes(&result) + usize::from(index != 0);
+                let omitted = shown_results - files.kept - index - 1;
+                if EMPTY_DETAIL_BYTES + files.bytes + file_bytes + cut_bytes(omitted) > limit {
                     budget_cut = true;
                     break;
                 }
                 file_results.push(result);
-                files.bytes += growth;
-                files.kept += 1;
             }
-            if !file_results.is_empty() {
+            if !budget_cut && !file_results.is_empty() {
+                files.kept += file_results.len();
+                files.bytes += file_bytes;
                 files.items.push(file);
             }
         }
@@ -197,7 +197,7 @@ impl SearchFacts {
     }
 
     /// Input that left the record has priority over the already bounded rows.
-    /// Make room by removing whole results from the end of the renderer's walk.
+    /// Make room by removing whole files from the end of the renderer's walk.
     pub fn detail(self, mut body: Map<String, Value>, limit: usize) -> Option<Value> {
         body.insert("files".into(), json!([]));
         let base = bytes(&body);
@@ -231,16 +231,9 @@ struct Files {
 
 impl Files {
     fn pop(&mut self) -> Option<()> {
-        let file = self.items.last_mut()?;
-        let results = file["results"].as_array_mut().unwrap();
-        self.bytes -= bytes(&results.pop().unwrap());
-        if results.is_empty() {
-            self.bytes -= bytes(file) + usize::from(self.items.len() > 1);
-            self.items.pop();
-        } else {
-            self.bytes -= 1;
-        }
-        self.kept -= 1;
+        let file = self.items.pop()?;
+        self.bytes -= bytes(&file) + usize::from(!self.items.is_empty());
+        self.kept -= file["results"].as_array().unwrap().len();
         Some(())
     }
 }
@@ -257,39 +250,6 @@ fn cut_bytes(omitted: usize) -> usize {
     } else {
         br#","omittedItems":,"truncated":true"#.len() + omitted.ilog10() as usize + 1
     }
-}
-
-fn project_path(path: &str, root: &Path) -> Option<String> {
-    let path = Path::new(path);
-    #[cfg(windows)]
-    let normalized;
-    let path = if path.is_absolute() {
-        if let Ok(relative) = path.strip_prefix(root) {
-            relative
-        } else {
-            #[cfg(windows)]
-            {
-                // Indexed file paths may start with `\\?\` while the configured
-                // root does not. Compare spellings without reopening either.
-                use crate::windows_path::normalize_windows_path;
-                normalized = normalize_windows_path(path);
-                normalized.strip_prefix(normalize_windows_path(root)).ok()?
-            }
-            #[cfg(not(windows))]
-            return None;
-        }
-    } else {
-        path
-    };
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_str()?),
-            Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 fn result_entry(row: &Value, rendered: Option<&RenderedSnippet>) -> Value {

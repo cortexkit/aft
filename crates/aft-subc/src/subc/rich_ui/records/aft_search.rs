@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 pub(super) fn schema() -> RecordSchema {
     use FieldKind::{Code, Integer, Label, ProjectPath};
-    RecordSchema::new(
+    let mut schema = RecordSchema::new(
         "aft/search/1",
         1,
         [
@@ -24,7 +24,9 @@ pub(super) fn schema() -> RecordSchema {
         .into_iter()
         .map(|(key, kind)| (key.to_owned(), kind))
         .collect(),
-    )
+    );
+    fields::add_file_origin_schema(&mut schema, Some("absoluteFolder"));
+    schema
 }
 
 pub(super) fn build(input: Build<'_>) -> Option<Value> {
@@ -39,7 +41,11 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
         .map(str::trim)
         .and_then(|path| fields::project_relative(fields::classify_target(path, false), input.root))
     {
-        input.body["folder"] = json!(folder);
+        fields::set_file_path(
+            input.body.as_object_mut()?,
+            ("folder", "absoluteFolder"),
+            folder,
+        );
     }
 
     if input.error {

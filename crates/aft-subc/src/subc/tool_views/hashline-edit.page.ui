@@ -24,6 +24,8 @@ export const byFile = Count(Filter(view.detail.files ?? [], "hunkCount", ">=", 0
 
 {view.detail.truncated == true ? <ToolText text="Only part of the diff was kept." tone="warning" /> : null}
 
+$FILE_LINKS
+
 {Each(view.detail.files ?? [], "file", [
   file.change == "moved" && file.oldPath != null ? <ToolText font="mono" text={"rename from " + (file.oldPath ?? "")} /> : null,
   file.change == "moved" && file.path != null ? <ToolText font="mono" text={"rename to " + (file.path ?? "")} /> : null,

@@ -9,6 +9,9 @@ pub use crate::commands::{
 };
 use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
 
+mod file_path;
+pub use file_path::{display_file_path, native_path};
+
 pub enum Facts {
     Read(ReadFacts),
     Grep(GrepFacts),

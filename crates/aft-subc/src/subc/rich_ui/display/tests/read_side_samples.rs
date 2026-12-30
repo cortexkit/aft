@@ -16,6 +16,8 @@ use std::path::Path;
 
 #[path = "read_side_samples/cases.rs"]
 mod cases;
+#[path = "read_side_samples/file_pages.rs"]
+mod file_pages;
 #[path = "read_side_samples/pictures.rs"]
 mod pictures;
 

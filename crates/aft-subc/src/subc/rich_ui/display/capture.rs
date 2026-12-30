@@ -108,29 +108,30 @@ pub(super) fn is_test_pin(tool: &str, pin: &str) -> bool {
     pin == registry::pin(tool)
 }
 
+pub(super) fn page_detail_limit(tool: &str, pin: Option<&str>) -> usize {
+    let limit = super::detail_byte_limit() as usize;
+    if pin.is_some_and(|pin| is_test_pin(tool, pin)) {
+        limit
+    } else if matches!(tool, "grep" | "glob" | "search" | "outline" | "zoom") {
+        limit.min(32 * 1024)
+    } else {
+        0
+    }
+}
+
 pub(super) struct ReadSideRecord {
     entry: Entry,
     arguments: Value,
-    keeps_detail: bool,
     pub(super) facts: aft_tools::capture::Slot,
 }
 
 impl ReadSideRecord {
-    /// A call under a served pin publishes its record only: the page shows the
-    /// reply the apps already hold, so file lines, matches and names stay out
-    /// of the display store. With no detail budget the producers keep none of
-    /// them while the handler runs. Calls under the test pin keep the detail
-    /// so the producers' detail bodies stay tested.
-    pub(super) fn new(entry: Entry, arguments: &Value, keeps_detail: bool) -> Self {
-        let detail_limit = if keeps_detail {
-            super::detail_byte_limit() as usize
-        } else {
-            0
-        };
+    /// Only list pages need production detail: their file links come from
+    /// renderer facts, while the tool's full reply remains available as text.
+    pub(super) fn new(entry: Entry, arguments: &Value, detail_limit: usize) -> Self {
         Self {
             entry,
             arguments: arguments.clone(),
-            keeps_detail,
             facts: aft_tools::capture::Slot::new(detail_limit),
         }
     }
@@ -162,7 +163,7 @@ impl ReadSideRecord {
                 consent_denied,
             })
         }))
-        .map(|detail| detail.filter(|_| self.keeps_detail))
+        .map(|detail| detail.filter(|_| detail_limit != 0))
         .map_err(|_| ())
     }
 }
@@ -574,7 +575,7 @@ mod tests {
             build: |_| panic!("record producer failed"),
             ..entry
         };
-        let record = super::ReadSideRecord::new(failing, &json!({"path":"input.txt"}), true);
+        let record = super::ReadSideRecord::new(failing, &json!({"path":"input.txt"}), 1024);
         let mut body = json!({"outcome":"success"});
         assert!(record
             .build(&mut body, Path::new("."), false, false)

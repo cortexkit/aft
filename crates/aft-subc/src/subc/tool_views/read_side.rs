@@ -49,9 +49,27 @@ fn template(tool: &str, icon: &str) -> Value {
         " subtitle={second}"
     };
     let page = if tool == "read" {
-        include_str!("read_side/picture.page.ui")
+        include_str!("read_side/picture.page.ui").to_owned()
     } else {
+        let links = match tool {
+            "grep" => include_str!("read_side/grep.links.ui").to_owned(),
+            "search" => include_str!("read_side/search.links.ui").to_owned(),
+            "glob" => include_str!("read_side/glob.links.ui").to_owned(),
+            "outline" | "zoom" => include_str!("read_side/symbol.links.ui").replace("$LOCAL",
+                "(input.ref == null && target.requested.ref == null && !Contains(file.path, \"://\") && file.status != \"error\" && file.status != \"skipped\")"),
+            _ => String::new(),
+        };
+        // Keep the original page source for tools with no file rows.
         include_str!("read_side/page.ui")
+            .replace(
+                "$FILE_LINKS\n\n",
+                if links.is_empty() {
+                    ""
+                } else {
+                    "$FILE_LINKS\n\n"
+                },
+            )
+            .replace("$FILE_LINKS", links.trim_end())
     };
     json!({
         "row": document(

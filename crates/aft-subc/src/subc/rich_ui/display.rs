@@ -308,8 +308,6 @@ fn register_in(
         call_key,
         schema_pin,
     };
-    // Only test-pin calls publish a detail next to the read-side record.
-    let keeps_detail = capture::is_test_pin(&call.name, &identity.schema_pin);
     if let Ok(mut calls) = registry.lock() {
         calls.retain(|_, capture| capture.try_lock().map_or(true, |capture| !capture.finished));
         if calls.len() >= 64 {
@@ -338,7 +336,11 @@ fn register_in(
                 held_ms: None,
                 consent_denied: false,
                 read_side: read_side.map(|entry| {
-                    capture::ReadSideRecord::new(entry, &call.arguments, keeps_detail)
+                    capture::ReadSideRecord::new(
+                        entry,
+                        &call.arguments,
+                        capture::page_detail_limit(&call.name, candidate_pin),
+                    )
                 }),
                 record_sent: false,
                 launch_admitted: false,
@@ -550,10 +552,19 @@ fn file_bodies(capture: &Capture, success: bool) -> (Value, Option<Value>) {
         if outside {
             record["location"] = json!("outside_project");
             entry["location"] = json!("outside_project");
-        } else {
-            entry["path"] = json!(path);
-            if let Some(old_path) = &old_path {
-                entry["oldPath"] = json!(old_path);
+        }
+        if !change.remote_resource {
+            let native_path = aft_tools::capture::native_path;
+            if let Some(path) = path.as_deref().or_else(|| native_path(&change.path)) {
+                entry["path"] = json!(path);
+            }
+            if change.change == "moved" {
+                if let Some(path) = old_path
+                    .as_deref()
+                    .or_else(|| change.old_path.as_deref().and_then(native_path))
+                {
+                    entry["oldPath"] = json!(path);
+                }
             }
         }
         if let (Some(before), Some(after)) = (change.before.as_deref(), change.after.as_deref()) {
@@ -592,8 +603,14 @@ fn file_bodies(capture: &Capture, success: bool) -> (Value, Option<Value>) {
         record["addedLines"] = json!(added);
         record["removedLines"] = json!(removed);
     }
-    if files.len() == 1 && files[0].get("location").is_none() {
-        record["path"] = files[0]["path"].clone();
+    if let [file] = files.as_slice() {
+        if let Some(path) = file["path"].as_str() {
+            records::fields::set_file_path(
+                record.as_object_mut().unwrap(),
+                ("path", "absolutePath"),
+                path.to_owned(),
+            );
+        }
     }
     let detail = (!files.is_empty()).then(|| {
         let mut detail = json!({"schema":"aft/files-detail/1","revision":1,"files":files});
@@ -899,6 +916,10 @@ fn publish_reply(capture: &mut Capture, held: bool, error: bool, reason: Option<
             body["durationMs"] = json!(duration);
             body["outcome"] = json!("held");
             body["reason"] = json!(if running { "running" } else { "consent" });
+            capture.set_file_origin(&mut body);
+            if capture.is_file_tool() {
+                records::fields::take_file_origin(&mut body);
+            }
             if capture.tool == "bash" {
                 body["phase"] = json!(if running {
                     "background_started"
@@ -1011,6 +1032,7 @@ fn publish_reply(capture: &mut Capture, held: bool, error: bool, reason: Option<
             "failed"
         });
     }
+    capture.set_file_origin(&mut body);
     let detail = if let Some(read_side) = &capture.read_side {
         match read_side.build(
             &mut body,
@@ -1032,6 +1054,27 @@ fn publish_reply(capture: &mut Capture, held: bool, error: bool, reason: Option<
                 return;
             }
         }
+    } else {
+        detail
+    };
+    let detail = if capture.is_file_tool() {
+        let limit = if matches!(
+            capture.tool.as_str(),
+            "grep"
+                | "glob"
+                | "search"
+                | "outline"
+                | "zoom"
+                | "aft_search"
+                | "aft_outline"
+                | "aft_zoom"
+        ) && !capture::is_test_pin(&capture.tool, &capture.identity.schema_pin)
+        {
+            detail_byte_limit().min(32 * 1024)
+        } else {
+            detail_byte_limit()
+        };
+        records::with_file_origin(&mut body, detail, limit as usize)
     } else {
         detail
     };
@@ -1526,6 +1569,31 @@ fn bash_reply_persisted_in(registry: &Captures, display: &TaskDisplay) {
 }
 
 impl Capture {
+    fn is_file_tool(&self) -> bool {
+        matches!(
+            self.tool.as_str(),
+            "read"
+                | "grep"
+                | "search"
+                | "aft_search"
+                | "glob"
+                | "outline"
+                | "aft_outline"
+                | "zoom"
+                | "aft_zoom"
+                | "edit"
+                | "write"
+                | "patch"
+                | "apply_patch"
+        )
+    }
+
+    fn set_file_origin(&self, body: &mut Value) {
+        if self.is_file_tool() {
+            records::fields::set_file_origin(body, &self.root);
+        }
+    }
+
     fn uses_read_side(&self) -> bool {
         self.read_side.is_some()
     }
