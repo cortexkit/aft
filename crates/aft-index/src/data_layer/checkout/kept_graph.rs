@@ -704,8 +704,8 @@ fn write_kept_changes(
         let Some(record) = &change.record else {
             continue;
         };
-        if let Extracted::Parse(_, _, stored)
-        | Extracted::Config(_, stored)
+        if let Extracted::Parse(_, stored)
+        | Extracted::Config(stored)
         | Extracted::Markers(stored) = change.content.get()
         {
             records.add_encoded(
