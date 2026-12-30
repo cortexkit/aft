@@ -50,10 +50,12 @@ where
             if !queued.begin_ack_write() {
                 continue;
             }
-            queued.prepare_client_delivery().map_err(|error| {
-                metrics.close_shell_reply_connection(true);
-                subc_transport::FrameIoError::Io(io::Error::other(error.to_string()))
-            })?;
+            queued
+                .prepare_service_delivery(!metrics.test_legacy_route_edge.load(Ordering::Relaxed))
+                .map_err(|error| {
+                    metrics.close_shell_reply_connection(true);
+                    subc_transport::FrameIoError::Io(io::Error::other(error.to_string()))
+                })?;
             let measure = queued.tool_response_trace.is_some();
             let dequeued = measure.then(Instant::now);
             let dequeued_cpu = measure.then(crate::clock::ThreadCpuSample::now).flatten();

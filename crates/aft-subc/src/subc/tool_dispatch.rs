@@ -929,13 +929,12 @@ pub(super) async fn handle_tool_call_with_capabilities(
     }
 
     let explicit_operation = envelope.get("op").and_then(Value::as_str);
-    // health.digest and bg_events use legacy handlers outside the v1 operation
-    // table, and flow reads were intercepted above, so neither reaches here as
-    // an unknown op.
+    // Health and flow reads have their own handlers. Only the internal test
+    // harness still drives the old background-event stream.
     if let Some(operation) = explicit_operation.filter(|operation| {
         !tool_provider::recognized_operation(operation)
             && *operation != crate::commands::health_digest::HEALTH_DIGEST_OPERATION
-            && *operation != "bg_events"
+            && !(allow_native_passthrough && *operation == "bg_events")
     }) {
         let error = subc_protocol::ErrorBody::new(
             "unknown_op",
@@ -990,6 +989,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
             return send_provider_error(tx, metrics, frame, error).await;
         }
     }
+    if !allow_native_passthrough {
+        request_decode::strip_retired_edge_fields(&mut envelope);
+    }
     let not_offered = reply_availability::take_not_offered(&mut envelope);
     let mut route_request = if identity.role == tool_provider::RouteRole::ToolProviderV1 {
         note_route_tool_call(&identity, metrics);
@@ -1024,18 +1026,6 @@ pub(super) async fn handle_tool_call_with_capabilities(
             tool_provider::admit_host_catalog(&identity.harness, call.preset.as_deref(), &call.name)
         {
             return send_provider_error(tx, metrics, frame, error).await;
-        }
-        if call.name == "bash_ack_completions" && runner_notices::runner_route(&identity) {
-            return send_provider_error(
-                tx,
-                metrics,
-                frame,
-                subc_protocol::ErrorBody::new(
-                    "completion_ack_unsupported",
-                    "runner completions are acknowledged by session.send",
-                ),
-            )
-            .await;
         }
         match carrier_read_only::admit_operation(&identity, &call.name, &call.arguments) {
             Err(error) => {
@@ -1275,9 +1265,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
     note_route_tool_call(&identity, metrics);
     let route_scope = identity.tool_scope_kind();
     identity.normalize_tool_preset(&mut call.preset);
-    // The preset rule covers the model's tool calls, the names the catalog
-    // serves. A legacy route's management op (`op` + `params`) and the
-    // plugins' own plumbing commands are not model calls and name no preset.
+    // The preset rule covers names the catalog serves. Other names must not
+    // turn an unknown-tool refusal into a missing-preset refusal.
     let agent_tool = is_subc_agent_core_tool(&call.name);
     // The call's preset decides its role. A v1 call was refused at admission
     // already; a legacy call is refused here, before anything runs, with the
@@ -1376,7 +1365,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
     });
     // Decided before the arguments move into the job: slow-call logging needs
     // to know whether a person is waiting on this call.
-    let caller = if manifest::is_native_plumbing_call(&bare_name, &arguments) {
+    let caller = if crate::host_tool_names::is_native_plumbing_call(&bare_name, &arguments) {
         crate::logging::ToolCallCaller::Plumbing
     } else {
         crate::logging::ToolCallCaller::Agent
@@ -1445,6 +1434,38 @@ pub(super) async fn handle_tool_call_with_capabilities(
         .get(&identity.root)
         .map(|meta| meta.diagnostics_on_edit)
         .unwrap_or(false);
+
+    // The legacy grammar can forward raw command names. Admit only tools,
+    // even if the caller is trusted. Internal dispatch and the stdin loop
+    // do not pass through this gate.
+    if !agent_tool && !allow_native_passthrough {
+        log::warn!(
+            "subc tool call: rejecting non-manifest tool name {:?} on route {} (fail-closed)",
+            bare_name,
+            frame.header.channel
+        );
+        let response = Response::error(
+            request_id.clone(),
+            "unknown_tool",
+            format!("tool {:?} is not in the AFT tool manifest", bare_name),
+        );
+        let text = crate::subc_format::format_response_with_context(
+            &bare_name,
+            &response,
+            &format_context,
+        );
+        let result = ToolCallResult { text, response };
+        let response_frame = build_tool_response_frame_with_limit(
+            frame.header.ver,
+            route_id,
+            frame.header.corr,
+            frame.header.flags,
+            &result,
+            identity.reply_policy(),
+            tool_response_body_limit,
+        )?;
+        return send_reliable_writer_frame(tx, metrics, response_frame, "tool response").await;
+    }
 
     // Refuse disabled tools and persistence-dependent work before admission:
     // a database open can hold the maintenance lane, so checking only inside
@@ -1536,46 +1557,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         return send_reliable_writer_frame(tx, metrics, response_frame, "tool response").await;
     }
 
-    // A non-core name is NOT in the tool manifest. AFT fails closed and
-    // does not trust subc to enforce the manifest: rejecting here is the
-    // defense-in-depth backstop that prevents a forwarded native command
-    // (e.g. `configure`, which would reach handle_configure and bypass
-    // the RouteBind config-trust cap) from ever reaching dispatch. Only
-    // the integration-test harness (run_subc_mode_for_test) opens this to
-    // drive synthetic native commands through the executor.
-    if !is_subc_agent_core_tool(&bare_name)
-        && !is_subc_native_plumbing_tool(&bare_name)
-        && !allow_native_passthrough
-    {
-        log::warn!(
-            "subc tool call: rejecting non-manifest tool name {:?} on route {} (fail-closed)",
-            bare_name,
-            frame.header.channel
-        );
-        let response = Response::error(
-            request_id.clone(),
-            "unknown_tool",
-            format!("tool {:?} is not in the AFT tool manifest", bare_name),
-        );
-        let text = crate::subc_format::format_response_with_context(
-            &bare_name,
-            &response,
-            &format_context,
-        );
-        let result = ToolCallResult { text, response };
-        let response_frame = build_tool_response_frame_with_limit(
-            frame.header.ver,
-            route_id,
-            frame.header.corr,
-            frame.header.flags,
-            &result,
-            identity.reply_policy(),
-            tool_response_body_limit,
-        )?;
-        return send_reliable_writer_frame(tx, metrics, response_frame, "tool response").await;
-    }
-
-    if is_subc_agent_core_tool(&bare_name) || is_subc_native_plumbing_tool(&bare_name) {
+    if agent_tool {
         if let Some(meta) = live_roots.get_mut(&identity.root) {
             route_census::note_tool_call(meta, route_id, Instant::now());
         }

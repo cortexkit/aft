@@ -128,6 +128,184 @@ async fn bind_chat_configured(
 }
 
 #[test]
+fn personal_disabled_tool_is_hidden_and_refused_at_dispatch() {
+    run_subc_bridge_production_test_with_user_config(
+        "personal_disabled_tool_is_hidden_and_refused_at_dispatch",
+        Duration::from_secs(30),
+        r#"{ "disabled_tools": ["read"] }"#,
+        |input| async move {
+            let user_config = input.user_config_path.clone();
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            std::fs::write(root1.join("private.txt"), "not sent to the chat\n").unwrap();
+            bind_personal(&mut stream, &root1, CH, 410, "opencode2").await;
+
+            send_envelope(
+                &mut stream,
+                411,
+                json!({"op":"tool.catalog","preset":"head"}),
+            )
+            .await;
+            let catalog = read_frame_timeout(&mut stream, "personal catalog").await;
+            assert_eq!(catalog.header.corr, 411);
+            let catalog: Value = serde_json::from_slice(&catalog.body).unwrap();
+            let names = catalog["tools"].as_array().unwrap();
+            assert!(names.iter().any(|tool| tool["name"] == "write"));
+            assert!(!names.iter().any(|tool| tool["name"] == "read"));
+
+            for corr in [412, 413] {
+                send(
+                    &mut stream,
+                    corr,
+                    "read",
+                    json!({"path":"private.txt"}),
+                    None,
+                )
+                .await;
+                let reply = read_frame_timeout(&mut stream, "personal read refusal").await;
+                assert_eq!(reply.header.corr, corr);
+                assert_eq!(reply.header.ty, FrameType::Error);
+                let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+                assert_eq!(reply["code"], "tool_disabled", "{reply}");
+                // A settings change only applies to a new bind.
+                std::fs::write(&user_config, r#"{ "disabled_tools": [] }"#).unwrap();
+            }
+            bind_chat(
+                &mut stream,
+                &root1,
+                CH + 1,
+                414,
+                "opencode2",
+                "head",
+                "new-chat",
+            )
+            .await;
+            send_at(
+                &mut stream,
+                CH + 1,
+                415,
+                json!({
+                    "name":"read", "preset":"head", "call_key":"enabled-read",
+                    "arguments":{"path":"private.txt"},
+                }),
+            )
+            .await;
+            let (corr, request) = question_at(&mut stream, CH + 1).await;
+            assert_eq!(request["permission"], "read");
+            send_bash_elicitation_reply(
+                &mut stream,
+                CH + 1,
+                corr,
+                answer("accept", "allowed", "allow"),
+            )
+            .await;
+            let reply = read_frame_timeout(&mut stream, "personal read after reconnect").await;
+            assert_eq!(reply.header.corr, 415);
+            assert!(
+                !tool_result_is_error(&reply),
+                "{}",
+                tool_result_text(&reply)
+            );
+            assert!(tool_result_text(&reply).contains("not sent to the chat"));
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+        bridge_dispatch,
+    );
+}
+
+#[test]
+fn old_native_commands_are_unknown_on_remaining_service_routes() {
+    run_subc_bridge_production_test(
+        "old_native_commands_are_unknown_on_remaining_service_routes",
+        Duration::from_secs(30),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            send_route_bind_with_session_and_doc(
+                &mut stream,
+                1,
+                10,
+                &root1,
+                "runner",
+                minimal_bind_doc(),
+            )
+            .await;
+            expect_route_bind_ack(&mut stream, 10).await;
+            send_route_bind_with_harness_session_principal_and_doc(
+                &mut stream,
+                2,
+                20,
+                &root1,
+                "runner",
+                "unverified",
+                Some(Principal::Unverified),
+                minimal_bind_doc(),
+            )
+            .await;
+            expect_route_bind_ack(&mut stream, 20).await;
+            bind_personal(&mut stream, &root1, CH, 30, "opencode2").await;
+
+            send_at(&mut stream, 1, 40, json!({"op":"bg_events"})).await;
+            let reply = read_frame_timeout(&mut stream, "retired background stream").await;
+            assert_eq!(reply.header.corr, 40);
+            assert_eq!(reply.header.ty, FrameType::Error);
+            let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(reply["code"], "unknown_op", "{reply}");
+
+            for (i, name) in [
+                "bash_abort_inflight",
+                "bash_drain_completions",
+                "bash_ack_completions",
+                "undo_preview",
+                "checkpoint_paths",
+                "safety_purge_paths",
+                "bash_notify",
+                "bash_unnotify",
+                "bash_wait_detach",
+                "bash_regex_match",
+                "bash_artifact_owned",
+                "outside_grant_covers",
+                "bash_owned_tasks",
+                "inspect_tier2_run",
+                "hashline_preflight",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let corr = 100 + i as u64 * 3;
+                let arguments = json!({});
+                let trusted =
+                    call_tool_response(&mut stream, 1, corr, name, arguments.clone(), name).await;
+                assert_tool_error_code(&trusted, "unknown_tool", name);
+                let unverified =
+                    call_tool_frame(&mut stream, 2, corr + 1, name, arguments.clone(), name).await;
+                let reply: Value = serde_json::from_slice(&unverified.body).unwrap();
+                assert_eq!(reply["isError"], true, "{name}: {reply}");
+                assert!(reply.get("structuredContent").is_none(), "{name}: {reply}");
+                assert!(
+                    reply["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("not in the AFT tool manifest"),
+                    "{name}: {reply}"
+                );
+                send(&mut stream, corr + 2, name, arguments, None).await;
+                let personal = read_frame_timeout(&mut stream, name).await;
+                assert_eq!(personal.header.corr, corr + 2);
+                assert_eq!(personal.header.ty, FrameType::Error);
+                let reply: Value = serde_json::from_slice(&personal.body).unwrap();
+                assert_eq!(reply["code"], "unknown_tool", "{name}: {reply}");
+            }
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
 fn personal_subagent_reads_and_asks_before_editing() {
     personal_subagent_read_and_edit(
         "personal_subagent_reads_and_asks_before_editing",

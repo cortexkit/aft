@@ -619,6 +619,10 @@ impl WriterFrame {
     /// The ledger proxy forwards legacy response bytes unchanged. The final
     /// transport writer projects the reply after the ledger has persisted those bytes.
     pub fn project_tool_result(&mut self) -> Result<(), SubcError> {
+        self.project_for_delivery(false)
+    }
+
+    fn project_for_delivery(&mut self, strip_plugin_sidecars: bool) -> Result<(), SubcError> {
         self.prepare_tool_result()?;
         if self.frame.header.ty != FrameType::Response {
             return Ok(());
@@ -628,6 +632,14 @@ impl WriterFrame {
             .take()
             .map(|body| Arc::try_unwrap(body).unwrap_or_else(|body| body.as_ref().clone()))
             .unwrap_or_else(|| self.frame.body.clone());
+        if strip_plugin_sidecars
+            && self
+                .response_policy
+                .as_ref()
+                .is_some_and(|policy| !policy.tool_result_body)
+        {
+            omit_plugin_sidecars(&mut body).map_err(SubcError::Json)?;
+        }
         // Retained replies can carry a pre-rendered projection from before the
         // text budget existed. Check the actual text at the last writer step.
         if let Some(scope) = self
@@ -692,8 +704,11 @@ impl WriterFrame {
     }
 
     /// Check the bytes the daemon will deliver, after any recipient projection.
-    pub(super) fn prepare_client_delivery(&mut self) -> Result<(), SubcError> {
-        self.project_tool_result()?;
+    pub(super) fn prepare_service_delivery(
+        &mut self,
+        strip_plugin_sidecars: bool,
+    ) -> Result<(), SubcError> {
+        self.project_for_delivery(strip_plugin_sidecars)?;
         let body = self.body();
         if body.len() <= CLIENT_REPLY_BODY_LIMIT {
             return Ok(());
@@ -721,6 +736,11 @@ impl WriterFrame {
             _ => {}
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn prepare_client_delivery(&mut self) -> Result<(), SubcError> {
+        self.prepare_service_delivery(false)
     }
 
     /// A failed ledger write may report the result, but must not bypass the
@@ -1939,21 +1959,9 @@ fn build_legacy_tool_response_frame(
     structured: StructuredContent,
     max_body_len: usize,
 ) -> Result<Frame, SubcError> {
-    // `content`/`isError` is the MCP-native surface a GENERIC host reads. The
-    // FIRST-PARTY AFT plugin instead reads `structuredContent`, which carries
-    // the full flat standalone shape ({id, success, ...data, text}) so every
-    // structured sidecar the plugin drives UI from — status_bar, bg_completions
-    // (in-band drain), preview_diff, code, message, attachments — survives the
-    // route. subc relays the body byte-for-byte, so this reaches the plugin
-    // unchanged. SubcTransport.toolCall re-lifts `structuredContent` straight to
-    // the flat ToolCallResult, so nothing downstream of the transport differs
-    // from the NDJSON path.
-    //
-    // UNTRUSTED binds (MCP hosts via subc-mcp) get text-only replies: they
-    // have no re-lift layer, we declare no outputSchema (so omitting is
-    // MCP-spec-clean), and hosts like Claude Code prefer `structuredContent`
-    // for model input when present — feeding the model a raw JSON dump with
-    // the rendered text buried inside it, at a multiple of the token cost.
+    // Keep the complete result before the writer applies recipient policy.
+    // Trusted routes can read native fields; untrusted routes use rendered
+    // content so hosts such as Claude Code do not feed a raw dump to the model.
     let include_structured = structured != StructuredContent::Omit;
     let effective_max_body_len = max_body_len.min(MAX_FRAME_BODY_LEN as usize);
     let text_limit = tool_response_text_limit(effective_max_body_len, include_structured);
@@ -2023,6 +2031,26 @@ fn retained_tool_result(body: &[u8]) -> Result<ToolCallResult, SubcError> {
             notices: Default::default(),
         },
     })
+}
+
+/// Remove old host fields from the outgoing copy. The rendered text and
+/// harness display still use the full result saved for replay.
+fn omit_plugin_sidecars(body: &mut Vec<u8>) -> Result<(), serde_json::Error> {
+    const SIDECARS: [&str; 3] = ["bg_completions", "preview_diff", "status_bar"];
+    if !std::str::from_utf8(body).is_ok_and(|text| SIDECARS.iter().any(|key| text.contains(key))) {
+        return Ok(());
+    }
+    let mut envelope: Value = serde_json::from_slice(body)?;
+    if let Some(structured) = envelope["structuredContent"].as_object_mut() {
+        let mut removed = false;
+        for key in SIDECARS {
+            removed |= structured.remove(key).is_some();
+        }
+        if removed {
+            *body = serde_json::to_vec(&envelope)?;
+        }
+    }
+    Ok(())
 }
 
 /// Preserve the model-facing fields verbatim while dropping display data.
@@ -3427,6 +3455,7 @@ pub(super) mod tests {
                 "matches": 3,
                 "status_bar": { "errors": 0, "warnings": 1 },
                 "bg_completions": [{ "task_id": "bash-abc" }],
+                "preview_diff": "--- old\n+++ new",
             }),
         );
         let result = ToolCallResult {
@@ -3444,6 +3473,7 @@ pub(super) mod tests {
             "matches": 3,
             "status_bar": { "errors": 0, "warnings": 1 },
             "bg_completions": [{ "task_id": "bash-abc" }],
+            "preview_diff": "--- old\n+++ new",
             "text": "rendered text",
         });
         assert_eq!(
@@ -3458,7 +3488,7 @@ pub(super) mod tests {
 
         // The frame body carries the MCP surface for generic hosts AND the flat
         // sidecar shape under structuredContent for the first-party plugin.
-        let frame = build_tool_response_frame(
+        let mut frame = build_tool_response_frame(
             PROTOCOL_VERSION,
             route_key(1, 1),
             42,
@@ -3477,7 +3507,20 @@ pub(super) mod tests {
             frame.body, expected_body,
             "tool response wire bytes drifted"
         );
-        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        frame.prepare_service_delivery(true).unwrap();
+        let delivered: Value = serde_json::from_slice(frame.body()).unwrap();
+        assert_eq!(
+            delivered,
+            json!({
+                "content": [{ "type": "text", "text": "rendered text" }],
+                "isError": false,
+                "structuredContent": {
+                    "id": "req-7", "success": true, "complete": true,
+                    "matches": 3, "text": "rendered text",
+                },
+            })
+        );
+        let body: Value = serde_json::from_slice(&expected_body).unwrap();
         assert_eq!(body["isError"], json!(false));
         assert_eq!(body["content"][0]["type"], json!("text"));
         assert_eq!(body["content"][0]["text"], json!("rendered text"));
