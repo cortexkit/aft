@@ -16,12 +16,14 @@ pub(crate) fn exec_path(
     plan: &crate::sandbox_spawn::SpawnPlan,
     developer_dir: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    if cfg!(target_os = "macos")
-        && git.path() == Path::new("/usr/bin/git")
-        && developer_dir.is_none()
-    {
-        // System-wide Xcode selection can change without replacing this stub.
-        return probe(git, plan, None);
+    let mut selected = developer_dir.map(OsStr::to_owned);
+    if cfg!(target_os = "macos") && git.path() == Path::new("/usr/bin/git") && selected.is_none() {
+        // This stub starts the Git of the tools folder that `xcode-select` chose,
+        // which can change without replacing the stub.
+        let Ok(folder) = std::fs::read_link("/var/db/xcode_select_link") else {
+            return probe(git, plan, None);
+        };
+        selected = Some(folder.into_os_string());
     }
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let identity = git.identity();
@@ -33,7 +35,7 @@ pub(crate) fn exec_path(
             .map(serde_json::to_string)
             .transpose()
             .ok()?,
-        developer_dir.map(OsStr::to_owned),
+        selected,
     );
     let mut cache = CACHE.get_or_init(Mutex::default).lock();
     cache
