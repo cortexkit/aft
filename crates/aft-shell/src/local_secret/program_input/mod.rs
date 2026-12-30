@@ -20,6 +20,11 @@ use std::time::Instant;
 use subc_protocol::scope::ScopeStamp;
 use target::Opened;
 
+/// What the program learns about the person's account, beside its search path
+/// and the temporary folder. Without a home folder many programs lose their
+/// cache or can't start.
+pub(crate) const ACCOUNT_NAMES: [&str; 3] = ["HOME", "USER", "LOGNAME"];
+
 pub struct Handoff {
     opened: Arc<Opened>,
     input: ProgramInput,

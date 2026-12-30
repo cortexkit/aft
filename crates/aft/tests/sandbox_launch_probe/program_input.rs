@@ -17,6 +17,9 @@ const SOURCE: &str = r#"
 #include <unistd.h>
 int main(int argc, char **argv) {
     if (argc != 2 || getenv("DO_NOT_FORWARD")) return 8;
+    // The account's home, not the one that the command named.
+    const char *home = getenv("HOME");
+    if (!home || strcmp(home, "/named-by-the-command") == 0) return 7;
     FILE *entered = fopen("entered-reader", "w");
     if (!entered) return 13;
     fclose(entered);
@@ -160,7 +163,7 @@ fn request(
         lsp_hints: None,
         params: json!({"command":command,"timeout":timeout,"background":background,"description":"Read a test password",
             "permissions_granted":grants,
-            "env":{"DO_NOT_FORWARD":"test-only", "PATH":path.to_str().unwrap()}}),
+            "env":{"DO_NOT_FORWARD":"test-only", "HOME":"/named-by-the-command", "PATH":path.to_str().unwrap()}}),
     };
     let checked = aft::commands::bash::handle(&request, &fixture.ctx);
     let Some(plan) = Plan::from_response(&checked) else {

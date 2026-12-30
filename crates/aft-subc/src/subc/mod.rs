@@ -98,6 +98,8 @@ pub(crate) mod card_words;
 mod codemode;
 mod codemode_owners;
 mod consent;
+#[cfg(all(test, unix))]
+mod consent_withdraw_wire_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod program_door_cards;
 #[cfg(test)]

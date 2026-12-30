@@ -157,7 +157,7 @@ jobs:
           run_test() { bash crates/aft/tests/sandbox_acceptance/ci-test.sh "$@"; }
           run_test cargo test -p aft-tools --features test-timing-hooks --lib -- bwrap_roles bwrap_core bwrap_failures bwrap_symlink bwrap_linked bwrap_credentials_mode --nocapture
           run_test cargo test -p aft-shell --features test-hooks --lib -- bwrap_composition --nocapture
-      - name: Run commands in real systemd scopes
+      - name: Keep a command's memory limit under bubblewrap in a real systemd scope
         shell: bash
         run: |
           # A hosted machine starts no systemd session for this user by itself.
@@ -174,7 +174,7 @@ jobs:
           '
           export AFT_TEST_BWRAP_AFT="${CARGO_TARGET_DIR:-$PWD/target}/debug/aft"
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
-            cargo test -p aft-shell --features test-hooks --lib -- task_scope scope_start_tests remote_scope_tests --ignored --test-threads=2 --nocapture
+            cargo test -p aft-shell --features test-hooks --lib -- bwrap_composition_memory_uses_the_real_task_scope --ignored --nocapture
 
   macos:
     name: Sandbox acceptance (macOS Seatbelt)

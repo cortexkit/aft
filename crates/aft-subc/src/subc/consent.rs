@@ -4488,6 +4488,8 @@ pub(super) fn start_macos_permission_cleanup(app: Arc<crate::context::App>, path
                     log::warn!("macOS permission card startup cleanup failed: {error:?}");
                 }
             }
+            // The first part of AFT that met the damage has logged it.
+            Ok(Err(error)) if crate::db::damage::told_in(&error.to_string()) => {}
             Ok(Err(error)) => {
                 log::warn!("macOS permission card startup cleanup could not open database: {error}")
             }

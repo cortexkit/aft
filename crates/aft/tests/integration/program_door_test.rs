@@ -2,6 +2,8 @@
 //! stand-ins are the daemon's wire peer, Approvals, and the listed executable.
 
 mod daemon;
+#[cfg(target_os = "linux")]
+mod held_restart;
 
 use crate::subc_detach_test as wire;
 use serde_json::{json, Value};
@@ -235,7 +237,15 @@ impl Module {
             "sandbox":{"profile":{"head":"credentials", "worker":"credentials"}, "escape":"ask"},
             "indexes":{"trigram":false,"semantic":false,"callgraph":false},
         }).to_string()).unwrap();
+        Self::attach(binary, approvals, fixture).await
+    }
 
+    async fn attach(
+        binary: &Path,
+        approvals: Option<Arc<Mutex<daemon::Approvals>>>,
+        fixture: tempfile::TempDir,
+    ) -> Self {
+        let root = fixture.path();
         let listener =
             wire::write_raw_connection_file_with_version(&root.join("runtime"), "0.39.0").await;
         let (send_module, receive_module) = tokio::sync::oneshot::channel();
@@ -374,6 +384,7 @@ impl Module {
                     let stamp = match scope_ref.as_str() {
                         "door-run" => run_scope(),
                         "door-head" => scope("head", "door-head"),
+                        "door-held-head" => scope("head", "door-held-head"),
                         "door-worker" => worker_scope(),
                         other => panic!("unexpected described scope: {other}"),
                     };

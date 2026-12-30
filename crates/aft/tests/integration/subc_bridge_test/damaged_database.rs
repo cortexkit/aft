@@ -271,7 +271,11 @@ impl Session {
         };
         assert_eq!(health["status"], status);
         let detail = health["detail"].as_str().unwrap();
-        assert!(detail.contains(fixture.db.to_str().unwrap()), "{detail}");
+        // The text names the file as people write it: long names, and no
+        // extended-length prefix on Windows.
+        let file = fs::canonicalize(&fixture.db).unwrap();
+        let shown = aft::windows_path::display_path_text(&file);
+        assert!(detail.contains(&format!("database {shown} is")), "{detail}");
     }
 
     async fn works(&mut self, tool: &str, fixture: &Fixture) {
@@ -561,7 +565,10 @@ fn damaged_database_is_named_by_the_module_doctor() {
         .unwrap_or_else(|| panic!("{answer:#}"));
     assert_eq!(found["severity"], "error");
     let detail = found["detail"].as_str().unwrap();
-    assert!(detail.contains(database.to_str().unwrap()), "{detail}");
+    // The doctor masks a Mac's temporary folder, whose name looks like a key.
+    let file = Path::new("cortexkit").join("aft").join("aft.db");
+    let named = format!("{} is damaged", file.display());
+    assert!(detail.contains(&named), "{detail}");
     assert!(detail.contains("Nothing was changed."), "{detail}");
     assert_eq!(fs::read(&database).unwrap(), before);
 }

@@ -2833,12 +2833,17 @@ fn submit_admitted_bash(
                                 &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, allow_bg_completions, &mut repeat_for_spawn);
                         }
                     }
-                    if program_approval {
-                        if let Some(key) = &ledger_key {
-                            if let Err(response) = super::tool_provider::begin_approved_call(ctx, key, &request_id_for_spawn, secret_identity.as_ref().expect("program approval has an authenticated identity")) {
-                                return finish_bash_spawn_immediate(response, ctx, &session_for_spawn,
-                                    &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, allow_bg_completions, &mut repeat_for_spawn);
-                            }
+                    if let Some(key) = &ledger_key {
+                        let begun = if program_approval {
+                            super::tool_provider::begin_approved_call(ctx, key, &request_id_for_spawn, secret_identity.as_ref().expect("program approval has an authenticated identity"))
+                        } else if let Some(identity) = secret_identity.as_ref().filter(|_| follows_approval) {
+                            super::tool_provider::begin_answered_call(ctx, key, &request_id_for_spawn, identity)
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(response) = begun {
+                            return finish_bash_spawn_immediate(response, ctx, &session_for_spawn,
+                                &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, allow_bg_completions, &mut repeat_for_spawn);
                         }
                     }
                     let _display = super::rich_ui::display::enter(ledger_key.as_ref());

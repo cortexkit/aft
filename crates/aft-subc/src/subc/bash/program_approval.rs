@@ -1,5 +1,6 @@
 use super::*;
 use crate::subc::{access_grants, consent, secret_consent, stop_session};
+use futures_util::FutureExt as _;
 
 #[cfg(any(test, feature = "test-hooks"))]
 #[derive(Default)]
@@ -256,7 +257,13 @@ pub(super) fn submit(
             .map(|key| crate::subc::tool_provider::LedgerEdge::key(&identity, key)),
         shell_claim: Some(approval.claim.clone()),
     };
-    tokio::spawn(async move {
+    let panic_completion = (
+        completion_tx.clone(),
+        metrics.clone(),
+        root.clone(),
+        request_id.clone(),
+    );
+    let work = async move {
         let handed_off = Arc::new(AtomicBool::new(false));
         // Consent handles the reply body and may replace it with a refusal.
         // Keep the worker's display capture for the matching task reply only.
@@ -379,7 +386,7 @@ pub(super) fn submit(
             }
         };
         let Some(first) = first else {
-            if approval.stop_owns_terminal() && !handed_off.load(Ordering::SeqCst) {
+            if !handed_off.load(Ordering::SeqCst) {
                 send_bash_deferred_completion(
                     &completion_tx,
                     &metrics,
@@ -547,5 +554,33 @@ pub(super) fn submit(
             },
         )
         .await;
+    };
+    tokio::spawn(async move {
+        if std::panic::AssertUnwindSafe(work)
+            .catch_unwind()
+            .await
+            .is_err()
+        {
+            let (completion_tx, metrics, root, request_id) = panic_completion;
+            let text = "the shell permission task panicked";
+            let response = Response::error(&request_id, "actor_fatal", text);
+            note_fatal_panic_response(&response);
+            send_bash_deferred_completion(
+                &completion_tx,
+                &metrics,
+                route,
+                corr,
+                flags,
+                ver,
+                root,
+                request_id,
+                Some(ToolCallResult {
+                    response,
+                    text: text.into(),
+                }),
+                true,
+            )
+            .await;
+        }
     });
 }
