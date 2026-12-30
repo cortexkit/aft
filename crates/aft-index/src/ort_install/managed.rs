@@ -90,6 +90,19 @@ pub(crate) const WAITING_FOR_RUNTIME: &str = "waiting for the ONNX Runtime downl
 /// `<storage_dir>/onnxruntime/` and holds the owner's pid on its first line.
 pub(crate) const ONNX_INSTALL_LOCK_FILE: &str = super::LOCK_NAME;
 
+/// The marker written by both downloaders after staging a managed version.
+pub const MANAGED_RUNTIME_MARKER: &str = super::publish::INSTALL_META;
+
+/// Run cache maintenance without racing either the native or plugin installer.
+/// `None` means the installer lock is held by another process.
+pub fn with_install_lock<T>(base: &Path, work: impl FnOnce() -> T) -> std::io::Result<Option<T>> {
+    let Some(_guard) = super::lock::InstallLock::try_claim(&base.join(ONNX_INSTALL_LOCK_FILE))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(work()))
+}
+
 /// Stop reporting old locks as downloads: the installer may have hung or its
 /// PID may have been reused. This is a status cutoff, not permission to take
 /// over a lock that still names a live process.

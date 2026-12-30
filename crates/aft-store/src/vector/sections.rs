@@ -498,6 +498,15 @@ pub struct VectorSegmentParts {
 }
 
 impl<'s> VectorSegment<'s> {
+    /// Read the model identity without loading or validating the vector rows.
+    /// Returns `None` when the segment has no fingerprint section.
+    pub fn read_model(segment: &Segment) -> Result<Option<ModelIdentity>, SegmentError> {
+        segment
+            .section(SectionId::new(FINGERPRINT, KEY_SPACE))
+            .map(|fingerprint| read_model(segment, fingerprint))
+            .transpose()
+    }
+
     /// The segment's vector sections, or `None` when it has none. Opening
     /// reads every scan row once, to check the values each search relies on.
     ///
@@ -526,16 +535,7 @@ impl<'s> VectorSegment<'s> {
             }
             return Ok(None);
         };
-        let info = segment.info(fingerprint);
-        let len = usize::try_from(info.len)
-            .ok()
-            .filter(|len| *len <= 16 * 1024)
-            .ok_or_else(|| malformed(segment, "the model fingerprint is too long"))?;
-        let mut bytes = vec![0; len];
-        segment.read(fingerprint, 0, &mut bytes)?;
-        let model = ModelIdentity::decode(&bytes)
-            .filter(|model| (1..=MAX_DIMENSIONS).contains(&model.dimensions))
-            .ok_or_else(|| malformed(segment, "the model fingerprint does not decode"))?;
+        let model = read_model(segment, fingerprint)?;
         let dimensions = model.dimensions as usize;
         let units = UnitTable::open(segment, units)?;
         let center_info = segment.info(center);
@@ -918,6 +918,21 @@ impl<'s> VectorSegment<'s> {
     fn malformed(&self, reason: &'static str) -> SegmentError {
         malformed(self.segment, reason)
     }
+}
+
+fn read_model(
+    segment: &Segment,
+    fingerprint: SectionHandle,
+) -> Result<ModelIdentity, SegmentError> {
+    let len = usize::try_from(segment.info(fingerprint).len)
+        .ok()
+        .filter(|len| *len <= 16 * 1024)
+        .ok_or_else(|| malformed(segment, "the model fingerprint is too long"))?;
+    let mut bytes = vec![0; len];
+    segment.read(fingerprint, 0, &mut bytes)?;
+    ModelIdentity::decode(&bytes)
+        .filter(|model| (1..=MAX_DIMENSIONS).contains(&model.dimensions))
+        .ok_or_else(|| malformed(segment, "the model fingerprint does not decode"))
 }
 
 fn malformed(segment: &Segment, reason: &'static str) -> SegmentError {
