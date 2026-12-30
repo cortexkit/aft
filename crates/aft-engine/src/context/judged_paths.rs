@@ -132,9 +132,14 @@ impl super::AppContext {
         (path, identity): (&Path, PathBuf),
         policy: &Arc<AccessPolicy>,
         (operation, preserve_final): (AccessOperation, bool),
-        purpose: ReadPathPurpose,
+        (purpose, needs_probe): (ReadPathPurpose, bool),
     ) -> Result<PathBuf, Response> {
-        crate::bounded_io::probe_access(req_id, &identity)?;
+        // The files-table reader opens ordinary discovered files on a bounded
+        // helper and checks the handle before reading. A separate path stat
+        // here would only probe reachability a second time.
+        if needs_probe || !matches!(purpose, ReadPathPurpose::OutlineFile) {
+            crate::bounded_io::probe_access(req_id, &identity)?;
+        }
         let Some(call) = crate::context::confinement::judged_call() else {
             return Ok(identity);
         };

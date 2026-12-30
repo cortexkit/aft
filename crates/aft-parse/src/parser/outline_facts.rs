@@ -4,7 +4,6 @@ use super::{fresh_file_stamp, CachedOutline, FileParser};
 use crate::symbols::{Range, Symbol};
 use serde::Serialize;
 use std::path::Path;
-use std::sync::Arc;
 
 /// A single entry in the outline tree.
 ///
@@ -74,19 +73,41 @@ impl FileParser {
         path: &Path,
         need_structure: bool,
     ) -> Option<CachedOutline> {
+        self.matching_cached_outline(path, need_structure, |cached| {
+            fresh_file_stamp(path, cached.stamp, cached.size, cached.content_hash).is_some()
+        })
+    }
+
+    /// Validate cached facts against source bytes the caller has already read.
+    #[doc(hidden)]
+    pub fn cached_outline_for_read_source(
+        &self,
+        path: &Path,
+        source: &str,
+    ) -> Option<CachedOutline> {
+        self.matching_cached_outline(path, false, |cached| {
+            cached.size == source.len() as u64
+                && cached.content_hash != crate::cache_freshness::zero_hash()
+                && cached.content_hash == super::content_hash_for_source(source)
+        })
+    }
+
+    fn matching_cached_outline(
+        &self,
+        path: &Path,
+        need_structure: bool,
+        is_fresh: impl FnOnce(&super::CachedSymbols) -> bool,
+    ) -> Option<CachedOutline> {
         let cached = self.symbol_cache.read().ok()?.cached(path)?;
         let has_error = cached.has_error?;
-        let facts = match cached.outline_facts {
-            Some(facts) => facts,
-            None if has_error || !need_structure => Arc::default(),
-            None => return None,
-        };
-        fresh_file_stamp(path, cached.stamp, cached.size, cached.content_hash)?;
+        if (cached.outline_facts.is_none() && !has_error && need_structure) || !is_fresh(&cached) {
+            return None;
+        }
         Some(CachedOutline {
             symbols: cached.symbols,
             modules: cached.modules,
             has_error,
-            facts,
+            facts: cached.outline_facts.unwrap_or_default(),
         })
     }
 }

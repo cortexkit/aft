@@ -225,8 +225,12 @@ pub fn open(path: &Path) -> io::Result<File> {
         // Do not wait for a writer if the name now leads to a pipe.
         options.custom_flags(libc::O_NONBLOCK);
     }
+    #[cfg(any(test, feature = "test-support"))]
+    crate::bounded_io::content_calls::record(crate::bounded_io::content_calls::Call::Open);
     let file = options.open(path)?;
     // A hard link can give a protected file this name, wherever it is.
+    #[cfg(any(test, feature = "test-support"))]
+    crate::bounded_io::content_calls::record(crate::bounded_io::content_calls::Call::HandleStat);
     let metadata = file.metadata()?;
     if metadata.is_file() && !ForItself::is_active() {
         crate::opened_floor::check(path, &file, &metadata, None)?;
