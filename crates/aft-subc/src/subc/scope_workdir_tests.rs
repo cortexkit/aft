@@ -83,6 +83,7 @@ fn bind_observed(
 }
 
 pub(super) struct ScopeSetup<'a> {
+    pub harness: &'a str,
     pub principal: Principal,
     pub seed: &'a dyn Fn(&RouteIdentity, &AppContext),
 }
@@ -120,6 +121,7 @@ pub(super) fn bind_observed_with_scope_setup(
                 lossy_overflow: Arc::new(push::LossyOverflow::default()),
                 lossy_seq: Arc::new(AtomicU64::new(0)),
             };
+            let harness = setup.as_ref().map_or("runner", |setup| setup.harness);
             let principal = Some(
                 setup
                     .as_ref()
@@ -132,7 +134,7 @@ pub(super) fn bind_observed_with_scope_setup(
                     target: RouteTarget::ToolProvider {
                         module_id: "aft".into(),
                     },
-                    identity: subc_protocol::BindIdentity::new("runner", "folder-session"),
+                    identity: subc_protocol::BindIdentity::new(harness, "folder-session"),
                     principal: principal.clone(),
                     consumer_capabilities: None,
                     admission_facts: Default::default(),
@@ -241,7 +243,7 @@ pub(super) fn bind_observed_with_scope_setup(
             assert_eq!(completion.identity.scope, scope);
             assert_eq!(
                 completion.identity.trust,
-                trust_for_bind("runner", &principal)
+                trust_for_bind(harness, &principal)
             );
             match &completion.identity.spawn_principal {
                 AuthenticatedPrincipal::RouteBind {
@@ -716,14 +718,21 @@ fn scope_workdir_stamp_selects_project_config_instead_of_bind_config() {
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(
             config_dir.join("aft.jsonc"),
-            json!({"harnesses": {"runner": {"disabled_tools": [tool]}}}).to_string(),
+            json!({"harnesses": {"opencode": {"disabled_tools": [tool]}}}).to_string(),
         )
         .unwrap();
     }
-    bind_observed(
+    bind_observed_with_scope_setup(
         &bind_folder,
         Some(stamp().with_workdir(Some(project.to_string_lossy().into_owned()))),
         &project,
+        Some(ScopeSetup {
+            harness: "opencode",
+            principal: Principal::Reserved {
+                module_id: "thalamus-harness".into(),
+            },
+            seed: &|_, _| {},
+        }),
         |_, identity, _| {
             assert!(identity
                 .disabled_tools

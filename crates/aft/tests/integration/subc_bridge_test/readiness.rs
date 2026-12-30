@@ -22,6 +22,12 @@ use super::{
 #[path = "damaged_database.rs"]
 mod damaged_database;
 
+pub(super) fn harness_host() -> subc_protocol::Principal {
+    subc_protocol::Principal::Reserved {
+        module_id: "thalamus-harness".into(),
+    }
+}
+
 pub(super) async fn open_healthy_fake_daemon_session(input: FakeDaemonInput) -> FakeDaemonSession {
     open_fake_daemon_with_user_view(
         input,

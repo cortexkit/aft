@@ -2,6 +2,31 @@
 
 use super::*;
 
+async fn bind_catalog_route(
+    process: &Process,
+    project: &Path,
+    harness: &str,
+    session: &str,
+) -> Result<Route, HarnessError> {
+    let principal = if harness == "opencode" {
+        "reserved:thalamus-harness"
+    } else {
+        "reserved:broca"
+    };
+    bind_route_stamped(
+        process,
+        project,
+        harness,
+        session,
+        Some(BTreeMap::from([("tool-provider".into(), "v1".into())])),
+        &RouteStamp {
+            principal: principal.into(),
+            scope: None,
+        },
+    )
+    .await
+}
+
 #[tokio::test]
 async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
     let dir = tempfile::tempdir().unwrap();
@@ -55,7 +80,9 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
         (&p2, "runner", all_tools),
         (&p2, "opencode", "p2_opencode"),
     ] {
-        let route = bind_route(&process, root, harness, fixture).await.unwrap();
+        let route = bind_catalog_route(&process, root, harness, fixture)
+            .await
+            .unwrap();
         let reply = catalog_reply(&route, request.clone()).await;
         check_reply(fixture, &reply);
         routes.push((route, reply));
@@ -69,7 +96,9 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
         assert_eq!(&catalog_reply(route, request.clone()).await, reply);
     }
     for (harness, fixture) in [("runner", all_tools), ("opencode", "p1_opencode_rebound")] {
-        let route = bind_route(&process, &p1, harness, fixture).await.unwrap();
+        let route = bind_catalog_route(&process, &p1, harness, fixture)
+            .await
+            .unwrap();
         let reply = catalog_reply(&route, request.clone()).await;
         check_reply(fixture, &reply);
     }
