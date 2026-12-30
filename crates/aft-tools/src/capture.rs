@@ -18,7 +18,7 @@ pub fn fit_whole_output(
     bytes: usize,
     limit: usize,
 ) {
-    if limit.saturating_sub(bytes) >= br#",\"wholeOutput\":true"#.len() {
+    if limit.saturating_sub(bytes) >= br#","wholeOutput":true"#.len() {
         detail.insert("wholeOutput".into(), serde_json::Value::Bool(true));
     }
 }
