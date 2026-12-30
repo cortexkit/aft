@@ -152,10 +152,7 @@ mod tests {
         .expect("read the facade's start-up source");
         // `run_entry` answers help, version, manifest and doctor,
         // none of which opens storage; `run` is where startup begins.
-        let main = source
-            .split_once("\nfn run(invocation: Option<cli::help::Invocation<'_>>) {")
-            .unwrap()
-            .1;
+        let main = source.split_once("\nfn run(").unwrap().1;
         let registration = main
             .find("aft::reader_floor::register_cache_hooks();")
             .unwrap();

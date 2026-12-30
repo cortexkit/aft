@@ -434,13 +434,13 @@ impl AftProcess {
         value.to_string()
     }
 
-    /// Spawn the aft binary with piped stdin/stdout/stderr.
+    /// Spawn aft-pipe with piped stdin/stdout/stderr.
     /// Sets AFT_CACHE_DIR to a temp path so tests don't pollute the user's cache.
     pub fn spawn() -> Self {
         Self::spawn_inner(&[])
     }
 
-    /// Spawn the aft binary with additional environment variables.
+    /// Spawn aft-pipe with additional environment variables.
     /// Stderr is captured in memory (for the exit-timeout panic message) but
     /// not echoed to the test process unless `AFT_TEST_DIAG=1` is set.
     pub fn spawn_with_env(envs: &[(&str, &std::ffi::OsStr)]) -> Self {
@@ -462,7 +462,7 @@ impl AftProcess {
         Self::spawn_inner(&[])
     }
 
-    /// Spawn the aft binary with a REAL OS file watcher installed on configure.
+    /// Spawn aft-pipe with a real OS file watcher installed on configure.
     ///
     /// The default `spawn*` constructors disable the watcher
     /// (`AFT_TEST_DISABLE_FILE_WATCHER=1`) so the ~600 integration spawns don't
@@ -509,7 +509,7 @@ impl AftProcess {
         Self::spawn_inner_in(envs, removed, None)
     }
 
-    /// Spawn the aft binary with `cwd` as its working directory, so a test can
+    /// Spawn aft-pipe with `cwd` as its working directory, so a test can
     /// tell paths resolved against the project root from ones resolved
     /// against the daemon's own working directory.
     #[allow(dead_code)] // Only some integration binaries move the daemon's cwd.
