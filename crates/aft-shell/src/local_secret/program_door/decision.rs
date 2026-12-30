@@ -253,6 +253,15 @@ pub enum Resolution {
     HandedOff,
 }
 
+fn not_started(program: &str, error: &std::io::Error) -> Resolution {
+    log_not_started(program, error);
+    resolved(refused(Stop::Protocol))
+}
+
+pub(super) fn log_not_started(program: &str, error: &std::io::Error) {
+    tracing::warn!(program, error = %error, "a program could not be prepared for its start");
+}
+
 fn resolved(reply: Reply) -> Resolution {
     Resolution::Reply {
         reply,
@@ -302,12 +311,12 @@ impl Candidate {
         } = self;
         let program = key.program;
         let cwd = start.request.working_directory().to_path_buf();
-        let Some(identity) = start
-            .target
-            .as_ref()
-            .and_then(|target| ProgramIdentity::inspect(&target.executable).ok())
-        else {
+        let Some(target) = start.target.as_ref() else {
             return DecisionStep::Resolved(resolved(refused(Stop::Protocol)));
+        };
+        let identity = match ProgramIdentity::inspect(&target.executable) {
+            Ok(identity) => identity,
+            Err(error) => return DecisionStep::Resolved(not_started(&program, &error)),
         };
         let mut prepared = match PreparedStart::new(start, identity, outside) {
             Ok(prepared) => prepared,
@@ -336,7 +345,7 @@ impl Candidate {
                     prepared = *start;
                     pin_changed = changed;
                 }
-                Err(_) => return DecisionStep::Resolved(resolved(refused(Stop::Protocol))),
+                Err(error) => return DecisionStep::Resolved(not_started(&program, &error)),
             }
         }
         if !privileged && execution.escape == SandboxEscape::Allow {
@@ -353,6 +362,7 @@ impl Candidate {
             .filter(|_| offers_always)
             .and_then(|grants| {
                 if !matches!(grants.project, ProjectLookup::Resolved { .. })
+                    || prepared.grant_pin().is_none()
                     || !grants
                         .db
                         .lock()
@@ -439,24 +449,22 @@ impl PendingStart {
                         .filter(|_| include_worktrees)
                         .map(PathBuf::from)
                         .collect();
-                    let saved = grants
-                        .db
-                        .lock()
-                        .map_err(|_| "database_lock")
-                        .and_then(|conn| {
-                            door_grants::insert(
-                                &conn,
-                                &NewGrant {
-                                    project_root: Path::new(&offer.project_root),
-                                    project_id: self.project_id.as_deref(),
-                                    worktrees: &worktrees,
-                                    found_path: self.prepared.found_path(),
-                                    pin: &self.prepared.grant_pin(),
-                                    card_ref: &elicitation_id,
-                                },
-                            )
-                            .map_err(|_| "database_write")
-                        });
+                    let pin = self.prepared.grant_pin().ok_or("no_checksum");
+                    let saved = pin.and_then(|pin| {
+                        let conn = grants.db.lock().map_err(|_| "database_lock")?;
+                        door_grants::insert(
+                            &conn,
+                            &NewGrant {
+                                project_root: Path::new(&offer.project_root),
+                                project_id: self.project_id.as_deref(),
+                                worktrees: &worktrees,
+                                found_path: self.prepared.found_path(),
+                                pin: &pin,
+                                card_ref: &elicitation_id,
+                            },
+                        )
+                        .map_err(|_| "database_write")
+                    });
                     // The yes still counts for this start. The next one asks again.
                     if let Err(code) = saved {
                         tracing::warn!(
@@ -510,6 +518,7 @@ impl Execution<'_> {
             received_at,
             report,
         };
+        let program = prepared.program().to_owned();
         match self.registry.start_door_program(
             self.task,
             prepared,
@@ -518,7 +527,7 @@ impl Execution<'_> {
             audit,
         ) {
             Ok(()) => Resolution::HandedOff,
-            Err(_) => resolved(refused(Stop::Protocol)),
+            Err(error) => not_started(&program, &error),
         }
     }
 }

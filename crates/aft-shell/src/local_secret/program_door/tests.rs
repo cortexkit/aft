@@ -202,6 +202,30 @@ fn executable_pin_accepts_identical_content_but_keeps_the_found_name() {
 }
 
 #[test]
+fn only_a_system_program_may_be_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    let sudo = Path::new("/usr/bin/sudo");
+    if sudo.exists() {
+        let pin = ProgramIdentity::inspect(sudo).unwrap();
+        assert!(pin.matches_current());
+        // On macOS only root can read it, so there is no checksum to compare.
+        #[cfg(target_os = "macos")]
+        assert_eq!(pin.sha256, None);
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let own = folder.path().join("vercel");
+    std::fs::write(&own, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o111)).unwrap();
+    assert_eq!(
+        ProgramIdentity::inspect(&own).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
 fn shown_form_keeps_original_arguments_and_refuses_unreadable_bytes() {
     let argument = "one\ntwo\t'\\three";
     let readable = request(argument.into(), "/project".into());

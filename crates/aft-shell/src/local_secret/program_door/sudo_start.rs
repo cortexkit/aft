@@ -46,6 +46,11 @@ impl SudoOptions {
     }
 }
 
+fn not_started(error: std::io::Error) -> Stop {
+    super::decision::log_not_started("sudo", &error);
+    Stop::Protocol
+}
+
 enum Next {
     Local,
     Consent { fingerprint: bool },
@@ -89,7 +94,7 @@ pub(super) async fn adjudicate(
             let executable = trusted_sudo(&target.session_id)
                 .filter(|executable| executable == &target.executable)
                 .ok_or(Stop::Protocol)?;
-            let identity = ProgramIdentity::inspect(&executable).map_err(|_| Stop::Protocol)?;
+            let identity = ProgramIdentity::inspect(&executable).map_err(not_started)?;
             let raw: Vec<_> = request.arguments().map(OsString::from).collect();
             let key = CallKey::checked(
                 request,
@@ -200,7 +205,7 @@ pub(super) async fn adjudicate(
                                 },
                             )
                         })
-                        .map_err(|_| Stop::Protocol)
+                        .map_err(not_started)
                 })();
                 (connection, result)
             })

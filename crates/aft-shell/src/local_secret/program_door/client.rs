@@ -306,7 +306,11 @@ fn follow_replies(stream: &UnixStream, request: &Request) -> Outcome {
 
 fn refuse(request: &Request, reason: Stop) -> i32 {
     match reason {
-        Stop::Protocol => {}
+        // The reason is in AFT's log.
+        Stop::Protocol => notice(&format!(
+            "AFT couldn't start `{}`. It didn't run.",
+            request.program()
+        )),
         Stop::TooLong => notice(&super::too_long_line(request)),
         Stop::Line { line } => notice(&line),
     }

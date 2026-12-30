@@ -43,7 +43,12 @@ impl BgTaskRegistry {
         omitted: &OmittedNames,
         received_at: Instant,
     ) -> io::Result<SavedDoorStart> {
-        let pin = start.grant_pin();
+        let Some(pin) = start.grant_pin() else {
+            return Ok(SavedDoorStart::NotCovered {
+                start: Box::new(start),
+                pin_changed: false,
+            });
+        };
         // Ask before anything runs, while a card is still possible.
         if let Err(coverage) = grants.hold_if_covered(&pin).map(drop) {
             return Ok(SavedDoorStart::NotCovered {

@@ -59,7 +59,7 @@ fn pin(name: &str, path: &Path) -> Pin {
     Pin {
         name: name.into(),
         resolved_path: exe.resolved_path,
-        sha256: exe.sha256,
+        sha256: exe.sha256.unwrap(),
         file: exe.file,
     }
 }
