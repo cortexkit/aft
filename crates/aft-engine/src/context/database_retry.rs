@@ -359,15 +359,10 @@ impl AppContext {
             3 => {
                 let state = self.database_runtime_failure.lock();
                 if let Some((db_version, supported)) = state.newer_schema {
-                    let advice = if self.is_daemon_mode() {
-                        "Update CortexKit: run ck upgrade in a terminal."
-                    } else {
-                        "Update the plugin: run npx @cortexkit/aft@latest doctor --fix in a terminal, then restart the coding app."
-                    };
                     return Some(Response::error_with_data(
                         request_id,
                         "database_unavailable",
-                        format!("A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. {advice}"),
+                        "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Run `ck setup --with aft`.",
                         json!({ "retryable": false, "db_version": db_version, "supported": supported }),
                     ));
                 }

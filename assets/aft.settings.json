@@ -1581,15 +1581,15 @@
             },
             "balanced": {
               "value": "trusted_only",
-              "line": "A project's output filters run after you trust it"
+              "line": "A project's output filters run only if the project is trusted. This version has no command to trust a project yet."
             },
             "careful": {
               "value": "trusted_only",
-              "line": "A project's output filters run after you trust it"
+              "line": "A project's output filters run only if the project is trusted. This version has no command to trust a project yet."
             },
             "locked": {
               "value": "trusted_only",
-              "line": "A project's output filters run after you trust it"
+              "line": "A project's output filters run only if the project is trusted. This version has no command to trust a project yet."
             }
           },
           "x-ck-apply": "live",

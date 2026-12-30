@@ -27,7 +27,7 @@ pub(crate) const SHADOWED_PROJECT_NOTICE_PREFIX: &str = "Project value for";
 
 /// Explain why an untrusted project's environment was not applied.
 pub(crate) const PROJECT_UNTRUSTED_NOTICE: &str =
-    "This project's environment was not applied because the project is not trusted. If those variables are needed, ask the person to review and trust the project.";
+    "This project's environment was not applied because the project is not trusted. This version has no command to trust a project yet.";
 
 /// What the notice says after the shadowed names.
 pub(crate) const SHADOWED_PROJECT_NOTICE_SUFFIX: &str = "ignored: user value wins.";
@@ -217,7 +217,7 @@ mod tests {
             vec![
                 "Applied these environment variables; values are hidden: IBToolNeverDeque (project), TZ (user)."
                     .to_string(),
-                "This project's environment was not applied because the project is not trusted. If those variables are needed, ask the person to review and trust the project."
+                "This project's environment was not applied because the project is not trusted. This version has no command to trust a project yet."
                     .to_string(),
                 "Project value for TZ ignored: user value wins.".to_string(),
                 "The build server did not receive these environment variables: BUILD_ONLY. If needed, ask the person to approve forwarding their own values; project values cannot be forwarded."

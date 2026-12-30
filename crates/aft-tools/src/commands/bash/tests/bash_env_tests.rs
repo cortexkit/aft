@@ -684,7 +684,7 @@ fn an_untrusted_project_gets_no_value_and_the_notice_says_why() {
     assert!(response.success, "{:?}", response.data);
     let text = response.data["_bash_env_keys"]["lines"].to_string();
     assert!(
-        text.contains("This project's environment was not applied because the project is not trusted. If those variables are needed, ask the person to review and trust the project."),
+        text.contains("This project's environment was not applied because the project is not trusted. This version has no command to trust a project yet."),
         "{text}"
     );
     assert!(!text.contains("from-project"), "{text}");

@@ -64,7 +64,7 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
             ],
         ),
         "bash.project_filters" => {
-            let trusted = "A project's output filters run after you trust it";
+            let trusted = "A project's output filters run only if the project is trusted. This version has no command to trust a project yet.";
             (
                 Some(json!(["always", "trusted_only"])),
                 [

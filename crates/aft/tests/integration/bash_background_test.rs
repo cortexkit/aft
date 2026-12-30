@@ -1147,7 +1147,7 @@ fn project_bash_env_applies_only_after_trust_and_is_disclosed_once() {
     );
     let reply = untrusted["output"].as_str().unwrap();
     assert!(
-        reply.contains("This project's environment was not applied because the project is not trusted. If those variables are needed, ask the person to review and trust the project."),
+        reply.contains("This project's environment was not applied because the project is not trusted. This version has no command to trust a project yet."),
         "{reply}"
     );
     assert!(!reply.contains("project-secret-value"), "{reply}");
