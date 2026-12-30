@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "In a session whose folder holds repositories, grep and glob read a named folder outside all of them. Search routing, candidates, scoring, and rendering of aft_search do not change."
+}

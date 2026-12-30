@@ -278,7 +278,10 @@ fn handle_glob_inner(
     let parent_answer = if crate::context::confinement::active()
         || ignored_targets.iter().any(|ignored| *ignored)
         || has_named_ignored_root
-    {
+        || crate::parent_search::outside_every_repository(
+            ctx,
+            search_roots.iter().map(PathBuf::as_path),
+        ) {
         None
     } else {
         crate::parent_search::glob_fan_out(ctx, &search_roots, pattern)

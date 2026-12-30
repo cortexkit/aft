@@ -328,10 +328,15 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let order = GrepScanOrder::Path;
     // A parent folder session answers from its child repositories' indexes.
     // Child indexes intentionally omit ignored targets, just like the local
-    // index. An explicitly named ignored root must use the direct walk instead.
+    // index. An explicitly named ignored root must use the direct walk instead,
+    // and so must a call whose places all lie outside the repositories.
     let parent_answer = if crate::context::confinement::active()
         || scope.roots.iter().any(|root| root.ignored_target)
-    {
+        || missing_roots.is_empty()
+            && crate::parent_search::outside_every_repository(
+                ctx,
+                scope.roots.iter().map(|root| root.search_root.as_path()),
+            ) {
         None
     } else {
         crate::parent_search::grep_fan_out(ctx, &compiled, &scope, &params, &filters, order)
