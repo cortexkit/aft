@@ -271,7 +271,11 @@ impl Session {
         };
         assert_eq!(health["status"], status);
         let detail = health["detail"].as_str().unwrap();
-        assert!(detail.contains(fixture.db.to_str().unwrap()), "{detail}");
+        // The text names the file as people write it: long names, and no
+        // extended-length prefix on Windows.
+        let file = fs::canonicalize(&fixture.db).unwrap();
+        let shown = aft::windows_path::display_path_text(&file);
+        assert!(detail.contains(&format!("database {shown} is")), "{detail}");
     }
 
     async fn works(&mut self, tool: &str, fixture: &Fixture) {
