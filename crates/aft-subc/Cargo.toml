@@ -8,7 +8,6 @@ repository = "https://github.com/cortexkit/aft"
 rust-version.workspace = true
 exclude = ["tests/", "examples/", "src/**/*_tests.rs", "src/**/tests.rs", "src/**/tests/"]
 autotests = false
-build = "src/subc/tool_definitions/build.rs"
 
 [lib]
 name = "aft_subc"
@@ -101,11 +100,6 @@ subc-os = { version = "=0.1.103", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 vt100 = "0.16"
 vte = "0.15"
-
-[build-dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-jsonschema = { version = "0.33", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

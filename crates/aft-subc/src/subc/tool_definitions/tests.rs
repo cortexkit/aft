@@ -4,7 +4,10 @@ use super::*;
 
 #[test]
 fn every_tool_definition_composes_and_validates() {
-    let paths = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tool_definitions"))
+    // Read the path at run time: a compiled-in one names whichever checkout built
+    // the test.
+    let root = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    let paths = std::fs::read_dir(std::path::Path::new(&root).join("src/tool_definitions"))
         .unwrap()
         .map(|file| file.unwrap().path());
     let found: BTreeSet<_> = paths

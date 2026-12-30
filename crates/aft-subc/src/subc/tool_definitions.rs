@@ -21,7 +21,7 @@ static DEFINITIONS: LazyLock<BTreeMap<&str, Variants<Entry>>> = LazyLock::new(||
     sources::SOURCES
         .iter()
         .filter_map(|&(name, source)| {
-            // The build script validates these exact inputs, including every
+            // The unit tests validate these exact inputs, including every
             // overlay combination. Do not panic while starting the daemon.
             match Definition::load(source) {
                 Ok(variants) => Some((

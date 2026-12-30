@@ -18,7 +18,7 @@ fn substitute(value: &mut Value, from: &str, to: &str) {
 }
 
 fn fixtures(app: &str) -> Vec<Value> {
-    let vectors = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let vectors = crate::test_helpers::cargo_manifest_dir()
         .join("../../test-vectors/aft-personal-permissions-v1")
         .join(app);
     let mut cases = std::fs::read_dir(vectors)
@@ -175,7 +175,7 @@ fn replay(app: &'static str, test_name: &'static str) {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
             let _fakes = install_fakes(&root1);
-            let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/scratch");
+            let scratch = crate::test_helpers::cargo_manifest_dir().join("../../target/scratch");
             std::fs::create_dir_all(&scratch).unwrap();
             // Temporary paths have no undo snapshots. Put the replay projects
             // under the workspace so history uses the normal persistence path.
