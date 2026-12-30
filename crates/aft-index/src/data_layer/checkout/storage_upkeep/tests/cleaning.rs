@@ -441,11 +441,12 @@ fn cleaning_takes_fewer_segments_when_the_replacement_gets_too_large() {
         let fixture = Fixture::new();
         let root = &fixture.roots[0];
         for n in 0..120 {
-            write(root, &format!("bulk/{n}.txt"), &distinct_text(1_000 + n));
+            let code = format!("pub fn bulk_{n}() -> u32 {{ {n} }}\n");
+            write(root, &format!("bulk/bulk_{n}.rs"), &code);
         }
         fixture.store.bind(root).build().unwrap();
         for n in 1..120 {
-            std::fs::remove_file(root.join(format!("bulk/{n}.txt"))).unwrap();
+            std::fs::remove_file(root.join(format!("bulk/bulk_{n}.rs"))).unwrap();
         }
         fixture.store.bind(root).build().unwrap();
         fixture
