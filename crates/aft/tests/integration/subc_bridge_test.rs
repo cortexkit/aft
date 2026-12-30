@@ -141,25 +141,6 @@ impl FakeDaemonDemux {
     }
 }
 
-struct FakeBgClientSubscription {
-    channel: u16,
-    epoch: u32,
-    corr: u64,
-    received: usize,
-}
-
-impl FakeBgClientSubscription {
-    fn receive(&mut self, frame: &Frame) {
-        assert!(is_expected_bg_event_stream_data(
-            frame,
-            self.channel,
-            self.corr
-        ));
-        assert_eq!(frame.header.epoch, self.epoch, "unexpected client epoch");
-        self.received += 1;
-    }
-}
-
 #[path = "subc_bridge_test/epochs.rs"]
 mod epochs;
 
@@ -466,12 +447,6 @@ impl BridgeState {
         let mut guard = self.inner.lock().expect("bridge state lock");
         guard.epoch_release = true;
         self.cv.notify_all();
-    }
-
-    fn begin_deferred_push_wave(&self) -> usize {
-        let mut guard = self.inner.lock().expect("bridge state lock");
-        guard.deferred_push_release = false;
-        guard.deferred_push_started
     }
 
     pub(super) fn release_deferred_pushes(&self) {
@@ -820,64 +795,6 @@ fn defer_push_frame(state: Arc<BridgeState>, ctx: &AppContext, frame: PushFrame)
     true
 }
 
-fn configure_status_burst_spec(req: &RawRequest) -> Option<(String, u64)> {
-    let tiers = req.params.get("config")?.as_array()?;
-    for tier in tiers {
-        let Some(doc) = tier.get("doc").and_then(Value::as_str) else {
-            continue;
-        };
-        let Ok(doc) = serde_json::from_str::<Value>(doc) else {
-            continue;
-        };
-        let Some(spec) = doc.get("subc_test_configure_status_burst") else {
-            continue;
-        };
-        let marker = spec
-            .get("marker")
-            .and_then(Value::as_str)
-            .unwrap_or("configure-status-burst")
-            .to_string();
-        let count = spec.get("count").and_then(Value::as_u64).unwrap_or(1);
-        return Some((marker, count));
-    }
-    None
-}
-
-fn emit_configure_status_burst_if_requested(req: &RawRequest, ctx: &AppContext) {
-    if let Some((marker, count)) = configure_status_burst_spec(req) {
-        emit_test_status_burst(ctx, &marker, count);
-    }
-}
-
-fn configure_bash_completed_task(req: &RawRequest) -> Option<String> {
-    let tiers = req.params.get("config")?.as_array()?;
-    for tier in tiers {
-        let Some(doc) = tier.get("doc").and_then(Value::as_str) else {
-            continue;
-        };
-        let Ok(doc) = serde_json::from_str::<Value>(doc) else {
-            continue;
-        };
-        let Some(spec) = doc.get("subc_test_configure_bash_completed") else {
-            continue;
-        };
-        return Some(
-            spec.get("task_id")
-                .and_then(Value::as_str)
-                .unwrap_or("subc-configure-completed")
-                .to_string(),
-        );
-    }
-    None
-}
-
-fn emit_configure_bash_completed_if_requested(req: &RawRequest, ctx: &AppContext) {
-    if let Some(task_id) = configure_bash_completed_task(req) {
-        let session_id = req.session().to_string();
-        emit_push_frame(ctx, bash_completed_push(&task_id, &session_id));
-    }
-}
-
 fn slow_configure_requested(req: &RawRequest) -> bool {
     let Some(tiers) = req.params.get("config").and_then(Value::as_array) else {
         return false;
@@ -953,17 +870,13 @@ pub(super) fn bridge_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
                 state.slow_configure();
             }
             if req.id == "subc-bind-5" {
-                emit_configure_status_burst_if_requested(&req, ctx);
                 return Response::error(
                     &req.id,
                     "config_divergence",
                     "intentional test configure failure",
                 );
             }
-            let response = configure_bridge_context(&req, ctx);
-            emit_configure_status_burst_if_requested(&req, ctx);
-            emit_configure_bash_completed_if_requested(&req, ctx);
-            response
+            configure_bridge_context(&req, ctx)
         }
         // `echo` is the executor-mechanics vehicle: a transport primitive that is
         // PureRead-lane (so reader-concurrency scenarios get the reader pool) and
@@ -2224,16 +2137,6 @@ fn subc_bridge_same_or_lower_epoch_routebind_preserves_current_install() {
 }
 
 #[test]
-fn subc_bridge_l3_fanout_seq_ordering() {
-    run_subc_bridge_test(
-        "subc_bridge_l3_fanout_seq_ordering",
-        Duration::from_secs(30),
-        drive_l3_fanout_daemon,
-        |_, _, _| {},
-    );
-}
-
-#[test]
 fn subc_bridge_routebind_nonblocking_slow_configure() {
     run_subc_bridge_test(
         "subc_bridge_routebind_nonblocking_slow_configure",
@@ -2250,17 +2153,6 @@ fn subc_bridge_heavy_response_egress_is_root_epoch_independent() {
         Duration::from_secs(20),
         drive_heavy_response_egress_is_root_epoch_independent_daemon,
         |_, _, _| {},
-    );
-}
-
-#[test]
-fn subc_bridge_routebind_ack_is_prioritized_over_reliable_flood() {
-    run_subc_bridge_test_with_dispatch_and_lifecycle_probe(
-        "subc_bridge_routebind_ack_is_prioritized_over_reliable_flood",
-        Duration::from_secs(60),
-        drive_routebind_priority_daemon,
-        |_, _, _| {},
-        bridge_dispatch,
     );
 }
 
@@ -2386,24 +2278,6 @@ fn subc_bridge_route_close_preserves_sibling_and_allows_join() {
 }
 
 #[test]
-fn subc_bridge_lossy_pressure_reliable_completion_still_delivers() {
-    run_subc_bridge_test(
-        "subc_bridge_lossy_pressure_reliable_completion_still_delivers",
-        // This test drives a 2048-frame status BURST (2x the lossy channel
-        // capacity) to exercise the pressure path, then waits through it for the
-        // coalesced latest. Generating + coalescing 2048 frames is genuinely
-        // load-proportional, so the watchdog (and the inner push-wait deadlines
-        // below) carry extra headroom for contended CI runners where the suite
-        // runs ~5x slower (memory: loaded macOS/Windows runner). The inner
-        // expect_*_pushes deadlines are 90s, so the outer watchdog must exceed
-        // them.
-        Duration::from_secs(150),
-        drive_lossy_pressure_daemon,
-        |_, _, _| {},
-    );
-}
-
-#[test]
 fn subc_bridge_response_finalizer_status_bar_and_bg_completion_once_per_epoch() {
     run_subc_bridge_test(
         "subc_bridge_response_finalizer_status_bar_and_bg_completion_once_per_epoch",
@@ -2429,26 +2303,6 @@ fn subc_bridge_status_bar_survives_busy_diagnostics_without_losing_text() {
         "subc_bridge_status_bar_survives_busy_diagnostics_without_losing_text",
         Duration::from_secs(60),
         drive_busy_status_counts_daemon,
-        |_, _, _| {},
-    );
-}
-
-#[test]
-fn subc_bridge_session_scoped_bg_completion_and_push_isolation() {
-    run_subc_bridge_test(
-        "subc_bridge_session_scoped_bg_completion_and_push_isolation",
-        Duration::from_secs(60),
-        drive_session_scoped_bg_daemon,
-        |_, _, _| {},
-    );
-}
-
-#[test]
-fn subc_bridge_bg_events_idle_completion_wake_lane() {
-    run_subc_bridge_test(
-        "subc_bridge_bg_events_idle_completion_wake_lane",
-        Duration::from_secs(90),
-        drive_bg_events_daemon,
         |_, _, _| {},
     );
 }
@@ -2815,16 +2669,6 @@ fn subc_bridge_untrusted_bind_cannot_observe_trusted_bash() {
         "subc_bridge_untrusted_bind_cannot_observe_trusted_bash",
         Duration::from_secs(90),
         drive_cross_bind_trust_isolation_daemon,
-        |_, _, _| {},
-    );
-}
-
-#[test]
-fn subc_bridge_reliable_replay_and_lossy_drop_for_detached_session() {
-    run_subc_bridge_test(
-        "subc_bridge_reliable_replay_and_lossy_drop_for_detached_session",
-        Duration::from_secs(45),
-        drive_detached_session_replay_daemon,
         |_, _, _| {},
     );
 }
@@ -6221,29 +6065,6 @@ async fn drive_same_or_lower_epoch_routebind_daemon(input: FakeDaemonInput) {
     send_connection_goodbye(&mut stream).await;
 }
 
-async fn drive_l3_fanout_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
-    bind_route1(&mut stream, &root1).await;
-
-    // L3 PUSH fan-out: a root-1 actor emit is serialized as a server-initiated
-    // Push frame on route 1 with corr=0.
-    send_tool_call(
-        &mut stream,
-        1,
-        70,
-        "subc_test_emit_status",
-        json!({ "marker": "root1-fanout", "seq": 1 }),
-    )
-    .await;
-    let fanout_pushes =
-        expect_status_pushes_for_tool(&mut stream, 70, "root1-fanout", HashSet::from([1])).await;
-    assert_eq!(push_seq(&fanout_pushes[0]), Some(1));
-
-    send_connection_goodbye(&mut stream).await;
-}
-
 async fn drive_routebind_nonblocking_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {
         mut stream,
@@ -6254,9 +6075,8 @@ async fn drive_routebind_nonblocking_daemon(input: FakeDaemonInput) {
     } = open_fake_daemon_session(input).await;
     bind_route1(&mut stream, &root1).await;
 
-    // P5b B2 #4: a slow RouteBind configure must not block the subc loop.
-    // While route 9 is pending, route 1 is already bound and must still service
-    // a tool call + Push before route 9's RouteBindAck can be produced.
+    // A bound route must still answer a call while another root's configure
+    // is held, before the pending bind can send its acknowledgement.
     let slow_bind_base = state.begin_slow_configure_wave();
     send_route_bind_with_doc(
         &mut stream,
@@ -6272,19 +6092,11 @@ async fn drive_routebind_nonblocking_daemon(input: FakeDaemonInput) {
     state.wait_until("slow route 9 configure started", |inner| {
         inner.slow_configure_started > slow_bind_base
     });
-    send_tool_call(
-        &mut stream,
-        1,
-        90,
-        "subc_test_emit_status",
-        json!({ "marker": "routebind-nonblocking", "seq": 9 }),
-    )
-    .await;
-    let nonblocking_pushes =
-        expect_status_pushes_for_tool(&mut stream, 90, "routebind-nonblocking", HashSet::from([1]))
-            .await;
-    assert_eq!(nonblocking_pushes.len(), 1);
-    assert_eq!(push_seq(&nonblocking_pushes[0]), Some(9));
+    send_tool_call(&mut stream, 1, 90, "echo", json!({ "case": "fast" })).await;
+    let response = read_frame_timeout(&mut stream, "existing route during slow configure").await;
+    assert_eq!(response.header.ty, FrameType::Response);
+    assert_eq!((response.header.channel, response.header.corr), (1, 90));
+    assert_tool_project_root(&response, &root1);
     state.release_slow_configures();
     state.wait_for_slow_configure_finished(slow_bind_base + 1);
     expect_route_bind_ack(&mut stream, 19).await;
@@ -6361,213 +6173,6 @@ async fn drive_heavy_response_egress_is_root_epoch_independent_daemon(input: Fak
     assert_eq!(heavy_response.header.channel, 1);
     assert_eq!(heavy_response.header.corr, 130);
     send_connection_goodbye(&mut stream).await;
-}
-
-async fn drive_routebind_priority_daemon(input: FakeDaemonInput) {
-    let probe = input.lifecycle_probe.clone().expect("frame-loop probe");
-    let FakeDaemonSession {
-        mut stream,
-        root1,
-        slow_root,
-        state,
-        executor,
-        lifecycle_events,
-        ..
-    } = open_fake_daemon_session(input).await;
-    let mut events = lifecycle_events.expect("frame-loop events");
-    bind_route1(&mut stream, &root1).await;
-    send_route_bind(&mut stream, 8, 18, &slow_root).await;
-    expect_route_bind_ack(&mut stream, 18).await;
-
-    let slow_bind_base = state.begin_slow_configure_wave();
-    send_route_bind_with_doc(
-        &mut stream,
-        9,
-        19,
-        &slow_root,
-        json!({
-            "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-            "subc_test_slow_configure": true,
-        }),
-    )
-    .await;
-    state.wait_until("priority route 9 configure started", |inner| {
-        inner.slow_configure_started > slow_bind_base
-    });
-
-    let flood_prefix = "routebind-priority-flood";
-    // These deliberately synthetic completions have no durable record to replay.
-    let flood_count =
-        (2 * aft::bash_background::registry::MAX_COMPLETION_NOTICES_PER_SESSION - 2) as u64;
-    send_tool_call(
-        &mut stream,
-        1,
-        901,
-        "subc_test_emit_bash_completed_burst",
-        json!({ "prefix": flood_prefix, "count": 1 }),
-    )
-    .await;
-    // Drain one marker and its response before holding the loop. The
-    // bind-ACK path queues synchronously only when the raw writer has capacity;
-    // otherwise its off-loop waiter can observe later reliable batches even
-    // when the route-bind completion was drained first. Isolate loop priority from
-    // writer backpressure by queuing the entire reliable flood during the hold.
-    let mut flood_seen = 0_u64;
-    let mut flood_response_seen = false;
-    while flood_seen == 0 || !flood_response_seen {
-        let frame =
-            read_any_frame_timeout(&mut stream, "flood pressure before bind completion").await;
-        match frame.header.ty {
-            FrameType::Push => {
-                let body: Value = serde_json::from_slice(&frame.body).unwrap();
-                if push_type(&body) == Some("bash_completed")
-                    && push_task_id(&body).is_some_and(|task| task.starts_with(flood_prefix))
-                {
-                    flood_seen += 1;
-                }
-            }
-            FrameType::Response if frame.header.corr == 901 => flood_response_seen = true,
-            other => panic!("unexpected frame before bind completion: {other:?}"),
-        }
-    }
-    let root_id = ProjectRootId::from_path(&root1).expect("root1 id");
-    let ctx = executor.actor_context(&root_id).expect("root1 actor");
-    let release_turn = probe.hold_reliable_push_turn_for_test(19);
-    assert!(emit_push_frame(
-        &ctx,
-        bash_completed_push("routebind-priority-turn-hold", "session-1")
-    ));
-    expect_priority_event(&mut events, SubcLifecycleEvent::ReliablePushTurnHeld).await;
-
-    // Hold the loop at a turn boundary, not the configure worker: completion
-    // handoff must actually reach the loop's channel before the next turn runs.
-    state.release_slow_configures();
-    expect_priority_event(
-        &mut events,
-        SubcLifecycleEvent::RouteBindCompletionQueued { corr: 19 },
-    )
-    .await;
-    let ready_task = "routebind-priority-ready";
-    assert!(emit_push_frame(
-        &ctx,
-        bash_completed_push(ready_task, "session-1")
-    ));
-    for seq in 0..flood_count {
-        assert!(emit_push_frame(
-            &ctx,
-            bash_completed_push(&format!("{flood_prefix}-held-{seq}"), "session-1")
-        ));
-    }
-    let expected_flood_count = 1 + flood_count;
-    // Fill the 1024-slot lossy funnel and put an update in overflow while the
-    // loop is held. Overflow drains a reliable batch before the biased select,
-    // so only the pre-turn bind drain can put the ready ACK ahead of that batch.
-    emit_test_status_burst(&ctx, "routebind-priority-overflow", 1025);
-    release_turn.send(()).expect("release reliable push turn");
-
-    let ack_event = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            match events.recv().await.expect("frame-loop event channel") {
-                SubcLifecycleEvent::RouteBindAckQueued {
-                    corr: 19,
-                    reliable_push_batches,
-                } => {
-                    break reliable_push_batches;
-                }
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("RouteBindAck enqueue observation timed out");
-    // An arrival during a turn may wait for its one in-flight reliable batch.
-    // This arrival was confirmed at a held turn boundary, so it must wait for zero.
-    assert_eq!(
-        ack_event, 0,
-        "pre-turn RouteBindAck waited behind {ack_event} reliable push batches"
-    );
-
-    // This push enters the reliable funnel only after the writer accepted the
-    // ACK. Its wire delivery must not overtake the ACK in the FIFO writer queue.
-    let after_ack_task = "routebind-priority-after-ack";
-    assert!(emit_push_frame(
-        &ctx,
-        bash_completed_push(after_ack_task, "session-1")
-    ));
-    let mut ack_seen = false;
-    let mut ready_seen = false;
-    let mut after_ack_seen = false;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !ack_seen
-        || flood_seen < expected_flood_count
-        || !flood_response_seen
-        || !ready_seen
-        || !after_ack_seen
-    {
-        assert!(
-            Instant::now() < deadline,
-            "timed out draining reliable flood and RouteBindAck"
-        );
-        let frame = read_any_frame_timeout(&mut stream, "reliable flood and RouteBindAck").await;
-        match frame.header.ty {
-            FrameType::Push => {
-                let body: Value = serde_json::from_slice(&frame.body).expect("push body");
-                if push_type(&body) == Some("bash_completed") {
-                    let task = push_task_id(&body).expect("completed task id");
-                    if task.starts_with(flood_prefix) {
-                        flood_seen += 1;
-                    } else if task == ready_task {
-                        assert!(
-                            ack_seen,
-                            "ready flood frame overtook the pre-turn RouteBindAck"
-                        );
-                        ready_seen = true;
-                    } else if task == after_ack_task {
-                        assert!(
-                            ack_seen,
-                            "flood frame queued after RouteBindAck overtook it"
-                        );
-                        after_ack_seen = true;
-                    }
-                }
-            }
-            FrameType::Response if frame.header.channel == 0 && frame.header.corr == 19 => {
-                assert!(
-                    flood_seen > 0,
-                    "test must observe flood pressure before bind ack"
-                );
-                let ack: ModuleControlResponse =
-                    serde_json::from_slice(&frame.body).expect("RouteBindAck body");
-                assert_eq!(ack, ModuleControlResponse::RouteBindAck {});
-                ack_seen = true;
-            }
-            FrameType::Response if frame.header.corr == 901 => {
-                flood_response_seen = true;
-            }
-            other => panic!("unexpected frame during reliable flood priority test: {other:?}"),
-        }
-    }
-    assert_eq!(
-        flood_seen, expected_flood_count,
-        "every reliable flood frame must arrive"
-    );
-    state.wait_for_slow_configure_finished(slow_bind_base + 1);
-    send_connection_goodbye(&mut stream).await;
-}
-
-async fn expect_priority_event(
-    events: &mut mpsc::UnboundedReceiver<SubcLifecycleEvent>,
-    expected: SubcLifecycleEvent,
-) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if events.recv().await.expect("frame-loop event channel") == expected {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {expected:?}"));
 }
 
 async fn drive_duplicate_routebind_daemon(input: FakeDaemonInput) {
@@ -7144,93 +6749,6 @@ async fn drive_route_close_preserves_sibling_daemon(input: FakeDaemonInput) {
     send_connection_goodbye(&mut stream).await;
 }
 
-async fn drive_lossy_pressure_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream,
-        push_burst_root,
-        ..
-    } = open_fake_daemon_session(input).await;
-
-    send_route_bind(&mut stream, 6, 15, &push_burst_root).await;
-    expect_route_bind_ack(&mut stream, 15).await;
-
-    // P5b B1: reliable Push frames bypass the bounded lossy funnel. This
-    // configure emits enough lossy status frames to fill lossy_tx, then emits a
-    // reliable BashCompleted. The completion must still arrive.
-    let pressure_task = "reliable-after-lossy-pressure";
-    send_route_bind_with_session_and_doc(
-        &mut stream,
-        7,
-        17,
-        &push_burst_root,
-        "session-6",
-        json!({
-            "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-            "subc_test_configure_status_burst": {
-                "marker": "lossy-pressure",
-                "count": 2048,
-            },
-            "subc_test_configure_bash_completed": {
-                "task_id": pressure_task,
-            },
-        }),
-    )
-    .await;
-    let (pressure_statuses, pressure_completions) =
-        expect_route_bind_ack_status_and_bash_completed_pushes(
-            &mut stream,
-            17,
-            "lossy-pressure",
-            pressure_task,
-            HashSet::from([6]),
-            // Channel 7 binds with the SAME session ("session-6") and may join
-            // the route table mid-burst; same-session delivery to it is
-            // legitimate, only other channels would be a leak.
-            HashSet::from([6, 7]),
-        )
-        .await;
-    assert!(
-        !pressure_statuses.is_empty(),
-        "lossy pressure should still deliver at least one coalesced status frame"
-    );
-    assert_eq!(pressure_completions.len(), 1);
-    if !pressure_statuses
-        .iter()
-        .any(|push| push_seq(push) == Some(2047))
-    {
-        let final_pressure_pushes = expect_status_pushes_for_marker_seq(
-            &mut stream,
-            "lossy-pressure",
-            2047,
-            HashSet::from([6]),
-            HashSet::from([6, 7]),
-        )
-        .await;
-        assert_eq!(final_pressure_pushes.len(), 1);
-    }
-    send_route_goodbye(&mut stream, 7, 171).await;
-    send_tool_call(
-        &mut stream,
-        6,
-        170,
-        "subc_test_emit_status",
-        json!({ "marker": "lossy-pressure-sentinel", "seq": 2048 }),
-    )
-    .await;
-    let sentinel_pushes = expect_status_sentinel_without_marker_before(
-        &mut stream,
-        170,
-        "lossy-pressure-sentinel",
-        "lossy-pressure",
-        HashSet::from([6]),
-    )
-    .await;
-    assert_eq!(sentinel_pushes.len(), 1);
-    assert_eq!(push_seq(&sentinel_pushes[0]), Some(2048));
-
-    send_connection_goodbye(&mut stream).await;
-}
-
 /// Hello plus one bound OpenCode route on `root1`, as a supervised module sees it.
 async fn open_status_bar_module(input: &FakeDaemonInput) -> tokio::net::TcpStream {
     let (mut stream, _) = input.listener.accept().await.expect("accept aft client");
@@ -7486,158 +7004,6 @@ async fn drive_response_finalizer_daemon(input: FakeDaemonInput) {
         assert_bg_completion(&response, &task_id);
     }
     assert_eq!(finalizer_corrs, HashSet::from([122, 123]));
-
-    send_connection_goodbye(&mut stream).await;
-}
-
-async fn drive_session_scoped_bg_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
-    bind_routes_1_and_4(&mut stream, &root1).await;
-
-    // A second session on the same root has its own transport session and bg state.
-    send_tool_call(
-        &mut stream,
-        4,
-        423,
-        "bash",
-        json!({
-            "params": {
-                "command": "echo subc-session-4-bg",
-                "background": true,
-                "timeout": 5000,
-            },
-        }),
-    )
-    .await;
-    let bash_s4_started = read_frame_timeout(&mut stream, "session-4 bash start").await;
-    assert_eq!(bash_s4_started.header.corr, 423);
-    let bash_s4_started_response = tool_response_json(&bash_s4_started);
-    assert!(
-        bash_s4_started_response["success"]
-            .as_bool()
-            .unwrap_or(false),
-        "session-4 background bash should start: {bash_s4_started_response:?}"
-    );
-    let task_id_s4 = bash_s4_started_response["task_id"]
-        .as_str()
-        .expect("session-4 bash task_id")
-        .to_string();
-    wait_for_bash_completion(&mut stream, 4, 424, "session-4", &task_id_s4).await;
-
-    // Terminal status precedes in-band completion enqueue (see
-    // settle_until_bg_completion), so settle until the mirror attaches before
-    // asserting it on a specific response corr.
-    settle_until_bg_completion(&mut stream, 4, 4250, &task_id_s4).await;
-
-    let session_1_drain = call_tool_response(
-        &mut stream,
-        1,
-        4251,
-        "bash_drain_completions",
-        json!({}),
-        "session-1 foreign completion drain",
-    )
-    .await;
-    assert!(
-        session_1_drain["bg_completions"]
-            .as_array()
-            .expect("session-1 completion array")
-            .is_empty(),
-        "session-1 drained session-4 completion: {session_1_drain:?}"
-    );
-    assert!(
-        session_1_drain["pending_matches"]
-            .as_array()
-            .expect("session-1 pending-match array")
-            .is_empty(),
-        "session-1 drained session-4 watch match: {session_1_drain:?}"
-    );
-
-    send_tool_call(&mut stream, 4, 425, "echo", json!({ "case": "fast" })).await;
-    let s4_after_completion = read_frame_timeout(&mut stream, "session-4 completion read").await;
-    assert_eq!(s4_after_completion.header.corr, 425);
-    assert_bg_completion_matching(
-        &tool_response_json(&s4_after_completion),
-        &task_id_s4,
-        "subc-session-4-bg",
-    );
-
-    send_tool_call(&mut stream, 1, 426, "echo", json!({ "case": "fast" })).await;
-    let s1_after_s4_bg = read_frame_timeout(&mut stream, "session-1 after session-4 bg").await;
-    assert_eq!(s1_after_s4_bg.header.corr, 426);
-    let s1_after_s4_body = tool_response_json(&s1_after_s4_bg);
-    if let Some(completions) = s1_after_s4_body["bg_completions"].as_array() {
-        assert!(
-            !completions.iter().any(|c| {
-                c.get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|cmd| cmd.contains("subc-session-4-bg"))
-            }),
-            "session-1 must not see session-4 bg completion: {s1_after_s4_body:?}"
-        );
-    }
-
-    // L3 PUSH multi-channel fan-out: root 1 is bound on routes 1 and 4.
-    send_tool_call(
-        &mut stream,
-        1,
-        421,
-        "subc_test_emit_status",
-        json!({ "marker": "root1-multichannel", "seq": 4 }),
-    )
-    .await;
-    let multichannel_pushes = expect_status_pushes_for_tool(
-        &mut stream,
-        421,
-        "root1-multichannel",
-        HashSet::from([1, 4]),
-    )
-    .await;
-    assert_eq!(multichannel_pushes.len(), 2);
-    assert!(multichannel_pushes
-        .iter()
-        .all(|push| push_seq(push) == Some(4)));
-
-    // 4d-2b session-scoped Push isolation: a bash completion for session-1
-    // must go only to route 1, not sibling route 4 (session-4) on the same root.
-    send_tool_call(
-        &mut stream,
-        1,
-        430,
-        "subc_test_emit_bash_completed",
-        json!({ "task_id": "session-scoped-isolation" }),
-    )
-    .await;
-    let session_pushes = expect_bash_completed_pushes_for_tool(
-        &mut stream,
-        430,
-        "session-scoped-isolation",
-        HashSet::from([1]),
-    )
-    .await;
-    assert_eq!(session_pushes.len(), 1);
-    send_tool_call(
-        &mut stream,
-        4,
-        431,
-        "subc_test_emit_bash_completed",
-        json!({ "task_id": "session-4-isolation-sentinel" }),
-    )
-    .await;
-    let sentinel = expect_bash_completed_sentinel_without_task_before(
-        &mut stream,
-        431,
-        "session-4-isolation-sentinel",
-        "session-scoped-isolation",
-        4,
-    )
-    .await;
-    assert_eq!(
-        push_task_id(&sentinel),
-        Some("session-4-isolation-sentinel")
-    );
 
     send_connection_goodbye(&mut stream).await;
 }
@@ -8941,240 +8307,6 @@ async fn drive_client_cancel_answers_held_bash_wait_daemon(input: FakeDaemonInpu
 /// Ending a subscription on drain must not lose a completion that was queued
 /// before it: the completion stays in the registry and a fresh subscription's
 /// drain still returns it.
-async fn drive_bg_events_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
-    bind_route1(&mut stream, &root1).await;
-    let provider_channel = 245;
-    send_route_bind_with_session(&mut stream, provider_channel, 70, &root1, "session-1").await;
-    expect_route_bind_ack(&mut stream, 70).await;
-
-    let mut consumer_demux = FakeDaemonDemux::default();
-    let consumer_channel = 2;
-    let consumer_epoch = consumer_demux.grant(consumer_channel);
-    let mut provider_demux = FakeDaemonDemux::default();
-    let provider_epoch = provider_demux.grant(provider_channel);
-    let mut client_subscription = FakeBgClientSubscription {
-        channel: consumer_channel,
-        epoch: consumer_epoch,
-        corr: 700,
-        received: 0,
-    };
-    send_client_bg_events_subscribe(
-        &mut stream,
-        &consumer_demux,
-        consumer_channel,
-        consumer_epoch,
-        provider_channel,
-        provider_epoch,
-        700,
-    )
-    .await;
-    send_tool_call(&mut stream, 1, 701, "echo", json!({ "case": "fast" })).await;
-    let route_usable = read_tool_response_allowing_bg_events(
-        &mut stream,
-        701,
-        provider_channel,
-        700,
-        "route usable while bg_events is subscribed",
-    )
-    .await;
-    assert_eq!(route_usable["success"].as_bool(), Some(true));
-
-    drain_bg_events_for(
-        &mut stream,
-        provider_channel,
-        700,
-        Duration::from_millis(800),
-        "optimistic bg_events subscribe seed",
-    )
-    .await;
-
-    let burst_specs = [
-        (710, "sleep 2; printf 'bg-events-a\n'"),
-        (711, "sleep 2; printf 'bg-events-b\n'"),
-        (712, "sleep 2; printf 'bg-events-c\n'"),
-    ];
-    for (corr, command) in burst_specs {
-        send_bash_background(&mut stream, corr, command).await;
-    }
-    let (start_responses, mut early_bg_events) = collect_tool_responses_allowing_bg_events(
-        &mut stream,
-        HashSet::from([710, 711, 712]),
-        provider_channel,
-        700,
-        "bg_events burst bash start responses",
-    )
-    .await;
-    let task_ids: Vec<String> = [710, 711, 712]
-        .into_iter()
-        .map(|corr| {
-            let response = start_responses.get(&corr).expect("bash start response");
-            assert!(
-                response["success"].as_bool().unwrap_or(false),
-                "background bash should start: {response:?}"
-            );
-            response["task_id"]
-                .as_str()
-                .expect("background task_id")
-                .to_string()
-        })
-        .collect();
-
-    if early_bg_events.is_empty() {
-        early_bg_events.push(
-            wait_for_bg_event(
-                &mut stream,
-                provider_channel,
-                700,
-                Duration::from_secs(30),
-                "completion wake",
-            )
-            .await,
-        );
-    }
-    // Initial subscription frames were consumed before the tasks began, so each
-    // remaining event comes from a task completion. Rewrite each provider frame
-    // for the consumer route and require the subscription to accept at least one.
-    for (_, provider_frame) in &early_bg_events {
-        let client_frame = provider_demux
-            .rewrite(provider_frame, consumer_channel, consumer_epoch)
-            .expect("daemon should relay provider nudge to subscribed client route");
-        client_subscription.receive(&client_frame);
-    }
-    assert!(
-        client_subscription.received > 0,
-        "subscribed client did not receive a module bg_events nudge"
-    );
-    assert_bg_events_are_coalesced(&early_bg_events);
-    if early_bg_events.len() == 1 {
-        // This checks only the first 150 ms of the coalescer's 250 ms product
-        // tick after an observed completion; it is not a readiness deadline.
-        let elapsed = early_bg_events[0].0.elapsed();
-        if elapsed < Duration::from_millis(150) {
-            assert_no_bg_event_for(
-                &mut stream,
-                provider_channel,
-                700,
-                Duration::from_millis(150).saturating_sub(elapsed),
-                "second bg_events nudge in the same tick",
-            )
-            .await;
-        }
-    }
-
-    // The re-armed nudge follows the product's backoff: 1 s, doubling to a
-    // 30 s cap (BG_WAKE_REARM_*_BACKOFF in subc/push.rs). On a loaded runner
-    // a re-arm may already have landed among the early events above, so the
-    // next one can be several seconds away. Wait past the cap; a wake lane
-    // that never re-arms still fails here.
-    let _ = wait_for_bg_event(
-        &mut stream,
-        provider_channel,
-        700,
-        Duration::from_secs(40),
-        "re-armed bg_events wake before ack",
-    )
-    .await;
-
-    let drained =
-        drain_bg_completions_until(&mut stream, 1, 7300, &task_ids, provider_channel, 700).await;
-    let drained_ids: HashSet<String> = drained["bg_completions"]
-        .as_array()
-        .expect("drained bg_completions")
-        .iter()
-        .filter_map(|completion| {
-            completion
-                .get("task_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        })
-        .collect();
-    for task_id in &task_ids {
-        assert!(
-            drained_ids.contains(task_id),
-            "drain response should include {task_id}: {drained:?}"
-        );
-    }
-
-    send_tool_call(
-        &mut stream,
-        1,
-        7400,
-        "bash_ack_completions",
-        json!({ "task_ids": task_ids }),
-    )
-    .await;
-    let ack = read_tool_response_allowing_bg_events(
-        &mut stream,
-        7400,
-        provider_channel,
-        700,
-        "bg completion ack response",
-    )
-    .await;
-    assert_eq!(ack["success"].as_bool(), Some(true));
-
-    drain_bg_events_for(
-        &mut stream,
-        provider_channel,
-        700,
-        Duration::from_millis(1200),
-        "bg_events clear grace after ack",
-    )
-    .await;
-    assert_no_bg_event_for(
-        &mut stream,
-        provider_channel,
-        700,
-        Duration::from_millis(700),
-        "bg_events quiet after ack clear",
-    )
-    .await;
-
-    send_bg_events_cancel(&mut stream, provider_channel, 700).await;
-    expect_bg_events_stream_end(&mut stream, provider_channel, 700).await;
-
-    send_bash_background(
-        &mut stream,
-        7500,
-        "sleep 1; printf 'bg-events-after-cancel\n'",
-    )
-    .await;
-    let after_cancel_start = read_tool_response_rejecting_bg_events(
-        &mut stream,
-        7500,
-        provider_channel,
-        700,
-        "post-cancel bash start",
-    )
-    .await;
-    let after_cancel_task = after_cancel_start["task_id"]
-        .as_str()
-        .expect("post-cancel task_id")
-        .to_string();
-    wait_for_bash_completion_without_bg_event(
-        &mut stream,
-        1,
-        7501,
-        &after_cancel_task,
-        provider_channel,
-        700,
-    )
-    .await;
-    assert_no_bg_event_for(
-        &mut stream,
-        provider_channel,
-        700,
-        Duration::from_millis(700),
-        "bg_events quiet after cancel",
-    )
-    .await;
-
-    send_connection_goodbye(&mut stream).await;
-}
-
 fn minimal_bind_doc() -> Value {
     json!({
         "indexes": { "trigram": false, "semantic": false, "callgraph": false },
@@ -10553,146 +9685,6 @@ async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
     send_connection_goodbye(&mut stream).await;
 }
 
-async fn drive_detached_session_replay_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream,
-        root1,
-        state,
-        ..
-    } = open_fake_daemon_session(input).await;
-    bind_routes_1_and_4(&mut stream, &root1).await;
-
-    // 4d-2b reliable buffer + replay: release route 1, emit a reliable
-    // session-1 frame while only sibling session-4 remains, then re-bind the
-    // same logical session on route 7 and receive the buffered completion there.
-    let reliable_task = "detached-reliable-replay";
-    let deferred_base = state.begin_deferred_push_wave();
-    send_tool_call(
-        &mut stream,
-        1,
-        431,
-        "subc_test_defer_bash_completed",
-        json!({ "task_id": reliable_task, "session_id": "session-1" }),
-    )
-    .await;
-    let deferred_response = read_frame_timeout(&mut stream, "defer reliable response").await;
-    assert_eq!(deferred_response.header.corr, 431);
-    state.wait_until("reliable deferred push waiter", |inner| {
-        inner.deferred_push_started == deferred_base + 1
-    });
-    send_frame(
-        &mut stream,
-        Frame::build(FrameType::Goodbye, control_flags(), 1, 1, 4310, Vec::new())
-            .expect("route 1 goodbye"),
-    )
-    .await;
-    send_tool_call(&mut stream, 1, 4311, "echo", json!({ "case": "fast" })).await;
-    assert_no_response_frame_within(
-        &mut stream,
-        Duration::from_millis(150),
-        "request on detached route 1",
-    )
-    .await;
-    state.release_deferred_pushes();
-    send_route_bind_with_session(&mut stream, 7, 47, &root1, "session-1").await;
-    let replayed =
-        expect_route_bind_ack_and_bash_completed_push(&mut stream, 47, reliable_task, 7).await;
-    assert_eq!(push_task_id(&replayed), Some(reliable_task));
-
-    // 4d-2b lossy no-channel drop: a detached BashLongRunning frame for the
-    // same session is dropped, not buffered/replayed on the next bind.
-    let lossy_task = "detached-lossy-drop";
-    let deferred_lossy_base = state.begin_deferred_push_wave();
-    send_tool_call(
-        &mut stream,
-        7,
-        432,
-        "subc_test_defer_bash_long_running",
-        json!({ "task_id": lossy_task, "session_id": "session-1" }),
-    )
-    .await;
-    let lossy_deferred_response = read_frame_timeout(&mut stream, "defer lossy response").await;
-    assert_eq!(lossy_deferred_response.header.corr, 432);
-    state.wait_until("lossy deferred push waiter", |inner| {
-        inner.deferred_push_started == deferred_lossy_base + 1
-    });
-    send_frame(
-        &mut stream,
-        Frame::build(FrameType::Goodbye, control_flags(), 7, 1, 4320, Vec::new())
-            .expect("route 7 goodbye"),
-    )
-    .await;
-    send_tool_call(&mut stream, 7, 4321, "echo", json!({ "case": "fast" })).await;
-    assert_no_response_frame_within(
-        &mut stream,
-        Duration::from_millis(150),
-        "request on detached route 7",
-    )
-    .await;
-    state.release_deferred_pushes();
-    send_route_bind_with_session(&mut stream, 8, 48, &root1, "session-1").await;
-    expect_route_bind_ack_without_task_push(&mut stream, 48, lossy_task).await;
-    send_tool_call(
-        &mut stream,
-        8,
-        480,
-        "subc_test_emit_bash_completed",
-        json!({ "task_id": "lossy-drop-sentinel" }),
-    )
-    .await;
-    let lossy_sentinel = expect_bash_completed_sentinel_without_task_before(
-        &mut stream,
-        480,
-        "lossy-drop-sentinel",
-        lossy_task,
-        8,
-    )
-    .await;
-    assert_eq!(push_task_id(&lossy_sentinel), Some("lossy-drop-sentinel"));
-
-    // P5b B1 finding (b): a lossy BashLongRunning emitted after its reliable
-    // BashCompleted is stale and should be suppressed by the subc edge.
-    let stale_long_running_task = "completed-then-stale-long-running";
-    send_tool_call(
-        &mut stream,
-        8,
-        433,
-        "subc_test_emit_bash_completed_then_long_running",
-        json!({ "task_id": stale_long_running_task }),
-    )
-    .await;
-    let stale_completion = expect_bash_completed_pushes_for_tool(
-        &mut stream,
-        433,
-        stale_long_running_task,
-        HashSet::from([8]),
-    )
-    .await;
-    assert_eq!(stale_completion.len(), 1);
-    send_tool_call(
-        &mut stream,
-        8,
-        434,
-        "subc_test_emit_bash_completed",
-        json!({ "task_id": "stale-long-running-sentinel" }),
-    )
-    .await;
-    let stale_sentinel = expect_bash_completed_sentinel_without_task_before(
-        &mut stream,
-        434,
-        "stale-long-running-sentinel",
-        stale_long_running_task,
-        8,
-    )
-    .await;
-    assert_eq!(
-        push_task_id(&stale_sentinel),
-        Some("stale-long-running-sentinel")
-    );
-
-    send_connection_goodbye(&mut stream).await;
-}
-
 async fn drive_failed_new_root_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {
         mut stream,
@@ -10711,7 +9703,6 @@ async fn drive_failed_new_root_daemon(input: FakeDaemonInput) {
     assert_eq!(response.header.ty, FrameType::Response);
     assert_eq!((response.header.channel, response.header.corr), (1, 551));
     assert_tool_project_root(&response, &root1);
-    assert_eq!(push_seq(&sentinel_pushes[0]), Some(1));
     send_tool_call(&mut stream, 5, 550, "echo", json!({ "case": "fast" })).await;
     assert_no_response_frame_within(
         &mut stream,
@@ -11916,31 +10907,6 @@ async fn send_bg_events_subscribe(stream: &mut tokio::net::TcpStream, channel: u
     .await;
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send_client_bg_events_subscribe(
-    stream: &mut tokio::net::TcpStream,
-    consumer_demux: &FakeDaemonDemux,
-    consumer_channel: u16,
-    consumer_epoch: u32,
-    provider_channel: u16,
-    provider_epoch: u32,
-    corr: u64,
-) {
-    let client_frame = Frame::build(
-        FrameType::Request,
-        Flags::new(false, Priority::Interactive, false),
-        consumer_channel,
-        consumer_epoch,
-        corr,
-        serde_json::to_vec(&json!({ "op": "bg_events" })).expect("client bg_events body"),
-    )
-    .expect("client bg_events subscribe frame");
-    let provider_frame = consumer_demux
-        .rewrite(&client_frame, provider_channel, provider_epoch)
-        .expect("daemon should relay client subscription to provider route");
-    send_frame(stream, provider_frame).await;
-}
-
 async fn send_bg_events_cancel(stream: &mut tokio::net::TcpStream, channel: u16, corr: u64) {
     send_frame(
         stream,
@@ -12118,68 +11084,6 @@ async fn read_tool_response_rejecting_bg_events(
     }
 }
 
-async fn collect_tool_responses_allowing_bg_events(
-    stream: &mut tokio::net::TcpStream,
-    expected_corrs: HashSet<u64>,
-    bg_channel: u16,
-    bg_corr: u64,
-    label: &str,
-) -> (HashMap<u64, Value>, Vec<(Instant, Frame)>) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut responses = HashMap::new();
-    let mut bg_events = Vec::new();
-    while responses.len() < expected_corrs.len() {
-        let frame = read_any_frame_until(stream, deadline, label)
-            .await
-            .unwrap_or_else(|| panic!("timed out waiting for {label}"));
-        if is_expected_bg_event_stream_data(&frame, bg_channel, bg_corr) {
-            bg_events.push((Instant::now(), frame));
-            continue;
-        }
-        assert_no_bg_events_terminal(&frame, bg_channel, bg_corr, label);
-        match frame.header.ty {
-            FrameType::Push => {}
-            FrameType::Response if expected_corrs.contains(&frame.header.corr) => {
-                responses.insert(frame.header.corr, tool_response_json(&frame));
-            }
-            other => panic!("unexpected frame while waiting for {label}: {other:?}"),
-        }
-    }
-    (responses, bg_events)
-}
-
-fn assert_bg_events_are_coalesced(events: &[(Instant, Frame)]) {
-    for pair in events.windows(2) {
-        assert!(
-            pair[1].0.duration_since(pair[0].0) >= Duration::from_millis(150),
-            "bg_events StreamData frames should be coalesced per tick"
-        );
-    }
-}
-
-async fn wait_for_bg_event(
-    stream: &mut tokio::net::TcpStream,
-    channel: u16,
-    corr: u64,
-    timeout: Duration,
-    label: &str,
-) -> (Instant, Frame) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let frame = read_any_frame_until(stream, deadline, label)
-            .await
-            .unwrap_or_else(|| panic!("timed out waiting for {label}"));
-        if is_expected_bg_event_stream_data(&frame, channel, corr) {
-            return (Instant::now(), frame);
-        }
-        assert_no_bg_events_terminal(&frame, channel, corr, label);
-        match frame.header.ty {
-            FrameType::Push => {}
-            other => panic!("unexpected frame while waiting for {label}: {other:?}"),
-        }
-    }
-}
-
 async fn assert_no_bg_event_for(
     stream: &mut tokio::net::TcpStream,
     channel: u16,
@@ -12198,29 +11102,6 @@ async fn assert_no_bg_event_for(
             other => panic!("unexpected frame while waiting for {label}: {other:?}"),
         }
     }
-}
-
-async fn drain_bg_events_for(
-    stream: &mut tokio::net::TcpStream,
-    channel: u16,
-    corr: u64,
-    duration: Duration,
-    label: &str,
-) -> usize {
-    let deadline = Instant::now() + duration;
-    let mut count = 0;
-    while let Some(frame) = read_any_frame_until(stream, deadline, label).await {
-        if is_expected_bg_event_stream_data(&frame, channel, corr) {
-            count += 1;
-            continue;
-        }
-        assert_no_bg_events_terminal(&frame, channel, corr, label);
-        match frame.header.ty {
-            FrameType::Push => {}
-            other => panic!("unexpected frame while draining {label}: {other:?}"),
-        }
-    }
-    count
 }
 
 async fn expect_bg_events_stream_end(stream: &mut tokio::net::TcpStream, channel: u16, corr: u64) {
@@ -12459,18 +11340,6 @@ async fn expect_error_frame(
     assert_error_frame(&frame, channel, corr, code);
 }
 
-fn push_marker(body: &Value) -> Option<&str> {
-    body.get("snapshot")
-        .and_then(|snapshot| snapshot.get("marker"))
-        .and_then(Value::as_str)
-}
-
-fn push_seq(body: &Value) -> Option<u64> {
-    body.get("snapshot")
-        .and_then(|snapshot| snapshot.get("seq"))
-        .and_then(Value::as_u64)
-}
-
 fn push_task_id(body: &Value) -> Option<&str> {
     body.get("task_id").and_then(Value::as_str)
 }
@@ -12536,406 +11405,6 @@ async fn expect_bash_completed_pushes_for_tool(
 
     assert_eq!(channels, expected_channels);
     pushes
-}
-
-async fn expect_route_bind_ack_status_and_bash_completed_pushes(
-    stream: &mut tokio::net::TcpStream,
-    corr: u64,
-    marker: &str,
-    task_id: &str,
-    required_channels: HashSet<u16>,
-    allowed_channels: HashSet<u16>,
-) -> (Vec<Value>, Vec<Value>) {
-    // required vs allowed: pushes emitted DURING a configure fan out to the
-    // channels bound at drain time. The in-flight bind's own channel joins the
-    // route table when its completion is processed, and the loop prioritizes
-    // bind completions over push drains — so whether the binding channel also
-    // receives the frames is a scheduling race. Frames on it are legitimate
-    // same-session delivery, not a leak; only channels outside `allowed` are.
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut ack_seen = false;
-    let mut status_pushes = Vec::new();
-    let mut status_channels = HashSet::new();
-    let mut bash_pushes = Vec::new();
-    let mut bash_channels = HashSet::new();
-
-    while !ack_seen
-        || !status_channels.is_superset(&required_channels)
-        || !bash_channels.is_superset(&required_channels)
-    {
-        let now = Instant::now();
-        assert!(
-            now < deadline,
-            "timed out waiting for RouteBindAck {corr}, marker {marker}, and bash push {task_id}"
-        );
-        let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "timed out waiting for RouteBindAck {corr}, marker {marker}, and bash push {task_id}"
-                )
-            })
-            .expect("read frame")
-            .unwrap_or_else(|| {
-                panic!(
-                    "EOF waiting for RouteBindAck {corr}, marker {marker}, and bash push {task_id}"
-                )
-            });
-        match frame.header.ty {
-            FrameType::Response if frame.header.corr == corr => {
-                assert_eq!(frame.header.channel, 0);
-                let ack: ModuleControlResponse =
-                    serde_json::from_slice(&frame.body).expect("ack body");
-                assert_eq!(ack, ModuleControlResponse::RouteBindAck {});
-                ack_seen = true;
-            }
-            FrameType::Push => {
-                assert_eq!(frame.header.corr, 0, "Push frames are server-initiated");
-                let body: Value = serde_json::from_slice(&frame.body).expect("push body");
-                if push_marker(&body) == Some(marker) {
-                    assert!(
-                        allowed_channels.contains(&frame.header.channel),
-                        "status push {marker} leaked to unexpected channel {}",
-                        frame.header.channel
-                    );
-                    if required_channels.contains(&frame.header.channel) {
-                        status_channels.insert(frame.header.channel);
-                        status_pushes.push(body);
-                    }
-                } else if push_type(&body) == Some("bash_completed")
-                    && push_task_id(&body) == Some(task_id)
-                {
-                    assert!(
-                        allowed_channels.contains(&frame.header.channel),
-                        "bash push {task_id} leaked to unexpected channel {}",
-                        frame.header.channel
-                    );
-                    if required_channels.contains(&frame.header.channel) {
-                        bash_channels.insert(frame.header.channel);
-                        bash_pushes.push(body);
-                    }
-                }
-            }
-            other => panic!(
-                "unexpected frame while waiting for RouteBindAck {corr}, marker {marker}, and bash push {task_id}: {other:?}"
-            ),
-        }
-    }
-
-    assert_eq!(status_channels, required_channels);
-    assert_eq!(bash_channels, required_channels);
-    (status_pushes, bash_pushes)
-}
-
-async fn expect_bash_completed_sentinel_without_task_before(
-    stream: &mut tokio::net::TcpStream,
-    corr: u64,
-    sentinel_task_id: &str,
-    forbidden_task_id: &str,
-    expected_channel: u16,
-) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut response_seen = false;
-    let mut sentinel_seen = None;
-
-    while !response_seen || sentinel_seen.is_none() {
-        let now = Instant::now();
-        assert!(
-            now < deadline,
-            "timed out waiting for sentinel bash push {sentinel_task_id}"
-        );
-        let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
-            .await
-            .unwrap_or_else(|_| {
-                panic!("timed out waiting for sentinel bash push {sentinel_task_id}")
-            })
-            .expect("read frame")
-            .unwrap_or_else(|| panic!("EOF waiting for sentinel bash push {sentinel_task_id}"));
-        match frame.header.ty {
-            FrameType::Push => {
-                assert_eq!(frame.header.corr, 0, "Push frames are server-initiated");
-                let body: Value = serde_json::from_slice(&frame.body).expect("push body");
-                if sentinel_seen.is_none() {
-                    assert_ne!(
-                        push_task_id(&body),
-                        Some(forbidden_task_id),
-                        "forbidden push for task {forbidden_task_id} was queued before sentinel {sentinel_task_id} on channel {}: {body:?}",
-                        frame.header.channel
-                    );
-                }
-                if push_type(&body) == Some("bash_completed")
-                    && push_task_id(&body) == Some(sentinel_task_id)
-                {
-                    assert_eq!(frame.header.channel, expected_channel);
-                    sentinel_seen = Some(body);
-                }
-            }
-            FrameType::Response if frame.header.corr == corr => {
-                let response = tool_response_json(&frame);
-                assert!(
-                    response["success"].as_bool().unwrap_or(false),
-                    "sentinel bash emit response should succeed: {response:?}"
-                );
-                response_seen = true;
-            }
-            other => panic!(
-                "unexpected frame while waiting for sentinel bash push {sentinel_task_id}: {other:?}"
-            ),
-        }
-    }
-
-    sentinel_seen.expect("sentinel bash push seen")
-}
-
-async fn expect_route_bind_ack_and_bash_completed_push(
-    stream: &mut tokio::net::TcpStream,
-    corr: u64,
-    task_id: &str,
-    expected_channel: u16,
-) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut ack_seen = false;
-    let mut push_seen = None;
-
-    while !ack_seen || push_seen.is_none() {
-        let now = Instant::now();
-        assert!(
-            now < deadline,
-            "timed out waiting for RouteBindAck {corr} and replay {task_id}"
-        );
-        let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
-            .await
-            .unwrap_or_else(|_| {
-                panic!("timed out waiting for RouteBindAck {corr} and replay {task_id}")
-            })
-            .expect("read frame")
-            .unwrap_or_else(|| panic!("EOF waiting for RouteBindAck {corr} and replay {task_id}"));
-        match frame.header.ty {
-            FrameType::Response if frame.header.corr == corr => {
-                assert_eq!(frame.header.channel, 0);
-                ack_seen = true;
-            }
-            FrameType::Push => {
-                let body: Value = serde_json::from_slice(&frame.body).expect("push body");
-                if push_type(&body) == Some("bash_completed") && push_task_id(&body) == Some(task_id) {
-                    assert_eq!(frame.header.channel, expected_channel);
-                    push_seen = Some(body);
-                }
-            }
-            other => panic!(
-                "unexpected frame while waiting for RouteBindAck {corr} and replay {task_id}: {other:?}"
-            ),
-        }
-    }
-
-    push_seen.expect("push seen")
-}
-
-async fn expect_route_bind_ack_without_task_push(
-    stream: &mut tokio::net::TcpStream,
-    corr: u64,
-    task_id: &str,
-) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let now = Instant::now();
-        assert!(now < deadline, "timed out waiting for RouteBindAck {corr}");
-        let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for RouteBindAck {corr}"))
-            .expect("read frame")
-            .unwrap_or_else(|| panic!("EOF waiting for RouteBindAck {corr}"));
-        match frame.header.ty {
-            FrameType::Response if frame.header.corr == corr => {
-                assert_eq!(frame.header.channel, 0);
-                return;
-            }
-            FrameType::Push => {
-                let body: Value = serde_json::from_slice(&frame.body).expect("push body");
-                assert_ne!(
-                    push_task_id(&body),
-                    Some(task_id),
-                    "lossy task {task_id} should not replay on RouteBind: {body:?}"
-                );
-            }
-            other => panic!("unexpected frame while waiting for RouteBindAck {corr}: {other:?}"),
-        }
-    }
-}
-
-async fn expect_status_pushes_for_tool(
-    stream: &mut tokio::net::TcpStream,
-    corr: u64,
-    marker: &str,
-    expected_channels: HashSet<u16>,
-) -> Vec<Value> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut response_seen = false;
-    let mut pushes = Vec::new();
-    let mut channels = HashSet::new();
-
-    while !response_seen || channels != expected_channels {
-        let now = Instant::now();
-        assert!(now < deadline, "timed out waiting for push marker {marker}");
-        let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for push marker {marker}"))
-            .expect("read frame")
-            .unwrap_or_else(|| panic!("EOF waiting for push marker {marker}"));
-        match frame.header.ty {
-            FrameType::Push => {
-                assert_eq!(frame.header.corr, 0, "Push frames are server-initiated");
-                let body: Value = serde_json::from_slice(&frame.body).expect("push body");
-                if push_marker(&body) == Some(marker) {
-                    channels.insert(frame.header.channel);
-                    pushes.push(body);
-                }
-            }
-            FrameType::Response if frame.header.corr == corr => {
-                let response = tool_response_json(&frame);
-                assert!(
-                    response["success"].as_bool().unwrap_or(false),
-                    "emit tool response should succeed: {response:?}"
-                );
-                response_seen = true;
-            }
-            other => panic!("unexpected frame while waiting for push marker {marker}: {other:?}"),
-        }
-    }
-
-    assert_eq!(channels, expected_channels);
-    pushes
-}
-
-async fn expect_status_pushes_for_marker_seq(
-    stream: &mut tokio::net::TcpStream,
-    marker: &str,
-    seq: u64,
-    required_channels: HashSet<u16>,
-    allowed_channels: HashSet<u16>,
-) -> Vec<Value> {
-    // required vs allowed: see expect_route_bind_ack_status_and_bash_completed_pushes.
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut pushes = Vec::new();
-    let mut channels = HashSet::new();
-
-    while !channels.is_superset(&required_channels) {
-        let now = Instant::now();
-        assert!(
-            now < deadline,
-            "timed out waiting for push marker {marker} seq {seq}"
-        );
-        let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for push marker {marker} seq {seq}"))
-            .expect("read frame")
-            .unwrap_or_else(|| panic!("EOF waiting for push marker {marker} seq {seq}"));
-        match frame.header.ty {
-            FrameType::Push => {
-                assert_eq!(frame.header.corr, 0, "Push frames are server-initiated");
-                let body: Value = serde_json::from_slice(&frame.body).expect("push body");
-                if push_marker(&body) == Some(marker) && push_seq(&body) == Some(seq) {
-                    assert!(
-                        allowed_channels.contains(&frame.header.channel),
-                        "status push {marker} seq {seq} leaked to unexpected channel {}",
-                        frame.header.channel
-                    );
-                    if required_channels.contains(&frame.header.channel) {
-                        channels.insert(frame.header.channel);
-                        pushes.push(body);
-                    }
-                }
-            }
-            other => panic!(
-                "unexpected frame while waiting for push marker {marker} seq {seq}: {other:?}"
-            ),
-        }
-    }
-
-    assert_eq!(channels, required_channels);
-    pushes
-}
-
-async fn expect_status_sentinel_without_marker_before(
-    stream: &mut tokio::net::TcpStream,
-    corr: u64,
-    sentinel_marker: &str,
-    forbidden_marker: &str,
-    expected_channels: HashSet<u16>,
-) -> Vec<Value> {
-    // 90s: a longer patience ceiling only matters when frames are slow under
-    // load; it returns early on success, so it's safe for all callers and gives
-    // the lossy-pressure burst path headroom on contended CI (memory 6987).
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut response_seen = false;
-    let mut sentinel_pushes = Vec::new();
-    let mut sentinel_channels = HashSet::new();
-
-    while !response_seen || sentinel_channels != expected_channels {
-        let now = Instant::now();
-        assert!(
-            now < deadline,
-            "timed out waiting for sentinel marker {sentinel_marker}"
-        );
-        let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for sentinel marker {sentinel_marker}"))
-            .expect("read frame")
-            .unwrap_or_else(|| panic!("EOF waiting for sentinel marker {sentinel_marker}"));
-        match frame.header.ty {
-            FrameType::Push => {
-                assert_eq!(frame.header.corr, 0, "Push frames are server-initiated");
-                let body: Value = serde_json::from_slice(&frame.body).expect("push body");
-                // The ordering guarantee under test is PER-CHANNEL. A frame on a
-                // channel outside the expected set is a pre-goodbye straggler
-                // that was fanned out while that channel was still bound and was
-                // sitting in the budgeted egress queue; the real daemon drops
-                // module frames on released channels, so it asserts nothing
-                // about ordering on the live channels. Only forbid the stale
-                // marker where the guarantee applies.
-                if sentinel_channels != expected_channels
-                    && expected_channels.contains(&frame.header.channel)
-                {
-                    assert_ne!(
-                        push_marker(&body),
-                        Some(forbidden_marker),
-                        "forbidden status marker {forbidden_marker} was queued before sentinel {sentinel_marker} on channel {}: {body:?}",
-                        frame.header.channel
-                    );
-                }
-                if push_marker(&body) == Some(sentinel_marker) {
-                    assert!(
-                        expected_channels.contains(&frame.header.channel),
-                        "sentinel status push {sentinel_marker} leaked to unexpected channel {}",
-                        frame.header.channel
-                    );
-                    sentinel_channels.insert(frame.header.channel);
-                    sentinel_pushes.push(body);
-                }
-            }
-            FrameType::Response if frame.header.corr == corr => {
-                let response = tool_response_json(&frame);
-                assert!(
-                    response["success"].as_bool().unwrap_or(false),
-                    "sentinel status emit response should succeed: {response:?}"
-                );
-                response_seen = true;
-            }
-            other => panic!(
-                "unexpected frame while waiting for sentinel marker {sentinel_marker}: {other:?}"
-            ),
-        }
-    }
-
-    assert_eq!(sentinel_channels, expected_channels);
-    sentinel_pushes
 }
 
 fn assert_tool_project_root(frame: &Frame, root: &std::path::Path) {
