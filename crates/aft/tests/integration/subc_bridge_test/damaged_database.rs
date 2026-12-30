@@ -271,9 +271,13 @@ impl Session {
         };
         assert_eq!(health["status"], status);
         let detail = health["detail"].as_str().unwrap();
-        // The text names the file as people write it: long names, and no
-        // extended-length prefix on Windows.
-        let file = fs::canonicalize(&fixture.db).unwrap();
+        // Windows' temporary folder can have a short name, and AFT shows the
+        // long one, without the extended-length prefix.
+        let file = if cfg!(windows) {
+            fs::canonicalize(&fixture.db).unwrap()
+        } else {
+            fixture.db.clone()
+        };
         let shown = aft::windows_path::display_path_text(&file);
         assert!(detail.contains(&format!("database {shown} is")), "{detail}");
     }
