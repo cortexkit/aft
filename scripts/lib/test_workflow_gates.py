@@ -2399,7 +2399,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         for lane in (rust, packages):
             self.assertNotIn("needs", lane)
             self.assertNotIn("continue-on-error", lane)
-        self.assertNotIn("bun", json.dumps(rust))
+        self.assertNotRegex(json.dumps(rust), r"(?i)\bbunx?\b")
         gate, = [step for step in rust["steps"] if step.get("run") == "./scripts/rust-test-gate.sh"]
         self.assertEqual(gate["env"]["AFT_GATE_PHASES"], "watcher,conformance")
         self.assertNotIn("if", gate)
@@ -3515,7 +3515,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
 
         conformance = workflow_job("unit-macos-conformance")
         self.assertIn("AFT_GATE_PHASES: conformance", conformance)
-        self.assertNotIn("bun", conformance)
+        self.assertNotRegex(conformance, r"(?i)\bbunx?\b")
 
         root = Path(__file__).resolve().parents[2]
         jobs = workflow_gates.parse_workflow(str(root / ".github/workflows/_unit-suite.yml"))["jobs"]
