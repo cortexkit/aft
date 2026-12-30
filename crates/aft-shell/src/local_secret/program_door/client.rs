@@ -447,7 +447,7 @@ mod tests {
         }
         assert!(!only_forgets_sign_in(&["-k", "id"]));
         assert!(!only_forgets_sign_in(&["-v"]));
-        assert!(!only_forgets_sign_in::<&str>(&[]));
+        assert!(!only_forgets_sign_in(&[""; 0]));
     }
 
     #[test]
