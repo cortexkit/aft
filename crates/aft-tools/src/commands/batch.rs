@@ -626,6 +626,14 @@ fn resolve_edit_with_offsets(
                 crate::fuzzy_match::render_edit_not_found_detail(source, match_str, replacement),
             );
             if let Some(earlier) = earlier_edits.iter().position(|edit| {
+                if edit
+                    .get("match")
+                    .or_else(|| edit.get("oldString"))
+                    .and_then(Value::as_str)
+                    .is_none()
+                {
+                    return false;
+                }
                 edit.get("replacement")
                     .or_else(|| edit.get("newString"))
                     .and_then(Value::as_str)

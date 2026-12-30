@@ -72,6 +72,7 @@ fn batch_miss_only_mentions_earlier_new_text_containing_the_exact_needle() {
     for edits in [
         json!([{"oldString": "missing", "newString": "x"}, {"oldString": "alpha", "newString": "missing"}]),
         json!([{"oldString": "alpha", "newString": "MISSING"}, {"oldString": "missing", "newString": "x"}]),
+        json!([{"startLine": 1, "endLine": 1, "content": "other", "newString": "missing"}, {"oldString": "missing", "newString": "x"}]),
     ] {
         let response = run("alpha\n", edits);
         assert_eq!(response.data["code"], "batch_edit_failed");
