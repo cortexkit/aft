@@ -1245,6 +1245,10 @@
                 {
                   "label": "Folder",
                   "value": "~/Work/orchard/plans/2027/may/week-two-inventory-archive"
+                },
+                {
+                  "label": "Covers",
+                  "value": "~/Work/orchard and everything in it"
                 }
               ],
               "id": "acc_6",
@@ -1271,6 +1275,19 @@
                       "module": "cingulate"
                     },
                     "value": "as_written"
+                  },
+                  {
+                    "label": {
+                      "code": "covers",
+                      "module": "cingulate"
+                    },
+                    "value": {
+                      "code": "folder_and_everything",
+                      "module": "cingulate",
+                      "values": {
+                        "folder": "~/Work/orchard"
+                      }
+                    }
                   }
                 ],
                 "summary": {
@@ -1846,6 +1863,10 @@
                 {
                   "label": "Folder",
                   "value": "~/Work/orchard/plans/2027/may/week-two-inventory-archive"
+                },
+                {
+                  "label": "Covers",
+                  "value": "~/Work and everything in it"
                 }
               ],
               "id": "acc_7",
@@ -1872,6 +1893,19 @@
                       "module": "cingulate"
                     },
                     "value": "as_written"
+                  },
+                  {
+                    "label": {
+                      "code": "covers",
+                      "module": "cingulate"
+                    },
+                    "value": {
+                      "code": "folder_and_everything",
+                      "module": "cingulate",
+                      "values": {
+                        "folder": "~/Work"
+                      }
+                    }
                   }
                 ],
                 "summary": {
@@ -1900,6 +1934,10 @@
                 {
                   "label": "Folder",
                   "value": "~/Work/orchard/plans/2027/may/week-two-inventory-archive"
+                },
+                {
+                  "label": "Covers",
+                  "value": "~/Work/orchard and everything in it"
                 }
               ],
               "id": "acc_6",
@@ -1926,6 +1964,19 @@
                       "module": "cingulate"
                     },
                     "value": "as_written"
+                  },
+                  {
+                    "label": {
+                      "code": "covers",
+                      "module": "cingulate"
+                    },
+                    "value": {
+                      "code": "folder_and_everything",
+                      "module": "cingulate",
+                      "values": {
+                        "folder": "~/Work/orchard"
+                      }
+                    }
                   }
                 ],
                 "summary": {

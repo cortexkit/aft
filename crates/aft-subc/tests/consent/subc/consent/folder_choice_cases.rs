@@ -426,14 +426,14 @@ async fn folder_choice_does_not_save_a_folder_replaced_with_a_link() {
         .any(|request| request["paths"][0] == json!(target.join("first.txt"))));
 }
 
-const RECORDED_ANSWERS: &str = include_str!("../../fixtures/folder-choice-v1-pretag/answers.json");
+const RECORDED_ANSWERS: &str = include_str!("../../fixtures/folder-choice-v1/answers.json");
 const RECORDED_REFUSALS: &str =
-    include_str!("../../fixtures/folder-choice-v1-pretag/refusals.json");
+    include_str!("../../fixtures/folder-choice-v1/refusals.json");
 
 #[test]
 fn folder_choice_recordings_are_the_published_ones() {
     use sha2::{Digest, Sha256};
-    let published = include_str!("../../fixtures/folder-choice-v1-pretag/SHA256SUMS");
+    let published = include_str!("../../fixtures/folder-choice-v1/SHA256SUMS");
     for (name, text) in [
         ("answers.json", RECORDED_ANSWERS),
         ("refusals.json", RECORDED_REFUSALS),
