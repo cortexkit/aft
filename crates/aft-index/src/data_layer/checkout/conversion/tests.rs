@@ -1,5 +1,5 @@
 use super::super::*;
-use super::{convert_recorded, extract_recorded};
+use super::{convert_recorded, extract_recorded, ChangeInput};
 use crate::data_layer::content::{parses_of_for_test, record_key};
 use aft_store::family::BuildScratch;
 
@@ -118,7 +118,7 @@ fn record_conversion_failure_is_counted_and_warned_in_refresh() {
         let mut source = change.content.source.lock().unwrap();
         let recorded = source.take().unwrap();
         let key = record_key(recorded.content, &recorded.language);
-        let failed = convert_recorded(&recorded.path, key, &invalid);
+        let (failed, _) = convert_recorded(&recorded.path, key, &invalid);
         assert!(matches!(failed, Extracted::ConversionFailed));
         assert!(change.content.extracted.set(failed).is_ok());
         drop(source);
@@ -170,16 +170,27 @@ fn refresh_reuses_a_sibling_content_record_without_parsing() {
     checkout.refresh_callgraph().unwrap().unwrap();
     assert_eq!(parses_of_for_test(source), before, "a hit never parses");
 
-    let Extracted::Parse(key, parse, encoded) = change.get() else {
+    let Extracted::Parse(key, encoded) = change.get() else {
         panic!("expected a parsed record on a hit");
     };
-    let Extracted::Parse(fresh_key, fresh_parse, fresh_encoded) =
+    let (Extracted::Parse(fresh_key, fresh_encoded), ChangeInput::Parse(fresh_parse)) =
         extract_recorded(&recorded, &StoredRecords::default())
     else {
         panic!("expected a freshly parsed record");
     };
     assert_eq!(key, &fresh_key);
-    assert_eq!(parse, &fresh_parse);
+    let (_, parse) = checkout
+        .engine
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .live
+        .inputs
+        .parses
+        .read(path)
+        .unwrap();
+    assert_eq!(parse, fresh_parse);
     assert_eq!(encoded, &fresh_encoded);
     checkout.publish_changes().unwrap().unwrap();
     let published = checkout
@@ -248,15 +259,18 @@ fn refresh_reuses_config_comment_markers_without_parsing() {
         "stored config TODOs need no grammar"
     );
 
-    let Extracted::Config(config, encoded) = change.get() else {
+    let Extracted::Config(encoded) = change.get() else {
         panic!("expected a config record");
     };
-    let Extracted::Config(fresh_config, fresh_encoded) =
+    let (Extracted::Config(fresh_encoded), ChangeInput::Config(fresh_config)) =
         extract_recorded(&recorded, &StoredRecords::default())
     else {
         panic!("expected a freshly extracted config record");
     };
     assert!(fresh_encoded.todos().unwrap().is_some());
-    assert_eq!(config, &fresh_config);
+    let ChangeInput::Config(config) = change.get().decode_input().unwrap() else {
+        panic!("expected config bytes when decoding the record");
+    };
+    assert_eq!(config, fresh_config);
     assert_eq!(encoded, &fresh_encoded);
 }

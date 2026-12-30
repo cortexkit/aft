@@ -675,7 +675,7 @@ pub use status_view::Failure;
 #[derive(Clone)]
 struct Refreshed {
     state: CheckoutState,
-    /// Each re-resolved file's resolution, encoded, and its parse.
+    /// Each re-resolved file's encoded resolution and prepared fragment.
     replaced: BTreeMap<String, RefreshedFile>,
     /// Files the publication has that the checkout no longer parses.
     removed: BTreeSet<String>,
@@ -697,10 +697,6 @@ struct RefreshedFile {
     /// Its resolution, encoded as a publication stores it, with its parse
     /// key; shared with the engine that resolved it.
     resolution: Arc<EncodedResolution>,
-    /// Its parse, when the publication holds no parse of that key for its
-    /// path because its content changed since; the changed path's record
-    /// holds the same parse. `None` when the publication's parse is it.
-    parse: Option<Arc<ParseBlob>>,
     /// What a publication files its fragment under, until an edit elsewhere
     /// moves the paths its recorded reads consult.
     filed: Option<Arc<FiledFragment>>,
@@ -893,25 +889,35 @@ impl ChangeContent {
         })
     }
 
-    /// Loads or extracts the record once. Clone the source handle so no
-    /// source lock is held during I/O, but keep the bytes until success so
-    /// a refresh can retry an extraction that panicked.
-    fn extract(&self, stored: &StoredRecords) {
-        self.extracted.get_or_init(|| {
-            let source = self
-                .source
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let extracted = source.as_deref().map_or(Extracted::Nothing, |source| {
-                extract_recorded(source, stored)
-            });
+    /// The extraction that first encodes a record hands its decoded input
+    /// directly to the refresh. Later refreshes decode the record, not the
+    /// source; the change owns no decoded graph input between attempts.
+    fn input(&self, stored: &StoredRecords) -> Result<conversion::ChangeInput, String> {
+        let mut input = None;
+        let extracted = self.extracted.get_or_init(|| {
+            let Some(source) = self.source() else {
+                return Extracted::Nothing;
+            };
+            let (extracted, decoded) = extract_recorded(&source, stored);
+            input = Some(decoded);
+            extracted
+        });
+        // Publish the record before clearing the source so a TODO reader
+        // always finds at least one of them.
+        if input.is_some() {
             *self
                 .source
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            extracted
-        });
+        }
+        input.map_or_else(|| extracted.decode_input(), Ok)
+    }
+
+    fn source(&self) -> Option<Arc<RecordedSource>> {
+        self.source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Updates extract their changes before handing them to later stages.
@@ -934,14 +940,10 @@ enum Extracted {
     ConversionFailed,
     /// Text is available, but the dynamic parse has a typed, rebuildable gap.
     GrammarGap(String),
-    /// A parsed file: its parse key and parse, and the content record
-    /// they came from, encoded, which a publication of the change stores.
-    /// Decoded, a large file's record takes about as much as its parse,
-    /// and nothing reads it before the publication.
-    Parse(String, Arc<ParseBlob>, Arc<EncodedRecord>),
-    /// A resolver configuration file's bytes, and its content record,
-    /// encoded.
-    Config(Arc<[u8]>, Arc<EncodedRecord>),
+    /// A parsed file's key and encoded content record, ready to publish.
+    Parse(String, Arc<EncodedRecord>),
+    /// A resolver configuration file's encoded content record.
+    Config(Arc<EncodedRecord>),
     /// A file the call graph does not read but whose TODO markers are
     /// counted: its record of the markers alone, encoded.
     Markers(Arc<EncodedRecord>),
@@ -2176,8 +2178,8 @@ impl Checkout {
             };
             let key = crate::data_layer::content::record_key(record.content, &record.language);
             match change.content.get() {
-                Extracted::Parse(_, _, stored)
-                | Extracted::Config(_, stored)
+                Extracted::Parse(_, stored)
+                | Extracted::Config(stored)
                 | Extracted::Markers(stored) => {
                     records.add_encoded(key, Arc::clone(stored));
                 }
@@ -3465,51 +3467,6 @@ impl ViewGraphFiles<'_> {
     }
 }
 
-/// The resolver's inputs for the checkout's current `state`: `previous`'s
-/// parses and configuration, with each path in `changed` taken from what its
-/// change extracted.
-fn next_inputs(
-    state: &CheckoutState,
-    previous: &CheckoutInputs,
-    changes: &BTreeMap<Vec<u8>, Change>,
-    changed: &BTreeSet<Vec<u8>>,
-    guard: Option<&RefreshMemory>,
-) -> Result<CheckoutInputs, RefreshStop> {
-    let mut parses = previous.parses.clone();
-    let mut configs = previous.configs.clone();
-    let mut gaps = state.skipped_parses().clone();
-    for path in changed {
-        guard.file()?;
-        gaps.remove(path);
-        let Ok(name) = std::str::from_utf8(path) else {
-            continue;
-        };
-        parses.remove(name);
-        configs.remove(path);
-        match changes.get(path).map(|change| change.content.get()) {
-            Some(Extracted::Parse(key, parse, _)) => {
-                parses.insert(name.to_string(), (key.clone(), Arc::clone(parse)));
-            }
-            Some(Extracted::Config(source, _)) => {
-                configs.insert(path.clone(), Arc::clone(source));
-            }
-            Some(Extracted::GrammarGap(reason)) => {
-                gaps.insert(path.clone(), reason.clone());
-            }
-            Some(Extracted::Markers(_) | Extracted::Nothing | Extracted::ConversionFailed)
-            | None => {}
-        }
-    }
-    Ok(CheckoutInputs::new(
-        state
-            .clone()
-            .with_skipped_parses(gaps)
-            .expect("typed gaps name current members"),
-        parses,
-        configs,
-    ))
-}
-
 /// A scan's sink that keeps nothing: the scan records each file's content
 /// key, and nothing else is needed from the bytes it reads.
 struct ContentOnly;
@@ -4104,8 +4061,8 @@ impl DataLayer {
 ///   changed contents, and the text members trigram lookups share;
 /// - the call graph: the publication's stored slices with every slice
 ///   decoded so far, the call graph served with the files resolved since laid
-///   over it, the last refresh's parses and resolutions, the dead-code
-///   snapshot, the parses of changed files, and the incremental engine.
+///   over it, the last refresh's encoded resolutions, the dead-code snapshot,
+///   and the source or encoded records of changed files.
 ///
 /// An allocation reached from more than one part is counted once, with the
 /// part the walk reaches first. Taken without waiting for any lock: a part
@@ -4187,11 +4144,7 @@ impl aft_store::heap::HeapBytes for PathTextMemo {
     }
 }
 
-aft_store::heap_bytes_of_fields!(RefreshedFile {
-    resolution,
-    parse,
-    filed
-});
+aft_store::heap_bytes_of_fields!(RefreshedFile { resolution, filed });
 aft_store::heap_bytes_of_fields!(ChangeContent { source, extracted });
 aft_store::heap_bytes_of_fields!(RecordedSource {
     path,
@@ -4205,11 +4158,8 @@ impl aft_store::heap::HeapBytes for Extracted {
         match self {
             Self::Nothing | Self::ConversionFailed => 0,
             Self::GrammarGap(reason) => reason.heap_bytes(seen),
-            Self::Parse(key, parse, record) => {
-                key.heap_bytes(seen) + parse.heap_bytes(seen) + record.heap_bytes(seen)
-            }
-            Self::Config(bytes, record) => bytes.heap_bytes(seen) + record.heap_bytes(seen),
-            Self::Markers(record) => record.heap_bytes(seen),
+            Self::Parse(key, record) => key.heap_bytes(seen) + record.heap_bytes(seen),
+            Self::Config(record) | Self::Markers(record) => record.heap_bytes(seen),
         }
     }
 }
@@ -4321,7 +4271,10 @@ impl Checkout {
             refreshed.state.heap_bytes(seen);
             (
                 refreshed.replaced.heap_bytes(seen),
-                refreshed.removed.heap_bytes(seen) + refreshed.dead_code.heap_bytes(seen),
+                refreshed.removed.heap_bytes(seen)
+                    + refreshed.sites_only.heap_bytes(seen)
+                    + refreshed.records.heap_bytes(seen)
+                    + refreshed.dead_code.heap_bytes(seen),
             )
         });
         Some(vec![
@@ -4329,6 +4282,7 @@ impl Checkout {
             ("changes_extracted", extracted),
             ("pending_and_unparsed", pending),
             ("served_graph", served),
+            ("todo_counts", self.todo_counts.heap_bytes(seen)),
             ("refreshed_replaced", replaced),
             ("refreshed_other", other),
         ])
@@ -4358,8 +4312,7 @@ impl Checkout {
                     })
                     .sum::<usize>();
             // A changed path's record is the checkout's; what the call graph
-            // reads from it (its parse, or a configuration file's bytes) is
-            // the call graph's.
+            // reads from it (its source or encoded record) is the call graph's.
             parts.shared += aft_store::heap::btree_bytes(
                 live.changes.len(),
                 std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<Change>(),
@@ -4688,10 +4641,9 @@ impl Checkout {
 
     /// The TODO markers of the files of `view` at `paths` (relative to the
     /// root, `/`-separated), from the records the view's state names: the
-    /// publication's for a file unchanged since it, and for a changed file
-    /// the record its change extracted. A changed file not extracted yet is
-    /// extracted now, once for the change, as a call-graph refresh would;
-    /// nothing else is parsed. Files larger than `max_len` are not read.
+    /// publication's for a file unchanged since it. For a changed file,
+    /// read an existing record or just the comments of the recorded source.
+    /// Files larger than `max_len` are not read.
     ///
     /// # Errors
     ///
@@ -4703,8 +4655,8 @@ impl Checkout {
         paths: &[Vec<u8>],
         max_len: u64,
     ) -> Result<Vec<PathTodos>, DataError> {
-        // Each changed path's extraction, taken under the lock and run
-        // outside it.
+        // Take each changed path's handle under the lock, then read the
+        // records or comments outside it.
         let changes = {
             let live = self.live.read().expect("no panics while holding it");
             paths
@@ -4772,19 +4724,8 @@ impl Checkout {
                 if *content != record.content {
                     return Ok(PathTodos::Missing);
                 }
-                if change.peek().is_none() {
-                    change
-                        .extract(stored.get_or_init(|| self.family_records().unwrap_or_default()));
-                }
-                Ok(match change.get() {
-                    Extracted::Parse(_, _, stored)
-                    | Extracted::Config(_, stored)
-                    | Extracted::Markers(stored) => {
-                        note_source_work(&self.root, |work| work.todo_decodes += 1);
-                        PathTodos::Recorded(stored.todos().map_err(DataError::store)?)
-                    }
-                    Extracted::GrammarGap(reason) => grammar::todo_parse_gap(path, reason),
-                    Extracted::Nothing | Extracted::ConversionFailed => PathTodos::Unextracted,
+                conversion::changed_todos(&self.root, path, change, || {
+                    stored.get_or_init(|| self.family_records().unwrap_or_default())
                 })
             })
             .collect()

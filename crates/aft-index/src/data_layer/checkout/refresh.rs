@@ -1,3 +1,4 @@
+use super::conversion::ChangeInput;
 use super::*;
 use crate::data_layer::callgraph::resolver_pool;
 use crate::data_layer::graph_store::RefreshedFragment;
@@ -6,6 +7,8 @@ use crate::data_layer::refresh_probe;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[cfg(all(test, target_os = "linux"))]
+mod pending_measure;
 #[cfg(all(test, target_os = "linux"))]
 mod reuse_measure;
 #[cfg(test)]
@@ -563,25 +566,31 @@ impl Checkout {
             refresh_probe::stage("extraction");
             // The changed files are extracted here, all at once on the
             // engine's threads, rather than each when its edit was recorded.
-            let extracting = changed
-                .iter()
-                .filter_map(|path| changes.get(path))
-                .collect::<Vec<_>>();
-            crate::alloc_trace::install(&pool, || {
+            let extracting = changed.iter().collect::<Vec<_>>();
+            let inputs = crate::alloc_trace::install(&pool, || {
                 use rayon::prelude::*;
                 let carry = crate::alloc_trace::carry();
-                extracting.par_iter().try_for_each(|change| {
-                    guard.file()?;
-                    let _label = carry.enter();
-                    change.content.extract(&stored);
-                    Ok::<_, RefreshStop>(())
-                })
+                extracting
+                    .into_par_iter()
+                    .map(|path| {
+                        guard.file().map_err(UpdateError::from)?;
+                        let _label = carry.enter();
+                        let change = &changes[path];
+                        let input = change.content.input(&stored).map_err(|error| {
+                            UpdateError::Data(DataError::Damaged(format!(
+                                "changed content record {}: {error}",
+                                String::from_utf8_lossy(path)
+                            )))
+                        })?;
+                        Ok((path, change.content.get(), input))
+                    })
+                    .collect::<Result<Vec<_>, UpdateError>>()
             })?;
             drop(stored);
             guard.boundary()?;
             #[cfg(feature = "test-hooks")]
             refresh_probe::stage("planning");
-            let next = next_inputs(state, &engine.live.inputs, changes, &changed, guard)?;
+            let next = next_inputs(state, &engine.live.inputs, inputs, guard)?;
             budget
                 .set_parsed(next.parses.len())
                 .map_err(UpdateError::Limit)?;
@@ -632,7 +641,6 @@ impl Checkout {
                 .collect::<Vec<_>>();
             let (resolved, inputs) = (&engine.live.resolved, &engine.live.inputs);
             let parses = &inputs.parses;
-            let graph = &published.graph;
             let made = crate::alloc_trace::install(&pool, || {
                 use rayon::prelude::*;
                 let carry = crate::alloc_trace::carry();
@@ -641,7 +649,6 @@ impl Checkout {
                     .map(|(file, slice)| {
                         guard.file()?;
                         let _label = carry.enter();
-                        let mut parse = None;
                         let (slice, filed, key) = if let Some((slice, filed)) = slice {
                             let key = parses.key(file).expect("its sites were resolved");
                             (slice, Some(filed), key)
@@ -665,26 +672,13 @@ impl Checkout {
                                     encoded.bytes(),
                                 )
                             });
-                            parse = Some(read);
                             (PreparedSlice::of(&slice, &key, &cached_as), filed, key)
                         };
                         let Some(resolution) = resolved.encoded(file, &key) else {
                             return Ok((file, None));
                         };
-                        let parse = if graph
-                            .record_key_of(file)
-                            .is_some_and(|stored| stored.digest().is_spelled(&key))
-                        {
-                            None
-                        } else {
-                            parse.or_else(|| parses.read(file).map(|(_, parse)| parse))
-                        };
                         let filed = filed.map(Arc::new);
-                        let refreshed = RefreshedFile {
-                            resolution,
-                            parse,
-                            filed,
-                        };
+                        let refreshed = RefreshedFile { resolution, filed };
                         Ok((file, Some((slice, refreshed))))
                     })
                     .collect::<Result<Vec<_>, RefreshStop>>()
@@ -727,7 +721,7 @@ impl Checkout {
                     continue;
                 };
                 match changes[path].content.get() {
-                    Extracted::Parse(_, _, record) => {
+                    Extracted::Parse(_, record) => {
                         engine
                             .refreshed
                             .records
@@ -755,8 +749,8 @@ impl Checkout {
             // so past a budget every one that can be decoded again goes: from
             // the publication, or for a resolution an update made, from the
             // encoding it got above. A later update decodes again what it
-            // reads. A changed file's parse stays, since only the changes
-            // hold it until the next publication.
+            // reads. A changed file's decoded parse is an engine input;
+            // only its encoded record outlives the engine.
             if engine.live.inputs.parses.decoded_count() > ENGINE_DECODED_FILES {
                 engine.live.inputs.parses.release_decoded();
             }
@@ -771,4 +765,46 @@ impl Checkout {
         guard.boundary()?;
         Ok(EngineUpdate::Applied(served))
     }
+}
+
+/// Apply the decoded changed inputs to the engine's prior inputs, in path
+/// order. Nothing outside the engine needs to own the decoded inputs.
+fn next_inputs(
+    state: &CheckoutState,
+    previous: &CheckoutInputs,
+    inputs: Vec<(&Vec<u8>, &Extracted, ChangeInput)>,
+    guard: Option<&RefreshMemory>,
+) -> Result<CheckoutInputs, RefreshStop> {
+    let mut parses = previous.parses.clone();
+    let mut configs = previous.configs.clone();
+    let mut gaps = state.skipped_parses().clone();
+    for (path, record, input) in inputs {
+        guard.file()?;
+        gaps.remove(path);
+        let Ok(name) = std::str::from_utf8(path) else {
+            continue;
+        };
+        parses.remove(name);
+        configs.remove(path);
+        match (record, input) {
+            (Extracted::Parse(key, _), ChangeInput::Parse(parse)) => {
+                parses.insert(name.to_string(), (key.clone(), parse));
+            }
+            (_, ChangeInput::Config(source)) => {
+                configs.insert(path.clone(), source);
+            }
+            (Extracted::GrammarGap(reason), _) => {
+                gaps.insert(path.clone(), reason.clone());
+            }
+            _ => {}
+        }
+    }
+    Ok(CheckoutInputs::new(
+        state
+            .clone()
+            .with_skipped_parses(gaps)
+            .expect("typed gaps name current members"),
+        parses,
+        configs,
+    ))
 }
