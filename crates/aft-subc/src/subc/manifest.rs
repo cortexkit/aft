@@ -2,7 +2,7 @@
 
 use super::{
     json, Bindings, Concurrency, ConsumerRole, Flags, IdentityBinding, IdentityScope, Lane,
-    LazyLock, ManagementOperation, ManagementOperationKind, ModuleManifest, Priority, ProviderRole,
+    ManagementOperation, ManagementOperationKind, ModuleManifest, Priority, ProviderRole,
     StorageBinding, StorageKind, StorageScope, Tool, TrustTier, Value,
     MODULE_CONTROL_OP_HEALTH_CHECK, PROTOCOL_VERSION,
 };
@@ -76,136 +76,10 @@ pub(super) fn command_lane(command: &str) -> Lane {
     command_lane_explicit(command).unwrap_or(Lane::Mutating)
 }
 
-static SUBC_TOOL_SCHEMAS: LazyLock<serde_json::Map<String, Value>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../subc_tool_schemas.json"))
-        .unwrap_or_else(|e| panic!("subc_tool_schemas.json: {e}"))
-});
-
-/// JSON Schema extension key the generator
-/// (`packages/opencode-plugin/src/subc-tool-schemas.ts`) puts on a property
-/// that AFT's own plugins set and the model never should. The marker lives on
-/// the property itself, so the generator is the only place that decides which
-/// properties are consumer-only; the manifest strips every marked property
-/// before serving, and the runtime still reads the values when a plugin sends
-/// them.
-const CONSUMER_ONLY_MARKER: &str = "x-aft-consumer-only";
-
-fn is_consumer_only(property: &Value) -> bool {
-    property.get(CONSUMER_ONLY_MARKER).and_then(Value::as_bool) == Some(true)
-}
-
-/// Enabled-only bash overrides are separate from the default artifacts, so
-/// neither the default manifest nor a session without a remote policy advertises
-/// an argument that it cannot use.
-static SUBC_REMOTE_TOOL_SCHEMAS: LazyLock<serde_json::Map<String, Value>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../subc_tool_remote_schemas.json"))
-        .unwrap_or_else(|e| panic!("subc_tool_remote_schemas.json: {e}"))
-});
-
-/// The remote-enabled bash schema and description for a catalog preset.
-/// Only sessions admitted with an enabled policy may select this override.
-pub(super) fn remote_tool(preset: Option<&str>, name: &str) -> Option<(Value, Option<String>)> {
-    let mut schema = SUBC_REMOTE_TOOL_SCHEMAS
-        .get(preset.unwrap_or("head"))?
-        .get(name)?
-        .clone();
-    let description = schema
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    strip_consumer_only_properties(&mut schema);
-    Some((schema, description))
-}
-
-static SUBC_LOCAL_SECRET_TOOL_SCHEMAS: LazyLock<serde_json::Map<String, Value>> =
-    LazyLock::new(|| {
-        serde_json::from_str(include_str!("../subc_tool_local_secret_schemas.json"))
-            .unwrap_or_else(|e| panic!("subc_tool_local_secret_schemas.json: {e}"))
-    });
-
-/// Enabled-only sudo fields and text, composed with the remote-run surface.
-pub(super) fn local_secret_tool(
-    preset: Option<&str>,
-    name: &str,
-    remote_runs: bool,
-) -> Option<(Value, Option<String>)> {
-    let mut schema = SUBC_LOCAL_SECRET_TOOL_SCHEMAS
-        .get(if remote_runs { "remote" } else { "local" })?
-        .get(preset.unwrap_or("head"))?
-        .get(name)?
-        .clone();
-    let description = schema
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    strip_consumer_only_properties(&mut schema);
-    Some((schema, description))
-}
-
-/// Enabled-only `read`, `outline` and `zoom` schemas carrying the `ref`
-/// (git revision) argument. Kept apart from the default artifacts for the
-/// same reason as the remote bash overrides: a session whose
-/// `revision_reads` is off must never be offered an argument it cannot use.
-static SUBC_REVISION_TOOL_SCHEMAS: LazyLock<serde_json::Map<String, Value>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../subc_tool_revision_schemas.json"))
-        .unwrap_or_else(|e| panic!("subc_tool_revision_schemas.json: {e}"))
-});
-
-/// The schema and description `name` is served with in a session whose
-/// `revision_reads` is on. No preset rewords these tools, so one override
-/// serves every preset.
-pub(super) fn revision_tool(name: &str) -> Option<(Value, Option<String>)> {
-    let mut schema = SUBC_REVISION_TOOL_SCHEMAS.get(name)?.clone();
-    let description = schema
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    strip_consumer_only_properties(&mut schema);
-    Some((schema, description))
-}
-
-/// Removes consumer-only properties (and their `required` entries) so a
-/// consumer handing the catalog to a model does not invite it to set them.
-fn strip_consumer_only_properties(schema: &mut Value) {
-    let Some(object) = schema.as_object_mut() else {
-        return;
-    };
-    object.remove(super::tool_provider::description_parts::FIELD);
-    let mut removed = Vec::new();
-    if let Some(Value::Object(properties)) = object.get_mut("properties") {
-        properties.retain(|name, property| {
-            let keep = !is_consumer_only(property);
-            if !keep {
-                removed.push(name.clone());
-            }
-            keep
-        });
-    }
-    if let Some(Value::Array(required)) = object.get_mut("required") {
-        required.retain(|name| {
-            name.as_str()
-                .is_none_or(|name| !removed.iter().any(|removed| removed == name))
-        });
-    }
-}
-
-pub(super) fn catalog_tool_schema(name: &str) -> Value {
-    let mut schema = SUBC_TOOL_SCHEMAS.get(name).cloned().unwrap_or_else(|| {
-        log::warn!(
-            "subc build_manifest: missing embedded schema for tool {name:?}; using placeholder"
-        );
-        json!({ "type": "object" })
-    });
-    strip_consumer_only_properties(&mut schema);
-    // The generated artifact keeps each tool's description at the schema root
-    // because that is where `tool_description` reads it from. The manifest
-    // already serves it as `Tool::description`; leaving a second copy in the
-    // schema would double the description text a consumer hands a model.
-    if let Some(object) = schema.as_object_mut() {
-        object.remove("description");
-    }
-    schema
-}
+pub(super) use super::tool_definitions::{
+    catalog_description_parts, catalog_tool_schema, local_secret_tool, preset_tool, remote_tool,
+    revision_tool, tool_description,
+};
 
 fn tool_schema(name: &str) -> Value {
     let mut schema = catalog_tool_schema(name);
@@ -219,83 +93,14 @@ fn tool_schema(name: &str) -> Value {
     schema
 }
 
-/// The flat generated description of `name`, for building a catalog entry
-/// before its final tool set is known.
-pub(super) fn tool_description(name: &str) -> Option<String> {
-    SUBC_TOOL_SCHEMAS
-        .get(name)
-        .and_then(|schema| schema.get("description"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-}
-
-/// The description the HELLO manifest serves for `name`. A consumer may take
-/// any subset of the manifest's tools by name, so the text cannot count on a
-/// sibling tool being offered beside it: references to other AFT tools are
-/// dropped, and a reference to the tool itself takes its manifest name.
+/// HELLO may offer any subset of its tools, so the description cannot depend
+/// on a sibling being offered. A self-reference uses the manifest name.
 fn manifest_tool_description(name: &str) -> Option<String> {
-    use super::tool_provider::description_parts;
-    let parts = SUBC_TOOL_SCHEMAS.get(name)?.get(description_parts::FIELD)?;
-    Some(description_parts::render(parts, &[name]))
-}
-
-/// The sources use the same precedence as the offered input schemas.
-pub(super) fn catalog_description_parts(
-    name: &str,
-    preset: &str,
-    runon: bool,
-    revision_reads: bool,
-    local_secrets: bool,
-) -> Option<&'static Value> {
-    let local_or_remote = if runon { "remote" } else { "local" };
-    let schema = local_secrets
-        .then(|| {
-            SUBC_LOCAL_SECRET_TOOL_SCHEMAS
-                .get(local_or_remote)?
-                .get(preset)?
-                .get(name)
-        })
-        .flatten()
-        .or_else(|| {
-            runon
-                .then(|| SUBC_REMOTE_TOOL_SCHEMAS.get(preset)?.get(name))
-                .flatten()
-        })
-        .or_else(|| {
-            revision_reads
-                .then(|| SUBC_REVISION_TOOL_SCHEMAS.get(name))
-                .flatten()
-        })
-        .or_else(|| {
-            SUBC_TOOL_PRESETS
-                .get(preset)
-                .and_then(|tools| tools.get(name))
-        })
-        .or_else(|| SUBC_TOOL_SCHEMAS.get(name))?;
-    schema.get(super::tool_provider::description_parts::FIELD)
-}
-
-/// Generated by the same generator as `subc_tool_schemas.json`
-/// (`packages/opencode-plugin/src/subc-tool-schemas.ts`,
-/// `buildSubcToolPresets`): per tool-provider catalog preset, the tool schemas
-/// that preset serves in place of the base ones, plus the tools only it
-/// serves. Kept apart from the base artifact so the base catalog, the HELLO
-/// manifest and every legacy consumer stay byte-for-byte what they were.
-static SUBC_TOOL_PRESETS: LazyLock<serde_json::Map<String, Value>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../subc_tool_presets.json"))
-        .unwrap_or_else(|e| panic!("subc_tool_presets.json: {e}"))
-});
-
-/// The schema (consumer-only properties stripped) and description that catalog
-/// preset `preset` serves for `name`, when the preset overrides or adds it.
-pub(super) fn preset_tool(preset: &str, name: &str) -> Option<(Value, Option<String>)> {
-    let mut schema = SUBC_TOOL_PRESETS.get(preset)?.get(name)?.clone();
-    let description = schema
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    strip_consumer_only_properties(&mut schema);
-    Some((schema, description))
+    let parts = catalog_description_parts(name, "", false, false, false)?;
+    Some(super::tool_provider::description_parts::render(
+        parts,
+        &[name],
+    ))
 }
 
 /// AFT's subc-mode capability manifest. It uses bare internal tool names
@@ -1303,8 +1108,8 @@ mod tests {
                 operation.name
             );
             assert!(
-                !SUBC_TOOL_SCHEMAS.contains_key(&operation.name),
-                "management operation {} must not enter the subc tool schema artifact",
+                tool_description(&operation.name).is_none(),
+                "management operation {} must not have a tool definition",
                 operation.name
             );
         }
@@ -1320,7 +1125,7 @@ mod tests {
 
     #[test]
     fn embedded_subc_tools_are_registered_across_all_rust_surfaces() {
-        let schema_names: HashSet<&str> = SUBC_TOOL_SCHEMAS.keys().map(String::as_str).collect();
+        let schema_names: HashSet<&str> = super::super::tool_definitions::base_names().collect();
         let core_names: HashSet<&str> = CORE_TOOLS.iter().copied().collect();
         assert_eq!(
             CORE_TOOLS.len(),
@@ -1360,11 +1165,10 @@ mod tests {
             }
         }
 
-        // BARE_TOOL_ORDER is TypeScript-only; the embedded schema map is its
-        // generated Rust-side artifact, so the manifest count is the Rust
-        // denominator check for this derived guard.
+        // Check the denominator so a tool cannot silently disappear from the
+        // manifest even if all of the remaining entries are registered.
         assert_eq!(
-            SUBC_TOOL_SCHEMAS.len(),
+            super::super::tool_definitions::base_names().count(),
             tools.len(),
             "registration guard denominator must match manifest tool count"
         );
@@ -1814,11 +1618,18 @@ mod tests {
         assert_eq!(command_lane("bash_ack_completions"), Lane::Mutating);
     }
 
-    /// Every property name the generator marked consumer-only, per tool, read
-    /// from the raw embedded artifact before any stripping.
+    const CONSUMER_ONLY_MARKER: &str = "x-aft-consumer-only";
+
+    fn is_consumer_only(property: &Value) -> bool {
+        property.get(CONSUMER_ONLY_MARKER).and_then(Value::as_bool) == Some(true)
+    }
+
+    /// Check the plugin-only arguments against the legacy plugin fixture.
     fn marked_consumer_only_properties() -> Vec<(String, String)> {
+        let schemas: serde_json::Map<String, Value> =
+            serde_json::from_str(include_str!("../subc_tool_schemas.json")).unwrap();
         let mut marked = Vec::new();
-        for (tool, schema) in SUBC_TOOL_SCHEMAS.iter() {
+        for (tool, schema) in schemas {
             if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
                 for (name, property) in properties {
                     if is_consumer_only(property) {
@@ -1853,21 +1664,21 @@ mod tests {
     }
 
     #[test]
-    fn default_artifacts_omit_runon_and_enabled_overrides_add_it_for_bash_only() {
-        for schema in SUBC_TOOL_SCHEMAS.values() {
-            assert!(schema["properties"].get("runon").is_none());
-            assert!(!schema["description"]
-                .as_str()
+    fn default_definitions_omit_runon_and_enabled_overlays_add_it_for_bash_only() {
+        for name in super::super::tool_definitions::base_names() {
+            assert!(catalog_tool_schema(name)["properties"]
+                .get("runon")
+                .is_none());
+            assert!(!tool_description(name)
                 .unwrap()
                 .contains("When remote runs are available"));
-        }
-        for preset in SUBC_TOOL_PRESETS.values() {
-            for schema in preset.as_object().unwrap().values() {
-                assert!(schema["properties"].get("runon").is_none());
-                assert!(!schema["description"]
-                    .as_str()
-                    .unwrap()
-                    .contains("When remote runs are available"));
+            for preset in ["head", "worker"] {
+                if let Some((schema, description)) = preset_tool(preset, name) {
+                    assert!(schema["properties"].get("runon").is_none());
+                    assert!(!description
+                        .unwrap()
+                        .contains("When remote runs are available"));
+                }
             }
         }
         for preset in [None, Some("worker")] {
@@ -1893,17 +1704,18 @@ mod tests {
         }
     }
 
-    /// `ref` (reading at a git revision) is advertised only by the enabled
-    /// overrides, for read, outline and zoom, never by the default artifacts
-    /// or the HELLO manifest.
     #[test]
-    fn default_artifacts_omit_ref_and_revision_overrides_add_it_for_read_outline_zoom() {
-        for schema in SUBC_TOOL_SCHEMAS.values() {
-            assert!(schema["properties"].get("ref").is_none());
-        }
-        for preset in SUBC_TOOL_PRESETS.values() {
-            for schema in preset.as_object().unwrap().values() {
-                assert!(schema["properties"].get("ref").is_none());
+    fn default_definitions_omit_ref_and_revision_overlays_add_it_for_read_outline_zoom() {
+        for name in super::super::tool_definitions::base_names() {
+            assert!(catalog_tool_schema(name)["properties"].get("ref").is_none());
+            assert_eq!(
+                revision_tool(name).is_some(),
+                matches!(name, "read" | "outline" | "zoom")
+            );
+            for preset in ["head", "worker"] {
+                if let Some((schema, _)) = preset_tool(preset, name) {
+                    assert!(schema["properties"].get("ref").is_none());
+                }
             }
         }
         for name in ["read", "outline", "zoom"] {
@@ -1922,7 +1734,6 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(SUBC_REVISION_TOOL_SCHEMAS.len(), 3);
         let manifest = build_manifest_for_host(true);
         let Some(ProviderRole::ToolProvider { tools, .. }) = manifest.provides.first() else {
             panic!("expected ToolProvider");

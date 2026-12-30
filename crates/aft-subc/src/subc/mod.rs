@@ -233,6 +233,7 @@ mod scope_workdir_tests;
 mod stall_watchdog;
 mod standing;
 mod step_order;
+mod tool_definitions;
 mod tool_provider;
 mod wire;
 mod work_step;

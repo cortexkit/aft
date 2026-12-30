@@ -1,0 +1,150 @@
+{
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "target": {
+        "description": "What to outline: a file path, directory path, URL, or array of paths. The mode is auto-detected: URLs by `http://`/`https://` prefix, directories by stat; arrays may mix files and directories.",
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      "files": {
+        "description": "Directory-only mode: when true, target must be a directory or array of directories and the result is a breadth-first file tree with directory rollups plus language, symbol, and line counts.",
+        "type": "boolean"
+      },
+      "includeTests": {
+        "description": "Directory outline only: include test files. Defaults to false; tests are hidden.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "target"
+    ]
+  },
+  "parts": [
+    "Structural outline of source code, documentation files, or remote URLs. For code, returns symbols (functions, classes, types) with line ranges. For Markdown and HTML, returns heading hierarchy.",
+    {
+      "needs": [
+        "zoom"
+      ],
+      "parts": [
+        " Use this to explore structure before reading specific sections with ",
+        {
+          "tool": "zoom"
+        }
+      ]
+    },
+    {
+      "needs": [
+        "zoom"
+      ],
+      "parts": [
+        "."
+      ]
+    },
+    " With `files: true`, the outline is breadth-first with directory rollups; drill in by outlining a subdirectory. Rows show language, symbol count, and line count.\n\n",
+    {
+      "needs": [
+        "search",
+        "zoom"
+      ],
+      "parts": [
+        "For understanding a specific feature, prefer ",
+        {
+          "tool": "search"
+        },
+        " + ",
+        {
+          "tool": "zoom"
+        },
+        " on named symbols; use ",
+        {
+          "tool": "outline"
+        },
+        " on a whole directory only for high-level structure mapping."
+      ],
+      "else": [
+        "Use ",
+        {
+          "tool": "outline"
+        },
+        " on a whole directory only for high-level structure mapping."
+      ]
+    },
+    {
+      "needs": [
+        "zoom"
+      ],
+      "parts": [
+        " ",
+        {
+          "tool": "zoom"
+        },
+        " with `callgraph:true` gives one-level forward calls-out",
+        {
+          "needs": [
+            "callgraph"
+          ],
+          "parts": [
+            "; use ",
+            {
+              "tool": "callgraph"
+            },
+            " only for reverse callers or multi-level traces."
+          ],
+          "else": [
+            "."
+          ]
+        }
+      ],
+      "else": [
+        {
+          "needs": [
+            "callgraph"
+          ],
+          "parts": [
+            " Use ",
+            {
+              "tool": "callgraph"
+            },
+            " only for reverse callers or multi-level traces."
+          ]
+        }
+      ]
+    },
+    "\n\nPass a single `target`:\n  • file path → outline that file (with signatures)\n  • directory path → outline source files under it\n  • URL (http:// or https://) → fetch and outline a remote HTML/Markdown document\n  • array of paths → outline files and directories in one call; with files:true, every path must be a directory",
+    "",
+    "\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete."
+  ],
+  "overlays": [
+    {
+      "condition": "revisions",
+      "arguments": {
+        "add": {
+          "ref": {
+            "description": "Git revision to read the file at instead of the working tree: a branch, tag, full or short commit SHA, or a form like HEAD~2. Content comes from git's object store; the working tree, index and HEAD are not touched.",
+            "type": "string"
+          }
+        }
+      },
+      "parts": [
+        {
+          "op": "splice",
+          "at": 9,
+          "insert": [
+            "\n\nPass `ref` to read the file as it is at a git revision (branch, tag, SHA, HEAD~2); the reply's first line names the commit it resolved to. Only a single file can be outlined at a revision."
+          ]
+        }
+      ]
+    }
+  ]
+}

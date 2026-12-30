@@ -1,0 +1,24 @@
+{
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "path": {
+        "description": "Source file path to move (absolute or relative to project root)",
+        "type": "string"
+      },
+      "destination": {
+        "description": "Destination file path (absolute or relative to project root)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "path",
+      "destination"
+    ]
+  },
+  "parts": [
+    "Move or rename a single file. Creates an undo backup before moving, unless local history is off. Creates parent directories for destination automatically\nNote: This moves/renames whole files at the OS level; it does not relocate an individual symbol or rewrite imports."
+  ],
+  "overlays": []
+}

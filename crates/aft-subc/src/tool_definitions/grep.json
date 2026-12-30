@@ -1,0 +1,44 @@
+{
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "pattern": {
+        "type": "string"
+      },
+      "include": {
+        "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      },
+      "offset": {
+        "description": "Rows of shown results to skip; follow the next offset the reply names. In Code Mode, pass `next_offset` as `offset` until it is null. `complete` and `truncated` describe the search, not whether another page exists.",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100000
+      }
+    },
+    "required": [
+      "pattern"
+    ]
+  },
+  "parts": [
+    "Search file contents using regular expressions. Returns matching lines with file paths and line numbers",
+    {
+      "needs": [
+        "read"
+      ],
+      "parts": [
+        " (no surrounding context lines — use `",
+        {
+          "tool": "read"
+        },
+        "` for that)"
+      ]
+    },
+    ". Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete."
+  ],
+  "overlays": []
+}

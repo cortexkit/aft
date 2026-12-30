@@ -46,12 +46,19 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
 
 // This history is frozen independently of today's schemas and version table.
 // A version bump must not silently remap a legacy caller to the new major.
-static SHIPPED: LazyLock<BTreeMap<String, u64>> = LazyLock::new(|| {
+#[derive(serde::Deserialize)]
+struct ShippedPins {
+    schema_pins: BTreeMap<String, u64>,
+    #[cfg(test)]
+    definitions: BTreeMap<String, tests::DefinitionPin>,
+}
+
+static SHIPPED: LazyLock<ShippedPins> = LazyLock::new(|| {
     serde_json::from_str(include_str!("shipped_pins.json")).expect("shipped tool pin history")
 });
 
 pub(in crate::subc) fn shipped_major(pin: &str) -> Option<u64> {
-    SHIPPED.get(pin).copied()
+    SHIPPED.schema_pins.get(pin).copied()
 }
 
 pub(super) fn accepts_retired_status_pin(call: &ToolCallRequest) -> bool {

@@ -1,0 +1,57 @@
+{
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "files": {
+        "description": "Paths to delete (one or more). May include directories when recursive=true.",
+        "minItems": 1,
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "recursive": {
+        "description": "Required to delete a directory and its contents. Defaults to false; passing a directory without this returns an error.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "files"
+    ]
+  },
+  "parts": [
+    "Delete one or more files (or directories).\n\n",
+    "Each file is backed up before deletion",
+    {
+      "needs": [
+        "safety"
+      ],
+      "parts": [
+        " (use ",
+        {
+          "tool": "safety"
+        },
+        " undo to recover any of them)"
+      ]
+    },
+    ". If local history is off, a deletion is final. ",
+    "A recursive delete backs up the whole tree: directories (empty ones too, with their permissions), file contents, hard links (relinked by undo) and symlinks (the link itself, never its target; restored exactly, even when dangling). Sockets are deleted but undo does not restore them, and a file hard-linked to paths outside the tree comes back as an independent copy; both are reported as warnings. Refused before anything is deleted: mount points of another filesystem, named pipes, device nodes, and symlinks undo cannot recreate exactly (non-UTF-8 target, or on Windows). Paths under the system temp directory are never backed up, so only mount points are refused there. The deleted file's contents stay in the undo store until its retention expires. A recursive delete whose backup would record more than 2,000 entries (files, directories and links) or copy 100 MiB in one call is refused before anything is deleted; delete such a tree in smaller pieces",
+    {
+      "needs": [
+        "bash"
+      ],
+      "parts": [
+        ", or use ",
+        {
+          "tool": "bash"
+        },
+        " `rm -rf` when no undo is needed"
+      ]
+    },
+    ". ",
+    "Directory deletion requires recursive: true. Without it, passing a directory returns an error.\n\n",
+    "Partial success is allowed: deletable files are deleted; failed ones are reported in `skipped_files` with `complete: false`."
+  ],
+  "overlays": []
+}

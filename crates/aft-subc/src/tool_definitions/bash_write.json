@@ -1,0 +1,66 @@
+{
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "taskId": {
+        "description": "Background PTY task ID returned by bash({ pty: true, background: true }).",
+        "type": "string"
+      },
+      "input": {
+        "description": "Either a string of verbatim bytes (e.g. 'print(1)\\n') OR an array mixing strings and { key: '<name>' } objects for atomic text+key sequences. Example: [ 'iHello', { key: 'esc' }, ':wq', { key: 'enter' } ].",
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "key": {
+                      "description": "Named control key, e.g. 'esc', 'enter', 'up', 'ctrl-c'. Case-insensitive.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "key"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "required": [
+      "taskId",
+      "input"
+    ]
+  },
+  "parts": [
+    "Write input bytes to a running PTY bash task. PTY-only",
+    {
+      "needs": [
+        "bash_status"
+      ],
+      "parts": [
+        "; check ",
+        {
+          "tool": "bash_status"
+        },
+        " reports mode: \"pty\" first"
+      ]
+    },
+    ". Input is either a string (verbatim bytes) or an array mixing strings and { key: \"esc\" | \"enter\" | \"up\" | \"ctrl-c\" | ... } objects ",
+    "for atomic text+key sequences such as [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ]. ",
+    "Named keys cover enter/return/tab/space/backspace/esc/escape, arrows, home/end/page-up/page-down/delete/insert, f1..f12, and ctrl-a..ctrl-z. ",
+    "Maximum 1 MiB per call (post-expansion)."
+  ],
+  "overlays": []
+}

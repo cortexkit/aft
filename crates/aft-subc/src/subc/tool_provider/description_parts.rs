@@ -2,6 +2,7 @@ use super::{confined, CatalogPreset, CatalogTool};
 use crate::subc::manifest;
 use serde_json::Value;
 
+#[cfg(test)]
 pub(in crate::subc) const FIELD: &str = "description_parts";
 
 /// A tool key is independent of the spelling visible in a particular catalog.
@@ -23,6 +24,22 @@ pub(in crate::subc) fn render(parts: &Value, served: &[&str]) -> String {
     render_with_awaited_work(parts, served, false)
 }
 
+/// Flat spellings predate catalog rendering against the actual offered names.
+pub(in crate::subc) fn render_flat(parts: &Value, bash: bool) -> String {
+    let mut text = String::new();
+    let aliases = |key: &str| match key {
+        "search" => Some("aft_search"),
+        "outline" => Some("aft_outline"),
+        "zoom" => Some("aft_zoom"),
+        "inspect" if !bash => Some("aft_inspect"),
+        "callgraph" if !bash => Some("aft_callgraph"),
+        "safety" if !bash => Some("aft_safety"),
+        _ => None,
+    };
+    render_into(parts, &|key| aliases(key).or(Some(key)), false, &mut text);
+    text
+}
+
 fn render_with_awaited_work(parts: &Value, served: &[&str], awaited_work: bool) -> String {
     let mut output = String::new();
     render_into(
@@ -35,8 +52,8 @@ fn render_with_awaited_work(parts: &Value, served: &[&str], awaited_work: bool) 
 }
 
 fn render_into<'a>(
-    parts: &Value,
-    name_of: &impl Fn(&str) -> Option<&'a str>,
+    parts: &'a Value,
+    name_of: &impl Fn(&'a str) -> Option<&'a str>,
     awaited_work: bool,
     out: &mut String,
 ) {
