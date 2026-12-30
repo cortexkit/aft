@@ -231,19 +231,26 @@ struct Owner {
 }
 
 impl Owner {
-    fn start(root: &Path, phase: &str) -> Self {
+    fn start(
+        root: &Path,
+        phase: &str,
+        #[cfg(target_os = "macos")] other_git: Option<&macos_git::OtherGit>,
+    ) -> Self {
         let log = root.join(format!("{phase}.log"));
         let output = fs::File::create(&log).unwrap();
         let mut owner = Command::new(std::env::current_exe().unwrap());
         #[cfg(target_os = "macos")]
         {
-            // The baseline cases call Apple's tools directly. The other cases
-            // change only the command's Git selection, not the owner's PATH.
+            // PATH is inherited from the fixture owner, not set by the command.
             const TOOLS: &str = "/Library/Developer/CommandLineTools/usr/bin";
             assert!(Path::new(TOOLS).join("git").is_file(), "no Git in {TOOLS}");
             owner
                 .env("AFT_TEST_RAW_PATH", "1")
-                .env("PATH", format!("{TOOLS}:/usr/bin:/bin:/usr/sbin:/sbin"));
+                .env("PATH", format!("{TOOLS}:/usr/bin:/bin:/usr/sbin:/sbin"))
+                .env_remove("DEVELOPER_DIR");
+            if let Some(other_git) = other_git {
+                owner.envs(other_git.command_env(root));
+            }
         }
         let process = owner
             .args(["--exact", OWNER_TEST, "--nocapture"])
@@ -314,7 +321,12 @@ impl Drop for Owner {
 fn run_matrix_case(root: &Path, restart: Restart, setup: Setup, logins: impl Fn() -> usize) {
     let expecting_continuity = !setup.open;
     fs::write(root.join("setup.json"), serde_json::to_vec(&setup).unwrap()).unwrap();
-    let mut original = Owner::start(root, "launch");
+    let mut original = Owner::start(
+        root,
+        "launch",
+        #[cfg(target_os = "macos")]
+        setup.other_git.as_ref(),
+    );
     original.wait_for("the first two real logins", || {
         (root.join("project/ready-to-restart").is_file() && logins() == BEFORE).then_some(())
     });
@@ -339,7 +351,12 @@ fn run_matrix_case(root: &Path, restart: Restart, setup: Setup, logins: impl Fn(
     fs::write(root.join("project/go"), b"go").unwrap();
     // At least the first post-restart request starts without an accepting AFT.
     std::thread::sleep(Duration::from_millis(250));
-    let mut replacement = Owner::start(root, "adopt");
+    let mut replacement = Owner::start(
+        root,
+        "adopt",
+        #[cfg(target_os = "macos")]
+        setup.other_git.as_ref(),
+    );
     replacement.wait_for("the replacement to replay the same shell", || {
         fs::read_to_string(root.join("replayed"))
             .ok()
@@ -437,7 +454,12 @@ fn fixture_program(path: &Path) -> bool {
 }
 
 fn births_visible(root: &Path) -> bool {
-    let mut probe = Owner::start(root, "probe");
+    let mut probe = Owner::start(
+        root,
+        "probe",
+        #[cfg(target_os = "macos")]
+        None,
+    );
     probe.wait_for("the hardened process probe", || {
         root.join("probe-ready").is_file().then_some(())
     });
@@ -495,9 +517,8 @@ fn restart_owner_fixture() {
             SandboxMode::Strict
         };
         #[cfg(target_os = "macos")]
-        if let Some(other_git) = &setup.other_git {
+        if setup.other_git.is_some() {
             config.sandbox.profile.head = SandboxMode::Standard;
-            config.bash.env.extend(other_git.command_env(&root));
         }
         if let Some(agent) = &setup.ssh_agent {
             config
