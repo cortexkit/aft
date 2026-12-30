@@ -31,7 +31,9 @@
 import { createRequire } from "node:module";
 import {
   type AftTransportPool,
+  announceStepAside,
   canonicalizeProjectRoot,
+  clearStepAside,
   createAftTransportPool,
   ensureBinary,
   ensureOnnxRuntime,
@@ -395,7 +397,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   const piHarness = detectPiHarness(pi);
   if (piHarness === "pi") {
     const ownership = await readOwnApp("pi", getPiAgentDir(), Date.now());
+    // Pi loads its extensions again in the same process when settings change.
+    clearStepAside("@cortexkit/aft-pi");
     if (ownership.kind === "step-aside") {
+      if (ownership.state === "new_plugin") announceStepAside("@cortexkit/aft-pi");
       deliverStartupNotices([ownership.message]);
       return;
     }

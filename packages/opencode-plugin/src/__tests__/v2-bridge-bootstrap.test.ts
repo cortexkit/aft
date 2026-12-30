@@ -212,6 +212,12 @@ describe.serial("OpenCode Setup ownership", () => {
     const registerToolHooks = mock(() => Effect.void);
     const registerWorkflowHints = mock(() => Effect.void);
     const startLiveConfigReload = mock(() => ({ stop: () => {} }));
+    const steppingAside = () => [
+      ...(((globalThis as Record<symbol, unknown>)[Symbol.for("cortexkit.steps-aside/v1")] as
+        | Set<string>
+        | undefined) ?? []),
+    ];
+    let whileRunning: string[] = [];
     const start = () =>
       Effect.runPromise(
         Effect.scoped(
@@ -234,7 +240,13 @@ describe.serial("OpenCode Setup ownership", () => {
             registerToolHooks,
             registerWorkflowHints,
             startLiveConfigReload,
-          })(v2Host(settings)),
+          })(v2Host(settings)).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                whileRunning = steppingAside();
+              }),
+            ),
+          ),
         ),
       );
     const startup = [
@@ -256,13 +268,32 @@ describe.serial("OpenCode Setup ownership", () => {
       "The new CortexKit plugin does this now. You can remove this one from your settings.",
     ];
     expect(warn.mock.calls).toEqual([steppedAside]);
+    // CortexKit's new plugin works in this folder only while it finds this entry.
+    expect(whileRunning).toEqual([`@cortexkit/aft-opencode\n${settings}`]);
+    expect(steppingAside()).toEqual([]);
+
+    const now = Date.now();
+    writeFileSync(
+      marker,
+      JSON.stringify({
+        ...sample,
+        config_dirs: [settings],
+        state: "moving",
+        until_ms: now + 60_000,
+      }),
+    );
+    await start();
+    expect(whileRunning).toEqual([]);
+    expect(loadConfig).not.toHaveBeenCalled();
+    warn.mockClear();
 
     rmSync(marker);
     await start();
+    expect(whileRunning).toEqual([]);
     expect(loadConfig).toHaveBeenCalledTimes(2);
     for (const step of startup) expect(step).toHaveBeenCalledTimes(1);
     // A normal start can have warnings of its own.
-    expect(warn.mock.calls.filter(([line]) => line === steppedAside[0])).toHaveLength(1);
+    expect(warn.mock.calls.filter(([line]) => line === steppedAside[0])).toHaveLength(0);
   });
 });
 

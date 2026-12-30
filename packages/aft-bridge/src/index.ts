@@ -490,6 +490,7 @@ export {
   semanticIndexStatusKind,
 } from "./semantic-status.js";
 export { parseSemver } from "./semver.js";
+export { announceStepAside, clearStepAside } from "./steps-aside.js";
 export {
   isTestEnvironment,
   resolveAftLogPath,

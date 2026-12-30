@@ -11,11 +11,13 @@ import { withEnv } from "./test-utils/env-guard.js";
 const now = 1798560000000;
 const moving = {
   kind: "step-aside",
+  state: "moving",
   message:
     "Setup is moving your data to the new CortexKit plugin. Close this window and open it again when Setup is done.",
 };
 const newPlugin = {
   kind: "step-aside",
+  state: "new_plugin",
   message: "The new CortexKit plugin does this now. You can remove this one from your settings.",
 };
 const vectors = fileURLToPath(new URL("../../../../test-vectors/own-app-v1/", import.meta.url));
@@ -42,35 +44,6 @@ test.each([
     await writeFile(marker, await Bun.file(join(vectors, file)).text());
     expect(await readOwnApp(app, settings, now)).toEqual(expected);
   });
-});
-
-test.each([
-  ["opencode2", "/home/sam/.config/opencode", "@cortexkit/aft-opencode"],
-  ["pi", "/home/sam/.pi/agent", "@cortexkit/aft-pi"],
-] as const)("tells the new plugin in %s when it steps aside, and only then", async (app, settings, name) => {
-  const shared = globalThis as Record<symbol, unknown>;
-  const key = Symbol.for("cortexkit.steps-aside/v1");
-  const before = shared[key];
-  try {
-    const others = new Set(["@cortexkit/opencode-magic-context"]);
-    for (const known of [undefined, others]) {
-      shared[key] = known;
-      await withDataHome(app, async (marker) => {
-        await readOwnApp(app, settings, now);
-        expect(shared[key]).toBe(known);
-        await writeFile(
-          marker,
-          JSON.stringify({ ...ownership(settings), app, config_dirs: [settings] }),
-        );
-        await readOwnApp(app, settings, now);
-      });
-      expect(shared[key]).toEqual(new Set([...(known ?? []), name]));
-    }
-    expect(shared[key]).toBe(others);
-  } finally {
-    if (before === undefined) delete shared[key];
-    else shared[key] = before;
-  }
 });
 
 const ownership = (settings: string) => ({
