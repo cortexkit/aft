@@ -6,6 +6,7 @@
 use super::{scope_for_spawn, task_records::ScopeKey, BgTaskRegistry};
 use crate::bash_background::{TaskIdentity, TaskIdentityAuth};
 use crate::bash_permissions::unsafe_kill::{self, Lookup, Platform};
+use crate::process_spawn::CommandExt as _;
 use aft_base::process::by_name::{self, Process};
 use aft_base::process_identity::ProcessIdentity;
 use std::collections::{HashMap, HashSet};
@@ -282,7 +283,7 @@ fn pgrep(args: &[String], deadline: Instant) -> Option<Vec<u32>> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .ok()?;
     let pids = (|| {
         let mut stdout = child.stdout.take()?;

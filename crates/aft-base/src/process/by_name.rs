@@ -47,8 +47,10 @@ impl Process {
             return false;
         }
         // Apple's killall uses the basename of argv[0], not p_comm.
-        super::macos_argv(self.identity.pid)
-            .is_some_and(|args| names.iter().any(|name| basename(&args[0]) == name))
+        super::macos_argv(self.identity.pid).is_some_and(|args| {
+            args.first()
+                .is_some_and(|program| names.iter().any(|name| basename(program) == name))
+        })
     }
 
     #[cfg(target_os = "linux")]
