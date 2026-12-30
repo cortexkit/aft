@@ -68,7 +68,6 @@ pub(super) struct FakeDaemonInput {
     pub(super) executor: Arc<Executor>,
     pub(super) user_config_path: std::path::PathBuf,
     pub(super) lifecycle_events: Option<mpsc::UnboundedReceiver<SubcLifecycleEvent>>,
-    lifecycle_probe: Option<SubcTestLifecycleProbe>,
     health_rollup_probe: Option<SubcTestHealthRollupProbe>,
 }
 
@@ -1537,7 +1536,6 @@ fn run_subc_bridge_test_inner<E, F, Fut, A>(
     let callgraph_root_path = roots.callgraph_root.path().to_path_buf();
     let callgraph_file_path = roots.callgraph_file.clone();
     let user_config_path_for_daemon = user_config_path.clone();
-    let lifecycle_probe_for_daemon = lifecycle_probe.clone();
     let health_rollup_probe_for_daemon = health_rollup_probe.clone();
     let daemon = thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1564,7 +1562,6 @@ fn run_subc_bridge_test_inner<E, F, Fut, A>(
                     executor: executor_for_daemon,
                     user_config_path: user_config_path_for_daemon,
                     lifecycle_events,
-                    lifecycle_probe: lifecycle_probe_for_daemon,
                     health_rollup_probe: health_rollup_probe_for_daemon,
                 }),
             )
@@ -10874,23 +10871,6 @@ async fn send_tool_call_epoch(
     .await;
 }
 
-async fn send_bash_background(stream: &mut tokio::net::TcpStream, corr: u64, command: &str) {
-    send_tool_call(
-        stream,
-        1,
-        corr,
-        "bash",
-        json!({
-            "params": {
-                "command": command,
-                "background": true,
-                "timeout": 10_000,
-            },
-        }),
-    )
-    .await;
-}
-
 async fn send_bg_events_subscribe(stream: &mut tokio::net::TcpStream, channel: u16, corr: u64) {
     send_frame(
         stream,
@@ -11100,30 +11080,6 @@ async fn assert_no_bg_event_for(
         match frame.header.ty {
             FrameType::Push => {}
             other => panic!("unexpected frame while waiting for {label}: {other:?}"),
-        }
-    }
-}
-
-async fn expect_bg_events_stream_end(stream: &mut tokio::net::TcpStream, channel: u16, corr: u64) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let frame = read_any_frame_until(stream, deadline, "bg_events StreamEnd")
-            .await
-            .unwrap_or_else(|| panic!("timed out waiting for bg_events StreamEnd"));
-        match frame.header.ty {
-            FrameType::StreamEnd
-                if frame.header.channel == channel && frame.header.corr == corr =>
-            {
-                assert!(frame.body.is_empty(), "StreamEnd body should be empty");
-                return;
-            }
-            FrameType::Push => {}
-            FrameType::StreamData
-                if frame.header.channel == channel && frame.header.corr == corr =>
-            {
-                panic!("unexpected bg_events StreamData before StreamEnd")
-            }
-            other => panic!("unexpected frame while waiting for bg_events StreamEnd: {other:?}"),
         }
     }
 }
