@@ -109,6 +109,7 @@ struct Draft {
     status: &'static str,
     bytes: usize,
     symbols: Vec<(usize, Value)>,
+    more_members: usize,
     omitted: bool,
 }
 
@@ -142,13 +143,13 @@ struct Page {
     url_rendered_bytes: usize,
     symbol_count: usize,
     file_count: usize,
+    more_files: usize,
 }
 
 // Reserve cut metadata and one separator per entry before visiting results.
 // Escaped strings and integers use the same byte lengths in JSON and
 // canonical JSON. Sorting keys cannot change those lengths.
-const FRAME_BYTES: usize =
-    b"{\"targets\":[],\"truncated\":true,\"omittedItems\":18446744073709551615}".len();
+const FRAME_BYTES: usize = b"{\"targets\":[],\"truncated\":true,\"omittedItems\":18446744073709551615,\"moreFiles\":18446744073709551615}".len();
 
 fn json_bytes(value: &Value) -> usize {
     serde_json::to_vec(value)
@@ -185,6 +186,7 @@ impl Page {
             url_rendered_bytes: 0,
             symbol_count: 0,
             file_count: 0,
+            more_files: 0,
         }
     }
 
@@ -293,11 +295,12 @@ impl Page {
             status,
             bytes,
             symbols: Vec::new(),
+            more_members: 0,
             omitted,
         });
     }
 
-    fn symbol(&mut self, entry: &OutlineEntry, end: usize) {
+    fn symbol(&mut self, entry: &OutlineEntry, output: &str, start: usize) {
         let Some(file) = &mut self.draft else { return };
         if entry.kind == "test_summary" {
             return;
@@ -306,20 +309,26 @@ impl Page {
         if file.omitted || file.label.is_none() {
             return;
         }
-        if entry.name.len().saturating_add(entry.kind.len())
+        let row = output[start..].trim_end_matches('\n');
+        let label = row.rsplit_once(' ').map_or(row, |(label, _)| label);
+        if entry
+            .name
+            .len()
+            .saturating_add(entry.kind.len())
+            .saturating_add(label.len())
             > self.remaining.saturating_sub(file.bytes)
         {
             file.omitted = true;
             return;
         }
-        let value = json!({"kind":entry.kind,"name":entry.name,"line":entry.range.start_line + 1,
+        let value = json!({"kind":entry.kind,"name":entry.name,"label":label,"line":entry.range.start_line + 1,
             "startLine":entry.range.start_line + 1, "endLine":entry.range.end_line + 1});
         let bytes = json_bytes(&value) + 1;
         if file.bytes + bytes > self.remaining {
             file.omitted = true;
         } else {
             file.bytes += bytes;
-            file.symbols.push((end, value));
+            file.symbols.push((output.len(), value));
         }
     }
 
@@ -334,8 +343,12 @@ impl Page {
             target.shown += usize::from(shown);
             if kept {
                 let i = target.files.len();
-                target.files.push(json!({"path":file.label,"status":file.status,
-                    "symbols":file.symbols.into_iter().map(|(_, symbol)| symbol).collect::<Vec<_>>()}));
+                let mut row = json!({"path":file.label,"status":file.status,
+                    "symbols":file.symbols.into_iter().map(|(_, symbol)| symbol).collect::<Vec<_>>()});
+                if file.more_members != 0 {
+                    row["moreMembers"] = json!(file.more_members);
+                }
+                target.files.push(row);
                 Some(i)
             } else {
                 None
@@ -400,6 +413,9 @@ impl Page {
                 row
             }).collect::<Vec<_>>();
             let mut detail = json!({"targets":targets});
+            if self.more_files != 0 {
+                detail["moreFiles"] = json!(self.more_files);
+            }
             if omitted != 0 || self.omitted_results {
                 detail["truncated"] = json!(true);
                 if omitted != 0 && !self.omitted_results { detail["omittedItems"] = json!(omitted); }
@@ -497,8 +513,24 @@ pub(super) fn single_file() {
     });
 }
 
-pub(super) fn symbol(entry: &OutlineEntry, output: &str) {
-    active(|page| page.symbol(entry, output.len()));
+pub(super) fn symbol(entry: &OutlineEntry, output: &str, start: usize) {
+    active(|page| page.symbol(entry, output, start));
+}
+
+pub(super) fn more_members(additional: usize) {
+    active(|page| {
+        let Some(file) = &mut page.draft else { return };
+        // Charge the optional counter once, reserving room for any integer value.
+        let bytes = b",\"moreMembers\":18446744073709551615".len();
+        if file.more_members == 0 {
+            if file.bytes + bytes > page.remaining {
+                file.omitted = true;
+                return;
+            }
+            file.bytes += bytes;
+        }
+        file.more_members += additional;
+    });
 }
 
 pub(super) fn url_rendered(text: &str) {
@@ -642,6 +674,7 @@ pub(super) fn revoke_file() {
 
 pub(super) fn batch_done(rendered: &RenderedOutline) {
     active(|page| {
+        page.more_files = rendered.more_files;
         page.cuts.bytes |= rendered.truncated;
         page.cuts.time |= rendered.deadline_reached;
         for file in std::mem::take(&mut page.accepted) {
@@ -790,10 +823,10 @@ mod tests {
         assert_eq!(facts.cut_reasons, ["time_limit"]);
         assert_eq!(
             facts.detail.unwrap(),
-            json!({"targets":[
+            json!({"moreFiles":1,"targets":[
                 {"target":"beta.rs","status":"skipped","requested":{"mode":"structure"},"files":[]},
                 {"target":"alpha.rs","status":"shown","requested":{"mode":"structure"},"files":[
-                    {"path":"alpha.rs","status":"shown","symbols":[{"kind":"function","name":"alpha","line":1,"startLine":1,"endLine":1}]}
+                    {"path":"alpha.rs","status":"shown","symbols":[{"kind":"function","name":"alpha","label":"  - fn   alpha","line":1,"startLine":1,"endLine":1}]}
                 ]}
             ]})
         );

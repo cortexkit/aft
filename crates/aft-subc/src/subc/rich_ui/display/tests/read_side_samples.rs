@@ -60,6 +60,10 @@ struct Project {
 
 impl Project {
     fn new() -> Self {
+        Self::with_files(|_| {})
+    }
+
+    fn with_files(setup: impl FnOnce(&Path)) -> Self {
         let (dir, root) = crate::subc::test_support::test_root("read-side-samples");
         let path = root.as_path().to_path_buf();
         let ctx = crate::subc::test_support::inspect_context(&path);
@@ -83,6 +87,7 @@ impl Project {
         image::RgbImage::from_pixel(4, 3, image::Rgb([17, 47, 71]))
             .save(path.join("docs/shot.png"))
             .unwrap();
+        setup(&path);
         aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
         Self { dir, root, ctx }
     }

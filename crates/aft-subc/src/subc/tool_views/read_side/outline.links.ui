@@ -1,0 +1,11 @@
+{structured ? Each(view.detail.targets ?? [], "target", Each(target.files ?? [], "file", [
+  !namedFile ? <Rows rows={[$LOCAL ? {label: file.path, open: "file:" + file.path} : {label: file.path}]} /> : null,
+  Count(file.symbols ?? []) > 0 ? <Rows rows={Each(Slice(file.symbols, 0, 500), "symbol", $LOCAL
+    ? {label: symbol.label ?? symbol.name, detail: symbol.startLine == symbol.endLine ? Text(symbol.startLine) : Text(symbol.startLine) + "–" + Text(symbol.endLine), line: symbol.startLine, open: "file:" + file.path}
+    : {label: symbol.label ?? symbol.name, detail: symbol.startLine == symbol.endLine ? Text(symbol.startLine) : Text(symbol.startLine) + "–" + Text(symbol.endLine), line: symbol.startLine})} /> : null,
+  (file.moreMembers ?? 0) > 0 ? <ToolText text={FormatNumber(file.moreMembers, 0, true) + " more"} tone="muted" /> : null
+])) : null}
+
+{structured && (view.detail.moreFiles ?? 0) > 0 ? <ToolText text={FormatNumber(view.detail.moreFiles, 0, true) + " more"} tone="muted" /> : null}
+
+{structured && detailCut ? <ToolText text="Some results are only in the output below." tone="muted" /> : null}

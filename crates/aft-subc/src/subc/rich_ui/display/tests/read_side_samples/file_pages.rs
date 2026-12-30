@@ -72,7 +72,7 @@ fn file_open_pages_keep_raw_paths_and_old_pages_keep_their_output() {
             (
                 "outline",
                 json!({"target":path}),
-                json!({"targets":[{"files":[{"path":path,"status":"shown","symbols":[{"name":"reed","startLine":7,"line":7}]}]}]}),
+                json!({"targets":[{"files":[{"path":path,"status":"shown","symbols":[{"name":"reed","label":"  .fn reed()","startLine":7,"endLine":12,"line":7}]}]}]}),
             ),
             (
                 "zoom",
@@ -80,7 +80,7 @@ fn file_open_pages_keep_raw_paths_and_old_pages_keep_their_output() {
                 json!({"targets":[{"requested":["reed"],"files":[{"path":path,"status":"shown","symbols":[{"name":"reed","startLine":7}]}]}]}),
             ),
         ] {
-            let record = json!({"outcome":"success","readKind":"text"});
+            let record = json!({"outcome":"success","readKind":"text","targetCount":1});
             let sample = json!({"input":input,"record":record,"detail":detail,"output":text});
             let old = evaluated(tool, sample.clone());
             assert!(opens(&old).is_empty(), "{tool}: {old}");
@@ -96,20 +96,35 @@ fn file_open_pages_keep_raw_paths_and_old_pages_keep_their_output() {
             );
             assert_eq!(
                 opens(&new),
-                vec![
-                    open.as_str();
-                    if matches!(tool, "outline" | "zoom") {
-                        2
-                    } else {
-                        1
-                    }
-                ],
+                vec![open.as_str(); if tool == "zoom" { 2 } else { 1 }],
                 "{tool}: {new}"
             );
-            assert_eq!(
-                new["page"].as_array().unwrap().last().unwrap()["props"]["codeString"],
-                text
+            let code = |page: &Value| {
+                page["page"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|node| node["props"]["codeString"] == text)
+            };
+            assert!(code(&old));
+            assert_eq!(code(&new), matches!(tool, "read" | "zoom"));
+            if tool == "outline" {
+                let rows = new["page"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|node| node["props"]["rows"].as_array())
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["label"], "  .fn reed()");
+                assert_eq!(rows[0]["detail"], "7–12");
+            }
+            detail["truncated"] = json!(true);
+            let cut = evaluated(
+                tool,
+                json!({"input":input,"record":record,"detail":detail,"output":text}),
             );
+            assert!(code(&cut), "{tool}: {cut}");
         }
     }
 }
@@ -149,7 +164,21 @@ fn record_file_open_pages() {
         std::env::var_os("AFT_FILE_OPEN_PAGES_OUT").expect("choose an output directory");
     let directory = Path::new(&directory);
     std::fs::create_dir_all(directory).unwrap();
-    let project = Project::new();
+    let project = Project::with_files(|root| {
+        let notes = root.join("field-notes");
+        std::fs::create_dir(&notes).unwrap();
+        for name in ["alder.txt", "birch.txt", "cypress.txt"] {
+            std::fs::write(notes.join(name), "waterline near the footpath\n").unwrap();
+        }
+        let flooded = root.join("flood-log");
+        std::fs::create_dir(&flooded).unwrap();
+        std::fs::write(flooded.join("alder.txt"), "waterline near the footpath\n").unwrap();
+        std::fs::write(
+            flooded.join("birch.txt"),
+            "waterline rising near the wooden footpath\n".repeat(30),
+        )
+        .unwrap();
+    });
     for (tool, input) in [
         ("read", json!({"path":"src/display.rs"})),
         ("grep", json!({"pattern":"fn ","path":"src"})),
@@ -165,11 +194,7 @@ fn record_file_open_pages() {
             with_root_computer_for_test((tool != "read").then_some(INVENTED_COMPUTER), || {
                 record(&project, tool, input).sample()
             });
-        assert!(sample["record"]["root"].is_string(), "{tool}: {sample}");
-        sample["record"]["root"] = json!("/sample/marsh-survey");
-        sample["detail"]["root"] = json!("/sample/marsh-survey");
-        sample["record"]["durationMs"] = json!(0);
-        let sample = evaluated(tool, sample);
+        let sample = normalize_sample(tool, &mut sample);
         assert!(!opens(&sample).is_empty(), "{tool}: {sample}");
         write_json(&directory.join(format!("{tool}.json")), &sample);
     }
@@ -196,7 +221,75 @@ fn record_file_open_pages() {
         let name = if tool == "patch" { "apply_patch" } else { tool };
         write_json(&directory.join(format!("{name}.json")), &sample);
     }
-    println!("Wrote 9 evaluated file pages");
+    for (name, tool, input, limit) in [
+        (
+            "grep-three-files",
+            "grep",
+            json!({"pattern":"waterline","path":"field-notes"}),
+            None,
+        ),
+        (
+            "grep-cut-detail",
+            "grep",
+            json!({"pattern":"waterline","path":"flood-log"}),
+            Some(512),
+        ),
+        (
+            "outline-folder",
+            "outline",
+            json!({"target":"src","files":true}),
+            None,
+        ),
+    ] {
+        let run = || {
+            with_root_computer_for_test(Some(INVENTED_COMPUTER), || {
+                record(&project, tool, input).sample()
+            })
+        };
+        let mut sample = if let Some(limit) = limit {
+            with_detail_byte_limit_for_test(limit, run)
+        } else {
+            run()
+        };
+        let sample = normalize_sample(tool, &mut sample);
+        if limit.is_some() {
+            assert_eq!(sample["detail"]["truncated"], true, "{sample}");
+        }
+        write_json(&directory.join(format!("{name}.json")), &sample);
+    }
+    let outside = tempfile::tempdir().unwrap();
+    let outside_path = outside.path().canonicalize().unwrap();
+    let basename = "field note # %:copy.txt";
+    std::fs::write(outside_path.join(basename), "the red gate is open\n").unwrap();
+    project.ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Allow
+    });
+    let mut sample = with_root_computer_for_test(Some(INVENTED_COMPUTER), || {
+        record(
+            &project,
+            "read",
+            json!({"path":outside_path.join(basename)}),
+        )
+        .sample()
+    });
+    assert!(sample["detail"]["absolutePath"].is_string(), "{sample}");
+    let invented = json!(format!("/sample/shared/{basename}"));
+    sample["detail"]["absolutePath"] = invented.clone();
+    sample["record"]["absolutePath"] = invented.clone();
+    sample["input"]["path"] = invented;
+    write_json(
+        &directory.join("read-outside-project.json"),
+        &normalize_sample("read", &mut sample),
+    );
+    println!("Wrote 13 evaluated file pages");
+}
+
+fn normalize_sample(tool: &str, sample: &mut Value) -> Value {
+    assert!(sample["record"]["root"].is_string(), "{tool}: {sample}");
+    sample["record"]["root"] = json!("/sample/marsh-survey");
+    sample["detail"]["root"] = json!("/sample/marsh-survey");
+    sample["record"]["durationMs"] = json!(0);
+    evaluated(tool, sample.clone())
 }
 
 #[test]

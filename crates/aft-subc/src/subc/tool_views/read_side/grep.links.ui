@@ -1,8 +1,11 @@
-{(view.detail.root ?? view.record.root) != null && Count(view.detail.files ?? []) > 0 ? <Matches groups={Each(Slice(view.detail.files, 0, 200), "file", {
+{structured && Count(view.detail.files ?? []) > 0 ? <Matches groups={Each(Slice(view.detail.files, 0, 200), "file", {
   title: file.path,
+  subtitle: file.count != null ? Text(file.count) + " matches" : null,
   open: "file:" + file.path,
   lines: Each(file.hits ?? [], "hit", {n: hit.line, text: hit.text, spans: Each(hit.spans ?? [], "span", {start: First(span), end: First(Slice(span, 1))})})
 })} /> : null}
 
-{(view.detail.root ?? view.record.root) != null && (view.detail.truncated == true || Count(view.detail.files ?? []) > 200)
+{structured && more > 0 ? <ToolText text={FormatNumber(more, 0, true) + (hitsExact == null ? "+" : "") + " more"} tone="muted" /> : null}
+
+{structured && detailCut
   ? <ToolText text="Some matches are only in the output below." tone="muted" /> : null}
