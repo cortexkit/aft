@@ -128,10 +128,11 @@ fn native_program_closing_starts_commands_beside_closed_login_folders() {
     skip_if_landlock_absent!();
     let f = Fixture::new();
     let home = f._root.path().join("home");
-    let folders = [".docker", ".kube", ".vercel"];
+    let logins = [".docker/config.json", ".kube/config", ".aws/credentials"];
+    let mut folders = Vec::new();
     let mut script = "echo started\n".to_owned();
-    for folder in folders {
-        let login = seed(&home, &format!("{folder}/config.json"));
+    for login in logins {
+        let login = seed(&home, login);
         let folder = login.parent().unwrap();
         fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
         script.push_str(&format!(
@@ -139,6 +140,7 @@ fn native_program_closing_starts_commands_beside_closed_login_folders() {
             shell_path(folder),
             shell_path(&login),
         ));
+        folders.push(folder.to_owned());
     }
     script.push_str("echo ended");
     for mode in [
@@ -162,7 +164,7 @@ fn native_program_closing_starts_commands_beside_closed_login_folders() {
         assert!(!out.contains("closing-fixture"), "{mode:?}: {out}");
     }
     for folder in folders {
-        fs::set_permissions(home.join(folder), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
 
