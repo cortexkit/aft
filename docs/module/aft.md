@@ -1461,9 +1461,9 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/remote_exec/default_demand`
 
-**Default runner.** Choose the runner that a remote run uses when the agent names none.
+**Default runner.** Choose the runner that a remote run uses when the agent names none. For Linux, add ,net to request internet access or ,offline to rule it out; otherwise Remote Builds settings decide.
 
-- **Values:** `linux`, `windows` or `macos`, with options such as `linux,4c`
+- **Values:** `linux`, `windows` or `macos`, with Linux options such as `linux,4c`, `linux,net` or `linux,offline`
 - **Default:** not set: `linux`
 - **Set in:** your user settings only
 - **Applies:** after AFT restarts
