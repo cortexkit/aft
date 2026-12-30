@@ -2680,7 +2680,7 @@ fn remove_directory_task_with_io_cleanup(
                 // These stand outside the bundle, too, where its command can't
                 // write. A leftover is small; it mustn't keep the task alive.
                 if let Err(error) = remove_door_results(&metadata, &task.paths) {
-                    crate::slog_warn!("program door: could not remove start results: {error}");
+                    tracing::warn!(error = %error, "the results of started programs could not be removed");
                 }
             }
         }

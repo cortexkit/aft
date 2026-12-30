@@ -176,16 +176,14 @@ fn saved_door_results(
             }
             _ => {
                 if warn {
-                    crate::slog_warn!(
-                        "program door: no matching supervisor result for an allowed start"
-                    );
+                    tracing::warn!("no result was found for a program that was allowed to start");
                 }
                 (StartOutcome::OutcomeUnknown, None)
             }
         };
     }
     if warn && !evidence.is_empty() {
-        crate::slog_warn!("program door: ignoring results for starts AFT did not allow");
+        tracing::warn!("results of program starts that AFT did not allow were ignored");
     }
     Some(allowed)
 }
@@ -495,7 +493,7 @@ impl BgTaskRegistry {
             start.outcome = outcome;
             start.input_warning = input_warning;
             if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
-                crate::slog_warn!("program door: could not checkpoint start result: {error}");
+                tracing::warn!(error = %error, "the result of a started program could not be saved");
             }
         }
     }

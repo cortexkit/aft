@@ -555,8 +555,11 @@ fn refused(reason: Stop) -> Reply {
 }
 
 fn log(program: &str, decision: &'static str, reason: &'static str, started: Instant) {
-    crate::slog_info!(
-        "program door: program={program} decision={decision} reason={reason} duration_ms={}",
-        started.elapsed().as_millis()
+    tracing::info!(
+        program,
+        decision,
+        reason,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "the start of a program was decided"
     );
 }

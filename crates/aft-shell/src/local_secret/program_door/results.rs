@@ -54,10 +54,12 @@ impl StartAudit {
             StartReason::RunOnce => "run_once",
             StartReason::Always => "always",
         };
-        crate::slog_info!(
-            "program door: program={program} decision={} reason={reason} duration_ms={}",
-            outcome.as_str(),
-            self.received_at.elapsed().as_millis()
+        tracing::info!(
+            program,
+            decision = outcome.as_str(),
+            reason,
+            duration_ms = self.received_at.elapsed().as_millis() as u64,
+            "a program that needs a decision has ended or did not start"
         );
         if let Some(report) = self.report {
             report.finish(outcome);
@@ -286,7 +288,7 @@ fn read_one(directory: &PinnedDir, task_id: &str, start_id: &str) -> Option<Star
         Ok(record) => Some(record),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(_) => {
-            crate::slog_warn!("program door: ignoring invalid start result");
+            tracing::warn!("an invalid result of a started program was ignored");
             None
         }
     }

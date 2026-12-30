@@ -146,14 +146,15 @@ pub(super) async fn adjudicate(
         return negative(&mut connection, answer, &shown).await;
     }
     let slot = turn.card(registry.clone(), task.clone(), shown.clone());
-    crate::slog_info!(
-        "program door: program=sudo decision=ask reason={} duration_ms={}",
-        if matches!(next, Next::Password) {
-            "password"
-        } else {
-            "sudo_consent"
-        },
-        received_at.elapsed().as_millis()
+    let reason = if matches!(next, Next::Password) {
+        "password"
+    } else {
+        "sudo_consent"
+    };
+    tracing::info!(
+        reason,
+        duration_ms = received_at.elapsed().as_millis() as u64,
+        "sudo asks the person before it starts"
     );
     match next {
         Next::Consent { fingerprint } => {
