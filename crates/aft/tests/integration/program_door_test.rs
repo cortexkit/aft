@@ -211,7 +211,8 @@ impl Module {
         let vercel = root.join("bin/vercel");
         fs::write(
             &vercel,
-            format!("#!/bin/sh\ncat \"{login}\" 2>/dev/null || exit 44\n"),
+            // Bubblewrap puts an empty file over a closed login, so read a line.
+            format!("#!/bin/sh\n{{ IFS= read -r line < \"{login}\"; }} 2>/dev/null && echo \"$line\" || exit 44\n"),
         )
         .unwrap();
         fs::set_permissions(&vercel, fs::Permissions::from_mode(0o700)).unwrap();
