@@ -404,7 +404,7 @@ fn personal_read_rules_glob_lists_ask_but_grep_does_not_read_it() {
                 !reply.to_string().contains("ask.txt") && !reply.to_string().contains("denied.txt"),
                 "{reply}"
             );
-            assert!(tool_result_text(&replies[0]).contains("2 files left out by read rules; 1 of them can be read by its name, after the person agrees."));
+            assert!(tool_result_text(&replies[0]).contains("2 files left out by read rules; you can read 1 of them by name, after the person agrees."));
 
             submit(
                 &mut stream,

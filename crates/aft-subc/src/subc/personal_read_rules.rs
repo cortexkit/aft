@@ -140,10 +140,10 @@ impl CallRules {
                 let (omitted, ask) = rules.counts();
                 if omitted == 0 { return; }
                 let noun = if omitted == 1 { "file" } else { "files" };
-                let note = if ask == 0 {
-                    format!("{omitted} {noun} left out by read rules.")
-                } else {
-                    format!("{omitted} {noun} left out by read rules; {ask} of them can be read by its name, after the person agrees.")
+                let note = match (omitted, ask) {
+                    (_, 0) => format!("{omitted} {noun} left out by read rules."),
+                    (1, _) => format!("{omitted} {noun} left out by read rules; you can read it by its name, after the person agrees."),
+                    _ => format!("{omitted} {noun} left out by read rules; you can read {ask} of them by name, after the person agrees."),
                 };
                 (json!({"omitted": omitted, "ask": ask}), note)
             }
