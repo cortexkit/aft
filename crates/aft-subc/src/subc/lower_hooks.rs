@@ -147,10 +147,10 @@ mod tests {
     #[test]
     fn every_process_entry_registers_floor_checks_before_storage() {
         let source = std::fs::read_to_string(
-            std::path::Path::new(crate::test_support::manifest_dir()).join("../aft/src/main.rs"),
+            std::path::Path::new(crate::test_support::manifest_dir()).join("../aft/src/startup.rs"),
         )
-        .expect("read facade main source");
-        // `main` and `run_entry` answer help, version, manifest and doctor,
+        .expect("read the facade's start-up source");
+        // `run_entry` answers help, version, manifest and doctor,
         // none of which opens storage; `run` is where startup begins.
         let main = source
             .split_once("\nfn run(invocation: Option<cli::help::Invocation<'_>>) {")
