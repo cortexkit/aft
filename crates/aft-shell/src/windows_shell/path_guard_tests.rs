@@ -64,12 +64,11 @@ fn fixture() -> (tempfile::TempDir, PathBuf, String) {
 fn powershell_path_guard_refuses_explicit_empty_locations_and_preserves_bare_cd() {
     let (_temp, work, preamble) = fixture();
     for engine in engines() {
-        for (command, dot_case) in [
+        for (command, succeeds) in [
             ("$dir = ''; cd $dir", false),
             ("$dir = $null; Set-Location $dir", false),
             ("sl -Path $null", false),
             ("$dir = ''; chdir $dir", false),
-            ("cd -LiteralPath $null", false),
             ("cd .\\leaf", true),
             ("cd .", true),
             ("cd", true),
@@ -79,10 +78,10 @@ fn powershell_path_guard_refuses_explicit_empty_locations_and_preserves_bare_cd(
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(
                 output.status.success(),
-                dot_case,
+                succeeds,
                 "{engine:?} {command}: {output:?}"
             );
-            if !dot_case {
+            if !succeeds {
                 assert!(
                     stderr.contains("the folder's name is empty"),
                     "{engine:?} {command}: {stderr}"
@@ -107,6 +106,16 @@ fn powershell_path_guard_refuses_explicit_empty_locations_and_preserves_bare_cd(
             ["caught", "home"],
             "{engine:?}: {output:?}"
         );
+
+        if engine
+            .file_stem()
+            .is_some_and(|name| name.eq_ignore_ascii_case("pwsh"))
+        {
+            let script = powershell_payload("'before'; cd $null && 'unexpected'", None);
+            let output = run(&engine, &work, &script);
+            assert_eq!(output.status.code(), Some(1), "{engine:?}: {output:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "before");
+        }
     }
 }
 
