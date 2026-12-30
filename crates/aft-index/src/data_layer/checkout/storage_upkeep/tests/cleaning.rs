@@ -432,6 +432,55 @@ fn cleaning_skips_small_young_and_vector_bearing_segments() {
 }
 
 #[test]
+fn cleaning_takes_fewer_segments_when_the_replacement_gets_too_large() {
+    // A second segment of which only one file is still in the project.
+    let two_victims = || {
+        let fixture = Fixture::new();
+        let root = &fixture.roots[0];
+        let text = |n: usize| ContentKey::of(&n.to_le_bytes()).to_string().repeat(20);
+        for n in 0..120 {
+            write(root, &format!("bulk/{n}.txt"), &text(n));
+        }
+        fixture.store.bind(root).build().unwrap();
+        for n in 1..120 {
+            std::fs::remove_file(root.join(format!("bulk/{n}.txt"))).unwrap();
+        }
+        fixture.store.bind(root).build().unwrap();
+        fixture
+    };
+    let clean = |fixture: &Fixture, max_written: Option<u64>| {
+        let family = fixture.store.family();
+        let snapshot = family.snapshot().unwrap();
+        let limits = fixture.store.upkeep.limits;
+        let clean::Survey::Ready(mut plan) =
+            clean::survey(&snapshot, limits, SystemTime::now(), &|| false).unwrap()
+        else {
+            panic!("expected a plan")
+        };
+        plan.max_written = max_written.unwrap_or(plan.max_written);
+        let deadline = Instant::now() + PASS_TIME;
+        let layer = DataLayer::new(1 << 20, 1);
+        match plan.publish(&family, snapshot, &layer, deadline, &|| false) {
+            Ok(clean::Written::Cleaned(cleaned)) => cleaned,
+            _ => panic!("expected cleaned segments"),
+        }
+    };
+    let all = clean(&two_victims(), None);
+    assert!(all.victims.len() > 1, "{all:?}");
+
+    let fixture = two_victims();
+    let before = visible(&fixture.store.bind(&fixture.roots[0]).view().unwrap());
+    let fewer = clean(&fixture, Some(all.bytes_written - 1));
+    assert!(fewer.victims.len() < all.victims.len(), "{fewer:?}");
+    let rest = clean(&fixture, None);
+    assert!(!rest.victims.is_empty());
+    assert_eq!(
+        visible(&fixture.store.bind(&fixture.roots[0]).view().unwrap()),
+        before
+    );
+}
+
+#[test]
 fn cleaning_recovers_after_writer_exits_with_a_complete_staged_segment() {
     const ENV: &str = "AFT_CLEANING_CRASH_COPY";
     if let Some(dir) = std::env::var_os(ENV) {
