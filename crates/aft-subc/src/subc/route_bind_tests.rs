@@ -3108,7 +3108,10 @@ fn unchanged_bind_passes_a_waiting_settings_change_and_then_follows_it() {
         still_in_force,
         "the unchanged bind saw the settings in force"
     );
-    assert_eq!(in_force.file_access.outside_project, OutsideProject::Ask);
+    assert_eq!(
+        in_force.file_access.outside_project,
+        OutsideProject::AskToChange
+    );
 
     let changing = changing.blocking_recv().unwrap();
     assert!(changing.success, "{}", changing.data);

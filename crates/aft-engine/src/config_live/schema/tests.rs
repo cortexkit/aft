@@ -988,7 +988,7 @@ fn outside_project_declaration_is_simple_live_and_user_only() {
     let outside = &fields["file_access"]["properties"]["outside_project"];
     assert_eq!(fields["file_access"]["title"], "File access");
     assert_eq!(outside["title"], "Access outside the project");
-    assert_eq!(outside["default"], "ask");
+    assert_eq!(outside["default"], "ask_to_change");
     assert_eq!(outside["x-ck-level"], "simple");
     assert_eq!(outside["x-ck-apply"], "live");
     assert_eq!(outside["x-ck-layers"], json!(["user"]));
@@ -1003,7 +1003,7 @@ fn outside_project_declaration_is_simple_live_and_user_only() {
     }
 
     let context = ValidationContext::default();
-    for setting in ["allow", "ask", "refuse"] {
+    for setting in ["allow", "ask_to_change", "ask", "refuse"] {
         for value in [
             json!({"file_access": {"outside_project": setting}}),
             json!({"harnesses": {"opencode": {"file_access": {"outside_project": setting}}}}),
@@ -1739,7 +1739,12 @@ fn config_settings_page_descriptions_and_choice_names() {
         ),
         (
             "file_access.outside_project",
-            &[("allow", "Allow"), ("ask", "Ask me"), ("refuse", "Refuse")][..],
+            &[
+                ("allow", "Allow"),
+                ("ask_to_change", "Ask before a change"),
+                ("ask", "Ask before reading too"),
+                ("refuse", "Refuse"),
+            ][..],
         ),
         (
             "sandbox.profile.worker",

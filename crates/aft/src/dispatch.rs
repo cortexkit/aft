@@ -307,7 +307,7 @@ mod config_pin_tests {
         .with_test_checkpoint_store();
         assert_eq!(
             ctx.config().file_access.outside_project,
-            aft_base::config::OutsideProject::Ask
+            aft_base::config::OutsideProject::AskToChange
         );
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_in_probe = Arc::clone(&seen);

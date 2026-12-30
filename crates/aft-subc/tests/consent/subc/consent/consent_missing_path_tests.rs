@@ -72,6 +72,9 @@ async fn consent_worker_missing_path_without_checkout_counterpart_skips_ask() {
 async fn consent_head_reader_missing_outside_paths_do_not_hold() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     set_hold_budget_for_test(Some(Duration::from_millis(300)));
     remote_policy::catalog(json!({"preset":"reader"}), &f.head, &f.ctx).unwrap();
     let missing = f.dir.path().join("missing");
@@ -161,6 +164,9 @@ async fn consent_head_reader_missing_outside_paths_do_not_hold() {
 async fn consent_head_outside_missing_write_and_dangling_link_still_hold() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     set_hold_budget_for_test(Some(Duration::from_millis(300)));
     let missing = f.dir.path().join("missing.txt");
     let link = f.dir.path().join("dangling.txt");
@@ -190,6 +196,9 @@ async fn consent_head_read_under_inaccessible_outside_parent_still_holds() {
 
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     set_hold_budget_for_test(Some(Duration::from_millis(300)));
     let parent = f.dir.path().join("inaccessible");
     std::fs::create_dir(&parent).unwrap();

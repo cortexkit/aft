@@ -414,7 +414,7 @@ fn deferred_grep_preserves_bytes_and_admission_order_without_blocking_status() {
                 release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                 assert_eq!(
                     ctx.config().file_access.outside_project,
-                    aft_base::config::OutsideProject::Ask
+                    aft_base::config::OutsideProject::AskToChange
                 );
             }));
         });

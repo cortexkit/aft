@@ -488,12 +488,11 @@ pub fn plugin_call_for_test() -> AskRouteGuard {
     }))
 }
 
-fn route_requires_ask_refusal() -> bool {
-    ASK_ROUTE.with(|slot| {
-        matches!(
-            slot.borrow().as_ref(),
-            Some(AskRoute::Unavailable | AskRoute::Fork { .. } | AskRoute::Deny)
-        )
+fn route_requires_ask_refusal(allow_head_read: bool) -> bool {
+    ASK_ROUTE.with(|slot| match slot.borrow().as_ref() {
+        Some(AskRoute::Fork { .. } | AskRoute::Deny) => true,
+        Some(AskRoute::Unavailable) => !allow_head_read,
+        _ => false,
     })
 }
 
@@ -551,8 +550,8 @@ pub enum ScopeGrantsDenial {
 /// What a route does with a path outside every one of its roots.
 ///
 /// The user-facing spelling is `file_access.outside_project`:
-/// [`OutsideRoots::from_config`] is the one place the engine reads it, and
-/// every check that used to test the setting asks this rule instead.
+/// [`OutsideRoots::from_config`] is the baseline. A main agent's file reads
+/// can have a separate allowance without changing writes or delegation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OutsideRoots {
     /// An outside path that would ask can proceed without a question.
@@ -570,11 +569,11 @@ pub enum OutsideRoots {
 }
 
 impl OutsideRoots {
-    /// Map the user setting to the policy used by path checks.
+    /// Map the user setting without granting the main agent's read allowance.
     pub fn from_config(config: &Config) -> Self {
         match config.file_access.outside_project {
             OutsideProject::Allow => Self::Allow,
-            OutsideProject::Ask => Self::Ask,
+            OutsideProject::AskToChange | OutsideProject::Ask => Self::Ask,
             OutsideProject::Refuse => Self::Deny,
         }
     }
@@ -719,6 +718,7 @@ enum FloorView {
 enum PathCheck<'a> {
     Unresolved,
     Resolved,
+    NetworkShare,
     Walk(&'a aft_base::live_db_files::WalkSidecarRefresh),
     DelegatedCapability,
 }
@@ -759,12 +759,11 @@ pub(crate) use crate::error::aft_storage_denial_message;
 pub struct AccessPolicy {
     pub roots: Vec<PathBuf>,
     pub mode: ApprovalMode,
-    /// The rule for paths outside every root. `Allow` only ever comes from the
-    /// person's own `file_access.outside_project` setting: the default is to
-    /// ask, and a project's settings file can't set it. A host that asks about
+    /// The baseline for paths outside every root. A host that asks about
     /// outside folders itself (OpenCode, Pi) is an [`AskRoute`], and what it
     /// approved for one call is there too, not here.
     pub outside: AccessDecision,
+    allow_outside_file_reads: bool,
     pub absolute_floor: Vec<PathBuf>,
     /// Every listed login of the person, for file tools only.
     logins: LoginFloor,
@@ -1024,6 +1023,7 @@ impl AccessPolicy {
             },
             roots,
             outside: OutsideRoots::from_config(config).decision(config.project_root.is_some()),
+            allow_outside_file_reads: false,
             absolute_floor,
             logins,
             floor_rules,
@@ -1066,7 +1066,29 @@ impl AccessPolicy {
     /// which only decides about saved permissions and library reads.
     pub fn limit_to_worker(&mut self) {
         self.worker = true;
-        self.outside = worker_outside(self.outside.clone());
+        self.set_outside(worker_outside(self.outside.clone()));
+    }
+
+    /// Install the read allowance for a call running as a verified main agent.
+    pub fn allow_head_file_reads(&mut self) {
+        self.allow_outside_file_reads = !self.worker && self.scope_grants_denial.is_none();
+    }
+
+    /// Override outside access for all operations, including any read allowance.
+    pub fn set_outside(&mut self, decision: AccessDecision) {
+        self.outside = decision;
+        self.allow_outside_file_reads = false;
+    }
+
+    pub fn outside_for_file_operation(&self, operation: AccessOperation) -> AccessDecision {
+        if operation == AccessOperation::Read
+            && self.allow_outside_file_reads
+            && self.outside == AccessDecision::Ask
+        {
+            AccessDecision::Allow
+        } else {
+            self.outside.clone()
+        }
     }
 
     fn install_scope_grants_from(
@@ -1118,6 +1140,7 @@ impl AccessPolicy {
     /// A permission to read the whole shared folder still requires that check.
     pub fn reads_through_head_temp(&self, path: &Path) -> bool {
         self.head_temp
+            && !self.allow_outside_file_reads
             && self
                 .standalone_temp_roots
                 .iter()
@@ -1284,7 +1307,7 @@ impl AccessPolicy {
                 operation,
                 path,
                 false,
-                PathCheck::Resolved,
+                PathCheck::NetworkShare,
                 None,
                 FloorView::FileTools,
             )
@@ -1307,6 +1330,13 @@ impl AccessPolicy {
         }
         // A plugin's guards come first, whatever else opens the path.
         let delegated = matches!(check, PathCheck::DelegatedCapability);
+        let file_operation = matches!(view, FloorView::FileTools)
+            && !matches!(
+                check,
+                PathCheck::DelegatedCapability | PathCheck::NetworkShare
+            );
+        let head_read =
+            file_operation && operation == AccessOperation::Read && self.allow_outside_file_reads;
         let admitted = self.admitted_without_temp(
             operation,
             path,
@@ -1326,10 +1356,13 @@ impl AccessPolicy {
                     temp::TempReason::OtherSessionScratch,
                 )));
             }
-            if self
-                .standalone_temp_guard_roots
-                .iter()
-                .any(|root| path.starts_with(root))
+            // Ordinary reads don't need the temporary-folder exception when
+            // allowed outside the project. Other sessions' scratch stays closed.
+            if !(self.head_temp && head_read)
+                && self
+                    .standalone_temp_guard_roots
+                    .iter()
+                    .any(|root| path.starts_with(root))
             {
                 // Listing or searching the root is fine: the tools leave out
                 // the files in it that these guards close.
@@ -1384,15 +1417,20 @@ impl AccessPolicy {
                 temp::TempReason::OtherAccount,
             )))
         } else {
-            // Allow skips the question that a grant would answer. It doesn't
-            // stand in for a capability to delegate. Callers denied saved
-            // grants or unable to ask also keep their existing Ask behavior.
-            let outside = if self.outside == AccessDecision::Allow
-                && (delegated || scope_denial.is_some() || route_requires_ask_refusal())
+            // An outside allowance isn't a capability to pass to a worker.
+            // A program acting for a verified head can use its read allowance
+            // even if the program cannot ask the person for permission.
+            let outside = if file_operation {
+                self.outside_for_file_operation(operation)
+            } else {
+                self.outside.clone()
+            };
+            let outside = if outside == AccessDecision::Allow
+                && (delegated || scope_denial.is_some() || route_requires_ask_refusal(head_read))
             {
                 AccessDecision::Ask
             } else {
-                self.outside.clone()
+                outside
             };
             match (self.mode, outside, scope_denial) {
                 (ApprovalMode::FullAccess, AccessDecision::Ask, _) => AccessDecision::Allow,
@@ -1573,7 +1611,10 @@ impl AccessPolicy {
         check: PathCheck<'_>,
         view: FloorView,
     ) -> Option<PolicyFloor> {
-        let resolved = matches!(check, PathCheck::Resolved | PathCheck::Walk(_));
+        let resolved = matches!(
+            check,
+            PathCheck::Resolved | PathCheck::NetworkShare | PathCheck::Walk(_)
+        );
         let contains = if resolved {
             floor_contains_resolved
         } else {
@@ -2273,6 +2314,61 @@ impl crate::read_policy::StoragePathPolicy for StoragePaths {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn outside_project_read_allowance_does_not_open_network_shares_or_delegation() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::policy_path::policy_path(dir.path());
+        let root = home.join("project");
+        let config = Config {
+            project_root: Some(root.clone()),
+            ..Config::default()
+        };
+        let mut policy =
+            AccessPolicy::from_config(&config, &home.join("storage"), vec![root], &home);
+        policy.allow_head_file_reads();
+        let outside = home.join("outside");
+        assert_eq!(
+            policy.decide_resolved(AccessOperation::Read, &outside, false),
+            AccessDecision::Allow
+        );
+        assert_eq!(
+            policy.decide_by_text(AccessOperation::Read, &outside),
+            AccessDecision::Ask
+        );
+        assert_eq!(
+            policy.decide_capability(AccessOperation::Read, GrantKind::Subtree, &outside),
+            AccessDecision::Ask
+        );
+        assert_eq!(
+            policy.decide_resolved(AccessOperation::Write, &outside, false),
+            AccessDecision::Ask
+        );
+        for route in [
+            AskRoute::Fork {
+                tool: "read".into(),
+            },
+            AskRoute::Deny,
+        ] {
+            let _route = ask_route_guard(Some(route));
+            assert_eq!(
+                policy.decide_resolved(AccessOperation::Read, &outside, false),
+                AccessDecision::Ask
+            );
+        }
+        let temp = home.join("temp");
+        let scratch = temp.join("other-sessions");
+        policy.allow_head_temp(Some(&[temp]));
+        policy.standalone_managed_temp_roots = vec![scratch.clone()];
+        let path = scratch.join("output.txt");
+        assert_eq!(
+            policy.decide_resolved(AccessOperation::Read, &path, false),
+            AccessDecision::Deny(AccessDenial::UnsafeTemp(temp::TempDenial::new(
+                &path,
+                temp::TempReason::OtherSessionScratch
+            )))
+        );
+    }
+
     #[test]
     fn outside_project_allow_does_not_create_delegable_capabilities() {
         use super::*;

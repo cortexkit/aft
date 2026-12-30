@@ -196,7 +196,8 @@ fn pending_finalization_retains_admission_config() {
     });
     finalize_ready_pending(&ctx, &mut pending, |_| {
         assert!(
-            ctx.config().file_access.outside_project == aft_base::config::OutsideProject::Ask,
+            ctx.config().file_access.outside_project
+                == aft_base::config::OutsideProject::AskToChange,
             "finalization must use admission config"
         );
         Ok(())

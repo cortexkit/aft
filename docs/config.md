@@ -16,8 +16,8 @@ that file exists when AFT starts. It replaces `aft.jsonc` for the whole run;
 the two files are never merged. Standalone AFT and the OpenCode and Pi plugins
 continue to use `aft.jsonc` and never read `aft.module.jsonc`.
 
-Agents may read and edit files in the CortexKit settings folder after you allow it, or without a
-question if `file_access.outside_project` is `allow`. That includes any key or token files still there:
+By default, a Fonso can read files in the CortexKit settings folder and asks before changing them.
+With `file_access.outside_project: allow`, it can also change them without asking. That includes any key or token files still there:
 secrets belong in the vault, never in the settings folder. When Subconscious's settings
 protection is on, an edit of a module's file that waits for approval becomes a proposal
 for you, and an agent's file tools edit that file without asking for access first.
@@ -472,12 +472,12 @@ Omit an optional setting instead of using `null`.
                                         // Measured 2026-09: longer bodies did not improve retrieval.
   },
 
-  // Choose whether AFT allows access outside the project ("allow"), asks you
-  // ("ask"), or refuses access ("refuse"). This applies to reads and writes,
-  // of main agents under CortexKit too. A change counts at once.
+  // Outside the project a Fonso reads without asking and asks before a change
+  // ("ask_to_change", the default). Use "ask" to ask before reading too, or
+  // choose "allow" or "refuse". A setting change counts at once for new calls.
   // An existing grant can still permit access, and other safety checks still
-  // apply: file tools never open your login files. Default: "ask". Set this in user config only.
-  "file_access": { "outside_project": "ask" },
+  // apply: file tools never open your login files. Set this in user config only.
+  "file_access": { "outside_project": "ask_to_change" },
 
   "pi": {
     // Plain Pi: ask in Pi's own terminal UI before an AFT tool reaches a path
@@ -967,13 +967,15 @@ When OpenCode and Pi use AFT through the CortexKit service on macOS, Linux, or W
 
 ## Saved folder access
 
-When an agent's tool reaches a folder outside what its session may use, AFT asks you through a folder-access card in the CortexKit apps. An answer you save there is kept for that agent or worker until its session ends. Under the daemon, the apps' Permissions pages list these saved answers (one row per folder per agent or worker) and can revoke them. A revoke takes effect at once: the next tool call asks again, and shell commands still running with that folder in their sandbox are stopped and end as `killed (folder access revoked)`. Commands running on a build server (`runon`) work on a copy of the checkout outside this machine's sandbox and are not stopped. Grants saved before AFT recorded grant times show the time of the upgrade instead.
+With the default `file_access.outside_project: ask_to_change`, a Fonso's file tools read outside the project without asking and ask before writing, moving or deleting files there. On Windows, a network folder still asks the first time, because opening it signs you in to that server. Workers still ask as before. Standalone AFT and the OpenCode, Pi and OMP plugins treat `ask_to_change` as `ask`; their host's permission rules still apply. The setting does not open protected paths or give a Fonso permission to hand outside folders to a worker.
+
+When a file tool needs permission, AFT asks through a folder-access card in the CortexKit apps. An answer you save there is kept for that agent or worker until its session ends. Under the daemon, the apps' Permissions pages list these saved answers (one row per folder per agent or worker) and can revoke them. A revoke takes effect at once: the next tool call needs the permission again if no other rule opens the folder, and shell commands still running with that folder in their sandbox are stopped and end as `killed (folder access revoked)`. Commands running on a build server (`runon`) work on a copy of the checkout outside this machine's sandbox and are not stopped. Grants saved before AFT recorded grant times show the time of the upgrade instead.
 
 For a head agent's read or change, **Always allow** can offer a choice of eligible folders. The Git repository around the file is suggested if it is eligible; otherwise the suggestion is the file's folder. For a file under your home folder, the choices never include home itself. With older versions of Approvals or the app, the card offers only the suggested folder. A file directly in your home folder or in a system folder such as `/etc` still gets a file-only card. Saved permissions do not change the rules for protected files.
 
 With `file_access.outside_project: ask`, head agents can use AFT's read-only tools without a folder-access card in the main checkout and linked worktrees of their own Git repository, in the folders that you approved for their project, and in the Rust library sources (Cargo's registry and Git checkouts, and the installed toolchains). They can also read and write their account's entries in the temporary folder, including in the shared `/tmp` and `/var/tmp` on Linux and macOS (`/private/tmp` and `/private/var/tmp` on macOS). AFT judges a link by where it leads. If a card remains for a file directly in a shared temporary folder, it can offer the whole folder. That answer can let the agent read another account's files where the operating system permits it, but not change them. It does not open other sessions' scratch folders, databases, hard-linked files, or special files; a search of the folder leaves them out.
 
-When a project folder is no longer approved, its reads ask again within about a minute, or five minutes at the latest. Protected paths and `file_access.outside_project: refuse` still take precedence. None of these automatic allowances lets shell commands use a folder, or lets a head pass it on to a worker. Workers read the Rust library sources without a card, and nothing else in this list.
+With `ask`, when a project folder is no longer approved, its reads ask again within about a minute, or five minutes at the latest. Protected paths and `file_access.outside_project: refuse` still take precedence. None of these automatic allowances lets shell commands use a folder, or lets a head pass it on to a worker. Workers read the Rust library sources without a card, and nothing else in this list.
 
 ## Native command sandbox
 

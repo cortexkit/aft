@@ -1,8 +1,8 @@
 type ConfigObject = Record<string, unknown>;
 
-export const OUTSIDE_PROJECT_VALUES = ["allow", "ask", "refuse"] as const;
+export const OUTSIDE_PROJECT_VALUES = ["allow", "ask_to_change", "ask", "refuse"] as const;
 export type OutsideProject = (typeof OUTSIDE_PROJECT_VALUES)[number];
-export const DEFAULT_OUTSIDE_PROJECT: OutsideProject = "ask";
+export const DEFAULT_OUTSIDE_PROJECT: OutsideProject = "ask_to_change";
 export const USER_ONLY_CONFIG_REASON =
   "security: this setting only honors user-level config and project values are ignored";
 const TOP_LEVEL_ONLY_CONFIG_REASON =

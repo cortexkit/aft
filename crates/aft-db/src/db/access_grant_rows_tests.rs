@@ -300,6 +300,48 @@ fn scope_config_reopens_outside_project_policy_without_defaulting() {
 }
 
 #[test]
+fn scope_config_with_ask_to_change_is_readable_as_ask_on_rollback() {
+    use crate::config::OutsideProject;
+
+    #[derive(serde::Deserialize)]
+    struct OldSnapshot {
+        file_access: OldFileAccess,
+    }
+    #[derive(serde::Deserialize)]
+    struct OldFileAccess {
+        outside_project: OldOutsideProject,
+    }
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum OldOutsideProject {
+        Allow,
+        Ask,
+        Refuse,
+    }
+
+    let (_dir, conn) = fixture();
+    let scope = key("head", 7);
+    let mut config = Config::default();
+    config.file_access.outside_project = OutsideProject::AskToChange;
+    register_scope(&conn, &scope, None, &config).unwrap();
+
+    let raw: String = conn
+        .query_row(
+            "SELECT config FROM access_scopes WHERE scope_ref = 'head'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let old: OldSnapshot = serde_json::from_str(&raw).unwrap();
+    assert_eq!(old.file_access.outside_project, OldOutsideProject::Ask);
+    let restored = store::scope_config(&conn, &scope).unwrap().unwrap();
+    assert_eq!(
+        restored.file_access.outside_project,
+        OutsideProject::AskToChange
+    );
+}
+
+#[test]
 fn grant_rows_name_agent_and_worker_holders() {
     let (dir, conn) = fixture();
     store::insert_from_card(

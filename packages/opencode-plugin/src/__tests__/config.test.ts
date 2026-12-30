@@ -1373,10 +1373,10 @@ describe("loadAftConfig", () => {
   });
 
   test("the OpenCode schema accepts outside_project values, not the retired flag", () => {
-    for (const outside_project of ["allow", "ask", "refuse"]) {
-      expect(AftConfigSchema.parse({ file_access: { outside_project } }).file_access).toEqual({
-        outside_project,
-      });
+    for (const outside_project of ["allow", "ask_to_change", "ask", "refuse"]) {
+      const file_access = { outside_project };
+      expect(AftConfigSchema.parse({ file_access }).file_access).toEqual(file_access);
+      expect(AftConfigSchema.safeParse({ harnesses: { opencode: { file_access } } }).success).toBe(true);
     }
     expect(AftConfigSchema.safeParse({ restrict_to_project_root: true }).success).toBe(false);
     expect(
@@ -1393,7 +1393,7 @@ describe("loadAftConfig", () => {
     );
     writeFileSync(
       fixture.projectConfigPath,
-      JSON.stringify({ file_access: { outside_project: "allow" } }),
+      JSON.stringify({ file_access: { outside_project: "ask_to_change" } }),
     );
 
     const result = runConfigLoader(fixture.projectDirectory, {

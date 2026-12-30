@@ -31,10 +31,10 @@
   },
   "/properties/file_access/properties/outside_project": {
     "x-ck-bound": "raise_only",
-    "x-ck-ordering": ["allow", "ask", "refuse"],
+    "x-ck-ordering": ["allow", "ask_to_change", "ask", "refuse"],
     "x-ck-safety": {
       "open": { "value": "allow", "line": "File tools reach any folder without asking" },
-      "balanced": { "value": "ask", "line": "File tools ask before leaving the project" },
+      "balanced": { "value": "ask_to_change", "line": "File tools read outside the project without asking, and ask before a change" },
       "careful": { "value": "ask", "line": "File tools ask before leaving the project" },
       "locked": { "value": "refuse", "line": "File tools stay inside the project" }
     }

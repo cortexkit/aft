@@ -10,7 +10,7 @@
   "experimental_bash_rewrite": false,
   "experimental_lsp_ty": true,
   "file_access": {
-    "outside_project": "ask"
+    "outside_project": "ask_to_change"
   },
   "indexes": {
     "callgraph": true,

@@ -49,7 +49,7 @@
 /experimental: all
 /experimental/lsp_ty: all
 /file_access: all
-/file_access/outside_project: user raise_only ["allow","ask","refuse"]
+/file_access/outside_project: user raise_only ["allow","ask_to_change","ask","refuse"]
 /format_on_edit: all
 /formatter: all
 /formatter/*: all

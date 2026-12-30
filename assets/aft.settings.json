@@ -402,9 +402,9 @@
       "type": "object",
       "properties": {
         "outside_project": {
-          "description": "Choose whether AFT's file tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.",
+          "description": "Choose what AFT's file tools may do outside the project. With `ask_to_change`, a Fonso reads there without a question and asks you before it writes, moves or deletes something. With `ask`, it asks before reading, too. Workers always ask. Saved logins stay closed in every case. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.",
           "type": "string",
-          "default": "ask",
+          "default": "ask_to_change",
           "title": "Access outside the project",
           "x-ck-layers": [
             "user"
@@ -412,6 +412,7 @@
           "x-ck-bound": "raise_only",
           "x-ck-ordering": [
             "allow",
+            "ask_to_change",
             "ask",
             "refuse"
           ],
@@ -421,8 +422,8 @@
               "line": "File tools reach any folder without asking"
             },
             "balanced": {
-              "value": "ask",
-              "line": "File tools ask before leaving the project"
+              "value": "ask_to_change",
+              "line": "File tools read outside the project without asking, and ask before a change"
             },
             "careful": {
               "value": "ask",
@@ -440,8 +441,12 @@
               "title": "Allow"
             },
             {
+              "const": "ask_to_change",
+              "title": "Ask before a change"
+            },
+            {
               "const": "ask",
-              "title": "Ask me"
+              "title": "Ask before reading too"
             },
             {
               "const": "refuse",
@@ -3913,10 +3918,11 @@
               "type": "object",
               "properties": {
                 "outside_project": {
-                  "description": "Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`.",
+                  "description": "Choose what AFT's file tools may do outside the project. With `ask_to_change`, a Fonso reads there without a question and asks you before it writes, moves or deletes something. With `ask`, it asks before reading, too. Workers always ask. Saved logins stay closed in every case. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.",
                   "type": "string",
                   "enum": [
                     "allow",
+                    "ask_to_change",
                     "ask",
                     "refuse"
                   ],

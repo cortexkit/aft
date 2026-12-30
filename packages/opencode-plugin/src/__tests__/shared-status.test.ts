@@ -48,12 +48,12 @@ const baseResponse = Object.freeze({
 
 describe("coerceAftStatus", () => {
   test("reports file_access.outside_project and ignores the retired flag", () => {
-    for (const outside_project of ["allow", "ask", "refuse"] as const) {
+    for (const outside_project of ["allow", "ask_to_change", "ask", "refuse"] as const) {
       const { features } = coerceAftStatus({ features: { file_access: { outside_project } } });
       expect(features.file_access.outside_project).toBe(outside_project);
     }
     const { features } = coerceAftStatus({ features: { restrict_to_project_root: true } });
-    expect(features.file_access.outside_project).toBe("ask");
+    expect(features.file_access.outside_project).toBe("ask_to_change");
     expect(features).not.toHaveProperty("restrict_to_project_root");
   });
   test("preserves known history counts and keeps null or missing counts unknown", () => {
