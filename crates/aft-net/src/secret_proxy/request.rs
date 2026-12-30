@@ -311,6 +311,8 @@ async fn prepare_and_send(
         return Err(Refusal::for_label(Reason::BodyInvalid, &label));
     }
     drop(structure);
+    #[cfg(unix)]
+    state.prime_saved(authority).await?;
     let mut budget = state.approvals.budget();
     // Finish verified TLS before any releasing call. Approval waits check or
     // renew the connection before each further ask, because every ask can
@@ -746,6 +748,18 @@ async fn prepare_and_send(
         }
         if !state.generation_valid() {
             return Err(Refusal::new(Reason::GenerationInvalid));
+        }
+        #[cfg(unix)]
+        for (rule, outcome) in rules.iter().zip(&plan.labels) {
+            if outcome.is_substituted() {
+                state.note_dispatch(
+                    authority,
+                    super::CredentialSelector::Saved {
+                        label: rule.label.clone(),
+                        target: addressed.clone(),
+                    },
+                )?;
+            }
         }
         audit
             .decide(&rules, &plan.labels)

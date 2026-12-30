@@ -43,6 +43,8 @@ pub(super) async fn forward(
         .get::<GitPeer>()
         .filter(|peer| local.recheck(peer))
         .cloned();
+    #[cfg(unix)]
+    state.prime_git(authority, peer.as_ref()).await?;
     let websocket = request
         .headers()
         .get("upgrade")
@@ -93,7 +95,12 @@ pub(super) async fn forward(
             .position(|operation| operation.key == key)
             .unwrap_or_else(|| {
                 first = true;
-                operations.push(Operation { key, header: None });
+                operations.push(Operation {
+                    key,
+                    header: None,
+                    #[cfg(unix)]
+                    selector: None,
+                });
                 operations.len() - 1
             });
         Some(index)
@@ -119,6 +126,13 @@ pub(super) async fn forward(
             || state.stopped.load(Ordering::Acquire)
         {
             return Err(ProxyRefusal::new(Reason::GenerationInvalid));
+        }
+        #[cfg(unix)]
+        if let Some(selector) = operations.as_ref().unwrap()[index.unwrap()]
+            .selector
+            .clone()
+        {
+            state.note_dispatch(authority, selector)?;
         }
         dispatch(upstream, outbound, authority, cached.unwrap())?
     } else {
@@ -181,6 +195,18 @@ pub(super) async fn forward(
                                 state
                                     .install_basic_payload("git", &header[6..])
                                     .map_err(|_| Refusal::SecretNotMaskable)?;
+                                #[cfg(unix)]
+                                {
+                                    let selector = super::CredentialSelector::Git {
+                                        path: endpoint.request_path().to_owned(),
+                                        push: endpoint.operation()
+                                            == crate::local_secret::GitOperation::Push,
+                                    };
+                                    state
+                                        .note_dispatch(authority, selector.clone())
+                                        .map_err(|_| Refusal::SecretNotMaskable)?;
+                                    operations.as_mut().unwrap()[index].selector = Some(selector);
+                                }
                                 let reply = dispatch(
                                     upstream,
                                     retry,

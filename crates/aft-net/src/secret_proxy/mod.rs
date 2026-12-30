@@ -61,9 +61,13 @@
 //! refused once the command holds a key.
 
 mod audit;
+#[cfg(unix)]
+mod continuity;
 mod diagnostics;
 mod git;
 mod git_request;
+#[cfg(unix)]
+mod handover;
 mod limits;
 mod local;
 mod peer;
@@ -152,6 +156,8 @@ impl ProxyConfig {
         }
     }
 }
+#[cfg(unix)]
+pub use continuity::{Continuity, CredentialSelector, DispatchJournal, DispatchUse};
 pub use git::GitApproval;
 pub use local::{GitPeer, LocalDelivery};
 
@@ -224,6 +230,8 @@ pub(crate) struct State {
     patterns: Mutex<Vec<(String, Zeroizing<Vec<u8>>)>>,
     unfilled: Mutex<unfilled::Unfilled>,
     ports: ports::KnownPorts,
+    #[cfg(unix)]
+    continuity: std::sync::OnceLock<Continuity>,
     #[cfg(any(test, feature = "test-support"))]
     headers_sensitive: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
@@ -400,6 +408,8 @@ pub struct SecretProxy {
     state: Arc<State>,
     stop: watch::Sender<bool>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    listener_copy: Arc<Mutex<Option<std::net::TcpListener>>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -468,6 +478,15 @@ impl SecretProxy {
         upstream: rustls::ClientConfig,
         local: Option<LocalDelivery>,
     ) -> Result<Self, ProxyError> {
+        Self::start_bound(config, upstream, local, None)
+    }
+
+    fn start_bound(
+        config: ProxyConfig,
+        upstream: rustls::ClientConfig,
+        local: Option<LocalDelivery>,
+        restored: Option<BoundProxy>,
+    ) -> Result<Self, ProxyError> {
         protect_secret_process()?;
         if !cfg!(any(target_os = "linux", target_os = "macos"))
             && !(cfg!(windows) && local.is_some())
@@ -485,28 +504,21 @@ impl SecretProxy {
             return Err(ProxyError::InvalidRules);
         }
         aft_base::platform_tls::install_default_provider();
-        let mut params = CertificateParams::new(Vec::new())
-            .map_err(|_| ProxyError::Initialization("certificate"))?;
-        params.distinguished_name = rcgen::DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, "AFT per-command secret proxy CA");
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params.key_usages = vec![
-            rcgen::KeyUsagePurpose::KeyCertSign,
-            rcgen::KeyUsagePurpose::DigitalSignature,
-        ];
-        let ca_key =
-            KeyPair::generate().map_err(|_| ProxyError::Initialization("certificate key"))?;
-        let ca = params
-            .self_signed(&ca_key)
-            .map_err(|_| ProxyError::Initialization("certificate signature"))?;
-        let ca_pem = ca.pem();
-        let mut random = Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut random[..])
-            .map_err(|_| ProxyError::Initialization("random numbers"))?;
-        let token =
-            Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&random[..]));
+        let bound = match restored {
+            Some(bound) => bound,
+            None => BoundProxy::fresh()?,
+        };
+        #[cfg(unix)]
+        let continuity = bound.continuity;
+        let BoundProxy {
+            listener,
+            ca,
+            ca_key,
+            ca_pem,
+            token,
+            leader,
+            ..
+        } = bound;
         let expected_auth = basic_credentials(&token)?;
         let stopped = Arc::new(AtomicBool::new(false));
         let cancelled = stopped.clone();
@@ -536,6 +548,8 @@ impl SecretProxy {
             patterns: Mutex::new(Vec::new()),
             unfilled: Mutex::default(),
             ports: ports::KnownPorts::default(),
+            #[cfg(unix)]
+            continuity: continuity.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
             #[cfg(any(test, feature = "test-support"))]
             headers_sensitive: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -553,8 +567,23 @@ impl SecretProxy {
             #[cfg(all(test, unix))]
             test_accept_gate: Mutex::default(),
         });
-        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|_| ProxyError::Initialization("local port"))?;
+        if let Some((pid, start)) = leader {
+            if peer::process_start_time(pid) != Some(start) || !peer::is_session_leader(pid) {
+                return Err(ProxyError::InvalidSession);
+            }
+            if let Some(local) = &state.local {
+                local.arm(u32::try_from(pid).map_err(|_| ProxyError::InvalidSession)?)?;
+                if local
+                    .call_session()
+                    .is_none_or(|session| session.leader().start_time != start)
+                {
+                    return Err(ProxyError::InvalidSession);
+                }
+            } else {
+                state.session_birth.store(start, Ordering::Release);
+                state.session.store(pid, Ordering::Release);
+            }
+        }
         listener
             .set_nonblocking(true)
             .map_err(|_| ProxyError::Initialization("local port settings"))?;
@@ -571,10 +600,18 @@ impl SecretProxy {
             .map_err(|_| ProxyError::Initialization("worker threads"))?;
         let (stop, receiver) = watch::channel(false);
         let shared = state.clone();
+        // A duplicate is optional: descriptor exhaustion must not change the
+        // decision to start the command or its original proxy.
+        #[cfg(unix)]
+        let listener_copy = Arc::new(Mutex::new(listener.try_clone().ok()));
+        #[cfg(unix)]
+        let worker_copy = listener_copy.clone();
         let thread = std::thread::Builder::new()
             .name("secret-proxy".into())
             .spawn(move || {
                 runtime.block_on(serve(listener, shared.clone(), receiver));
+                #[cfg(unix)]
+                worker_copy.lock().take();
                 shared.mark_stopped();
                 runtime.shutdown_timeout(Duration::from_secs(1));
                 shared.forget_keys();
@@ -591,6 +628,8 @@ impl SecretProxy {
             state,
             stop,
             thread: Some(thread),
+            #[cfg(unix)]
+            listener_copy,
         })
     }
 
@@ -723,6 +762,60 @@ impl SecretProxy {
     #[doc(hidden)]
     pub fn has_signer(&self) -> bool {
         self.state.ca_key.lock().is_some()
+    }
+}
+
+struct BoundProxy {
+    listener: std::net::TcpListener,
+    ca: rcgen::Certificate,
+    ca_key: KeyPair,
+    ca_pem: String,
+    token: Zeroizing<String>,
+    leader: Option<(i32, u64)>,
+    #[cfg(unix)]
+    continuity: Option<Continuity>,
+}
+
+impl BoundProxy {
+    fn signer(ca_key: &KeyPair) -> Result<rcgen::Certificate, ProxyError> {
+        let mut params = CertificateParams::new(Vec::new())
+            .map_err(|_| ProxyError::Initialization("certificate"))?;
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "AFT per-command secret proxy CA");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        params
+            .self_signed(ca_key)
+            .map_err(|_| ProxyError::Initialization("certificate signature"))
+    }
+
+    fn fresh() -> Result<Self, ProxyError> {
+        let ca_key =
+            KeyPair::generate().map_err(|_| ProxyError::Initialization("certificate key"))?;
+        let ca = Self::signer(&ca_key)?;
+        let ca_pem = ca.pem();
+        let mut random = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut random[..])
+            .map_err(|_| ProxyError::Initialization("random numbers"))?;
+        let token =
+            Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&random[..]));
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|_| ProxyError::Initialization("local port"))?;
+        Ok(Self {
+            listener,
+            ca,
+            ca_key,
+            ca_pem,
+            token,
+            leader: None,
+            #[cfg(unix)]
+            continuity: None,
+        })
     }
 }
 
@@ -902,6 +995,12 @@ async fn connect(
         return refused(Reason::HostMismatch);
     }
     let intercepted = state.opens(&authority).await;
+    #[cfg(unix)]
+    let intercepted = intercepted
+        || state
+            .continuity
+            .get()
+            .is_some_and(|journal| journal.contains(&authority));
     let git_peer: Option<GitPeer> = state.local.as_ref().and_then(|local| {
         let peer = local.git_peer(caller.as_ref()?)?;
         local.recheck(&peer).then_some(peer)

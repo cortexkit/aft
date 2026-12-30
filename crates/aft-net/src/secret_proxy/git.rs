@@ -44,4 +44,6 @@ impl OperationKey {
 pub(super) struct Operation {
     pub(super) key: OperationKey,
     pub(super) header: Option<Zeroizing<Vec<u8>>>,
+    #[cfg(unix)]
+    pub(super) selector: Option<super::CredentialSelector>,
 }
