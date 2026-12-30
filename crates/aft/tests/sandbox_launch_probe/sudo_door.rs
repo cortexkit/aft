@@ -487,6 +487,13 @@ fn assert_masked_file(f: &Fixture, name: &str, password: &str, expected: &[u8]) 
     let prefix = b"{{ck-secret:local-";
     let mut normalized = Vec::new();
     let mut rest = bytes.as_slice();
+    // The shim writes its own environment notices before sudo starts.
+    if name.ends_with("-err") {
+        while rest.starts_with(b"aft: ") {
+            let newline = rest.iter().position(|&byte| byte == b'\n').unwrap();
+            rest = &rest[newline + 1..];
+        }
+    }
     while let Some(i) = rest.windows(prefix.len()).position(|part| part == prefix) {
         normalized.extend_from_slice(&rest[..i]);
         let label = i + prefix.len();
