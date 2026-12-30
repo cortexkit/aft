@@ -78,6 +78,9 @@ impl CommandNames {
             {
                 names.insert(bytes.to_vec());
                 names.insert(short.to_vec());
+                if let Some(running) = pam.macos.then(|| macos_running_name(name)).flatten() {
+                    names.insert(running.into_bytes());
+                }
             }
         };
         for name in [basename(command), resolved.as_deref().and_then(file_name)]
@@ -114,6 +117,18 @@ fn shared_name(name: &str) -> bool {
                         .all(|byte| byte.is_ascii_digit() || byte == b'.')
         })
     })
+}
+
+/// The name of the process when a macOS program hands over to another one:
+/// `/bin/sh` runs the shell that a system link selects, and the `python3` of
+/// Apple and python.org runs `Python` from its framework.
+fn macos_running_name(name: &str) -> Option<String> {
+    if name == "sh" {
+        let selected = fs::read_link("/private/var/select/sh").ok();
+        let shell = selected.as_deref().and_then(file_name).unwrap_or("bash");
+        return Some(shell.to_owned());
+    }
+    (name.starts_with("python") && shared_name(name)).then(|| "Python".to_owned())
 }
 
 fn resolve(command: &str, cwd: &Path) -> Option<PathBuf> {
@@ -487,6 +502,67 @@ mod tests {
                 .0
                 .contains(b"python3".as_slice())
         );
+    }
+
+    #[test]
+    fn sudo_sign_knows_the_names_under_which_macos_runs_sh_and_python() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("sudo"), "auth required pam_permit.so\n").unwrap();
+        fs::write(root.join("report"), "#!/usr/bin/env python3\n").unwrap();
+        let shell = fs::read_link("/private/var/select/sh")
+            .ok()
+            .and_then(|path| file_name(&path).map(str::to_owned))
+            .unwrap_or_else(|| "bash".to_owned());
+        for (command, running) in [
+            ("/bin/sh", shell.as_str()),
+            ("python3", "Python"),
+            ("python3.13", "Python"),
+            ("./report", "Python"),
+        ] {
+            let names = |macos| CommandNames::collect(command, root, &Pam::load(root, macos)).0;
+            assert!(names(true).contains(running.as_bytes()), "{command}");
+        }
+        let elsewhere = CommandNames::collect("./report", root, &Pam::load(root, false)).0;
+        assert!(!elsewhere.contains(b"Python".as_slice()));
+
+        fs::write(root.join("sudo"), "auth required pam_exec.so /bin/check\n").unwrap();
+        let unsure = CommandNames::collect("/bin/sh", root, &Pam::load(root, true)).0;
+        assert!(unsure.is_empty(), "a PAM helper can run in the same shell");
+    }
+
+    #[test]
+    fn sudo_sign_sees_a_running_sh_script_by_its_real_process_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("sudo"), "auth required pam_permit.so\n").unwrap();
+        let script = root.join("read-a-line");
+        fs::write(&script, "#!/bin/sh\n: > ready\nread -r line\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let pam = Pam::load(root, cfg!(target_os = "macos"));
+        for (program, arguments) in [
+            (script.as_path(), &[][..]),
+            (Path::new("/bin/sh"), &["-c", ": > ready; read -r line"][..]),
+        ] {
+            let _ = fs::remove_file(root.join("ready"));
+            let mut child = std::process::Command::new(program)
+                .args(arguments)
+                .current_dir(root)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !root.join("ready").exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let names = CommandNames::collect(program.to_str().unwrap(), root, &pam);
+            let seen = Sign::new(child.id(), names).check();
+            let name = process(child.id()).and_then(|process| process.name);
+            drop(child.stdin.take());
+            child.wait().unwrap();
+            assert!(seen, "{} runs as {name:?}", program.display());
+        }
     }
 
     #[test]
