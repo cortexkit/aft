@@ -359,9 +359,8 @@ export async function prepareBridgeEnvironment(
   dependencies: BridgeBootstrapDependencies = defaultBridgeBootstrapDependencies,
 ): Promise<BridgeEnvironment> {
   const { config, notify } = options;
-  // With a subc connection file the daemon runs the binary and the plugin
-  // never spawns one (the transport factory fails loud instead of falling back
-  // to a standalone bridge), so resolving a local binary would be wasted work.
+  // Resolve a plugin-owned binary only for standalone operation. With a
+  // configured service, the transport asks for one if it confirms retirement.
   const usesSubc = Boolean(config.subc?.connection_file?.trim());
   const binaryPath = usesSubc ? null : await dependencies.resolveBinary(options.pluginVersion);
 
