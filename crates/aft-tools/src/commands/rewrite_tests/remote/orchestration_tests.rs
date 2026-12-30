@@ -2135,6 +2135,8 @@ async fn malformed_runon_vcpu_requests_are_refused_before_dispatch() {
         "linux,c",
         "linux,4c,2c",
         "linux,net,net",
+        "linux,offline,offline",
+        "linux,net,offline",
         "linux,unknown",
         "linux,0gb",
         "linux,1.5gb",
@@ -2146,9 +2148,11 @@ async fn malformed_runon_vcpu_requests_are_refused_before_dispatch() {
         "macos,16gb",
         "windows,4c",
         "windows,net",
+        "windows,offline",
         "windows,wat",
         "macos,4c",
         "macos,net",
+        "macos,offline",
         "macos,wat",
     ] {
         let response = handle_with_policy(
@@ -2159,12 +2163,15 @@ async fn malformed_runon_vcpu_requests_are_refused_before_dispatch() {
         assert!(!response.success, "{runon}: {response:?}");
         let message = response.data["message"].as_str().unwrap_or_default();
         assert!(message.contains(runon), "{runon}: {response:?}");
-        let reason = if matches!(runon, "windows,4c" | "windows,4c,16gb" | "macos,4c") {
-            "fixed at 4 vCPUs"
-        } else if runon == "windows,net" || runon == "macos,net" {
-            "no network"
-        } else {
-            "not valid"
+        let reason = match runon {
+            "windows,4c" | "windows,4c,16gb" | "macos,4c" => "fixed at 4 vCPUs",
+            "windows,net" | "windows,offline" => {
+                "Windows jobs never have network; use plain windows"
+            }
+            "macos,net" | "macos,offline" => "macOS jobs never have network; use plain macos",
+            "linux,net,offline" => "choose net or offline",
+            "linux,offline,offline" => "duplicate offline option",
+            _ => "not valid",
         };
         assert!(message.contains(reason), "{runon}: {response:?}");
     }
