@@ -38,6 +38,9 @@
 //!   `card-check-setting/v1` for Cingulate. Only a saved card of an earlier
 //!   version still has `require_presence: true`, which is sent only while the
 //!   catalog lists `card-presence/v1` (see [`presence`]).
+//!   A local head's file card can include `scopes` and `suggested_is` while
+//!   Approvals lists `folder-choice/v1`. Its `allow_scope` reply then names
+//!   the chosen scope in `granted_pattern`.
 //! - `consent.await {elicitation_id, timeout_ms}` returns the ask's record once
 //!   it leaves its pending states or the timeout (at most 120 s) passes.
 //! - `consent.withdraw {elicitation_id}` settles a pending ask as
@@ -61,6 +64,7 @@ pub(in crate::subc) mod test_hooks;
 pub(super) mod answers;
 #[path = "consent_expiry.rs"]
 pub(super) mod expiry;
+mod folder_choice;
 #[cfg(unix)]
 pub(super) mod password;
 #[path = "card_presence.rs"]
@@ -338,6 +342,10 @@ pub trait ConsentTransport: Send + Sync {
     }
 
     fn supports_card_words(&self, _timeout: Duration) -> presence::CapabilityFuture {
+        Box::pin(async { false })
+    }
+
+    fn supports_folder_choice(&self, _timeout: Duration) -> presence::CapabilityFuture {
         Box::pin(async { false })
     }
 
@@ -1030,6 +1038,18 @@ impl ConsentTransport for SharedSubcConsent {
         self.claims(&presence::LATE_ANSWERS, timeout)
     }
 
+    fn supports_folder_choice(&self, timeout: Duration) -> presence::CapabilityFuture {
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            tokio::time::timeout(timeout, transport.cingulate())
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                .is_some_and(folder_choice::advertised)
+        })
+    }
+
     fn call_with_receipt(&self, call: ConsentCall, receipt: ConsentReceipt) -> ConsentFuture {
         Box::pin(Arc::clone(&self.0).send_with_receipt(call, Some(receipt)))
     }
@@ -1569,6 +1589,7 @@ async fn try_apply_covering_grant(
         claim: Some(claim),
         approval_key: prep.call_key.clone(),
         escape_run_once: false,
+        saved_folder: None,
     })
 }
 
@@ -1618,6 +1639,7 @@ pub enum Hold {
         claim: Option<Arc<ClaimedAsk>>,
         approval_key: String,
         escape_run_once: bool,
+        saved_folder: Option<PathBuf>,
     },
     /// End the call with this response.
     Answer(Response),
@@ -2056,6 +2078,7 @@ where
             .unwrap_or_else(Instant::now),
     );
     let mut holder: Option<Arc<ClaimedAsk>> = None;
+    let mut saved_folders = Vec::new();
     let mut asked_again = false;
     loop {
         let budget = run_permission_budget(call);
@@ -2080,7 +2103,9 @@ where
                 claim,
                 approval_key,
                 escape_run_once,
+                saved_folder,
             } => {
+                saved_folders.extend(saved_folder);
                 if let Some(claim) = &claim {
                     claim.retry_after_deadline.store(false, Ordering::SeqCst);
                 }
@@ -2115,7 +2140,8 @@ where
                     })
                     .collect();
                 let running = rerun(approved_route(call, once), shell);
-                let Some((response, text)) = finish_approved_run(call, &route_hold, running).await
+                let Some((response, mut text)) =
+                    finish_approved_run(call, &route_hold, running).await
                 else {
                     // Drop what was approved for a run that nobody waits for.
                     if let Some(claim) = holder.take() {
@@ -2150,6 +2176,7 @@ where
                             // The approvals are used up by this run, whatever it returned.
                             claim.clear().await;
                         }
+                        folder_choice::append_saved_folders(&mut text, &saved_folders);
                         return Some((response, Some(text)));
                     }
                 }
@@ -2353,6 +2380,7 @@ pub(super) fn new_call_key() -> String {
 /// Prepare an ask. A worker's ask carries its head's policy, which is resolved
 /// on disk with the aft.db lock released; the ask's records are read and
 /// written under the lock.
+#[cfg(any(test, feature = "test-hooks"))]
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
     db: &crate::db::DbMutex,
@@ -2364,6 +2392,33 @@ pub fn prepare(
     directory_scope: &AccessGrant,
     own_holder: Option<&str>,
     everyday: bool,
+) -> Result<Prep, String> {
+    prepare_file_card(
+        db,
+        ctx,
+        identity,
+        tool,
+        arguments,
+        grant,
+        directory_scope,
+        own_holder,
+        everyday,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_file_card(
+    db: &crate::db::DbMutex,
+    ctx: &AppContext,
+    identity: &RouteIdentity,
+    tool: &str,
+    arguments: &Value,
+    grant: &AccessGrant,
+    directory_scope: &AccessGrant,
+    own_holder: Option<&str>,
+    everyday: bool,
+    choices: Option<folder_choice::Offer>,
 ) -> Result<Prep, String> {
     if let Some(reason) = access_grants::scope_grants_denial(identity) {
         return Err(format!("saved scope grants unavailable: {reason:?}"));
@@ -2389,6 +2444,7 @@ pub fn prepare(
                 directory_scope,
                 own_holder,
                 everyday,
+                choices,
             )
         },
     )
@@ -2407,6 +2463,7 @@ fn prepare_locked(
     directory_scope: &AccessGrant,
     own_holder: Option<&str>,
     everyday: bool,
+    choices: Option<folder_choice::Offer>,
 ) -> rusqlite::Result<Prep> {
     let stamp = identity
         .scope
@@ -2480,6 +2537,9 @@ fn prepare_locked(
         head.map(head_policy_name),
     );
     presence::mark_everyday(&mut request, everyday);
+    if let Some(choices) = choices {
+        choices.store(&mut request);
+    }
     asks::open(
         conn,
         &key,
@@ -2630,37 +2690,13 @@ pub async fn scope_before_db(grant: &AccessGrant, role: Option<ScopeKind>) -> Ac
         .unwrap_or_else(|_| grant.clone())
 }
 
-/// [`scope_before_db`] for the card of a held call. A network folder is looked
-/// at only on a share that the call may touch already.
-async fn offered_scope(call: &HeldCall, grant: &AccessGrant) -> AccessGrant {
-    let role = file_scope_role(&call.identity);
-    if aft_base::network_share::network_share_of(&grant.path).is_none() {
-        return scope_before_db(grant, role).await;
-    }
-    let ctx = call.executor.actor_context(&call.identity.root);
-    let scope = access_grants::call_scope(&call.identity);
-    let denial = access_grants::scope_grants_denial(&call.identity);
-    let route = access_grants::ask_route(&call.identity);
-    let request_id = call.request_id.clone();
-    let probing = grant.clone();
-    tokio::task::spawn_blocking(move || {
-        let _scope = crate::access_policy::scope_guard(Some(scope));
-        let _denial = crate::access_policy::scope_grants_guard(denial);
-        let _route = crate::access_policy::ask_route_guard(Some(route));
-        let _shares = ctx.and_then(|ctx| {
-            ctx.shell_network_share_scope(&request_id, [])
-                .ok()
-                .flatten()
-        });
-        file_scope(&probing, role)
-    })
-    .await
-    .unwrap_or_else(|_| grant.clone())
-}
-
 /// Settle the persisted card, not a fresh probe that can time out minutes after
 /// the directory was offered. Older file-only cards must stay file-only.
 pub fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
+    scope_for_pattern(prep, folder_choice::suggested_pattern(&prep.request)?, true)
+}
+
+fn scope_for_pattern(prep: &Prepared, advertised: &str, legacy_slash: bool) -> Option<AccessGrant> {
     let grant = prep.grant.file()?;
     if prep.request.get("kind").and_then(Value::as_str) != Some("tool_permission")
         || prep.request.get("operation").and_then(Value::as_str)
@@ -2668,7 +2704,6 @@ pub fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
     {
         return None;
     }
-    let advertised = prep.request.get("pattern").and_then(Value::as_str)?;
     if advertised == pattern(grant) {
         return Some(grant.clone());
     }
@@ -2688,7 +2723,9 @@ pub fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
             kind: GrantKind::Subtree,
             operation: grant.operation,
         };
-        if advertised == pattern(&directory) || names_tree_with_a_slash(advertised, &directory) {
+        if advertised == pattern(&directory)
+            || (legacy_slash && names_tree_with_a_slash(advertised, &directory))
+        {
             return Some(directory);
         }
         if worker_write {
@@ -3112,7 +3149,7 @@ async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
                     call,
                     prep,
                     "consent.request",
-                    sandbox_escape::wire_request(prep.request.clone(), transport.as_ref()).await,
+                    folder_choice::wire_request(prep, transport.as_ref()).await,
                     UNARY_TIMEOUT,
                 ),
             )
@@ -3197,12 +3234,13 @@ pub async fn hold(
     };
     if let Some(file) = grant.file() {
         waiting = Some(expiry::watch(flight.key.clone()).await);
-        if let Some(approval_key) = reconcile_covering_asks(call, file).await {
+        if let Some((approval_key, saved_folder)) = reconcile_covering_asks(call, file).await {
             return Hold::Run {
                 once: vec![grant],
                 claim: None,
                 approval_key,
                 escape_run_once: false,
+                saved_folder,
             };
         }
     }
@@ -3211,7 +3249,7 @@ pub async fn hold(
     let arguments = call.arguments.clone();
     let asked = grant.clone();
     let directory_scope = match grant.file() {
-        Some(grant) => Some(offered_scope(call, grant).await),
+        Some(grant) => Some(folder_choice::offered_scope(call, grant).await),
         None => None,
     };
     let everyday = match card_transport(&grant) {
@@ -3249,17 +3287,21 @@ pub async fn hold(
         (false, false)
     };
     let prepared = with_db_handle(call, move |db, ctx| match &asked {
-        Permission::File(grant) => prepare(
-            db,
-            ctx,
-            &identity,
-            &tool,
-            &arguments,
-            grant,
-            directory_scope.as_ref().expect("file scope was probed"),
-            own_holder.as_deref(),
-            everyday,
-        ),
+        Permission::File(grant) => {
+            let (suggestion, choices) = directory_scope.expect("file scope was probed");
+            prepare_file_card(
+                db,
+                ctx,
+                &identity,
+                &tool,
+                &arguments,
+                grant,
+                &suggestion,
+                own_holder.as_deref(),
+                everyday,
+                choices,
+            )
+        }
         Permission::SandboxEscape { .. } => sandbox_escape::prepare(
             db,
             &identity,
@@ -3342,7 +3384,7 @@ pub async fn hold(
     // Register before sending: a sibling's folder answer can arrive while
     // Cingulate is still returning this request's elicitation id.
     let live = track_live_coverable(call, &prep);
-    let file_request = sandbox_escape::wire_request(prep.request.clone(), transport.as_ref()).await;
+    let file_request = folder_choice::wire_request(&prep, transport.as_ref()).await;
     let reply = presence::file(
         &*transport,
         consent_call(call, &prep, "consent.request", file_request, UNARY_TIMEOUT),
@@ -3695,6 +3737,22 @@ async fn finish(
             Hold::Answer(refused_answer(call, &prep.grant, &code, None))
         }
         Settlement::Allow { scope, by_user } => {
+            let selected = if scope {
+                match folder_choice::scope_to_save(prep, record, Some(call)).await {
+                    Ok(selected) => selected,
+                    Err(reason) => {
+                        discard(call, prep).await;
+                        return Hold::Answer(refused_answer(
+                            call,
+                            &prep.grant,
+                            "access_declined",
+                            Some(reason),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
             let holder = asks::new_holder();
             let identity = call.identity.clone();
             let key = prep.key.clone();
@@ -3704,23 +3762,12 @@ async fn finish(
                 .run_owner
                 .as_ref()
                 .and(call.ledger_key.clone());
-            // Shell scope answers remain call-bound, just like a direct shell
-            // retry. Only filesystem scopes become standing AFT grants.
-            let scope = scope && may_be_saved(&prep.grant).await;
-            let grant = if scope {
-                let Some(grant) = advertised_scope(prep) else {
-                    discard(call, prep).await;
-                    return Hold::Answer(refused_answer(
-                        call,
-                        &prep.grant,
-                        "access_declined",
-                        Some("the advertised scope does not match the requested permission"),
-                    ));
-                };
-                Permission::File(grant)
-            } else {
-                prep.grant.clone()
+            let scope = selected.is_some();
+            let (grant, resolved) = match selected {
+                Some(selected) => (Permission::File(selected.grant), selected.resolved),
+                None => (prep.grant.clone(), false),
             };
+            let saved_folder = resolved.then(|| grant.path().to_path_buf());
             let Some(ctx) = call.executor.actor_context(&call.identity.root) else {
                 return Hold::Answer(unavailable_answer(
                     call,
@@ -3757,7 +3804,7 @@ async fn finish(
                 // The captured owner keeps the claim alive through the commit.
                 #[cfg(any(test, feature = "test-hooks"))]
                 test_hooks::wait_at_finish(&request_id, false);
-                let applied = apply_allow(
+                let applied = apply_allow_with_resolution(
                     &db,
                     &ctx,
                     &identity,
@@ -3768,6 +3815,7 @@ async fn finish(
                     ledger_key.as_ref(),
                     scope,
                     by_user,
+                    resolved,
                 );
                 #[cfg(any(test, feature = "test-hooks"))]
                 test_hooks::wait_at_finish(&request_id, true);
@@ -3789,6 +3837,7 @@ async fn finish(
                     once,
                     claim: Some(claim),
                     approval_key: prep.call_key.clone(),
+                    saved_folder,
                     escape_run_once: sandbox_escape::answered_run_once(
                         &prep.grant,
                         record,
@@ -3838,6 +3887,7 @@ fn presence_answer(call: &HeldCall, grant: &Permission) -> Hold {
 /// Record an allow answer: claim the ask's approvals and, for a scope answer,
 /// store the grant. A head's answer is first checked against the head's
 /// current policy, resolved on disk with the aft.db lock released.
+#[cfg(any(test, feature = "test-hooks"))]
 #[allow(clippy::too_many_arguments)]
 pub fn apply_allow(
     db: &crate::db::DbMutex,
@@ -3850,6 +3900,25 @@ pub fn apply_allow(
     ledger_key: Option<&crate::db::call_ledger::Key>,
     scope: bool,
     by_user: bool,
+) -> Result<Applied, String> {
+    apply_allow_with_resolution(
+        db, ctx, identity, key, call_key, claimant, grant, ledger_key, scope, by_user, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_allow_with_resolution(
+    db: &crate::db::DbMutex,
+    ctx: &AppContext,
+    identity: &RouteIdentity,
+    key: &AskKey,
+    call_key: &str,
+    claimant: &str,
+    grant: &Permission,
+    ledger_key: Option<&crate::db::call_ledger::Key>,
+    scope: bool,
+    by_user: bool,
+    resolved: bool,
 ) -> Result<Applied, String> {
     if scope {
         if let Some(reason) = access_grants::scope_grants_denial(identity) {
@@ -3873,7 +3942,9 @@ pub fn apply_allow(
             let mut saved = file.clone();
             // The database key uses the policy's canonical path spelling.
             // Leave relative paths invalid, as on the ordinary insert path.
-            if saved.path.is_absolute() {
+            // A folder choice has already been resolved and compared with
+            // the offer. Resolving it again could follow a newly swapped link.
+            if !resolved && saved.path.is_absolute() {
                 saved.path = crate::policy_path::policy_path(&saved.path);
             }
             // A shared temp approval must not become an ordinary folder grant
@@ -4106,7 +4177,8 @@ async fn reconcile_scope_answer(
     prep: Prepared,
     mut elicitation: Option<String>,
     resend: bool,
-) -> Option<String> {
+    pending: Option<&AccessGrant>,
+) -> Option<(String, Option<PathBuf>)> {
     if prep.key.scope != access_grants::scope_key(identity) {
         return None;
     }
@@ -4126,7 +4198,7 @@ async fn reconcile_scope_answer(
         timeout: UNARY_TIMEOUT,
     };
     if resend || elicitation.is_none() {
-        let request = sandbox_escape::wire_request(prep.request.clone(), transport.as_ref()).await;
+        let request = folder_choice::wire_request(&prep, transport.as_ref()).await;
         let id = presence::file(&*transport, method_call("consent.request", request))
             .await
             .ok()?;
@@ -4152,13 +4224,24 @@ async fn reconcile_scope_answer(
         .ok()?;
     let settled = decode_record(&reply).ok()?;
     let lasting = lasting_allow(&prep, &settled, &reply).await?;
-    save_scope_answer(ctx, identity, db, prep, lasting, elicitation).await
+    if let Some(pending) = pending {
+        if !lasting
+            .grant
+            .covers_kind(pending.operation, &pending.path, pending.kind)
+        {
+            return None;
+        }
+    }
+    let chosen = lasting.resolved.then(|| lasting.grant.path.clone());
+    let key = save_scope_answer(ctx, identity, db, prep, lasting, elicitation).await?;
+    Some((key, chosen))
 }
 
 /// A person's or head's allow for more than the call that asked.
 struct LastingAllow {
     grant: AccessGrant,
     by_user: bool,
+    resolved: bool,
 }
 
 /// `None` when there is nothing to save. The answer then stays on its call,
@@ -4175,11 +4258,18 @@ async fn lasting_allow(
     else {
         return None;
     };
-    if !presence::accepts(&prep.request, record) || !may_be_saved(&prep.grant).await {
+    if !presence::accepts(&prep.request, record) {
         return None;
     }
-    let grant = advertised_scope(prep)?;
-    Some(LastingAllow { grant, by_user })
+    let folder_choice::ScopeToSave { grant, resolved } =
+        folder_choice::scope_to_save(prep, record, None)
+            .await
+            .ok()??;
+    Some(LastingAllow {
+        grant,
+        by_user,
+        resolved,
+    })
 }
 
 /// Save a lasting allow without its call. Returns the ask's call key once the
@@ -4189,7 +4279,11 @@ async fn save_scope_answer(
     identity: &RouteIdentity,
     db: Arc<crate::db::DbMutex>,
     prep: Prepared,
-    LastingAllow { grant, by_user }: LastingAllow,
+    LastingAllow {
+        grant,
+        by_user,
+        resolved,
+    }: LastingAllow,
     elicitation: String,
 ) -> Option<String> {
     log_consent(
@@ -4208,7 +4302,7 @@ async fn save_scope_answer(
         let holder = asks::new_holder();
         // Reuse the transactional claim, live-scope checks and current head
         // policy check. Consuming the claim runs no call-bound approvals.
-        match apply_allow(
+        match apply_allow_with_resolution(
             &db,
             &ctx,
             &identity,
@@ -4219,6 +4313,7 @@ async fn save_scope_answer(
             None,
             true,
             by_user,
+            resolved,
         ) {
             Ok(Applied::Run(_)) => {
                 let journal = db.lock().ok().and_then(|conn| {
@@ -4247,7 +4342,10 @@ async fn save_scope_answer(
 
 /// A parked folder ask can settle after its caller has returned pending. Before
 /// creating another card, recover any such approval that covers the new path.
-async fn reconcile_covering_asks(call: &HeldCall, pending: &AccessGrant) -> Option<String> {
+async fn reconcile_covering_asks(
+    call: &HeldCall,
+    pending: &AccessGrant,
+) -> Option<(String, Option<PathBuf>)> {
     let ctx = call.executor.actor_context(&call.identity.root)?;
     let scope = access_grants::scope_key(&call.identity);
     let records = with_db(call, move |conn, _| asks::for_scope(conn, &scope))
@@ -4269,14 +4367,18 @@ async fn reconcile_covering_asks(call: &HeldCall, pending: &AccessGrant) -> Opti
         let Some((prep, elicitation)) = open_prepared(record) else {
             continue;
         };
-        let Some(covering) = advertised_scope(&prep) else {
-            continue;
-        };
-        if !covering.covers_kind(pending.operation, &pending.path, pending.kind) {
+        if !folder_choice::could_cover(&prep, pending) {
             continue;
         }
-        if let Some(key) =
-            reconcile_scope_answer(&ctx, &call.identity, prep, elicitation, false).await
+        if let Some(key) = reconcile_scope_answer(
+            &ctx,
+            &call.identity,
+            prep,
+            elicitation,
+            false,
+            Some(pending),
+        )
+        .await
         {
             return Some(key);
         }
@@ -4342,7 +4444,7 @@ pub fn reattach(ctx: &Arc<AppContext>, identity: &RouteIdentity, runtime: &tokio
         let ctx = Arc::clone(ctx);
         let identity = identity.clone();
         runtime.spawn(async move {
-            reconcile_scope_answer(&ctx, &identity, prep, elicitation, true).await;
+            reconcile_scope_answer(&ctx, &identity, prep, elicitation, true, None).await;
         });
     }
 }
