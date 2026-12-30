@@ -201,9 +201,9 @@ run_claude initial
 phase='stop and start AFT'
 ck module stop aft > "$rig/lifecycle.log" 2>&1
 deadline=$((SECONDS + 30))
-until ck --json module status aft > "$rig/aft-stop.log" 2>&1 \
-  && isolated python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["module"]["state"] != "stopped")' \
-    < "$rig/aft-stop.log"; do
+until ck module list > "$rig/aft-stop.log" 2>&1 \
+  && awk '$1 == "aft" && ($2 == "disabled" || $2 == "stopped") { stopped = 1 }
+          END { exit !stopped }' "$rig/aft-stop.log"; do
   if ! kill -0 "$daemon_pid" 2>/dev/null || ((SECONDS >= deadline)); then
     exit 1
   fi
