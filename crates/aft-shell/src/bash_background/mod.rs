@@ -44,6 +44,8 @@ pub mod persistence;
 pub mod process;
 #[cfg(unix)]
 pub(crate) mod profile_steps;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod program_input;
 pub(crate) mod pty_input;
 #[cfg(unix)]
 pub(crate) mod pty_launch_gate;
@@ -122,6 +124,7 @@ pub struct SpawnReceipt {
     launch_reply: Option<registry::launch_reply::LaunchReply>,
     state: std::sync::Mutex<SpawnReceiptState>,
     deadline: std::time::Instant,
+    approval_clock: std::sync::Mutex<ApprovalClock>,
     reply_clock: crate::blocking_wait::ReplyBudget,
     log_route: Option<(u16, u32, u64)>,
     earlier_step_calls: Vec<std::sync::Arc<EarlierStepCall>>,
@@ -331,6 +334,12 @@ enum SpawnReceiptState {
     CommittedInline,
 }
 
+#[derive(Default)]
+struct ApprovalClock {
+    paused_at: Option<std::time::Instant>,
+    elapsed: Duration,
+}
+
 /// What the reply deadline found when it settled a startup's receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[doc(hidden)]
@@ -394,6 +403,7 @@ impl SpawnReceipt {
             launch_reply: None,
             changed_files_deadline: std::sync::OnceLock::new(),
             deadline,
+            approval_clock: Default::default(),
             reply_clock: crate::blocking_wait::ReplyBudget::new(startup_started_at, None),
             log_route: None,
             earlier_step_calls: Vec::new(),
@@ -434,7 +444,10 @@ impl SpawnReceipt {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !matches!(*state, SpawnReceiptState::Pending) || self.reply_clock.now() >= self.deadline
+        if !matches!(*state, SpawnReceiptState::Pending)
+            || self
+                .startup_deadline()
+                .is_some_and(|deadline| self.reply_clock.now() >= deadline)
         {
             return;
         }
@@ -456,6 +469,19 @@ impl SpawnReceipt {
                 self.profile_git_helpers
                     .load(std::sync::atomic::Ordering::Relaxed),
             )
+    }
+
+    /// There is no startup deadline while a vault approval is outstanding.
+    #[doc(hidden)]
+    pub fn startup_deadline(&self) -> Option<std::time::Instant> {
+        let clock = self
+            .approval_clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clock
+            .paused_at
+            .is_none()
+            .then_some(self.deadline + clock.elapsed)
     }
 
     /// Sample completed Git policy work without delaying the response writer.
@@ -512,7 +538,11 @@ impl SpawnReceipt {
         };
         #[cfg(any(test, feature = "test-support"))]
         let now = SPAWN_COMMIT_TIME_FOR_TEST.with(|clock| clock.get().unwrap_or(now));
-        if !matches!(*state, SpawnReceiptState::Pending) || now >= self.deadline {
+        if !matches!(*state, SpawnReceiptState::Pending)
+            || self
+                .startup_deadline()
+                .is_none_or(|deadline| now >= deadline)
+        {
             // A second commit on one receipt is a bug; refusing it keeps an
             // earlier commit's answer intact instead of overwriting it.
             if matches!(*state, SpawnReceiptState::Pending) {
@@ -536,6 +566,48 @@ impl SpawnReceipt {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             SpawnReceiptState::Refused
         )
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct ApprovalWindow(Option<std::sync::Arc<SpawnReceipt>>);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ApprovalWindow {
+    pub(crate) fn begin() -> Option<Self> {
+        let receipt = CURRENT_SPAWN_RECEIPT.with(|slot| slot.borrow().clone());
+        if let Some(receipt) = &receipt {
+            let state = receipt.state.lock().ok()?;
+            let mut clock = receipt.approval_clock.lock().ok()?;
+            let now = receipt.reply_clock.now();
+            if !matches!(*state, SpawnReceiptState::Pending)
+                || clock.paused_at.is_some()
+                || now >= receipt.deadline + clock.elapsed
+            {
+                return None;
+            }
+            clock.paused_at = Some(now);
+        }
+        Some(Self(receipt))
+    }
+
+    pub(crate) fn receipt(&self) -> Option<std::sync::Arc<SpawnReceipt>> {
+        self.0.clone()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for ApprovalWindow {
+    fn drop(&mut self) {
+        if let Some(receipt) = &self.0 {
+            let mut clock = receipt
+                .approval_clock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(started) = clock.paused_at.take() {
+                clock.elapsed += receipt.reply_clock.now().saturating_duration_since(started);
+            }
+        }
     }
 }
 

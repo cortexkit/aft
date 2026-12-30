@@ -140,6 +140,26 @@ pub(super) enum LocalIdentityGate {
     CommittedFallback,
 }
 
+#[cfg(unix)]
+fn release_shell(
+    child: &mut Child,
+    task: &BgTask,
+    workdir: &Path,
+    command: &str,
+    shell: super::super::BashShell,
+) -> bool {
+    if let Some(mut release) = child.stdin.take() {
+        if !task.holds_background_slot.load(Ordering::Acquire) {
+            runon_capture::track_local(task, workdir, command, shell);
+        }
+        if let Err(error) = release.write_all(b"run\n") {
+            let task_id = &task.task_id;
+            crate::slog_warn!("background task {task_id} bootstrap release failed: {error}");
+        }
+    }
+    true
+}
+
 struct PtyBootstrapGateGuard<'a> {
     task: &'a BgTask,
     armed: bool,
@@ -164,12 +184,17 @@ impl Drop for PtyBootstrapGateGuard<'_> {
 struct BootstrapGateGuard<'a> {
     task: &'a BgTask,
     armed: bool,
+    kill_unreleased: bool,
 }
 
 #[cfg(unix)]
 impl BootstrapGateGuard<'_> {
     pub(super) fn new(task: &BgTask) -> BootstrapGateGuard<'_> {
-        BootstrapGateGuard { task, armed: true }
+        BootstrapGateGuard {
+            task,
+            armed: true,
+            kill_unreleased: false,
+        }
     }
 
     pub(super) fn disarm(&mut self) {
@@ -192,6 +217,11 @@ impl Drop for BootstrapGateGuard<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let TaskRuntime::Piped(Some(child)) = &mut state.runtime {
             drop(child.stdin.take());
+            if self.kill_unreleased {
+                super::super::process::terminate_pgid_with(child.id() as i32, || {
+                    matches!(child.try_wait(), Ok(Some(_)))
+                });
+            }
         }
     }
 }
@@ -446,6 +476,10 @@ impl BgTaskRegistry {
 
         let timeout_ms = Some(hard_kill.limit().as_millis() as u64);
         let host_sudo = crate::local_secret::sudo::pending();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let program_input = crate::local_secret::program_input::pending();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let program_input = false;
         let (mut spawn_plan, task_layout) = if host_sudo {
             let task = allocate_task_layout(&storage_dir, &session_id)
                 .map_err(|error| format!("failed to create sudo task layout: {error}"))?;
@@ -480,7 +514,7 @@ impl BgTaskRegistry {
             (spawn_plan.with_prepared_task(prepared), task)
         };
         let layout_cleanup = UncommittedLayout::new(&task_layout);
-        let local_proxy = if host_sudo {
+        let local_proxy = if host_sudo || program_input {
             None
         } else {
             super::super::secrets::prepare_local(
@@ -814,7 +848,7 @@ impl BgTaskRegistry {
                 );
                 let _ = scope.stop();
             }
-            if host_sudo {
+            if host_sudo || program_input {
                 super::super::process::terminate_pgid(child_pid as i32, None);
             }
             let _ = child.wait();
@@ -929,6 +963,7 @@ impl BgTaskRegistry {
             }),
         });
         let mut bootstrap_gate = BootstrapGateGuard::new(&task);
+        bootstrap_gate.kill_unreleased = program_input;
 
         if !shell.is_powershell() {
             let job = Arc::new(crate::bash_db_hints::HintJob::new(
@@ -990,23 +1025,32 @@ impl BgTaskRegistry {
             if state.metadata.status.is_terminal() || state.kill_in_flight {
                 false
             } else if let TaskRuntime::Piped(Some(child)) = &mut state.runtime {
-                if let Some(mut release) = child.stdin.take() {
-                    if !task.holds_background_slot.load(Ordering::Acquire) {
-                        runon_capture::track_local(&task, &workdir, command, shell);
-                    }
-                    if let Err(error) = release.write_all(b"run\n") {
-                        crate::slog_warn!(
-                            "background task {task_id} bootstrap release failed: {error}"
-                        );
-                    }
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if program_input {
+                    crate::local_secret::program_input::release(
+                        child,
+                        task.started + hard_kill.limit(),
+                    )
+                } else {
+                    release_shell(child, &task, &workdir, command, shell)
                 }
-                true
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                release_shell(child, &task, &workdir, command, shell)
             } else {
                 false
             }
         };
         if released {
             bootstrap_gate.disarm();
+        }
+        if program_input && !released {
+            let _ = self.kill_with_status_reason(
+                &task_id,
+                &task.session_id,
+                BgTaskStatus::Failed,
+                None,
+            );
+            return Err(RegistryError::Operation("program_input_unverified".into()));
         }
         #[cfg(feature = "test-timing-hooks")]
         if released {

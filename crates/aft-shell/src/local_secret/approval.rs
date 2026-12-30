@@ -7,6 +7,7 @@ pub use aft_net::local_secret::custody::{
 pub use aft_net::local_secret::operations::*;
 
 use super::cards::CardDb;
+use super::refusal::program_input::Reason;
 use super::refusal::Refusal;
 #[cfg(unix)]
 use super::statement::ProxyTarget;
@@ -15,6 +16,9 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::watch;
 
 pub type ConsentRoute = (Arc<dyn Consent>, watch::Receiver<bool>);
+pub type ProgramInputApproval = std::result::Result<Approved<Material>, Reason>;
+type ProgramInputFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ProgramInputApproval> + Send>>;
 
 #[derive(Clone)]
 pub struct Broker {
@@ -33,6 +37,7 @@ pub struct Broker {
 pub struct Provider {
     pub consent: fn(&Context) -> Result<ConsentRoute>,
     pub sudo: fn(Broker, SudoRequest) -> ApprovalFuture<'static, Approved<Material>>,
+    pub program_input: fn(Broker, super::statement::Request) -> ProgramInputFuture,
     pub ssh_sign: fn(Broker, SshSignRequest) -> ApprovalFuture<'static, Approved<Material>>,
     pub git: fn(Broker, GitRequest) -> ApprovalFuture<'static, Option<Approved<Credential>>>,
 }
@@ -138,6 +143,10 @@ impl Broker {
 
     pub async fn sudo(self, request: SudoRequest) -> Result<Approved<Material>> {
         (provider()?.sudo)(self, request).await
+    }
+
+    pub async fn program_input(self, request: super::statement::Request) -> ProgramInputApproval {
+        (provider().map_err(Reason::Other)?.program_input)(self, request).await
     }
 
     pub async fn ssh_sign(self, request: SshSignRequest) -> Result<Approved<Material>> {

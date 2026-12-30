@@ -14,6 +14,7 @@ use crate::protocol::{RawRequest, Response};
 #[cfg(unix)]
 mod host_lane;
 mod network_shares;
+mod program_input;
 #[cfg(any(unix, windows))]
 pub mod run_once_check;
 mod settings_watch;
@@ -180,6 +181,9 @@ fn handle_with_preflight(
             params.shell.is_powershell(),
         )
         .is_some();
+    if let Some(response) = program_input::route(req, ctx, &params, remote_requested) {
+        return response;
+    }
     if !remote_requested {
         crate::agent_child_env::managed_chat::strip_override(&mut params.env);
     }

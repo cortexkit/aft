@@ -290,6 +290,20 @@ impl SubcSecretUseTransport {
         let params = request.to_params();
         let method = if request.is_ssh_sign() {
             "secret.ssh_sign"
+        } else if request.is_program_input() {
+            use crate::local_secret::statement::program_input::CAPABILITY;
+            let listed =
+                aft_base::protocol::module_list::listed_module(consumer, workers_choice::VAULT)
+                    .await
+                    .map_err(|error| Failure::call(Stage::RouteOpen, &error))?;
+            if !listed.is_some_and(|module| {
+                module
+                    .capabilities
+                    .is_some_and(|caps| caps.provides.iter().any(|name| name == CAPABILITY))
+            }) {
+                return Err(Failure::local(Stage::ProgramInputCapability));
+            }
+            SECRET_USE
         } else if params["name"] == "sudo" && params["target"]["program"] == "sudo" {
             SECRET_USE
         } else {

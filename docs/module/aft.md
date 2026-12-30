@@ -176,6 +176,12 @@ If AFT can confirm that `sudo` needs no password, it still shows an approval car
 
 For eligible commands at Open, AFT refuses a literal call to `sudo` by absolute path in the command text. There is no sandbox to enforce this for every `sudo` call. A script file that names `/usr/bin/sudo`, or a command that puts `/usr/bin` first on `PATH`, starts it without an AFT card.
 
+### Give a saved password to a program
+
+In **Sign-ins & keys**, add the program as an allowed place for the saved password. A Fonso can then write one command like `/opt/homebrew/bin/restic -r /Volumes/Backup snapshots <<< '{{ck-secret:backup}}'`. The card shows the program, its arguments, the working folder, and the command's description. If you say yes, AFT starts that program in the usual sandbox and gives it the password through standard input. The Fonso doesn't see the password.
+
+The program itself gets the password. AFT can't tell what it does with it, so allow only a program you trust. Programs that read passwords only from a terminal, an environment variable, or a file don't work this way. This isn't available on Windows yet.
+
 ### Run commands on a build server
 
 If you use Remote Builds, set `/remote_exec/enabled` to `true`. An agent can then send a build or test to a Linux, Windows or macOS build computer. Nothing runs there unless an agent asks for it. The build computer works on a copy of the project. Only the output, the result and the files that the agent names come back.

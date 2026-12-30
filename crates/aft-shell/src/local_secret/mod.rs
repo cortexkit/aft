@@ -12,6 +12,9 @@ pub mod known_hosts;
 pub mod output_reader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod program_door;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod program_input;
+pub mod program_input_shape;
 pub mod scrub;
 pub mod ssh_agent;
 pub(crate) mod ssh_host_failure;

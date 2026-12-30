@@ -311,6 +311,64 @@ impl Broker {
         }
     }
 
+    pub(crate) async fn program_input(
+        &self,
+        wire: Request,
+    ) -> aft_engine::local_secret::approval::ProgramInputApproval {
+        use aft_net::local_secret::refusal::program_input::Reason;
+        let program = Program::Door;
+        let refusal = |error| match error {
+            Refusal::SecretDeclined { .. } => Reason::Declined,
+            Refusal::SecretApprovalExpired { .. } => Reason::Expired,
+            Refusal::SecretCardLost
+            | Refusal::NothingGiven {
+                reason: NothingGiven::WaitInterrupted,
+                ..
+            } => Reason::Interrupted,
+            other => Reason::Other(other),
+        };
+        aft_net::secret_proxy::protect_secret_process()
+            .map_err(|_| Reason::Other(unavailable()))?;
+        let mut held = None;
+        let mut log = CardLog::default();
+        let mut cleanup = PendingCleanup {
+            card: None,
+            consent: self.consent.clone(),
+            db: self.db.clone(),
+        };
+        for _ in 0..2 {
+            let answer = self
+                .ask_vault(&wire, program, held.is_some(), None)
+                .await
+                .map_err(refusal)?;
+            match answer {
+                Answer::Granted(Grant::ProgramInput(value)) => {
+                    let approved = self
+                        .approved(value, program, held, log)
+                        .await
+                        .map_err(refusal)?;
+                    cleanup.card.take();
+                    return Ok(approved);
+                }
+                Answer::ProgramInputRefused(reason) => return Err(reason),
+                Answer::ApprovalRequired(approval) if held.is_none() => {
+                    let params = vault_card(&self.context, &approval);
+                    let vault =
+                        vault_request(&self.context, &approval, program).map_err(refusal)?;
+                    let (_, card, asked) = self
+                        .card(params, None, program, None, Some(vault), None)
+                        .await
+                        .map_err(refusal)?;
+                    cleanup.card = Some(card.clone());
+                    held = Some(card);
+                    log = asked;
+                }
+                _ => break,
+            }
+        }
+        Err(Reason::Other(nothing(program, NothingGiven::VaultRefused)))
+    }
+
     pub async fn sudo(&self, request: SudoRequest) -> Result<Approved<Material>> {
         validate_card_text(&self.context, Card::Sudo(&request))?;
         aft_net::secret_proxy::protect_secret_process()
@@ -1244,6 +1302,14 @@ fn vault_reply(vault: &dyn SecretUseTransport, request: &Request, approved: bool
     };
     let reply = match reply {
         Ok(reply) => reply,
+        Err(detail)
+            if request.is_program_input()
+                && detail == statement::program_input::MISSING_CAPABILITY =>
+        {
+            return VaultReply::Answer(Answer::ProgramInputRefused(
+                aft_net::local_secret::refusal::program_input::Reason::VaultTooOld,
+            ));
+        }
         Err(detail) => return failed(unavailable(), VaultFault::from_transport(&detail)),
     };
     let answer = statement::decode_answer(request, &reply)
@@ -1413,6 +1479,9 @@ pub(crate) fn install_shell_provider() {
     aft_engine::local_secret::approval::install_provider(Provider {
         consent: production_consent,
         sudo: |sources, request| Box::pin(async move { broker_for(sources).sudo(request).await }),
+        program_input: |sources, request| {
+            Box::pin(async move { broker_for(sources).program_input(request).await })
+        },
         ssh_sign: |sources, request| {
             Box::pin(async move { broker_for(sources).ssh_sign(request).await })
         },
@@ -1437,7 +1506,7 @@ pub(crate) fn install_transport(transport: Arc<dyn crate::subc::ConsentTransport
     });
 }
 
-fn broker_for(sources: aft_engine::local_secret::approval::Broker) -> Broker {
+pub(crate) fn broker_for(sources: aft_engine::local_secret::approval::Broker) -> Broker {
     Broker::new(
         sources.context,
         sources.db,

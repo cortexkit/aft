@@ -1,0 +1,313 @@
+//! A single verified command receives the vault's password through stdin.
+
+mod image;
+mod target;
+
+use super::approval::{Authorization, Broker, Context};
+use super::program_input_shape::ProgramInput;
+use super::refusal::{program_input::Reason, Refusal};
+use super::statement::{program_input, Request};
+use crate::bash_background::BgTaskRegistry;
+use crate::secret::{eligibility::CallScopes, vault::Material};
+pub use image::{run_entry, ENTRY_ARG};
+use std::cell::RefCell;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use subc_protocol::scope::ScopeStamp;
+use target::Opened;
+use zeroize::Zeroizing;
+
+// The shared local matcher rejects empty values and can mask any nonempty one.
+const MIN_CHARACTERS: usize = 1;
+
+pub struct Start<'a> {
+    pub input: ProgramInput,
+    pub workdir: &'a Path,
+    pub path: &'a OsStr,
+    pub storage: &'a Path,
+    pub project_root: &'a Path,
+    pub session: &'a str,
+    pub purpose: Option<&'a str>,
+    pub scopes: &'a CallScopes,
+    pub db: super::cards::CardDb,
+    pub registry: &'a BgTaskRegistry,
+}
+
+pub struct Handoff {
+    opened: Opened,
+    input: ProgramInput,
+    material: Material,
+    stamp: ScopeStamp,
+    authorization: Arc<Authorization>,
+    lost: tokio::sync::watch::Receiver<bool>,
+    notice: Option<File>,
+}
+
+impl Start<'_> {
+    pub fn authorize(self) -> Result<Handoff, Reason> {
+        let stamp = self.scopes.authorization.stamp();
+        let authorization = super::authorization::for_call(stamp, self.scopes.lifetime.stamp())
+            .ok_or(Reason::Interrupted)?;
+        for attempt in 0..2 {
+            let opened = Opened::inspect(&self.input, self.workdir, self.path, self.storage)?;
+            let utf8 = |path: &Path| path.to_str().map(str::to_owned).ok_or(Reason::Unshowable);
+            let mut id = [0; 16];
+            getrandom::fill(&mut id)
+                .map_err(|_| Reason::Other(Refusal::SecretApprovalUnavailable))?;
+            let start_id = id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let request = Request::program_input(
+                stamp,
+                &self.input.label,
+                program_input::Target::new(
+                    utf8(&opened.resolved)?,
+                    utf8(&opened.written)?,
+                    opened.sha256.clone(),
+                    self.input.args.clone(),
+                    utf8(&opened.workdir)?,
+                    start_id.clone(),
+                    self.purpose,
+                ),
+            )?;
+            let broker = Broker::production_sudo(
+                Context {
+                    stamp: stamp.clone(),
+                    project_root: self.project_root.to_path_buf(),
+                    session: self.session.into(),
+                    task_id: None,
+                    approval_waits: None,
+                    argv: std::iter::once(utf8(&opened.written)?)
+                        .chain(self.input.args.iter().cloned())
+                        .collect(),
+                    workdir: utf8(&opened.workdir)?,
+                    purpose: self.purpose.unwrap_or("Not specified.").into(),
+                },
+                self.db.clone(),
+                authorization.clone(),
+            )
+            .map_err(Reason::Other)?;
+            let lost = broker.lost.clone();
+            let pause =
+                crate::bash_background::ApprovalWindow::begin().ok_or(Reason::Interrupted)?;
+            let receipt = pause.receipt();
+            let answer = super::sudo::run_async(async move {
+                let approved = broker.program_input(request);
+                tokio::pin!(approved);
+                loop {
+                    tokio::select! {
+                        answer = &mut approved => break answer,
+                        () = tokio::time::sleep(Duration::from_millis(100)) => {
+                            if receipt.as_ref().is_some_and(|receipt| receipt.refused()) {
+                                break Err(Reason::Interrupted);
+                            }
+                        }
+                    }
+                }
+            });
+            drop(pause);
+            let approved = match answer {
+                Err(Reason::Stale) if attempt == 0 => continue,
+                other => other?,
+            };
+            let material = super::sudo::run_async(approved.deliver(|material| {
+                if std::str::from_utf8(material.expose())
+                    .map_err(|_| Reason::Unusable)?
+                    .chars()
+                    .count()
+                    < MIN_CHARACTERS
+                {
+                    return Err(Reason::TooShort(MIN_CHARACTERS));
+                }
+                self.registry.set_local_secret_scrubbing(true);
+                self.registry
+                    .register_local_secret_mask(self.session, stamp, &start_id, material.expose())
+                    .map_err(Reason::Other)?;
+                Ok(material)
+            }))
+            .map_err(Reason::Other)??;
+            return Ok(Handoff {
+                opened,
+                input: self.input,
+                material,
+                stamp: stamp.clone(),
+                authorization,
+                lost,
+                notice: None,
+            });
+        }
+        Err(Reason::Stale)
+    }
+}
+
+pub fn refusal(reason: Reason, program: &str, label: &str) -> (&'static str, String) {
+    let (code, mut line) = reason.render(program, label);
+    if reason == Reason::Refused("script") {
+        if let Some(path) = target::postgresql_binary(program) {
+            line.push_str(&format!(" The real program is `{}`.", path.display()));
+        }
+    }
+    (code, line)
+}
+
+thread_local! {
+    static HANDOFF: RefCell<Option<Handoff>> = const { RefCell::new(None) };
+    static FAILURE: RefCell<Option<Reason>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static BEFORE_WRITE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn before_write_for_test(run: impl FnOnce() + 'static) {
+    BEFORE_WRITE.with(|slot| slot.replace(Some(Box::new(run))));
+}
+
+pub fn with_handoff<T>(handoff: Handoff, launch: impl FnOnce() -> T) -> (T, Option<Reason>) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            HANDOFF.with(|slot| drop(slot.take()));
+            FAILURE.with(|slot| slot.take());
+        }
+    }
+    let _clear = Clear;
+    HANDOFF.with(|slot| assert!(slot.replace(Some(handoff)).is_none()));
+    let result = launch();
+    (result, FAILURE.with(RefCell::take))
+}
+
+pub(crate) fn pending() -> bool {
+    HANDOFF.with(|slot| slot.borrow().is_some())
+}
+
+pub(crate) fn launch_args() -> Option<Vec<OsString>> {
+    HANDOFF.with(|slot| {
+        let hold = slot.borrow();
+        let handoff = hold.as_ref()?;
+        Some(
+            std::iter::once(OsString::from(ENTRY_ARG))
+                .chain(std::iter::once(
+                    serde_json::to_string(&handoff.opened.identity).ok()?.into(),
+                ))
+                .chain(std::iter::once(
+                    handoff.opened.resolved.as_os_str().to_os_string(),
+                ))
+                .chain(handoff.input.args.iter().map(OsString::from))
+                .collect(),
+        )
+    })
+}
+
+pub(crate) fn notice_pipe(pipe: File) {
+    HANDOFF.with(|slot| {
+        if let Some(handoff) = slot.borrow_mut().as_mut() {
+            handoff.notice = Some(pipe);
+        }
+    });
+}
+
+pub fn workdir(handoff: &Handoff) -> PathBuf {
+    handoff.opened.workdir.clone()
+}
+
+pub(crate) fn release(child: &mut crate::posix_spawn::Child, end: Instant) -> bool {
+    let Some(mut handoff) = HANDOFF.with(RefCell::take) else {
+        return false;
+    };
+    let result = handoff.write(child, end);
+    if let Err(reason) = result {
+        if reason == Reason::Closed {
+            if let Some(mut notice) = handoff.notice.take() {
+                let text = reason
+                    .render(&handoff.input.program, &handoff.input.label)
+                    .1;
+                let _ = writeln!(notice, "\n{text}");
+            }
+            return true;
+        }
+        FAILURE.with(|slot| slot.replace(Some(reason)));
+        false
+    } else {
+        true
+    }
+}
+
+impl Handoff {
+    fn write(&self, child: &mut crate::posix_spawn::Child, end: Instant) -> Result<(), Reason> {
+        let mut pipe = child.stdin.take().ok_or(Reason::Unverified)?;
+        let until = end.min(Instant::now() + Duration::from_millis(300));
+        let pid = loop {
+            if Instant::now() >= until || !self.opened.unchanged() || !self.opened.written_matches()
+            {
+                return Err(Reason::Unverified);
+            }
+            if let Some(pid) = image::find(child.id(), &self.opened) {
+                break pid;
+            }
+            if !matches!(child.try_wait(), Ok(None)) {
+                return Err(Reason::Unverified);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let _authorized = self
+            .authorization
+            .hold(&self.stamp)
+            .ok_or(Reason::Interrupted)?;
+        let lost = self.lost.borrow();
+        if *lost {
+            return Err(Reason::Interrupted);
+        }
+        let mut line = Zeroizing::new(Vec::with_capacity(self.material.len() + 1));
+        line.extend_from_slice(self.material.expose());
+        line.push(b'\n');
+        let fd = pipe.as_raw_fd();
+        // A nonblocking write of at most PIPE_BUF bytes is all or nothing.
+        let (bound, flags) = unsafe {
+            (
+                libc::fpathconf(fd, libc::_PC_PIPE_BUF),
+                libc::fcntl(fd, libc::F_GETFL),
+            )
+        };
+        if bound < line.len() as libc::c_long
+            || flags < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            || Instant::now() >= end
+            || !self.opened.unchanged()
+            || !self.opened.written_matches()
+        {
+            return Err(Reason::Unverified);
+        }
+        #[cfg(target_os = "macos")]
+        if unsafe { libc::kill(pid as i32, libc::SIGCONT) } != 0 {
+            return Err(Reason::Closed);
+        }
+        #[cfg(target_os = "linux")]
+        let _ = pid;
+        #[cfg(feature = "test-hooks")]
+        BEFORE_WRITE.with(|slot| {
+            if let Some(run) = slot.take() {
+                run();
+            }
+        });
+        #[cfg(target_os = "linux")]
+        if std::fs::read_link(format!("/proc/{pid}/fd/0"))
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            // A bubblewrap waiter may still hold its inherited descriptor.
+            // A closed descriptor in the program itself cannot read our pipe.
+            return Err(Reason::Closed);
+        }
+        match pipe.write(&line) {
+            Ok(n) if n == line.len() => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(Reason::Closed),
+            _ => Err(Reason::Unverified),
+        }
+    }
+}

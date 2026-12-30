@@ -1,0 +1,150 @@
+use super::target::{self, Identity, Opened};
+use std::ffi::{CString, OsString};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+pub const ENTRY_ARG: &str = "--aft-program-input-image";
+
+/// This is the sandbox launcher's target. It receives identity and argv, never
+/// the value. Only a verified target keeps descriptor zero after this exec.
+pub fn run_entry(mut args: impl Iterator<Item = OsString>) -> std::process::ExitCode {
+    let result = (|| {
+        let encoded = args
+            .next()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let identity: Identity = serde_json::from_slice(encoded.as_bytes())?;
+        let path = args
+            .next()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let file = target::open(Path::new(&path))?;
+        if Identity::of(&file.metadata()?) != identity {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        for fd in crate::sandbox_spawn::marker_fds::list_open_descriptors()? {
+            if fd > 2 {
+                // A launcher's control descriptors are not program inputs.
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
+        }
+        let argv = std::iter::once(path)
+            .chain(args)
+            .map(|arg| CString::new(arg.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let env = std::env::vars_os()
+            .filter(|(name, _)| {
+                matches!(
+                    name.to_str(),
+                    Some("PATH" | "LC_ALL" | "TMPDIR" | "TMP" | "TEMP")
+                )
+            })
+            .map(|(mut name, value)| {
+                name.push("=");
+                name.push(value);
+                CString::new(name.as_bytes())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let pointers = |strings: &[CString]| {
+            strings
+                .iter()
+                .map(|arg| arg.as_ptr())
+                .chain(std::iter::once(std::ptr::null()))
+                .collect::<Vec<_>>()
+        };
+        exec(file, &argv[0], &pointers(&argv), &pointers(&env))
+    })();
+    // The parent maps any failure to the same refusal as a failed image check.
+    let _: io::Result<()> = result;
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(target_os = "linux")]
+fn exec(
+    file: std::fs::File,
+    _: &CString,
+    argv: &[*const libc::c_char],
+    env: &[*const libc::c_char],
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // Avoid a libc symbol version newer than the distributed executable's baseline.
+    unsafe {
+        libc::syscall(
+            libc::SYS_execveat,
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            argv.as_ptr(),
+            env.as_ptr(),
+            libc::AT_EMPTY_PATH,
+        )
+    };
+    Err(io::Error::last_os_error())
+}
+
+#[cfg(target_os = "macos")]
+fn exec(
+    _file: std::fs::File,
+    path: &CString,
+    argv: &[*const libc::c_char],
+    env: &[*const libc::c_char],
+) -> io::Result<()> {
+    let mut attr = std::ptr::null_mut();
+    let error = unsafe { libc::posix_spawnattr_init(&mut attr) };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error));
+    }
+    let mut error = unsafe { libc::posix_spawnattr_setflags(&mut attr, 0x0040 | 0x0080) }; // SETEXEC | START_SUSPENDED
+    if error == 0 {
+        error = unsafe {
+            libc::posix_spawn(
+                std::ptr::null_mut(),
+                path.as_ptr(),
+                std::ptr::null(),
+                &attr,
+                argv.as_ptr().cast(),
+                env.as_ptr().cast(),
+            )
+        };
+    }
+    unsafe { libc::posix_spawnattr_destroy(&mut attr) };
+    Err(io::Error::from_raw_os_error(error))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn find(root: u32, target: &Opened) -> Option<u32> {
+    // Walk only from the child that AFT spawned. A name match or a process in
+    // the same session alone cannot prove custody of this stdin pipe.
+    let mut work = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(pid) = work.pop() {
+        if seen.len() >= 128 {
+            break;
+        }
+        if !seen.insert(pid) {
+            continue;
+        }
+        if std::fs::metadata(format!("/proc/{pid}/exe"))
+            .is_ok_and(|meta| Identity::of(&meta) == target.identity)
+        {
+            return Some(pid);
+        }
+        let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for thread in threads.flatten() {
+            if let Ok(children) = std::fs::read_to_string(thread.path().join("children")) {
+                work.extend(
+                    children
+                        .split_whitespace()
+                        .filter_map(|word| word.parse::<u32>().ok()),
+                );
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+#[path = "mac_image.rs"]
+mod mac;
+#[cfg(target_os = "macos")]
+pub(super) use mac::find;

@@ -3166,7 +3166,13 @@ fn submit_admitted_bash(
                     Some(crate::bash_background::StartupClockForTest::Expired) => return,
                     None => {},
                 }
-                reply_budget.sleep_until(startup_deadline).await;
+                loop {
+                    match receipt.startup_deadline() {
+                        Some(deadline) if reply_budget.now() >= deadline => break,
+                        Some(deadline) => reply_budget.sleep_until(deadline).await,
+                        None => tokio::time::sleep(Duration::from_millis(100)).await,
+                    }
+                }
             } => {
                 // Settling the receipt is the one synchronization point with
                 // the startup job: it takes the receipt lock that every commit
