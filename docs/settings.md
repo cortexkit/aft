@@ -274,7 +274,10 @@ Allow subagents to run background bash. Default true because workers are multi-t
 
 ## bash.detach_on_user_message
 
-Detach a `wait: true` bash call when a new user message arrives. Default true. Set false to keep the wait blocking; a message containing the literal `&detach` still forces detachment, the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Project-safe. Applies to sessions that start after the change.
+Default true. Set false to keep a shell wait blocking when a new user message arrives. Project-safe; `harnesses.opencode` and `harnesses.pi` can override the value in each config tier.
+
+- In the old OpenCode and Pi plugins, this controls `wait: true` bash and synchronous `bash_watch`. The literal `&detach` still forces detachment; the plugin strips it before delivery and substitutes `(requested background detach)` if nothing else remains.
+- On the CortexKit service, this controls `person_message` yields for eligible foreground bash (with or without `wait: true`) and blocking `bash_watch` calls in a person's own chat. The service uses the value resolved at route bind, so a change takes effect on the next bind. It does not interpret `&detach` in message text. Other yield reasons and managed chats are unaffected.
 
 ## bash.match_unreadable_text
 

@@ -46,6 +46,36 @@ pub(crate) use cortexkit_role_tool_provider::call_yield::{PERSON_MESSAGE, URGENT
 
 pub(super) const RUNNER_RESTART: &str = "runner_restart";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum YieldReason {
+    PersonMessage,
+    UrgentNotice,
+    RunnerRestart,
+    Unsupported,
+}
+
+impl YieldReason {
+    pub(super) fn of(reason: &str) -> Self {
+        match reason {
+            PERSON_MESSAGE => Self::PersonMessage,
+            URGENT_NOTICE => Self::UrgentNotice,
+            RUNNER_RESTART => Self::RunnerRestart,
+            _ => Self::Unsupported,
+        }
+    }
+
+    pub(super) fn is_handoff(self) -> bool {
+        matches!(self, Self::PersonMessage | Self::UrgentNotice)
+    }
+
+    pub(super) fn setting_refusal(self, identity: &super::RouteIdentity) -> Option<NotYieldable> {
+        (self == Self::PersonMessage
+            && super::personal_permissions::marked(identity.scope.as_ref())
+            && !identity.detach_on_user_message())
+        .then_some(NotYieldable::SettingOff)
+    }
+}
+
 /// Whether a route's consumer opted in to call yielding. The contract asks
 /// for all three of `tool-result/v1`, `held-reply/v1` and `call-yield/v1`.
 pub(crate) use cortexkit_role_tool_provider::consumer_reads_call_yield_v1 as consumer_reads_call_yield;
@@ -110,6 +140,8 @@ pub(super) enum NotYieldable {
     NoSessionNotice,
     /// The provider does not act on this reason.
     Reason,
+    /// The person's shell waits are configured to continue when a message arrives.
+    SettingOff,
 }
 
 impl NotYieldable {
@@ -122,6 +154,7 @@ impl NotYieldable {
             Self::NoNotices => "no_completion_notices",
             Self::NoSessionNotice => "no_session_notice",
             Self::Reason => "reason_not_supported",
+            Self::SettingOff => "setting_off",
         }
     }
 }

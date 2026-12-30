@@ -1403,6 +1403,7 @@ pub(super) async fn handle_control_request(
             }))
             .with_personal_permissions(personal_permissions)
             .with_reply_custody(reply_custody)
+            .with_detach_on_user_message(bind_config.bash.detach_on_user_message)
             .with_harness_display(
                 if tool_provider && !remote && bind_trust == BindTrust::FirstParty {
                     aft_tools::harness_display::Harness::from_bind(
