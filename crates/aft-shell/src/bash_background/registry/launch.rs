@@ -1019,26 +1019,34 @@ impl BgTaskRegistry {
         if let Some(watch) = &task.settings_watch {
             watch.starts();
         }
-        let released = {
+        // A sandbox can take seconds to prepare. The proof deadline is a
+        // ceiling; an observed exec or early launcher exit ends the wait.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let proof_deadline =
+            (task.started + hard_kill.limit()).min(Instant::now() + Duration::from_secs(10));
+        let released = loop {
             let mut state = task
                 .lock_state()
                 .map_err(|_| "background task lock poisoned".to_string())?;
             if state.metadata.status.is_terminal() || state.kill_in_flight {
-                false
+                break false;
             } else if let TaskRuntime::Piped(Some(child)) = &mut state.runtime {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if program_input {
-                    crate::local_secret::program_input::release(
-                        child,
-                        task.started + hard_kill.limit(),
-                    )
-                } else {
-                    release_shell(child, &task, &workdir, command, shell)
+                    if let Some(released) =
+                        crate::local_secret::program_input::release_step(child, proof_deadline)
+                    {
+                        break released;
+                    }
+                    // Stop and the watchdog need the same task lock while
+                    // the program is not yet ready to receive input.
+                    drop(state);
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                release_shell(child, &task, &workdir, command, shell)
+                break release_shell(child, &task, &workdir, command, shell);
             } else {
-                false
+                break false;
             }
         };
         if released {

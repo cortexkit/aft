@@ -228,45 +228,64 @@ pub fn workdir(handoff: &Handoff) -> PathBuf {
     handoff.opened.workdir.clone()
 }
 
-pub(crate) fn release(child: &mut crate::posix_spawn::Child, end: Instant) -> bool {
-    let Some(mut handoff) = HANDOFF.with(RefCell::take) else {
-        return false;
-    };
-    let result = handoff.write(child, end);
+/// A pending proof leaves stdin and the authorized value in place for the
+/// next check. The registry can release its task lock between checks.
+pub(crate) fn release_step(
+    child: &mut crate::posix_spawn::Child,
+    deadline: Instant,
+) -> Option<bool> {
+    let (handoff, result) = HANDOFF.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let result = slot
+            .as_ref()
+            .ok_or(Reason::Unverified)
+            .and_then(|handoff| handoff.advance(child, deadline));
+        match result {
+            Ok(None) => None,
+            other => Some((slot.take(), other)),
+        }
+    })?;
+    drop(child.stdin.take());
     if let Err(reason) = result {
         if reason == Reason::Closed {
-            if let Some(mut notice) = handoff.notice.take() {
-                let text = reason
-                    .render(&handoff.input.program, &handoff.input.label)
-                    .1;
-                let _ = writeln!(notice, "\n{text}");
+            if let Some(mut handoff) = handoff {
+                if let Some(mut notice) = handoff.notice.take() {
+                    let text = reason
+                        .render(&handoff.input.program, &handoff.input.label)
+                        .1;
+                    let _ = writeln!(notice, "\n{text}");
+                }
             }
-            return true;
+            return Some(true);
         }
         FAILURE.with(|slot| slot.replace(Some(reason)));
-        false
+        Some(false)
     } else {
-        true
+        Some(true)
     }
 }
 
 impl Handoff {
-    fn write(&self, child: &mut crate::posix_spawn::Child, end: Instant) -> Result<(), Reason> {
-        let mut pipe = child.stdin.take().ok_or(Reason::Unverified)?;
-        let until = end.min(Instant::now() + Duration::from_millis(300));
-        let pid = loop {
-            if Instant::now() >= until || !self.opened.unchanged() || !self.opened.written_matches()
-            {
-                return Err(Reason::Unverified);
-            }
-            if let Some(pid) = image::find(child.id(), &self.opened, until) {
-                break pid;
-            }
-            if !matches!(child.try_wait(), Ok(None)) {
-                return Err(Reason::Unverified);
-            }
-            std::thread::sleep(Duration::from_millis(2));
+    fn advance(
+        &self,
+        child: &mut crate::posix_spawn::Child,
+        deadline: Instant,
+    ) -> Result<Option<()>, Reason> {
+        if *self.lost.borrow() {
+            return Err(Reason::Interrupted);
+        }
+        if Instant::now() >= deadline || !self.opened.unchanged() || !self.opened.written_matches()
+        {
+            return Err(Reason::Unverified);
+        }
+        let Some(pid) = image::find(child.id(), &self.opened, deadline) else {
+            return if matches!(child.try_wait(), Ok(None)) {
+                Ok(None)
+            } else {
+                Err(Reason::Unverified)
+            };
         };
+        let mut pipe = child.stdin.take().ok_or(Reason::Unverified)?;
         let _authorized = self
             .authorization
             .hold(&self.stamp)
@@ -282,7 +301,7 @@ impl Handoff {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if flags < 0
             || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-            || Instant::now() >= end
+            || Instant::now() >= deadline
             || !self.opened.unchanged()
             || !self.opened.written_matches()
         {
@@ -302,7 +321,7 @@ impl Handoff {
         verify_stdin(pid, &pipe)?;
         let value = self.material.expose();
         match pipe.write_vectored(&[IoSlice::new(value), IoSlice::new(b"\n")]) {
-            Ok(n) if n == value.len() + 1 => Ok(()),
+            Ok(n) if n == value.len() + 1 => Ok(Some(())),
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(Reason::Closed),
             _ => Err(Reason::Unverified),
         }
@@ -313,8 +332,8 @@ impl Handoff {
 fn verify_stdin(pid: u32, pipe: &File) -> Result<(), Reason> {
     use std::os::unix::fs::MetadataExt;
     let output = pipe.metadata().map_err(|_| Reason::Unverified)?;
-    // A bubblewrap waiter may still hold its inherited descriptor. Check that
-    // the receiving program, not just a waiting supervisor, still has the pipe.
+    // Bubblewrap and the outer connection supervisor can keep an inherited
+    // descriptor, but neither reads it. Verify the receiving program's fd 0.
     match std::fs::metadata(format!("/proc/{pid}/fd/0")) {
         Ok(input) if input.dev() == output.dev() && input.ino() == output.ino() => Ok(()),
         Ok(_) => Err(Reason::Closed),

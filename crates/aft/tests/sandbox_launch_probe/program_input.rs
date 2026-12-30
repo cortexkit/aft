@@ -53,6 +53,7 @@ struct Vault {
     mode: ReplyMode,
     seen: Mutex<Vec<Value>>,
     program: PathBuf,
+    written: PathBuf,
     workdir: PathBuf,
     sha256: String,
 }
@@ -71,7 +72,7 @@ impl SecretUseTransport for Vault {
         assert_eq!(body["name"], "backup");
         assert_eq!(target["use"], "program_input");
         assert_eq!(target["program"], self.program.to_str().unwrap());
-        assert_eq!(target["written"], self.program.to_str().unwrap());
+        assert_eq!(target["written"], self.written.to_str().unwrap());
         assert_eq!(target["workdir"], self.workdir.to_str().unwrap());
         assert_eq!(target["purpose"], "Read a test password");
         assert_eq!(target["start_id"].as_str().unwrap().len(), 32);
@@ -177,6 +178,7 @@ fn native_program_input_uses_vault_and_verifies_before_writing() {
             mode,
             seen: Mutex::default(),
             program: program.clone(),
+            written: fixture.path.join("reader"),
             workdir: workdir.clone(),
             sha256: sha256.clone(),
         })
@@ -194,7 +196,8 @@ fn native_program_input_uses_vault_and_verifies_before_writing() {
     let started = invoke(ReplyMode::Yes, "read", 5000, true);
     assert!(
         started.success,
-        "{started:?}\n{}",
+        "{started:?}\nentered reader: {}\n{}",
+        fixture.project.join("entered-reader").exists(),
         fixture
             .ctx
             .bash_background()
@@ -295,6 +298,7 @@ fn check_permission_order(fixture: &Fixture, workdir: &Path) {
         mode: ReplyMode::Yes,
         seen: Mutex::default(),
         program,
+        written: fixture.path.join("ls"),
         workdir: workdir.to_path_buf(),
         sha256,
     });
