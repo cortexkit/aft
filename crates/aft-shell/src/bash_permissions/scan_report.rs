@@ -509,11 +509,14 @@ pub(super) fn begin_check() {
 pub(super) fn cannot_read<T>(node: Node<'_>, source: &str) -> Option<T> {
     let text = &source[node.byte_range()];
     note_unreadable_part(text);
-    with(|report| {
-        if !report.explained {
-            report.note(reason_at(node, source), Some(text));
-        }
-    });
+    let mut explained = true;
+    with(|report| explained = report.explained);
+    if !explained {
+        // The walk for the reason can end the scan, which writes to the report
+        // too, so it must not run inside `with`.
+        let reason = reason_at(node, source);
+        with(|report| report.note(reason, Some(text)));
+    }
     None
 }
 
