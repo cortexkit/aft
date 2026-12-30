@@ -22,7 +22,8 @@
       "addedLines": 1,
       "removedLines": 1,
       "path": "src/sample.txt",
-      "durationMs": 0
+      "durationMs": 0,
+      "root": "/sample/marsh-survey"
     },
     "detail": {
       "schema": "aft/files-detail/1",
@@ -49,7 +50,9 @@
             }
           ]
         }
-      ]
+      ],
+      "root": "/sample/marsh-survey",
+      "path": "src/sample.txt"
     },
     "page": [
       {
@@ -57,6 +60,17 @@
         "props": {
           "title": "Edit",
           "subtitle": "Applied · 1 change · +1 −1"
+        }
+      },
+      {
+        "component": "Rows",
+        "props": {
+          "rows": [
+            {
+              "label": "src/sample.txt",
+              "open": "file:src/sample.txt"
+            }
+          ]
         }
       },
       {
@@ -104,7 +118,11 @@
       "deletedCount": 0,
       "movedCount": 0,
       "durationMs": 0,
-      "reason": "file_not_found"
+      "reason": "file_not_found",
+      "root": "/sample/marsh-survey"
+    },
+    "detail": {
+      "root": "/sample/marsh-survey"
     },
     "page": [
       {
@@ -149,7 +167,8 @@
       "deletedCount": 0,
       "movedCount": 0,
       "reason": "no_match",
-      "durationMs": 0
+      "durationMs": 0,
+      "root": "/sample/marsh-survey"
     },
     "detail": {
       "schema": "aft/files-detail/1",
@@ -187,7 +206,8 @@
             }
           ]
         }
-      ]
+      ],
+      "root": "/sample/marsh-survey"
     },
     "page": [
       {
@@ -266,7 +286,8 @@
       "addedLines": 2,
       "removedLines": 0,
       "path": "src/new.txt",
-      "durationMs": 0
+      "durationMs": 0,
+      "root": "/sample/marsh-survey"
     },
     "detail": {
       "schema": "aft/files-detail/1",
@@ -278,7 +299,9 @@
           "diff": "--- /dev/null\n+++ b/src/new.txt\n@@ -0,0 +1,2 @@\n+a new example\n+second line\n"
         }
       ],
-      "savedText": "a new example\nsecond line\n"
+      "savedText": "a new example\nsecond line\n",
+      "root": "/sample/marsh-survey",
+      "path": "src/new.txt"
     },
     "page": [
       {
@@ -286,6 +309,17 @@
         "props": {
           "title": "Write",
           "subtitle": "Applied · 1 change · +2 −0"
+        }
+      },
+      {
+        "component": "Rows",
+        "props": {
+          "rows": [
+            {
+              "label": "src/new.txt",
+              "open": "file:src/new.txt"
+            }
+          ]
         }
       },
       {
@@ -313,13 +347,15 @@
       "deletedCount": 0,
       "movedCount": 0,
       "durationMs": 0,
-      "reason": "io_error"
+      "reason": "io_error",
+      "root": "/sample/marsh-survey"
     },
     "detail": {
       "schema": "aft/files-detail/1",
       "revision": 1,
       "files": [],
-      "failureKind": "write_directory"
+      "failureKind": "write_directory",
+      "root": "/sample/marsh-survey"
     },
     "page": [
       {
@@ -366,7 +402,8 @@
       "addedLines": 1,
       "removedLines": 1,
       "path": "src/sample.txt",
-      "durationMs": 0
+      "durationMs": 0,
+      "root": "/sample/marsh-survey"
     },
     "detail": {
       "schema": "aft/files-detail/1",
@@ -377,7 +414,9 @@
           "path": "src/sample.txt",
           "diff": "--- a/src/sample.txt\n+++ b/src/sample.txt\n@@ -1 +1 @@\n-an old example\n+a new example\n"
         }
-      ]
+      ],
+      "root": "/sample/marsh-survey",
+      "path": "src/sample.txt"
     },
     "page": [
       {
@@ -385,6 +424,17 @@
         "props": {
           "title": "Patch",
           "subtitle": "Applied · 1 change · +1 −1"
+        }
+      },
+      {
+        "component": "Rows",
+        "props": {
+          "rows": [
+            {
+              "label": "src/sample.txt",
+              "open": "file:src/sample.txt"
+            }
+          ]
         }
       },
       {
@@ -426,7 +476,8 @@
       "movedCount": 0,
       "addedLines": 2,
       "removedLines": 2,
-      "durationMs": 0
+      "durationMs": 0,
+      "root": "/sample/marsh-survey"
     },
     "detail": {
       "schema": "aft/files-detail/1",
@@ -442,7 +493,8 @@
           "path": "src/second.txt",
           "diff": "--- a/src/second.txt\n+++ b/src/second.txt\n@@ -1 +1 @@\n-an old example\n+a new example\n"
         }
-      ]
+      ],
+      "root": "/sample/marsh-survey"
     },
     "page": [
       {
@@ -450,6 +502,28 @@
         "props": {
           "title": "Patch",
           "subtitle": "Applied · 2 changes · +2 −2"
+        }
+      },
+      {
+        "component": "Rows",
+        "props": {
+          "rows": [
+            {
+              "label": "src/sample.txt",
+              "open": "file:src/sample.txt"
+            }
+          ]
+        }
+      },
+      {
+        "component": "Rows",
+        "props": {
+          "rows": [
+            {
+              "label": "src/second.txt",
+              "open": "file:src/second.txt"
+            }
+          ]
         }
       },
       {
@@ -515,7 +589,8 @@
       "addedLines": 2,
       "removedLines": 2,
       "path": "src/long.txt",
-      "durationMs": 0
+      "durationMs": 0,
+      "root": "/sample/marsh-survey"
     },
     "detail": {
       "schema": "aft/files-detail/1",
@@ -526,7 +601,9 @@
           "path": "src/long.txt",
           "diff": "--- a/src/long.txt\n+++ b/src/long.txt\n@@ -1,4 +1,4 @@\n-an old example\n+a new example\n context\n context\n context\n@@ -9,4 +9,4 @@\n context\n context\n context\n-a final example\n+a changed final example\n"
         }
-      ]
+      ],
+      "root": "/sample/marsh-survey",
+      "path": "src/long.txt"
     },
     "page": [
       {
@@ -534,6 +611,17 @@
         "props": {
           "title": "Patch",
           "subtitle": "Applied · 1 change · +2 −2"
+        }
+      },
+      {
+        "component": "Rows",
+        "props": {
+          "rows": [
+            {
+              "label": "src/long.txt",
+              "open": "file:src/long.txt"
+            }
+          ]
         }
       },
       {
@@ -612,13 +700,15 @@
       "deletedCount": 0,
       "movedCount": 0,
       "durationMs": 0,
-      "reason": "invalid_request"
+      "reason": "invalid_request",
+      "root": "/sample/marsh-survey"
     },
     "detail": {
       "schema": "aft/files-detail/1",
       "revision": 1,
       "files": [],
-      "failureKind": "patch_parse"
+      "failureKind": "patch_parse",
+      "root": "/sample/marsh-survey"
     },
     "page": [
       {
@@ -657,7 +747,8 @@
       "deletedCount": 0,
       "movedCount": 0,
       "durationMs": 0,
-      "reason": "apply_patch_failed"
+      "reason": "apply_patch_failed",
+      "root": "/sample/marsh-survey"
     },
     "detail": {
       "schema": "aft/files-detail/1",
@@ -682,7 +773,8 @@
           "hunkIndex": 0,
           "path": "src/second.txt"
         }
-      ]
+      ],
+      "root": "/sample/marsh-survey"
     },
     "page": [
       {
@@ -746,7 +838,8 @@
       "addedLines": 1,
       "removedLines": 1,
       "path": "src/sample.txt",
-      "durationMs": 0
+      "durationMs": 0,
+      "root": "/sample/marsh-survey"
     },
     "detail": {
       "schema": "aft/files-detail/1",
@@ -798,7 +891,9 @@
           "hunkIndex": 0,
           "path": "src/second.txt"
         }
-      ]
+      ],
+      "root": "/sample/marsh-survey",
+      "path": "src/sample.txt"
     },
     "page": [
       {
@@ -806,6 +901,17 @@
         "props": {
           "title": "Patch",
           "subtitle": "Partly applied · 1 of 2 changes"
+        }
+      },
+      {
+        "component": "Rows",
+        "props": {
+          "rows": [
+            {
+              "label": "src/sample.txt",
+              "open": "file:src/sample.txt"
+            }
+          ]
         }
       },
       {
