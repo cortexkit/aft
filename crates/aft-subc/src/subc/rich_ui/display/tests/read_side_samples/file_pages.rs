@@ -4,7 +4,7 @@ use crate::subc::rich_ui::records::fields::with_root_computer_for_test;
 
 const INVENTED_COMPUTER: &str = "0123456789abcdef0123456789abcdef";
 
-fn evaluated(tool: &str, mut sample: Value) -> Value {
+pub(super) fn evaluated(tool: &str, mut sample: Value) -> Value {
     let pin = read_side_pin(tool).unwrap();
     let manifest = view(pin).unwrap();
     let tree = checker::evaluate(
@@ -107,7 +107,13 @@ fn file_open_pages_keep_raw_paths_and_old_pages_keep_their_output() {
                     .any(|node| node["props"]["codeString"] == text)
             };
             assert!(code(&old));
-            assert_eq!(code(&new), matches!(tool, "read" | "zoom"));
+            assert!(code(&new), "older detail must not hide the output: {tool}");
+            detail["wholeOutput"] = json!(true);
+            let whole = evaluated(
+                tool,
+                json!({"input":input,"record":record,"detail":detail,"output":text}),
+            );
+            assert_eq!(code(&whole), matches!(tool, "read" | "zoom"));
             if tool == "outline" {
                 let rows = new["page"]
                     .as_array()
@@ -163,7 +169,7 @@ fn glob_does_not_repeat_the_name_of_an_exact_match_in_the_header() {
         "glob",
         json!({
             "input":{"pattern":"notes.txt"}, "record":{"outcome":"success","shownNames":1,"totalNames":1},
-            "detail":{"root":"/example/project","names":["notes.txt"]}, "output":"notes.txt"
+            "detail":{"root":"/example/project","names":["notes.txt"],"wholeOutput":true}, "output":"notes.txt"
         }),
     );
     assert!(opens(&sample).is_empty(), "{sample}");

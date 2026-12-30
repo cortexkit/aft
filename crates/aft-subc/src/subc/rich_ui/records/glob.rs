@@ -70,20 +70,28 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
         fields::fit_record(record),
         detail_limit,
     )?;
-    fit_names(detail, facts.names, facts.shown, detail_limit)
+    fit_names(
+        detail,
+        facts.names,
+        facts.shown,
+        facts.whole_output,
+        detail_limit,
+    )
 }
 
 fn fit_names(
     mut detail: Map<String, Value>,
     names: Vec<(String, usize)>,
     shown: usize,
+    whole_output: bool,
     limit: usize,
 ) -> Option<Value> {
     let bytes =
         |detail: &Map<String, Value>| canonical_body(detail).map_or(usize::MAX, |v| v.len());
     let name_bytes =
         names.iter().map(|(_, size)| size).sum::<usize>() + names.len().saturating_sub(1);
-    if names.len() == shown && name_bytes <= limit.saturating_sub(bytes(&detail)) {
+    let full_bytes = bytes(&detail).saturating_add(name_bytes);
+    if names.len() == shown && full_bytes <= limit {
         detail.insert(
             "names".into(),
             Value::Array(
@@ -93,6 +101,9 @@ fn fit_names(
                     .collect(),
             ),
         );
+        if whole_output && detail.get("recordOmitted").is_none() {
+            aft_tools::capture::fit_whole_output(&mut detail, full_bytes, limit);
+        }
         return Some(Value::Object(detail));
     }
 

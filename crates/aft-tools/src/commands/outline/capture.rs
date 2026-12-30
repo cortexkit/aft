@@ -144,6 +144,7 @@ struct Page {
     symbol_count: usize,
     file_count: usize,
     more_files: usize,
+    plain_single_file: bool,
 }
 
 // Reserve cut metadata and one separator per entry before visiting results.
@@ -187,6 +188,7 @@ impl Page {
             symbol_count: 0,
             file_count: 0,
             more_files: 0,
+            plain_single_file: false,
         }
     }
 
@@ -426,7 +428,15 @@ impl Page {
                 detail["truncated"] = json!(true);
                 if omitted != 0 && !self.omitted_results { detail["omittedItems"] = json!(omitted); }
             }
-            if json_bytes(&detail) <= self.limit { return Some(detail); }
+            let bytes = json_bytes(&detail);
+            if bytes <= self.limit {
+                if self.plain_single_file && !self.revision && complete && self.project_path.is_some()
+                    && omitted == 0 && !self.omitted_results && !crate::capture::has_read_disclosures(response)
+                {
+                    crate::capture::fit_whole_output(detail.as_object_mut().unwrap(), bytes, self.limit);
+                }
+                return Some(detail);
+            }
             if detail.get("omittedItems").is_some() {
                 detail.as_object_mut().unwrap().remove("omittedItems");
             }
@@ -575,6 +585,12 @@ pub(super) fn single_done(complete: bool) {
             page.accept_file(true);
         }
     });
+}
+
+pub(super) fn plain_single_file() {
+    // The local single-file tree prints only the file heading and the symbol
+    // rows captured as labels. Other modes can add headings or diagnostics.
+    active(|page| page.plain_single_file = !page.in_batch);
 }
 
 pub(super) fn batch_start(count: usize) {

@@ -21,6 +21,9 @@ mod file_pages;
 #[path = "read_side_samples/pictures.rs"]
 mod pictures;
 
+#[path = "read_side_samples/whole_output.rs"]
+mod whole_output;
+
 const SET: &str = "aft-provider-views-read-side-v1";
 
 /// One recorded call and the row it must draw.
