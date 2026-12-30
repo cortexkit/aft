@@ -60,26 +60,38 @@ pub(super) fn or_injected<T>(spawn: impl FnOnce() -> std::io::Result<T>) -> std:
 /// Makes every process start on this thread fail with one system error.
 #[cfg(any(test, feature = "test-support"))]
 pub mod fault {
-    use std::cell::Cell;
+    use std::cell::RefCell;
+
+    type StartFault = Box<dyn Fn() -> i32>;
 
     thread_local! {
-        static ERRNO: Cell<Option<i32>> = const { Cell::new(None) };
+        static ERRNO: RefCell<Option<StartFault>> = const { RefCell::new(None) };
     }
 
     pub fn with_errno<T>(errno: i32, run: impl FnOnce() -> T) -> T {
-        struct Restore(Option<i32>);
+        with_errno_at_start(move || errno, run)
+    }
+
+    /// Select the errno after the service can hand back a saved task ID, but
+    /// before it creates the child. Pausing here lets a test force that reply.
+    pub fn with_errno_at_start<T>(errno: impl Fn() -> i32 + 'static, run: impl FnOnce() -> T) -> T {
+        struct Restore(Option<StartFault>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                ERRNO.with(|slot| slot.set(self.0));
+                ERRNO.with(|slot| *slot.borrow_mut() = self.0.take());
             }
         }
-        let _restore = Restore(ERRNO.with(|slot| slot.replace(Some(errno))));
+        let _restore = Restore(ERRNO.with(|slot| slot.replace(Some(Box::new(errno)))));
         run()
     }
 
     #[cfg(unix)]
     pub(super) fn injected() -> Option<std::io::Error> {
-        ERRNO.with(Cell::get).map(std::io::Error::from_raw_os_error)
+        ERRNO.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|errno| std::io::Error::from_raw_os_error(errno()))
+        })
     }
 }
 

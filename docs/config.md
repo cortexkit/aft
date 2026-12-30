@@ -699,7 +699,7 @@ Omit an optional setting instead of using `null`.
   "remote_exec": {
     // User config only; a project config may set false to turn them off.
     "enabled": false,
-    // The runner demand a `runon` call without specifics runs under. User config only.
+    // The runner demand a `runon` call without specifics runs under. Linux accepts ,net or ,offline. User config only.
     "default_demand": "linux"
   },
 
@@ -1098,7 +1098,7 @@ On macOS these pathname denies also cover direct creation of missing controls an
 
 **Linux with bubblewrap:** Local launches use `/usr/bin/bwrap` when its user-namespace probe succeeds. `credentials` masks the credential floor and configured `sandbox.read_deny` paths, mounts `sandbox.write_deny` folders read-only, but otherwise leaves filesystem access broad. `standard` also masks private stores, with explicit checkout and task exceptions, and uses read-only mounts for protected checkout controls and sibling trees. The mount layer can hide protected socket paths and protect existing nested paths that Landlock cannot subtract from a writable root. An absent mount target can be reported as unenforced; for example, an existing common Git `info/` directory can be mounted read-only before `info/attributes` exists, but an absent `info/` directory cannot be bound. The same applies to the worker project controls: a worker can still create an absent `.mcp.json` or a missing `.vscode/` tree inside a writable checkout, but an existing `.vscode/` can be mounted read-only even before `tasks.json` exists. These profiles do not isolate general network access or all Unix sockets. `strict` combines its Landlock allowlist with the mount layer on these local launches.
 
-**Linux direct Landlock:** AFT falls back when `/usr/bin/bwrap` is missing or its probe reports that unprivileged user namespaces are unavailable. Other probe or sandbox setup errors refuse the launch rather than silently dropping the mount layer. `credentials` and `standard` split their broad read grants around the built-in and configured read denies. Without bubblewrap neither profile is a filesystem write boundary. AFT does not install bubblewrap automatically; `ck doctor` says when it is missing, too old or not allowed to work, and how to change that. `aft sandbox-launch --support` prints the backend that launches use.
+**Linux direct Landlock:** AFT falls back when `/usr/bin/bwrap` is missing or its probe reports that unprivileged user namespaces are unavailable. Other probe or sandbox setup errors refuse the launch rather than silently dropping the mount layer. Once bubblewrap has worked in a running AFT, there is no fallback any more: while bubblewrap fails, commands are refused. `credentials` and `standard` split their broad read grants around the built-in and configured read denies. Without bubblewrap neither profile is a filesystem write boundary. AFT does not install bubblewrap automatically; `ck doctor` says when it is missing, too old or not allowed to work, and how to change that. `aft sandbox-launch --support` prints the backend that launches use.
 
 - A new entry in a folder whose read grant was split stays unreadable to the running command until the next command recomputes the grants.
 - A command can still list names in a denied folder, even when it cannot read the contents of the files inside it.

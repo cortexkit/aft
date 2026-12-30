@@ -1,7 +1,11 @@
+$PAGE_DECLARATIONS
+
 <CardHeader title={title}$SUBTITLE />
 
 {failure != null ? <ToolText text={failure} tone="danger" />
  : ended != null ? <ToolText text={ended} tone={warn ? "danger" : "muted"} />
  : null}
 
-{(view.output ?? "") != "" ? <CodeBlock codeString={view.output} /> : null}
+$FILE_LINKS
+
+{(view.output ?? "") != ""$RAW_OUTPUT_WHEN ? <CodeBlock codeString={view.output} /> : null}

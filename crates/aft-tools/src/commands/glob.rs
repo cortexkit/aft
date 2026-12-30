@@ -507,6 +507,7 @@ fn handle_glob_inner(
         result_truncated,
         total_bound,
     );
+    let mut has_note = false;
     let mut body = serde_json::json!({
         "text": text,
         "rendered_files": rendered_files,
@@ -537,6 +538,7 @@ fn handle_glob_inner(
         ));
     }
     if !walk_failed && !scope_has_files && has_named_ignored_root {
+        has_note = true;
         // The prefix walk already examined this scope. Probing the original
         // root would count the overridden ignore rule instead of those entries.
         body["text"] = serde_json::Value::String(format!(
@@ -570,6 +572,7 @@ fn handle_glob_inner(
             )
         };
         if let Some(counts) = counts {
+            has_note = true;
             // Explain a proven empty scope only when its diagnostic counts are known.
             body["text"] = serde_json::Value::String(format!(
                 "{}\n\n{}",
@@ -588,6 +591,7 @@ fn handle_glob_inner(
             if let Some(entries) = crate::grep_executor::folder_ignored_entries(&search_roots[0]) {
                 super::grep::attach_ignored_entries(&mut body, &entries);
                 if let Some(note) = super::grep::ignored_scope_note(&entries) {
+                    has_note = true;
                     body["text"] = serde_json::Value::String(format!(
                         "{}\n\n{note}",
                         body["text"].as_str().unwrap_or_default()
@@ -603,6 +607,7 @@ fn handle_glob_inner(
             truncated: false,
         };
         if let Some(note) = super::grep::ignored_scope_note(&entries) {
+            has_note = true;
             body["text"] = serde_json::Value::String(format!(
                 "{}\n\n{note}",
                 body["text"].as_str().unwrap_or_default()
@@ -683,6 +688,7 @@ fn handle_glob_inner(
             &files[..rendered_count],
             grouped,
             admitted_count,
+            !has_note && missing_on_disk == 0,
             [
                 (result_truncated && admitted_count == DEFAULT_MAX_RESULTS).then_some("rows"),
                 (rendered_count < admitted_count).then_some("bytes"),

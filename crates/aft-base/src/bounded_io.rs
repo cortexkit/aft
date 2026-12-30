@@ -2637,14 +2637,16 @@ pub fn probe_target(path: &Path) -> io::Result<()> {
         .and_then(cached_directory)
         .is_some_and(|access| access.direct)
     {
+        #[cfg(any(test, feature = "test-support"))]
+        content_calls::record(content_calls::Call::PathStat);
         let metadata = std::fs::symlink_metadata(path)?;
         if metadata.file_type().is_symlink() {
-            run(path, None, std::fs::metadata)?
+            run(path, None, probe_metadata)?
         } else {
             metadata
         }
     } else {
-        match run(path, None, std::fs::metadata) {
+        match run(path, None, probe_metadata) {
             Ok(metadata) => metadata,
             Err(error) => {
                 if error.raw_os_error() == Some(1) {
@@ -2665,6 +2667,12 @@ pub fn probe_target(path: &Path) -> io::Result<()> {
         parent(path, None)?;
     }
     Ok(())
+}
+
+fn probe_metadata(path: PathBuf) -> io::Result<std::fs::Metadata> {
+    #[cfg(any(test, feature = "test-support"))]
+    content_calls::record(content_calls::Call::PathStat);
+    std::fs::metadata(path)
 }
 // Only positively identified local filesystems are eligible for direct reads.
 // Network/FUSE/unknown mounts stay bounded per file even after a successful
@@ -2906,6 +2914,18 @@ pub(crate) fn open_content_file_with_observation(
     observed_file: bool,
 ) -> io::Result<(std::fs::File, std::fs::Metadata)> {
     open_content_file_opened(path, no_follow, no_follow, observed_file, None)
+}
+
+/// Open a leaf observed by a directory walk, retaining the handle's metadata
+/// so the caller can inspect its contents without another stat. Run this and
+/// the ensuing reads together in [`run`] so a stalled open or read cannot hold
+/// up the request after its filesystem deadline.
+#[doc(hidden)]
+pub fn open_walked_content(
+    path: &Path,
+    at: Option<Instant>,
+) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    open_content_file_opened(path, false, false, true, at)
 }
 
 /// `reparse_point` is Windows-only: open a final reparse point itself rather

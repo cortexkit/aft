@@ -15,7 +15,8 @@ assert spec is not None and spec.loader is not None
 protocol = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(protocol)
 
-GRANT_WAIT = timedelta(minutes=50)
+# Another project's build may use the machine for up to 90 minutes.
+GRANT_WAIT = timedelta(minutes=90)
 RENEWAL_ACK_WAIT = timedelta(minutes=5)
 
 

@@ -498,7 +498,7 @@ Offer bash's runon argument, which runs a command line on a remote Linux, Window
 
 ## remote_exec.default_demand
 
-The runner demand a runon call without specifics runs under: "linux", "windows" or "macos", with the same options as runon. Never makes a call remote by itself. User-scoped only.
+The runner demand a runon call without specifics runs under: "linux", "windows" or "macos", with the same options as runon. For Linux, use `,net` to request internet access or `,offline` to rule it out; otherwise Remote Builds settings decide. Never makes a call remote by itself. User-scoped only.
 
 ## harnesses
 

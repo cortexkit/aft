@@ -26,6 +26,8 @@ pub(super) struct Runtime {
     plan: SpawnPlan,
     environment: HashMap<String, String>,
     home: PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    upstream: Option<PathBuf>,
     known_hosts: Arc<KnownHosts>,
     ssh: Option<trusted_binary::TrustedBinary>,
     starter: Option<Arc<Starter>>,
@@ -35,6 +37,12 @@ pub(super) struct Runtime {
     #[cfg(all(unix, any(test, feature = "test-support")))]
     test_login: Option<Login>,
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "secrets_ssh_recovery.rs"]
+mod recovery;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(in crate::bash_background) use recovery::RecoveryPolicy;
 
 struct CallBackend {
     sources: Option<Sources>,
@@ -225,6 +233,8 @@ impl Runtime {
             plan: trust_plan.clone(),
             environment: environment.clone(),
             home,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            upstream: call.upstream_ssh_auth_sock.as_ref().map(PathBuf::from),
             known_hosts,
             ssh,
             starter: None,

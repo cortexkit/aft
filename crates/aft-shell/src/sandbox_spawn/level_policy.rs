@@ -102,6 +102,11 @@ fn implicit_profile_available(_worker: bool) -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn linux_landlock_available() -> bool {
+    linux_landlock_abi() > 0
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn linux_landlock_abi() -> libc::c_long {
     // SAFETY: LANDLOCK_CREATE_RULESET_VERSION with a null attribute and
     // zero size only queries the kernel's Landlock ABI.
     unsafe {
@@ -110,7 +115,7 @@ pub fn linux_landlock_available() -> bool {
             std::ptr::null::<libc::c_void>(),
             0usize,
             1u32,
-        ) > 0
+        )
     }
 }
 

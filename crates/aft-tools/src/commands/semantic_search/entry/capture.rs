@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
@@ -11,7 +11,11 @@ const EMPTY_DETAIL_BYTES: usize = br#"{"files":[]}"#.len();
 
 // Rendering groups by file, but the response keeps rank order. Key snippets
 // by rank so each response item keeps its own text after grouping.
-type Snippets = HashMap<usize, RenderedSnippet>;
+#[derive(Default)]
+struct Snippets {
+    by_rank: HashMap<usize, RenderedSnippet>,
+    whole_output: bool,
+}
 
 thread_local! {
     static SNIPPETS: RefCell<Option<Snippets>> = const { RefCell::new(None) };
@@ -24,7 +28,7 @@ pub(super) fn with_snippets<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
             SNIPPETS.replace(self.0.take());
         }
     }
-    let _restore = Restore(SNIPPETS.replace(enabled.then(Snippets::new)));
+    let _restore = Restore(SNIPPETS.replace(enabled.then(Snippets::default)));
     run()
 }
 
@@ -57,7 +61,7 @@ pub(in crate::commands::semantic_search) fn render_snippet(
         render(
             snippets
                 .as_mut()
-                .map(|snippets| snippets.entry(rank).or_default()),
+                .map(|snippets| snippets.by_rank.entry(rank).or_default()),
         )
     })
 }
@@ -66,7 +70,16 @@ pub(in crate::commands::semantic_search) fn render_snippet(
 pub(in crate::commands::semantic_search) fn discard_snippets() {
     SNIPPETS.with_borrow_mut(|snippets| {
         if let Some(snippets) = snippets {
-            snippets.clear();
+            snippets.by_rank.clear();
+            snippets.whole_output = false;
+        }
+    });
+}
+
+pub(in crate::commands::semantic_search) fn plain_ranked_reply(whole_output: bool) {
+    SNIPPETS.with_borrow_mut(|snippets| {
+        if let Some(snippets) = snippets {
+            snippets.whole_output = whole_output;
         }
     });
 }
@@ -79,6 +92,7 @@ pub struct SearchFacts {
     pub complete: bool,
     pub more_available: bool,
     pub engine_capped: bool,
+    whole_output: bool,
     files: Files,
 }
 
@@ -147,7 +161,7 @@ impl SearchFacts {
             if budget_cut {
                 continue;
             }
-            let Some(path) = project_path(path, root) else {
+            let Some(path) = capture::display_file_path(Path::new(path), root) else {
                 continue;
             };
             // Only the first true text match becomes the file header. Nearest
@@ -162,24 +176,27 @@ impl SearchFacts {
                     .filter_map(|(i, row)| (Some(i) != promoted).then_some(row)),
             );
             let mut file = json!({"path": path, "results": []});
-            let file_bytes = bytes(&file) + usize::from(!files.items.is_empty());
+            let mut file_bytes = bytes(&file) + usize::from(!files.items.is_empty());
             let file_results = file["results"].as_array_mut().unwrap();
             for (index, (rank, row)) in in_render_order.enumerate() {
                 if index == shown_here {
                     break;
                 }
-                let result = result_entry(row, snippets.and_then(|snippets| snippets.get(&rank)));
-                let growth = bytes(&result) + if index == 0 { file_bytes } else { 1 };
-                let omitted = shown_results - files.kept - 1;
-                if EMPTY_DETAIL_BYTES + files.bytes + growth + cut_bytes(omitted) > limit {
+                let result = result_entry(
+                    row,
+                    snippets.and_then(|snippets| snippets.by_rank.get(&rank)),
+                );
+                file_bytes += bytes(&result) + usize::from(index != 0);
+                let omitted = shown_results - files.kept - index - 1;
+                if EMPTY_DETAIL_BYTES + files.bytes + file_bytes + cut_bytes(omitted) > limit {
                     budget_cut = true;
                     break;
                 }
                 file_results.push(result);
-                files.bytes += growth;
-                files.kept += 1;
             }
-            if !file_results.is_empty() {
+            if !budget_cut && !file_results.is_empty() {
+                files.kept += file_results.len();
+                files.bytes += file_bytes;
                 files.items.push(file);
             }
         }
@@ -192,12 +209,28 @@ impl SearchFacts {
             complete: data["complete"] == true,
             more_available: data["more_available"] == true,
             engine_capped: data["engine_capped"] == true,
+            whole_output: snippets.is_some_and(|snippets| snippets.whole_output)
+                && data["complete"] == true
+                && data["semantic_status"] == "ready"
+                && data["more_available"] != true
+                && data["engine_capped"] != true
+                && data["fully_degraded"] != true
+                && data["results_list_envelope"]["reason"].is_null()
+                && [
+                    "warnings",
+                    "cache_unavailable_reason",
+                    "semantic_notice",
+                    "index_read_gap",
+                ]
+                .into_iter()
+                .all(|key| data.get(key).is_none())
+                && !capture::has_read_disclosures(response),
             files,
         })
     }
 
     /// Input that left the record has priority over the already bounded rows.
-    /// Make room by removing whole results from the end of the renderer's walk.
+    /// Make room by removing whole files from the end of the renderer's walk.
     pub fn detail(self, mut body: Map<String, Value>, limit: usize) -> Option<Value> {
         body.insert("files".into(), json!([]));
         let base = bytes(&body);
@@ -209,6 +242,8 @@ impl SearchFacts {
                 if omitted != 0 {
                     body.insert("truncated".into(), json!(true));
                     body.insert("omittedItems".into(), json!(omitted));
+                } else if self.whole_output && !body.contains_key("recordOmitted") {
+                    capture::fit_whole_output(&mut body, base + files.bytes, limit);
                 }
                 return Some(Value::Object(body));
             }
@@ -231,16 +266,9 @@ struct Files {
 
 impl Files {
     fn pop(&mut self) -> Option<()> {
-        let file = self.items.last_mut()?;
-        let results = file["results"].as_array_mut().unwrap();
-        self.bytes -= bytes(&results.pop().unwrap());
-        if results.is_empty() {
-            self.bytes -= bytes(file) + usize::from(self.items.len() > 1);
-            self.items.pop();
-        } else {
-            self.bytes -= 1;
-        }
-        self.kept -= 1;
+        let file = self.items.pop()?;
+        self.bytes -= bytes(&file) + usize::from(!self.items.is_empty());
+        self.kept -= file["results"].as_array().unwrap().len();
         Some(())
     }
 }
@@ -257,39 +285,6 @@ fn cut_bytes(omitted: usize) -> usize {
     } else {
         br#","omittedItems":,"truncated":true"#.len() + omitted.ilog10() as usize + 1
     }
-}
-
-fn project_path(path: &str, root: &Path) -> Option<String> {
-    let path = Path::new(path);
-    #[cfg(windows)]
-    let normalized;
-    let path = if path.is_absolute() {
-        if let Ok(relative) = path.strip_prefix(root) {
-            relative
-        } else {
-            #[cfg(windows)]
-            {
-                // Indexed file paths may start with `\\?\` while the configured
-                // root does not. Compare spellings without reopening either.
-                use crate::windows_path::normalize_windows_path;
-                normalized = normalize_windows_path(path);
-                normalized.strip_prefix(normalize_windows_path(root)).ok()?
-            }
-            #[cfg(not(windows))]
-            return None;
-        }
-    } else {
-        path
-    };
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_str()?),
-            Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 fn result_entry(row: &Value, rendered: Option<&RenderedSnippet>) -> Value {
@@ -346,17 +341,57 @@ mod tests {
     };
     use crate::{protocol::RawRequest, symbols::SymbolKind};
 
+    #[test]
+    fn plain_ranked_count_fits_only_without_late_disclosures() {
+        let mut data =
+            json!({"results":[],"result_count":0,"complete":true,"semantic_status":"ready"});
+        let slot = capture::Slot::new(1024);
+        let root = Path::new(".");
+        let detail = |data: &Value, limit| {
+            with_snippets(true, || {
+                plain_ranked_reply(true);
+                finished(
+                    &Response::success("search", data.clone()),
+                    Some(root),
+                    &slot,
+                );
+            });
+            captured_facts(&slot).detail(Map::new(), limit).unwrap()
+        };
+        assert_eq!(detail(&data, 1024), json!({"files":[],"wholeOutput":true}));
+        assert_eq!(detail(&data, EMPTY_DETAIL_BYTES), json!({"files":[]}));
+        for (key, value) in [
+            ("closed_paths_left_out", json!({"count":1})),
+            (
+                "skipped_files",
+                json!([{"file":"a.rs","reason":"over byte budget"}]),
+            ),
+            ("semantic_status", json!("building")),
+            ("results_list_envelope", json!({"reason":"cap"})),
+        ] {
+            let mut with_note = data.clone();
+            with_note[key] = value;
+            assert_eq!(detail(&with_note, 1024), json!({"files":[]}));
+        }
+        data["semantic_status"] = json!("off");
+        assert_eq!(detail(&data, 1024), json!({"files":[]}));
+    }
+
     #[cfg(windows)]
     #[test]
-    fn project_path_accepts_verbatim_files_under_a_dos_root_only() {
+    fn file_path_projects_verbatim_files_and_keeps_native_outside_paths() {
         let root = Path::new(r"C:\work\project");
         assert_eq!(
-            project_path(r"\\?\C:\work\project\src\lib.rs", root).as_deref(),
+            capture::display_file_path(Path::new(r"\\?\C:\work\project\src\lib.rs"), root)
+                .as_deref(),
             Some("src/lib.rs")
         );
-        assert_eq!(project_path(r"\\?\C:\work\other\src\lib.rs", root), None);
         assert_eq!(
-            project_path(r"\\?\C:\work\project\..\secret.rs", root),
+            capture::display_file_path(Path::new(r"\\?\C:\work\other\src\lib.rs"), root).as_deref(),
+            Some(r"C:\work\other\src\lib.rs")
+        );
+        assert_eq!(
+            capture::display_file_path(Path::new(r"\\?\C:\work\project\..\secret.rs"), root),
             None
         );
     }

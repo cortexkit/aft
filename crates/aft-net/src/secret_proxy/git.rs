@@ -4,6 +4,7 @@ use super::GitPeer;
 use crate::local_secret::authorization::Authorization;
 use crate::local_secret::custody::{ApprovalFuture, Approved, Credential};
 use crate::local_secret::git_proxy::Endpoint;
+use crate::local_secret::operations::GitCredentialSource;
 use subc_protocol::scope::ScopeStamp;
 use zeroize::Zeroizing;
 
@@ -17,6 +18,7 @@ pub trait GitApproval: Send + Sync {
         peer: &'a GitPeer,
         host: &'a str,
         endpoint: &'a Endpoint,
+        only_source: Option<GitCredentialSource>,
     ) -> ApprovalFuture<'a, Option<Approved<Credential>>>;
 }
 
@@ -44,4 +46,6 @@ impl OperationKey {
 pub(super) struct Operation {
     pub(super) key: OperationKey,
     pub(super) header: Option<Zeroizing<Vec<u8>>>,
+    #[cfg(unix)]
+    pub(super) selector: Option<super::CredentialSelector>,
 }

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 pub(super) fn schema() -> RecordSchema {
     use FieldKind::{Code, Integer, Label, ProjectPath};
-    RecordSchema::new(
+    let mut schema = RecordSchema::new(
         "aft/read/1",
         1,
         [
@@ -34,7 +34,9 @@ pub(super) fn schema() -> RecordSchema {
         .into_iter()
         .map(|(key, kind)| (key.to_owned(), kind))
         .collect(),
-    )
+    );
+    fields::add_file_origin_schema(&mut schema, Some("absolutePath"));
+    schema
 }
 
 pub(super) fn build(input: Build<'_>) -> Option<Value> {
@@ -45,26 +47,18 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
     let Some(Facts::Read(facts)) = input.facts else {
         return None;
     };
-    let target = ["filePath", "path", "file"]
-        .into_iter()
-        .find_map(|key| input.arguments[key].as_str());
-    if target.is_none_or(|value| {
-        matches!(
-            fields::classify_target(value, false),
-            fields::Target::Local(_)
-        )
-    }) {
-        if let Some(path) = facts
-            .path
-            .as_deref()
-            .and_then(|path| fields::project_relative(fields::Target::Local(path), input.root))
-        {
-            input.body["path"] = json!(path);
-        }
-    }
     let revision = input.arguments["ref"]
         .as_str()
         .filter(|value| !value.trim().is_empty());
+    // Only admitted local paths reach ReadFacts; a filename may look like a URL scheme.
+    if let Some(path) = facts
+        .path
+        .as_deref()
+        .and_then(|path| fields::project_relative(fields::Target::Local(path), input.root))
+        .filter(|path| revision.is_none() || !std::path::Path::new(path).is_absolute())
+    {
+        fields::set_file_path(input.body.as_object_mut()?, ("path", "absolutePath"), path);
+    }
     if let Some(revision) = revision.and_then(fields::label) {
         input.body["revision"] = json!(revision);
     }
@@ -134,7 +128,7 @@ mod tests {
     #[test]
     fn read_reply_matches_pre_capture_wire_goldens() {
         let (dir, mut route) = setup("read-reply-golden");
-        let ctx = subc::test_support::inspect_context(dir.path());
+        let ctx = subc::test_support::inspect_context(route.project_root.as_path());
         std::fs::write(dir.path().join("short.txt"), "zero\nquoted \"é\"\nlast\n").unwrap();
         write_picture(&dir.path().join("pixel.png"), 2, 1);
         for (params, ranged, goldens) in [
@@ -333,8 +327,8 @@ mod tests {
         #[tokio::test]
         async fn elided_read_keeps_rendered_lines_and_the_elided_run() {
             let (dir, route) = setup("read-record-elided");
-            let ctx = subc::test_support::inspect_context(dir.path());
-            enable_hashline(&ctx, dir.path());
+            let ctx = subc::test_support::inspect_context(route.project_root.as_path());
+            enable_hashline(&ctx, route.project_root.as_path());
             let line = "x".repeat(1800);
             let mut text = format!("{line}\n").repeat(60);
             text.push_str("suffix\n");
@@ -361,7 +355,7 @@ mod tests {
         #[tokio::test]
         async fn folder_and_picture_keep_only_display_metadata() {
             let (dir, route) = setup("read-record-media");
-            let ctx = subc::test_support::inspect_context(dir.path());
+            let ctx = subc::test_support::inspect_context(route.project_root.as_path());
             let folder = dir.path().join("folder");
             std::fs::create_dir(&folder).unwrap();
             for name in ["a", "b", "c", "d"] {

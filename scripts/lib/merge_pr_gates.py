@@ -34,8 +34,34 @@ CLOSING_KEYWORD = re.compile(
 )
 
 
+# Waiting for CI takes up to hours of polling, so one broken connection must
+# not end it. An answer from GitHub, also an error, is never asked for again.
+BROKEN_CONNECTION = re.compile(
+    r"connection reset by peer|connection refused|broken pipe|unexpected EOF|i/o timeout"
+    r"|TLS handshake timeout|no such host|network is unreachable"
+    r"|Could not resolve host|Connection timed out|Failed to connect to|Recv failure",
+    re.IGNORECASE)
+READ_RETRY_SECONDS = (2, 5, 15, 30)
+
+
+def read_with_retries(run, sleep=time.sleep):
+    """Repeat `run`, which only reads, while its connection breaks."""
+    for delay in (*READ_RETRY_SECONDS, None):
+        result = run()
+        output = result.stderr if isinstance(result.stderr, str) else result.stderr.decode(errors="replace")
+        if not result.returncode or delay is None or not BROKEN_CONNECTION.search(output):
+            return result
+        print(f"merge-pr: the connection to GitHub broke; trying again in {delay} seconds",
+              file=sys.stderr, flush=True)
+        sleep(delay)
+
+
 def gh(*args):
-    result = subprocess.run([os.environ["OPERATOR_GH"], *args], text=True, capture_output=True)
+    def run():
+        return subprocess.run([os.environ["OPERATOR_GH"], *args], text=True, capture_output=True)
+
+    reads = args[0] == "api" and ("--method" not in args or args[args.index("--method") + 1] == "GET")
+    result = read_with_retries(run) if reads else run()
     if result.returncode:
         raise ValueError(f"GitHub request failed: {result.stderr.strip()}")
     return result.stdout.strip()

@@ -676,19 +676,28 @@ fn build_tools(preset: CatalogPreset) -> Vec<ServedVariants> {
         .collect()
 }
 
+/// A tool's capability tags before the catalog applies session-specific gates.
+pub(super) fn catalog_capability_tags(name: &str) -> impl Iterator<Item = &'static str> {
+    let &(_, tag) = METADATA
+        .iter()
+        .chain(PRESET_ONLY_METADATA)
+        .find(|(known, _)| *known == name)
+        .unwrap_or_else(|| panic!("add capability metadata for tool `{name}`"));
+    Some(tag).filter(|tag| !tag.is_empty()).into_iter().chain(
+        OUTPUT_READ_TOOLS
+            .contains(&name)
+            .then_some(OUTPUT_READ_TOOL_TAG),
+    )
+}
+
 /// One catalog entry: `schema` without its root description, the call modes
-/// and capability tag `name` is served with, and `description`.
+/// and capability tags `name` is served with, and `description`.
 fn catalog_entry(
     name: &str,
     semantics: u64,
     mut schema: Value,
     description: Option<String>,
 ) -> CatalogTool {
-    let (_, tag) = METADATA
-        .iter()
-        .chain(PRESET_ONLY_METADATA)
-        .find(|(known, _)| *known == name)
-        .expect("every served tool has v1 metadata");
     schema
         .as_object_mut()
         .expect("tool schemas are objects")
@@ -707,12 +716,9 @@ fn catalog_entry(
         modes.push(cortexkit_role_tool_provider::CallMode::Flow);
     }
     entry.modes = Some(modes);
-    if !tag.is_empty() {
-        entry.capabilities.push((*tag).into());
-    }
-    if OUTPUT_READ_TOOLS.contains(&name) {
-        entry.capabilities.push(OUTPUT_READ_TOOL_TAG.into());
-    }
+    entry
+        .capabilities
+        .extend(catalog_capability_tags(name).map(str::to_owned));
     entry.description = description;
     if super::fork_call::READ_ONLY_TOOLS.contains(&name) {
         entry = entry.with_read_only();
@@ -8664,9 +8670,21 @@ pub(in crate::subc) mod route_tests {
                 answer["views"][&pin].is_object(),
                 "never retire served pin {pin}"
             );
-            assert_eq!(
-                answer["views"][&pin]["record_schema"],
-                baseline[&pin]["history"][0]["record_schema"]
+            let current = &answer["views"][&pin];
+            let historical = &baseline[&pin]["history"][0];
+            let schema = |view: &Value| {
+                serde_json::from_value::<cortexkit_role_tool_display::RecordSchema>(
+                    view["record_schema"].clone(),
+                )
+                .unwrap()
+            };
+            let (current_schema, historical_schema) = (schema(current), schema(historical));
+            assert!(
+                current_schema == historical_schema
+                    || (current_schema.is_growth_of(&historical_schema)
+                        && current["template_revision"].as_u64().unwrap()
+                            > historical["template_revision"].as_u64().unwrap()),
+                "incompatible record schema for {pin}"
             );
             assert_eq!(
                 answer["views"][&pin]["reads"],

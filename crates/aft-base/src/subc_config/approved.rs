@@ -39,6 +39,23 @@ pub struct ApprovedUserSnapshot {
 }
 
 impl ApprovedUserSnapshot {
+    /// Continuity is gated by the approved user tier, never by a project's
+    /// effective settings or AFT's own fallback for an unavailable user view.
+    pub fn all_shell_roles_confined(&self) -> Option<bool> {
+        use crate::config::SandboxMode;
+        if !self.provenance.verified {
+            return None;
+        }
+        let roles = crate::config_resolve::resolve_sandbox_for_all_harnesses(
+            std::slice::from_ref(&self.tier),
+            ConfigMode::Subc(None),
+        )
+        .ok()?;
+        Some(roles.into_iter().all(|(_, sandbox)| {
+            sandbox.profile.head != SandboxMode::Off && sandbox.profile.worker != SandboxMode::Off
+        }))
+    }
+
     pub fn local_history_switch(
         &self,
         harness: Option<&Harness>,

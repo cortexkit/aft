@@ -52,7 +52,7 @@ pub(super) fn families() -> impl Iterator<Item = (&'static str, Template, Record
         .map(|file| {
             let template = Template::new(json!({
                 "row": document("tool_row", file.row),
-                "page": document("tool_page", file.page),
+                "page": document("tool_page", &file.page.replace("$FILE_LINKS", include_str!("changed-files.links.ui").trim_end())),
             }));
             (file.family, template, records::files_schema())
         })

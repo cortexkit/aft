@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
 pub(super) fn schema() -> RecordSchema {
-    RecordSchema::new(
+    let mut schema = RecordSchema::new(
         "aft/glob/1",
         1,
         BTreeMap::from([
@@ -17,7 +17,9 @@ pub(super) fn schema() -> RecordSchema {
             ("coverage".into(), FieldKind::Code),
             ("cutReasons".into(), FieldKind::Code),
         ]),
-    )
+    );
+    fields::add_file_origin_schema(&mut schema, Some("absoluteFolder"));
+    schema
 }
 
 pub(super) fn build(input: Build<'_>) -> Option<Value> {
@@ -50,7 +52,7 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
         .as_deref()
         .and_then(|path| fields::project_relative(fields::Target::Local(path), root))
     {
-        record.insert("folder".into(), json!(folder));
+        fields::set_file_path(record, ("folder", "absoluteFolder"), folder);
     }
     record.insert("shownNames".into(), json!(facts.shown));
     let (coverage, total_key) = if facts.complete {
@@ -68,20 +70,28 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
         fields::fit_record(record),
         detail_limit,
     )?;
-    fit_names(detail, facts.names, facts.shown, detail_limit)
+    fit_names(
+        detail,
+        facts.names,
+        facts.shown,
+        facts.whole_output,
+        detail_limit,
+    )
 }
 
 fn fit_names(
     mut detail: Map<String, Value>,
     names: Vec<(String, usize)>,
     shown: usize,
+    whole_output: bool,
     limit: usize,
 ) -> Option<Value> {
     let bytes =
         |detail: &Map<String, Value>| canonical_body(detail).map_or(usize::MAX, |v| v.len());
     let name_bytes =
         names.iter().map(|(_, size)| size).sum::<usize>() + names.len().saturating_sub(1);
-    if names.len() == shown && name_bytes <= limit.saturating_sub(bytes(&detail)) {
+    let full_bytes = bytes(&detail).saturating_add(name_bytes);
+    if names.len() == shown && full_bytes <= limit {
         detail.insert(
             "names".into(),
             Value::Array(
@@ -91,6 +101,9 @@ fn fit_names(
                     .collect(),
             ),
         );
+        if whole_output && detail.get("recordOmitted").is_none() {
+            aft_tools::capture::fit_whole_output(&mut detail, full_bytes, limit);
+        }
         return Some(Value::Object(detail));
     }
 
@@ -354,10 +367,10 @@ mod tests {
         let names: Vec<_> = ["a", "z"]
             .into_iter()
             .flat_map(|dir| {
-                let folder = Path::new("scope").join(dir);
+                // A page addresses files with slashes, also on Windows.
                 (0..11)
                     .rev()
-                    .map(move |index| folder.join(format!("{index:02}.rs")))
+                    .map(move |index| format!("scope/{dir}/{index:02}.rs"))
             })
             .collect();
         assert_eq!(detail.unwrap(), json!({"names": names}));

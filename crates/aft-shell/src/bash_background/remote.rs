@@ -9,6 +9,9 @@ mod crash;
 mod disclosures;
 #[path = "remote/environment.rs"]
 mod environment;
+#[path = "remote/memory_kill.rs"]
+mod memory_kill;
+pub(crate) use memory_kill::RemoteOomKillText;
 #[path = "remote/output_progress.rs"]
 mod output_progress;
 #[path = "remote/phase_timing.rs"]
@@ -87,37 +90,6 @@ use worker::{
     on_heap, proves_no_start, remote_unknown_outcome, resubmit, run_diagnosed, terminal_outcome,
     RemoteFinish,
 };
-
-pub(crate) trait RemoteOomKillText {
-    fn message(&self) -> String;
-}
-
-impl RemoteOomKillText for RemoteOomKill {
-    fn message(&self) -> String {
-        let peak = self
-            .memory_peak_working_mib
-            .map(|mib| format!(" (peak {mib} MiB)"))
-            .unwrap_or_default();
-        match self.cause.as_str() {
-            OOM_KILL_CAUSE_JOB_LIMIT => {
-                let limit = self.memory_stated_mib.map_or_else(String::new, |mib| {
-                    if mib % 1024 == 0 {
-                        format!(" of {} GiB", mib / 1024)
-                    } else {
-                        format!(" of {mib} MiB")
-                    }
-                });
-                format!("killed: it went over its memory limit{limit}{peak}; rerun with a larger limit")
-            }
-            OOM_KILL_CAUSE_HOST_PRESSURE | OOM_KILL_CAUSE_HOST_OOM => format!(
-                "killed: the build server ran out of memory, not this job's limit{peak}; rerun as is"
-            ),
-            _ => format!(
-                "killed for memory{peak}; the build server reported an unrecognized OOM cause"
-            ),
-        }
-    }
-}
 
 pub(super) fn remote_oom_kill(metadata: &super::PersistedTask) -> Option<RemoteOomKill> {
     if (!metadata.is_terminal() || metadata.status == BgTaskStatus::Killed)
@@ -426,6 +398,8 @@ fn remote_execution_note(remote: &RemoteTask) -> String {
     }
     if remote.requested_network {
         details.push("network".to_string());
+    } else if remote.requested_offline {
+        details.push("offline".to_string());
     }
     let execution = if remote
         .terminal
@@ -813,6 +787,8 @@ pub struct RemoteTask {
     pub requested_vcpus: Option<u32>,
     #[serde(default)]
     pub requested_network: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requested_offline: bool,
     #[serde(default)]
     pub granted_network: bool,
     #[serde(default)]
@@ -2265,7 +2241,8 @@ impl BgTaskRegistry {
             harness: launch.harness,
             session: launch.session,
             requested_vcpus,
-            requested_network: launch.requested_network,
+            requested_network: launch.requested_network == Some(Network::Outbound),
+            requested_offline: launch.requested_network == Some(Network::Offline),
             granted_network: false,
             accepted: false,
             started: None,
@@ -2432,7 +2409,7 @@ impl BgTaskRegistry {
                         weight_hint: requested_vcpus,
                         memory_mib: launch.requested_memory_mib,
                         queue_wait_limit_s: Some(admission::QUEUE_WAIT_S),
-                        network: launch.requested_network.then_some(Network::Outbound),
+                        network: launch.requested_network,
                         return_paths: launch.return_paths,
                         ..Default::default()
                     },
@@ -3990,9 +3967,14 @@ impl BgTaskRegistry {
                     let job_id = remote
                         .job_id
                         .or_else(|| remote.terminal.as_ref().map(|record| record.job_id));
-                    // A lost acceptance cannot prove that a requested network mode was denied.
-                    let network_risk =
-                        remote.granted_network || (remote.requested_network && !remote.accepted);
+                    // If the reply was lost before the runner reported what it granted,
+                    // plain Linux might have used an online default.
+                    let network_risk = remote.granted_network
+                        || (!remote.accepted
+                            && (remote.requested_network
+                                || (remote.explicit_runon
+                                    && remote.requested_platform.is_none()
+                                    && !remote.requested_offline)));
                     // Keep recovery diagnostics with the network advice; local fallback drops remote metadata.
                     if let Some(detail) = reason.as_deref() {
                         state

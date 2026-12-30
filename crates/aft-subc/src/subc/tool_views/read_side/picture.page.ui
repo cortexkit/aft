@@ -1,8 +1,13 @@
+export const openPath = view.detail.path ?? view.detail.absolutePath ?? view.completion.path ?? view.record.path ?? view.completion.absolutePath ?? view.record.absolutePath
+
 <CardHeader title={title}$SUBTITLE />
 
 {failure != null ? <ToolText text={failure} tone="danger" />
  : ended != null ? <ToolText text={ended} tone={warn ? "danger" : "muted"} />
  : null}
+
+{(view.detail.root ?? view.record.root) != null && openPath != null && view.detail.isRevision != true && (view.completion.revision ?? view.record.revision) == null && (kind == "text" || kind == "picture" || kind == "binary")
+  ? <Rows rows={[{label: openPath, open: "file:" + openPath}]} /> : null}
 
 {kind == "picture" && Count(view.media ?? []) > 0
  ? Each(view.media ?? [], "picture", <Picture media={picture.id} />)

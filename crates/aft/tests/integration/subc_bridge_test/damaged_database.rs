@@ -559,6 +559,7 @@ fn damaged_database_is_named_by_the_module_doctor() {
         .env("XDG_DATA_HOME", &data)
         .env("XDG_CONFIG_HOME", home.path().join("config"))
         .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
         .env("CORTEXKIT_DOCTOR_READS", "finding-extras/v1,causes/v1")
         .stdin(Stdio::null())
         .output()
@@ -572,10 +573,23 @@ fn damaged_database_is_named_by_the_module_doctor() {
         .unwrap_or_else(|| panic!("{answer:#}"));
     assert_eq!(found["severity"], "error");
     let detail = found["detail"].as_str().unwrap();
-    // The doctor masks a Mac's temporary folder, whose name looks like a key.
-    let file = Path::new("cortexkit").join("aft").join("aft.db");
-    let named = format!("{} is damaged", file.display());
-    assert!(detail.contains(&named), "{detail}");
+    let file = Path::new("~/data")
+        .join("cortexkit")
+        .join("aft")
+        .join("aft.db");
+    let named = format!("The file {} is damaged", file.display());
+    assert!(
+        detail
+            .replace('\\', "/")
+            .contains(&named.replace('\\', "/")),
+        "{detail}"
+    );
+    // A public report gets these texts, so they never name the home folder.
+    let commands = found["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 1);
+    let texts = format!("{} {detail} {commands:?}", found["summary"]);
+    let name = home.path().file_name().unwrap().to_str().unwrap();
+    assert!(!texts.contains(name), "{texts}");
     assert!(detail.contains("Nothing was changed."), "{detail}");
     assert_eq!(fs::read(&database).unwrap(), before);
 }

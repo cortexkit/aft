@@ -76,7 +76,7 @@ jobs:
           cargo build -p agent-file-tools --bin aft
           log="$RUNNER_TEMP/known-servers-landlock.log"
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
-            cargo test -p aft-subc --lib -- known_servers_tests --include-ignored --test-threads=1 | tee "$log"
+            cargo test -p aft-subc --lib -- known_servers_tests --skip sign_in_restart --include-ignored --test-threads=1 | tee "$log"
           # One skipped or renamed test would leave a part of the proof out.
           grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored;' "$log"
       - name: Permit user namespaces for the enforcing matrix
@@ -115,7 +115,7 @@ jobs:
           cargo build -p agent-file-tools --bin aft
           log="$RUNNER_TEMP/known-servers.log"
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
-            cargo test -p aft-subc --lib -- known_servers_tests --include-ignored --test-threads=1 | tee "$log"
+            cargo test -p aft-subc --lib -- known_servers_tests --skip sign_in_restart --include-ignored --test-threads=1 | tee "$log"
           # One skipped or renamed test would leave a part of the proof out.
           grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored;' "$log"
       - name: Reach the program door and SSH helper with active bubblewrap
@@ -137,6 +137,20 @@ jobs:
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
             cargo test --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- \
             door_shims::program_input::native_program_input_uses_vault_and_verifies_before_writing --exact --nocapture
+      - name: Keep signing in across a restart of AFT
+        shell: bash
+        env:
+          AFT_TEST_REQUIRE_PEER_BIRTH: '1'
+          AFT_TEST_REQUIRE_BWRAP: '1'
+        run: |
+          cargo build -p agent-file-tools --bin aft
+          log="$RUNNER_TEMP/sign-in-restart.log"
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test -p aft-subc --lib -- local_sign_in_restart --test-threads=1 --nocapture | tee "$log"
+          # Git and SSH, each after an orderly restart, a kill and without a sandbox,
+          # and one kill while a card is open. A skipped case must not count.
+          grep -Eq '^test result: ok\. 7 passed; 0 failed; 0 ignored;' "$log"
+          ! grep -q '^skipped: ' "$log"
       - name: Ask before a listed program starts, with the program as it ships
         shell: bash
         env:
@@ -233,6 +247,19 @@ jobs:
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
             cargo test --features test-hooks -p agent-file-tools --test worker_jail -- \
             worker_gh_read_t8_first_bound_read_uses_broker_with_credentials_denied --exact --nocapture
+      - name: Keep signing in across a restart of AFT
+        shell: bash
+        env:
+          AFT_TEST_REQUIRE_PEER_BIRTH: '1'
+        run: |
+          cargo build -p agent-file-tools --bin aft
+          log="$RUNNER_TEMP/sign-in-restart.log"
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test -p aft-subc --lib -- local_sign_in_restart --test-threads=1 --nocapture | tee "$log"
+          # Git and SSH, each after an orderly restart, a kill and without a sandbox,
+          # and one kill while a card is open. A skipped case must not count.
+          grep -Eq '^test result: ok\. 7 passed; 0 failed; 0 ignored;' "$log"
+          ! grep -q '^skipped: ' "$log"
       - name: Ask before a listed program starts, with the program as it ships
         shell: bash
         env:

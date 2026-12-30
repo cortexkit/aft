@@ -138,7 +138,7 @@ fn read_side_picture_pages_keep_the_previous_view_and_only_replace_the_reply_for
         assert_eq!(kept.template_revision, 2);
         assert_eq!(current.compare_with_kept(kept), ViewChange::NewerTemplate);
         assert_eq!(kept.template["row"], current.template["row"]);
-        assert_eq!(kept.record_schema, current.record_schema);
+        assert!(current.record_schema.is_growth_of(&kept.record_schema));
 
         let mut sample = json!({
             "input": fixture("read-picture", "input.json"),

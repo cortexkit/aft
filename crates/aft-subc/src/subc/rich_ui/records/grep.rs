@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 
 pub(super) fn schema() -> RecordSchema {
     use FieldKind::{Code, Integer, Label, ProjectPath};
-    RecordSchema::new(
+    let mut schema = RecordSchema::new(
         "aft/grep/1",
         1,
         [
@@ -24,7 +24,9 @@ pub(super) fn schema() -> RecordSchema {
         .into_iter()
         .map(|(key, kind)| (key.to_owned(), kind))
         .collect(),
-    )
+    );
+    fields::add_file_origin_schema(&mut schema, Some("absoluteFolder"));
+    schema
 }
 
 pub(super) fn build(input: Build<'_>) -> Option<Value> {
@@ -56,7 +58,11 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
         .as_deref()
         .and_then(|path| fields::project_relative(fields::Target::Local(path), root))
     {
-        body["folder"] = json!(folder);
+        fields::set_file_path(
+            body.as_object_mut().unwrap(),
+            ("folder", "absoluteFolder"),
+            folder,
+        );
     }
     body["shownFiles"] = json!(facts.shown_files);
     body["shownHits"] = json!(facts.shown_hits);
@@ -93,11 +99,15 @@ fn detail(facts: GrepFacts, leaving: Vec<(&'static str, Value)>, limit: usize) -
         let files_bytes = facts.files.iter().map(|file| file.bytes).sum::<usize>()
             + facts.files.len().saturating_sub(1);
         let mut detail = fields::move_record_fields(base.clone(), leaving.clone(), limit)?;
-        if canonical_body(&detail).ok()?.len() + files_bytes <= limit {
+        let full_bytes = canonical_body(&detail).ok()?.len() + files_bytes;
+        if full_bytes <= limit {
             detail.insert(
                 "files".into(),
                 Value::Array(facts.files.into_iter().map(|file| file.body).collect()),
             );
+            if facts.whole_output && detail.get("recordOmitted").is_none() {
+                aft_tools::capture::fit_whole_output(&mut detail, full_bytes, limit);
+            }
             return Some(Value::Object(detail));
         }
     }
@@ -111,28 +121,14 @@ fn detail(facts: GrepFacts, leaving: Vec<(&'static str, Value)>, limit: usize) -
     let mut detail = fields::move_record_fields(base, leaving, limit)?;
     let mut room = limit - canonical_body(&detail).ok()?.len();
     let mut files = Vec::new();
-    for mut file in facts.files {
+    for file in facts.files {
         let separator = usize::from(!files.is_empty());
-        let cut = file.bytes + separator > room;
-        if cut {
-            let Some(hits) = file.body.get_mut("hits").and_then(Value::as_array_mut) else {
-                break;
-            };
-            while file.bytes + separator > room {
-                let Some(hit) = hits.pop() else { break };
-                file.bytes -= serde_json::to_vec(&hit).ok()?.len() + usize::from(!hits.is_empty());
-                file.items -= 1;
-            }
-            if hits.is_empty() {
-                break;
-            }
+        if file.bytes + separator > room {
+            break;
         }
         room -= file.bytes + separator;
         omitted -= file.items;
         files.push(file.body);
-        if cut {
-            break;
-        }
     }
     detail.insert("files".into(), Value::Array(files));
     detail.insert("omittedItems".into(), json!(omitted));
@@ -463,8 +459,9 @@ mod tests {
     }
 
     #[test]
-    fn grep_detail_budget_marks_unvisited_hits_and_keeps_a_file_prefix() {
+    fn grep_detail_budget_omits_a_whole_file_when_its_hits_do_not_all_fit() {
         let (_dir, root) = test_support::test_root("grep-record-budget");
+        // A prefix of these hits fits, but the file's full set does not.
         std::fs::write(
             root.as_path().join("one.txt"),
             "prefix needle \"é\"\n".repeat(10),
@@ -482,11 +479,9 @@ mod tests {
         assert_eq!(writes[0].1["shownHits"], 10);
         assert!(writes[0].1.get("cutReasons").is_none());
         let value = &writes[1].1;
-        let hits = value["files"][0]["hits"].as_array().unwrap();
-        assert!(!hits.is_empty() && hits.len() < 10, "{value}");
-        assert_eq!(hits[0]["line"], 1);
+        assert_eq!(value["files"], json!([]), "{value}");
         assert_eq!(value["truncated"], true);
-        assert_eq!(value["omittedItems"], 10 - hits.len());
+        assert_eq!(value["omittedItems"], 10);
         assert!(value.get("omittedBytes").is_none());
         assert!(canonical_body(value.as_object().unwrap()).unwrap().len() <= limit as usize);
         assert_eq!(
@@ -572,6 +567,7 @@ mod tests {
                     total_hits: 0,
                     total_files: 0,
                     complete: true,
+                    whole_output: false,
                     offset: 0,
                     cut_reasons: vec![],
                     files: vec![],
@@ -612,6 +608,7 @@ mod tests {
                 total_files: 2,
                 total_hits: 11,
                 complete: false,
+                whole_output: false,
                 offset: 70,
                 cut_reasons: vec!["store_cap", "time_limit"],
                 files: vec![],

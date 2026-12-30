@@ -1,6 +1,6 @@
 [package]
 name = "aft-engine"
-version = "0.82.0"
+version = "0.83.0"
 edition = "2021"
 description = "Analysis and execution engine for Agent Foundational Toolkit"
 license = "MIT"
@@ -35,18 +35,18 @@ secret-test-fake = ["aft-base/secret-test-fake", "aft-net/secret-test-fake"]
 semantic-chunk-census = ["aft-index/semantic-chunk-census"]
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.82.0" }
-aft-net = { path = "../aft-net", version = "0.82.0" }
-aft-compress = { path = "../aft-compress", version = "0.82.0" }
-aft-db = { path = "../aft-db", version = "0.82.0" }
-aft-edit = { path = "../aft-edit", version = "0.82.0" }
-aft-github = { path = "../aft-github", version = "0.82.0" }
-aft-index = { path = "../aft-index", version = "0.82.0" }
-aft-inspect = { path = "../aft-inspect", version = "0.82.0" }
-aft-lsp-install = { path = "../aft-lsp-install", version = "0.82.0" }
-aft-parse = { path = "../aft-parse", version = "0.82.0" }
-aft-shell = { path = "../aft-shell", version = "0.82.0" }
-aft-store = { path = "../aft-store", version = "0.82.0" }
+aft-base = { path = "../aft-base", version = "0.83.0" }
+aft-net = { path = "../aft-net", version = "0.83.0" }
+aft-compress = { path = "../aft-compress", version = "0.83.0" }
+aft-db = { path = "../aft-db", version = "0.83.0" }
+aft-edit = { path = "../aft-edit", version = "0.83.0" }
+aft-github = { path = "../aft-github", version = "0.83.0" }
+aft-index = { path = "../aft-index", version = "0.83.0" }
+aft-inspect = { path = "../aft-inspect", version = "0.83.0" }
+aft-lsp-install = { path = "../aft-lsp-install", version = "0.83.0" }
+aft-parse = { path = "../aft-parse", version = "0.83.0" }
+aft-shell = { path = "../aft-shell", version = "0.83.0" }
+aft-store = { path = "../aft-store", version = "0.83.0" }
 log = "0.4"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 env_logger = "0.11"
@@ -110,10 +110,10 @@ crc32fast = "1"
 blake3 = "1"
 rustc-hash = "2"
 rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
-aft-tokenizer = { path = "../aft-tokenizer", version = "0.82.0" }
+aft-tokenizer = { path = "../aft-tokenizer", version = "0.83.0" }
 # The placeholder grammar, key-location rules and audit record AFT's vault
 # seam speaks. AFT owns the crate; basal links it later.
-secret-rules = { path = "../secret-rules", version = "0.82.0", package = "aft-secret-rules" }
+secret-rules = { path = "../secret-rules", version = "0.83.0", package = "aft-secret-rules" }
 zeroize = "1"
 bytes = "1"
 http-body-util = "0.1"
@@ -157,7 +157,7 @@ half = "2"
 # Keep protocol and transport pinned in lockstep: the transport Frame codec and
 # the protocol's control bodies must agree on the wire-v2 epoch envelope. Tokio
 # runs only at the --subc transport edge; AFT's command core stays synchronous.
-cortexkit-role-tool-provider = "=0.15.46"
+cortexkit-role-tool-provider = "=0.15.49"
 cortexkit-role-llm-runner = "=0.10.102"
 cortexkit-role-tool-display = "=0.1.19"
 cortexkit-role-agent-data = "=0.5.5"
@@ -168,15 +168,15 @@ cortexkit-bus-client = "=0.7.5"
 cortexkit-bus-naming = "=0.5.38"
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "ring"] }
 schemars = "1"
-subc-protocol = "=0.40.23"
-subc-control = "=0.52.30"
-subc-transport = "=0.20.4"
-subc-client-rs = "=0.52.40"
-subc-config = "=0.2.19"
+subc-protocol = "=0.40.30"
+subc-control = "=0.52.39"
+subc-transport = "=0.20.7"
+subc-client-rs = "=0.52.47"
+subc-config = "=0.2.21"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
-subc-os = { version = "=0.1.98", features = ["tokio"] }
+subc-os = { version = "=0.1.103", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 vt100 = "0.16"
 vte = "0.15"
@@ -201,22 +201,22 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # ECMA-style look-around for validating JSON Schema patterns in tests.
 fancy-regex = "0.14"
-aft-base = { path = "../aft-base", version = "0.82.0", features = ["test-support"] }
-aft-net = { path = "../aft-net", version = "0.82.0", features = ["test-support"] }
-aft-db = { path = "../aft-db", version = "0.82.0", features = ["test-support"] }
-aft-edit = { path = "../aft-edit", version = "0.82.0", features = ["test-support"] }
-aft-github = { path = "../aft-github", version = "0.82.0", features = ["test-support"] }
-aft-index = { path = "../aft-index", version = "0.82.0", features = ["test-support"] }
-aft-compress = { path = "../aft-compress", version = "0.82.0", features = ["test-support"] }
-aft-inspect = { path = "../aft-inspect", version = "0.82.0", features = ["test-support"] }
-aft-lsp-install = { path = "../aft-lsp-install", version = "0.82.0", features = ["test-support"] }
-aft-parse = { path = "../aft-parse", version = "0.82.0", features = ["test-support"] }
-aft-shell = { path = "../aft-shell", version = "0.82.0", features = ["test-support"] }
-aft-store = { path = "../aft-store", version = "0.82.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.83.0", features = ["test-support"] }
+aft-net = { path = "../aft-net", version = "0.83.0", features = ["test-support"] }
+aft-db = { path = "../aft-db", version = "0.83.0", features = ["test-support"] }
+aft-edit = { path = "../aft-edit", version = "0.83.0", features = ["test-support"] }
+aft-github = { path = "../aft-github", version = "0.83.0", features = ["test-support"] }
+aft-index = { path = "../aft-index", version = "0.83.0", features = ["test-support"] }
+aft-compress = { path = "../aft-compress", version = "0.83.0", features = ["test-support"] }
+aft-inspect = { path = "../aft-inspect", version = "0.83.0", features = ["test-support"] }
+aft-lsp-install = { path = "../aft-lsp-install", version = "0.83.0", features = ["test-support"] }
+aft-parse = { path = "../aft-parse", version = "0.83.0", features = ["test-support"] }
+aft-shell = { path = "../aft-shell", version = "0.83.0", features = ["test-support"] }
+aft-store = { path = "../aft-store", version = "0.83.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.20"
 graphql-parser = "0.4.1"
-cortexkit-role-tool-provider-conformance = "=0.15.51"
-cortexkit-role-tool-provider = { version = "=0.15.46", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.54"
+cortexkit-role-tool-provider = { version = "=0.15.49", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.5.5", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.1"
 async-trait = "0.1"

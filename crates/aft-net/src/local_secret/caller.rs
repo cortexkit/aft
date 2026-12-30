@@ -14,6 +14,27 @@ pub struct ProcessIdentity {
 }
 
 impl ProcessIdentity {
+    /// Peer credentials already prove the UID. Read only the kernel start time
+    /// here, not the process directory or its executable: a hardened reader is
+    /// non-dumpable and need not expose those to same-UID peers.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn from_peer_pid(pid: u32) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        let start_time = linux_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?.0;
+        #[cfg(target_os = "macos")]
+        let start_time = {
+            let pid = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
+            let info = libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0).ok()?;
+            if info.pbi_status == 5 {
+                return None;
+            }
+            info.pbi_start_tvsec
+                .checked_mul(1_000_000)?
+                .checked_add(info.pbi_start_tvusec)?
+        };
+        (start_time > 0).then_some(Self { pid, start_time })
+    }
+
     pub fn of_pid(pid: u32, program: Program) -> Result<Self, Refusal<'static>> {
         #[cfg(not(windows))]
         {

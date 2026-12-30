@@ -7,8 +7,9 @@ pub struct GlobFacts {
     pub shown: usize,
     pub admitted: usize,
     pub complete: bool,
+    pub whole_output: bool,
     pub cut_reasons: Vec<&'static str>,
-    /// Rendered project-relative names, with their escaped JSON string sizes.
+    /// Rendered file paths, with their escaped JSON string sizes.
     pub names: Vec<(String, usize)>,
 }
 
@@ -32,36 +33,34 @@ impl Capture {
         rendered: &[PathBuf],
         grouped: bool,
         admitted: usize,
+        no_notes: bool,
         cut_reasons: [Option<&'static str>; 4],
     ) {
         let folder = match roots {
-            [root] => root.strip_prefix(project).ok().map(|relative| {
-                if relative.as_os_str().is_empty() {
-                    PathBuf::from(".")
-                } else {
-                    relative.to_owned()
-                }
-            }),
+            [root] => Some(root.clone()),
             _ => None,
         };
-        let relative = rendered
+        let paths = rendered
             .iter()
-            .filter_map(|path| path.strip_prefix(project).ok());
+            .filter_map(|path| crate::capture::display_file_path(path, project));
         let limit = self.slot.detail_limit();
         let names = if grouped {
             // The grouped layout orders directories by label and preserves
             // the renderer's input order within each directory.
-            let mut paths: Vec<_> = relative.collect();
-            paths.sort_by_cached_key(|path| super::format_directory_label(path.parent()));
+            let mut paths: Vec<_> = paths.collect();
+            paths
+                .sort_by_cached_key(|path| super::format_directory_label(Path::new(path).parent()));
             bounded_names(paths, limit)
         } else {
-            bounded_names(relative, limit)
+            bounded_names(paths, limit)
         };
         self.facts = Some(GlobFacts {
             folder,
             shown: rendered.len(),
             admitted,
             complete: false,
+            // Grouped text also gives a count for each folder.
+            whole_output: no_notes && !grouped && rendered.len() == admitted,
             cut_reasons: cut_reasons.into_iter().flatten().collect(),
             names,
         });
@@ -72,19 +71,19 @@ impl Capture {
             // A filesystem or index gap can make discovery incomplete even
             // when the presence check has examined every candidate it received.
             facts.complete = response.data["complete"].as_bool() == Some(true);
+            facts.whole_output &= facts.complete
+                && facts.cut_reasons.is_empty()
+                && response.data["files_list_envelope"]["reason"].is_null()
+                && !crate::capture::has_read_disclosures(response);
             self.slot.store(crate::capture::Facts::Glob(facts));
         }
     }
 }
 
-fn bounded_names<'a>(
-    paths: impl IntoIterator<Item = &'a Path>,
-    limit: usize,
-) -> Vec<(String, usize)> {
+fn bounded_names(paths: impl IntoIterator<Item = String>, limit: usize) -> Vec<(String, usize)> {
     let mut bytes = br#"{"names":[]}"#.len();
     let mut names = Vec::new();
-    for path in paths {
-        let name = path.display().to_string();
+    for name in paths {
         let size = serde_json::to_string(&name).expect("encode filename").len();
         bytes += size + usize::from(!names.is_empty());
         if bytes > limit {

@@ -2,7 +2,7 @@ use super::{
     line_text_was_cut, GrepMatch, GrepPageOutput, GrepResult, MatchingFile, RowTexts, WalkBound,
 };
 use serde_json::{json, Value};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub struct GrepFacts {
     pub folder: Option<PathBuf>,
@@ -11,6 +11,7 @@ pub struct GrepFacts {
     pub total_hits: usize,
     pub total_files: usize,
     pub complete: bool,
+    pub whole_output: bool,
     pub offset: usize,
     pub cut_reasons: Vec<&'static str>,
     pub files: Vec<GrepDetailFile>,
@@ -58,7 +59,10 @@ impl Page {
         texts: &RowTexts,
         root: &Path,
     ) {
-        let Some(path) = (!self.full).then(|| relative(file.file, root)).flatten() else {
+        let Some(path) = (!self.full)
+            .then(|| crate::capture::display_file_path(file.file, root))
+            .flatten()
+        else {
             self.omitted_items += rounds.len();
             return;
         };
@@ -71,13 +75,13 @@ impl Page {
             let cost = json_bytes(&hit) + usize::from(!hits.is_empty());
             if separator + bytes + cost > self.remaining {
                 self.full = true;
-                break;
+                self.omitted_items += rounds.len();
+                return;
             }
             bytes += cost;
             hits.push(hit);
         }
         let items = hits.len();
-        self.omitted_items += rounds.len() - items;
         if items != 0 {
             self.remaining -= bytes + separator;
             self.files.push(GrepDetailFile { body, bytes, items });
@@ -86,7 +90,7 @@ impl Page {
 
     pub(super) fn counted_file(&mut self, file: &MatchingFile<'_>, root: &Path) {
         if !self.full {
-            if let Some(path) = relative(file.file, root) {
+            if let Some(path) = crate::capture::display_file_path(file.file, root) {
                 let body = json!({"path": path, "count": file.matches.len()});
                 let bytes = json_bytes(&body);
                 let cost = bytes + usize::from(!self.files.is_empty());
@@ -117,6 +121,7 @@ impl Page {
         result: &GrepResult,
         output: &GrepPageOutput<'_>,
         scan_complete: bool,
+        no_notes: bool,
     ) -> GrepFacts {
         let cut_reasons = [
             (
@@ -133,14 +138,16 @@ impl Page {
         ]
         .into_iter()
         .filter_map(|(cut, reason)| cut.then_some(reason))
-        .collect();
+        .collect::<Vec<_>>();
+        let complete = scan_complete && !result.truncated && !result.engine_capped;
         GrepFacts {
             folder,
             shown_files: self.shown_files,
             shown_hits: output.rendered,
             total_hits: result.total_matches,
             total_files: result.files_with_matches,
-            complete: scan_complete && !result.truncated && !result.engine_capped,
+            complete,
+            whole_output: complete && no_notes && output.whole_output && cut_reasons.is_empty(),
             offset,
             cut_reasons,
             files: self.files,
@@ -151,30 +158,13 @@ impl Page {
     }
 }
 
-fn relative(path: &Path, root: &Path) -> Option<String> {
-    let path = if path.is_absolute() {
-        path.strip_prefix(root).ok()?
-    } else {
-        path
-    };
-    let mut name = String::new();
-    for component in path.components() {
-        let Component::Normal(part) = component else {
-            return None;
-        };
-        if !name.is_empty() {
-            name.push('/');
-        }
-        name.push_str(part.to_str()?);
-    }
-    (!name.is_empty()).then_some(name)
-}
-
 fn hit(row: &GrepMatch, texts: &RowTexts) -> Value {
     let text = texts.text(row);
-    let (origin, content) = texts.window(row).map_or_else(
+    let window = texts.window(row);
+    let cut = window.is_some() || line_text_was_cut(text);
+    let (origin, content) = window.map_or_else(
         || {
-            let end = if line_text_was_cut(text) {
+            let end = if cut {
                 text.len() - super::GREP_LINE_TRUNCATED_MARKER.len()
             } else {
                 text.len()
@@ -185,6 +175,10 @@ fn hit(row: &GrepMatch, texts: &RowTexts) -> Value {
     );
     let span = span(row, text, origin, content);
     let mut hit = json!({"line": row.line, "text": text});
+    if cut {
+        // The apps compare a whole line with the file to notice a change.
+        hit["cut"] = json!(true);
+    }
     if let Some([start, end]) = span {
         hit["spans"] = json!([[start, end]]);
     } else {

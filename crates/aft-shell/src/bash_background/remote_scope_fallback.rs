@@ -203,6 +203,8 @@ impl BgTaskRegistry {
                 &local.env,
                 io_handles,
                 self.local_secret_pipe_masks(),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                false,
                 &metadata.session_id,
                 local.capture_pipeline,
                 false,

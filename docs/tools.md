@@ -329,7 +329,7 @@ unless `disabled_tools` lists it; the settings under `bash` control its features
 | `pty` | boolean | Run in a real PTY for interactive programs. Implies `background: true`. |
 | `ptyRows` / `ptyCols` | number | PTY dimensions (max 60 rows / 140 cols). Soft-ignored on non-PTY calls. |
 | `escape_sandbox` | string | If the sandbox blocks this command, ask to run it outside. It runs without asking if every program is on the project's allowed list; otherwise the person approves it. Give a one-line reason (160 characters maximum). Not with runon. |
-| `runon` | string | Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). |
+| `runon` | string | Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" when the command needs the internet, or ",offline" when it surely doesn't: an offline job can start on more servers. `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). |
 
 Runner heads and eligible daemon-stamped workers are offered `escape_sandbox` on macOS, Linux and Windows, even if the sandbox is off when the session starts. If there is no active sandbox when the command runs, the argument has no effect. The plugins offer it only on macOS and Linux and register their schema using the head's sandbox level; plugin-hosted subagents cannot file approval cards.
 
@@ -337,7 +337,7 @@ Runner heads and eligible daemon-stamped workers are offered `escape_sandbox` on
 
 A program approved to run outside uses the input, output and error streams passed to that invocation, but has no terminal. It doesn't get a `PATH` set by the call or script. A path such as `/dev/fd/63` from shell process substitution (`<(…)`) doesn't work outside. For [`sudo`](module/aft.md#when-a-command-starts-sudo), use its name, not an absolute path, to let AFT ask. The password card handles input separately: AFT can't pass input on until it observes that `sudo` has started the requested command.
 
-On macOS and Linux, `bash` refuses `pkill`, `killall` and `kill` commands that would end far more programs than meant, before anything runs, with code `unsafe_kill_refused`: a pattern with fewer than three literal characters, every program of the user, or, on macOS, a `pkill` option after the first pattern. The check applies to every session and to `escape_sandbox`, but not to `runon` jobs or PowerShell.
+On macOS and Linux, `bash` refuses `pkill`, `killall` and `kill` commands that would end far more programs than meant, before anything runs, with code `unsafe_kill_refused`: a pattern with fewer than three literal characters, every program of the user, or, on macOS, a `pkill` option after the first pattern. It also checks supported literal `pkill` and `killall` calls against running processes and refuses matches belonging to other CortexKit sessions or services. Your own tasks and programs outside CortexKit do not count. This second check is best effort, and is skipped when the command is already prevented from signalling other sessions. Neither check applies to `runon` jobs or PowerShell.
 
 For calls admitted under the `worker` catalog preset, AFT sets `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` for local bash children only when the private budget file `../.cargo/alfonso-test-threads` exists and contains a decimal integer from 1 through 256 followed by a newline. If the file is missing, unreadable, or invalid, AFT injects neither variable. Existing inherited or per-call values take precedence, and shell command prefixes still override them; head sessions and unscoped plugin worker flags receive no injected budget, and exec-remote requests never carry these variables.
 
@@ -399,9 +399,11 @@ Returns combined stdout/stderr plus `exit_code`, `duration_ms`, truncation statu
 line, exactly as written (pipes, lists, environment prefixes and all), to the remote Linux
 build server (ck-motor, reached through the Subconscious daemon's `exec-remote/v1`). `runon:
 "linux,4c"` requests exactly four vCPUs; the runner refuses counts it cannot serve before the
-command starts. Without a count, the job gets 2 vCPUs. Add `,net` for outbound internet:
-`linux,net`, `linux,4c,net` and `linux,net,4c` are accepted; remote jobs are offline by default. A plan's
-`default_demand` may include these options too. `runon: "windows"` sends the command to a Windows
+command starts. Without a count, the job gets 2 vCPUs. Add `,net` when the command needs the internet,
+or `,offline` when it surely doesn't: an offline job can start on more servers. Without either word,
+your Remote Builds settings decide. Either word can appear before or after a size, as in
+`linux,offline,4c` or `linux,4c,offline`, but not together. `,offline` requires Remote Builds 0.1.1
+or newer. A plan's `default_demand` may include these options too. `runon: "windows"` sends the command to a Windows
 build machine and runs it in Git Bash; it does not accept vCPU or network options. `runon: "macos"`
 sends the command to a macOS machine; it takes no vCPU or network options. Use it for builds and
 tests that need macOS (its sandbox, code signing or file watching) instead of running them on this

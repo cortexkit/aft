@@ -1,6 +1,6 @@
 [package]
 name = "aft-base"
-version = "0.82.0"
+version = "0.83.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -19,7 +19,7 @@ test-timing-hooks = []
 secret-test-fake = []
 
 [dependencies]
-aft-store = { path = "../aft-store", version = "0.82.0" }
+aft-store = { path = "../aft-store", version = "0.83.0" }
 log = "0.4"
 env_logger = "0.11"
 cortexkit-log = "=0.3.11"
@@ -53,13 +53,13 @@ reqwest.workspace = true
 rustls.workspace = true
 cortexkit-tls = { version = "=0.1.5", features = ["tokio"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-cortexkit-role-tool-provider = "=0.15.46"
+cortexkit-role-tool-provider = "=0.15.49"
 schemars = "1"
-subc-protocol = "=0.40.23"
-subc-transport = { version = "=0.20.4", optional = true }
-subc-client-rs = "=0.52.40"
-subc-jsonc = "=0.1.8"
-subc-os = { version = "=0.1.98", features = ["tokio"] }
+subc-protocol = "=0.40.30"
+subc-transport = { version = "=0.20.7", optional = true }
+subc-client-rs = "=0.52.47"
+subc-jsonc = "=0.1.9"
+subc-os = { version = "=0.1.103", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
 vt100 = "0.16"
 jsonc-parser = { version = "0.33", features = ["cst"] }
@@ -101,7 +101,7 @@ windows-sys = { version = "0.61", features = [
 crc32fast = "1"
 tempfile = "3"
 filetime = "0.2"
-subc-transport = "=0.20.4"
+subc-transport = "=0.20.7"
 tokio = { version = "1", features = ["test-util"] }
 
 # sha2 0.10 uses the SHA instructions of Apple chips only with this feature:

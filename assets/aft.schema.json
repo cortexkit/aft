@@ -1072,7 +1072,7 @@
           "type": "boolean"
         },
         "default_demand": {
-          "description": "Choose the runner that a remote run uses when the agent names none.",
+          "description": "Choose the runner that a remote run uses when the agent names none. For Linux, add ,net to request internet access or ,offline to rule it out; otherwise Remote Builds settings decide.",
           "type": "string"
         }
       }
@@ -2065,7 +2065,7 @@
                 "type": "boolean"
               },
               "default_demand": {
-                "description": "Choose the runner that a remote run uses when the agent names none.",
+                "description": "Choose the runner that a remote run uses when the agent names none. For Linux, add ,net to request internet access or ,offline to rule it out; otherwise Remote Builds settings decide.",
                 "type": "string"
               }
             }

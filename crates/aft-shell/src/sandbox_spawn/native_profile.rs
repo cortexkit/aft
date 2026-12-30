@@ -68,6 +68,10 @@ pub fn canary_paths(profile: &SandboxProfile) -> &[PathBuf] {
     }
 }
 
+pub(super) fn scopes_signals(profile: &SandboxProfile) -> bool {
+    profile.worker_jail && profile.mode != SandboxMode::Off
+}
+
 /// Translate a canonical, confining (not Off) AFT profile for `backend`.
 pub fn native_profile(
     profile: &SandboxProfile,
@@ -98,12 +102,20 @@ pub fn native_profile(
         },
         enforce_macos_read_allow_list: false,
         network: native::NetworkPolicy::Inherit,
-        scope_signals: worker,
+        scope_signals: scopes_signals(profile),
         case_insensitive_nested_write_denies: worker,
         deny_authorization_services: worker,
         deny_writes_to_read_denied: mode == SandboxMode::Credentials,
         die_with_parent: false,
-        landlock_fallback: native::LandlockFallback::Degrade,
+        landlock_fallback: if profile
+            .linux_mounts
+            .as_ref()
+            .is_some_and(|mounts| mounts.require_bubblewrap)
+        {
+            native::LandlockFallback::Refuse
+        } else {
+            native::LandlockFallback::Degrade
+        },
         list_directories: Vec::new(),
         keychain_deny: profile.keychain_deny.clone(),
         deny_prefixes: profile.deny_prefixes.clone(),

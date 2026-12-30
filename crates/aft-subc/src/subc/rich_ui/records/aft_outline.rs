@@ -4,7 +4,7 @@ use cortexkit_role_tool_display::{FieldKind, RecordSchema};
 use serde_json::{json, Value};
 
 pub(super) fn schema() -> RecordSchema {
-    RecordSchema::new(
+    let mut schema = RecordSchema::new(
         "aft/outline/1",
         1,
         [
@@ -17,7 +17,9 @@ pub(super) fn schema() -> RecordSchema {
             ("cutReasons".into(), FieldKind::Code),
         ]
         .into(),
-    )
+    );
+    fields::add_file_origin_schema(&mut schema, Some("absolutePath"));
+    schema
 }
 
 pub(super) fn build(mut input: Build<'_>) -> Option<Value> {
@@ -29,7 +31,7 @@ pub(super) fn build(mut input: Build<'_>) -> Option<Value> {
         .as_deref()
         .and_then(|path| fields::project_relative(fields::classify_target(path, false), input.root))
     {
-        input.body["path"] = json!(path);
+        fields::set_file_path(input.body.as_object_mut()?, ("path", "absolutePath"), path);
     }
     if facts.target_count != 0 || !input.error {
         input.body["targetCount"] = json!(facts.target_count);
@@ -247,7 +249,7 @@ mod tests {
     }
 
     fn one_file(path: &str, name: &str, line: usize) -> Value {
-        json!({"path":path,"status":"shown","symbols":[{"kind":"function","name":name,"startLine":line,"endLine":line}]})
+        json!({"path":path,"status":"shown","symbols":[{"kind":"function","name":name,"line":line,"startLine":line,"endLine":line}]})
     }
 
     fn target(path: &str, mode: &str, status: &str, files: Vec<Value>) -> Value {
@@ -330,7 +332,7 @@ mod tests {
                     "structure",
                     "shown",
                     vec![
-                        json!({"path":URL,"status":"shown","symbols":[{"kind":"heading","name":"Introduction","startLine":1,"endLine":3}]}),
+                        json!({"path":URL,"status":"shown","symbols":[{"kind":"heading","name":"Introduction","line":1,"startLine":1,"endLine":3}]}),
                     ],
                 )],
             ),
@@ -362,7 +364,24 @@ mod tests {
                 for timing in ["durationMs", "queuedMs", "heldMs"] {
                     record.as_object_mut().unwrap().remove(timing);
                 }
-                assert_eq!(&writes[1].1, &json!({"targets":targets}), "{name}");
+                let mut detail = writes[1].1.clone();
+                for target in detail["targets"].as_array_mut().unwrap() {
+                    for file in target["files"].as_array_mut().unwrap() {
+                        for symbol in file["symbols"].as_array_mut().unwrap() {
+                            let label = symbol.as_object_mut().unwrap().remove("label").unwrap();
+                            let label = label.as_str().unwrap();
+                            if name == "file" {
+                                assert_eq!(label, "  fn alpha() {}");
+                            } else {
+                                assert!(
+                                    label.contains(symbol["name"].as_str().unwrap()),
+                                    "{name}: {label}"
+                                );
+                            }
+                        }
+                    }
+                }
+                assert_eq!(detail["targets"], json!(targets), "{name}");
                 if let Some(first) = &first {
                     assert_eq!(&writes, first, "{name}");
                 } else {
@@ -402,7 +421,8 @@ mod tests {
             .map(|i| format!("fn entry_{i:03}() {{}}\n"))
             .collect();
         fs::write(fixture.root().join("src/many.rs"), source).unwrap();
-        let (_, writes) = display::with_detail_byte_limit_for_test(330, || {
+        let limit = 430;
+        let (_, writes) = display::with_detail_byte_limit_for_test(limit, || {
             fixture.call(
                 "outline",
                 "small-detail",
@@ -426,7 +446,7 @@ mod tests {
         assert!(!symbols.is_empty() && symbols.len() < 100);
         assert_eq!(symbols[0]["name"], "entry_000");
         assert_eq!(
-            super::super::cut_detail(detail.clone(), 330).as_ref(),
+            super::super::cut_detail(detail.clone(), limit as usize).as_ref(),
             Some(detail)
         );
     }

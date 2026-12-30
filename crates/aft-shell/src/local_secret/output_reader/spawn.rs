@@ -13,19 +13,19 @@ pub(crate) struct Started {
 }
 
 pub(crate) fn spawn(outputs: [File; 2], lock: File) -> io::Result<Started> {
-    #[cfg(feature = "test-hooks")]
+    #[cfg(any(feature = "test-hooks", feature = "test-support"))]
     if let Some(program) = TEST_PROGRAM.get() {
         return spawn_at(program, outputs, lock);
     }
     spawn_at(&crate::pinned_executable::path()?, outputs, lock)
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(any(feature = "test-hooks", feature = "test-support"))]
 static TEST_PROGRAM: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// The reader is AFT's own program. A test program that starts commands isn't
 /// that program and names it here.
-#[cfg(feature = "test-hooks")]
+#[cfg(any(feature = "test-hooks", feature = "test-support"))]
 pub fn use_program_for_test(program: std::path::PathBuf) {
     TEST_PROGRAM.get_or_init(|| program);
 }

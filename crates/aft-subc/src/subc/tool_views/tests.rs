@@ -158,7 +158,13 @@ fn patch_views_use_the_same_current_templates_as_opencode_one() {
             current.template[slot]["catalog"]["digest"],
             current::CATALOG_DIGEST
         );
-        assert_eq!(current.template[slot]["source"], json!(source));
+        assert_eq!(
+            current.template[slot]["source"],
+            json!(source.replace(
+                "$FILE_LINKS",
+                include_str!("changed-files.links.ui").trim_end()
+            ))
+        );
     }
     assert!(!current.template.to_string().contains("apply_patch"));
     assert!(bus_snapshot().iter().any(|(pin, _)| pin == &new_pin));
@@ -178,7 +184,10 @@ fn versioned_views_include_the_current_hashline_edit_schema() {
     );
     assert_eq!(
         view.template["page"]["source"],
-        include_str!("hashline-edit.page.ui")
+        include_str!("hashline-edit.page.ui").replace(
+            "$FILE_LINKS",
+            include_str!("changed-files.links.ui").trim_end()
+        )
     );
     assert!(view.check_pin(&pin).unwrap());
     assert_eq!(

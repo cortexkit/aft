@@ -457,8 +457,8 @@ fn producer_bounds_resolve_to_their_real_surfaces_or_internal_exclusions() {
             "payload.results",
         ),
         (
-            "commands/outline.rs",
-            "inspect_outline_file_content",
+            "commands/outline/files_read.rs",
+            "inspect",
             "bounded line-count byte reader",
         ),
         (

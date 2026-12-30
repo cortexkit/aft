@@ -121,4 +121,13 @@ pub struct GitRequest {
     pub request_path: String,
     pub operation: GitOperation,
     pub credential_path: String,
+    /// A recovered dispatch must reacquire from the source that supplied it.
+    pub only_source: Option<GitCredentialSource>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitCredentialSource {
+    Helper,
+    Vault,
 }

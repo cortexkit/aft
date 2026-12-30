@@ -615,6 +615,34 @@ else:
         return self.git("rev-parse", "HEAD")
 
 
+class BrokenConnectionTests(unittest.TestCase):
+    RESET = "read tcp 10.0.0.1:1->20.0.0.1:443: read: connection reset by peer"
+
+    def gh(self, args, *results):
+        answers = [subprocess.CompletedProcess([], code, out, err) for code, out, err in results]
+        with mock.patch.dict(os.environ, OPERATOR_GH="gh"), \
+                mock.patch.object(merge_pr_gates.subprocess, "run", side_effect=answers) as run, \
+                mock.patch.object(merge_pr_gates, "READ_RETRY_SECONDS", (0, 0)):
+            try:
+                return merge_pr_gates.gh(*args), run.call_count
+            except ValueError as error:
+                return str(error), run.call_count
+
+    def test_a_read_is_repeated_until_its_connection_holds(self):
+        broken, good = (1, "", self.RESET), (0, "[1]\n", "")
+        self.assertEqual(self.gh(["api", "runs"], broken, broken, good), ("[1]", 3))
+        self.assertEqual(self.gh(["api", "runs", "--method", "GET"], broken, good), ("[1]", 2))
+        self.assertEqual(self.gh(["api", "runs"], broken, broken, broken, good),
+                         (f"GitHub request failed: {self.RESET}", 3))
+
+    def test_a_change_and_an_answered_error_are_asked_for_once(self):
+        good = (0, "", "")
+        self.assertEqual(self.gh(["api", "rerun", "--method", "POST"], (1, "", self.RESET), good),
+                         (f"GitHub request failed: {self.RESET}", 1))
+        self.assertEqual(self.gh(["api", "runs"], (1, "", "HTTP 503: try later"), good),
+                         ("GitHub request failed: HTTP 503: try later", 1))
+
+
 class FleetMergeTests(PRFixture):
     def policy(self, **fields):
         self.write_state(config_by_ref={"refs/heads/main": fields})

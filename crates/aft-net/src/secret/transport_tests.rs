@@ -596,14 +596,14 @@ fn secret_use_logs_refused_scoped_open_code_and_route_identifiers_only() {
     daemon.state.lock().unwrap().open_error = Some(peer_error("scope_not_carrier"));
     let transport = transport(&daemon);
     let mut params = private_params();
-    params["stamp"]["ref"] = json!("98abc73e7203356c1a394ae8239006c4");
+    params["stamp"]["ref"] = json!("0123456789abcdef0123456789abcdef");
     let stamp: ScopeStamp = serde_json::from_value(params["stamp"].clone()).unwrap();
     let line = assert_failure_log(
         || transport.dispatch(params, principal("aft")),
         "stage=route_open variant=NotSent code=scope_not_carrier",
     );
     assert_eq!(line, format!(
-        "WARN secret.use transport failed stage=route_open variant=NotSent code=scope_not_carrier scope_kind=head scope_owner=\"reserved:prefrontal-core\" scope_ref=\"98abc73e7203356c1a394ae8239006c4\" scope_epoch={}",
+        "WARN secret.use transport failed stage=route_open variant=NotSent code=scope_not_carrier scope_kind=head scope_owner=\"reserved:prefrontal-core\" scope_ref=\"0123456789abcdef0123456789abcdef\" scope_epoch={}",
         stamp.scope_epoch
     ));
     assert_eq!(daemon.state.lock().unwrap().calls, 0);

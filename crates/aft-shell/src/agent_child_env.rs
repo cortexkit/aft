@@ -3109,6 +3109,7 @@ mod tests {
         let registry_sources = registry_sources!(
             "agent_output.rs",
             "artifact_access.rs",
+            "by_name_guard.rs",
             "cancelled_notices.rs",
             "census.rs",
             "child_exit.rs",
@@ -3190,6 +3191,8 @@ mod tests {
 
         let detached: String = registry_sources
             .into_iter()
+            // It starts only `pgrep`, with an empty environment, and no shell.
+            .filter(|(name, _)| *name != "by_name_guard.rs")
             .map(|(_, source)| source)
             .chain([
                 include_str!("bash_background/scope_spawn.rs"),

@@ -122,7 +122,8 @@ pub fn current() -> Option<ModuleLaunchNonce> {
     }
 }
 
-pub(crate) fn was_captured() -> bool {
+/// Whether startup captured the launch nonce that the daemon gives its modules.
+pub fn was_captured() -> bool {
     matches!(&*slot(), Capture::Captured(Some(_)))
 }
 

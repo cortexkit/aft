@@ -110,7 +110,7 @@ fn github(p: &Project) -> Vec<Recorded> {
     vec![issue, pull]
 }
 
-fn searches(p: &Project) -> Vec<Recorded> {
+pub(super) fn searches(p: &Project) -> Vec<Recorded> {
     vec![
         p.call(
             "grep-matches",
@@ -151,7 +151,7 @@ fn searches(p: &Project) -> Vec<Recorded> {
     ]
 }
 
-fn structure(p: &Project) -> Vec<Recorded> {
+pub(super) fn structure(p: &Project) -> Vec<Recorded> {
     vec![
         p.call(
             "outline-file",
@@ -165,8 +165,7 @@ fn structure(p: &Project) -> Vec<Recorded> {
             json!({"target":"src"}),
             row("src", Some(""), "1+ files"),
         ),
-        // A file listing shows its file count. A call under a served view pin
-        // publishes no detail, so the count must not come from the detail.
+        // A file listing shows its file count independently of its detail.
         p.call(
             "outline-files",
             "outline",

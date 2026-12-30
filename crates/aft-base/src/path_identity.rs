@@ -63,7 +63,7 @@ pub fn directory_scope_is_narrow(directory: &Path, home: &Path, volume: &Path) -
 /// below their root. Only macOS's per-user temporary tree is exempt; component
 /// comparisons keep similarly named ordinary folders eligible.
 #[cfg(unix)]
-fn directory_is_system_tree(directory: &Path) -> bool {
+pub fn directory_is_system_tree(directory: &Path) -> bool {
     if ["/var/folders", "/private/var/folders"]
         .iter()
         .any(|root| directory.starts_with(root))
@@ -92,7 +92,7 @@ fn directory_is_system_tree(directory: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn directory_is_system_tree(directory: &Path) -> bool {
+pub fn directory_is_system_tree(directory: &Path) -> bool {
     directory
         .components()
         .find_map(|component| match component {

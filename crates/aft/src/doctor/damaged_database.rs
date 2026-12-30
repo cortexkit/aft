@@ -28,22 +28,25 @@ pub(super) fn finding(storage: &Path, mode: Mode) -> Option<Finding> {
         // ordinary read changes neither the database nor the log.
         Err(_) => inspect(database.to_str()?, limit),
     }?;
-    Some(describe(&database))
+    let home = super::home_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    Some(describe(&database, home.as_deref()))
 }
 
-fn describe(database: &Path) -> Finding {
+/// `ck doctor --issue` copies this into a public report, so a path under `home`
+/// starts with a sign for it: the full one would tell the account's name.
+fn describe(database: &Path, home: Option<&Path>) -> Finding {
     const PREFIX: &str =
         "AFT's database is damaged, so AFT refuses edits and commands that need the damaged part: ";
     const SUFFIX: &str = ". Nothing was changed.";
-    let shown = super::display_path(database, "aft.db in AFT's data folder");
+    let shown = super::display_path_from_home(database, home, "aft.db in AFT's data folder");
     let moves = moves(database);
+    let new_name = moves[0].1.file_name().unwrap_or_default();
     let detail = format!(
-        "The file {} is damaged. Nothing was changed.\n\
+        "The file {shown} is damaged. Nothing was changed.\n\
          You can set it aside: stop CortexKit, rename the file to {}, and start CortexKit again. AFT then starts with a new database. If files named aft.db-wal or aft.db-shm are in the same folder, rename them the same way.\n\
          The permissions you saved (\"Always allow\"), results that still wait for delivery, and usage statistics are gone then, and AFT asks again. Undo copies, finished commands, your files and settings are untouched.\n\
          Keep the damaged file until you're sure that you don't need it.",
-        super::summary_text(&database.to_string_lossy()),
-        super::summary_text(&moves[0].1.to_string_lossy()),
+        new_name.to_string_lossy(),
     );
     let finding = super::finding(
         "store.damaged",
@@ -60,8 +63,15 @@ fn describe(database: &Path) -> Finding {
     // A path can hold characters that neither field accepts. The summary, which
     // names the file as well, stands on its own then.
     let finding = finding.clone().with_detail(detail).unwrap_or(finding);
-    let commands = moves.iter().map(|(from, to)| command(from, to)).collect();
-    finding.clone().with_commands(commands).unwrap_or(finding)
+    // Without a path under the home folder, the explanation has to do.
+    let commands = moves
+        .iter()
+        .map(|(from, to)| command(from, to, home?))
+        .collect::<Option<Vec<_>>>();
+    match commands {
+        Some(commands) => finding.clone().with_commands(commands).unwrap_or(finding),
+        None => finding,
+    }
 }
 
 /// The database and the files SQLite keeps beside it, each with a free name.
@@ -82,16 +92,24 @@ fn moves(database: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
-fn command(from: &Path, to: &Path) -> String {
-    let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
-    if cfg!(windows) {
-        // PowerShell takes everything between single quotes literally.
-        let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
-        format!("Move-Item -LiteralPath {} {}", quote(&from), quote(&to))
+/// The command that renames a file, or `None` when it doesn't lie under `home`.
+fn command(from: &Path, to: &Path, home: &Path) -> Option<String> {
+    let (from, to) = (from.strip_prefix(home).ok()?, to.strip_prefix(home).ok()?);
+    let (from, to) = (from.to_str()?, to.to_str()?);
+    Some(if cfg!(windows) {
+        let quote = |path: &str| {
+            let path = path
+                .replace('`', "``")
+                .replace('$', "`$")
+                .replace('"', "`\"");
+            format!("\"$env:USERPROFILE\\{path}\"")
+        };
+        format!("Move-Item -LiteralPath {} {}", quote(from), quote(to))
     } else {
-        let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
-        format!("mv {} {}", quote(&from), quote(&to))
-    }
+        // The shell reads `~` only outside the quotes.
+        let quote = |path: &str| format!("~/'{}'", path.replace('\'', "'\\''"));
+        format!("mv {} {}", quote(from), quote(to))
+    })
 }
 
 #[cfg(test)]
@@ -117,22 +135,26 @@ mod tests {
         assert_eq!(found.id().as_str(), "store.damaged");
         assert_eq!(found.severity(), Severity::Error);
         assert!(found.summary().ends_with(". Nothing was changed."));
-        let detail = found.detail().unwrap();
-        // The doctor masks a Mac's temporary folder, whose name looks like a key.
+        let elsewhere = describe(&database, None);
+        let detail = elsewhere.detail().unwrap();
+        assert!(detail.starts_with("The file aft.db in AFT's data folder is damaged."));
+        assert!(elsewhere.commands().is_empty());
+
+        let described = describe(&database, Some(home.path()));
+        let detail = described.detail().unwrap();
         for part in [
-            "aft.db is damaged. Nothing was changed.",
-            "aft.db.damaged-2,",
+            &format!("The file ~{}aft.db is damaged.", std::path::MAIN_SEPARATOR),
+            "rename the file to aft.db.damaged-2,",
             "Keep the damaged file",
         ] {
             assert!(detail.contains(part), "{part}: {detail}");
         }
-        // A command with a masked path couldn't run, so the doctor leaves it out.
-        if detail.contains("[redacted]") {
-            assert!(found.commands().is_empty());
+        let renames = if cfg!(windows) {
+            r#"Move-Item -LiteralPath "$env:USERPROFILE\aft.db" "$env:USERPROFILE\aft.db.damaged-2""#
         } else {
-            assert_eq!(found.commands().len(), 1);
-            assert!(found.commands()[0].ends_with("aft.db.damaged-2'"));
-        }
+            "mv ~/'aft.db' ~/'aft.db.damaged-2'"
+        };
+        assert_eq!(described.commands(), [renames]);
         super::super::cause_list()
             .allows(&found.causes()[0])
             .unwrap();

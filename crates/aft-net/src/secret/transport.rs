@@ -60,6 +60,18 @@ pub fn for_current_command() -> Option<SubcSecretUseTransport> {
     Some(transport)
 }
 
+/// A reattached command has a recorded session, not a synchronous tool call.
+/// The transport still opens an attested, scope-checked vault route per use.
+#[cfg(unix)]
+pub fn for_recovered_command(session: &str) -> Option<SubcSecretUseTransport> {
+    let path = CONNECTION_FILE.read().ok()?.clone()?;
+    SubcSecretUseTransport::new(
+        path,
+        BindIdentity::new("aft-secret-use", session),
+        Duration::from_secs(15),
+    )
+}
+
 /// Restart cleanup has no live command session; the recorded stamp scopes the route.
 pub fn for_start_recovery() -> Option<SubcSecretUseTransport> {
     let path = CONNECTION_FILE.read().ok()?.clone()?;
