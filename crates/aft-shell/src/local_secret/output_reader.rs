@@ -13,6 +13,8 @@ use zeroize::Zeroizing;
 mod spawn;
 
 pub(crate) use spawn::spawn;
+#[cfg(feature = "test-hooks")]
+pub use spawn::use_program_for_test;
 pub use spawn::{run_entry, ENTRY_ARG};
 
 const ID_LEN: usize = 32;
@@ -39,11 +41,32 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    fn ready(socket: UnixDatagram) -> io::Result<Self> {
-        receive(&socket, READY, Instant::now() + START_LIMIT)?;
-        Ok(Self {
-            socket: Some(socket),
-        })
+    /// Waits for the reader's first word. `ended` tells whether the reader's
+    /// process is gone: Linux doesn't report that on the socket.
+    fn ready(
+        socket: UnixDatagram,
+        mut ended: impl FnMut() -> io::Result<bool>,
+    ) -> io::Result<Self> {
+        let deadline = Instant::now() + START_LIMIT;
+        loop {
+            // Asked before the socket is read, so that the last word of a
+            // reader that has just ended isn't missed.
+            let gone = ended()?;
+            let wait = Instant::now() + Duration::from_millis(50);
+            match receive(&socket, READY, wait.min(deadline)) {
+                Ok(()) => {
+                    return Ok(Self {
+                        socket: Some(socket),
+                    })
+                }
+                Err(_) if gone => {
+                    return Err(io::Error::other("output reader ended at its start"));
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub(crate) fn install(&mut self, id: &str, value: &[u8]) -> io::Result<()> {
