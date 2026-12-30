@@ -63,7 +63,8 @@ pub(super) fn background_handoff_frame(
     corr: u64,
     message: String,
 ) -> Result<WriterFrame, SubcError> {
-    let result = background_handoff_result(target, message);
+    let mut result = background_handoff_result(target, message);
+    tool_dispatch::harness_display::attach_running_bash(identity, &mut result);
     let mut frame = build_tool_response_frame(
         target.ver,
         route,

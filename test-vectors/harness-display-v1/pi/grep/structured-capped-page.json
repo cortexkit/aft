@@ -1,0 +1,80 @@
+{
+  "tool": "grep",
+  "name": "structured-capped-page",
+  "root": "/harness-fixture",
+  "args": {
+    "pattern": "hello"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "matches": [
+      {
+        "file": "one.txt",
+        "line": 2,
+        "column": 1,
+        "line_text": "hello",
+        "match_text": "hello"
+      },
+      {
+        "file": "two.txt",
+        "line": 1,
+        "column": 1,
+        "line_text": "hello",
+        "match_text": "hello"
+      }
+    ],
+    "offset": 0,
+    "next_offset": 1,
+    "rendered_matches": 1,
+    "output_byte_capped": true,
+    "complete": false,
+    "total_matches": 2
+  },
+  "display": {
+    "details": {
+      "id": "fixture",
+      "success": true,
+      "text": "Fixture reply",
+      "matches": [
+        {
+          "file": "one.txt",
+          "line": 2,
+          "column": 1,
+          "line_text": "hello",
+          "match_text": "hello"
+        },
+        {
+          "file": "two.txt",
+          "line": 1,
+          "column": 1,
+          "line_text": "hello",
+          "match_text": "hello"
+        }
+      ],
+      "offset": 0,
+      "next_offset": 1,
+      "rendered_matches": 1,
+      "output_byte_capped": true,
+      "complete": false,
+      "total_matches": 2
+    }
+  },
+  "structured": {
+    "matches": [
+      {
+        "file": "one.txt",
+        "line": 2,
+        "column": 1,
+        "line_text": "hello",
+        "match_text": "hello"
+      }
+    ],
+    "offset": 0,
+    "next_offset": 1,
+    "total_matches": 2,
+    "complete": false,
+    "output_byte_capped": true
+  }
+}

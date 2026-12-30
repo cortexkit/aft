@@ -543,6 +543,7 @@ mod frame_loop_lock_tests {
                 Instant::now(),
                 false,
                 false,
+                false,
                 None,
                 1,
                 false,
@@ -2213,6 +2214,10 @@ fn submit_admitted_bash(
     let managed_chat = super::route_bind::is_managed_chat_scope(scope_stamp.as_ref());
     let speech_seed = cancel.speech_seed.clone();
     let secret_identity = super::secret_consent::current_identity();
+    let pi_capture = secret_identity
+        .as_ref()
+        .and_then(|identity| super::tool_dispatch::harness_display::enabled(&spawn_ctx, identity))
+        == Some(aft_tools::harness_display::Harness::Pi);
     let display_tx = harness_display::forward(
         secret_identity.as_ref(),
         &spawn_ctx,
@@ -3660,6 +3665,7 @@ fn submit_admitted_bash(
                     deadline,
                     block_to_completion,
                     structured_output,
+                    pi_capture,
                     timeout,
                     wait_window_ms,
                     detach_on_user_message,
@@ -4089,6 +4095,7 @@ async fn run_deferred_bash_wait(
     deadline: Instant,
     block_to_completion: bool,
     structured_output: bool,
+    pi_capture: bool,
     timeout: Option<u64>,
     wait_window_ms: u64,
     detach_on_user_message: bool,
@@ -4571,13 +4578,17 @@ async fn run_deferred_bash_wait(
                                     if claim_for_poll.answered_elsewhere() {
                                         return abandon_bash_poll(request_id_for_poll, &mut poll_control_tx);
                                     }
-                                    if structured_output && response.success {
-                                        crate::commands::bash_orchestrate::attach_structured_output(
-                                            ctx,
-                                            &mut response,
-                                            &task_id_for_poll,
-                                            &session_for_poll,
-                                        );
+                                    if response.success {
+                                        let attach: Option<fn(&AppContext, &mut Response, &str, &str)> = if structured_output {
+                                            Some(crate::commands::bash_orchestrate::attach_structured_output)
+                                        } else if pi_capture {
+                                            Some(crate::commands::bash_orchestrate::attach_pi_structured_output)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(attach) = attach {
+                                            attach(ctx, &mut response, &task_id_for_poll, &session_for_poll);
+                                        }
                                     }
                                     if detach_on_user_message {
                                         ctx.bash_background().end_wait_mode_session(

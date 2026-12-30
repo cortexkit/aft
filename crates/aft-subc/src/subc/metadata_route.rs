@@ -19,7 +19,14 @@ pub(super) fn provider_read(
                 permissions::stop_folder_tasks(executor, scope, path);
             })
         }
-        _ => remote_policy::catalog_with_overrides(body, identity, ctx, overrides),
+        _ => {
+            let mut answer = remote_policy::catalog_with_overrides(body, identity, ctx, overrides)?;
+            tool_dispatch::harness_display::decorate_catalog(
+                identity.harness_display(),
+                &mut answer,
+            );
+            Ok(answer)
+        }
     }
 }
 
@@ -188,7 +195,17 @@ pub(super) async fn handle_metadata_route_request(
     let result = match operation.as_deref() {
         Some("role.describe") => Ok(tool_provider::describe_with_overrides(overrides)),
         Some("tool.views") => tool_views::answer(arguments),
-        Some("tool.catalog") => metadata_catalog(arguments, &identity.admission, overrides),
+        Some("tool.catalog") => {
+            metadata_catalog(arguments, &identity.admission, overrides).map(|mut answer| {
+                if let ManagementAdmission::ProjectFree {
+                    harness_display, ..
+                } = &identity.admission
+                {
+                    tool_dispatch::harness_display::decorate_catalog(*harness_display, &mut answer);
+                }
+                answer
+            })
+        }
         _ => match &identity.admission {
             ManagementAdmission::ProjectFree {
                 workdir,

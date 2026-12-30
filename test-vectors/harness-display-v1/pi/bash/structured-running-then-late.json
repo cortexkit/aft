@@ -1,0 +1,47 @@
+{
+  "tool": "bash",
+  "name": "structured-running-then-late",
+  "root": "/harness-fixture",
+  "args": {
+    "command": "sleep 0.1; printf done",
+    "background": true
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "task_id": "task-fixture",
+    "status": "running",
+    "output": "Started."
+  },
+  "display": {
+    "details": {
+      "task_id": "task-fixture"
+    }
+  },
+  "structured": {
+    "task_id": "task-fixture",
+    "status": "running"
+  },
+  "terminal": {
+    "tool": "bash_status",
+    "reply": {
+      "id": "fixture",
+      "success": true,
+      "task_id": "task-fixture",
+      "status": "completed",
+      "output_preview": "done",
+      "exit_code": 0
+    },
+    "display": {
+      "details": {
+        "id": "fixture",
+        "success": true,
+        "task_id": "task-fixture",
+        "status": "completed",
+        "output_preview": "done",
+        "exit_code": 0
+      }
+    }
+  }
+}

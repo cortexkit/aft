@@ -1,0 +1,35 @@
+{
+  "tool": "bash",
+  "name": "structured-over-one-mib",
+  "root": "/harness-fixture",
+  "args": {
+    "command": "printf 'first line\n%01100000d\n' 0"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "output": "first line\n",
+    "structured_output": {
+      "output": "first line\n",
+      "truncated": true,
+      "full_output_path": "/harness-fixture/task-io/combined"
+    },
+    "status": "completed",
+    "exit_code": 0,
+    "duration_ms": 150
+  },
+  "display": {
+    "details": {
+      "exit_code": 0,
+      "duration_ms": 150
+    }
+  },
+  "structured": {
+    "output": "first line\n",
+    "truncated": true,
+    "full_output_path": "/harness-fixture/task-io/combined",
+    "exit_code": 0,
+    "wall_time_seconds": 0.2
+  }
+}

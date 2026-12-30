@@ -1,0 +1,60 @@
+{
+  "tool": "search",
+  "name": "structured-ranked",
+  "root": "/harness-fixture",
+  "args": {
+    "query": "hello"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Fixture reply",
+    "results": [
+      {
+        "file": "one.txt",
+        "start_line": 2,
+        "name": "hello",
+        "score": 0.9,
+        "internal": true
+      }
+    ],
+    "query": "hello",
+    "status": "ready",
+    "complete": true,
+    "result_count": 1
+  },
+  "display": {
+    "details": {
+      "id": "fixture",
+      "success": true,
+      "text": "Fixture reply",
+      "results": [
+        {
+          "file": "one.txt",
+          "start_line": 2,
+          "name": "hello",
+          "score": 0.9,
+          "internal": true
+        }
+      ],
+      "query": "hello",
+      "status": "ready",
+      "complete": true,
+      "result_count": 1
+    }
+  },
+  "structured": {
+    "results": [
+      {
+        "file": "one.txt",
+        "name": "hello",
+        "start_line": 2,
+        "score": 0.9
+      }
+    ],
+    "query": "hello",
+    "status": "ready",
+    "complete": true,
+    "result_count": 1
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "tool": "read",
+  "name": "structured-image",
+  "root": "/harness-fixture",
+  "args": {
+    "path": "note.png"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "Image attachment",
+    "attachments": [
+      {
+        "kind": "image",
+        "mime": "image/png",
+        "data": "AQID",
+        "bytes": 3
+      }
+    ]
+  },
+  "display": {
+    "details": {
+      "id": "fixture",
+      "success": true,
+      "text": "Image attachment",
+      "attachments": [
+        {
+          "kind": "image",
+          "mime": "image/png",
+          "data": "AQID",
+          "bytes": 3
+        }
+      ]
+    }
+  },
+  "structured": {
+    "type": "image",
+    "mimeType": "image/png",
+    "note": "Image attachment"
+  }
+}

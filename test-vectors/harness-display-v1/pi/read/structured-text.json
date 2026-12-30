@@ -1,0 +1,24 @@
+{
+  "tool": "read",
+  "name": "structured-text",
+  "root": "/harness-fixture",
+  "args": {
+    "path": "note.txt"
+  },
+  "reply": {
+    "id": "fixture",
+    "success": true,
+    "text": "1: Grüße 🌱",
+    "content": "1: Grüße 🌱",
+    "raw_text": "Grüße 🌱\n"
+  },
+  "display": {
+    "details": {
+      "id": "fixture",
+      "success": true,
+      "text": "1: Grüße 🌱",
+      "content": "1: Grüße 🌱"
+    }
+  },
+  "structured": "Grüße 🌱\n"
+}

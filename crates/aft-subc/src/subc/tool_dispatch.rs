@@ -257,6 +257,12 @@ impl PlainToolRun {
                 let display = (!tool_call_context.preview && !private_render)
                     .then(|| harness_display::enabled(ctx, &identity_for_run))
                     .flatten();
+                // Pi needs raw text for scripts, but the service must not keep
+                // its extra copy in the native result. Preserve the legacy
+                // behavior of callers that explicitly requested raw text.
+                let capture_read = display == Some(aft_tools::harness_display::Harness::Pi)
+                    && bare_name == "read"
+                    && arguments.get("raw_text").is_none();
                 let capture = display
                     .filter(|_| matches!(bare_name.as_str(), "edit" | "write"))
                     .map(|form| {
@@ -323,13 +329,16 @@ impl PlainToolRun {
                                 tool_policy,
                                 || {
                                     let mut trace = phase_trace.borrow_mut();
-                                    let dispatch = |request: RawRequest, ctx: &AppContext| {
+                                    let dispatch = |mut request: RawRequest, ctx: &AppContext| {
                                         if let Some(refusal) =
                                             read_rules.as_ref().and_then(|rules| {
                                                 rules.check_dispatched_paths(&request)
                                             })
                                         {
                                             return refusal;
+                                        }
+                                        if capture_read {
+                                            request.params["raw_text"] = Value::Bool(true);
                                         }
                                         // Keep ordinary status and the native disabled-shell
                                         // refusal on the usual command dispatch path.
@@ -404,6 +413,11 @@ impl PlainToolRun {
                                         .as_ref()
                                         .and_then(crate::edit::display_diff::Guard::take),
                                 );
+                            }
+                            if capture_read {
+                                if let Some(data) = result.response.data.as_object_mut() {
+                                    data.remove("raw_text");
+                                }
                             }
                             if tool_call_context.preview
                                 || result.response.data["code"] == "permission_required"
