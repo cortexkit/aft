@@ -10900,12 +10900,12 @@ mod edit_latency_tests {
         drop(crate::db::open(&database).unwrap());
         crate::db::damage::overwrite_root_page_for_test(&database, "standing_roots");
         let pool = Arc::new(crate::db::DbMutex::new(crate::db::open(&database).unwrap()));
-        let _ =
-            pool.lock()
-                .unwrap()
-                .query_row("SELECT count(*) FROM standing_roots", [], |row| {
-                    row.get::<_, i64>(0)
-                });
+        let _ = pool
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM standing_roots", [], |row| {
+                row.get::<_, i64>(0)
+            });
         assert!(crate::db::damage::known(&database).is_some_and(|damage| damage.opened));
         let mut store = BackupStore::new();
         store.set_storage_dir(storage.path().to_path_buf());

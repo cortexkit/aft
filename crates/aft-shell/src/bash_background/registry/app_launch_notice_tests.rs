@@ -113,7 +113,10 @@ fn saved_key_write_notice_is_saved_and_shown_once_for_a_refused_write() {
             true,
         ),
         (true, 1, "file not found\n", false),
-        (true, 0, "touch: /outside/file: Permission denied\n", false),
+        // A later command of the script ended well.
+        (true, 0, "touch: /outside/file: Permission denied\n", true),
+        (true, 0, "done\n", false),
+        (false, 0, "touch: /outside/file: Permission denied\n", false),
         (false, 1, "touch: /outside/file: Permission denied\n", false),
     ] {
         let registry = BgTaskRegistry::default();
