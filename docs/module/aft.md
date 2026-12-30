@@ -77,6 +77,8 @@ When an agent needs your approval, a card appears in the Alfonso apps on your de
 | Use a saved secret | The use that the card describes. |
 | Let a Fonso on another of your computers work in a folder here | What the card shows. |
 
+When a Fonso asks to read or change a file in another Git repository, the card can offer the whole repository. Files directly in your home folder or in `/etc` still get a file-only card. A card for a file directly in a shared temporary folder can offer the folder, but that does not open files AFT normally refuses there, such as other sessions' scratch files.
+
 A worker's question about a folder goes to its Fonso first. The Fonso can answer it, or pass it on to you. A worker's request to leave the sandbox comes to you; with `/sandbox/worker_escape_route`, you can let its Fonso see it first. The Fonso can never approve such a request.
 
 For cards that ask about a program start, the command's time limit pauses while the card is open. If the card expires, the program doesn't start. Some other cards, such as a card for a saved web secret, can stay open after the command ends.
@@ -258,7 +260,7 @@ On the phone, you answer cards and remove permissions. AFT itself runs on your c
 
 AFT runs in your user account, so AFT itself can open every file that you can open. It limits what it does for an agent:
 
-- **File tools** work in the project and in the temporary folder. For any other place, AFT asks you, unless you chose `allow` or `refuse` for `/file_access/outside_project`. With `ask`, a worker needs your permission for the temporary folder, too.
+- **File tools** work in the project. With `/file_access/outside_project` set to `ask`, a Fonso can also use its account's ordinary files in temporary folders without a card, including `/tmp` and `/var/tmp` on Linux and macOS. A file owned by another account or a link that leads outside may still need a card. Workers still need your permission for temporary folders outside their project.
 - **Some places are open for reading without a question.** Fonsos and workers can read the downloaded source code of Rust libraries. A Fonso can also read the other checkouts (working copies) of its own Git project, and the folders that you approved for its project. Workers can't. With `refuse`, these places are closed to a Fonso.
 - **Saved logins are closed to sandboxed commands.** They can't open the usual places for passwords and keys. Examples are SSH and GPG keys, and the logins of the GitHub, cloud, Docker, npm, Python, Kubernetes and Cargo tools. For the additional places covered by the program list, see [Service sockets and other login files](#service-sockets-and-other-login-files).
 - **File tools always refuse your saved logins, too:** those of SSH, GPG, AWS, Google Cloud, Azure, GitHub's `gh`, Git, npm, Docker, Kubernetes, Cargo and Python, and `.netrc`. This also counts if you chose `allow` for `/file_access/outside_project` or saved a permission. Searches leave these files out. Edit such a file yourself. Files with the same names inside a project, such as its own `.npmrc`, are not closed.

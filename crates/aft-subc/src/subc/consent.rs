@@ -51,7 +51,7 @@ use crate::db::access_asks::{self as asks, AskKey, Permission};
 use aft_base::windows_path::consent_path_text;
 use std::future::Future;
 use std::pin::Pin;
-use subc_protocol::scope::ScopeSelector;
+use subc_protocol::scope::{ScopeKind, ScopeSelector};
 
 #[cfg(any(test, feature = "test-hooks"))]
 #[path = "consent_test_hooks.rs"]
@@ -2568,27 +2568,43 @@ pub fn scope_reason(grant: &AccessGrant) -> String {
 }
 
 pub(crate) use crate::access_policy::directory_scope;
-use crate::access_policy::directory_scope::worker_read_scope;
-pub async fn scope_before_db(grant: &AccessGrant, worker: bool) -> AccessGrant {
+use crate::access_policy::directory_scope::{head_file_scope, worker_read_scope};
+
+fn file_scope(grant: &AccessGrant, role: Option<ScopeKind>) -> AccessGrant {
+    match role {
+        Some(ScopeKind::Worker) => worker_read_scope(grant),
+        Some(ScopeKind::Head) => head_file_scope(grant),
+        _ => directory_scope(grant),
+    }
+}
+
+fn file_scope_role(identity: &RouteIdentity) -> Option<ScopeKind> {
+    if identity
+        .scope
+        .as_ref()
+        .is_some_and(|stamp| stamp.kind == ScopeKind::Worker)
+    {
+        return Some(ScopeKind::Worker);
+    }
+    let _head = super::call_policy::head_scope_guard(identity, identity.trust);
+    crate::access_policy::linked_worktree::head_session().map(|_| ScopeKind::Head)
+}
+
+pub async fn scope_before_db(grant: &AccessGrant, role: Option<ScopeKind>) -> AccessGrant {
     let probing = grant.clone();
     // A bounded helper still waits for its deadline. Keep that wait off the
     // async executor and outside the database mutex used for head-policy checks.
-    tokio::task::spawn_blocking(move || {
-        if worker {
-            worker_read_scope(&probing)
-        } else {
-            directory_scope(&probing)
-        }
-    })
-    .await
-    .unwrap_or_else(|_| grant.clone())
+    tokio::task::spawn_blocking(move || file_scope(&probing, role))
+        .await
+        .unwrap_or_else(|_| grant.clone())
 }
 
 /// [`scope_before_db`] for the card of a held call. A network folder is looked
 /// at only on a share that the call may touch already.
-async fn offered_scope(call: &HeldCall, grant: &AccessGrant, worker: bool) -> AccessGrant {
+async fn offered_scope(call: &HeldCall, grant: &AccessGrant) -> AccessGrant {
+    let role = file_scope_role(&call.identity);
     if aft_base::network_share::network_share_of(&grant.path).is_none() {
-        return scope_before_db(grant, worker).await;
+        return scope_before_db(grant, role).await;
     }
     let ctx = call.executor.actor_context(&call.identity.root);
     let scope = access_grants::call_scope(&call.identity);
@@ -2605,11 +2621,7 @@ async fn offered_scope(call: &HeldCall, grant: &AccessGrant, worker: bool) -> Ac
                 .ok()
                 .flatten()
         });
-        if worker {
-            worker_read_scope(&probing)
-        } else {
-            directory_scope(&probing)
-        }
+        file_scope(&probing, role)
     })
     .await
     .unwrap_or_else(|_| grant.clone())
@@ -2633,9 +2645,11 @@ pub fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
         return None;
     }
     let parent = grant.path.parent()?;
-    // Read cards can name a repository ancestor. Match the persisted pattern
-    // without probing again: existing folder cards must keep their old scope.
-    // Writes still accept only the immediate directory, and never a root.
+    // Main agents' cards and worker read cards can name a repository ancestor.
+    // Match the persisted pattern without probing: old cards keep their scope.
+    // Only worker cards have head_policy, and their writes stay at the parent.
+    let worker_write =
+        grant.operation == AccessOperation::Write && prep.request.get("head_policy").is_some();
     for ancestor in parent.ancestors() {
         ancestor.parent()?;
         let directory = AccessGrant {
@@ -2646,7 +2660,7 @@ pub fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
         if advertised == pattern(&directory) || names_tree_with_a_slash(advertised, &directory) {
             return Some(directory);
         }
-        if grant.operation != AccessOperation::Read {
+        if worker_write {
             break;
         }
     }
@@ -3166,17 +3180,7 @@ pub async fn hold(
     let arguments = call.arguments.clone();
     let asked = grant.clone();
     let directory_scope = match grant.file() {
-        Some(grant) => Some(
-            offered_scope(
-                call,
-                grant,
-                identity
-                    .scope
-                    .as_ref()
-                    .is_some_and(|stamp| stamp.kind == subc_protocol::scope::ScopeKind::Worker),
-            )
-            .await,
-        ),
+        Some(grant) => Some(offered_scope(call, grant).await),
         None => None,
     };
     let everyday = match card_transport(&grant) {
@@ -3834,14 +3838,21 @@ pub fn apply_allow(
             && scope
             && head_holds
             && file.is_some_and(|file| access_grants::head_default_allows(head.as_ref(), file));
-        let saved = file.filter(|_| scope && head_holds).map(|file| {
+        let saved = file.filter(|_| scope && head_holds).and_then(|file| {
             let mut saved = file.clone();
             // The database key uses the policy's canonical path spelling.
             // Leave relative paths invalid, as on the ordinary insert path.
             if saved.path.is_absolute() {
                 saved.path = crate::policy_path::policy_path(&saved.path);
             }
-            saved
+            // A shared temp approval must not become an ordinary folder grant
+            // if the folder now resolves outside the shared temporary roots.
+            if crate::access_policy::temp::is_shared_subtree(file)
+                && !crate::access_policy::temp::is_shared_root(&saved.path)
+            {
+                return None;
+            }
+            Some(saved)
         });
         CheckedAllow {
             head_holds,
@@ -3880,6 +3891,10 @@ pub fn apply_allow(
                 if !checked.head_holds {
                     expiry::discard_card(conn, key, call_key)?;
                     return Ok(Applied::HeadNotHeld);
+                }
+                if scope && checked.saved.is_none() {
+                    expiry::discard_card(conn, key, call_key)?;
+                    return Ok(Applied::Withdrawn);
                 }
                 let Some(claimed) = asks::claim_in_transaction(conn, key, call_key, claimant)?
                 else {
