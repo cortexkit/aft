@@ -1634,42 +1634,65 @@ async fn startup_with_vault(
             runtime.lost.subscribe(),
         )
     };
-    loop {
-        let retry_starts = program_input_recovery::recover(&db, &vault).await?;
-        let transport = transport.clone();
-        let recovery = cards::withdraw_pending(&db, now_ms(), move |card| {
-            let transport = transport.clone();
-            async move {
-                match raw_call(
-                    &transport,
-                    card.scope.selector(),
-                    PathBuf::new(),
-                    String::new(),
-                    "consent.withdraw",
-                    super::sealed_text::release_params(&card.elicitation_id),
-                )
-                .await
-                {
-                    Ok(_)
-                    | Err(
-                        crate::subc::ConsentError::Refused { .. }
-                        | crate::subc::ConsentError::ScopeGone(_),
-                    ) => Withdrawal::Replied,
-                    Err(_) => Withdrawal::Unavailable,
+    // Every start has an ID of its own, so an old one can't authorize a new
+    // one. New questions therefore wait only for AFT's own old cards.
+    let old_starts = async {
+        let mut pause = Duration::from_secs(1);
+        loop {
+            match program_input_recovery::recover(&db, &vault).await {
+                Ok(false) => return,
+                Ok(true) => {}
+                Err(_) => {
+                    log::warn!("could not cancel the program-input starts of an earlier run");
+                    return;
                 }
             }
-        })
-        .await
-        .map_err(|_| unavailable())?;
-        if recovery.retry == 0 && !retry_starts {
-            ready.send_replace(true);
-            return Ok(());
+            if *lost.borrow() {
+                return;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(30));
         }
-        if *lost.borrow() {
-            return Err(Refusal::SecretCardLost);
+    };
+    let old_cards = async {
+        loop {
+            let transport = transport.clone();
+            let recovery = cards::withdraw_pending(&db, now_ms(), move |card| {
+                let transport = transport.clone();
+                async move {
+                    match raw_call(
+                        &transport,
+                        card.scope.selector(),
+                        PathBuf::new(),
+                        String::new(),
+                        "consent.withdraw",
+                        super::sealed_text::release_params(&card.elicitation_id),
+                    )
+                    .await
+                    {
+                        Ok(_)
+                        | Err(
+                            crate::subc::ConsentError::Refused { .. }
+                            | crate::subc::ConsentError::ScopeGone(_),
+                        ) => Withdrawal::Replied,
+                        Err(_) => Withdrawal::Unavailable,
+                    }
+                }
+            })
+            .await
+            .map_err(|_| unavailable())?;
+            if recovery.retry == 0 {
+                ready.send_replace(true);
+                return Ok(());
+            }
+            if *lost.borrow() {
+                return Err(Refusal::SecretCardLost);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    };
+    let (old_cards, ()) = tokio::join!(old_cards, old_starts);
+    old_cards
 }
 
 pub(crate) fn ready_without_recovery() {

@@ -18,8 +18,6 @@ impl crate::subc::ConsentTransport for NoLocalCards {
 
 struct NewStart {
     calls: AtomicUsize,
-    db: CardDb,
-    old_id: String,
 }
 
 impl SecretUseTransport for NewStart {
@@ -28,10 +26,6 @@ impl SecretUseTransport for NewStart {
     }
 
     fn secret_local_use(&self, _: &Request) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
-        assert!(program_inputs::pending(&self.db.lock().unwrap())
-            .unwrap()
-            .iter()
-            .all(|start| start.start_id != self.old_id));
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(Zeroizing::new(br#"{"result":{"status":"released","kind":"agent_api_key","use":"program_input","value":"test-value"}}"#.to_vec()))
     }
@@ -42,7 +36,7 @@ impl SecretUseTransport for NewStart {
 }
 
 #[tokio::test]
-async fn program_input_restart_retries_the_old_route_before_accepting_a_new_start() {
+async fn program_input_restart_retries_the_old_route_without_holding_up_a_new_start() {
     let _serial = crate::secret::consent::TEST_TRANSPORT_LOCK.lock().unwrap();
     let mut f = fixture();
     let db = f.broker.db.clone();
@@ -86,8 +80,6 @@ async fn program_input_restart_retries_the_old_route_before_accepting_a_new_star
     (f.broker.consent, f.broker.lost) = production_consent(&f.broker.context).unwrap();
     let use_transport = Arc::new(NewStart {
         calls: AtomicUsize::new(0),
-        db: db.clone(),
-        old_id: old_id.clone(),
     });
     f.broker.vault = use_transport.clone();
     let request = Request::program_input(
@@ -105,10 +97,10 @@ async fn program_input_restart_retries_the_old_route_before_accepting_a_new_star
     )
     .unwrap();
     let recover = startup_with_vault(db.clone(), || Some(recovery_transport.clone()));
-    let unblock = async {
+    let rest = async {
         loop {
             // Wait until the failed attempt released its claim; the row must
-            // still be present, and no new secret.use may have left AFT.
+            // still be present.
             let attempted = !daemon.state.lock().unwrap().opens.is_empty();
             let rows = program_inputs::pending(&db.lock().unwrap()).unwrap();
             assert_eq!(rows.len(), 1);
@@ -117,17 +109,19 @@ async fn program_input_restart_retries_the_old_route_before_accepting_a_new_star
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(use_transport.calls.load(Ordering::SeqCst), 0);
+        let approved = f.broker.program_input(request).await;
+        assert_eq!(use_transport.calls.load(Ordering::SeqCst), 1);
         let mut state = daemon.state.lock().unwrap();
         assert!(state.cancels.is_empty());
         state.open_error = None;
+        approved
     };
-    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(recover, f.broker.program_input(request), unblock)
+    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(recover, rest)
     })
     .await;
     crate::secret::consent::install_transport(None);
-    let (recovered, approved, ()) = outcome.expect("broker retries recovery and becomes ready");
+    let (recovered, approved) = outcome.expect("the broker retries until the vault answers");
     recovered.unwrap();
     assert!(approved.is_ok(), "{:?}", approved.err());
     assert_eq!(use_transport.calls.load(Ordering::SeqCst), 1);
