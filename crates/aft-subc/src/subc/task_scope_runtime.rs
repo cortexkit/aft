@@ -143,7 +143,7 @@ pub(super) fn start_claim_services(
 // A current-thread runtime polls its root future on the thread calling
 // block_on. Windows gives the process main thread only a 1 MiB stack; the
 // module loop and its callees need headroom even with their futures boxed.
-pub(super) const MODULE_RUNTIME_STACK_BYTES: usize = 16 * 1024 * 1024;
+pub const MODULE_RUNTIME_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn with_module_runtime_stack<T: Send>(run: impl FnOnce() -> T + Send) -> io::Result<T> {
     std::thread::scope(|scope| {

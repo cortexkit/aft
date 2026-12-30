@@ -3142,7 +3142,11 @@ pub async fn hold(
     }
     let mut waiting = None;
     let _escape_waiter = if sandbox_escape::is_escape(&grant) {
-        Some(expiry::watch(flight.key.clone()).await)
+        let waiting = expiry::watch(flight.key.clone()).await;
+        if let Err(error) = expiry::attach_escape_retry(call, &flight.key).await {
+            return Hold::Answer(unavailable_answer(call, &grant, &error));
+        }
+        Some(waiting)
     } else {
         None
     };
@@ -3269,6 +3273,11 @@ pub async fn hold(
     };
     if let Some(waiting) = waiting.as_mut() {
         waiting.remember(call, &prep);
+    }
+    if sandbox_escape::is_escape(&prep.grant) {
+        if let Err(error) = expiry::link_escape_card(call, &prep.key).await {
+            return Hold::Answer(unavailable_answer(call, &prep.grant, &error));
+        }
     }
     if let Some(replaced) = &prep.replaces {
         sandbox_escape::withdraw_replaced(call, &prep, replaced).await;

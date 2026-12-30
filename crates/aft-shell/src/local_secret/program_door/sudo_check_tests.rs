@@ -16,7 +16,8 @@ fn recorded_output(section: &str) -> Output {
 
 #[test]
 fn sudo_check_captured_listings_never_prove_no_password_when_sudo_required_one() {
-    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sudo-listings");
+    let crate_dir = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    let fixture_dir = Path::new(&crate_dir).join("tests/fixtures/sudo-listings");
     let mut checked = 0;
     for file in std::fs::read_dir(fixture_dir).unwrap() {
         let file = file.unwrap().path();

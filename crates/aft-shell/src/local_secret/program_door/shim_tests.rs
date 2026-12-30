@@ -28,6 +28,40 @@ fn path_cache_refreshes_a_miss_and_a_hit_with_the_same_path() {
 }
 
 #[test]
+fn path_cache_refreshes_a_hit_that_loses_execute_permission() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let preferred = first.path().join("vercel");
+    let fallback = second.path().join("vercel");
+    for file in [&preferred, &fallback] {
+        executable(file, b"#!/bin/sh\nexit 0\n");
+    }
+    let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+    let lookup = || search_path::programs_on_path(&path, first.path(), ["vercel"]);
+    assert_eq!(lookup().get("vercel"), Some(&preferred));
+
+    fs::set_permissions(&preferred, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert_eq!(lookup().get("vercel"), Some(&fallback));
+}
+
+#[test]
+fn path_cache_discards_a_hit_with_a_removed_symlink_target() {
+    let bin = tempfile::tempdir().unwrap();
+    let outside_path = tempfile::tempdir().unwrap();
+    let target = outside_path.path().join("real-vercel");
+    let link = bin.path().join("vercel");
+    executable(&target, b"#!/bin/sh\nexit 0\n");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let lookup = || search_path::programs_on_path(bin.path().as_os_str(), bin.path(), ["vercel"]);
+    assert_eq!(lookup().get("vercel"), Some(&link));
+
+    fs::remove_file(target).unwrap();
+
+    assert!(lookup().is_empty());
+}
+
+#[test]
 fn relative_and_blank_path_entries_use_the_launch_directory_without_caching() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();

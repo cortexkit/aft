@@ -1,18 +1,86 @@
-use super::Principal;
+use super::{BindTrust, Principal, RouteChannel};
+use std::path::Path;
 
-pub(super) fn consumer_capabilities(
-    principal: &Option<Principal>,
-    harness: &str,
-    capabilities: &[String],
-) {
-    crate::slog_info!(
-        "subc bind consumer capabilities: principal={} harness={harness} tool_result_v1={} held_reply_v1={} consumer_capabilities={:?} consumer_capabilities_total={}",
-        super::principal_label(principal),
-        capabilities.iter().any(|capability| capability == super::result_body::RESULT_FORMAT),
-        capabilities.iter().any(|capability| capability == "held-reply/v1"),
-        &capabilities[..capabilities.len().min(8)],
-        capabilities.len(),
-    );
+pub(super) struct OpenedRoute {
+    harness: String,
+    session: String,
+    principal: String,
+    trust: BindTrust,
+    scope: String,
+    role_versions: &'static str,
+    consumer_capabilities: String,
+    consumer_capabilities_total: usize,
+    tool_result_v1: bool,
+    held_reply_v1: bool,
+    elicitation: bool,
+}
+
+impl OpenedRoute {
+    pub(super) fn new(
+        identity: &subc_protocol::BindIdentity,
+        principal: &Option<Principal>,
+        trust: BindTrust,
+        scope: Option<&subc_protocol::scope::ScopeStamp>,
+        has_role_versions: bool,
+        capabilities: &[String],
+    ) -> Self {
+        let has = |name| capabilities.iter().any(|capability| capability == name);
+        let tool_result_v1 = has(super::result_body::RESULT_FORMAT);
+        let held_reply_v1 = has("held-reply/v1");
+        let consumer_capabilities = if capabilities.len() == 2 && tool_result_v1 && held_reply_v1 {
+            "usual".into()
+        } else {
+            format!("{:?}", &capabilities[..capabilities.len().min(8)])
+        };
+        Self {
+            harness: identity.harness.clone(),
+            session: identity.session.clone(),
+            principal: super::principal_label(principal),
+            trust,
+            scope: scope.map_or_else(
+                || "none".into(),
+                |stamp| format!("{:?}", stamp.kind).to_lowercase(),
+            ),
+            role_versions: if has_role_versions {
+                "declared"
+            } else {
+                "none"
+            },
+            consumer_capabilities,
+            consumer_capabilities_total: capabilities.len(),
+            tool_result_v1,
+            held_reply_v1,
+            elicitation: has("elicitation"),
+        }
+    }
+
+    pub(super) fn record(&self, route: RouteChannel, root: Option<&Path>, management: bool) {
+        let route_kind = if management { "management" } else { "tool" };
+        let root = root.map_or_else(|| "none".into(), |path| path.display().to_string());
+        if management && self.harness == "aft-gh-shim" && self.session.starts_with("gh-shim:") {
+            tracing::debug!(
+                %route, module = "aft", route_kind, path = %root,
+                harness = %self.harness, session = %self.session, principal = %self.principal,
+                trust = self.trust.label(), scope = %self.scope, role_versions = self.role_versions,
+                consumer_capabilities = %self.consumer_capabilities,
+                consumer_capabilities_total = self.consumer_capabilities_total,
+                tool_result_v1 = self.tool_result_v1, held_reply_v1 = self.held_reply_v1,
+                elicitation = self.elicitation,
+                "subc opened a GitHub shim route"
+            );
+        } else {
+            tracing::info!(
+                %route, module = "aft", route_kind, path = %root,
+                harness = %self.harness, session = %self.session, principal = %self.principal,
+                trust = self.trust.label(), scope = %self.scope, role_versions = self.role_versions,
+                consumer_capabilities = %self.consumer_capabilities,
+                consumer_capabilities_total = self.consumer_capabilities_total,
+                tool_result_v1 = self.tool_result_v1, held_reply_v1 = self.held_reply_v1,
+                elicitation = self.elicitation,
+                "subc opened a route"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -36,6 +104,8 @@ mod tests {
             let (lossy_tx, _lossy_rx) = mpsc::channel(8);
             let (reliable_tx, _reliable_rx) = push::ReliableIngress::channel(Arc::default());
             let a0 = A0Egress::new(writer.clone(), completion.clone());
+            let mut epochs = HashMap::new();
+            let metrics = Arc::new(DispatchPathMetrics::new());
             let senders = PushSenders {
                 lossy_tx,
                 reliable_tx,
@@ -49,7 +119,14 @@ mod tests {
                     target: RouteTarget::ManagementSurface {
                         module_id: "aft".into(),
                     },
-                    identity: subc_protocol::BindIdentity::new(harness, "bind-log"),
+                    identity: subc_protocol::BindIdentity::new(
+                        harness,
+                        if harness == "aft-gh-shim" {
+                            "gh-shim:bind-log"
+                        } else {
+                            "bind-log"
+                        },
+                    ),
                     principal: principal.clone(),
                     consumer_capabilities: if capabilities.is_empty() {
                         None
@@ -86,7 +163,7 @@ mod tests {
                 &Arc::new(standing::StandingActor::new(app.clone(), executor.clone())),
                 &mut HashMap::new(),
                 &mut HashMap::new(),
-                &mut HashMap::new(),
+                &mut epochs,
                 &mut HashMap::new(),
                 &mut HashMap::new(),
                 &mut RootChannels::default(),
@@ -102,7 +179,7 @@ mod tests {
                 &mut SessionIdentities::default(),
                 &Arc::new(Notify::new()),
                 &completion,
-                &Arc::new(DispatchPathMetrics::new()),
+                &metrics,
                 None,
                 &HealthRollupCache::new(),
                 &senders,
@@ -121,14 +198,33 @@ mod tests {
             let identity = if reply.header.ty == FrameType::Response {
                 assert!(reply.begin_ack_write());
                 reply.finish_ack_write(true);
-                let ControlCompletion::ManagementAckWritten {
-                    route, identity, ..
-                } = completed.recv().await.expect("written management ack")
-                else {
-                    panic!("management bind must publish a management ack");
-                };
-                assert_eq!(route, route_key(7, 1));
-                Some(identity)
+                let mut management = HashMap::new();
+                installed_routes::process_route_bind_completion(
+                    &writer,
+                    completed.recv().await.expect("written management ack"),
+                    &a0,
+                    |_| {},
+                    &mut management,
+                    &mut HashMap::new(),
+                    &mut RootChannels::default(),
+                    &mut SessionIdentities::default(),
+                    &mut PushBuffer::default(),
+                    &mut HashMap::new(),
+                    &mut HashMap::new(),
+                    &mut epochs,
+                    &executor,
+                    &Arc::new(Notify::new()),
+                    &metrics,
+                    None,
+                    &app.route_delivery_sessions,
+                )
+                .await
+                .unwrap();
+                Some(
+                    management
+                        .remove(&route_key(7, 1))
+                        .expect("installed management route"),
+                )
             } else {
                 None
             };
@@ -293,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn bind_log_records_consumer_capabilities() {
+    fn bind_log_has_one_info_per_open_route_and_debug_for_gh_shim() {
         let principal = Some(Principal::Reserved {
             module_id: "opencode".to_string(),
         });
@@ -305,6 +401,7 @@ mod tests {
             );
             bind(&None, "mcp", &[]);
             bind(&Some(Principal::Direct), "pi", &["tool-result/v1".into()]);
+            bind(&Some(Principal::Direct), "aft-gh-shim", &[]);
             bind(
                 &principal,
                 "opencode",
@@ -322,14 +419,35 @@ mod tests {
                 ],
             );
         });
-        let lines: Vec<_> = lines
-            .into_iter()
-            .filter(|line| line.starts_with("INFO subc bind consumer capabilities:"))
+        let opened: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("INFO subc opened a route "))
             .collect();
-        assert_eq!(lines.len(), 4, "one INFO line per bind: {lines:?}");
-        assert_eq!(lines[0], "INFO subc bind consumer capabilities: principal=reserved:opencode harness=opencode tool_result_v1=true held_reply_v1=true consumer_capabilities=[\"tool-result/v1\", \"held-reply/v1\"] consumer_capabilities_total=2");
-        assert_eq!(lines[1], "INFO subc bind consumer capabilities: principal=absent harness=mcp tool_result_v1=false held_reply_v1=false consumer_capabilities=[] consumer_capabilities_total=0");
-        assert_eq!(lines[2], "INFO subc bind consumer capabilities: principal=direct harness=pi tool_result_v1=true held_reply_v1=false consumer_capabilities=[\"tool-result/v1\"] consumer_capabilities_total=1");
-        assert_eq!(lines[3], "INFO subc bind consumer capabilities: principal=reserved:opencode harness=opencode tool_result_v1=true held_reply_v1=true consumer_capabilities=[\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\"] consumer_capabilities_total=10");
+        assert_eq!(opened.len(), 3, "successful non-shim binds: {lines:?}");
+        for field in [
+            "route=7@1",
+            "module=aft",
+            "path=.",
+            "harness=opencode",
+            "principal=reserved:opencode",
+            "scope=none",
+            "consumer_capabilities=usual",
+        ] {
+            assert!(opened[0].contains(field), "missing {field}: {}", opened[0]);
+        }
+        assert!(opened[1].contains("harness=pi"));
+        assert!(opened[1].contains("consumer_capabilities=[\"tool-result/v1\"]"));
+        assert!(opened[2].contains("consumer_capabilities_total=10"));
+        assert!(opened[2].contains("held_reply_v1=true"));
+        assert!(opened[2].contains("[\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\"]"));
+        assert!(
+            lines.iter().any(|line| {
+                line.starts_with("DEBUG subc opened a GitHub shim route ")
+                    && line.contains("harness=aft-gh-shim")
+            }),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|line| line.starts_with("INFO ")
+            && (line.contains("harness=aft-gh-shim") || line.contains("harness=mcp"))));
     }
 }

@@ -1,0 +1,2 @@
+- A command like `rm -rf /`, `rm -rf /usr` or `rm -rf ~/*`, which an agent only writes by mistake, is stopped before anything is deleted.
+- PowerShell has the same guards: `cd` with an empty name stays in its folder, and `Remove-Item` doesn't delete a drive, a system folder or your home folder.

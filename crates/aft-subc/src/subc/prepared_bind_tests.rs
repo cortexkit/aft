@@ -15,6 +15,7 @@ async fn bind_publication_rejects_missing_or_mismatched_applied_snapshot() {
             route,
             identity: test_support::route_identity(&root, "witness"),
             bind_root_id: root.clone(),
+            bind_log: None,
             inserted_new_actor: false,
             configure_response: Response::success("witness", json!({})),
             diagnostics_on_edit: false,

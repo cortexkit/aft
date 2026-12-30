@@ -1,0 +1,1 @@
+- AFT uses far less memory when you change many files and nobody asks for their call graph. In a 1,500-file test, counting TODOs took 6 seconds instead of 74 and left 56 MB in memory for the call graph instead of 671 MB.

@@ -5,6 +5,7 @@ use super::{
     check_directory, shown_call, Descriptors, End, OutsideEnvironment, ProgramIdentity, Reply,
     Start, Stop,
 };
+use crate::process_spawn::CommandExt as _;
 use aft_db::db::door_grants::Pin;
 use aft_github::gh_shim::live_owners::{DoorOwners, DOOR_OWNERS_CHANGED};
 use serde::{Deserialize, Serialize};
@@ -151,7 +152,7 @@ impl PreparedStart {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let mut staged = Staged {
-            child: Some(command.spawn()?),
+            child: Some(command.spawn_locked()?),
             control: owner,
             pid: 0,
         };
@@ -428,7 +429,7 @@ fn supervise(
             },
         );
     }
-    let mut child = match program.spawn() {
+    let mut child = match program.spawn_locked() {
         Ok(child) => child,
         Err(_) => {
             checkpoint(StartOutcome::ApprovedNotExecuted);

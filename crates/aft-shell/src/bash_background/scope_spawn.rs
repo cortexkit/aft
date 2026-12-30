@@ -156,7 +156,7 @@ pub(super) fn spawn_detached_child(
                 .to_str()
                 .expect("prepared command is UTF-8");
             let payload_command = if guard_empty_paths && !shell.is_powershell() {
-                crate::bash_permissions::guard_empty_paths(payload_command)
+                super::super::process::guard_posix_paths(payload_command, spawn_plan, env)
             } else {
                 std::borrow::Cow::Borrowed(payload_command)
             };
@@ -586,7 +586,7 @@ fn detached_shell_command_for(
     }
 
     let command = if matches!(shell, WindowsShell::Posix(_)) {
-        crate::bash_permissions::guard_empty_paths(command)
+        super::super::process::guard_posix_paths(command, spawn_plan, env)
     } else {
         std::borrow::Cow::Borrowed(command)
     };

@@ -971,9 +971,10 @@ fn canonicalize_optional_paths(
                 validate_normalized(&path, field)?;
                 canonicalize_missing_path(path.clone(), field)?
             }
-            Err(error) => {
-                return Err(canonicalization_error(&path, field, &error));
-            }
+            Err(error) => match place_in_the_way(&path) {
+                Some(place) => place,
+                None => return Err(canonicalization_error(&path, field, &error)),
+            },
         };
         resolved.insert(path, normalized.clone());
         canonical.push(normalized);
@@ -998,7 +999,12 @@ pub fn resolve_env_deny_paths(
             // In particular, do not remove `..` before following symlinks.
             canonicalize_missing_path(path.clone(), variable)?
         }
-        Err(error) => return Err(canonicalization_error(&path, variable, &error)),
+        Err(error) => {
+            return match place_in_the_way(&path) {
+                Some(place) => Ok(vec![place]),
+                None => Err(canonicalization_error(&path, variable, &error)),
+            }
+        }
     };
     validate_normalized(&resolved, variable)?;
     let mut paths = vec![resolved];
@@ -1054,6 +1060,67 @@ fn canonicalize_missing_path(path: PathBuf, field: &str) -> Result<PathBuf, Sand
             Err(error) => return Err(canonicalization_error(&original, field, &error)),
         }
     }
+}
+
+/// The folder that this user may not enter, or the file that stands where a
+/// folder should be, on the way to `path`, links followed as the system does.
+/// A sandboxed command runs as the same user and gets no further either, so
+/// denying that place covers `path`. Typical is a `~/.docker` that belongs to
+/// root after `sudo docker login`, or root's `/run/podman`.
+#[cfg(unix)]
+fn place_in_the_way(path: &Path) -> Option<PathBuf> {
+    // As many links as Linux follows in one lookup.
+    const MAX_SYMLINKS: usize = 40;
+    let mut pending: VecDeque<_> = path
+        .components()
+        .map(|component| component.as_os_str().to_owned())
+        .collect();
+    let mut reached = PathBuf::new();
+    let mut links = 0;
+    while let Some(component) = pending.pop_front() {
+        match Path::new(&component).components().next()? {
+            Component::ParentDir => {
+                reached.pop();
+                continue;
+            }
+            Component::CurDir => continue,
+            _ => {}
+        }
+        let next = reached.join(&component);
+        match std::fs::symlink_metadata(&next) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                links += 1;
+                if links > MAX_SYMLINKS {
+                    return None;
+                }
+                let target = std::fs::read_link(&next).ok()?;
+                if target.is_absolute() {
+                    reached.clear();
+                }
+                for part in target.components().rev() {
+                    pending.push_front(part.as_os_str().to_owned());
+                }
+            }
+            Ok(_) => reached = next,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Some(reached);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Windows lets a user open a file by its path below a folder that they can't
+/// open, so there a closed folder says nothing about what lies in it.
+#[cfg(not(unix))]
+fn place_in_the_way(_path: &Path) -> Option<PathBuf> {
+    None
 }
 
 fn resolve_dangling_symlinks(path: &Path, field: &str) -> Result<PathBuf, SandboxProfileError> {
@@ -1455,6 +1522,40 @@ mod tests {
         assert_eq!(missing.canonicalize_for_launch().unwrap().read_deny, paths);
         std::fs::remove_file(&deny).unwrap();
         assert_eq!(build().read_deny, vec![deny]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deny_behind_a_closed_folder_or_a_file_covers_what_is_in_the_way() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let resolve = |path: &str| resolve_env_deny_paths(base.join(path), "login").unwrap();
+
+        std::fs::write(base.join("file"), "").unwrap();
+        assert_eq!(resolve("file/config.json"), [base.join("file")]);
+
+        let closed = base.join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("config.json"), "login").unwrap();
+        std::os::unix::fs::symlink("closed/config.json", base.join("link")).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root enters every folder, so there is nothing in its way.
+        if std::fs::symlink_metadata(closed.join("config.json")).is_err() {
+            for path in ["closed/config.json", "closed/a/b", "link", "closed/../link"] {
+                assert_eq!(resolve(path), [closed.as_path()], "{path}");
+            }
+            let mut resolved = HashMap::new();
+            let again = canonicalize_denies(
+                vec![closed.join("config.json"), closed.clone()],
+                "read_deny",
+                &mut resolved,
+                false,
+            )
+            .unwrap();
+            assert!(again.iter().all(|path| *path == closed), "{again:?}");
+        }
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[cfg(unix)]

@@ -1,0 +1,1 @@
+- Windows: PowerShell commands return their output also where a company has set PowerShell to its restricted mode (Constrained Language Mode).

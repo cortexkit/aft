@@ -937,14 +937,29 @@ pub(in crate::subc) async fn resume_live_escape(call: &HeldCall) -> Option<(Resp
         scope: access_grants::scope_key(&call.identity),
         args_hash: args_hash(&call.identity, &call.tool, &call.arguments),
     };
+    let _waiting = expiry::watch(key.clone()).await;
+    let ledger_key = call.ledger_key.clone();
     let grant = with_db(call, move |conn, _| {
-        Ok(asks::get(conn, &key)?.and_then(|row| {
+        use crate::db::call_ledger::approval_cards;
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        if approval_cards::ended_call(&tx, &key)?.is_some() {
+            // The old escape token belongs to a card that can no longer run
+            // its call. Prepare a fresh plan instead of using the saved token.
+            return Ok(None);
+        }
+        let grant = asks::get(&tx, &key)?.and_then(|row| {
             row.request
                 .as_ref()
                 .is_some_and(recovery_is_live_only)
                 .then_some(row.pending)
                 .flatten()
-        }))
+        });
+        if grant.is_some() {
+            approval_cards::attach(&tx, &key, ledger_key.as_ref())?;
+        }
+        tx.commit()?;
+        Ok(grant)
     })
     .await
     .ok()??;

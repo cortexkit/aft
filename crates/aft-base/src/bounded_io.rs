@@ -1226,30 +1226,31 @@ fn give_back(elapsed: Duration) {
 #[test]
 fn a_wait_outside_the_budget_leaves_the_reads_their_time() {
     let path = Path::new("file");
-    let wait = || std::thread::sleep(Duration::from_millis(60));
+    // Long enough that a busy machine doesn't use up the budget beside the wait.
+    let wait = || std::thread::sleep(Duration::from_millis(1_200));
     let after_wait = |budget: Scope| {
         outside_budget(wait);
         let checked = check_request_deadline(path, Instant::now());
         drop(budget);
         checked.is_ok()
     };
-    assert!(after_wait(enter_if_absent(Duration::from_millis(50))));
+    assert!(after_wait(enter_if_absent(Duration::from_secs(1))));
     // The time limit of a caller holds for the wait, too.
-    let caller = Budget::after(Duration::from_millis(50));
+    let caller = Budget::after(Duration::from_secs(1));
     assert!(!after_wait(enter(Some(caller.clone()))));
     // A service call reads within its own time, but only while its caller waits.
     let until = |after| Instant::now() + Duration::from_millis(after);
     let call = |reply| {
         enter(Some(
-            Budget::after(Duration::from_millis(50)).without_waits_until(until(reply)),
+            Budget::after(Duration::from_secs(1)).without_waits_until(until(reply)),
         ))
     };
     assert!(after_wait(call(60_000)));
-    assert!(!after_wait(call(55)));
+    assert!(!after_wait(call(1_100)));
     // A tighter limit inside the call holds for its waits, too.
-    let capped = Budget::after(Duration::from_millis(50))
+    let capped = Budget::after(Duration::from_secs(1))
         .without_waits_until(until(60_000))
-        .capped(until(50));
+        .capped(until(1_000));
     assert!(!after_wait(enter(Some(capped))));
 }
 

@@ -136,15 +136,22 @@ async fn program_door_real_binary() {
 }
 
 fn trusted_noninteractive_sudo() -> bool {
-    aft::local_secret::sudo_approval::verify_binary("program-door-fixture").is_ok()
-        && Command::new("/usr/bin/sudo")
-            .args(["-k", "-n", "-ll", "/usr/bin/true"])
+    let listing = |arguments: &[&str]| {
+        Command::new("/usr/bin/sudo")
+            .args(["-k", "-n"])
+            .args(arguments)
             .env("LC_ALL", "C")
             .output()
-            .is_ok_and(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("!authenticate")
-            })
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    // sudo-rs (Ubuntu 26.04) names no rule for a single command, so AFT reads
+    // its plain listing there.
+    aft::local_secret::sudo_approval::verify_binary("program-door-fixture").is_ok()
+        && (listing(&["-ll", "/usr/bin/true"]).contains("!authenticate")
+            || listing(&["-l"]).trim_end().ends_with("NOPASSWD: ALL"))
 }
 
 fn scope(kind: &str, reference: &str) -> Value {
@@ -211,12 +218,13 @@ impl Module {
         let vercel = root.join("bin/vercel");
         fs::write(
             &vercel,
-            format!("#!/bin/sh\ncat {login} 2>/dev/null || exit 44\n"),
+            // Bubblewrap puts an empty file over a closed login, so read a line.
+            format!("#!/bin/sh\n{{ IFS= read -r line < \"{login}\"; }} 2>/dev/null && echo \"$line\" || exit 44\n"),
         )
         .unwrap();
         fs::set_permissions(&vercel, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(root.join("project/launch.sh"), format!(
-            "vercel \"$1\"\nprintf 'program-status=%s\\n' \"$?\"\nif (read -r ignored < {login}) 2>/dev/null; then echo shell=opened; else echo shell=blocked; fi\n"
+            "vercel \"$1\"\nprintf 'program-status=%s\\n' \"$?\"\nif (read -r ignored < \"{login}\") 2>/dev/null; then echo shell=opened; else echo shell=blocked; fi\n"
         )).unwrap();
         fs::write(
             root.join("project/sudo.sh"),

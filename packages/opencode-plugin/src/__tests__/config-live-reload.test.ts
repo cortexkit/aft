@@ -144,7 +144,7 @@ describe.serial("OpenCode live config reload", () => {
     expect(f.reload.reload()?.applied).toEqual(["sandbox.programs"]);
     expect(f.ctx.config.sandbox?.programs).toEqual({ docker: "ask", "new-tool": "ask" });
 
-    writeFileSync(f.userPath, '{}');
+    writeFileSync(f.userPath, "{}");
     const reset = f.reload.reload();
     expect(reset?.applied).toEqual(["sandbox.programs"]);
     expect(reset?.deferred).toEqual([]);

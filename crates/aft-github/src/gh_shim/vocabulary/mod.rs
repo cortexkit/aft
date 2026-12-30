@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 mod repo_get;
 mod write_action;
 
-const BYTES: &[u8] = include_bytes!("github-vocabulary.json");
+const BYTES: &[u8] = include_bytes!("../../../fixtures/gh_shim/github-vocabulary-v1.7.json");
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -53,7 +53,8 @@ impl Vocabulary {
             "github-vocabulary/v1.3"
             | "github-vocabulary/v1.4"
             | "github-vocabulary/v1.5"
-            | "github-vocabulary/v1.6" => true,
+            | "github-vocabulary/v1.6"
+            | "github-vocabulary/v1.7" => true,
             _ => return Err("unexpected GitHub vocabulary format".into()),
         };
         check_fallback(&document.kinds, allows_fallback)?;
