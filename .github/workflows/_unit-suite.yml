@@ -298,6 +298,7 @@ jobs:
     if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs:
       - unit-linux
+      - unit-linux-bun
       - unit-linux-nextest-archive
       - unit-linux-native-inputs
       - unit-linux-default-guards
@@ -357,7 +358,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
-          package-manager-cache: ${{ runner.environment == 'github-hosted' && env.AFT_CI_CACHE_READ_ONLY != 'true' }}
+          package-manager-cache: false
       - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
@@ -384,13 +385,11 @@ jobs:
           NEXTEST_TEST_THREADS: num-cpus
 
   unit-linux:
-    name: Cargo conformance + Bun tests (Linux)
+    name: Cargo watcher and conformance (Linux)
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     # ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
-    # Green runs take 28-30 minutes (library tests, conformance, then the Bun
-    # unit suites). 35 left about five minutes of margin, and a slow runner on
-    # 18 Dec was cancelled at 35 while its conformance tests were still passing.
+    # Leave room for a cold build before watcher and conformance.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -410,30 +409,16 @@ jobs:
 
       - uses: ./.github/actions/setup-nextest
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
-          package-manager-cache: ${{ inputs.cache_write }}
+          package-manager-cache: false
 
-      - name: Install workspace deps
-        uses: ./.github/actions/bun-install-retry
-
-      # Fail fast: lint + typecheck are the cheapest checks and the most
-      # common push mistakes — surface them in the first minute instead of
-      # after a multi-minute cargo build.
       - name: Rust formatting
         run: cargo fmt --all -- --check
 
       - name: Rust CI policy regression tests
         run: python3 scripts/test-ci-rust-quality.py
-
-      - name: Bun lint
-        run: bun run lint
 
       # As in the pull request's checks: independent suites, the longest first.
       - name: Workflow, merge queue and search contract guards
@@ -444,7 +429,7 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
           python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
-          python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
+          python3 -m unittest discover -s scripts/lib -p test_compare_rust_test_runs.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
           python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
@@ -470,6 +455,48 @@ jobs:
           python3 scripts/telemetry/test_index_census_slow_lines.py
           scripts/telemetry/cost-gate.sh --self-test
 
+      - name: Cargo build (debug)
+        run: cargo build --features wasm-grammars -p agent-file-tools
+
+      - name: Check Linux glibc imports
+        run: python3 scripts/check-glibc-floor.py --native-ci target/debug/aft
+
+      - name: Rust test gate (watcher isolated, feature-enabled conformance)
+        run: ./scripts/rust-test-gate.sh
+        env:
+          # CI runners are idle apart from this job, so use every core.
+          NEXTEST_TEST_THREADS: "num-cpus"
+          # The archive shards own lib, bin and integration tests. Watcher tests
+          # stay serialized; conformance enables the test-timing-hooks feature.
+          AFT_GATE_PHASES: watcher,conformance
+          AFT_GATE_SKIP_RELEASE_STORM: "1"
+
+  unit-linux-bun:
+    name: Bun unit tests (Linux)
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-bun
+        with:
+          bun-version-file: .bun-version
+          token: ${{ github.token }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          package-manager-cache: ${{ inputs.cache_write }}
+
+      - name: Install workspace deps
+        uses: ./.github/actions/bun-install-retry
+
+      - name: Bun lint
+        run: bun run lint
+
+      - name: Pi changelog tests
+        run: python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
 
       # The publish job refuses a package.json shape this validator rejects,
       # and a shape change lands on main days before anyone tags. Running it
@@ -511,12 +538,22 @@ jobs:
           done
           node scripts/release-gate-v049.mjs --check-inputs
 
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt
+
+      - name: Check CMake for wasm-grammars
+        shell: bash
+        run: bash scripts/check-cmake.sh
+
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
+        with:
+          folder: linux-dev
+
       - name: Cargo build (debug — needed by plugin e2e tests)
         # Build all enabled binary targets, including hashline-schema-artifact.
         run: cargo build --features wasm-grammars -p agent-file-tools
-
-      - name: Check Linux glibc imports
-        run: python3 scripts/check-glibc-floor.py --native-ci target/debug/aft
 
       # release-gate --check-inputs validates JS artifacts without Cargo.
       # This full check also compares the committed hashline schema to its Rust
@@ -526,21 +563,6 @@ jobs:
         run: bun packages/opencode-plugin/scripts/build-tool-schemas.ts --check
         env:
           AFT_HASHLINE_SCHEMA_GENERATOR: ${{ github.workspace }}/target/debug/hashline-schema-artifact
-
-      - name: Rust test gate (watcher isolated, feature-enabled conformance)
-        run: ./scripts/rust-test-gate.sh
-        env:
-          # The checked-in profile reserves 2 cores for workstation headroom,
-          # which starves ~4-core CI runners. CI runners are otherwise idle,
-          # so use every core.
-          NEXTEST_TEST_THREADS: "num-cpus"
-          # The archive shards own lib, bin and integration tests. Watcher tests
-          # stay serialized; conformance enables the test-timing-hooks feature.
-          AFT_GATE_PHASES: watcher,conformance
-          # The release-storm phase runs in its own parallel job
-          # (unit-linux-storm) so its release-profile build is off this
-          # job's critical path.
-          AFT_GATE_SKIP_RELEASE_STORM: "1"
 
       # cortexkit/subconscious is public, so the default job-scoped token can
       # read its pinned release assets, including on fork pull requests.
@@ -1361,6 +1383,7 @@ jobs:
       - unit-macos-nextest-3
       - unit-macos-watcher
       - unit-macos-conformance
+      - unit-macos-bun
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -1378,10 +1401,11 @@ jobs:
           INTEGRATION_2_RESULT: ${{ needs.unit-macos-nextest-2.result }}
           INTEGRATION_3_RESULT: ${{ needs.unit-macos-nextest-3.result }}
           WATCHER_RESULT: ${{ needs.unit-macos-watcher.result }}
-          CONFORMANCE_BUN_RESULT: ${{ needs.unit-macos-conformance.result }}
+          CONFORMANCE_RESULT: ${{ needs.unit-macos-conformance.result }}
+          BUN_RESULT: ${{ needs.unit-macos-bun.result }}
         run: |
           set -euo pipefail
-          for lane in ARCHIVE LIBTEST_ARCHIVE BIN_ARCHIVE INVENTORY NATIVE_CHECKS LIBTEST INTEGRATION INTEGRATION_2 INTEGRATION_3 WATCHER CONFORMANCE_BUN; do
+          for lane in ARCHIVE LIBTEST_ARCHIVE BIN_ARCHIVE INVENTORY NATIVE_CHECKS LIBTEST INTEGRATION INTEGRATION_2 INTEGRATION_3 WATCHER CONFORMANCE BUN; do
             result_var="${lane}_RESULT"
             result="${!result_var}"
             if [[ "$result" != "success" ]]; then
@@ -1691,12 +1715,74 @@ jobs:
           if-no-files-found: warn
 
   unit-macos-conformance:
-    name: Cargo conformance + Bun tests (macOS)
+    name: Cargo conformance (macOS)
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     # This lane builds its own binary and consumes no test archives.
     # The summary still requires both conformance and every archive/shard lane.
     runs-on: macos-26
-    # Leave room for a cold Cargo build followed by conformance and Bun tests.
+    # Leave room for a cold Cargo build before conformance.
+    timeout-minutes: 95
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: ./.github/actions/native-ci-state
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy, rust-analyzer
+
+      - name: Check CMake for wasm-grammars
+        shell: bash
+        run: bash scripts/check-cmake.sh
+
+      - name: Refuse dependency paths outside the repository
+        run: |
+          python3 scripts/check-path-deps.py
+          python3 scripts/check-path-deps.py --self-test
+
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
+        with:
+          folder: macos-dev
+
+      - uses: ./.github/actions/setup-nextest
+
+      - name: Rust conformance gate (macOS)
+        run: |
+          unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
+          ./scripts/rust-test-gate.sh
+        env:
+          AFT_TEST_DIAG: "1"
+          AFT_GATE_PHASES: conformance
+          AFT_GATE_SKIP_RELEASE_STORM: "1"
+
+      - name: Bash reply timeout contract (test-timing-hooks)
+        shell: bash
+        run: |
+          unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
+          set -euo pipefail
+          cargo --version
+          test_name="bash_reply_timing_contract_test::subc_promoted_foreground_is_killed_at_its_timeout"
+          if ! listing="$(cargo test --features wasm-grammars --features test-hooks --locked -p agent-file-tools --features test-timing-hooks --test integration "$test_name" -- --list 2>&1)"; then
+            printf '%s\n' "$listing" >&2
+            exit 1
+          fi
+          printf '%s\n' "$listing"
+          if [[ "$listing" != *"$test_name: test"* ]]; then
+            printf 'expected test missing from integration inventory: %s\n' "$test_name" >&2
+            exit 1
+          fi
+          cargo test --features wasm-grammars --features test-hooks --locked -p agent-file-tools --features test-timing-hooks --test integration "$test_name" -- --exact
+
+  unit-macos-bun:
+    name: Bun unit tests (macOS)
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
+    runs-on: macos-26
     timeout-minutes: 95
     env:
       CARGO_BUILD_JOBS: "2"
@@ -1726,17 +1812,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - name: Refuse dependency paths outside the repository
-        run: |
-          python3 scripts/check-path-deps.py
-          python3 scripts/check-path-deps.py --self-test
-
       - name: Restore stored dependencies
         uses: ./.github/actions/deps-cache-restore
         with:
           folder: macos-dev
-
-      - uses: ./.github/actions/setup-nextest
 
       - name: Install workspace deps
         uses: ./.github/actions/bun-install-retry
@@ -1758,33 +1837,6 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ env.AFT_CI_JOB_DIR }}/cargo-target
           CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target
-
-      - name: Rust conformance gate (macOS)
-        run: |
-          unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
-          ./scripts/rust-test-gate.sh
-        env:
-          AFT_TEST_DIAG: "1"
-          AFT_GATE_PHASES: conformance
-          AFT_GATE_SKIP_RELEASE_STORM: "1"
-
-      - name: Bash reply timeout contract (test-timing-hooks)
-        shell: bash
-        run: |
-          unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
-          set -euo pipefail
-          cargo --version
-          test_name="bash_reply_timing_contract_test::subc_promoted_foreground_is_killed_at_its_timeout"
-          if ! listing="$(cargo test --features wasm-grammars --features test-hooks --locked -p agent-file-tools --features test-timing-hooks --test integration "$test_name" -- --list 2>&1)"; then
-            printf '%s\n' "$listing" >&2
-            exit 1
-          fi
-          printf '%s\n' "$listing"
-          if [[ "$listing" != *"$test_name: test"* ]]; then
-            printf 'expected test missing from integration inventory: %s\n' "$test_name" >&2
-            exit 1
-          fi
-          cargo test --features wasm-grammars --features test-hooks --locked -p agent-file-tools --features test-timing-hooks --test integration "$test_name" -- --exact
 
       - name: Install GitHub CLI for pinned helper downloads
         shell: bash

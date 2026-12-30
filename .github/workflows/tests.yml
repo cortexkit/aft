@@ -196,20 +196,16 @@ jobs:
     name: PR checks
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    # A hung dependency install can spend one 60 s attempt before its retry.
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
+          package-manager-cache: false
       - name: Rust formatting
         run: cargo fmt --all -- --check
       - name: Test-only Cargo features stay out of release builds
@@ -256,14 +252,6 @@ jobs:
               exit 1
             fi
           done
-      - name: Install workspace deps
-        uses: ./.github/actions/bun-install-retry
-      - name: Bun lint
-        run: bun run lint
-      - name: Build bridge dependency for workspace imports
-        run: bun run --cwd packages/aft-bridge build
-      - name: Bun typecheck
-        run: bun run typecheck
       # The suites are independent and mostly wait for processes they start.
       # The longest come first, so that none of them runs on alone at the end.
       - name: Source and workflow guards
@@ -275,10 +263,10 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
           bash scripts/train-push.test.sh
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
+          python3 -m unittest discover -s scripts/lib -p test_compare_rust_test_runs.py -v
           python3 scripts/test-ci-rust-quality.py
           python3 -m unittest discover -s scripts/lib -p test_module_page.py -v
           python3 -m unittest discover -s scripts/lib -p test_version_sync.py -v
-          python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/telemetry -p test_mac_cost_gate.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
@@ -304,10 +292,36 @@ jobs:
           bash scripts/lib/ci-build-provenance.test.sh
           python3 -m unittest discover -s scripts/lib -p test_ci_run_parallel.py -v
           COMMANDS
-      - name: Validate publication shapes and release notes
-        run: |
-          node scripts/validate-packages.mjs
-          node scripts/check-release-notes.mjs .alfonso/release-notes/v*.md
+      - name: Validate release-notes rendering
+        run: node scripts/check-release-notes.mjs .alfonso/release-notes/v*.md
+
+  pr-package-checks:
+    name: PR package checks
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    # A hung dependency install can spend one 60 s attempt before its retry.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-bun
+        with:
+          bun-version-file: .bun-version
+          token: ${{ github.token }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: Install workspace deps
+        uses: ./.github/actions/bun-install-retry
+      - name: Bun lint
+        run: bun run lint
+      - name: Build bridge dependency for workspace imports
+        run: bun run --cwd packages/aft-bridge build
+      - name: Bun typecheck
+        run: bun run typecheck
+      - name: Pi changelog tests
+        run: python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
+      - name: Validate npm package shapes
+        run: node scripts/validate-packages.mjs
 
   # ---------------------------------------------------------------------------
   # All unit-level coverage (Linux, macOS, Windows cargo, Windows bash e2e),
