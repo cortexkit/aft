@@ -131,6 +131,60 @@ pub(super) async fn call_v1_bash(
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn bash_conflict_hint_foreground_follows_the_route() {
+    let (dir, root) = test_support::test_root("bash-conflict-hint");
+    let ctx = Arc::new(crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config {
+            project_root: Some(root.as_path().into()),
+            storage_dir: Some(dir.path().join("storage")),
+            experimental_bash_rewrite: false,
+            bash_permissions: false,
+            ..Default::default()
+        },
+    ));
+    let executor = Arc::new(Executor::new());
+    assert!(executor.register_actor(root.clone(), ctx));
+    let diagnostic = "Auto-merging story.txt\nCONFLICT (content): Merge conflict in story.txt\nAutomatic merge failed; fix conflicts and then commit the result.\n";
+    for (session, harness, preset, omitted, exit, expected_tool) in [
+        ("bare", "runner", Some("head"), false, 1, Some("conflicts")),
+        ("prefixed", "runner", None, false, 1, Some("aft_conflicts")),
+        ("hidden", "runner", Some("head"), true, 1, None),
+        ("opencode", "opencode", Some("head"), false, 1, None),
+        ("pi", "pi", None, false, 1, None),
+        ("quoted", "runner", Some("head"), false, 0, None),
+    ] {
+        let mut identity = test_support::route_identity_with_harness(
+            &root,
+            session,
+            BindTrust::FirstParty,
+            harness,
+        );
+        if omitted {
+            Arc::get_mut(&mut identity.0).unwrap().disabled_tools =
+                Arc::new(vec!["aft_conflicts".into()]);
+        }
+        let command = format!("printf '%s' '{diagnostic}'; exit {exit}");
+        let result = call_v1_bash(&executor, identity, &command, preset).await;
+        let response = result.response_for_test();
+        assert_eq!(response.data["exit_code"], exit, "{session}: {response:?}");
+        let text = result.text_for_test().unwrap();
+        if let Some(tool) = expected_tool {
+            assert!(
+                text.ends_with(&format!(
+                    "[Hint] Use {tool} to see all conflict regions across files in a single call."
+                )),
+                "{session}: {text}"
+            );
+            assert_eq!(text.matches("[Hint]").count(), 1, "{text}");
+        } else {
+            assert!(!text.contains("[Hint]"), "{session}: {text}");
+        }
+    }
+}
+
+#[cfg(unix)]
 const CANCEL_SESSION: &str = "cancelled-call-session";
 
 #[cfg(unix)]

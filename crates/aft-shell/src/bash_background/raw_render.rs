@@ -10,14 +10,17 @@ pub(super) fn render_raw_passthrough(
     buffer: &BgBuffer,
     disk_truncation: DiskTruncation,
     artifact_access: ArtifactRecoveryAccess,
+    failed_exit: bool,
 ) -> TerminalOutputCache {
     let mut raw = buffer.read_combined_head_tail(
         RAW_PASSTHROUGH_CAP_BYTES,
         RAW_PASSTHROUGH_HEAD_BYTES,
         RAW_PASSTHROUGH_TAIL_BYTES,
     );
+    let git_conflict = failed_exit && crate::bash_background::conflict_hint::detected(&raw.text);
     let gaps = std::mem::take(&mut raw.read_gaps);
     let mut cache = render_raw_read(raw, buffer, disk_truncation, artifact_access);
+    cache.git_conflict = git_conflict;
     disclose_read_gaps(&mut cache, &gaps);
     cache
 }
@@ -67,6 +70,7 @@ pub(super) fn render_raw_read(
         artifact_access,
         recovery: Some(recovery),
         read_only_note: None,
+        git_conflict: false,
     }
 }
 
@@ -108,6 +112,7 @@ pub(super) fn render_structured_output(
             artifact_access,
             recovery: None,
             read_only_note: None,
+            git_conflict: false,
         });
     }
 
@@ -126,5 +131,6 @@ pub(super) fn render_structured_output(
         artifact_access,
         recovery: None,
         read_only_note: None,
+        git_conflict: false,
     })
 }
