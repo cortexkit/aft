@@ -69,6 +69,24 @@ fn reply_text(name: &str, response: &Response) -> String {
     crate::subc_format::format_response(name, response, false)
 }
 
+#[test]
+fn edit_with_no_match_returns_an_error_and_keeps_file_bytes() {
+    let (_dir, root) = project();
+    let original = b"original text\r\n";
+    let file = put(&root, "unchanged.txt", original);
+    let ctx = context(config(&root));
+    let response = super::edit_match::handle_edit_match(
+        &request(
+            "edit_match",
+            json!({"file": file, "match": "missing", "replacement": "changed"}),
+        ),
+        &ctx,
+    );
+    assert!(!response.success, "{}", response.data);
+    assert_eq!(response.data["code"], "match_not_found");
+    assert_eq!(fs::read(file).unwrap(), original.as_slice());
+}
+
 // Loose matches
 
 #[test]
