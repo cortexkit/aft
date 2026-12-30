@@ -112,8 +112,9 @@ impl Reads {
             crate::bounded_io::run(path, at, move |path| {
                 #[cfg(test)]
                 if timeout_during_read {
-                    let request_deadline = crate::bounded_io::current().unwrap().deadline;
-                    crate::bounded_io::check_request_deadline(&path, request_deadline)?;
+                    if let Some(budget) = crate::bounded_io::current() {
+                        crate::bounded_io::check_request_deadline(&path, budget.deadline)?;
+                    }
                 }
                 let result = match inspect(&path, at, retain_source) {
                     Ok(content) => Ok(content),
@@ -213,7 +214,9 @@ pub(super) fn inspect(
     let mut sample_len = 0;
     // Keep only small sources for the rows that might be expanded. Holding the
     // whole source of every rolled-up file would grow with the size of the tree.
-    let sample_size = size.min(sample.len() as u64) as usize;
+    let sample_size = usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .min(sample.len());
     while sample_len < sample_size {
         let read = file.read(&mut sample[sample_len..sample_size])?;
         if read == 0 {

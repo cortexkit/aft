@@ -1820,8 +1820,7 @@ fn handle_outline_files_mode(
                 discovery,
                 ctx,
                 true,
-                &mut file_entries,
-                &mut directory_nodes,
+                (&mut file_entries, &mut directory_nodes),
                 &mut reads,
             );
             capture::files_group_range(
@@ -1908,8 +1907,7 @@ fn handle_outline_files_mode(
             discovery,
             ctx,
             include_tests,
-            &mut file_entries,
-            &mut directory_nodes,
+            (&mut file_entries, &mut directory_nodes),
             &mut reads,
         );
         capture::files_group_range(
@@ -2225,15 +2223,13 @@ fn discover_outline_files_for_files_mode(directory: &Path) -> OutlineFileDiscove
     run_outline_walk(directory, true)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn append_outline_directory_tree(
     target_root: &Path,
     display_root: &Path,
     mut discovery: OutlineFileDiscovery,
     ctx: &AppContext,
     include_tests: bool,
-    file_entries: &mut Vec<OutlineFileEntry>,
-    directory_nodes: &mut Vec<OutlineDirectoryNode>,
+    (file_entries, directory_nodes): (&mut Vec<OutlineFileEntry>, &mut Vec<OutlineDirectoryNode>),
     reads: &mut files_read::Reads,
 ) -> usize {
     let root_path = relative_path_from_root(target_root, display_root).unwrap_or_default();
