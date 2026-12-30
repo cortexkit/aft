@@ -355,22 +355,23 @@ fn shows_hardened_peer_birth() -> bool {
 fn check_permission_order(fixture: &Fixture, workdir: &Path) {
     use aft::config::OutsideProject;
 
-    // Files in the OS temp directory are exempt from the usual outside policy.
-    let outside = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-    let file = outside.path().join("outside.txt");
-    fs::write(&file, "not a password").unwrap();
-    let file = file.canonicalize().unwrap();
-    let program = install_binary(fixture, "ls", SOURCE);
+    // The test runner can put the checkout under the OS temp exemption. Ask
+    // about a path outside it; the stand-in never accesses this operand.
+    let file = Path::new("/usr")
+        .canonicalize()
+        .unwrap()
+        .join("aft-program-input-policy-probe");
+    let program = install_binary(fixture, "touch", SOURCE);
     let sha256 = format!("{:x}", Sha256::digest(fs::read(&program).unwrap()));
     let vault = Arc::new(Vault {
         mode: ReplyMode::Yes,
         seen: Mutex::default(),
         program,
-        written: fixture.path.join("ls"),
+        written: fixture.path.join("touch"),
         workdir: workdir.to_path_buf(),
         sha256,
     });
-    let command = format!("ls '{}' <<< '{{{{ck-secret:backup}}}}'", file.display());
+    let command = format!("touch '{}' <<< '{{{{ck-secret:backup}}}}'", file.display());
     let invoke =
         |grants: &[String]| request(fixture, vault.clone(), command.clone(), 5000, false, grants);
 
