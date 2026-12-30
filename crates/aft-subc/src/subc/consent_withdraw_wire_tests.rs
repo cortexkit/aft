@@ -159,7 +159,8 @@ impl Fixture {
                 let frame = read_frame(&mut self.wire).await.unwrap().unwrap();
                 if frame.header.channel == channel
                     && frame.header.corr == corr
-                    && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+                    && (frame.header.ty == ty
+                        || matches!(frame.header.ty, FrameType::Response | FrameType::Error))
                 {
                     assert_eq!(
                         frame.header.ty,
@@ -231,7 +232,7 @@ impl Fixture {
         .unwrap()
     }
 
-    pub(super) async fn wait_released(&self, corr: u64) {
+    async fn wait_released(&self, corr: u64) {
         eventually(|| self.metrics.held_bash_calls.phase(ROUTE, corr).is_none()).await;
         eventually(|| !self.tracked(corr)).await;
     }
@@ -245,19 +246,42 @@ impl Fixture {
             .tracks_request(ROUTE, corr)
     }
 
-    pub(super) async fn assert_no_second_reply(&mut self, corr: u64) {
-        self.call(
-            ROUTE.channel,
-            999,
-            json!({"name":"late_results", "arguments":{}}),
-        )
-        .await;
-        assert!(!self
-            .seen
-            .iter()
-            .any(|frame| frame.header.channel == ROUTE.channel
+    async fn assert_no_second_reply(&mut self, corr: u64) -> Value {
+        let page = self
+            .call(
+                ROUTE.channel,
+                999,
+                json!({"name":"late_results", "arguments":{}}),
+            )
+            .await;
+        if let Some(frame) = self.seen.iter().find(|frame| {
+            frame.header.channel == ROUTE.channel
                 && frame.header.corr == corr
-                && matches!(frame.header.ty, FrameType::Response | FrameType::Error)));
+                && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+        }) {
+            panic!(
+                "second reply for held call {corr}: {}",
+                String::from_utf8_lossy(&frame.body)
+            );
+        }
+        page
+    }
+
+    pub(super) async fn assert_withdrawn_without_result(&mut self, corr: u64, key: &str) {
+        self.wait_released(corr).await;
+        let page = self.assert_no_second_reply(corr).await;
+        let saved = self.row(key);
+        assert_eq!(saved.state, State::Settled);
+        assert_eq!(saved.outcome.as_deref(), Some("not_started"));
+        let terminal: Value = serde_json::from_slice(&saved.frame.unwrap().body).unwrap();
+        assert_eq!(terminal["code"], "not_started", "{terminal}");
+        assert!(
+            page["entries"].as_array().unwrap().iter().all(|entry| {
+                entry["call_key"] != key
+                    || (entry["kind"] == "not_started" && entry["reason"] == "withdrawn")
+            }),
+            "{page}"
+        );
     }
 
     pub(super) async fn stop(mut self) {
@@ -281,6 +305,7 @@ struct Cards {
     opened: mpsc::UnboundedSender<Value>,
     withdrawn: mpsc::UnboundedSender<Value>,
     answer: watch::Receiver<Option<Value>>,
+    panic_withdrawal: Option<Arc<Notify>>,
 }
 
 impl consent::ConsentTransport for Cards {
@@ -308,7 +333,14 @@ impl consent::ConsentTransport for Cards {
             }
             "consent.withdraw" => {
                 self.withdrawn.send(call.params).unwrap();
-                Box::pin(async { Ok(json!({})) })
+                let panic_withdrawal = self.panic_withdrawal.clone();
+                Box::pin(async move {
+                    if let Some(gate) = panic_withdrawal {
+                        gate.notified().await;
+                        panic!("card transport panicked during withdrawal");
+                    }
+                    Ok(json!({}))
+                })
             }
             "consent.report_execution" => Box::pin(async { Ok(json!({})) }),
             method => panic!("unexpected consent operation: {method}"),
@@ -325,6 +357,10 @@ struct Person {
 
 impl Person {
     async fn new() -> Self {
+        Self::with_panic_on_withdrawal(None).await
+    }
+
+    async fn with_panic_on_withdrawal(panic_withdrawal: Option<Arc<Notify>>) -> Self {
         let guard = consent::TestTransportGuard::lock().await;
         let (opened, cards) = mpsc::unbounded_channel();
         let (withdrawn, withdrawals) = mpsc::unbounded_channel();
@@ -333,6 +369,7 @@ impl Person {
             opened,
             withdrawn,
             answer: replies,
+            panic_withdrawal,
         }));
         Self {
             _guard: guard,
@@ -388,10 +425,38 @@ async fn consent_withdraw_held_head_escape_takes_card_away_and_ignores_late_yes(
     // Let even a stale yes escape from the card service. There is no longer
     // a waiter that can act on it.
     person.approve(&card);
-    f.wait_released(10).await;
-    f.assert_no_second_reply(10).await;
+    f.assert_withdrawn_without_result(10, "escape").await;
     assert!(!f.root.as_path().join("late-start").exists());
     f.stop().await;
+}
+
+#[tokio::test]
+async fn consent_withdraw_held_head_escape_retires_the_call_even_if_card_transport_panics() {
+    let gate = Arc::new(Notify::new());
+    let mut person = Person::with_panic_on_withdrawal(Some(gate.clone())).await;
+    let mut f = Fixture::start("panic", "strict").await;
+    f.bash(10, "panic", escape("touch panic-started")).await;
+    f.held(10, "panic").await;
+    person.card().await;
+    let answer = f.withdraw(11, "panic").await;
+    assert_eq!(answer["answer"], "withdrawn", "{answer}");
+    person.withdrawn("el_wire").await;
+
+    // Keep an observation of the ledger after the panic tears the module down.
+    let ledger = f.ledger.get().unwrap().upgrade().unwrap();
+    gate.notify_one();
+    f.receive(0, 0, FrameType::Goodbye).await;
+    assert!(!ledger.tracks_request(ROUTE, 10));
+    assert!(f.metrics.held_bash_calls.phase(ROUTE, 10).is_none());
+    assert!(!f
+        .seen
+        .iter()
+        .any(|frame| frame.header.channel == ROUTE.channel
+            && frame.header.corr == 10
+            && matches!(frame.header.ty, FrameType::Response | FrameType::Error)));
+    assert_eq!(f.row("panic").outcome.as_deref(), Some("not_started"));
+    assert!(!f.root.as_path().join("panic-started").exists());
+    let _ = f.module.join().unwrap();
 }
 
 #[tokio::test]
@@ -429,8 +494,7 @@ async fn consent_withdraw_held_head_file_card_takes_it_away_and_ignores_late_yes
     assert_eq!(answer["answer"], "withdrawn", "{answer}");
     person.withdrawn("acc_wire").await;
     person.approve(&card);
-    f.wait_released(10).await;
-    f.assert_no_second_reply(10).await;
+    f.assert_withdrawn_without_result(10, "file").await;
     assert!(!checkout.path().join("result.txt").exists());
     f.stop().await;
 }

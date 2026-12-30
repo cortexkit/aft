@@ -275,8 +275,7 @@ async fn consent_withdraw_held_program_input_cancels_the_vault_start_and_drops_t
     })
     .await
     .expect("tool.withdraw did not cancel this program's password card");
-    f.wait_released(10).await;
-    f.assert_no_second_reply(10).await;
+    f.assert_withdrawn_without_result(10, "program-input").await;
     {
         let asked = &vault.uses.lock().unwrap()[0];
         assert_eq!(
