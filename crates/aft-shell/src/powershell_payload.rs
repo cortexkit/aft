@@ -28,10 +28,9 @@ pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) 
             // Piped output can be returned without ANSI stripping. The variable
             // is not available in Windows PowerShell or early PowerShell 7.
             "if (Test-Path variable:PSStyle) {{ $PSStyle.OutputRendering = 'PlainText' }}; ",
-            "{guard}",
             "$global:LASTEXITCODE = $null; $aftError = $null; ",
             "$aftOut = {{ Out-Default }}.GetSteppablePipeline(); $aftOut.Begin($true); ",
-            "try {{ Invoke-Expression {command} | & {{ process {{ $aftOut.Process($_) }} }}; ",
+            "try {{ {guard}Invoke-Expression {command} | & {{ process {{ $aftOut.Process($_) }} }}; ",
             "$success = $?; $nativeCode = $global:LASTEXITCODE; ",
             "if ($null -ne $nativeCode) {{ $code = [int]$nativeCode }} ",
             "elseif ($success) {{ $code = 0 }} else {{ $code = 1 }} ",

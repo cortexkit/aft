@@ -54,7 +54,9 @@ fn fixture() -> (tempfile::TempDir, PathBuf, String) {
         std::fs::create_dir(path).unwrap();
     }
     let home = powershell_single_quote(&home.display().to_string());
-    let preamble = format!("Set-Variable -Name HOME -Value {home} -Force; ");
+    let preamble = format!(
+        "Set-Variable -Name HOME -Value {home} -Force; (Get-PSProvider FileSystem).Home = $HOME; "
+    );
     (temp, work, preamble)
 }
 
@@ -115,11 +117,11 @@ fn removal_payload(command: &str, preamble: &str) -> String {
         function __AftRemovalStandIn {
             [CmdletBinding(SupportsShouldProcess=$true)]
             param([string[]]$Path, [string[]]$LiteralPath, [switch]$Recurse, [switch]$Force)
-            'stand-in:' + (($Path + $LiteralPath) -join '|')
+            'stand-in:' + ((($Path + $LiteralPath) -ne $null) -join '|')
         }
         function Remove-Item { __AftRemovalStandIn @args }
         foreach ($alias in 'rm', 'del', 'rd', 'ri', 'erase', 'rmdir') {
-            Set-Alias $alias Remove-Item -Force
+            Set-Alias $alias Remove-Item -Option AllScope -Force -ErrorAction Stop
         }
     "#;
     let install = "Set-Item -LiteralPath \"Function:script:$name\"";
@@ -197,7 +199,7 @@ fn powershell_path_guard_refuses_removal_before_any_operand_reaches_the_stand_in
                 "custom function",
             ),
             (
-                "function Other { 'custom alias' }; Set-Alias rm Other -Force; rm /",
+                "function Other { 'custom alias' }; Set-Alias rm Other -Option AllScope -Force; rm /",
                 "custom alias",
             ),
         ] {

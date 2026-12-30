@@ -95,8 +95,10 @@ function __AftInstallPathProxy([string]$name, [string]$check) {
     $metadata = [System.Management.Automation.CommandMetadata]::new($native)
     $proxy = [System.Management.Automation.ProxyCommand]::Create($metadata)
     # Run after normal parameter binding but before the real cmdlet sees any path.
-    $proxy = ([regex]'(?m)^begin\s*\{').Replace($proxy, ('$0' + "`n" + $check), 1)
-    Set-Item -LiteralPath "Function:script:$name" -Value ([scriptblock]::Create($proxy))
+    $begin = [regex]::Match($proxy, '(?m)^begin\s*\{')
+    if (!$begin.Success) { throw "Could not install the AFT path check for $name." }
+    $proxy = $proxy.Insert($begin.Index + $begin.Length, "`n$check`n")
+    Set-Item -LiteralPath "Function:script:$name" -Value ([scriptblock]::Create($proxy)) -ErrorAction Stop
 }
 
 $__aftTree = [System.Management.Automation.Language.Parser]::ParseInput($__aftText, [ref]$null, [ref]$null)
