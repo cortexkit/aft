@@ -1364,20 +1364,9 @@ impl AccessPolicy {
                     .iter()
                     .any(|root| path.starts_with(root))
             {
-                // Listing or searching the root is fine: the tools leave out
-                // the files in it that these guards close.
-                if operation == AccessOperation::Write
-                    && self.head_temp
-                    && self
-                        .standalone_temp_guard_roots
-                        .iter()
-                        .any(|root| path == root)
-                {
-                    return AccessDecision::Deny(AccessDenial::UnsafeTemp(temp::TempDenial::new(
-                        path,
-                        temp::TempReason::ProtectedRoot,
-                    )));
-                }
+                // The root itself isn't refused here: a search or a replacement
+                // names it and leaves out the files that these guards close.
+                // `decide_tree_write` keeps it from being deleted or moved.
                 if PATH_ONLY.with(std::cell::Cell::get) != PathOnly::Off {
                     // Judging this file needs its type and link count.
                     PATH_ONLY.with(|state| state.set(PathOnly::NeedsFile));

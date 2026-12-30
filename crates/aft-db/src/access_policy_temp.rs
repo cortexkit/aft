@@ -498,12 +498,15 @@ mod tests {
                 );
             }
         }
+        for operation in [AccessOperation::Read, AccessOperation::Write] {
+            assert_eq!(
+                policy.decide_resolved(operation, &root, false),
+                AccessDecision::Allow,
+                "{operation:?}"
+            );
+        }
         assert_eq!(
-            policy.decide_resolved(AccessOperation::Read, &root, false),
-            AccessDecision::Allow
-        );
-        assert_eq!(
-            policy.decide_resolved(AccessOperation::Write, &root, false),
+            policy.decide_tree_write(&root),
             AccessDecision::Deny(AccessDenial::UnsafeTemp(TempDenial::new(
                 &root,
                 TempReason::ProtectedRoot,
