@@ -14,6 +14,7 @@ async fn bind_personal(
     };
     let scope = serde_json::from_value(json!({
         "owner": principal, "ref": session, "scope_epoch": 1, "kind": "head",
+        "owner_authorized": false,
         "attributes": {"personal": true}
     }))
     .unwrap();
