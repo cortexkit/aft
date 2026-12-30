@@ -473,7 +473,10 @@ async fn consent_withdraw_held_head_file_card_takes_it_away_and_ignores_late_yes
     // A worktree outside the project and system temp needs permission for a
     // file returned by a build-server command. No remote runner is needed:
     // returning the file is checked before submission.
-    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let parent = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
+    )
+    .join("../../target");
     std::fs::create_dir_all(&parent).unwrap();
     let checkout = tempfile::Builder::new()
         .prefix("consent-return-path-")
