@@ -232,7 +232,7 @@ impl Drop for MarkerReadPass {
             .with(|cell| cell.replace(self.previous_counts))
             .unwrap_or_default();
         let cause = CURRENT_PASS.with(|cell| cell.replace(self.previous_cause));
-        log::debug!("bash watchdog marker reads pass={cause:?} full_marker_reads={counts:?}");
+        log::debug!("bash watchdog marker reads cause={cause:?} full_marker_reads={counts:?}");
         // All projects share the scheduler thread, so this is one process-wide
         // summary per minute, not one log line per project per minute.
         MARKER_SUMMARY.with(|summary| {
