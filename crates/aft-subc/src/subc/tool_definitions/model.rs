@@ -9,8 +9,8 @@ use serde_json::{Map, Value};
 pub(super) enum Condition {
     Head,
     Worker,
-    Remote,
     SavedKeys,
+    Remote,
     Revisions,
     Powershell,
 }
@@ -29,7 +29,7 @@ impl std::fmt::Debug for Variant {
         use Condition::*;
         out.debug_list()
             .entries(
-                [Head, Worker, Remote, SavedKeys, Revisions, Powershell]
+                [Head, Worker, SavedKeys, Remote, Revisions, Powershell]
                     .into_iter()
                     .filter(|condition| self.has(*condition)),
             )
@@ -263,10 +263,13 @@ impl Arguments {
             .and_then(Value::as_object_mut)
             .ok_or("schema.properties must be an object")?;
         for name in &self.remove {
-            if properties.remove(name).is_none() {
+            if !properties.contains_key(name) {
                 return Err(format!("cannot remove absent argument `{name}`"));
             }
         }
+        // Retaining rather than removing by key preserves wire order even if
+        // a consumer enables serde_json's preserve_order feature.
+        properties.retain(|name, _| !self.remove.contains(name));
         for (name, value) in &self.add {
             if properties.insert(name.clone(), value.clone()).is_some() {
                 return Err(format!("cannot add existing argument `{name}`"));

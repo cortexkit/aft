@@ -188,7 +188,12 @@ pub(super) fn definition_fingerprints(name: &str) -> (String, String) {
     use sha2::{Digest, Sha256};
 
     fn hash(input: impl serde::Serialize) -> String {
-        format!("{:x}", Sha256::digest(serde_json::to_vec(&input).unwrap()))
+        let mut canonical = serde_json::to_value(input).unwrap();
+        canonical.sort_all_objects();
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&canonical).unwrap())
+        )
     }
 
     fn argument_text<'a>(

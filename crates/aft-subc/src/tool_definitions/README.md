@@ -10,7 +10,7 @@ The catalog renders these fragments with the tool names the recipient actually
 sees, and omits guidance for unavailable tools.
 
 Overlays apply in this order, independent of their order in the file:
-`head` **or** `worker`, then `remote`, `saved_keys`, and `revisions` if enabled.
+`head` **or** `worker`, then `saved_keys`, `remote`, and `revisions` if enabled.
 A reader uses the base with `revisions` if enabled. `powershell` applies on its
 own: PowerShell uses the bash base without role, remote, or saved-key overlays.
 `bash_watch` uses its base in worker catalogs and the `head` overlay in runner
