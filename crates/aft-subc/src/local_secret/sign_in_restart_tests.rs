@@ -298,7 +298,12 @@ fn run_matrix_case(root: &Path, restart: Restart, setup: Setup, logins: impl Fn(
     assert_eq!(attempts.len(), BEFORE + AFTER);
     assert_eq!(attempts[..BEFORE], ["ok"; BEFORE]);
     if expecting_continuity {
-        assert_eq!(replayed, "retained");
+        assert_eq!(
+            replayed,
+            "retained",
+            "{attempts:?}; replacement output:\n{}",
+            fs::read_to_string(&replacement.log).unwrap()
+        );
         assert!(
             attempts[BEFORE..]
                 .iter()
@@ -386,7 +391,8 @@ fn restart_owner_fixture() {
     aft_base::platform_tls::install_default_provider();
     crate::local_secret::approval::install_shell_provider();
     let ctx = spawn_test_context(&project, &storage);
-    ctx.app().open_db(&storage.join("aft.db")).unwrap();
+    let db = ctx.app().open_db(&storage.join("aft.db")).unwrap();
+    ctx.bash_background().set_db_pool(db);
     ctx.update_config(|config| {
         crate::local_secret::setting::enable_for_test(config);
         config.sandbox.profile.head = if setup.open {
@@ -442,12 +448,25 @@ fn restart_owner_fixture() {
                         })
                     });
                 assert!(response.success, "{response:?}");
-                fs::write(
-                    root.join("task"),
-                    response.data["task_id"].as_str().unwrap(),
-                )
-                .unwrap();
                 let task = response.data["task_id"].as_str().unwrap();
+                let snapshot = ctx
+                    .bash_background()
+                    .status(task, SESSION, Some(&project), Some(&storage), 8192)
+                    .unwrap();
+                if !setup.open {
+                    let task_dir = snapshot
+                        .stderr_path
+                        .as_deref()
+                        .map(Path::new)
+                        .and_then(Path::parent)
+                        .and_then(Path::parent)
+                        .unwrap();
+                    assert!(
+                        task_dir.join("control/sign-in/owner").is_file(),
+                        "eligible command did not leave a hand-over owner record: {snapshot:?}"
+                    );
+                }
+                fs::write(root.join("task"), task).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(25);
                 while !root.join("detach").is_file() {
                     if Instant::now() >= deadline {
