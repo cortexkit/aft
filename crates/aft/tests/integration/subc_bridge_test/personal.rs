@@ -9,6 +9,8 @@ mod vectors;
 
 #[path = "personal/approval.rs"]
 mod approval;
+#[path = "personal/outside.rs"]
+mod outside;
 #[path = "personal/read_rules.rs"]
 mod read_rules;
 
@@ -231,6 +233,7 @@ fn personal_trial_pi_headless_only_allows_outside_questions() {
         "personal_trial_pi_headless_only_allows_outside_questions",
         Duration::from_secs(60),
         |input| async move {
+            outside::set_outside(&input, "ask");
             let FakeDaemonSession {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
@@ -569,6 +572,7 @@ fn personal_trial_routes_read_outside_read_and_guarded_write() {
         "personal_trial_routes_read_outside_read_and_guarded_write",
         Duration::from_secs(60),
         |input| async move {
+            outside::set_outside(&input, "ask");
             let FakeDaemonSession {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;

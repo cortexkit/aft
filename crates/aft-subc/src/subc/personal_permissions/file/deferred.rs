@@ -63,8 +63,13 @@ impl Run {
                 crate::bash_background::task_identity_scope(Some(run.identity.task_identity()));
             let _names = run.format_context.reply_tool_names.enter();
             let _shares = ctx.network_share_guard(&run.request_id);
-            let rules_only = ctx.request_outside_roots(&run.request_id) == OutsideRoots::Allow
-                && matches!(run.identity.harness.as_str(), "opencode" | "opencode2");
+            let rules_only = outside_rules_only(
+                ctx,
+                &run.identity,
+                &run.request_id,
+                &run.bare_name,
+                &run.arguments,
+            );
             let mut format_context = run.format_context;
             let mut surface_downgraded = false;
             // The deferred handler captures the same call-local read rules as

@@ -450,7 +450,7 @@ pub fn closes_path(response: &crate::protocol::Response) -> bool {
 enum PersonalOutside {
     None,
     OpenCode,
-    Pi,
+    Pi { read_only: bool },
 }
 
 /// Route-specific outside behavior captured before sending a policy build to
@@ -500,8 +500,11 @@ pub fn personal_opencode_ask_route(once: Vec<AccessGrant>) -> AskRouteGuard {
 
 /// A personal Pi call can use the user's configured outside allowance without
 /// gaining access to saved permissions that belong to an Alfonso scope.
-pub fn personal_pi_ask_route(once: Vec<AccessGrant>) -> AskRouteGuard {
-    install_ask_route(Some(AskRoute::Elicitation { once }), PersonalOutside::Pi)
+pub fn personal_pi_ask_route(once: Vec<AccessGrant>, read_only: bool) -> AskRouteGuard {
+    install_ask_route(
+        Some(AskRoute::Elicitation { once }),
+        PersonalOutside::Pi { read_only },
+    )
 }
 
 fn install_ask_route(route: Option<AskRoute>, personal_outside: PersonalOutside) -> AskRouteGuard {
@@ -630,7 +633,8 @@ impl OutsideRoots {
             OutsideProject::Allow if route.0 == PersonalOutside::OpenCode => Self::Ask,
             OutsideProject::Allow => Self::Allow,
             OutsideProject::AskToChange | OutsideProject::Ask
-                if route.0 == PersonalOutside::Pi && !config.pi_external_access_ask =>
+                if matches!(route.0, PersonalOutside::Pi { .. })
+                    && !config.pi_external_access_ask =>
             {
                 Self::Allow
             }
@@ -826,6 +830,7 @@ pub struct AccessPolicy {
     /// approved for one call is there too, not here.
     pub outside: AccessDecision,
     allow_outside_file_reads: bool,
+    allow_personal_file_reads: bool,
     pub absolute_floor: Vec<PathBuf>,
     /// Every listed login of the person, for file tools only.
     logins: LoginFloor,
@@ -1077,7 +1082,7 @@ impl AccessPolicy {
                 .map(|path| resolved.resolve(&path)),
         );
         Self {
-            personal_pi_outside: route.0 == PersonalOutside::Pi,
+            personal_pi_outside: matches!(route.0, PersonalOutside::Pi { .. }),
             standalone_temp_roots: Vec::new(),
             standalone_temp_guard_roots: Vec::new(),
             standalone_managed_temp_roots: Vec::new(),
@@ -1099,6 +1104,8 @@ impl AccessPolicy {
             roots,
             outside: OutsideRoots::for_route(config, route).decision(config.project_root.is_some()),
             allow_outside_file_reads: false,
+            allow_personal_file_reads: matches!(route.0, PersonalOutside::Pi { read_only: true })
+                && config.file_access.outside_project == OutsideProject::AskToChange,
             absolute_floor,
             logins,
             floor_rules,
@@ -1153,14 +1160,26 @@ impl AccessPolicy {
     pub fn set_outside(&mut self, decision: AccessDecision) {
         self.outside = decision;
         self.allow_outside_file_reads = false;
+        self.allow_personal_file_reads = false;
     }
 
     pub fn outside_for_file_operation(&self, operation: AccessOperation) -> AccessDecision {
         if operation == AccessOperation::Read
-            && self.allow_outside_file_reads
+            && (self.allow_outside_file_reads || self.allow_personal_file_reads)
             && self.outside == AccessDecision::Ask
         {
             AccessDecision::Allow
+        } else {
+            self.outside.clone()
+        }
+    }
+
+    /// The outside rule for call-wide checks such as opening network shares.
+    /// Only a personal file call known to be read-only can use the read rule
+    /// before a particular file operation is known.
+    pub fn outside_for_file_call(&self) -> AccessDecision {
+        if self.allow_personal_file_reads {
+            self.outside_for_file_operation(AccessOperation::Read)
         } else {
             self.outside.clone()
         }
@@ -2451,7 +2470,7 @@ mod tests {
         let blocked = base.join("closed.txt");
         config.sandbox.read_deny = vec![blocked.clone()];
         let _denial = scope_grants_guard(Some(ScopeGrantsDenial::UnknownScopeKind));
-        let _route = personal_pi_ask_route(Vec::new());
+        let _route = personal_pi_ask_route(Vec::new(), false);
         for (setting, expected) in [
             (OutsideProject::Allow, AccessDecision::Allow),
             (OutsideProject::Ask, AccessDecision::Ask),

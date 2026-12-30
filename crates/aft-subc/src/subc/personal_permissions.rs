@@ -226,6 +226,32 @@ pub(super) fn is_file_tool(name: &str) -> bool {
     )
 }
 
+pub(super) fn is_read_only_file_call(name: &str, arguments: &Value) -> bool {
+    is_file_tool(name) && !manifest::tool_call_is_mutating(name, arguments)
+}
+
+pub(super) fn outside_rules_only(
+    ctx: &AppContext,
+    identity: &RouteIdentity,
+    id: &str,
+    tool: &str,
+    arguments: &Value,
+) -> bool {
+    use crate::access_policy::OutsideRoots;
+    use crate::config::OutsideProject;
+
+    identity.personal_permissions()
+        && matches!(identity.harness.as_str(), "opencode" | "opencode2")
+        && match ctx.request_outside_roots(id) {
+            OutsideRoots::Allow => true,
+            OutsideRoots::Ask => {
+                ctx.config().file_access.outside_project == OutsideProject::AskToChange
+                    && is_read_only_file_call(tool, arguments)
+            }
+            OutsideRoots::Deny => false,
+        }
+}
+
 pub(super) fn unoffered_argument(key: &str) -> bool {
     matches!(
         key,

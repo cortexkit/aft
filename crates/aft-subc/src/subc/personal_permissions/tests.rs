@@ -1,5 +1,109 @@
 use super::*;
 
+#[test]
+fn personal_outside_setting_by_tool_and_host() {
+    use crate::access_policy::{
+        capture_outside_route_policy, AccessDecision, AccessDenial, AccessPolicy, AskRoute,
+    };
+    use crate::config::{Config, OutsideProject};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let root_id = ProjectRootId::from_path(&root).unwrap();
+    let mut config = Config {
+        project_root: Some(root.clone()),
+        ..Config::default()
+    };
+    let calls = [
+        ("read", json!({}), true),
+        ("grep", json!({}), true),
+        ("glob", json!({}), true),
+        ("search", json!({}), true),
+        ("outline", json!({}), true),
+        ("zoom", json!({}), true),
+        ("callgraph", json!({}), true),
+        ("inspect", json!({}), true),
+        ("write", json!({}), false),
+        ("edit", json!({}), false),
+        ("patch", json!({}), false), // apply_patch is normalized to patch
+        ("move", json!({}), false),
+        ("delete", json!({}), false),
+        ("safety", json!({"op":"restore"}), false),
+        ("bash", json!({}), false),
+    ];
+    for (setting, free_reads, free_changes) in [
+        (OutsideProject::Allow, true, true),
+        (OutsideProject::AskToChange, true, false),
+        (OutsideProject::Ask, false, false),
+        (OutsideProject::Refuse, false, false),
+    ] {
+        config.file_access.outside_project = setting;
+        let ctx = AppContext::from_app(crate::test_app(), config.clone());
+        for harness in ["opencode", "pi"] {
+            let mut identity = super::super::route_test_fixtures::route_identity_with_trust(
+                &root_id,
+                "personal-outside-matrix",
+                BindTrust::FirstParty,
+            );
+            Arc::get_mut(&mut identity.0).unwrap().harness = harness.into();
+            let identity = identity.with_personal_permissions(true);
+            for (name, args, reads_only) in &calls {
+                let context = format!("{setting:?} {harness} {name}");
+                let free = if *reads_only {
+                    free_reads
+                } else {
+                    free_changes
+                };
+                assert_eq!(
+                    outside_rules_only(&ctx, &identity, "matrix", name, args),
+                    harness == "opencode" && free,
+                    "{context}"
+                );
+                let route = super::super::call_policy::with_tool_call_policy(
+                    &ctx,
+                    &identity,
+                    "matrix",
+                    AskRoute::Elicitation { once: Vec::new() },
+                    BindTrust::FirstParty,
+                    name,
+                    args.clone(),
+                    |_| capture_outside_route_policy(),
+                    |result| result.ok().expect("personal caller admitted"),
+                );
+                let policy = AccessPolicy::from_config_for_route(
+                    &config,
+                    &dir.path().join("data"),
+                    vec![root.clone()],
+                    dir.path(),
+                    route,
+                );
+                let expected = |allowed| match setting {
+                    OutsideProject::Refuse => AccessDecision::Deny(AccessDenial::OutsideRoots),
+                    _ if allowed && harness == "pi" => AccessDecision::Allow,
+                    _ => AccessDecision::Ask,
+                };
+                assert_eq!(
+                    policy.outside_for_file_operation(AccessOperation::Read),
+                    expected(free),
+                    "{context}"
+                );
+                assert_eq!(policy.outside_for_file_call(), expected(free), "{context}");
+                assert_eq!(
+                    policy.outside_for_file_operation(AccessOperation::Write),
+                    expected(free_changes),
+                    "{context}"
+                );
+                assert_eq!(
+                    policy.decide_command_target(AccessOperation::Read, &dir.path().join("other")),
+                    expected(free_changes),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
 fn stamp(kind: &str, owner: &str, agent: Option<&str>, authorized: bool) -> ScopeStamp {
     serde_json::from_value(json!({
         "kind": kind, "ref": "personal-trial", "scope_epoch": 1,

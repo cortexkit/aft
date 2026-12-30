@@ -868,7 +868,7 @@ impl super::AppContext {
             if force_restrict {
                 if !elicitation {
                     policy.set_outside(AccessDecision::Deny(AccessDenial::OutsideRoots));
-                } else if policy.outside == AccessDecision::Allow {
+                } else if policy.outside_for_file_call() == AccessDecision::Allow {
                     policy.set_outside(AccessDecision::Ask);
                 }
             }
@@ -1605,7 +1605,7 @@ mod tests {
         {
             let _denial =
                 access_policy::scope_grants_guard(Some(ScopeGrantsDenial::UnknownScopeKind));
-            let _route = access_policy::personal_pi_ask_route(Vec::new());
+            let _route = access_policy::personal_pi_ask_route(Vec::new(), false);
             let policy = ctx.build_access_policy("pi").unwrap();
             assert_eq!(
                 policy.decide_resolved(AccessOperation::Read, &outside, false),
