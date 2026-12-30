@@ -118,7 +118,7 @@ pub fn inspect(path: &Path, limit: Duration) -> Option<String> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         SqliteStore::AftDb,
     );
-    let checked = conn.and_then(|conn| {
+    let checked = conn.and_then(|mut conn| {
         conn.busy_timeout(limit.min(Duration::from_secs(1)))?;
         let deadline = Instant::now() + limit;
         conn.progress_handler(10_000, Some(move || Instant::now() >= deadline))?;
