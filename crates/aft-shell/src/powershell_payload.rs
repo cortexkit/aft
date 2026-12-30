@@ -5,6 +5,8 @@ pub(crate) fn powershell_single_quote(value: &str) -> String {
 }
 
 pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) -> String {
+    let guard = path_guard(command);
+    let command = powershell_single_quote(command);
     // PowerShell holds objects back for a moment to work out their columns, and
     // everything after them, too. An `exit` or an error throws away what still
     // waits, so AFT owns the last step of the output and always ends it first.
@@ -26,6 +28,7 @@ pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) 
             // Piped output can be returned without ANSI stripping. The variable
             // is not available in Windows PowerShell or early PowerShell 7.
             "if (Test-Path variable:PSStyle) {{ $PSStyle.OutputRendering = 'PlainText' }}; ",
+            "{guard}",
             "$global:LASTEXITCODE = $null; $aftError = $null; ",
             "$aftOut = {{ Out-Default }}.GetSteppablePipeline(); $aftOut.Begin($true); ",
             "try {{ Invoke-Expression {command} | & {{ process {{ $aftOut.Process($_) }} }}; ",
@@ -37,10 +40,47 @@ pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) 
             "if ($null -ne $aftError) {{ [Console]::Error.WriteLine($aftError) }}; ",
             "{marker}exit $code"
         ),
-        command = powershell_single_quote(command),
+        command = command,
+        guard = guard,
         marker = marker
     )
 }
+
+fn path_guard(command: &str) -> String {
+    if !command
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .any(|word| {
+            [
+                "cd",
+                "set-location",
+                "sl",
+                "chdir",
+                "remove-item",
+                "rm",
+                "del",
+                "rd",
+                "ri",
+                "erase",
+                "rmdir",
+            ]
+            .iter()
+            .any(|name| word.eq_ignore_ascii_case(name))
+        })
+    {
+        return String::new();
+    }
+    // Install functions in the caller's scope without modifying the source
+    // Invoke-Expression will execute and show in diagnostics.
+    format!(
+        ". {{\n{}\n}} {}; ",
+        include_str!("windows_shell/path_guards.ps1"),
+        powershell_single_quote(command)
+    )
+}
+
+#[cfg(test)]
+#[path = "windows_shell/path_guard_tests.rs"]
+mod path_guard_tests;
 
 #[cfg(test)]
 mod tests {

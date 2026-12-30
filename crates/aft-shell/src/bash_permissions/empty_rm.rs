@@ -1,11 +1,13 @@
+use std::borrow::Cow;
+
 use tree_sitter::Node;
 
-use super::{heredoc, heredoc_args, redirect_args, scan};
+use super::{empty_rm_written, heredoc, heredoc_args, redirect_args, scan};
 
 // Stay on the first line so shell diagnostics retain the user's line numbers.
 // Check the final argv in one pass so even a large glob is cheap. Do not shift
 // options out of argv: the real rm is responsible for interpreting them.
-pub(super) const GUARD: &str = concat!(
+const GUARD: &str = concat!(
     "rm() { local __aft_rm_word __aft_rm_rest __aft_rm_part __aft_rm_path ",
     "__aft_rm_home= __aft_rm_first=yes __aft_rm_options=yes __aft_rm_reason ",
     "__aft_rm_display __aft_rm_message; ",
@@ -46,17 +48,18 @@ pub(super) const GUARD: &str = concat!(
     "command rm \"$@\"; }; ",
 );
 
-pub(super) fn needs_guard(source: &str) -> bool {
-    if !source.contains("rm") || !source.contains(['$', '`']) || !source.contains('/') {
-        return false;
+pub(super) fn guard<'a>(source: &'a str, command: Cow<'a, str>) -> Cow<'a, str> {
+    if !source.contains("rm") || !(source.contains(['/', '~']) || source.contains("HOME")) {
+        return command;
     }
     // Quotes inside backticks can make a permission scan uncertain. The
     // runtime guard can still inspect the operands the shell actually passes.
     let Some(tree) = scan::parse_tree_best_effort(source) else {
-        return false;
+        return command;
     };
 
-    let mut has_candidate = false;
+    let mut expanded = false;
+    let mut written = empty_rm_written::Checks::new(source);
     for node in heredoc::preorder(tree.root_node()) {
         if !matches!(node.kind(), "command" | "function_definition") {
             continue;
@@ -68,22 +71,21 @@ pub(super) fn needs_guard(source: &str) -> bool {
             continue;
         }
         if node.kind() == "function_definition" {
-            return false;
+            return command;
         }
-
-        // Keep looking for a user-defined rm even after finding a candidate.
-        if has_candidate {
+        if source[name.byte_range()].starts_with('\\') {
             continue;
         }
         let Some(mut args) = redirect_args::arguments(node, source) else {
             continue;
         };
         args.extend(heredoc_args::after_opener(node));
-        has_candidate = args
-            .into_iter()
-            .any(|arg| starts_with_expanded_dir(source, arg));
+        expanded |= args
+            .iter()
+            .any(|&arg| starts_with_expanded_dir(source, arg));
+        written.add(name, args);
     }
-    has_candidate
+    written.apply(command, if expanded { GUARD } else { "" })
 }
 
 fn starts_with_expanded_dir(source: &str, arg: Node<'_>) -> bool {

@@ -97,7 +97,7 @@ fn empty_rm_guard_selects_only_direct_rm_with_expansion_then_slash() {
         assert!(guarded.ends_with(script), "{script}");
     }
     for script in [
-        "rm -rf /* # $D/",
+        "rm -rf /tmp/x # $D/",
         "rm '$D/'",
         r"rm \$D/",
         "rm prefix$D/x",
@@ -138,7 +138,11 @@ fn empty_rm_refuses_the_whole_invocation_in_real_shells() {
         // `set -f` means something else in zsh.
         ("D=; set -o noglob; rm -rf $D/*", "/*", Some(top)),
         ("D=; rm -rf $D/*", "", None),
-        ("D=; rm -rf first-safe-name ${D}/ /etc", "/", Some(top)),
+        (
+            "D=; rm -rf first-safe-name ${D}/ last-safe-name",
+            "/",
+            Some(top),
+        ),
         (
             "D=; rm -- safe \"$D\"/Applications",
             "/Applications",
@@ -198,6 +202,101 @@ fn empty_rm_refuses_the_whole_invocation_in_real_shells() {
                 assert_eq!(stderr.lines().count(), 1, "{label}");
             }
         }
+    }
+}
+
+#[test]
+fn empty_rm_only_interposes_written_paths_on_suspicious_direct_calls() {
+    for script in [
+        "rm file",
+        "rm -rf node_modules",
+        "rm -rf /tmp/x",
+        "rm -rf /workspace/build",
+        "rm -rf /workspace /build /data /app /tmp /mnt",
+        "rm -rf '/usr/*' /usr/\\* '/usr'/\"*\"",
+        "rm -rf '/.*' /usr/.*",
+        r"rm -rf '~' '~/somewhere' \~/x",
+        "rm -rf '$HOME' \\$HOME",
+        "cd / && rm -rf usr",
+        "sudo rm -rf /",
+        "command rm -rf /",
+        "/bin/rm -rf /",
+        "\\rm -rf /",
+        "printf '%s' 'rm -rf /'",
+        "rm -rf /; rm() { printf custom; }",
+    ] {
+        assert!(
+            matches!(guard(script), Cow::Borrowed(s) if s == script),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn empty_rm_refuses_written_paths_without_reaching_the_stand_in() {
+    let f = Fixture::new();
+    let root = "the whole computer";
+    let system = "a system folder of this computer";
+    let home = "the home folder or lies above it";
+    let contents = "everything in the home folder";
+    let path = f.home.display();
+    let parent = f.home.parent().unwrap().display();
+    let explicit_home = format!("HOME=\"$HOME\"; rm -rf '{path}'");
+    let explicit_parent = format!("HOME=\"$HOME\"; rm -rf '{parent}'");
+    let mut cases = vec![
+        ("rm -rf /", "/", root),
+        ("rm -rf /*", "/*", root),
+        ("rm -rf -- '//./'", "//./", root),
+        ("rm /usr/.. -rf", "/usr/..", root),
+        ("rm -rf -- leaf '/./usr' another-leaf", "/./usr", system),
+        ("rm -rf /lib32", "/lib32", system),
+        ("rm '/var'/* -rf", "/var/*", system),
+        ("rm -rf ~", "~", home),
+        ("rm -rf ~/", "~/", home),
+        ("rm -rf -- ~/*", "~/*", contents),
+        ("rm -rf ~/.*", "~/.*", contents),
+        ("rm -rf \"$HOME\"", "$HOME", home),
+        ("rm -rf $HOME/*", "$HOME/*", contents),
+        ("rm -rf \"${HOME}/\"*", "${HOME}/*", contents),
+        ("rm -rf -- one ~/nested/../ two", "~/nested/../", home),
+    ];
+    let path = path.to_string();
+    let parent = parent.to_string();
+    cases.extend([
+        (explicit_home.as_str(), path.as_str(), home),
+        (explicit_parent.as_str(), parent.as_str(), home),
+    ]);
+    #[cfg(target_os = "macos")]
+    cases.push(("rm -rf /Volumes/*", "/Volumes/*", system));
+    for shell in shells() {
+        for &(script, operand, reason) in &cases {
+            let result = f.run(shell, &guard(script));
+            let label = format!("{shell:?}: {script}: {result:?}");
+            assert_eq!(result.status.code(), Some(1), "{label}");
+            assert!(result.stdout.is_empty(), "{label}");
+            assert_eq!(
+                result.stderr,
+                format!("rm: \"{operand}\" is {reason}, so nothing was deleted.\n").as_bytes(),
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_rm_written_refusal_leaves_other_calls_and_custom_functions_alone() {
+    let f = Fixture::new();
+    for shell in shells() {
+        let script = "false && rm -rf /; rm '/usr/*' /tmp/x -rf";
+        let output = f.run(shell, &guard(script));
+        assert!(output.status.success(), "{shell:?}: {output:?}");
+        assert_eq!(output.stdout, b"stand-in\0/usr/*\0/tmp/x\0-rf\0");
+        assert!(output.stderr.is_empty(), "{shell:?}: {output:?}");
+
+        let script = "rm() { printf '%s' \"$*\"; }; rm -rf /";
+        let output = f.run(shell, &guard(script));
+        assert!(output.status.success(), "{shell:?}: {output:?}");
+        assert_eq!(output.stdout, b"-rf /");
     }
 }
 

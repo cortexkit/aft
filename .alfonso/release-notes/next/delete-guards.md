@@ -1,0 +1,2 @@
+- Bash, zsh and sh refuse direct `rm` commands that name the whole computer, a top-level system folder, or the home folder, its parents or its contents.
+- PowerShell refuses empty folder arguments to `cd` and blocks `Remove-Item` and its aliases from deleting a drive root, system folders or the home folder, its parents or its contents.
