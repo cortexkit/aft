@@ -22,7 +22,10 @@ async fn outside_setting_distinguishes_file_operations_and_caller_authority() {
         panic!("the fixture binds a route")
     };
     *principal_id = Some("reserved:plexus".into());
-    let mut untrusted = identity(&f.head_root, Some(stamp("matrix-untrusted", "head", None)));
+    let mut untrusted = identity(
+        &f.worker.project_root,
+        Some(stamp("matrix-untrusted", "head", None)),
+    );
     Arc::get_mut(&mut untrusted.0).unwrap().trust = BindTrust::Untrusted;
 
     let initial = f
@@ -88,6 +91,13 @@ async fn outside_setting_distinguishes_file_operations_and_caller_authority() {
                     }
                 } else if asks {
                     assert_eq!(code(&reply), "access_pending", "{context}");
+                } else if role == "untrusted" {
+                    // This route omits the structured refusal code from its reply.
+                    assert_eq!(reply["isError"], true, "{context}");
+                    assert!(
+                        text(&reply).contains("outside the project root"),
+                        "{context}"
+                    );
                 } else {
                     assert_eq!(refusal(&reply), "path_outside_root", "{context}");
                 }

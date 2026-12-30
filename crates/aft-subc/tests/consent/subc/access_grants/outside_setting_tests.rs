@@ -616,6 +616,7 @@ fn approve_folders(ctx: &AppContext, root: &Path, session: &str, folders: &[&Pat
 #[test]
 fn head_reads_its_projects_approved_folders_under_ask() {
     let (dir, ctx, head, worker) = default_fixture();
+    set_outside(&ctx, OutsideProject::Ask);
     let base = policy_path(dir.path());
     let library = base.join("library");
     std::fs::create_dir(&library).unwrap();
