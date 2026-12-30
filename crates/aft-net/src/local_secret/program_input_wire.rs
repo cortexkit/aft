@@ -218,10 +218,13 @@ struct Release {
     value: Text,
 }
 
+/// This answer releases nothing, so AFT ignores a member that it doesn't know:
+/// a newer vault can say more without an older AFT misreading it.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Approval {
     status: Text,
+    #[serde(default, deserialize_with = "present")]
+    reason: Option<Text>,
     #[serde(default, deserialize_with = "present")]
     request_id: Option<String>,
     #[serde(default, deserialize_with = "present")]
@@ -356,7 +359,10 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, Refusal<'static>> {
                     statement_b64url,
                 })
             }
-            (None, None, None) => return Err(Refusal::SecretApprovalUnavailable),
+            (None, None, None) => match approval.reason.as_ref().map(Text::as_str) {
+                Some("no_app_can_show") => Answer::ProgramInputRefused(Reason::NoAppCanShow),
+                _ => return Err(Refusal::SecretApprovalUnavailable),
+            },
             (_, _, None) => Answer::CardFiled(
                 crate::secret::wire::filed_card_result(bytes).ok_or_else(invalid)?,
             ),
@@ -574,5 +580,34 @@ mod tests {
             decode_answer(raw.as_bytes()),
             Ok(Answer::ProgramInputRefused(Reason::Unusable))
         ));
+    }
+
+    /// The Credential Vault's recording of the two answers for which no card
+    /// was filed.
+    #[test]
+    fn an_answer_without_a_card_says_whether_an_app_could_show_it() {
+        let recorded: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/program-input-unfiled-v1-pretag/unfiled.json"
+        ))
+        .unwrap();
+        let read = |answer: &serde_json::Value| decode_answer(answer.to_string().as_bytes());
+        assert!(matches!(
+            read(&recorded["approvals_unavailable"]),
+            Err(Refusal::SecretApprovalUnavailable)
+        ));
+        assert!(matches!(
+            read(&recorded["no_app_can_show"]),
+            Ok(Answer::ProgramInputRefused(Reason::NoAppCanShow))
+        ));
+        // What a later vault adds doesn't make the answer unreadable.
+        for later in [
+            json!({"status":"approval_required", "reason":"something_new"}),
+            json!({"status":"approval_required", "detail":{"apps":[]}}),
+        ] {
+            assert!(matches!(
+                read(&later),
+                Err(Refusal::SecretApprovalUnavailable)
+            ));
+        }
     }
 }

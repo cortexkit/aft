@@ -376,6 +376,7 @@ impl Broker {
                                 | Reason::Refused(_)
                                 | Reason::Unusable
                                 | Reason::StartUsed
+                                | Reason::NoAppCanShow
                                 | Reason::NoPassword
                                 | Reason::ComputerRemoved
                                 | Reason::Other(Refusal::SecretVaultFeatureOff { .. })

@@ -1,0 +1,1 @@
+- When no connected app can show the question about a saved password, the Fonso now reads that, and not that a service is unreachable.
