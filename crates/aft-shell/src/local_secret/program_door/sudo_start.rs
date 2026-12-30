@@ -495,6 +495,7 @@ async fn run_password(
                         stderr: start.descriptors.stderr.into(),
                         give_way: false,
                     },
+                    &task.paths.task_id,
                     || {
                         reply(&mut stream, Reply::Started { shown_call: Some(shown.clone()), notices })?;
                         started = true;
@@ -515,6 +516,9 @@ async fn run_password(
                 let pid = child.id();
                 let (status, stalled_input) = wait_for_sudo(&mut child, &stream);
                 let input_stalled = stalled_input.is_some();
+                if status.as_ref().is_none_or(|status| status.signal().is_some()) {
+                    sudo::stop_door_input(pid);
+                }
                 let lost_input = sudo::finish_door_input(pid);
                 let warning = (lost_input && !input_stalled && status.as_ref().is_some_and(|s| s.signal().is_none()))
                     .then_some(unread_input);
