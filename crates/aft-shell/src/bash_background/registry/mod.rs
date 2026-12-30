@@ -2,6 +2,8 @@
 
 mod agent_output;
 mod artifact_access;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) mod by_name_guard;
 mod child_exit;
 mod compact_tasks;
 mod completion;

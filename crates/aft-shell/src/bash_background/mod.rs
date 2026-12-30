@@ -1888,6 +1888,22 @@ pub fn spawn_with_secrets(
         return crate::bash_permissions::permission_required(request_id, command, scanner_report);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if remote.is_none() && !shell.is_powershell() {
+        if let Some(message) = registry::by_name_guard::refusal(
+            command,
+            session_id,
+            ctx.bash_background(),
+            &spawn_plan,
+        ) {
+            spawn_plan.cleanup_unspawned();
+            if let Some(task) = unregistered_task.as_ref() {
+                let _ = persistence::delete_resolved_task(task);
+            }
+            return Response::error(request_id, "unsafe_kill_refused", message);
+        }
+    }
+
     let cleanup_plan = spawn_plan.clone();
     // Record which saved folder grants this command's sandbox allows, so
     // revoking one of them can stop it. A build-server job runs under no

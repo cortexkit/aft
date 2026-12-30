@@ -2,12 +2,16 @@
 //! than the caller meant.
 //!
 //! All agents run as the same user, so one badly written `pkill` can end
-//! other agents' commands, servers and virtual machines. Only forms that the
-//! command text proves are refused: a pattern, option or program name that the
-//! shell computes at run time is unknown and keeps its existing handling.
+//! other agents' commands, servers and virtual machines. The text check can
+//! prove some forms are too broad. A separate process check can look up calls
+//! whose arguments are all known before the shell runs.
 
 use super::scan::{collect_commands, parse_tree};
 use super::synthetic_load::{command_name, command_word_nodes, executable_words, text};
+
+#[path = "unsafe_kill_lookup.rs"]
+mod lookup;
+pub use lookup::{lookups, Lookup};
 
 /// `bash -c` scripts nested deeper than this are not read.
 const MAX_SCRIPT_DEPTH: usize = 8;
@@ -45,7 +49,9 @@ pub fn refusal(source: &str, platform: Platform) -> Option<String> {
         return None;
     }
     let mut problems = Vec::new();
-    super::scan_limit::within(source, || judge_script(source, platform, 0, &mut problems));
+    super::scan_limit::within(source, || {
+        judge_script(source, platform, 0, &mut Scan::Text(&mut problems));
+    });
     problems
         .into_iter()
         .min_by_key(Problem::rank)
@@ -96,7 +102,7 @@ impl Word {
     /// Read `raw` as written. A pattern often ends in `$`, as in `"^name$"`,
     /// which is a plain character there, and holds `*` or `[`, which the shell
     /// passes on unchanged unless a file name matches.
-    fn read(raw: &str) -> Self {
+    fn read(raw: &str, check_globs: bool) -> Self {
         let requoted = crate::bash_parse::requote_ansi_c(raw);
         let raw = requoted.as_deref().unwrap_or(raw);
         let mut text = String::new();
@@ -137,6 +143,7 @@ impl Word {
                 (None, '~') => text.is_empty(),
                 (None, '{') => raw[at..].contains(',') || raw[at..].contains(".."),
                 (None, '(' | ')' | '<' | '>') => true,
+                (None, '*' | '?' | '[') if check_globs => true,
                 (None, _) => ch.is_whitespace(),
             };
             if computed {
@@ -158,7 +165,12 @@ impl Word {
     }
 }
 
-fn judge_script(source: &str, platform: Platform, depth: usize, problems: &mut Vec<Problem>) {
+enum Scan<'a> {
+    Text(&'a mut Vec<Problem>),
+    Lookup(&'a mut Vec<Lookup>),
+}
+
+fn judge_script(source: &str, platform: Platform, depth: usize, scan: &mut Scan<'_>) {
     // The checked parse declines text whose heredoc or word boundaries are in
     // doubt, so heredoc data is never mistaken for a command.
     let Some(tree) = parse_tree(source) else {
@@ -169,18 +181,13 @@ fn judge_script(source: &str, platform: Platform, depth: usize, problems: &mut V
     for command in commands {
         let words = command_word_nodes(source, command)
             .into_iter()
-            .map(|word| Word::read(text(source, word)))
+            .map(|word| Word::read(text(source, word), matches!(scan, Scan::Lookup(_))))
             .collect();
-        judge_command(words, platform, depth, problems);
+        judge_command(words, platform, depth, scan);
     }
 }
 
-fn judge_command(
-    mut words: Vec<Word>,
-    platform: Platform,
-    depth: usize,
-    problems: &mut Vec<Problem>,
-) {
+fn judge_command(mut words: Vec<Word>, platform: Platform, depth: usize, scan: &mut Scan<'_>) {
     // macOS volumes ignore letter case, so `PKILL` runs pkill there.
     let fold_case = platform == Platform::MacOs;
     loop {
@@ -188,6 +195,9 @@ fn judge_command(
             .iter()
             .map(|word| word.literal().map(str::to_owned))
             .collect();
+        if matches!(scan, Scan::Lookup(_)) && known.iter().any(Option::is_none) {
+            return;
+        }
         let Some((known, arguments_from_input)) = executable_words(&known, fold_case) else {
             return;
         };
@@ -220,27 +230,30 @@ fn judge_command(
             },
             "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" => {
                 if let Some(script) = shell_script(&words).filter(|_| depth < MAX_SCRIPT_DEPTH) {
-                    judge_script(script, platform, depth + 1, problems);
+                    judge_script(script, platform, depth + 1, scan);
                 }
                 return;
             }
-            "pkill" => {
-                let syntax = match platform {
-                    Platform::MacOs => &PKILL_MACOS,
-                    Platform::Linux => &PKILL_LINUX,
+            "pkill" | "killall" => {
+                let syntax = match (platform, name.as_str()) {
+                    (Platform::MacOs, "pkill") => &PKILL_MACOS,
+                    (Platform::Linux, "pkill") => &PKILL_LINUX,
+                    (Platform::MacOs, _) => &KILLALL_MACOS,
+                    (Platform::Linux, _) => &KILLALL_LINUX,
                 };
-                return judge_by_name(&name, &words, syntax, problems);
-            }
-            "killall" => {
-                let syntax = match platform {
-                    Platform::MacOs => &KILLALL_MACOS,
-                    Platform::Linux => &KILLALL_LINUX,
-                };
-                return judge_by_name(&name, &words, syntax, problems);
+                match scan {
+                    Scan::Text(problems) => judge_by_name(&name, &words, syntax, problems),
+                    Scan::Lookup(lookups) => {
+                        lookups.extend(lookup::translate(&name, &words, syntax, platform));
+                    }
+                }
+                return;
             }
             "kill" => {
-                if kill_targets_every_program(&words) {
-                    problems.push(Problem::EveryProgram { program: name });
+                if let Scan::Text(problems) = scan {
+                    if kill_targets_every_program(&words) {
+                        problems.push(Problem::EveryProgram { program: name });
+                    }
                 }
                 return;
             }

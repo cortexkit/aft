@@ -27,6 +27,8 @@ pub const OMITTED_ARGUMENTS_MARKER: &str = "…";
 
 pub use aft_base::protocol::{LiveDescendant, LiveDescendantsUnavailable};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod by_name;
 #[cfg(target_os = "macos")]
 pub mod macos_ancestry;
 
@@ -789,14 +791,20 @@ pub fn spawn_unreaped_zombie_for_test() -> Child {
 /// The command name, state and process group from `/proc/<pid>/stat`.
 #[cfg(target_os = "linux")]
 fn parse_proc_stat(stat: &str) -> Option<(String, &str, i32)> {
+    let (comm, state, _, pgrp) = proc_relationships(stat)?;
+    Some((comm.to_owned(), state, pgrp))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_relationships(stat: &str) -> Option<(&str, &str, u32, i32)> {
     let open = stat.find('(')?;
     let close = stat.rfind(") ")?;
-    let comm = stat.get(open + 1..close)?.to_string();
+    let comm = stat.get(open + 1..close)?;
     let mut fields = stat.get(close + 2..)?.split_whitespace();
     let state = fields.next()?;
-    let _ppid = fields.next()?;
+    let ppid = fields.next()?.parse().ok()?;
     let pgrp = fields.next()?.parse::<i32>().ok()?;
-    Some((comm, state, pgrp))
+    Some((comm, state, ppid, pgrp))
 }
 
 #[cfg(target_os = "linux")]
