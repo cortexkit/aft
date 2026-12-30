@@ -18,7 +18,6 @@ struct Fixture {
     offset_cases: Vec<OffsetCase>,
     invalid_offsets: Vec<Value>,
     invalid_top_k: Value,
-    allowed_surface_runtime_edits: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,13 +71,6 @@ fn backend() -> BlockBuilder {
         vec![lane],
     )
     .expect("surface backend")
-}
-
-fn workspace_root() -> PathBuf {
-    crate::test_helpers::manifest_dir()
-        .join("../..")
-        .canonicalize()
-        .expect("workspace root")
 }
 
 #[test]
@@ -136,43 +128,21 @@ fn every_agent_surface_preserves_boundary_rejections() {
 }
 
 #[test]
-fn surface_audit_locks_the_only_request_schema_change_and_runtime_hooks() {
-    let fixture = fixture();
-    assert_eq!(
-        fixture.allowed_surface_runtime_edits,
-        [
-            "offset request forwarding",
-            "per-session continuity map keyed by project root, normalized query, includeTests, and topK",
-            "one-line generation-change disclosure",
-        ]
-    );
+fn published_search_schema_pins_request_fields_and_paging_bounds() {
+    use subc_protocol::manifest::ProviderRole;
 
-    let root = workspace_root();
-    let pi = std::fs::read_to_string(root.join("packages/pi-plugin/src/tools/semantic.ts"))
-        .expect("Pi semantic surface");
-    let opencode =
-        std::fs::read_to_string(root.join("packages/opencode-plugin/src/tools/semantic.ts"))
-            .expect("OpenCode semantic surface");
-    assert!(pi.contains("if (params.offset !== undefined) req.offset = params.offset;"));
-    assert!(opencode.contains("if (offset !== undefined) rawArgs.offset = offset;"));
-    for source in [&pi, &opencode] {
-        assert!(
-            source.contains("type SearchContinuityBySession = Map<string, Map<string, string>>")
-        );
-        assert!(source.contains("previous !== undefined && previous !== generation"));
-        assert!(source.contains("GENERATION_CHANGED_DISCLOSURE"));
-        assert!(!source.contains("continuation_token"));
-        assert!(!source.contains("snapshot_generation.split"));
-        assert!(!source.contains("parseInt(snapshot_generation"));
-    }
-
-    let artifact: Value = serde_json::from_str(
-        &std::fs::read_to_string(root.join("crates/aft-subc/src/subc_tool_schemas.json"))
-            .expect("generated tool schema artifact"),
-    )
-    .expect("generated tool schema JSON");
-    let search = &artifact["search"];
-    let properties = search["properties"]
+    let manifest = aft::subc::manifest::build_manifest();
+    let search = manifest
+        .provides
+        .iter()
+        .find_map(|role| match role {
+            ProviderRole::ToolProvider { tools, .. } => {
+                tools.iter().find(|tool| tool.name == "search")
+            }
+            _ => None,
+        })
+        .expect("AFT advertises search");
+    let properties = search.schema["properties"]
         .as_object()
         .expect("search schema properties");
     // `pattern` joined the request schema with split-query search: a regex
@@ -192,8 +162,9 @@ fn surface_audit_locks_the_only_request_schema_change_and_runtime_hooks() {
         .as_str()
         .is_some_and(|description| description.contains("limits all results to that folder")));
     assert_eq!(
-        search["description"]
-            .as_str()
+        search
+            .description
+            .as_deref()
             .expect("search description")
             .matches("Use `offset`")
             .count(),

@@ -192,7 +192,7 @@ pub fn legacy_project_config_location_notice(project_root: &Path, path: &Path) -
         return None;
     }
     Some(format!(
-        "Legacy project config {} is read in place; move it to {} yourself, and use aft doctor --fix to update retired keys.",
+        "AFT reads the legacy project config at {}. Move it to {}. Run `ck doctor` to check for retired keys.",
         path.display(), canonical.display()
     ))
 }
@@ -916,7 +916,7 @@ fn legacy_project_paths_match_shared_typescript_fixtures_and_are_read_without_wr
             let notice = notice.unwrap();
             assert!(notice.contains(&path.display().to_string()));
             assert!(notice.contains(&canonical.display().to_string()));
-            assert!(notice.contains("doctor --fix"));
+            assert!(notice.contains("`ck doctor`"));
         }
     }
 }

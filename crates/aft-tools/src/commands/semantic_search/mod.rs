@@ -207,7 +207,7 @@ fn borrowed_semantic_loading_notice(exact_match_files: usize) -> String {
         ),
     }
 }
-const STALE_CLI_SNAPSHOT_WARNING: &str = "Serving the last usable standing-root CLI snapshot after its freshness could not be verified; rerun `npx @cortexkit/aft index` to refresh it.";
+const STALE_CLI_SNAPSHOT_WARNING: &str = "Serving the last usable standing-root CLI snapshot after its freshness could not be verified; rerun `ck-aft index` to refresh it.";
 /// Cap on the rank-0 full-symbol preview. Sized to absorb the follow-up zoom for
 /// virtually every real function/type so the agent doesn't re-read a file it
 /// already saw in search; a symbol exceeding it falls back to the line-budget
@@ -12490,7 +12490,7 @@ mod tests {
         let (root, ctx) = data_layer_context(project.path(), storage.path());
         let _failing = aft_engine::test_bridge::display_data::data_layer::meaning::fail_model_loads_for_test(
             &root,
-            "ONNX Runtime not found. dlopen('libonnxruntime.dylib') failed: no such file. Run `npx @cortexkit/aft doctor --fix` to install it.",
+            "ONNX Runtime not found. dlopen('libonnxruntime.dylib') failed: no such file. Run `ck doctor` to check the installation.",
         );
         wait_for_data_semantic(&ctx, |data| {
             matches!(data.status(), SemanticIndexStatus::Failed(_))
@@ -12582,7 +12582,7 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(!text.contains("doctor --fix"), "{text}");
+        assert!(!text.contains("ck doctor"), "{text}");
         assert!(!text.contains("rebuilding"), "{text}");
     }
 

@@ -130,21 +130,5 @@ mod tests {
                 );
             }
         }
-        for source in [
-            include_str!("../../../../../../packages/opencode-plugin/src/tools/bash.ts"),
-            include_str!("../../../../../../packages/opencode-plugin/src/tools/bash_watch.ts"),
-            include_str!("../../../../../../packages/pi-plugin/src/tools/bash.ts"),
-        ] {
-            for forbidden in [
-                "fs.readFile(outputPath)",
-                "fs.readFile(details.output_path)",
-                "fs.open(outputPath",
-            ] {
-                assert!(
-                    !source.contains(forbidden),
-                    "plugin artifact consumer contains raw path read: {forbidden}"
-                );
-            }
-        }
     }
 }

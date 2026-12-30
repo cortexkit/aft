@@ -63,7 +63,7 @@ fn classifies_path_queries_before_error_or_identifier_patterns() {
     for query in [
         "src/commands/grep.rs",
         "crates\\aft\\src\\lib.rs",
-        "packages/opencode-plugin/src/tools/semantic.ts",
+        "fixtures/workspace/src/tools/semantic.ts",
         "src/ERR_TIMEOUT.rs",
         "/tmp/E1234.log",
         "./foo/bar.json",

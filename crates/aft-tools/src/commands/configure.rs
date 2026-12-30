@@ -7237,7 +7237,7 @@ mod tests {
             let message = notice["message"].as_str().unwrap();
             assert!(message.contains(&project_path.display().to_string()));
             assert!(message.contains(&canonical.display().to_string()));
-            assert!(message.contains("doctor --fix"));
+            assert!(message.contains("`ck doctor`"));
         }
     }
 

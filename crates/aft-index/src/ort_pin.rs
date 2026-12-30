@@ -112,13 +112,9 @@ pub struct PinnedOrtLibrary {
 
 /// The ONNX Runtime libraries AFT accepts without an operator override.
 ///
-/// The installer in `packages/aft-bridge/src/onnx-runtime.ts` downloads and
-/// checks the main libraries under `runtimes/<rid>/native/` in Microsoft's
-/// `Microsoft.ML.OnnxRuntime` NuGet package from `api.nuget.org`. The other
-/// four NuGet libraries match the previous GitHub release builds byte for
-/// byte. On macOS the NuGet library is signed by Microsoft; the pin for the
-/// previous macOS build keeps existing managed caches usable.
-/// Bumping the installer's `ORT_VERSION` means adding the new builds here.
+/// The native installer selects libraries under `runtimes/<platform>/native/`
+/// in Microsoft's `Microsoft.ML.OnnxRuntime` NuGet package from `api.nuget.org`.
+/// The older macOS archive pin keeps existing managed caches usable.
 ///
 /// Every entry is accepted on every platform: a library built for another
 /// platform cannot load anyway, and all of them are genuine Microsoft builds.
@@ -363,8 +359,8 @@ impl AuthorizedOrtLibrary {
             // reports why the library was rejected.
             format!(
                 "onnx runtime library changed while it was being checked at {}: {detail}. \
-                 It is not used, so semantic search is unavailable. Reinstall with \
-                 `npx @cortexkit/aft doctor --fix`.",
+                 It is not used, so semantic search is unavailable. Run \
+                 `ck doctor` to check the installation.",
                 path.display()
             )
         };
@@ -453,7 +449,7 @@ pub(crate) fn open_authorized_with(
                  ORT_DYLIB_PATH was not set when this module was spawned. The supervised \
                  module loads only a pinned runtime or one named by ORT_DYLIB_PATH at \
                  spawn, never a bare library name from the loader search path. Run \
-                 `npx @cortexkit/aft doctor --fix` to install it."
+                 `ck doctor` to check the installation."
             ));
         }
         return Ok(AuthorizedOrtLibrary {
@@ -466,7 +462,7 @@ pub(crate) fn open_authorized_with(
     let unreadable = |error: std::io::Error| {
         format!(
             "{ONNX_RUNTIME_MISSING_PREFIX} cannot read '{}' to check its sha256 before \
-             loading it: {error}. Run `npx @cortexkit/aft doctor --fix` to install it.",
+              loading it: {error}. Run `ck doctor` to check the installation.",
             path.display()
         )
     };
@@ -515,8 +511,8 @@ pub(crate) fn open_authorized_with(
     // reports why the library was rejected.
     Err(format!(
         "onnx runtime library hash mismatch at {}: sha256 {sha256} is not a pinned ONNX \
-         Runtime build, so semantic search is unavailable. Reinstall with \
-         `npx @cortexkit/aft doctor --fix`, or name a runtime you trust with \
+         Runtime build, so semantic search is unavailable. Run \
+         `ck doctor`, or name a runtime you trust with \
          ORT_DYLIB_PATH in the environment AFT is started with.",
         path.display()
     ))
@@ -720,7 +716,7 @@ pub mod tests {
                 error.starts_with("onnx runtime library changed while it was being checked"),
                 "{error}"
             );
-            assert!(error.contains("npx @cortexkit/aft doctor --fix"), "{error}");
+            assert!(error.contains("`ck doctor`"), "{error}");
         } else {
             // The held file cannot be replaced at all.
             assert_eq!(swapped.get(), Some(false), "the swap was refused");
@@ -951,7 +947,7 @@ pub mod tests {
                 error.starts_with("onnx runtime library hash mismatch at"),
                 "require_pinned={require_pinned}: {error}"
             );
-            assert!(error.contains("npx @cortexkit/aft doctor --fix"), "{error}");
+            assert!(error.contains("`ck doctor`"), "{error}");
         }
     }
 
@@ -1052,80 +1048,42 @@ pub mod tests {
         )
         .expect_err("a file that cannot be hashed cannot be loaded");
         assert!(error.starts_with(ONNX_RUNTIME_MISSING_PREFIX), "{error}");
-        assert!(error.contains("doctor --fix"), "{error}");
+        assert!(error.contains("`ck doctor`"), "{error}");
     }
 
     #[test]
-    fn installer_pins_the_same_library_hashes() {
-        // Doctor uses the installer's pins and the legacy macOS pin to check a
-        // managed cache. Its accepted digests must match the loader's list.
-        let installer = Path::new(aft_base::test_support::manifest_dir())
-            .join("../../packages/aft-bridge/src/onnx-runtime.ts");
-        let Ok(source) = std::fs::read_to_string(&installer) else {
-            eprintln!("skipping: {} not present", installer.display());
-            return;
-        };
-        let mut installer_pins: Vec<_> = source
-            .split("rid: \"")
-            .skip(1)
-            .map(|record| {
-                let rid = record.split('"').next().unwrap();
-                let (_, filename) = record.split_once("libName: \"").unwrap();
-                let filename = filename.split('"').next().unwrap();
-                let (_, digest) = record.split_once("librarySha256: \"").unwrap();
-                (
-                    format!("runtimes/{rid}/native/{filename}"),
-                    digest.split('"').next().unwrap(),
-                )
-            })
-            .collect();
-        let legacy_pin = source
-            .split_once("const LEGACY_MACOS_LIBRARY_SHA256")
-            .and_then(|(_, source)| source.split('"').nth(1))
-            .expect("doctor must accept the legacy macOS library hash");
-        let mut rust_pins: Vec<_> = PINNED_ORT_LIBRARIES
-            .iter()
-            .filter(|library| library.asset.ends_with(".nupkg"))
-            .map(|library| (library.library.to_owned(), library.sha256))
-            .collect();
-        rust_pins.sort_unstable();
-        installer_pins.sort_unstable();
-        assert_eq!(installer_pins, rust_pins);
-        assert_eq!(
-            PINNED_ORT_LIBRARIES
-                .iter()
-                .filter(|pin| !pin.asset.ends_with(".nupkg"))
-                .map(|pin| pin.sha256)
-                .collect::<Vec<_>>(),
-            [legacy_pin]
-        );
-        let version = source
-            .split_once("const ORT_VERSION = \"")
-            .and_then(|(_, value)| value.split('"').next())
-            .expect("the TypeScript installer must define a pinned version");
-        assert_eq!(crate::ort_install::download_version(), version);
-    }
-
-    #[test]
-    fn pinned_list_covers_every_platform_the_installer_downloads() {
-        for library in [
-            "runtimes/osx-arm64/native/libonnxruntime.dylib",
-            "runtimes/linux-x64/native/libonnxruntime.so",
-            "runtimes/linux-arm64/native/libonnxruntime.so",
-            "runtimes/win-x64/native/onnxruntime.dll",
-            "runtimes/win-arm64/native/onnxruntime.dll",
+    fn pins_keep_accepting_082_managed_runtime_hashes() {
+        // These are the files the 0.82 installer put in shared caches.
+        for (library, sha256) in [
+            (
+                "runtimes/osx-arm64/native/libonnxruntime.dylib",
+                "0db33e160224e480c17932799d1dfaea59853b8e722b57bf61932c87e03586f0",
+            ),
+            (
+                "runtimes/linux-x64/native/libonnxruntime.so",
+                "d132535d051344ff5c64c9c200004150559049a81ed330eb4422c1962fb6b7e4",
+            ),
+            (
+                "runtimes/linux-arm64/native/libonnxruntime.so",
+                "52b2a0e75e79468404284fec38ad5ee1a7a996232274f5e1b84f3e793fb07554",
+            ),
+            (
+                "runtimes/win-x64/native/onnxruntime.dll",
+                "b95efb2113b603bbbf3f191061c5516a871ed546893c820e4f3b7b6c358dbf2a",
+            ),
+            (
+                "runtimes/win-arm64/native/onnxruntime.dll",
+                "724d81ac50b11bfaa01ab3ce01b99fb6734a4b762259a8be4395ca662ce99fe6",
+            ),
         ] {
-            let entry = PINNED_ORT_LIBRARIES
-                .iter()
-                .find(|entry| entry.library == library)
-                .unwrap_or_else(|| panic!("no pin for {library}"));
-            assert_eq!(entry.sha256.len(), 64, "{library}");
             assert!(
-                entry
-                    .sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-                "{library}: pins are lowercase hex"
+                PINNED_ORT_LIBRARIES
+                    .iter()
+                    .any(|entry| entry.version == "1.24.4"
+                        && entry.asset.ends_with(".nupkg")
+                        && entry.library == library
+                        && entry.sha256 == sha256),
+                "the pin for the 0.82 build of {library} must remain accepted"
             );
         }
     }

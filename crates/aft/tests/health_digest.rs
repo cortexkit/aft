@@ -24,19 +24,26 @@ fn canonical_name_fixture_matches_the_management_operation() {
 
 #[test]
 fn health_digest_is_absent_from_agent_tool_registries_and_descriptions() {
-    let agent_tool_surfaces = [
-        include_str!("../../aft-subc/src/subc_tool_schemas.json"),
-        include_str!("../../aft-subc/src/subc/manifest.rs"),
-        include_str!("../../../packages/opencode-plugin/src/tool-registration.ts"),
-        include_str!("../../../packages/pi-plugin/src/tool-registration.ts"),
-    ];
+    use subc_protocol::manifest::ProviderRole;
 
-    for surface in agent_tool_surfaces {
-        assert!(
-            !surface.contains(canonical_operation()),
-            "health.digest must not be added to an agent tool surface"
-        );
-    }
+    let manifest = aft::subc::manifest::build_manifest();
+    let agent_tools = manifest
+        .provides
+        .iter()
+        .find_map(|role| match role {
+            ProviderRole::ToolProvider { tools, .. } => Some(tools),
+            _ => None,
+        })
+        .expect("AFT advertises a tool-provider role");
+    assert!(agent_tools.iter().any(|tool| tool.name == "read"));
+    assert!(!serde_json::to_string(agent_tools)
+        .unwrap()
+        .contains(canonical_operation()));
+    assert!(manifest.provides.iter().any(|role| matches!(
+        role,
+        ProviderRole::ManagementSurface { operations, .. }
+            if operations.iter().any(|op| op.name == canonical_operation())
+    )));
 }
 
 #[test]

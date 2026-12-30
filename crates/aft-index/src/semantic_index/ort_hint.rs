@@ -15,23 +15,16 @@ fn suggest_removal_command(lib_path: &str) -> String {
 }
 
 /// Build the user-facing error message for an incompatible ONNX Runtime
-/// install. Extracted as a pure helper so we can unit-test the wording
-/// stability — the auto-fix recommendation must always come first because
-/// it's the only safe option, and the system-rm step must remain present
-/// because some users prefer the system-wide cleanup path.
+/// install. Put diagnostics before changes to the system library.
 pub(crate) fn format_ort_version_mismatch(version: &str, lib_name: &str) -> String {
     format!(
         "ONNX Runtime version mismatch: found v{} at '{}', but AFT requires v1.20+. \
          Solutions:\n\
-         1. Auto-fix (recommended): run `npx @cortexkit/aft doctor --fix`. \
-         This downloads AFT-managed ONNX Runtime v1.24 into AFT's storage and \
-         configures the bridge to load it instead of the system library — no \
-         changes to '{}'.\n\
+         1. Run `ck doctor` to check the installation without changing '{}'.\n\
          2. Remove the old library and restart (AFT auto-downloads the correct version on next start):\n\
          {}\n\
          3. Or install ONNX Runtime 1.24 system-wide: https://onnxruntime.ai/ \
-         (Microsoft NuGet package: https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.24.4)\n\
-         4. Run `npx @cortexkit/aft doctor` for full diagnostics.",
+         (Microsoft NuGet package: https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.24.4)",
         version,
         lib_name,
         lib_name,

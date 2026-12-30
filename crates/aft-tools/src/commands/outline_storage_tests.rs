@@ -656,36 +656,41 @@ pub fn separator() -> char {
         assert!(status.success(), "git {args:?} failed in {}", dir.display());
     }
 
-    /// AFT's own sources for a checkout of real size: the store crate's
-    /// Rust files and the bridge's TypeScript files, relative to `root`
-    /// once copied there.
+    /// Build a mixed-language checkout from the store crate and TypeScript
+    /// parser fixtures. Return the paths relative to `root`.
     #[cfg(unix)]
     fn aft_sources(root: &Path) -> Vec<String> {
-        fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        fn walk(dir: &Path, extension: &str, found: &mut Vec<PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    walk(&path, found);
-                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    walk(&path, extension, found);
+                } else if path.extension().is_some_and(|ext| ext == extension) {
                     found.push(path);
                 }
             }
         }
         let crate_dir = crate::test_support::manifest_dir();
         let repo = crate_dir.parent().unwrap().parent().unwrap();
+        let typescript = repo.join("crates/aft-index/tests/fixtures");
         let mut found = Vec::new();
-        walk(&repo.join("crates/aft-store/src"), &mut found);
-        for entry in std::fs::read_dir(repo.join("packages/aft-bridge/src")).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|extension| extension == "ts") {
-                found.push(path);
-            }
-        }
+        walk(&repo.join("crates/aft-store/src"), "rs", &mut found);
+        let rust_count = found.len();
+        walk(&typescript, "ts", &mut found);
+        assert!(
+            found.len() > rust_count,
+            "no TypeScript sources in the corpus"
+        );
         let mut sources = found
             .iter()
             .map(|path| {
-                let relative = path.strip_prefix(repo).unwrap().to_str().unwrap();
-                let relative = relative.replace('\\', "/");
+                // Treat the copied TypeScript files as project sources, not tests.
+                let relative = if let Ok(path) = path.strip_prefix(&typescript) {
+                    Path::new("typescript").join(path)
+                } else {
+                    path.strip_prefix(repo).unwrap().to_owned()
+                };
+                let relative = relative.to_str().unwrap().replace('\\', "/");
                 copy(root, path, &relative);
                 relative
             })

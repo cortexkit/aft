@@ -17,7 +17,7 @@ pub(crate) fn view_load_failure_message(error: impl std::fmt::Display) -> String
     if crate::view_disk_full::is_message(&error) {
         return error;
     }
-    format!("{error}\nThis is an AFT bug: tell the user to report it with `npx @cortexkit/aft doctor --issue`; don't run it yourself.")
+    format!("{error}\nThis is an AFT bug: tell the user to report it with `ck doctor --issue`; don't run it yourself.")
 }
 
 /// Render an index read failure as the call's error. No other index or
@@ -85,6 +85,14 @@ pub fn view_load_cause(error: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_load_failure_points_the_user_to_ck_doctor_issue() {
+        let error = "invalid view manifest: duplicate member";
+        let reply = view_load_failure_message(error);
+        assert!(reply.starts_with(error), "{reply}");
+        assert!(reply.contains("`ck doctor --issue`"), "{reply}");
+    }
 
     #[test]
     fn view_load_cause_buckets_errors_by_kind() {

@@ -486,12 +486,6 @@ fn launch_nonce_has_only_one_source_reader() {
         files.contains(&root.join(NONCE_OWNER)),
         "missing launch nonce owner: {NONCE_OWNER}"
     );
-    for package in fs::read_dir(root.join("packages")).unwrap() {
-        let src = package.unwrap().path().join("src");
-        if src.is_dir() {
-            collect(&src, &["ts", "mts", "js"], &mut files);
-        }
-    }
     files.sort();
     let mut failures = Vec::new();
     let mut scanned = 0;

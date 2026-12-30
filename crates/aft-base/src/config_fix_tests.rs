@@ -1011,7 +1011,7 @@ fn failed_user_config_migration_at_0_65_leaves_idle_key_for_refusal() {
     );
     assert_eq!(
         result.errors,
-        ["removed_config_key:views.idle_checkout_hours; run npx @cortexkit/aft doctor --fix"]
+        ["removed_config_key:views.idle_checkout_hours; run ck doctor"]
     );
 }
 
@@ -1341,7 +1341,7 @@ fn a_read_only_user_file_is_left_alone_with_a_notice() {
         notice.contains("applied their current equivalents"),
         "{notice}"
     );
-    assert!(notice.contains("doctor --fix"), "{notice}");
+    assert!(notice.contains("`ck doctor`"), "{notice}");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         TRANSLATED_USER_FILE
@@ -1371,8 +1371,8 @@ fn a_read_only_user_file_is_left_alone_with_a_notice() {
     assert_eq!(
         load(RETIRED_USER_FILE).errors,
         [
-            "removed_config_key:hoist_builtin_tools; run npx @cortexkit/aft doctor --fix",
-            "removed_config_key:search_index; run npx @cortexkit/aft doctor --fix",
+            "removed_config_key:hoist_builtin_tools; run ck doctor",
+            "removed_config_key:search_index; run ck doctor",
         ]
     );
     set_readonly(false);

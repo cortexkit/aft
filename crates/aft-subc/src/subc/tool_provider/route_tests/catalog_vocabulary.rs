@@ -63,6 +63,14 @@ fn published_catalogs_and_system_text_use_current_vocabulary() {
         }
         let answer = remote_policy::catalog(request, &identity, &ctx)
             .unwrap_or_else(|error| panic!("{surface}: {error:?}"));
+        for field in ["tools", "system_text"] {
+            assert!(
+                !answer[field]
+                    .to_string()
+                    .contains(aft_tools::commands::health_digest::HEALTH_DIGEST_OPERATION),
+                "{surface} {field} advertises the management-only health digest"
+            );
+        }
         let tools: Vec<CatalogTool> = serde_json::from_value(answer["tools"].clone()).unwrap();
         assert!(
             tools.iter().any(|tool| tool.name == witness),

@@ -1876,7 +1876,7 @@ fn check_provider_config_key(
     }
 }
 
-// Mirror the host-owned lists in packages/aft-bridge/src/config-keys.ts.
+// Old host plugins share the settings file. Ignore their host-only keys on the other host.
 const OPENCODE_ONLY_CONFIG_KEYS: &[&str] = &["auto_update"];
 const PI_ONLY_CONFIG_KEYS: &[&str] = &[];
 
@@ -5318,29 +5318,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn harness_ignored_keys_match_plugin_declarations() {
-        let source = include_str!("../../../packages/aft-bridge/src/config-keys.ts");
-        let declared = |name: &str| -> Vec<String> {
-            let prefix = format!("export const {name} = [");
-            let body = source
-                .split_once(&prefix)
-                .expect("host key declaration")
-                .1
-                .split_once(']')
-                .expect("host key list end")
-                .0;
-            body.split(',')
-                .map(str::trim)
-                .filter(|entry| !entry.is_empty())
-                .map(|entry| serde_json::from_str(entry).expect("literal host key"))
-                .collect()
-        };
-        for (harness, name) in [
-            (Harness::Pi, "OPENCODE_ONLY_KEYS"),
-            (Harness::Opencode, "PI_ONLY_KEYS"),
-        ] {
-            assert_eq!(declared(name), harness_ignored_config_keys(Some(&harness)));
-        }
+    fn harness_ignored_keys_preserve_shared_config_compatibility() {
+        assert_eq!(
+            harness_ignored_config_keys(Some(&Harness::Pi)),
+            ["auto_update"]
+        );
+        assert!(harness_ignored_config_keys(Some(&Harness::Opencode)).is_empty());
         assert!(harness_ignored_config_keys(None).is_empty());
         assert!(harness_ignored_config_keys(Some(&Harness::Runner)).is_empty());
     }
@@ -5927,7 +5910,7 @@ mod tests {
                         let note = if name == "restrict_to_project_root" {
                             feature_config::RETIRED_OUTSIDE_PROJECT_NOTE
                         } else {
-                            "run npx @cortexkit/aft doctor --fix"
+                            "run ck doctor"
                         };
                         assert_eq!(
                             resolved.errors,
@@ -7295,7 +7278,7 @@ mod tests {
         let user = resolve_config(&[tier("user", doc)]);
         assert_eq!(
             user.errors,
-            vec!["removed_config_key:views.enabled; run npx @cortexkit/aft doctor --fix"]
+            vec!["removed_config_key:views.enabled; run ck doctor"]
         );
         let project = resolve_config(&[tier("project", doc)]);
         assert!(project.errors.is_empty(), "{:?}", project.errors);
@@ -7327,7 +7310,7 @@ mod tests {
         let user = resolve_config(&[tier("user", doc)]);
         assert_eq!(
             user.errors,
-            vec!["removed_config_key:views.callgraph_copies; run npx @cortexkit/aft doctor --fix"]
+            vec!["removed_config_key:views.callgraph_copies; run ck doctor"]
         );
         let project = resolve_config(&[tier("project", doc)]);
         assert!(project.errors.is_empty(), "{:?}", project.errors);
@@ -7359,7 +7342,7 @@ mod tests {
         let user = resolve_config(&[tier("user", doc)]);
         assert_eq!(
             user.errors,
-            vec!["removed_config_key:worktree.ram_overlay; run npx @cortexkit/aft doctor --fix"]
+            vec!["removed_config_key:worktree.ram_overlay; run ck doctor"]
         );
         let project = resolve_config(&[tier("project", doc)]);
         assert!(project.errors.is_empty(), "{:?}", project.errors);
@@ -7479,9 +7462,7 @@ mod tests {
             let rejected = resolve_config_for_harness(&[user.clone()], Some(&Harness::Pi));
             assert_eq!(
                 rejected.errors,
-                [format!(
-                    "removed_config_key:{key}; run npx @cortexkit/aft doctor --fix"
-                )]
+                [format!("removed_config_key:{key}; run ck doctor")]
             );
             assert!(strict_tier_error(&user, Some(&Harness::Pi)).is_some());
 
