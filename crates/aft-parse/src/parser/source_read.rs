@@ -19,6 +19,8 @@ impl super::FileParser {
         use std::{sync::Arc, time::SystemTime};
 
         let (tree, lang) = parse_resolved_source(path, &source, lang)?;
+        #[cfg(any(test, feature = "test-support"))]
+        super::work_counters::TREE_PARSES.with(|count| count.set(count.get() + 1));
         let modules = (lang == super::LangId::Rust)
             .then(|| Arc::new(rust_modules(tree.root_node(), &source)));
         let size = source.len() as u64;

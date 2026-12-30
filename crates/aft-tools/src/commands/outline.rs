@@ -5,7 +5,6 @@ const LINE_COUNT_BYTES: u64 = 1024 * 1024;
 const ENTRY_BUDGET: usize = 10_000;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1854,41 +1853,22 @@ fn handle_outline_files_mode(
         discovery
             .files
             .retain(|file| !is_read_excluded(&excluded, Path::new(file)));
-        let mut admitted_files = Vec::new();
-        for file in std::mem::take(&mut discovery.files) {
-            let path = Path::new(&file);
-            let result = (!files_read::near_deadline())
-                .then(|| {
-                    crate::bounded_io::with_optional_read(|| {
-                        ctx.validate_discovered_outline_path(&req.id, req.session(), path)
-                    })
-                })
-                .flatten();
-            match result {
-                Some(Ok(_)) => admitted_files.push(file),
-                Some(Err(response)) if crate::access_policy::closes_path(&response) => {
-                    capture::files_problem(false);
-                    skipped_files.push(SkippedFile::new(file, "denied_floor"));
-                    discovery.ignored_entries += 1;
-                }
-                Some(Err(response)) => return response,
-                None => {
-                    // The walk is not the final leaf-policy check. Count
-                    // pending names without exposing names not yet admitted.
-                    reads.stopped = true;
-                    if !listed_files.contains(path)
-                        && outline_includes_file(ctx, path, include_tests)
-                    {
-                        reads.omitted += 1;
-                    }
-                }
-            }
+        if let Err(response) = reads.admit_leaves(
+            req,
+            ctx,
+            &mut discovery,
+            &listed_files,
+            include_tests,
+            &mut skipped_files,
+        ) {
+            return response;
         }
         // A file listed for an earlier target keeps its one row, and a folder
         // left with nothing but such files gets no row of its own.
-        let (repeated, new_files): (Vec<String>, Vec<String>) = admitted_files
-            .into_iter()
-            .partition(|file| listed_files.contains(Path::new(file)));
+        let (repeated, new_files): (Vec<String>, Vec<String>) =
+            std::mem::take(&mut discovery.files)
+                .into_iter()
+                .partition(|file| listed_files.contains(Path::new(file)));
         let listed_before = !repeated.is_empty();
         if listed_before {
             let holds_repeated = folders_holding(&repeated);
@@ -1966,6 +1946,7 @@ fn handle_outline_files_mode(
         &mut skipped_files,
         |language| language != "systemverilog",
         files_read::deadline(),
+        &mut reads.stopped,
     );
     for root in &tree_roots {
         aggregate_outline_directory(*root, &mut directory_nodes, &file_entries);
@@ -1979,8 +1960,7 @@ fn handle_outline_files_mode(
     let mut analyzed_hdl = HashSet::new();
     // Discovery has already used part of the request's read budget.
     let hdl_deadline = Instant::now() + hdl_file_symbol_budget();
-    let hdl_deadline = crate::bounded_io::current()
-        .map_or(hdl_deadline, |budget| hdl_deadline.min(budget.deadline));
+    let hdl_deadline = files_read::deadline().map_or(hdl_deadline, |at| hdl_deadline.min(at));
     let table = loop {
         // Count ordinary symbols first so optional SystemVerilog work cannot
         // exhaust the read budget before these rows are ready.
@@ -2002,6 +1982,7 @@ fn handle_outline_files_mode(
             &mut skipped_files,
             |language| language == "systemverilog",
             Some(hdl_deadline),
+            &mut reads.stopped,
         ));
         let table = format_files_table(&rows, &directory_nodes, &file_entries, table_budget);
         if table.len() <= table_budget
@@ -2240,18 +2221,8 @@ fn outline_files_mode_targets(req: &RawRequest) -> Result<Vec<String>, Response>
 }
 
 fn discover_outline_files_for_files_mode(directory: &Path) -> OutlineFileDiscovery {
-    discover_outline_files_with_options(directory, true)
-}
-
-fn outline_includes_file(ctx: &AppContext, path: &Path, include_tests: bool) -> bool {
-    include_tests
-        || !is_test_file(
-            &ctx.config()
-                .project_root
-                .as_deref()
-                .and_then(|root| relative_path_from_root(path, root))
-                .unwrap_or_else(|| path_to_slash(path)),
-        )
+    // Files mode has already admitted the walk root before checking its kind.
+    run_outline_walk(directory, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2308,9 +2279,10 @@ fn append_outline_directory_tree(
         directory_ids.insert(path, node_id);
     }
 
+    let config = ctx.config();
     for file in discovery.files {
         let path = PathBuf::from(file);
-        if !outline_includes_file(ctx, &path, include_tests) {
+        if !files_read::includes_file(config.project_root.as_deref(), &path, include_tests) {
             continue;
         }
         let Some(parent_id) = path
@@ -2320,7 +2292,11 @@ fn append_outline_directory_tree(
             continue;
         };
         let file_id = file_entries.len();
-        file_entries.push(outline_file_entry(&path, display_root, reads.read(&path)));
+        file_entries.push(outline_file_entry(
+            &path,
+            display_root,
+            reads.content(&path),
+        ));
         directory_nodes[parent_id].direct_files.push(file_id);
     }
 
@@ -2598,6 +2574,7 @@ fn populate_downloaded_file_symbols(
     skipped_files: &mut Vec<SkippedFile>,
     include_language: impl Fn(&str) -> bool,
     deadline: Option<Instant>,
+    stopped_at_deadline: &mut bool,
 ) -> Vec<serde_json::Value> {
     let mut gaps = Vec::new();
     let mut dynamic_parser = FileParser::with_symbol_cache(ctx.symbol_cache())
@@ -2629,6 +2606,8 @@ fn populate_downloaded_file_symbols(
                 entry.recovery = recovery;
             }
             FileSymbolOutcome::Skip(reason) => {
+                *stopped_at_deadline |=
+                    reason == ANALYSIS_INCOMPLETE && files_read::near_deadline();
                 capture::files_analysis_skip(reason);
                 skipped_files.push(SkippedFile::new(&entry.path, reason))
             }
@@ -2741,6 +2720,11 @@ fn populate_rendered_file_symbols(
         let snapshot = reads.sources.remove(path);
         let outline = crate::bounded_io::with_optional_read(|| {
             if let Some(snapshot) = snapshot {
+                if let Some(cached) = parser.cached_outline_for_read_source(path, &snapshot.text) {
+                    if lang != LangId::Rust || cached.modules.is_some() {
+                        return Ok(Some(cached));
+                    }
+                }
                 let parsed =
                     FileParser::parse_read_snapshot(path, snapshot.text, &snapshot.metadata, lang)?;
                 return outline_from_parsed(path, &mut parser, parsed).map(Some);
@@ -3759,6 +3743,10 @@ fn discover_outline_files_with_options(
     if !crate::context::confinement::admits_walk_root(directory) {
         return OutlineFileDiscovery::default();
     }
+    run_outline_walk(directory, breadth_first)
+}
+
+fn run_outline_walk(directory: &Path, breadth_first: bool) -> OutlineFileDiscovery {
     let initial = OutlineFileDiscovery::default();
     let deadline = files_read::deadline();
     let (mut discovery, partial) =
@@ -7478,10 +7466,9 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
         {
             std::fs::write(path, "export function ok() {}\nconst bad = ;\n").unwrap();
         }
-        let before = crate::parser::work_counters::FILE_PARSE_READS.with(|count| count.get());
+        let before = crate::parser::work_counters::tree_parses();
+        let reads_before = crate::parser::work_counters::FILE_PARSE_READS.with(|count| count.get());
         let partial = handle_outline_files_mode(&request, &ctx, budget);
-        let parse_reads =
-            crate::parser::work_counters::FILE_PARSE_READS.with(|count| count.get()) - before;
         assert!(partial.success, "{partial:?}");
         assert_eq!(partial.data["rollup_count"], 1, "{partial:?}");
         let skipped = partial.data["skipped_files"].as_array().unwrap();
@@ -7490,7 +7477,11 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
             &vec![serde_json::json!({"file":"unparseable.md", "reason":"parse_error"})],
             "{partial:?}"
         );
-        assert_eq!(parse_reads, 10, "nine recovered files and one failed file");
+        assert_eq!(crate::parser::work_counters::tree_parses() - before, 9);
+        assert_eq!(
+            crate::parser::work_counters::FILE_PARSE_READS.with(|count| count.get()),
+            reads_before
+        );
     }
 
     /// Multi-file outline checks each file's syntax and then extracts its
