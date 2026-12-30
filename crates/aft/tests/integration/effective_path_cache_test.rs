@@ -14,9 +14,7 @@ use serde_json::{json, Value};
 
 const LIVENESS_CEILING: Duration = Duration::from_secs(30);
 
-fn aft_binary() -> PathBuf {
-    crate::test_helpers::aft_binary::source_binary()
-}
+use crate::test_helpers::aft_binary::{source_binary, source_pipe_binary};
 
 fn write_executable(path: &Path, body: &str) {
     crate::test_helpers::executable_cache::link_cached_executable(path, body.as_bytes()).unwrap();
@@ -93,7 +91,7 @@ fn wait_with_liveness_ceiling(
 }
 
 fn run_ping(storage: &Path, home: &Path, candidates: &OsStr, marker: &Path) -> Value {
-    let mut child = Command::new(aft_binary())
+    let mut child = Command::new(source_pipe_binary())
         .env("AFT_CACHE_DIR", storage)
         .env("AFT_TEST_RAW_PATH", "0")
         .env("AFT_TEST_LOGIN_SHELL_CANDIDATES", candidates)
@@ -126,7 +124,7 @@ fn run_bash_get_path(
     marker: &Path,
     output_path: &Path,
 ) -> Value {
-    let mut child = Command::new(aft_binary())
+    let mut child = Command::new(source_pipe_binary())
         .env("AFT_CACHE_DIR", storage)
         .env("AFT_TEST_RAW_PATH", "0")
         .env("AFT_TEST_LOGIN_SHELL_CANDIDATES", candidates)
@@ -439,7 +437,7 @@ fn cache_hit_does_not_start_a_refresh_helper_for_warmup() {
 
     // Missing --root makes warmup exit immediately after startup, without
     // giving a detached refresh time to finish as a side effect of indexing.
-    let child = Command::new(aft_binary())
+    let child = Command::new(source_binary())
         .arg("warmup")
         .env("AFT_CACHE_DIR", &storage)
         .env("AFT_TEST_RAW_PATH", "0")
@@ -493,7 +491,7 @@ fn cache_hit_starts_a_detached_refresh_helper_in_production() {
     let initial = fs::read(&cache).unwrap();
     fs::remove_dir(&deleted).unwrap();
 
-    let mut child = Command::new(aft_binary())
+    let mut child = Command::new(source_pipe_binary())
         .env("AFT_CACHE_DIR", &storage)
         .env("AFT_TEST_RAW_PATH", "0")
         .env("AFT_TEST_DISABLE_FILE_WATCHER", "1")
@@ -553,7 +551,7 @@ fn a_changed_start_file_reaches_commands_and_formatters_of_a_running_aft() {
     }
     fs::write(home.join(".bashrc"), "PATH=\"$PATH:/first/tools\"\n").unwrap();
     write_executable(&shell, "#!/bin/sh\n. \"$HOME/.bashrc\"\neval \"$2\"\n");
-    let mut child = Command::new(aft_binary())
+    let mut child = Command::new(source_pipe_binary())
         .env("AFT_CACHE_DIR", fixture.path().join("storage"))
         .env("AFT_TEST_RAW_PATH", "0")
         .env("AFT_DISABLE_WELL_KNOWN_LOOKUP", "1")

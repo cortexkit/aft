@@ -1,10 +1,18 @@
-use crate::pipe::commands;
+pub(crate) mod commands;
 #[cfg(feature = "test-hooks")]
 use crate::{conformance_custody_gate, conformance_read_gate};
 use aft::context::AppContext;
 use aft::protocol::{RawRequest, Response};
 
 pub(crate) type Dispatch = fn(RawRequest, &AppContext) -> Response;
+
+pub(crate) fn cancelled_deferred_response(request_id: &str, command: &str) -> Response {
+    Response::error(
+        request_id,
+        "request_cancelled",
+        format!("{command} request cancelled because its route closed."),
+    )
+}
 
 #[cfg(test)]
 thread_local! {
@@ -275,6 +283,7 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
     }
 }
 
+#[cfg(feature = "stdin-loop")]
 pub(crate) fn attach_command_for_request(req: &RawRequest) -> String {
     if req.command == "tool_call" {
         req.params

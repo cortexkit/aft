@@ -76,7 +76,8 @@ fn checkout_path_guard_allows_runtime_reads_and_relative_includes() {
 
 fn binary_path_violations(tests: &Path) -> Vec<PathBuf> {
     let forbidden =
-        regex::Regex::new(r#"\b(?:env|option_env)\s*!\s*\(\s*"CARGO_BIN_EXE_aft""#).unwrap();
+        regex::Regex::new(r#"\b(?:env|option_env)\s*!\s*\(\s*"CARGO_BIN_EXE_aft(?:-pipe)?""#)
+            .unwrap();
     let mut sources = Vec::new();
     rust_sources(tests, &mut sources);
     sources.sort();
@@ -95,7 +96,7 @@ fn integration_tests_do_not_embed_aft_binary_path() {
     let violations = binary_path_violations(&tests);
     assert!(
         violations.is_empty(),
-        "use aft_binary::source_binary() instead: {violations:?}"
+        "use the test_helpers::aft_binary resolvers instead: {violations:?}"
     );
 }
 
@@ -124,14 +125,17 @@ fn binary_path_guard_detects_macros_except_in_shared_helper() {
     let tests = root.path();
     std::fs::create_dir_all(tests.join("helpers")).unwrap();
     std::fs::create_dir_all(tests.join("nested")).unwrap();
-    let source = format!("env!(\"{}\")", "CARGO_BIN_EXE_aft");
-    std::fs::write(tests.join("helpers/aft_binary.rs"), &source).unwrap();
+    let source =
+        ["CARGO_BIN_EXE_aft", "CARGO_BIN_EXE_aft-pipe"].map(|name| format!("env!(\"{name}\")"));
+    std::fs::write(tests.join("helpers/aft_binary.rs"), source.join("\n")).unwrap();
     assert!(binary_path_violations(tests).is_empty());
-    std::fs::write(tests.join("nested/test.rs"), &source).unwrap();
-    assert_eq!(
-        binary_path_violations(tests),
-        [PathBuf::from("nested/test.rs")]
-    );
+    for source in source {
+        std::fs::write(tests.join("nested/test.rs"), source).unwrap();
+        assert_eq!(
+            binary_path_violations(tests),
+            [PathBuf::from("nested/test.rs")]
+        );
+    }
 }
 
 fn manifest(directory: &Path) -> toml::Value {

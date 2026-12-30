@@ -16,8 +16,13 @@ mod shared_test_env;
 
 // Shared test helpers for integration tests.
 //
-// Provides `AftProcess` — a handle to a running aft binary with piped I/O —
+// Provides `AftProcess` — a handle to a running aft-pipe binary with piped I/O —
 // and `fixture_path` for resolving test fixture files.
+
+#[cfg(not(feature = "stdin-loop"))]
+compile_error!(
+    "tests that use the stdin loop require --features stdin-loop (enabled by test-hooks)"
+);
 
 #[allow(unused_imports)]
 pub(crate) use shared_test_env::{
@@ -517,7 +522,7 @@ impl AftProcess {
         removed: &[&str],
         cwd: Option<&Path>,
     ) -> Self {
-        let binary = aft_binary::aft_binary();
+        let binary = aft_binary::aft_pipe_binary();
         Self::spawn_binary_inner(&binary, envs, removed, cwd)
     }
 

@@ -39,14 +39,10 @@ fn health_digest_is_absent_from_agent_tool_registries_and_descriptions() {
     }
 }
 
-fn aft_binary() -> std::path::PathBuf {
-    crate::test_helpers::aft_binary::source_binary()
-}
-
 #[test]
 fn management_operation_dispatches_without_agent_text() {
     let cache_dir = tempfile::tempdir().expect("create isolated cache directory");
-    let mut child = Command::new(aft_binary())
+    let mut child = Command::new(crate::test_helpers::aft_binary::source_pipe_binary())
         .env("AFT_CACHE_DIR", cache_dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

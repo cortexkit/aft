@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use aft::context::{confinement, AppContext};
 use aft::protocol::Response;
+#[cfg(feature = "stdin-loop")]
 use aft::response_finalize::DispatchOutcome;
 use aft_base::call_places::test_hook::{before, is_waiting, Step};
 use aft_base::config::OutsideProject;
@@ -47,6 +48,7 @@ fn direct_read() -> serde_json::Value {
     serde_json::json!({"id": "judged-read", "command": "read", "file": "folder/file.txt"})
 }
 
+#[cfg(feature = "stdin-loop")]
 fn immediate(outcome: DispatchOutcome) -> Response {
     match outcome {
         DispatchOutcome::Immediate(response) => response,
@@ -54,6 +56,7 @@ fn immediate(outcome: DispatchOutcome) -> Response {
     }
 }
 
+#[cfg(feature = "stdin-loop")]
 #[test]
 fn a_read_sent_directly_is_compared_with_its_check() {
     // The shell command is answered with a file read.

@@ -566,8 +566,8 @@ if phase_enabled lib; then
   # of the unit inventory. Other callers keep the original whole-suite command.
   if ! phase_enabled lib-shard; then
     if [[ "$unit_runner" == "nextest" ]]; then
-      run_phase "cargo nextest run --features wasm-grammars --workspace --lib --bins --profile gate" \
-        gate_cargo nextest run --features wasm-grammars --workspace --lib --bins --profile gate -- \
+      run_phase "cargo nextest run --features wasm-grammars,stdin-loop --workspace --lib --bins --profile gate" \
+        gate_cargo nextest run --features wasm-grammars,stdin-loop --workspace --lib --bins --profile gate -- \
           --skip platform_verifier_tls_client_subprocess
     else
       # Lib tests that exercise the native sandbox launch the real CLI.
@@ -585,8 +585,8 @@ if phase_enabled lib; then
         exit 1
       fi
       AFT_TEST_AFT_BINARY="$lib_aft_binary" \
-        run_phase "cargo test --features wasm-grammars --workspace --lib --bins --quiet" \
-          gate_cargo test --features wasm-grammars --workspace --lib --bins --quiet -- \
+        run_phase "cargo test --features wasm-grammars,stdin-loop --workspace --lib --bins --quiet" \
+          gate_cargo test --features wasm-grammars,stdin-loop --workspace --lib --bins --quiet -- \
             --skip platform_verifier_tls_client_subprocess
     fi
   fi

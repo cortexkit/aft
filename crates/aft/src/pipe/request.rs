@@ -3,8 +3,8 @@ use super::{
     wake_standalone_loop_for_deferred_response,
 };
 use crate::dispatch::{
-    attach_command_for_request, run_with_history, standalone_history_inputs, tool_call_name,
-    with_standalone_history, Dispatch,
+    attach_command_for_request, cancelled_deferred_response, run_with_history,
+    standalone_history_inputs, tool_call_name, with_standalone_history, Dispatch,
 };
 use aft::config::Config;
 use aft::context::AppContext;
@@ -45,14 +45,6 @@ pub(super) fn deferred_tool_call_name(req: &RawRequest) -> Option<&str> {
 
 fn is_semantic_search_request(req: &RawRequest) -> bool {
     req.command == "semantic_search" || tool_call_name(req).is_some_and(|name| name == "search")
-}
-
-pub(super) fn cancelled_deferred_response(request_id: &str, command: &str) -> Response {
-    Response::error(
-        request_id,
-        "request_cancelled",
-        format!("{command} request cancelled because its route closed."),
-    )
 }
 
 fn handle_dispatch_deferred(

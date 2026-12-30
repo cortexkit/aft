@@ -51,14 +51,9 @@ retries = 1
 filter = 'test(/^lsp_commands_test::standalone_ndjson_polls_cold_navigation_off_the_input_loop$/)'
 retries = 1
 
-# Flake observed 2026-08-26: watcher_filter binary test family.
+# Retry the watcher filter tests, which can fail intermittently on file events.
 [[profile.gate.overrides]]
-filter = 'binary(=aft) and test(/^watcher_filter_tests::/)'
-retries = 1
-
-# Flake observed 2026-08-26: graceful_shutdown binary test family.
-[[profile.gate.overrides]]
-filter = 'binary(=aft) and test(/^graceful_shutdown_search_index_tests::/)'
+filter = 'package(=agent-file-tools) and kind(lib) and test(/^pipe::watcher_filter_tests::/)'
 retries = 1
 
 # Explicit no-retry guard recorded 2026-08-26 for the storm latency family.

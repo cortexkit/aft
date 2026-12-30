@@ -1,5 +1,5 @@
-use std::io::Read;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,15 @@ fn run(args: &[&str]) -> Invocation {
 }
 
 fn run_with_storage(args: &[&str], storage_is_directory: bool) -> Invocation {
+    run_binary(aft_binary::aft_binary(), args, storage_is_directory, None)
+}
+
+fn run_binary(
+    binary: PathBuf,
+    args: &[&str],
+    storage_is_directory: bool,
+    open_input: Option<&[u8]>,
+) -> Invocation {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let storage = root.path().join("storage");
@@ -26,7 +35,7 @@ fn run_with_storage(args: &[&str], storage_is_directory: bool) -> Invocation {
     } else {
         std::fs::write(&storage, "not a directory").unwrap();
     }
-    let mut command = Command::new(aft_binary::aft_binary());
+    let mut command = Command::new(binary);
     command
         .args(args)
         .env_clear()
@@ -40,7 +49,11 @@ fn run_with_storage(args: &[&str], storage_is_directory: bool) -> Invocation {
         .env("XDG_STATE_HOME", home.join("state"))
         .env("AFT_STORAGE_DIR", &storage)
         .current_dir(root.path())
-        .stdin(Stdio::null())
+        .stdin(if open_input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if args == ["--manifest"] {
@@ -52,6 +65,15 @@ fn run_with_storage(args: &[&str], storage_is_directory: bool) -> Invocation {
         }
     }
     let mut child = command.spawn().unwrap();
+    // Keep the pipe open until the child exits, so EOF cannot hide an stdin read.
+    let mut stdin = child.stdin.take();
+    if let Some(input) = open_input {
+        let result = stdin.as_mut().unwrap().write_all(input);
+        // AFT is allowed to exit before its caller finishes writing.
+        if let Err(error) = result {
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+        }
+    }
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let output = std::thread::scope(|scope| {
@@ -111,7 +133,7 @@ fn assert_usage(text: &str) {
         Some("AFT — Agent Foundational Toolkit")
     );
     assert!(text.contains("Usage: aft"), "{text}");
-    assert!(text.contains("harness plugin"), "{text}");
+    assert!(!text.contains("harness plugin"), "{text}");
     assert!(text.contains("CortexKit daemon"), "{text}");
     assert!(text.contains("--subc <connection-file>"), "{text}");
     assert!(
@@ -142,6 +164,50 @@ fn aft_owned_commands() -> impl Iterator<Item = &'static CliCommand> {
     COMMANDS
         .iter()
         .filter(|level| !level.path.starts_with("gh-shim"))
+}
+
+#[test]
+fn aft_without_arguments_rejects_stdin_before_startup() {
+    for input in [&b""[..], &b"{\"id\":\"1\",\"command\":\"ping\"}\n"[..]] {
+        let invocation = run_binary(aft_binary::aft_binary(), &[], true, Some(input));
+        assert_eq!(
+            invocation.output.status.code(),
+            Some(2),
+            "{:?}",
+            invocation.output
+        );
+        assert!(
+            invocation.output.stdout.is_empty(),
+            "{:?}",
+            invocation.output
+        );
+        assert_eq!(
+            invocation.output.stderr,
+            b"aft: this version runs as part of CortexKit. Set it up with \"ck setup --with aft\".\n"
+        );
+        assert_no_startup_files(&invocation);
+    }
+}
+
+#[test]
+fn aft_pipe_answers_ping_while_aft_refuses_it() {
+    assert_ne!(
+        aft_binary::source_binary(),
+        aft_binary::source_pipe_binary()
+    );
+    let mut pipe = crate::test_helpers::AftProcess::spawn();
+    assert_eq!(
+        pipe.send(r#"{"id":"same-request","command":"ping"}"#),
+        serde_json::json!({"id":"same-request","command":"pong","success":true}),
+    );
+    let aft = run_binary(
+        aft_binary::aft_binary(),
+        &[],
+        true,
+        Some(b"{\"id\":\"same-request\",\"command\":\"ping\"}\n"),
+    );
+    assert_eq!(aft.output.status.code(), Some(2), "{:?}", aft.output);
+    assert!(aft.output.stdout.is_empty());
 }
 
 #[test]
@@ -591,6 +657,44 @@ fn offline_manifest_matches_the_base_registration_manifest() {
     let expected = serde_json::to_value(aft::subc::manifest::build_manifest()).unwrap();
     assert_eq!(actual, expected);
     assert_no_startup_files(&invocation);
+}
+
+#[test]
+fn offline_manifest_keeps_the_build_provenance_of_each_program() {
+    let expected = match (
+        std::env::var("AFT_EXPECT_MANIFEST_SHA").ok(),
+        std::env::var("AFT_EXPECT_MANIFEST_ABSENCE_REASON").ok(),
+    ) {
+        (Some(sha), None) => Some(serde_json::json!({"build_git_sha": sha})),
+        (None, Some(reason)) => Some(serde_json::json!({"build_git_sha_absence_reason": reason})),
+        (None, None) => None,
+        (Some(_), Some(_)) => panic!("expected a commit or an absence reason, not both"),
+    };
+    for binary in [aft_binary::aft_binary(), aft_binary::aft_pipe_binary()] {
+        let invocation = run_binary(binary, &["--manifest"], true, None);
+        assert!(
+            invocation.output.status.success(),
+            "{:?}",
+            invocation.output
+        );
+        assert!(
+            invocation.output.stderr.is_empty(),
+            "{:?}",
+            invocation.output
+        );
+        let actual: serde_json::Value = serde_json::from_slice(&invocation.output.stdout).unwrap();
+        if let Some(expected) = &expected {
+            assert_eq!(actual["provenance"], *expected);
+        } else {
+            let provenance = actual["provenance"].as_object().unwrap();
+            assert_eq!(provenance.len(), 1, "{provenance:?}");
+            assert!(
+                provenance.contains_key("build_git_sha")
+                    || provenance.contains_key("build_git_sha_absence_reason")
+            );
+        }
+        assert_no_startup_files(&invocation);
+    }
 }
 
 /// The reader of `aft … | head -1` can be gone before AFT prints anything.

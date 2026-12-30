@@ -1,6 +1,6 @@
 //! Legacy command behavior retained in the shared dispatcher for compatibility.
 
-use super::request::cancelled_deferred_response;
+use super::cancelled_deferred_response;
 use aft::context::{AppContext, SemanticIndexStatus};
 use aft::protocol::{EchoParams, RawRequest, Response};
 use std::thread;
@@ -63,7 +63,7 @@ pub(crate) fn handle_echo(req: &RawRequest) -> Response {
 }
 
 /// Optional readiness wait used by semantic-search test runs.
-pub(super) fn wait_for_semantic_index_before_search(
+pub(crate) fn wait_for_semantic_index_before_search(
     req: &RawRequest,
     ctx: &AppContext,
 ) -> Option<Response> {

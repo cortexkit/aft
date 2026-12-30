@@ -1,4 +1,3 @@
-pub(crate) mod commands;
 mod request;
 mod standalone_database_retry;
 mod standalone_input;
@@ -51,7 +50,7 @@ const PARSE_ERROR_LOG_BYTES: usize = 200;
 
 /// Serve the standalone NDJSON protocol on the process's stdin and stdout.
 /// The caller performs process-wide startup before handing over the dispatcher.
-pub(crate) fn run(dispatch: Dispatch) {
+pub fn run(dispatch: Dispatch) {
     let app = App::default_shared();
     let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), Config::default()));
     aft::config_live::reload_file_history(

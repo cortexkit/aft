@@ -1,11 +1,12 @@
 #[cfg(unix)]
 use crate::startup::exit_after_log_flush;
+#[cfg(any(not(unix), feature = "stdin-loop"))]
 use aft::bash_background::BgTaskRegistry;
 use aft::context::AppContext;
 use aft::lsp::child_registry::LspChildRegistry;
 use std::sync::Arc;
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "stdin-loop"))]
 pub(crate) fn install_signal_handler(
     bg_registries: Vec<BgTaskRegistry>,
     lsp_children: LspChildRegistry,

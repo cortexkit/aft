@@ -1,9 +1,9 @@
-use super::commands::wait_for_semantic_index_before_search;
 use super::request::{
     deferred_tool_call_name, handle_cancel_request, offloads_full_validation,
     DEFERRED_DISPATCH_PROBE,
 };
 use super::{attach_command_for_request, write_ready_pending_to_writer, write_response_to_writer};
+use crate::dispatch::commands::wait_for_semantic_index_before_search;
 use crate::dispatch::dispatch;
 use aft::config::{Config, SemanticBackend, SemanticBackendConfig};
 use aft::context::{AppContext, SemanticIndexStatus};
