@@ -1,1 +1,0 @@
-- **If you update from 0.79.0 or older,** commands that a Fonso is running with sign-in cards or a saved key end during this update. From 0.80.0 on, they survive every later one.

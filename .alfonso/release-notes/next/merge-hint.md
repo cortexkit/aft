@@ -1,1 +1,0 @@
-- When a merge or rebase stops at conflicts, the Fonso is told that the `conflicts` tool shows all of them in one call.

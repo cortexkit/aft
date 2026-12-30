@@ -1,1 +1,0 @@
-- The plugins for OpenCode and Pi are ready for AFT 1.0: if the CortexKit service on your computer already runs it, they go on with their own program and tell you once.
