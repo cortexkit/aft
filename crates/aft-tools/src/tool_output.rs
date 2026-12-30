@@ -104,14 +104,12 @@ pub fn cap(ctx: &AppContext, session: &str, tool: &str, response: &Response, tex
 
 /// Cap rendered text using the caller's existing output-retention scope.
 pub fn cap_with_scope(scope: &OutputScope, tool: &str, response: &Response, text: &mut String) {
-    let footer = if response.data["task_id"].is_string() {
-        crate::bash_background::conflict_hint::footer(text)
-            .unwrap_or_default()
-            .to_owned()
+    let footer_len = if response.data["task_id"].is_string() {
+        crate::bash_background::conflict_hint::footer(text).map_or(0, str::len)
     } else {
-        String::new()
+        0
     };
-    text.truncate(text.len() - footer.len());
+    let footer = text.split_off(text.len() - footer_len);
     cap_body_with_scope(scope, tool, response, text, &footer);
     text.push_str(&footer);
 }
