@@ -89,6 +89,8 @@ pub fn verify_binary() -> Result<(), std::path::PathBuf> {
 #[cfg(unix)]
 mod input;
 #[cfg(unix)]
+mod output;
+#[cfg(unix)]
 mod sign;
 
 #[cfg(unix)]
@@ -436,7 +438,7 @@ struct Marker {
 
 #[cfg_attr(not(unix), allow(dead_code))]
 impl Marker {
-    fn feed(&mut self, bytes: &[u8]) -> (usize, Vec<u8>) {
+    fn feed(&mut self, bytes: &[u8], release_available: bool) -> (usize, Vec<u8>) {
         self.pending.extend_from_slice(bytes);
         let mut count = 0;
         let mut output = Vec::new();
@@ -450,7 +452,13 @@ impl Marker {
         }
         // Output filtering starts only after the caller has handled the first
         // marker. Keeping the final marker-length suffix also hides split retries.
-        if self.pending.len() >= self.bytes.len() {
+        if release_available {
+            let keep = (1..self.bytes.len().min(self.pending.len() + 1))
+                .rev()
+                .find(|&n| self.pending.ends_with(&self.bytes[..n]))
+                .unwrap_or(0);
+            output.extend(self.pending.drain(..self.pending.len() - keep));
+        } else if self.pending.len() >= self.bytes.len() {
             let end = self.pending.len() - self.bytes.len() + 1;
             output.extend(self.pending.drain(..end));
         }
@@ -486,6 +494,7 @@ mod execution {
         refusal: Mutex<Option<super::super::refusal::SudoRefusal>>,
         stalled_input: Mutex<Option<File>>,
         input_accounting: Option<Arc<super::input::Accounting>>,
+        forwarding: Option<Arc<output::Forwarding>>,
     }
 
     impl Capture {
@@ -542,7 +551,13 @@ mod execution {
             return Poll::Ready(None);
         };
         let done = capture.done.load(Ordering::Acquire);
-        if !done && Instant::now() < capture.request_drain() {
+        if (!done
+            || capture
+                .forwarding
+                .as_ref()
+                .is_some_and(|relay| !relay.done()))
+            && Instant::now() < capture.request_drain()
+        {
             return Poll::Pending;
         }
         let capture = captures.remove(&pid).expect("capture is registered");
@@ -592,7 +607,10 @@ mod execution {
             .get()
             .and_then(|captures| captures.lock().ok()?.get(&pid).cloned())
         {
-            capture.request_drain();
+            let deadline = capture.request_drain();
+            if let Some(relay) = &capture.forwarding {
+                relay.stop_at(deadline);
+            }
         }
     }
 
@@ -781,12 +799,25 @@ mod execution {
         let log = handoff.approved.card_log();
         // If a start fails, dropping the approval may still withdraw its card.
         let _runtime = runtime().enter();
-        start_inner(handoff, io, before_spawn).map_err(|refusal| log.refuse(refusal))
+        start_inner(handoff, io, None, before_spawn).map_err(|refusal| log.refuse(refusal))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn start_at_door(
+        handoff: Handoff,
+        io: StartIo<'_>,
+        task_id: &str,
+        before_spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<crate::posix_spawn::Child> {
+        let log = handoff.approved.card_log();
+        let _runtime = runtime().enter();
+        start_inner(handoff, io, Some(task_id), before_spawn).map_err(|refusal| log.refuse(refusal))
     }
 
     fn start_inner(
         mut handoff: Handoff,
         io: StartIo<'_>,
+        door_task_id: Option<&str>,
         before_spawn: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<crate::posix_spawn::Child> {
         use std::os::fd::{AsRawFd, OwnedFd};
@@ -813,6 +844,32 @@ mod execution {
                 ),
                 None => (executable, observer),
             };
+        let (stdout, stderr, door, direct) = if let Some(task_id) = door_task_id {
+            let failed = || nothing(NothingGiven::SudoNotStarted);
+            let sink = || {
+                handoff
+                    .registry
+                    .local_secret_output_sink(&handoff.session, task_id)
+                    .filter(|sink| !sink.ended())
+                    .ok_or_else(failed)
+            };
+            let output::Prepared {
+                stdout,
+                stderr,
+                error,
+                relay,
+                forwarding,
+            } = output::Prepared::new(io.stdout, io.stderr, sink()?, sink()?)
+                .map_err(|_| failed())?;
+            (
+                stdout,
+                Stdio::from(stderr),
+                Some((error, relay, forwarding)),
+                None,
+            )
+        } else {
+            (io.stdout, Stdio::piped(), None, Some(io.stderr))
+        };
         let mut cmd = Command::new(executable);
         cmd.args(&handoff.argv[1..])
             .env_clear()
@@ -820,8 +877,8 @@ mod execution {
             .env("LC_ALL", "C")
             .env("SUDO_PROMPT", &marker)
             .stdin(Stdio::piped())
-            .stdout(io.stdout)
-            .stderr(Stdio::piped());
+            .stdout(stdout)
+            .stderr(stderr);
         if io.directory.is_none() {
             cmd.current_dir(io.workdir);
         }
@@ -911,10 +968,15 @@ mod execution {
                 None,
             ),
         };
-        let error = child
-            .stderr
-            .take()
-            .ok_or(nothing(NothingGiven::HandoffFailed))?;
+        let (error, relay, forwarding) = if let Some((error, relay, forwarding)) = door {
+            (error, Some(relay), Some(forwarding))
+        } else {
+            let error = child
+                .stderr
+                .take()
+                .ok_or(nothing(NothingGiven::HandoffFailed))?;
+            (File::from(OwnedFd::from(error)), None, None)
+        };
         let mut initial_latch = Latch {
             pid,
             start: None,
@@ -929,6 +991,7 @@ mod execution {
             refusal: Mutex::new(None),
             stalled_input: Mutex::new(None),
             input_accounting: command_input.as_ref().map(super::input::Input::accounting),
+            forwarding,
         });
         CAPTURES
             .get_or_init(Mutex::default)
@@ -958,7 +1021,8 @@ mod execution {
                 marker,
                 input,
                 error,
-                io.stderr,
+                direct,
+                relay,
                 command_input,
                 started,
                 latch,
@@ -984,8 +1048,9 @@ mod execution {
         handoff: Handoff,
         marker: String,
         input: File,
-        mut error: std::process::ChildStderr,
-        mut output: File,
+        error: File,
+        mut output: Option<File>,
+        mut relay_output: Option<output::Stderr>,
         mut command_input: Option<super::input::Input>,
         started: Instant,
         latch: Arc<Mutex<Latch>>,
@@ -996,9 +1061,12 @@ mod execution {
     ) -> Option<Refusal<'static>> {
         use std::os::fd::AsRawFd;
         let fd = error.as_raw_fd();
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        let door = capture.forwarding.as_deref();
+        if door.is_none() && unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
             return Some(nothing(NothingGiven::HandoffFailed));
         }
+        let mut error = Some(error);
+        let mut registry = Some(handoff.registry);
         let mut approved = Some(handoff.approved);
         let mut input = Some(input);
         let mut parser = Marker {
@@ -1014,17 +1082,27 @@ mod execution {
         let mut chunk = [0u8; 4096];
         let mut failure = None;
         loop {
-            if capture
-                .drain_deadline
-                .get()
-                .is_some_and(|deadline| Instant::now() >= *deadline)
+            let draining_door = door.is_some() && capture.draining();
+            if door.is_some_and(output::Forwarding::stopped)
+                || (door.is_none()
+                    && capture
+                        .drain_deadline
+                        .get()
+                        .is_some_and(|deadline| Instant::now() >= *deadline))
             {
                 break;
             }
-            let safe = latch
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .check(observer);
+            if draining_door {
+                // The direct child was reaped (or Stop was requested). Only
+                // the pipe may outlive that start; stop inspecting its PID.
+                drop(registry.take());
+                drop(command_input.take());
+            }
+            let safe = !draining_door
+                && latch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .check(observer);
             if !safe || capture.draining() {
                 drop(approved.take());
                 if command_input.is_none() || capture.draining() {
@@ -1038,10 +1116,25 @@ mod execution {
                     break;
                 }
             }
-            let stderr = if stderr_eof {
+            if let Some(door) = door.filter(|_| approved.is_none() || seen) {
+                door.ready();
+            }
+            if relay_output.as_ref().is_some_and(output::Stderr::closed) {
+                // Closing the read end, not just discarding bytes, propagates
+                // a closed client stderr to the program that is writing it.
+                drop(error.take());
+                stderr_eof = true;
+            }
+            let stderr = if !relay_output.as_mut().is_none_or(output::Stderr::ready) {
                 Err(std::io::ErrorKind::WouldBlock.into())
+            } else if stderr_eof {
+                if draining_door {
+                    Ok(0)
+                } else {
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                }
             } else {
-                error.read(&mut chunk)
+                error.as_mut().expect("stderr is open").read(&mut chunk)
             };
             match stderr {
                 Ok(0) if command_input.is_none() || capture.draining() => break,
@@ -1067,7 +1160,7 @@ mod execution {
                             before.drain(..before.len() - 4096);
                         }
                     }
-                    let (markers, tail) = parser.feed(&chunk[..n]);
+                    let (markers, tail) = parser.feed(&chunk[..n], door.is_some());
                     asked |= markers > 0;
                     if markers > 0 && (prompted || !capture.draining()) && !seen {
                         if prompted || markers > 1 {
@@ -1095,18 +1188,24 @@ mod execution {
                                 return Err(nothing(NothingGiven::SudoUnverified));
                             }
                             if !password.is_empty() {
-                                handoff.registry.register_local_secret_mask(
-                                    &handoff.session,
-                                    &handoff.mask_scope,
-                                    &marker,
-                                    password.expose(),
-                                )?;
+                                registry
+                                    .as_ref()
+                                    .expect("mask registration precedes drain")
+                                    .register_local_secret_mask(
+                                        &handoff.session,
+                                        &handoff.mask_scope,
+                                        &marker,
+                                        password.expose(),
+                                    )?;
                             }
                             if capture.draining() {
                                 return Err(log.refused(
                                     CardEnd::CommandEnded,
                                     nothing(NothingGiven::HandoffFailed),
                                 ));
+                            }
+                            if let Some(door) = door {
+                                door.ready();
                             }
                             let failed = nothing(NothingGiven::HandoffFailed);
                             let mut pipe = input.take().ok_or(failed)?;
@@ -1146,9 +1245,14 @@ mod execution {
                         }
                     }
                     if prompted || !safe || seen {
-                        let _ = output.write_all(&tail);
+                        if let Some(relay) = &mut relay_output {
+                            relay.push(tail);
+                        } else if let Some(output) = &mut output {
+                            let _ = output.write_all(&tail);
+                        }
                     }
                 }
+                Err(e) if door.is_some() && e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if capture.draining() {
                         std::thread::sleep(Duration::from_millis(1));
@@ -1171,7 +1275,8 @@ mod execution {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .pid;
-                    if unsafe { libc::kill(pid as i32, 0) } < 0
+                    if door.is_none()
+                        && unsafe { libc::kill(pid as i32, 0) } < 0
                         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
                     {
                         break;
@@ -1226,7 +1331,19 @@ mod execution {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .never_write
         {
-            let _ = output.write_all(&parser.pending);
+            if let Some(relay) = &mut relay_output {
+                while !relay.ready() && !door.is_some_and(output::Forwarding::stopped) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if !door.is_some_and(output::Forwarding::stopped) {
+                    relay.push(parser.pending);
+                    while !relay.ready() && !door.is_some_and(output::Forwarding::stopped) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            } else if let Some(output) = &mut output {
+                let _ = output.write_all(&parser.pending);
+            }
         }
         if !asked {
             log.ended(CardEnd::NotAskedFor);
@@ -1243,7 +1360,7 @@ pub(crate) use execution::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use execution::{
-    finish_door_input, start_with as start_at_door, stop_door_input, take_stalled_input, StartIo,
+    finish_door_input, start_at_door, stop_door_input, take_stalled_input, StartIo,
 };
 
 /// Reports a stand-in program as sudo holding root, so tests can deliver an
@@ -1453,16 +1570,16 @@ mod tests {
                 bytes: marker.to_vec(),
                 pending: Vec::new(),
             };
-            assert_eq!(reader.feed(b"lecture and untrusted PAM text").0, 0);
-            let first = reader.feed(&marker[..split]);
-            let second = reader.feed(&marker[split..]);
+            assert_eq!(reader.feed(b"lecture and untrusted PAM text", false).0, 0);
+            let first = reader.feed(&marker[..split], false);
+            let second = reader.feed(&marker[split..], false);
             assert_eq!(first.0 + second.0, 1);
-            let (count, mut text) = reader.feed(b"command output after prompt");
+            let (count, mut text) = reader.feed(b"command output after prompt", false);
             text.extend_from_slice(&reader.pending);
             assert_eq!(count, 0);
             assert_eq!(text, b"command output after prompt");
             assert_eq!(
-                reader.feed(marker).0,
+                reader.feed(marker, false).0,
                 1,
                 "a retry is independently detected"
             );
@@ -1485,7 +1602,7 @@ mod tests {
                 b"command stderr".as_slice(),
             ] {
                 diagnostics.stderr(&parser, bytes);
-                let _ = parser.feed(bytes);
+                let _ = parser.feed(bytes, false);
             }
             assert_eq!(diagnostics.raw_lengths(), (17, 14));
             assert_eq!(diagnostics.raw_stderr_bytes, 17 + 32 + 14);
