@@ -232,7 +232,7 @@ pub(super) fn spawn_image(
     }
     let (program, args) = if let Some((scope, manager)) = scope.zip(manager.as_ref()) {
         let (program, args) = manager.with_command_environment(&program, args);
-        scope.argv(&program, &args)
+        scope.argv(&program, &args, true)
     } else {
         (program, args)
     };

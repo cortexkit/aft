@@ -229,7 +229,7 @@ pub(super) fn spawn_pty_for_command(
         let scoped = scope.map(|(scope, _)| {
             let (program, args) = super::scope_start::ManagerSession::for_plan(spawn_plan, env)
                 .with_command_environment(Path::new(program), args.clone());
-            scope.argv(&program, &args)
+            scope.argv(&program, &args, false)
         });
         #[cfg(target_os = "linux")]
         let (program, args) = match &scoped {
