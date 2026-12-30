@@ -61,7 +61,7 @@ class Scenario:
 
     def check_catalog(self, scenario, request):
         names = [tool["name"] for tool in request.get("tools", [])]
-        ck_names = sorted(name for name in names if name.startswith("mcp__ck__"))
+        ck_names = sorted(name for name in names if name.startswith(PREFIX))
         expected = sorted(PREFIX + name for name in TOOLS)
         require(ck_names == expected, f"Claude advertised {ck_names}; expected {expected}")
         require({"Read", "Bash", "Grep"}.issubset(names), "missing Claude's built-in Read, Bash, or Grep")

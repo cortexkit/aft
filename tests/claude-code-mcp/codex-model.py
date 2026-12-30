@@ -21,8 +21,8 @@ def catalog(request):
         name = tool.get("name", "")
         if tool["type"] == "namespace" and name == "mcp__ck":
             offered.update({fn["name"]: {"namespace": name, "name": fn["name"]}
-                            for fn in tool["tools"]})
-        elif name.startswith("mcp__ck__"):
+                            for fn in tool["tools"] if fn["name"].startswith("aft_")})
+        elif name.startswith("mcp__ck__aft_"):
             offered[name.removeprefix("mcp__ck__")] = {"name": name}
         else:
             native.add(name)
