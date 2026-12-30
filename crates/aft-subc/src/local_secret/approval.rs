@@ -38,8 +38,10 @@ use aft_net::local_secret::operations::{
 };
 
 mod card_text;
+mod program_input_recovery;
 mod sudo_grants;
 use card_text::encode_card;
+use program_input_recovery::CancelProgramStart;
 use sudo_grants::{SudoGrants, SudoLease};
 
 /// How long AFT's own cards stay open, and a vault's card without a named end.
@@ -100,85 +102,6 @@ struct VaultRequest {
     consent: SecretConsentRequest,
     expires_at_ms: i64,
     single_start: bool,
-}
-
-/// Cancel a start that leaves the wait before a terminal vault answer.
-/// This includes an in-flight first request: the vault spends its ID either way.
-struct CancelProgramStart<'a> {
-    request: Option<Request>,
-    broker: &'a Broker,
-    saw_card: bool,
-    vault_end: Option<u64>,
-}
-
-impl CancelProgramStart<'_> {
-    fn card(&mut self, expires_at_ms: Option<u64>) {
-        self.saw_card = true;
-        self.vault_end = expires_at_ms;
-    }
-
-    fn finished(&mut self) {
-        self.request.take();
-    }
-
-    fn refused(&mut self, refusal: &Refusal<'_>) {
-        if matches!(
-            refusal,
-            Refusal::SecretDeclined { .. } | Refusal::SecretVaultFeatureOff { .. }
-        ) || (matches!(refusal, Refusal::SecretApprovalExpired { .. })
-            && self
-                .vault_end
-                .is_some_and(|end| now_ms().max(0) as u64 >= end))
-        {
-            self.finished();
-        }
-    }
-}
-
-impl Drop for CancelProgramStart<'_> {
-    fn drop(&mut self) {
-        let Some(request) = self.request.take() else {
-            return;
-        };
-        let vault = self.broker.vault.clone();
-        spawn_detached(&*self.broker.consent, async move {
-            let send = tokio::task::spawn_blocking(move || {
-                let bytes = vault.secret_cancel(&request).ok()?;
-                cancel_status(&bytes)
-            });
-            match tokio::time::timeout(Duration::from_secs(2), send).await {
-                Ok(Ok(Some(status))) => log::debug!("program input vault cancellation: {status}"),
-                _ => log::debug!("program input vault cancellation had no usable reply"),
-            }
-        });
-    }
-}
-
-fn cancel_status(bytes: &[u8]) -> Option<&'static str> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Answer {
-        status: Status,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    enum Status {
-        Cancelled,
-        NotOpen,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Envelope {
-        result: Answer,
-    }
-    let answer = serde_json::from_slice::<Envelope>(bytes)
-        .map(|envelope| envelope.result)
-        .or_else(|_| serde_json::from_slice::<Answer>(bytes))
-        .ok()?;
-    Some(match answer.status {
-        Status::Cancelled => "cancelled",
-        Status::NotOpen => "not_open",
-    })
 }
 
 struct PendingCleanup {
@@ -418,13 +341,9 @@ impl Broker {
             consent: self.consent.clone(),
             db: self.db.clone(),
         };
+        self.consent.ready().await.map_err(refusal)?;
         self.check(program).map_err(refusal)?;
-        let mut cancel = CancelProgramStart {
-            request: Some(wire.clone()),
-            broker: self,
-            saw_card: false,
-            vault_end: None,
-        };
+        let mut cancel = CancelProgramStart::record(self, &wire).map_err(refusal)?;
         for _ in 0..2 {
             let answer = match self
                 .ask_vault(&wire, program, held.is_some(), None, Some(&mut cancel))
@@ -452,8 +371,18 @@ impl Broker {
                             reason,
                             Reason::Declined
                                 | Reason::Expired
+                                | Reason::NotListed
+                                | Reason::Changed
+                                | Reason::Refused(_)
                                 | Reason::Unusable
                                 | Reason::StartUsed
+                                | Reason::NoPassword
+                                | Reason::ComputerRemoved
+                                | Reason::Other(Refusal::SecretVaultFeatureOff { .. })
+                                | Reason::Other(Refusal::NothingGiven {
+                                    reason: NothingGiven::VaultRefusedUnasked,
+                                    ..
+                                })
                         )
                     {
                         cancel.finished();
@@ -461,7 +390,7 @@ impl Broker {
                     return Err(reason);
                 }
                 Answer::ApprovalRequired(approval) if held.is_none() => {
-                    cancel.card(Some(approval.expires_at_ms));
+                    cancel.card(Some(approval.expires_at_ms)).map_err(refusal)?;
                     let params = vault_card(&self.context, &approval);
                     let mut vault =
                         vault_request(&self.context, &approval, program).map_err(refusal)?;
@@ -868,8 +797,8 @@ impl Broker {
     }
 
     /// Ask the vault, and repeat the same request while a card that the vault
-    /// filed itself is open. AFT holds no card for such a wait, so there is
-    /// nothing to withdraw when it ends early.
+    /// filed itself is open. Program-input starts can be cancelled by start ID
+    /// even when the vault, rather than AFT, filed the card.
     /// `approved` says that the person already said yes to a card of AFT.
     async fn ask_vault(
         &self,
@@ -879,6 +808,10 @@ impl Broker {
         sudo_lease: Option<&SudoLease>,
         mut cancel: Option<&mut CancelProgramStart<'_>>,
     ) -> Result<Answer> {
+        if cancel.is_none() {
+            // Program input already waited before recording its start.
+            self.consent.ready().await?;
+        }
         let mut open_ms = CARD_OPEN_MS;
         let mut wait = VaultCardWait::default();
         let mut deadline = None;
@@ -919,7 +852,7 @@ impl Broker {
             let step = match &reply {
                 VaultReply::Answer(Answer::CardFiled(card)) => {
                     if let Some(cancel) = &mut cancel {
-                        cancel.card(card.expires_at_ms);
+                        cancel.card(card.expires_at_ms)?;
                     }
                     let now = now_ms();
                     let step = wait.card(card, now.max(0) as u64);
@@ -964,8 +897,10 @@ impl Broker {
             match step {
                 Step::AskAgain => {}
                 Step::Declined | Step::Expired => {
-                    if let Some(cancel) = &mut cancel {
-                        cancel.finished();
+                    if !matches!(reply, VaultReply::Answer(Answer::CardFiled(_))) {
+                        if let Some(cancel) = &mut cancel {
+                            cancel.finished();
+                        }
                     }
                     return Err(match step {
                         Step::Declined => declined(program),
@@ -1679,6 +1614,17 @@ pub(crate) fn runtime_guard() -> RuntimeGuard {
 /// The transport is installed before recovery; new cards wait for recovery to
 /// finish so an earlier process's card can never authorize a new operation.
 pub(crate) async fn startup(db: CardDb) -> Result<()> {
+    startup_with_vault(db, || {
+        crate::secret::transport::for_start_recovery()
+            .map(|vault| Arc::new(vault) as Arc<dyn SecretUseTransport>)
+    })
+    .await
+}
+
+async fn startup_with_vault(
+    db: CardDb,
+    vault: impl Fn() -> Option<Arc<dyn SecretUseTransport>>,
+) -> Result<()> {
     let (transport, ready, lost) = {
         let runtime = RUNTIME.lock().map_err(|_| unavailable())?;
         let runtime = runtime.as_ref().ok_or_else(unavailable)?;
@@ -1689,6 +1635,7 @@ pub(crate) async fn startup(db: CardDb) -> Result<()> {
         )
     };
     loop {
+        let retry_starts = program_input_recovery::recover(&db, &vault).await?;
         let transport = transport.clone();
         let recovery = cards::withdraw_pending(&db, now_ms(), move |card| {
             let transport = transport.clone();
@@ -1714,7 +1661,7 @@ pub(crate) async fn startup(db: CardDb) -> Result<()> {
         })
         .await
         .map_err(|_| unavailable())?;
-        if recovery.retry == 0 {
+        if recovery.retry == 0 && !retry_starts {
             ready.send_replace(true);
             return Ok(());
         }
@@ -1803,6 +1750,8 @@ fn raw_call<'a>(
 #[cfg(test)]
 mod tests {
     mod card_log;
+    #[cfg(unix)]
+    mod program_input_recovery;
 
     use super::super::statement::fake::{Duration as VaultDuration, Record, StrictVault};
     use super::*;
@@ -3830,11 +3779,7 @@ impl Consent for ProductionConsent {
         Some(self.runtime.clone())
     }
 
-    fn request<'a>(
-        &'a self,
-        mut params: Value,
-        key: Option<&'a SealedText>,
-    ) -> ApprovalFuture<'a, String> {
+    fn ready(&self) -> ApprovalFuture<'_, ()> {
         Box::pin(async move {
             let mut ready = self.ready.clone();
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -3848,6 +3793,17 @@ impl Consent for ProductionConsent {
             if *self.lost.borrow() {
                 return Err(Refusal::SecretCardLost);
             }
+            Ok(())
+        })
+    }
+
+    fn request<'a>(
+        &'a self,
+        mut params: Value,
+        key: Option<&'a SealedText>,
+    ) -> ApprovalFuture<'a, String> {
+        Box::pin(async move {
+            self.ready().await?;
             if let Some(key) = key {
                 params
                     .as_object_mut()

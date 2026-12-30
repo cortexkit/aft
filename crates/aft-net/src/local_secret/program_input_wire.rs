@@ -125,11 +125,87 @@ impl Request {
     }
 
     /// Cancel only the start this checked request could have opened.
-    pub fn program_input_cancel(&self) -> Option<serde_json::Value> {
+    pub fn program_input_cancel(&self) -> Option<Cancel> {
         let super::Params::ProgramInput(params) = &self.0 else {
             return None;
         };
-        Some(serde_json::json!({"start_id": params.target.start_id, "stamp": params.stamp}))
+        Some(Cancel {
+            start_id: params.target.start_id.clone(),
+            stamp: params.stamp.clone(),
+        })
+    }
+}
+
+/// A cancellation needs neither the label nor any of the command's arguments.
+#[derive(Clone, Debug, Serialize)]
+pub struct Cancel {
+    pub start_id: String,
+    pub stamp: ScopeStamp,
+}
+
+impl Cancel {
+    pub(crate) fn checked_params(&self) -> Option<serde_json::Value> {
+        hex(&self.start_id, 32).then(|| serde_json::json!(self))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelAnswer {
+    Cancelled,
+    NotOpen,
+    Refused,
+    Unavailable,
+}
+
+impl CancelAnswer {
+    pub(crate) fn refusal(code: &str) -> Self {
+        match code {
+            "unknown_method" | "method_not_found" | "" => Self::Unavailable,
+            _ => Self::Refused,
+        }
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Self {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Status {
+            Cancelled,
+            NotOpen,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StatusOnly {
+            status: Status,
+        }
+        #[derive(Deserialize)]
+        struct Code {
+            code: Text,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ErrorOnly {
+            error: Code,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope<'a> {
+            #[serde(borrow)]
+            result: &'a serde_json::value::RawValue,
+        }
+        let body = serde_json::from_slice::<Envelope<'_>>(bytes)
+            .map_or(bytes, |envelope| envelope.result.get().as_bytes());
+        if let Ok(answer) = serde_json::from_slice::<StatusOnly>(body) {
+            return match answer.status {
+                Status::Cancelled => Self::Cancelled,
+                Status::NotOpen => Self::NotOpen,
+            };
+        }
+        if let Ok(error) = serde_json::from_slice::<ErrorOnly>(body) {
+            return Self::refusal(error.error.code.as_str());
+        }
+        serde_json::from_slice::<Code>(body).map_or(Self::Unavailable, |error| {
+            Self::refusal(error.code.as_str())
+        })
     }
 }
 
@@ -330,9 +406,27 @@ mod tests {
         .unwrap();
         let use_request = Request::program_input(&stamp, "backup", target()).unwrap();
         assert_eq!(
-            use_request.program_input_cancel(),
-            Some(json!({"start_id":"b".repeat(32), "stamp":stamp}))
+            json!(use_request.program_input_cancel().unwrap()),
+            json!({"start_id":"b".repeat(32), "stamp":stamp})
         );
+    }
+
+    #[test]
+    fn program_input_cancel_requires_an_answer_from_a_vault_that_knows_the_method() {
+        use CancelAnswer::*;
+        for (body, expected) in [
+            (r#"{"result":{"status":"cancelled"}}"#, Cancelled),
+            (r#"{"status":"not_open"}"#, NotOpen),
+            (
+                r#"{"result":{"error":{"code":"invalid_params","class":"permanent"}}}"#,
+                Refused,
+            ),
+            (r#"{"code":"invalid_params","message":""}"#, Refused),
+            (r#"{"error":{"code":"unknown_method"}}"#, Unavailable),
+            (r#"{"result":{"status":"unrecognized"}}"#, Unavailable),
+        ] {
+            assert_eq!(CancelAnswer::decode(body.as_bytes()), expected);
+        }
     }
 
     #[test]
