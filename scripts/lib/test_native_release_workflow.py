@@ -1028,6 +1028,7 @@ print(json.dumps({pack["name"]: pack for pack in packs} if isinstance(packs, lis
                 manifest = fixture / "packages" / package / "package.json"
                 manifest.parent.mkdir(parents=True)
                 manifest.write_text(json.dumps({"version": "0.65.0"}))
+            shutil.copy2(ROOT / "bun.lock", fixture / "bun.lock")
             workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
             manifests = [fixture / "Cargo.toml", *(fixture / member / "Cargo.toml" for member in workspace["members"])]
             for manifest in manifests:
