@@ -4246,6 +4246,7 @@ impl LedgerEdge {
                     };
                 let mut record_for_job = None;
                 if detached {
+                    outgoing.discard_script_result();
                     if let Err(error) = outgoing.project_tool_result() {
                         // Nothing is sent: the request was already answered.
                         // The row still settles, or its late result is never

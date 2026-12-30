@@ -1753,6 +1753,29 @@ pub fn attach_structured_output(
     let Some(structured) = ctx.bash_background().structured_output(task_id, session_id) else {
         return;
     };
+    set_structured_output(response, structured);
+}
+
+/// Capture the output prefix for Pi scripts. The service sends it separately
+/// from model text and leaves it out of the stored reply.
+pub fn attach_pi_structured_output(
+    ctx: &AppContext,
+    response: &mut Response,
+    task_id: &str,
+    session_id: &str,
+) {
+    if let Some(structured) = ctx
+        .bash_background()
+        .structured_output_for_service(task_id, session_id)
+    {
+        set_structured_output(response, structured);
+    }
+}
+
+fn set_structured_output(
+    response: &mut Response,
+    structured: crate::bash_background::buffer::StructuredOutput,
+) {
     let mut value = json!({
         "output": structured.output,
         "truncated": structured.truncated,

@@ -1,0 +1,335 @@
+{
+  "bash": {
+    "anyOf": [
+      {
+        "type": "object",
+        "required": [
+          "output",
+          "truncated",
+          "exit_code",
+          "wall_time_seconds"
+        ],
+        "properties": {
+          "output": {
+            "type": "string",
+            "description": "Combined stdout and stderr, possibly truncated"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "full_output_path": {
+            "type": "string",
+            "description": "Full output, when truncated"
+          },
+          "full_output_error": {
+            "type": "string",
+            "description": "Why the full output could not be saved, when truncated and saving failed"
+          },
+          "exit_code": {
+            "type": "number"
+          },
+          "remote_result_warning": {
+            "type": "string"
+          },
+          "wall_time_seconds": {
+            "type": "number"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "required": [
+          "task_id",
+          "status"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "const": "running"
+          }
+        }
+      }
+    ]
+  },
+  "read": {
+    "anyOf": [
+      {
+        "type": "string"
+      },
+      {
+        "type": "object",
+        "required": [
+          "type",
+          "data",
+          "mimeType",
+          "note"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "image"
+          },
+          "data": {
+            "type": "string"
+          },
+          "mimeType": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        }
+      }
+    ]
+  },
+  "grep": {
+    "type": "object",
+    "required": [
+      "matches"
+    ],
+    "properties": {
+      "matches": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "file",
+            "line",
+            "column",
+            "line_text",
+            "match_text"
+          ],
+          "properties": {
+            "file": {
+              "type": "string"
+            },
+            "line": {
+              "type": "number"
+            },
+            "column": {
+              "type": "number"
+            },
+            "line_text": {
+              "type": "string"
+            },
+            "line_window": {
+              "type": "string"
+            },
+            "match_text": {
+              "type": "string"
+            },
+            "line_truncated": {
+              "type": "boolean"
+            },
+            "match_truncated": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "offset": {
+        "type": "number"
+      },
+      "next_offset": {
+        "anyOf": [
+          {
+            "type": "number"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "total_matches": {
+        "type": "number"
+      },
+      "files_with_matches": {
+        "type": "number"
+      },
+      "complete": {
+        "type": "boolean"
+      },
+      "truncated": {
+        "type": "boolean"
+      },
+      "lines_truncated": {
+        "type": "number"
+      },
+      "output_byte_capped": {
+        "type": "boolean"
+      },
+      "no_files_matched_scope": {
+        "type": "boolean"
+      },
+      "counted_matches": {
+        "type": "number"
+      },
+      "counted_files": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "file",
+            "lines",
+            "kind"
+          ],
+          "properties": {
+            "file": {
+              "type": "string"
+            },
+            "lines": {
+              "type": "number"
+            },
+            "kind": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  },
+  "search": {
+    "type": "object",
+    "required": [
+      "results"
+    ],
+    "properties": {
+      "results": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "file"
+          ],
+          "properties": {
+            "file": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "start_line": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "end_line": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "line": {
+              "type": "number"
+            },
+            "column": {
+              "type": "number"
+            },
+            "line_text": {
+              "type": "string"
+            },
+            "match_text": {
+              "type": "string"
+            },
+            "lines": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "line",
+                  "column",
+                  "line_text",
+                  "match_text"
+                ],
+                "properties": {
+                  "line": {
+                    "type": "number"
+                  },
+                  "column": {
+                    "type": "number"
+                  },
+                  "line_text": {
+                    "type": "string"
+                  },
+                  "match_text": {
+                    "type": "string"
+                  },
+                  "line_truncated": {
+                    "type": "boolean"
+                  },
+                  "match_truncated": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "more_in_file": {
+              "type": "number"
+            },
+            "snippet": {
+              "type": "string"
+            },
+            "score": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source": {
+              "type": "string"
+            },
+            "exact": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "query": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string"
+      },
+      "semantic_status": {
+        "type": "string"
+      },
+      "complete": {
+        "type": "boolean"
+      },
+      "result_count": {
+        "type": "number"
+      },
+      "more_available": {
+        "type": "boolean"
+      },
+      "engine_capped": {
+        "type": "boolean"
+      },
+      "warnings": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -1,6 +1,35 @@
 use super::*;
 use aft_tools::harness_display::{self as display, Harness};
 
+static PI_OUTPUT_SCHEMAS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../subc_pi_output_schemas.json"))
+        .expect("the embedded Pi output schemas are JSON")
+});
+
+fn schema_name(tool: &str) -> &str {
+    match tool {
+        "powershell" => "bash",
+        "aft_search" => "search",
+        _ => tool,
+    }
+}
+
+pub(in crate::subc) fn decorate_catalog(form: Option<Harness>, answer: &mut Value) {
+    if form != Some(Harness::Pi) {
+        return;
+    }
+    if let Some(tools) = answer["tools"].as_array_mut() {
+        for tool in tools {
+            let schema = tool["name"]
+                .as_str()
+                .and_then(|name| PI_OUTPUT_SCHEMAS.get(schema_name(name)));
+            if let Some(schema) = schema {
+                tool["_meta"][display::KEY]["output_schema"] = schema.clone();
+            }
+        }
+    }
+}
+
 pub(in crate::subc) fn arguments(tool: &str, args: &Value) -> Value {
     let fields: &[&str] = match tool {
         "edit" | "write" | "read" => &["path", "filePath", "patch"],
@@ -100,7 +129,15 @@ pub(in crate::subc) fn attach(
     }
     // Bash's native output fields have already crossed the same shell
     // projection as the reply text. Never look up or reopen its raw capture.
-    if let Some(value) = display::project(harness, tool, args, &reply, &root.to_string_lossy()) {
-        result.response.notices.harness_display = Some(Box::new(value));
+    let mut value = display::project(harness, tool, args, &reply, &root.to_string_lossy());
+    if harness == Harness::Pi && consent::requested_ask(&result.response).is_none() {
+        let name = schema_name(tool);
+        if let Some(structured) = PI_OUTPUT_SCHEMAS
+            .get(name)
+            .and_then(|schema| display::project_structured(name, &reply, schema))
+        {
+            value.get_or_insert_with(|| json!({}))["structured"] = structured;
+        }
     }
+    result.response.notices.harness_display = value.map(Box::new);
 }

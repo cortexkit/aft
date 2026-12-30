@@ -53,8 +53,14 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
             |request, ctx| {
                 if request.command == "configure" {
                     crate::commands::configure::handle_configure(&request, ctx)
+                } else if request.command == "bash" {
+                    crate::commands::bash::handle(&request, ctx)
                 } else {
-                    Response::success("same-id", json!({"content": "note", "raw_text": "note"}))
+                    let mut data = json!({"content": "note"});
+                    if request.params["raw_text"] == true {
+                        data["raw_text"] = json!("raw note\n");
+                    }
+                    Response::success("same-id", data)
                 }
             },
             Some(test_support::bind_config_without_indexes(&module_root)),
@@ -118,6 +124,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
         })
     };
     let mut replies = Vec::new();
+    let mut catalogs = Vec::new();
     for (channel, harness, opted, principal) in [
         (1, "opencode", false, principal()),
         (2, "opencode2", true, principal()),
@@ -125,6 +132,8 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
         (4, "claude-code", true, principal()),
         (5, "claude-code", false, principal()),
         (6, "opencode", true, Some(Principal::Unverified)),
+        (7, "pi", false, principal()),
+        (8, "omp", true, principal()),
     ] {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
             route_channel: channel,
@@ -162,6 +171,27 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
             "name": "read", "arguments": {"path":"note.txt"}, "consumer_capabilities": [CAPABILITY],
         })).await;
         replies.push(receive(&mut daemon, channel, 21).await);
+        if [2, 3, 7, 8].contains(&channel) {
+            send(
+                &mut daemon,
+                FrameType::Request,
+                channel,
+                1,
+                22,
+                json!({
+                    "op": "tool.catalog", "preset": "head",
+                }),
+            )
+            .await;
+            let frame = receive(&mut daemon, channel, 22).await;
+            assert_eq!(
+                frame.header.ty,
+                FrameType::Response,
+                "{}",
+                String::from_utf8_lossy(&frame.body)
+            );
+            catalogs.push(serde_json::from_slice::<Value>(&frame.body).unwrap());
+        }
     }
     let values: Vec<Value> = replies
         .iter()
@@ -174,13 +204,70 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
     );
     assert_eq!(
         values[2]["_meta"][KEY],
-        json!({"details": {"id":"same-id","text":"note","success":true,"content":"note"}})
+        json!({"details": {"id":"same-id","text":"note","success":true,"content":"note"}, "structured": "raw note\n"})
     );
     assert_eq!(replies[3].body, replies[4].body);
     assert!(values[5].get("_meta").is_none());
+    assert!(values[6].get("_meta").is_none());
+    assert_eq!(values[7]["_meta"][KEY], values[2]["_meta"][KEY]);
+    for (index, catalog) in catalogs.iter().enumerate() {
+        let names: Vec<_> = catalog["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| tool["_meta"][KEY]["output_schema"].is_object())
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        if index % 2 == 0 {
+            assert!(names.is_empty(), "{names:?}");
+        } else {
+            for name in ["bash", "read", "grep"] {
+                assert!(names.contains(&name), "{names:?}");
+            }
+            assert!(
+                names.contains(&"search") || names.contains(&"aft_search"),
+                "{names:?}"
+            );
+        }
+    }
+    let mut pi_catalog = catalogs[1].clone();
+    for tool in pi_catalog["tools"].as_array_mut().unwrap() {
+        if tool["_meta"][KEY].is_object() {
+            tool.as_object_mut().unwrap().remove("_meta");
+        }
+    }
+    assert_eq!(pi_catalog, catalogs[2]);
+    let mut pi_reply = replies[2].body.clone();
+    assert!(crate::subc::harness_display_wire::take(&mut pi_reply).is_some());
+    assert_eq!(pi_reply, replies[6].body);
     let mut enabled = replies[1].body.clone();
     assert!(crate::subc::harness_display_wire::take(&mut enabled).is_some());
     assert_eq!(enabled, replies[0].body);
+    #[cfg(unix)]
+    {
+        send(&mut daemon, FrameType::Request, 3, 1, 23, json!({
+            "name": "bash", "arguments": {"command":"printf 'first line\n%01100000d\n' 0", "description":"Print a long line"},
+        })).await;
+        let frame = receive(&mut daemon, 3, 23).await;
+        let value: Value = serde_json::from_slice(&frame.body).unwrap();
+        let script = &value["_meta"][KEY]["structured"];
+        assert_eq!(
+            script["output"], "first line\n",
+            "{}",
+            value["content"][0]["text"]
+        );
+        assert_eq!(script["truncated"], true);
+        assert!(
+            Path::new(script["full_output_path"].as_str().unwrap())
+                .metadata()
+                .unwrap()
+                .len()
+                > 1024 * 1024
+        );
+        assert!(value["structuredContent"]
+            .get("structured_output")
+            .is_none());
+    }
     drop(daemon);
     module_thread.join().unwrap().unwrap();
 }
@@ -247,4 +334,88 @@ fn harness_display_replays_only_to_the_same_form_and_never_displaces_the_reply()
         .unwrap()
         .get("_meta")
         .is_none());
+}
+
+#[test]
+fn structured_result_is_live_only_even_when_details_are_retained() {
+    let route = route_key(4, 2);
+    let details = json!({"details": {"task_id": "finished-task"}});
+    let mut response = Response::success("id", json!({"output":"finished"}));
+    response.notices.harness_display = Some(Box::new(json!({
+        "details": details["details"],
+        "structured": {"output":"script-only-prefix"},
+    })));
+    let policy = wire::ToolResponsePolicy {
+        harness_display: Some(Harness::Pi),
+        ..wire::ToolResponsePolicy::for_retention()
+    };
+    let result = ToolCallResult {
+        text: "finished".into(),
+        response,
+    };
+    let mut frame = wire::build_tool_response_frame_with_limit(
+        PROTOCOL_VERSION,
+        route,
+        12,
+        control_flags(),
+        &result,
+        policy,
+        4096,
+    )
+    .unwrap();
+    let source = frame.tool_result_source_for_retention().unwrap().unwrap();
+    assert!(!source
+        .windows(b"script-only-prefix".len())
+        .any(|bytes| bytes == b"script-only-prefix"));
+    let mut saved = frame.body.clone();
+    frame.append_retained_display(&mut saved);
+    assert_eq!(harness_display_wire::take(&mut saved), Some(details));
+    let mut live = project_frame(frame).body;
+    let display = harness_display_wire::take(&mut live).unwrap();
+    assert_eq!(display["structured"]["output"], "script-only-prefix");
+}
+
+#[test]
+fn structured_file_results_keep_the_masked_values_not_denied_material() {
+    let denied = "private-file-or-value";
+    let mask = "<REDACTED_SECRET>";
+    for (tool, data, field) in [
+        ("read", json!({"raw_text": mask, "unprojected": denied}), ""),
+        (
+            "grep",
+            json!({"matches": [
+            {"file": "ok.txt", "line": 1, "column": 1, "line_text": mask, "match_text": mask},
+            {"file": denied, "line": 1, "column": 1, "line_text": denied, "match_text": denied},
+        ], "output_byte_capped": true, "rendered_matches": 1}),
+            "/matches/0/line_text",
+        ),
+        (
+            "search",
+            json!({"results": [{"file": "ok.txt", "snippet": mask, "internal": denied}], "skipped_files": [denied]}),
+            "/results/0/snippet",
+        ),
+    ] {
+        let mut result = ToolCallResult {
+            text: mask.into(),
+            response: Response::success("id", data),
+        };
+        tool_dispatch::harness_display::attach(
+            Some(Harness::Pi),
+            tool,
+            &Value::Null,
+            &mut result,
+            Path::new("/fixture"),
+            None,
+        );
+        let structured = &result.response.notices.harness_display.unwrap()["structured"];
+        assert_eq!(
+            structured.pointer(field).and_then(Value::as_str),
+            Some(mask)
+        );
+        assert!(
+            !structured.to_string().contains(denied),
+            "{tool}: {structured}"
+        );
+        assert_eq!(result.text, mask);
+    }
 }

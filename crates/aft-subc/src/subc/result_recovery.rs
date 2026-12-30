@@ -121,7 +121,8 @@ pub(crate) fn project_held_ledger_result(
         .project_tool_result()
         .map_err(|error| error.to_string())?;
     let mut body = outgoing.frame.body;
-    if let Some(display) = display {
+    if let Some(mut display) = display {
+        super::harness_display_wire::discard_structured(&mut display);
         super::harness_display_wire::append(
             &mut body,
             &display,

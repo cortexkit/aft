@@ -600,11 +600,19 @@ impl WriterFrame {
 
     pub(super) fn append_retained_display(&self, body: &mut Vec<u8>) {
         if let Some((display, limit)) = &self.harness_display {
+            let mut display = display.as_ref().clone();
+            super::harness_display_wire::discard_structured(&mut display);
             super::harness_display_wire::append(
                 body,
-                display,
+                &display,
                 (*limit).min(super::result_body::MAX_RESULT_BYTES - 1),
             );
+        }
+    }
+
+    pub(super) fn discard_script_result(&mut self) {
+        if let Some((display, _)) = &mut self.harness_display {
+            super::harness_display_wire::discard_structured(display);
         }
     }
 

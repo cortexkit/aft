@@ -10,10 +10,12 @@ mod opencode;
 mod opencode_diff;
 mod pi;
 mod pi_diff;
+mod structured;
 #[cfg(test)]
 mod tests;
 
 use serde_json::{json, Map, Value};
+pub use structured::project_structured;
 
 pub use aft_base::protocol::HARNESS_DISPLAY_META_KEY as KEY;
 pub const CAPABILITY: &str = "harness-display/v1";
@@ -32,7 +34,7 @@ impl Harness {
         }
         match harness {
             "opencode" | "opencode2" => Some(Self::OpenCode),
-            "pi" => Some(Self::Pi),
+            "pi" | "omp" => Some(Self::Pi),
             _ => None,
         }
     }

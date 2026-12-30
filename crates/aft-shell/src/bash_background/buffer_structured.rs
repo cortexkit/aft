@@ -26,6 +26,30 @@ pub struct StructuredOutput {
     pub full_output_error: Option<String>,
 }
 
+impl StructuredOutput {
+    /// Return a shorter prefix that fits the JSON string budget, excluding
+    /// the enclosing quotes. Cut at a line ending when one fits, or at a
+    /// character boundary when the first line alone is over budget.
+    pub fn json_prefix(output: &str, budget: usize) -> Option<&str> {
+        let mut used = 0;
+        let mut line_end = None;
+        for (index, ch) in output.char_indices() {
+            used += match ch {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+                '\0'..='\x1f' => 6,
+                _ => ch.len_utf8(),
+            };
+            if used > budget {
+                return Some(&output[..line_end.unwrap_or(index)]);
+            }
+            if ch == '\n' {
+                line_end = Some(index + 1);
+            }
+        }
+        None
+    }
+}
+
 /// One part of the logical output stream.
 enum Segment<'a> {
     File {
@@ -84,6 +108,7 @@ impl BgBuffer {
             },
             combined,
             None,
+            false,
         )
     }
 
@@ -96,11 +121,40 @@ impl BgBuffer {
             &mut dyn FnMut(&mut File) -> io::Result<()>,
         ) -> io::Result<Option<PathBuf>>,
         project: Option<ProjectCapture<'_>>,
+        json_prefix: bool,
     ) -> io::Result<StructuredOutput> {
         let dropped_prefix_bytes = disk_truncation.total_prefix_bytes();
         let mut segments = self.output_segments(disk_truncation)?;
         let total: u64 = segments.iter().map(Segment::len).sum();
         let max = max_bytes as u64;
+        if json_prefix {
+            // Look past the budget by one maximum-width UTF-8 character so
+            // the decoder does not replace a character cut at the byte cap.
+            let end = total.min(max + 4);
+            let output = project_logical(
+                &mut segments,
+                0..end,
+                project.expect("service projection is masked"),
+            );
+            let prefix = StructuredOutput::json_prefix(&output, max_bytes);
+            if let Some(prefix) = prefix.or_else(|| {
+                // Masking may shorten the selected capture enough that it
+                // fits although some of the source was not read.
+                (end < total).then(|| {
+                    output
+                        .rsplit_once('\n')
+                        .map_or(output.as_str(), |(lines, _)| &output[..lines.len() + 1])
+                })
+            }) {
+                return finish_cut(segments, dropped_prefix_bytes, combined, prefix.to_owned());
+            }
+            return Ok(StructuredOutput {
+                output,
+                truncated: dropped_prefix_bytes > 0,
+                full_output_path: None,
+                full_output_error: None,
+            });
+        }
         if total <= max {
             let output = if let Some(project) = project {
                 project_logical(&mut segments, 0..total, project)
@@ -128,11 +182,12 @@ impl BgBuffer {
         };
         finish_cut(
             segments,
-            total - max,
             dropped_prefix_bytes,
             combined,
-            &head,
-            &tail,
+            format!(
+                "{head}\n\n[... {} bytes omitted ...]\n\n{tail}",
+                total - max
+            ),
         )
     }
 
@@ -161,16 +216,13 @@ impl BgBuffer {
 
 fn finish_cut(
     mut segments: Vec<Segment<'_>>,
-    omitted: u64,
     dropped_prefix_bytes: u64,
     combined: impl FnOnce(
         u64,
         &mut dyn FnMut(&mut File) -> io::Result<()>,
     ) -> io::Result<Option<PathBuf>>,
-    head: &str,
-    tail: &str,
+    output: String,
 ) -> io::Result<StructuredOutput> {
-    let output = format!("{head}\n\n[... {omitted} bytes omitted ...]\n\n{tail}");
     let mut result = StructuredOutput {
         output,
         truncated: true,
@@ -341,6 +393,13 @@ mod tests {
         _: &mut dyn FnMut(&mut File) -> io::Result<()>,
     ) -> io::Result<Option<PathBuf>> {
         panic!("a combined file is only needed when both streams fill a cut output")
+    }
+
+    #[test]
+    fn structured_service_counts_escapes_and_keeps_complete_lines_or_characters() {
+        assert_eq!(StructuredOutput::json_prefix("é\n\tfin\n", 8), Some("é\n"));
+        assert_eq!(StructuredOutput::json_prefix("é🌱x", 5), Some("é"));
+        assert_eq!(StructuredOutput::json_prefix("é\n", 4), None);
     }
 
     #[test]
