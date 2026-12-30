@@ -86,6 +86,9 @@ fn powershell_path_guard_refuses_explicit_empty_locations_and_preserves_bare_cd(
                     stderr.contains("the folder's name is empty"),
                     "{engine:?} {command}: {stderr}"
                 );
+                // PowerShell names the folder in full, also if the temporary
+                // folder was given under a short name.
+                let work = crate::policy_path::policy_path(&work);
                 assert!(
                     stderr.contains(&*work.to_string_lossy()),
                     "{engine:?} {command}: {stderr}"
