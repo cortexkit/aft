@@ -238,6 +238,12 @@ fn unstored_head_and_its_run_follow_the_setting_in_file_tools_and_bash() {
     for (setting, head_code, run_code, bash) in [
         (OutsideProject::Allow, None, None, Ok(0)),
         (
+            OutsideProject::AskToChange,
+            Some(ACCESS_ASK_REQUIRED),
+            Some(PERMISSION_ASK_UNAVAILABLE),
+            Ok(1),
+        ),
+        (
             OutsideProject::Ask,
             Some(ACCESS_ASK_REQUIRED),
             Some(PERMISSION_ASK_UNAVAILABLE),
@@ -253,6 +259,12 @@ fn unstored_head_and_its_run_follow_the_setting_in_file_tools_and_bash() {
     ] {
         set_outside(&ctx, setting);
         for operation in BOTH {
+            let (head_code, run_code) =
+                if setting == OutsideProject::AskToChange && operation == AccessOperation::Read {
+                    (None, None)
+                } else {
+                    (head_code, run_code)
+                };
             let code = file_check(&ctx, &head, &outside, operation);
             assert_eq!(code.as_deref(), head_code, "{setting:?} {operation:?}");
             let code = file_check(&ctx, &run, &outside, operation);
@@ -278,6 +290,8 @@ fn a_mode_stored_for_the_head_wins_over_the_setting() {
             .unwrap()
             .head_policy(&subtree(&outside, AccessOperation::Read))
     };
+    set_outside(&ctx, OutsideProject::AskToChange);
+    assert_eq!(hand_over(&ctx), HeadPolicy::NotHeld);
     for (stored, setting, code, held) in [
         (
             ApprovalMode::FullAccess,
@@ -602,6 +616,7 @@ fn approve_folders(ctx: &AppContext, root: &Path, session: &str, folders: &[&Pat
 #[test]
 fn head_reads_its_projects_approved_folders_under_ask() {
     let (dir, ctx, head, worker) = default_fixture();
+    set_outside(&ctx, OutsideProject::Ask);
     let base = policy_path(dir.path());
     let library = base.join("library");
     std::fs::create_dir(&library).unwrap();

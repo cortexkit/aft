@@ -3,6 +3,9 @@
 use super::*;
 use aft_base::config::OutsideProject;
 
+#[path = "ask_to_change_tests.rs"]
+mod ask_to_change_tests;
+
 fn unstored_head() -> Fixture {
     let f = fixture(FakeCingulate::up());
     let removed = f
@@ -131,6 +134,7 @@ async fn head_bash_folder_question_follows_the_setting() {
         (1, OutsideProject::Allow, None),
         (2, OutsideProject::Ask, Some("permission_required")),
         (3, OutsideProject::Refuse, Some("path_outside_root")),
+        (4, OutsideProject::AskToChange, Some("permission_required")),
     ] {
         set_outside(&f, setting);
         let reply = run(corr).await;
@@ -145,7 +149,7 @@ async fn head_bash_folder_question_follows_the_setting() {
     // command that stays in its sandbox: the sandbox is the limit.
     f.ctx
         .update_config(|config| config.bash_permissions = false);
-    let reply = run(4).await;
+    let reply = run(5).await;
     assert_ne!(reply["isError"], true, "{reply}");
 }
 

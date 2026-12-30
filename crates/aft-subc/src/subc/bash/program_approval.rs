@@ -115,7 +115,10 @@ pub(super) fn may_ask_about_returned_files(
             .try_actor_context(root)
             .flatten()
             .is_none_or(|ctx| {
-                ctx.config().file_access.outside_project == crate::config::OutsideProject::Ask
+                matches!(
+                    ctx.config().file_access.outside_project,
+                    crate::config::OutsideProject::AskToChange | crate::config::OutsideProject::Ask
+                )
             })
 }
 

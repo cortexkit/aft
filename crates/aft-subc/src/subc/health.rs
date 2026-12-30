@@ -4843,8 +4843,9 @@ fn assemble_health_report_with_settings(
     };
     report.detail = detail;
     report.metrics = Some(Value::Object(metrics));
-    let dependency = cache.dependencies.apply(&mut report);
+    let mut dependency = cache.dependencies.apply(&mut report);
     storage_disk::apply(&rollup.storage_disk, &mut report);
+    dependency.extend(summary::apply_database_damage(shared_app, &mut report));
     let causes = summary::finish(
         &mut report,
         &rollup,

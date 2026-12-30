@@ -202,9 +202,9 @@ pub trait SecretUseTransport: Send + Sync {
     /// End one program-input start on its original scoped vault route.
     fn secret_cancel(
         &self,
-        _request: &crate::local_secret::statement::Request,
-    ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
-        Err("secret.cancel unavailable".into())
+        _request: &crate::local_secret::statement::program_input::Cancel,
+    ) -> crate::local_secret::statement::program_input::CancelAnswer {
+        crate::local_secret::statement::program_input::CancelAnswer::Unavailable
     }
 
     /// Send `params` as a `secret.targets` call and return the reply body.

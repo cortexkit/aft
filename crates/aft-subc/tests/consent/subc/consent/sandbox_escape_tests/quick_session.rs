@@ -32,12 +32,16 @@ async fn quick_session_outside_file_cards_and_answers_are_its_own() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let (a, b) = (quick(&f, "quick:a"), quick(&f, "quick:b"));
+    // Approvals can offer folders, but refuses a question of this chat that
+    // lists them.
+    f.fake.state.lock().unwrap().folder_choice = true;
     let path = f.dir.path().join("elsewhere.txt");
     let answer = |index: usize, outcome: &'static str| {
         let fake = f.fake.clone();
         async move {
             let card = wait_for_request_at(&fake, index).await;
             assert!(card.get("head_policy").is_none(), "{card}");
+            assert!(card.get("scopes").is_none(), "{card}");
             fake.answer(
                 card["call_key"].as_str().unwrap(),
                 json!({"state":"settled", "outcome":outcome, "answered_by":"user"}),

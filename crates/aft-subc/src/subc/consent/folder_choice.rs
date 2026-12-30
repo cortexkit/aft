@@ -24,7 +24,11 @@ pub(super) async fn offered_scope(
             .identity
             .scope
             .as_ref()
-            .is_some_and(|stamp| stamp.kind == ScopeKind::Head)
+            // Approvals refuses the whole question of a chat without a Fonso
+            // if it lists folders.
+            .is_some_and(|stamp| {
+                stamp.kind == ScopeKind::Head && stamp.attributes.agent_id.is_some()
+            })
         && grant.kind == GrantKind::File
         && !matches!(call.tool.as_str(), "bash" | "powershell");
     let choices = match choices.then(transport).flatten() {
@@ -188,9 +192,10 @@ pub(super) async fn scope_to_save(
             .file()
             .is_some_and(|file| folder.covers_kind(file.operation, &file.path, file.kind))
     }) else {
-        log::warn!(
-            "consent returned a folder that was not offered: call_key={} granted_pattern={granted}",
-            prep.call_key
+        tracing::warn!(
+            call_key = %prep.call_key,
+            granted_pattern = %granted,
+            "consent returned a folder that was not offered"
         );
         return Err("the folder was not offered");
     };

@@ -379,6 +379,44 @@ mod tests {
         assert_eq!(select(), shared);
     }
 
+    #[test]
+    fn outside_project_ask_to_change_loads_from_module_and_harness_settings() {
+        use crate::config::OutsideProject;
+        use crate::config_resolve::resolve_config_for_harness;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join(USER_CONFIG_NAME);
+        let module = dir.path().join(MODULE_USER_CONFIG_NAME);
+        let project = project_config_read_path(dir.path(), None);
+        std::fs::create_dir(project.parent().unwrap()).unwrap();
+        std::fs::write(
+            &module,
+            r#"{"file_access":{"outside_project":"allow"},"harnesses":{"pi":{"file_access":{"outside_project":"ask_to_change"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &project,
+            r#"{"file_access":{"outside_project":"ask_to_change"},"format_on_edit":true}"#,
+        )
+        .unwrap();
+        let selected = module_user_config_path(&shared, || shared.clone());
+        assert_eq!(selected, module);
+        for (harness, outside) in [
+            (Harness::Pi, OutsideProject::AskToChange),
+            (Harness::Opencode, OutsideProject::Allow),
+        ] {
+            let (tiers, _) = read_local_cortexkit_config_tiers_for_harness(
+                Some(&selected),
+                dir.path(),
+                Some(&harness),
+            );
+            let resolved = resolve_config_for_harness(&tiers, Some(&harness));
+            assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+            assert!(resolved.config.format_on_edit);
+            assert_eq!(resolved.config.file_access.outside_project, outside);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn module_user_config_path_accepts_a_symlink_to_a_regular_file() {

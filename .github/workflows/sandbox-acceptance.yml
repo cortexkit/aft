@@ -127,6 +127,16 @@ jobs:
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
             cargo test --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- \
             program_door::native_program_door_coexists_with_both_kinds_of_ssh_agent --exact --nocapture
+      - name: Hand a saved password to a program with active bubblewrap
+        shell: bash
+        env:
+          AFT_REQUIRE_LANDLOCK: '1'
+          AFT_TEST_REQUIRE_BWRAP: '1'
+          AFT_TEST_REQUIRE_PEER_BIRTH: '1'
+        run: |
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- \
+            door_shims::program_input::native_program_input_uses_vault_and_verifies_before_writing --exact --nocapture
       - name: Ask before a listed program starts, with the program as it ships
         shell: bash
         env:

@@ -357,8 +357,10 @@ fn sandbox_escape_list_requires_a_drained_reader_and_ignores_disallowed_launches
         principal_id: None,
     };
     assert_eq!(crate::sandbox_spawn::with_authenticated_principal(principal, || launch(&req, &ctx)).data["code"], "sandbox_escalation_denied");
+    // Without a sandbox there is nothing to leave, so the command just runs.
     ctx.update_config(|cfg| cfg.sandbox.profile.head = crate::config::SandboxMode::Off);
-    assert_eq!(launch(&req, &ctx).data["code"], "sandbox_escape_unavailable");
+    let reply = launch(&req, &ctx);
+    assert!(reply.success, "{reply:?}");
 }
 
 #[test]

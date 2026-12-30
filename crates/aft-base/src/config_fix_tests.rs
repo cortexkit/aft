@@ -165,7 +165,7 @@ fn outside_project_retirement_refuses_untranslatable_user_blocks() {
             let text = doc.to_string();
             let old = format!("{prefix}restrict_to_project_root");
             let new = format!("{prefix}file_access.outside_project");
-            let expected = format!("AFT did not change {old}. Set {new} to `allow`, `ask` or `refuse`, then remove {old}.");
+            let expected = format!("AFT did not change {old}. Set {new} to `allow`, `ask_to_change`, `ask` or `refuse`, then remove {old}.");
             fs::write(&user, &text).unwrap();
             let fixed = fix_files(&[(user.clone(), FixTier::User)]);
             assert_eq!(fixed[0].status, "unchanged");
@@ -256,7 +256,7 @@ fn outside_project_retirement_project_load_and_explicit_fix_keep_other_settings(
         assert!(!result.config.indexes.semantic);
         assert_eq!(
             result.config.file_access.outside_project,
-            crate::config::OutsideProject::Ask
+            crate::config::OutsideProject::AskToChange
         );
     };
     let (unfixed, migration) = load();

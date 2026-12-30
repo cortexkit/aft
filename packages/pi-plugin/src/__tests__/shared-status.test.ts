@@ -21,13 +21,13 @@ import {
 
 describe("shared status helpers", () => {
   test("status reports the outside_project mode and ignores the retired flag", () => {
-    for (const outside_project of ["allow", "ask", "refuse"]) {
+    for (const outside_project of ["allow", "ask_to_change", "ask", "refuse"]) {
       const file_access = { outside_project };
       const status = coerceAftStatus({ features: { file_access } });
       expect(status.features.file_access).toEqual(file_access);
     }
     const status = coerceAftStatus({ features: { restrict_to_project_root: true } });
-    expect(status.features.file_access).toEqual({ outside_project: "ask" });
+    expect(status.features.file_access).toEqual({ outside_project: "ask_to_change" });
     expect(status.features).not.toHaveProperty("restrict_to_project_root");
   });
 

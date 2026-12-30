@@ -25,6 +25,20 @@ const REMOTE_GUIDANCE =
 const PLACEHOLDER = JSON.stringify({ type: "object" });
 
 describe("subc tool schemas artifact", () => {
+  test("edit describes original-file matching and explicit deletion", () => {
+    const schema = buildSubcToolSchemas().edit as {
+      description: string;
+      properties: { edits: { items: { properties: { newString: { description: string } } } } };
+    };
+    expect(schema.description).toContain(
+      "Every edit is matched against the file as it was before the call",
+    );
+    expect(schema.description).toContain("put `oldString` and `newString` in an item of `edits[]`");
+    expect(schema.description).toContain("an empty `newString` deletes it");
+    expect(schema.properties.edits.items.properties.newString.description).toContain(
+      "Use an empty string to delete the text.",
+    );
+  });
   test("runner schema checksums match the published bytes on every host OS", () => {
     const checksum = (data: string) => createHash("sha256").update(data).digest("hex");
     const expected = [ARTIFACT_PATH, PRESETS_PATH, REMOTE_PATH].map((file) =>

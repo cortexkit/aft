@@ -381,7 +381,10 @@ const BatchEditParams = Type.Object({
     Type.String({ description: "Text to find for a batch find/replace edit" }),
   ),
   newString: Type.Optional(
-    Type.String({ description: "Replacement text for a batch find/replace edit" }),
+    Type.String({
+      description:
+        "Replacement text for a batch find/replace edit. Use an empty string to delete the text.",
+    }),
   ),
   replaceAll: Type.Optional(
     Type.Boolean({ description: "Replace every occurrence for this batch item" }),
@@ -949,7 +952,7 @@ export function registerHoistedTools(
         name: editName,
         label: editName,
         description:
-          "Edit part of a file via `appendContent`, batch `edits[]`, or symbol plus `content`. `symbol` and `content` are only meaningful together; a call carrying one without the other is incomplete. Batch `{ oldString, newString, replaceAll: true }` replaces every match. Provide exactly one mode per call: appendContent, edits[], or symbol plus content (mixing modes is rejected)." +
+          "Edit part of a file via `appendContent`, batch `edits[]`, or symbol plus `content`. `symbol` and `content` are only meaningful together; a call carrying one without the other is incomplete. Every edit is matched against the file as it was before the call, so one edit can't build on another, and edits must not overlap. Put `oldString` and `newString` in an item of `edits[]`. Finds the exact text in `oldString` and replaces it with `newString`; an empty `newString` deletes it. Batch `{ oldString, newString, replaceAll: true }` replaces every match. Provide exactly one mode per call: appendContent, edits[], or symbol plus content (mixing modes is rejected)." +
           (resolveGithubConfig(ctx.config).write
             ? ' GitHub conversation comments can be edited with `edit("issue://N/comments/K", edits=[{oldString, newString}])` or the equivalent `pr://` path.'
             : ""),

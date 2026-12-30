@@ -1,11 +1,14 @@
 use super::{storage_disk, DataStoreFailedRoots, HealthDiagnosticRollup, HealthReport};
 use crate::data_layer::status::MeaningOff;
 use cortexkit_causes::{Causes, Value, MAX_CAUSES, MAX_SAFE_INTEGER};
+use subc_protocol::session::HealthStatus;
 
 /// In display order: an interrupted operation outranks a stale health check,
 /// and an actual degradation outranks a notice on an otherwise healthy report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::subc) enum Reason {
+    DatabaseDamaged,
+    DatabasePartDamaged,
     DiskFull,
     WatchGap,
     WatchGapUnconfirmed,
@@ -33,6 +36,8 @@ pub(in crate::subc) enum Reason {
 impl Reason {
     pub(in crate::subc) fn text(self) -> &'static str {
         match self {
+            Self::DatabaseDamaged => crate::db::damage::SUMMARY,
+            Self::DatabasePartDamaged => crate::db::damage::PART_SUMMARY,
             Self::DiskFull => "The disk is full. Agent Foundational Toolkit works, but its search may miss the newest changes until there's space again.",
             Self::WatchGap => "Agent Foundational Toolkit may have missed a message about a command. The command isn't affected; check its output directly.",
             Self::WatchGapUnconfirmed => "Agent Foundational Toolkit is checking whether it missed a message about a running command. There's nothing to do.",
@@ -57,6 +62,42 @@ impl Reason {
             Self::PreparingIndexes => "Agent Foundational Toolkit is preparing indexes for your projects. You can keep using its tools meanwhile.",
         }
     }
+}
+
+/// Damage outranks every other state, and stays until the next start looks
+/// again. Only a database that can't be opened is `failing`: a new version that
+/// answers so is not put in place of the running one, and with one bad page
+/// AFT still works. The path goes into the detail,
+/// which only operators see.
+pub(super) fn apply_database_damage(
+    app: &crate::context::App,
+    report: &mut HealthReport,
+) -> Option<Reason> {
+    let damage = app.database_damage()?;
+    let (status, reason, what) = if damage.opened {
+        (
+            HealthStatus::Degraded,
+            Reason::DatabasePartDamaged,
+            "Part of the database",
+        )
+    } else {
+        (
+            HealthStatus::Failing,
+            Reason::DatabaseDamaged,
+            "The database",
+        )
+    };
+    report.status = status;
+    let found = format!(
+        "{what} {} is damaged ({}).",
+        damage.path.display(),
+        damage.error
+    );
+    report.detail = Some(match report.detail.take() {
+        Some(detail) => format!("{found} {detail}"),
+        None => found,
+    });
+    Some(reason)
 }
 
 fn pick(reasons: impl IntoIterator<Item = Reason>) -> Vec<Reason> {
@@ -157,7 +198,9 @@ impl Reason {
                 .with_value("model", Value::thing("qwen3-embedding-0.6b"))
                 .with_value("download", Value::size(1_203_010_848)),
             Self::MeaningNeedsEngine => cause.with_value("module", Value::thing("synapse")),
-            Self::DiskFull
+            Self::DatabaseDamaged
+            | Self::DatabasePartDamaged
+            | Self::DiskFull
             | Self::WatchGap
             | Self::WatchGapUnconfirmed
             | Self::BusUnavailable

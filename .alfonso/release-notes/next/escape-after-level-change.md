@@ -1,2 +1,0 @@
-- When you switch the sandbox on while a chat is open, the Fonso can ask to run one command outside it. Before, only chats that started afterwards could.
-- The Fonso learns that the sandbox closed a login also from programs like `gh` and `docker`, whose error it didn't recognise before.

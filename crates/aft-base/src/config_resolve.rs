@@ -123,7 +123,7 @@ pub struct RawDev {
 #[serde(default, deny_unknown_fields)]
 pub struct RawFileAccess {
     #[schemars(
-        description = "Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`."
+        description = "Choose what AFT's file tools may do outside the project. With `ask_to_change`, a Fonso reads there without a question and asks you before it writes, moves or deletes something. With `ask`, it asks before reading, too. Workers always ask. Saved logins stay closed in every case. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking."
     )]
     pub outside_project: Option<OutsideProject>,
 }
@@ -8640,7 +8640,7 @@ mod tests {
             "url_fetch_allow_private must reset to default, not inherit prior bind"
         );
         assert!(
-            config.file_access.outside_project == OutsideProject::Ask,
+            config.file_access.outside_project == OutsideProject::AskToChange,
             "file_access.outside_project must reset to default"
         );
         assert!(

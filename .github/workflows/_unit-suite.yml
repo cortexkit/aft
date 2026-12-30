@@ -823,6 +823,7 @@ jobs:
         run: cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- --test-threads=1 --nocapture
         env:
           AFT_REQUIRE_LANDLOCK: "1"
+          AFT_TEST_REQUIRE_PEER_BIRTH: "1"
 
       - name: Bash reply timeout contract (test-timing-hooks)
         shell: bash

@@ -1333,6 +1333,8 @@ fn fixture_with_worker_directory(
     let mut config = aft_base::config::Config::default();
     config.project_root = Some(worker_root.clone());
     config.storage_dir = Some(dir.path().join("store"));
+    // A read outside the project is the simplest call that needs a card.
+    config.file_access.outside_project = aft_base::config::OutsideProject::Ask;
     let ctx = Arc::new(aft_tools::tools_test_support::test_context(
         Box::new(aft_engine::parser::TreeSitterProvider::new()),
         config,

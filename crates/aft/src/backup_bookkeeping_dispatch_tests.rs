@@ -1,6 +1,14 @@
-use super::*;
+use crate::{
+    dispatch::{dispatch, DISPATCH_CONFIG_PROBE},
+    pipe::dispatch_outcome,
+};
+use aft::config::Config;
+use aft::context::AppContext;
+use aft::protocol::RawRequest;
+use aft::response_finalize::DispatchOutcome;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 mod history_off_edits;
 
@@ -405,7 +413,8 @@ fn every_ordinary_mutation_finishes_its_undo_step() {
         let files = ["added.txt", "notes.txt", "small.rs"];
         let before = files.map(read);
 
-        let DispatchOutcome::Immediate(response) = dispatch_outcome(mutation, &ctx) else {
+        let DispatchOutcome::Immediate(response) = dispatch_outcome(mutation, &ctx, dispatch)
+        else {
             panic!("{name}: a rewritten or direct mutation answers at once");
         };
         assert!(response.success, "{name}: {response:?}");

@@ -17,6 +17,10 @@ pub fn low_disk_space(free: u64) -> Cause {
     )
 }
 
+pub fn database_damaged() -> Cause {
+    make(DATABASE_DAMAGED)
+}
+
 pub fn index_from_newer_version() -> Cause {
     make(INDEX_NEEDS_UPDATE)
 }
@@ -28,6 +32,8 @@ pub(crate) fn make(definition: Definition) -> Cause {
 pub(super) fn definition(reason: super::summary::Reason) -> Definition {
     use super::summary::Reason;
     match reason {
+        Reason::DatabaseDamaged => DATABASE_DAMAGED,
+        Reason::DatabasePartDamaged => DATABASE_PART_DAMAGED,
         Reason::DiskFull => DISK_FULL,
         Reason::WatchGap => WATCH_GAP,
         Reason::WatchGapUnconfirmed => WATCH_GAP_UNCONFIRMED,
@@ -56,6 +62,8 @@ pub(super) fn definition(reason: super::summary::Reason) -> Definition {
 pub(super) const HEALTH_CAUSES: StaticCauseList = StaticCauseList::new(
     "aft",
     &[
+        DATABASE_DAMAGED,
+        DATABASE_PART_DAMAGED,
         DISK_FULL,
         WATCH_GAP,
         WATCH_GAP_UNCONFIRMED,
@@ -87,6 +95,16 @@ pub(super) const HEALTH_CAUSES: StaticCauseList = StaticCauseList::new(
     ],
 );
 
+const DATABASE_DAMAGED: Definition = Definition::new(
+    "database_damaged",
+    Group::DISK,
+    "The database of Agent Foundational Toolkit is damaged, so it cannot edit files or run commands. Its doctor says what to do.",
+);
+const DATABASE_PART_DAMAGED: Definition = Definition::new(
+    "database_part_damaged",
+    Group::DISK,
+    "Part of the database of Agent Foundational Toolkit is damaged, so some edits or commands may be refused. Its doctor says what to do.",
+);
 const DISK_FULL: Definition = Definition::new(
     "search_paused_disk_full",
     Group::DISK,

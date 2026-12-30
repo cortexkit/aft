@@ -3769,7 +3769,7 @@ pub(crate) fn open_database_runtime(
                     ctx.finish_database_runtime_error(message.clone(), err.is_busy());
                 }
             });
-            if published {
+            if published && !err.is_damage() {
                 slog_warn!(
                     "failed to open aft.db at {}: {} — tools refused with database_unavailable",
                     db_path.display(),

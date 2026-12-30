@@ -13,6 +13,12 @@ pub(super) fn encode(config: &Config) -> serde_json::Result<String> {
     });
     let levels = std::mem::replace(&mut sandbox["profile"], profile);
     sandbox["levels"] = levels;
+    if config.file_access.outside_project == OutsideProject::AskToChange {
+        let access = &mut snapshot["file_access"];
+        // A rollback still asks before reading instead of rejecting the whole scope.
+        access["outside_project_exact"] = json!(OutsideProject::AskToChange);
+        access["outside_project"] = json!(OutsideProject::Ask);
+    }
     // Older readers can represent refusal and asking, but not unconditional access.
     snapshot["restrict_to_project_root"] =
         json!(config.file_access.outside_project == OutsideProject::Refuse);
@@ -47,7 +53,9 @@ pub(super) fn decode(json: &str) -> serde_json::Result<Config> {
         .as_ref()
         .and_then(serde_json::Value::as_bool);
     config.file_access.outside_project = match (file_access, restricted) {
-        (Some(access), _) => access.outside_project,
+        (Some(access), _) => access
+            .outside_project_exact
+            .unwrap_or(access.outside_project),
         (None, Some(true)) => OutsideProject::Refuse,
         (None, Some(false)) => OutsideProject::Ask,
         (None, None) => {
@@ -84,6 +92,8 @@ struct Snapshot {
 #[derive(Deserialize)]
 struct SnapshotFileAccess {
     outside_project: OutsideProject,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    outside_project_exact: Option<OutsideProject>,
 }
 
 #[derive(Default, Deserialize)]

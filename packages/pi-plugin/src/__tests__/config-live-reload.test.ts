@@ -316,14 +316,14 @@ describe.serial("Pi live config reload", () => {
   test("only the user can set outside_project", async () => {
     const f = await fixture(
       '{"file_access":{"outside_project":"refuse"}}',
-      '{"file_access":{"outside_project":"allow"},"harnesses":{"pi":{"file_access":{"outside_project":"ask"},"format_on_edit":false}}}',
+      '{"file_access":{"outside_project":"ask_to_change"},"harnesses":{"pi":{"file_access":{"outside_project":"ask"},"format_on_edit":false}}}',
     );
     expect(f.ctx.config.file_access?.outside_project).toBe("refuse");
     expect(f.ctx.config.format_on_edit).toBe(false);
   });
 
   test("the Pi schema accepts outside_project values, not the retired key", () => {
-    for (const outside_project of ["allow", "ask", "refuse"]) {
+    for (const outside_project of ["allow", "ask_to_change", "ask", "refuse"]) {
       const file_access = { outside_project };
       expect(AftConfigSchema.safeParse({ file_access }).success).toBe(true);
       expect(AftConfigSchema.safeParse({ harnesses: { pi: { file_access } } }).success).toBe(true);

@@ -391,7 +391,9 @@ impl StandingActor {
     fn reconcile_startup_once(&self) {
         self.startup.call_once(|| {
             if let Err(error) = self.roots.reconcile(&self.startup_config) {
-                log::warn!("standing roots startup reconciliation failed: {error}");
+                if self.app.database_unusable().is_none() {
+                    log::warn!("standing roots startup reconciliation failed: {error}");
+                }
             }
         });
     }
@@ -804,6 +806,9 @@ impl StandingActor {
     }
 
     fn log_reconciliation_refusal(&self, error: &str) {
+        if self.app.database_unusable().is_some() {
+            return;
+        }
         match self.reconciliation_failures.lock().record_failure(error) {
             ReconciliationLogAction::WarnFirst => log::warn!("standing roots reconciliation refused: {error}"),
             ReconciliationLogAction::WarnChanged { previous_error, suppressed_repeats } => log::warn!("standing roots reconciliation refused: {error} ({suppressed_repeats} repeats of previous error suppressed: {previous_error})"),

@@ -736,6 +736,7 @@ pub struct BgTaskSnapshot {
     pub sudo_refusal: Option<crate::local_secret::refusal::SudoRefusal>,
     #[serde(skip_serializing_if = "is_false")]
     pub app_launch_blocked: bool,
+    #[serde(skip)]
     pub escape_advice: super::closed_login::EscapeAdvice,
     #[serde(skip)]
     pub missed_login: Option<super::closed_login::MissedLogin>,

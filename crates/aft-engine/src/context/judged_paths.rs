@@ -31,6 +31,14 @@ impl super::AppContext {
         let cannot_ask = self.cannot_ask();
         let worker = access_policy::called_by_attested_worker();
         let outside_route = access_policy::capture_outside_route_policy();
+        let allow_head_reads = !restricted
+            && !worker
+            && matches!(
+                self.ask_route(),
+                AskRoute::Consent { .. } | AskRoute::Unavailable
+            )
+            && access_policy::linked_worktree::head_session().is_some()
+            && config.file_access.outside_project == crate::config::OutsideProject::AskToChange;
         crate::context::confinement::judged_call_guard(move || {
             let _grants = access_policy::scope_grants_guard(scope_grants_denial);
             let home = aft_base::read_deny::home_folder();
@@ -45,15 +53,20 @@ impl super::AppContext {
             if worker {
                 policy.limit_to_worker();
             }
+            if allow_head_reads {
+                policy.allow_head_file_reads();
+            }
             if cannot_ask && policy.outside == AccessDecision::Allow {
-                policy.outside = AccessDecision::Ask;
+                policy.set_outside(AccessDecision::Ask);
             }
             if anywhere {
                 // Without a project there is no outside, as for checked paths.
-                policy.outside = AccessDecision::Allow;
+                policy.set_outside(AccessDecision::Allow);
             }
             if restricted {
-                policy.outside = AccessDecision::Deny(access_policy::AccessDenial::OutsideRoots);
+                policy.set_outside(AccessDecision::Deny(
+                    access_policy::AccessDenial::OutsideRoots,
+                ));
             }
             policy
         })
@@ -148,7 +161,7 @@ impl super::AppContext {
             let mut plain = AccessPolicy::clone(policy);
             plain.standalone_owned_scratch = false;
             if cannot_ask {
-                plain.outside = AccessDecision::Ask;
+                plain.set_outside(AccessDecision::Ask);
             }
             &Arc::new(plain)
         } else {

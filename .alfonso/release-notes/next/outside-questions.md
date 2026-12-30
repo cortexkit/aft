@@ -1,3 +1,0 @@
-- A Fonso can read a screenshot it just saved to `/tmp` on macOS without asking you to approve it.
-- If a file directly in a shared temporary folder still needs permission, the card can offer the folder instead of just that file. Files AFT protects there stay closed.
-- When a Fonso asks to read or change files in another Git repository, you can approve the repository instead of answering once per folder.

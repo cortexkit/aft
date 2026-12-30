@@ -314,7 +314,7 @@
                 "type": "string"
               },
               "newString": {
-                "description": "Replacement text for a batch find/replace edit",
+                "description": "Replacement text for a batch find/replace edit. Use an empty string to delete the text.",
                 "type": "string"
               },
               "replaceAll": {
@@ -2656,7 +2656,7 @@
       "schema": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
       "family": "edit",
       "record_schema": "aft/files/1:1",
-      "template_revision": 12
+      "template_revision": 13
     },
     "tp1:patch:fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548:1": {
       "tool": "patch",
@@ -2864,7 +2864,7 @@
       "schema": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
       "family": "edit",
       "record_schema": "aft/files/1:1",
-      "template_revision": 12
+      "template_revision": 13
     },
     "tp2:glob:f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659:1": {
       "tool": "glob",

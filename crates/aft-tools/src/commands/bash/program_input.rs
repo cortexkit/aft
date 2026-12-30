@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn program_input_refuses_input_intent_before_admitting_shell_execution() {
-        let ctx = AppContext::new(
+        let ctx = crate::test_context(
             Box::new(crate::parser::TreeSitterProvider::new()),
             crate::config::Config::default(),
         );

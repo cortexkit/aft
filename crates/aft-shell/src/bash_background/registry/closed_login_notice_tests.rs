@@ -15,15 +15,18 @@ const LINE: &str = "AFT's sandbox keeps the person's saved logins closed to this
 
 #[test]
 fn closed_login_path_requires_a_diagnostic_for_a_place_that_stayed_closed() {
-    let home = home(true);
-    let path = home.path().join(".npmrc");
+    let _home = home(true);
+    // The temporary folder can stand under a short name on Windows, and a home
+    // folder doesn't.
+    let home = crate::policy_path::policy_path(_home.path());
+    let path = home.join(".npmrc");
     let login = path.to_str().unwrap();
     let registry = BgTaskRegistry::default();
     let dir = tempfile::tempdir().unwrap();
     let task = lifecycle_running_fixture(&registry, &dir);
     let mut metadata = task.lock_state().unwrap().metadata.clone();
     metadata.closed_logins = Some(ClosedLogins {
-        places: Some(AtLaunch::diagnostic_fixture(home.path().to_owned())),
+        places: Some(AtLaunch::diagnostic_fixture(home)),
         ..ClosedLogins::default()
     });
     let buffer = BgBuffer::registered(&task.paths, BgMode::Pipes);

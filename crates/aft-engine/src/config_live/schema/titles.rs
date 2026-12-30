@@ -182,7 +182,9 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "validate_on_edit: syntax" => Some("Syntax only"),
         "validate_on_edit: full" => Some("Syntax and types"),
         "file_access.outside_project: allow" | "sandbox.escape: allow" => Some("Allow"),
-        "file_access.outside_project: ask" | "sandbox.escape: ask" => Some("Ask me"),
+        "file_access.outside_project: ask_to_change" => Some("Ask before a change"),
+        "file_access.outside_project: ask" => Some("Ask before reading too"),
+        "sandbox.escape: ask" => Some("Ask me"),
         "file_access.outside_project: refuse" => Some("Refuse"),
         "sandbox.profile.worker: off" | "sandbox.profile.head: off" => Some("Off"),
         "sandbox.profile.worker: credentials" | "sandbox.profile.head: credentials" => {
