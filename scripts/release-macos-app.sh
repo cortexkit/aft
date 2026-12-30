@@ -8,9 +8,10 @@
 #   The app must be signed as AFT's own scripts demand, its program must match
 #   the build's debug symbols, and it must be able to load a grammar. "release"
 #   asks for CortexKit's Developer ID. "ad-hoc" is for a rehearsal without one.
+#   On Intel, also check that the program starts with only macOS libraries linked.
 #
-# Usage: release-macos-app.sh program <bundle> <folder>
-#        release-macos-app.sh check <zip> <bundle> release|ad-hoc
+# Usage: release-macos-app.sh program <target> <bundle> <folder>
+#        release-macos-app.sh check <target> <zip> <bundle> release|ad-hoc
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,12 +27,12 @@ usage() {
 
 unpack_program() {
   python3 "$root/scripts/native-release-artifact.py" unpack-published \
-    --target aarch64-apple-darwin --archive "$1" --binary "$2/ck-aft" --dsym "$2/dsym.zip"
+    --target "$1" --archive "$2" --binary "$3/ck-aft" --dsym "$3/dsym.zip"
 }
 
 write_program() {
-  local bundle="$1" folder="$2" version
-  unpack_program "$bundle" "$folder"
+  local target="$1" bundle="$2" folder="$3" version
+  unpack_program "$target" "$bundle" "$folder"
   # A tag promises a version. A rehearsal has none and takes the program's own.
   if [ "${GITHUB_EVENT_NAME:-}" = push ]; then
     version="${GITHUB_REF_NAME#v}"
@@ -46,11 +47,11 @@ write_program() {
 }
 
 check_app() {
-  local archive="$1" bundle="$2" signer="$3" apps
+  local target="$1" archive="$2" bundle="$3" signer="$4" apps program
   # Not local: the trap runs after this function has returned.
   work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/aft-app-check.XXXXXX")"
   trap 'rm -rf "$work"' EXIT
-  unpack_program "$bundle" "$work"
+  unpack_program "$target" "$bundle" "$work"
   ditto -x -k "$work/dsym.zip" "$work/dsym"
   ditto -x -k "$archive" "$work/unpacked"
   apps=("$work/unpacked"/*.app)
@@ -63,11 +64,16 @@ check_app() {
     ad-hoc) ck_aft_check_rehearsal_app_signature "${apps[0]}" release-app ;;
   esac
   ck_aft_check_dsym "${apps[0]}" "$work/dsym/aft.dSYM"
-  ck_aft_smoke_grammar "$(ck_aft_program "${apps[0]}")" release-app
+  program="$(ck_aft_program "${apps[0]}")"
+  if [ "$target" = x86_64-apple-darwin ]; then
+    ck_aft_check_system_libraries "$program"
+    "$program" --version
+  fi
+  ck_aft_smoke_grammar "$program" release-app
 }
 
-case "${1:-}:$#:${4:-}" in
-  program:3:) write_program "$2" "$3" ;;
-  check:4:release | check:4:ad-hoc) check_app "$2" "$3" "$4" ;;
+case "${1:-}:$#:${5:-}" in
+  program:4:) write_program "$2" "$3" "$4" ;;
+  check:5:release | check:5:ad-hoc) check_app "$2" "$3" "$4" "$5" ;;
   *) usage ;;
 esac

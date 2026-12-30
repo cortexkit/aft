@@ -470,7 +470,19 @@ pub fn format_watch_line_batch(task_id: &str, batch: &LineBatch) -> String {
         } else {
             "output_offset"
         };
-        text.push_str(&format!("{} matching lines dropped.{incomplete} Read them with bash_status({{ task_id: {}, {cursor}: {} }}).\n", batch.dropped_lines, serde_json::to_string(task_id).unwrap_or_default(), batch.first_dropped_offset.unwrap_or(0)));
+        let hint = crate::tool_gate::reply_tool_available("bash_status")
+            .then(|| {
+                format!(
+                    " Read them with bash_status({{ task_id: {}, {cursor}: {} }}).",
+                    serde_json::to_string(task_id).unwrap_or_default(),
+                    batch.first_dropped_offset.unwrap_or(0)
+                )
+            })
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "{} matching lines dropped.{incomplete}{hint}\n",
+            batch.dropped_lines
+        ));
     }
     if let Some(gap) = &batch.retry_gap {
         let missing = match gap.known_missing_occurrences {
@@ -483,7 +495,16 @@ pub fn format_watch_line_batch(task_id: &str, batch: &LineBatch) -> String {
         } else {
             "output_offset"
         };
-        text.push_str(&format!("Some watch notices were lost: a stalled connection dropped {} of them, and they cannot be recovered. {missing} Read the task output with bash_status({{ task_id: {}, {cursor}: {} }}).\n", gap.dropped_notifications, serde_json::to_string(task_id).unwrap_or_default(), gap.first_offset.unwrap_or(0)));
+        let hint = crate::tool_gate::reply_tool_available("bash_status")
+            .then(|| {
+                format!(
+                    " Read the task output with bash_status({{ task_id: {}, {cursor}: {} }}).",
+                    serde_json::to_string(task_id).unwrap_or_default(),
+                    gap.first_offset.unwrap_or(0)
+                )
+            })
+            .unwrap_or_default();
+        text.push_str(&format!("Some watch notices were lost: a stalled connection dropped {} of them, and they cannot be recovered. {missing}{hint}\n", gap.dropped_notifications));
     }
     text.trim_end().to_string()
 }

@@ -54,8 +54,8 @@ runs:
       run: python3 scripts/release-build-paths.py check target/x86_64-apple-darwin/release/aft
 
     # A temporary ad-hoc signature with the same policy as ARM64; the release's
-    # signing job replaces it. x64 is cross-built on ARM64; executable
-    # ONNX/Pulley smokes run against the native ARM64 binary in e2e-darwin-arm64.
+    # signing job replaces it. x64 is cross-built on ARM64; the signed app is
+    # later started and smoke-tested on Intel hardware.
     - name: Sign and verify binary
       shell: bash
       run: |

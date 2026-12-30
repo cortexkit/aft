@@ -35,9 +35,8 @@ pub(super) fn oversized_match_rows_action(rows: &[serde_json::Value]) -> Option<
             Some((serde_json::to_vec(record).ok()?.len(), file, line))
         })
         .max_by_key(|(bytes, _, _)| *bytes)?;
-    Some(format!(
-        "largest match record: {file}:{line}. Narrow the call with paths, pattern, or offset/limit, or use read at that line."
-    ))
+    let read = crate::tool_gate::reply_hint("read", ", or use read at that line");
+    Some(format!("largest match record: {file}:{line}. Narrow the call with paths, pattern, or offset/limit{read}."))
 }
 
 pub(super) fn accepts(capabilities: Option<&[String]>) -> bool {

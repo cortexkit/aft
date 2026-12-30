@@ -51,6 +51,7 @@ pub fn handle_first_index_search_deferred(
     );
     let owner = aft_base::spend_usage::current_owner();
     let reply_names = crate::host_tool_names::ReplyToolNames::current();
+    let reply_availability = crate::tool_gate::ReplyToolAvailability::current();
     let display = crate::capture::current();
     // The search runs on its own thread, which must stay inside the root
     // confinement of the call that started it.
@@ -62,6 +63,7 @@ pub fn handle_first_index_search_deferred(
     let before_wait = test_signals::BEFORE_WAIT.take();
     std::thread::spawn(move || {
         let _names = reply_names.enter();
+        let _availability = reply_availability.as_ref().map(|tools| tools.enter());
         let _display = crate::capture::enter(display);
         #[cfg(test)]
         test_signals::BEFORE_WAIT.set(before_wait);

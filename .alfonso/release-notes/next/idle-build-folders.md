@@ -1,1 +1,0 @@
-- Index updates are faster in projects that many coding workers used. AFT kept an empty folder for every checkout it had ever indexed and looked at all of them before each update, which could take more than half a second. A folder that no index build used for a day is now deleted.

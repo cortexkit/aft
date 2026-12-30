@@ -716,12 +716,16 @@ fn call_and_footer(
 ) -> Response {
     let output = response_output(&response.data);
     let shell = request.host_tool_names.shell();
-    response.notices.items.push(Notice::template(
-        notice_templates::PREFER_TOOL,
-        json!({"tool": replacement_tool, "shell": shell}),
-        format!("Prefer `{replacement_tool}` tool over {shell}."),
-        Target::RewriteFooter,
-    ));
+    if aft_base::tool_gate::reply_tool_available(replacement_tool)
+        && aft_base::tool_gate::reply_tool_available("bash")
+    {
+        response.notices.items.push(Notice::template(
+            notice_templates::PREFER_TOOL,
+            json!({"tool": replacement_tool, "shell": shell}),
+            format!("Prefer `{replacement_tool}` tool over {shell}."),
+            Target::RewriteFooter,
+        ));
+    }
     apply_footer(response, output)
 }
 
@@ -732,8 +736,13 @@ fn grep_footer_response(
     path: Option<&str>,
 ) -> Response {
     let output = response_output(&response.data);
-    if !should_suppress_grep_footer(path, &grep_project_root(ctx)) {
-        let search = ctx.config().aft_search_registered.then_some("aft_search");
+    use aft_base::tool_gate::reply_tool_available;
+    let search = (ctx.config().aft_search_registered && reply_tool_available("search"))
+        .then_some("aft_search");
+    if (search.is_some() || reply_tool_available("grep"))
+        && reply_tool_available("bash")
+        && !should_suppress_grep_footer(path, &grep_project_root(ctx))
+    {
         let shell = request.host_tool_names.shell();
         response.notices.items.push(Notice::template(
             notice_templates::CODE_SEARCH,

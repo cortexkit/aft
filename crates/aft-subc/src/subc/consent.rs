@@ -2894,7 +2894,7 @@ pub fn refused_answer(
             declined_message(grant.operation(), &grant.path().display().to_string(), note)
         }
         "access_no_head" | "access_head_gone" => {
-            format!("Outside access denied ({code}): there is no head to ask for permission to {target}.")
+            format!("Nobody can be asked here for permission to {target}, so it stays closed. Go on without it, and say in your answer that you couldn't open it.")
         }
         "access_not_placed" => {
             format!("Outside access denied: the request for permission to {target} could not be placed.")

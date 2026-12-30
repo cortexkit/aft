@@ -100,6 +100,7 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/query_embedding_tests.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/recall_audit.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/regex_route.rs"),
+                FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/reply_hints.rs"),
                 FenceRule::Exact("crates/aft-index/src/search_state/request_files.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/snippet_bounds.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/split_query.rs"),
@@ -140,6 +141,7 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-tools/src/commands/semantic_search/query_embedding_tests.rs",
                 "crates/aft-tools/src/commands/semantic_search/recall_audit.rs",
                 "crates/aft-tools/src/commands/semantic_search/regex_route.rs",
+                "crates/aft-tools/src/commands/semantic_search/reply_hints.rs",
                 "crates/aft-index/src/search_state/request_files.rs",
                 "crates/aft-tools/src/commands/semantic_search/snippet_bounds.rs",
                 "crates/aft-tools/src/commands/semantic_search/split_query.rs",
@@ -353,6 +355,7 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Prefix("crates/aft-tools/src/commands/semantic_search/planner/"),
                 FenceRule::Exact("crates/aft-tools/src/commands/data_search.rs"),
                 FenceRule::Exact("crates/aft-index/src/data_layer/meaning_query.rs"),
+                FenceRule::Exact("crates/aft-index/src/agent_pattern.rs"),
                 FenceRule::Exact("crates/aft-engine/src/parent_search/external.rs"),
                 FenceRule::Exact("crates/aft-index/src/search_b2/contracts.rs"),
                 FenceRule::Exact("crates/aft-index/src/grep_executor/multi_path.rs"),
@@ -377,6 +380,7 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-tools/src/commands/semantic_search/planner/readiness.rs",
                 "crates/aft-tools/src/commands/data_search.rs",
                 "crates/aft-index/src/data_layer/meaning_query.rs",
+                "crates/aft-index/src/agent_pattern.rs",
                 "crates/aft-engine/src/parent_search/external.rs",
                 "crates/aft-index/src/search_b2/contracts.rs",
                 "crates/aft-index/src/grep_executor/multi_path.rs",
@@ -448,6 +452,7 @@ fn constraint_paths(root: &Path) -> BTreeSet<String> {
         "crates/aft-inspect/src/inspect/manager/flight_lifetime.rs".to_string(),
         "crates/aft-tools/src/commands/data_search.rs".to_string(),
         "crates/aft-index/src/data_layer/meaning_query.rs".to_string(),
+        "crates/aft-index/src/agent_pattern.rs".to_string(),
         "crates/aft-engine/src/parent_search/external.rs".to_string(),
         "crates/aft-tools/src/commands/semantic_search.rs".to_string(),
         "crates/aft-index/src/search_index.rs".to_string(),
@@ -615,7 +620,7 @@ fn semantic_stage_modules_have_one_owner_and_the_first_slice_owns_the_seam() {
         .collect::<BTreeSet<_>>();
     assert_eq!(
         modules.len(),
-        62,
+        63,
         "every semantic lane/stage module is inventoried"
     );
     for module in modules {

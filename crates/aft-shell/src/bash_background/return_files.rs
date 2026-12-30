@@ -68,6 +68,9 @@ pub enum NotReturned {
 
 /// Why a returned file didn't replace the one here.
 const NEWER_HERE: &str = "the local file changed after the job's copy was taken, so it was kept";
+const KEPT_AFTER_DISK_FULL: &str =
+    "kept your file, because the build server's disk was full and the returned one may be incomplete";
+const DISK_FULL_CAUTION: &str = ", but the build server's disk was full, so it may be incomplete";
 /// Why a stopped job's file didn't replace the one here.
 const STOPPED: &str = "the command was stopped before it finished, so the local file was kept";
 
@@ -81,12 +84,11 @@ impl NotReturned {
         }
     }
 
-    /// The local file is newer than the one in the job's copy, so it stays, and
-    /// the returned one is at `beside`. Only an AFT that doesn't know
-    /// [`ReturnedPath::beside`] shows this text.
-    fn newer_here(beside: &str) -> Self {
+    /// The local file stays, and the returned one is at `beside`. Only an AFT
+    /// that doesn't know [`ReturnedPath::beside`] shows this text.
+    fn kept_here(beside: &str, why: &str) -> Self {
         Self::LocalWrite {
-            error: format!("{NEWER_HERE}; the returned file is {beside}"),
+            error: format!("{why}; the returned file is {beside}"),
         }
     }
 
@@ -142,25 +144,31 @@ fn format_cap(bytes: u64) -> String {
 /// once, returned with its size or not returned with the reason.
 #[cfg(test)]
 pub(crate) fn render_report(paths: &[ReturnedPath]) -> String {
-    render_report_with_cap(paths, crate::exec_remote::return_max_bytes())
+    render_report_with_cap(paths, crate::exec_remote::return_max_bytes(), false)
 }
 
-pub(crate) fn render_report_with_cap(paths: &[ReturnedPath], cap: u64) -> String {
+pub(crate) fn render_report_with_cap(paths: &[ReturnedPath], cap: u64, disk_full: bool) -> String {
     let mut block = String::from("Files requested back from the server (return_paths):");
     for entry in paths {
         let path = entry.path.escape_default();
         if let Some(beside) = &entry.beside {
-            block.push_str(&format!(
-                "\n  {path}: returned ({} byte{}) as {}; {NEWER_HERE}",
-                beside.bytes,
-                if beside.bytes == 1 { "" } else { "s" },
-                beside.path.escape_default(),
-            ));
+            let copy = beside.path.escape_default();
+            if disk_full {
+                block.push_str(&format!(
+                    "\n  {path}: {KEPT_AFTER_DISK_FULL}. It is saved as {copy}"
+                ));
+            } else {
+                block.push_str(&format!(
+                    "\n  {path}: returned ({} byte{}) as {copy}; {NEWER_HERE}",
+                    beside.bytes,
+                    if beside.bytes == 1 { "" } else { "s" },
+                ));
+            }
             continue;
         }
         match &entry.outcome {
             ReturnOutcome::Returned { bytes, replaced } => block.push_str(&format!(
-                "\n  {path}: returned ({bytes} byte{}){}",
+                "\n  {path}: returned ({bytes} byte{}){}{}",
                 if *bytes == 1 { "" } else { "s" },
                 match replaced {
                     None => "",
@@ -168,7 +176,8 @@ pub(crate) fn render_report_with_cap(paths: &[ReturnedPath], cap: u64) -> String
                         ", replacing a newer local version; undo restores that version",
                     Some(ReplacedVersion::NotSaved) =>
                         ", replacing a newer local version that was not saved for undo",
-                }
+                },
+                if disk_full { DISK_FULL_CAUTION } else { "" }
             )),
             ReturnOutcome::NotReturned { reason } => block.push_str(&format!(
                 "\n  {path}: not returned ({})",
@@ -450,7 +459,7 @@ mod receiver {
     use super::placement::{self, Directory};
     use super::{
         remove_empty_dir, resolve_parent, staging_name, NotReturned, ReturnOutcome, ReturnedBeside,
-        ReturnedPath, StagingRecord, NEWER_HERE,
+        ReturnedPath, StagingRecord, KEPT_AFTER_DISK_FULL, NEWER_HERE,
     };
     use crate::bash_background::persistence::PinnedDir;
     use crate::bash_background::registry::local_edits::{same_bytes, LocalEdits};
@@ -562,6 +571,8 @@ mod receiver {
         beside_suffix: String,
         /// Files that exist here stay as they are; only new ones are placed.
         keep_existing: bool,
+        /// A potentially incomplete return can only create a new file.
+        disk_full: bool,
     }
 
     impl ReturnReceiver {
@@ -595,6 +606,7 @@ mod receiver {
                 local_edits: None,
                 beside_suffix: String::new(),
                 keep_existing: false,
+                disk_full: false,
             })
         }
 
@@ -605,6 +617,10 @@ mod receiver {
 
         pub(crate) fn keep_existing_files(&mut self) {
             self.keep_existing = true;
+        }
+
+        pub(crate) fn return_after_disk_full(&mut self) {
+            self.disk_full = true;
         }
 
         /// Whether any chunk has arrived since the receiver started or was
@@ -778,7 +794,8 @@ mod receiver {
                                         replaced: None,
                                     },
                                     Ok(Some(path)) => {
-                                        let reason = NotReturned::newer_here(&path);
+                                        let reason =
+                                            NotReturned::kept_here(&path, self.why_beside());
                                         beside = Some(ReturnedBeside { path, bytes: size });
                                         ReturnOutcome::NotReturned { reason }
                                     }
@@ -921,8 +938,7 @@ mod receiver {
         /// - afterwards the destination must be the file `publish` reported,
         ///   or the path is reported as not returned.
         ///
-        /// Returns the path of the placed file when it isn't the requested one,
-        /// because the local file there is newer than the job's copy.
+        /// Returns the path of the placed file when the requested path was kept.
         fn place(
             &mut self,
             file: Verified,
@@ -969,14 +985,17 @@ mod receiver {
             }
             let destination = spot.path();
             let is_newer = || {
-                self.local_edits
-                    .as_ref()
-                    .is_some_and(|edits| edits.is_newer(file.index, &destination))
+                !self.disk_full
+                    && self
+                        .local_edits
+                        .as_ref()
+                        .is_some_and(|edits| edits.is_newer(file.index, &destination))
             };
-            if is_newer() {
+            if (self.disk_full && spot.existing.is_some()) || is_newer() {
                 return self.place_beside(file, staged, &spot, record);
             }
-            match self.publish(file, staged, &spot, &is_newer, self.keep_existing, record) {
+            let only_new = self.keep_existing || self.disk_full;
+            match self.publish(file, staged, &spot, &is_newer, only_new, record) {
                 Ok(()) => Ok(None),
                 // The look above was before the bytes were copied. A file saved
                 // here during that time stays too.
@@ -985,17 +1004,33 @@ mod receiver {
                 {
                     Err(NotReturned::stopped())
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && is_newer() => {
+                Err(error)
+                    if error.kind() == io::ErrorKind::AlreadyExists
+                        && (self.disk_full || is_newer()) =>
+                {
                     let spot = Spot::look(&directory, &directory_path, &name)?;
-                    self.place_beside(file, staged, &spot, record)
+                    if self.disk_full && spot.existing.is_none() {
+                        self.publish(file, staged, &spot, &is_newer, true, record)
+                            .map_err(local)?;
+                        Ok(None)
+                    } else {
+                        self.place_beside(file, staged, &spot, record)
+                    }
                 }
                 Err(error) => Err(local(error)),
             }
         }
 
-        /// Keep the newer local file at `here` and write the returned one beside
-        /// it. Returns its path, or `None` when the local file already has the
-        /// returned bytes and nothing needs writing.
+        fn why_beside(&self) -> &'static str {
+            if self.disk_full {
+                KEPT_AFTER_DISK_FULL
+            } else {
+                NEWER_HERE
+            }
+        }
+
+        /// Write the return beside the local file unless it is already there.
+        /// Returns the path of the beside copy, or `None` for the requested path.
         fn place_beside(
             &self,
             file: Verified,
@@ -1003,13 +1038,15 @@ mod receiver {
             here: &Spot<'_>,
             record: &mut Recorder<'_>,
         ) -> Result<Option<String>, NotReturned> {
-            if same_bytes(&here.path(), &staged.file).unwrap_or(false) {
+            if self.matches_existing(file, staged, here, record) {
                 #[cfg(unix)]
-                self.allow_execution(file, here, record).map_err(local)?;
+                if !self.disk_full {
+                    self.allow_execution(file, here, record).map_err(local)?;
+                }
                 return Ok(None);
             }
             let failed = |path: &str, reason: String| NotReturned::LocalWrite {
-                error: format!("{NEWER_HERE}; writing {path} failed: {reason}"),
+                error: format!("{}; writing {path} failed: {reason}", self.why_beside()),
             };
             let mut suffix = self.beside_suffix.clone();
             // The files of a job can arrive twice, and the person can have
@@ -1027,10 +1064,12 @@ mod receiver {
                             Err(error) => return Err(failed(&path, error.to_string())),
                         }
                     }
-                    Ok(beside) if same_bytes(&beside.path(), &staged.file).unwrap_or(false) => {
+                    Ok(beside) if self.matches_existing(file, staged, &beside, record) => {
                         #[cfg(unix)]
-                        self.allow_execution(file, &beside, record)
-                            .map_err(|error| failed(&path, error.to_string()))?;
+                        if !self.disk_full {
+                            self.allow_execution(file, &beside, record)
+                                .map_err(|error| failed(&path, error.to_string()))?;
+                        }
                         true
                     }
                     Ok(_) | Err(NotReturned::NotRegular) => false,
@@ -1048,6 +1087,41 @@ mod receiver {
             ))
         }
 
+        fn matches_existing(
+            &self,
+            _file: Verified,
+            staged: &Staged,
+            spot: &Spot<'_>,
+            _record: &mut Recorder<'_>,
+        ) -> bool {
+            let Some(seen) = &spot.existing else {
+                return false;
+            };
+            let Ok(existing) = placement::open_existing(spot.directory, spot.name) else {
+                return false;
+            };
+            let Ok(opened) = placement::stat_file(&existing) else {
+                return false;
+            };
+            if !opened.is_regular() || !opened.same_file(seen) {
+                return false;
+            }
+            #[cfg(unix)]
+            if self.disk_full && opened.mode() != self.publish_mode(_file, spot, _record) {
+                return false;
+            }
+            same_bytes(&existing, &staged.file).unwrap_or(false)
+        }
+
+        #[cfg(unix)]
+        fn publish_mode(&self, file: Verified, spot: &Spot<'_>, record: &mut Recorder<'_>) -> u32 {
+            // Without a flag, keep the existing permissions or use 0644.
+            let legacy_mode = spot.existing.as_ref().map_or(0o644, placement::Entry::mode);
+            file.executable.map_or(legacy_mode, |executable| {
+                self.flagged_mode(file.index, executable, &spot.path(), legacy_mode, record)
+            })
+        }
+
         /// Put the staged file at `spot`. Fails with `AlreadyExists` when
         /// `is_newer` says just before that the local file must stay, or when
         /// `only_new` is set and a file is there.
@@ -1063,15 +1137,6 @@ mod receiver {
             // Windows keeps no executable flag; there the name decides.
             #[cfg(windows)]
             let _ = file.executable;
-            #[cfg(unix)]
-            let mode = {
-                // Without a flag, keep an existing file's permissions or give a
-                // new file the usual 0644 instead of the staging 0600.
-                let legacy_mode = spot.existing.as_ref().map_or(0o644, placement::Entry::mode);
-                file.executable.map_or(legacy_mode, |executable| {
-                    self.flagged_mode(file.index, executable, &spot.path(), legacy_mode, record)
-                })
-            };
             let placed = placement::publish(
                 &Publication {
                     staged: &staged.file,
@@ -1086,7 +1151,7 @@ mod receiver {
                     only_new,
                     is_newer,
                     #[cfg(unix)]
-                    mode,
+                    mode: self.publish_mode(file, spot, record),
                 },
                 record,
             )?;

@@ -84,9 +84,9 @@ impl Limits {
 
     /// AFT's own upper bounds: a request asking for more gets these.
     pub(crate) const CEILING: Limits = Limits {
-        entry_max_bytes: 8 * 1024 * 1024,
+        entry_max_bytes: 64 * 1024 * 1024,
         max_files: 256,
-        max_file_bytes: 32 * 1024 * 1024,
+        max_file_bytes: 64 * 1024 * 1024,
         max_total_bytes: 64 * 1024 * 1024,
         import_depth: 8,
         deadline_ms: 30_000,
@@ -135,7 +135,7 @@ pub enum OmitReason {
     Denied,
     /// No readable regular file is there, or the reference names no file.
     Missing,
-    /// Not a relative path: an absolute file path, a `file:`, `data:`,
+    /// Not a relative path: an absolute file path, a `file:`,
     /// `blob:`, `javascript:` or other non-web URL, or a Windows drive or
     /// UNC path. Never fetched.
     NotRelative,
@@ -170,7 +170,7 @@ impl OmitReason {
 /// How a reference resolves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Resolved {
-    /// It names the referring document itself (empty, `#frag`, `?query`).
+    /// It names no separate file (empty, `#frag`, `?query`, `data:`).
     Skip,
     /// A web address; see [`OmitReason::Remote`].
     Remote,
@@ -189,6 +189,9 @@ pub(crate) enum Resolved {
 /// relative to the page's folder. The fragment and query are dropped, each
 /// segment is percent-decoded, and `.`/`..` are applied lexically.
 pub(crate) fn resolve_reference(raw: &str, base: &[String]) -> Resolved {
+    if scan::is_data_url(raw.bytes()) {
+        return Resolved::Skip;
+    }
     // URL parsing removes tabs and newlines anywhere and trims spaces and
     // control characters at both ends.
     let cleaned: String = raw
@@ -513,7 +516,7 @@ pub struct Collected {
     pub files: Vec<FileRecord>,
     pub omitted: Vec<Omitted>,
     /// Omissions past [`MAX_OMITTED`], and references past
-    /// [`scan::MAX_REFERENCES_PER_FILE`] in one file, counted but not listed.
+    /// the scanner's count or byte budget in one file, counted but not listed.
     pub omitted_unlisted: u64,
 }
 
@@ -670,6 +673,17 @@ pub fn collect(
     source: &mut dyn PageSource,
     sink: &mut dyn SnapshotSink,
 ) -> Result<Collected, CollectRefusal> {
+    collect_with_clock(entry, limits, started, source, sink, &Instant::now)
+}
+
+fn collect_with_clock(
+    entry: &Path,
+    limits: &Limits,
+    started: Instant,
+    source: &mut dyn PageSource,
+    sink: &mut dyn SnapshotSink,
+    now: &dyn Fn() -> Instant,
+) -> Result<Collected, CollectRefusal> {
     let deadline = started + std::time::Duration::from_millis(limits.deadline_ms);
     let entry_name = entry
         .file_name()
@@ -740,8 +754,28 @@ pub fn collect(
         HashMap::from([(entry_name, Seen::Copied { scanned: true })]);
     let mut seen_raw: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<Pending> = VecDeque::new();
-    let page = scan::html_references(&html);
+    // Reserve half the remaining time to read files found before a scan
+    // stops. The entry is already saved even if no scan time remains.
+    let scan_deadline = || {
+        let scan_start = now();
+        Some((
+            scan_start + deadline.saturating_duration_since(scan_start) / 2,
+            now,
+        ))
+    };
+    let omit = |collected: &mut Collected, path: String, reason: OmitReason| {
+        if collected.omitted.len() < MAX_OMITTED {
+            collected.omitted.push(Omitted { path, reason });
+        } else {
+            collected.omitted_unlisted += 1;
+        }
+    };
+    let page = scan::scan_html(&html, scan_deadline());
     collected.omitted_unlisted += page.dropped as u64;
+    if page.stopped {
+        let path = collected.entry.clone();
+        omit(&mut collected, path, OmitReason::Deadline);
+    }
     drop(html);
     let page_base = Arc::new(
         page.base
@@ -754,23 +788,20 @@ pub fn collect(
         level: 1,
     }));
 
-    let omit = |collected: &mut Collected, path: String, reason: OmitReason| {
-        if collected.omitted.len() < MAX_OMITTED {
-            collected.omitted.push(Omitted { path, reason });
-        } else {
-            collected.omitted_unlisted += 1;
-        }
-    };
     // Queue the references of the stylesheet stored as `segments`.
     let scan_stylesheet = |queue: &mut VecDeque<Pending>,
                            collected: &mut Collected,
                            segments: &[String],
+                           display: &str,
                            bytes: &[u8],
                            level: u64| {
         let folder = Arc::new(RefBase::Dir(segments[..segments.len() - 1].to_vec()));
-        let (references, dropped) = scan::css_references(bytes);
-        collected.omitted_unlisted += dropped as u64;
-        queue.extend(references.into_iter().map(|reference| Pending {
+        let scan = scan::scan_css(bytes, scan_deadline());
+        collected.omitted_unlisted += scan.dropped as u64;
+        if scan.stopped {
+            omit(collected, display.to_owned(), OmitReason::Deadline);
+        }
+        queue.extend(scan.references.into_iter().map(|reference| Pending {
             reference,
             base: Arc::clone(&folder),
             level: level + 1,
@@ -826,8 +857,19 @@ pub fn collect(
             Some(Seen::Copied { scanned }) => {
                 if stylesheet && !*scanned && level <= limits.import_depth {
                     *scanned = true;
-                    let bytes = sink.bytes(&display).map_err(CollectRefusal::Storage)?;
-                    scan_stylesheet(&mut queue, &mut collected, &segments, &bytes, level);
+                    if now() >= deadline {
+                        omit(&mut collected, display, OmitReason::Deadline);
+                    } else {
+                        let bytes = sink.bytes(&display).map_err(CollectRefusal::Storage)?;
+                        scan_stylesheet(
+                            &mut queue,
+                            &mut collected,
+                            &segments,
+                            &display,
+                            &bytes,
+                            level,
+                        );
+                    }
                 }
                 continue;
             }
@@ -837,7 +879,7 @@ pub fn collect(
             Some(OmitReason::DepthLimit)
         } else if collected.files.len() as u64 >= limits.max_files {
             Some(OmitReason::OverCountLimit)
-        } else if Instant::now() >= deadline {
+        } else if now() >= deadline {
             Some(OmitReason::Deadline)
         } else {
             None
@@ -872,15 +914,22 @@ pub fn collect(
             .map_err(CollectRefusal::Storage)?;
         total += record.size;
         collected.files.push(record);
+        if stylesheet {
+            scan_stylesheet(
+                &mut queue,
+                &mut collected,
+                &segments,
+                &display,
+                &bytes,
+                level,
+            );
+        }
         seen.insert(
             display,
             Seen::Copied {
                 scanned: stylesheet,
             },
         );
-        if stylesheet {
-            scan_stylesheet(&mut queue, &mut collected, &segments, &bytes, level);
-        }
     }
     Ok(collected)
 }

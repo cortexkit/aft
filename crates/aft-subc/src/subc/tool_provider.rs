@@ -10821,6 +10821,61 @@ pub(in crate::subc) mod route_tests {
     }
 
     #[tokio::test]
+    async fn reply_availability_keeps_simultaneous_chats_on_one_actor_separate() {
+        let (_dir, root) = test_support::test_root("reply-availability");
+        let ctx = test_support::test_ctx();
+        let executor = Arc::new(Executor::new());
+        assert!(executor.register_actor(root.clone(), ctx));
+        let make_route = |session| {
+            let mut identity = test_support::route_identity(&root, session);
+            Arc::get_mut(&mut identity.0).unwrap().role = RouteRole::ToolProviderV1;
+            identity
+        };
+        let routes = HashMap::from([
+            (route_key(41, 1), make_route("with-read")),
+            (route_key(42, 1), make_route("without-read")),
+        ]);
+        let metrics = Arc::new(DispatchPathMetrics::new());
+        let mut body = json!({"name":"zoom", "preset":"head", "arguments": {
+            "batch": [{"target":"pr://example/project/42/diff/src/lib.rs", "symbols":"1"}]
+        }});
+        let exchange = |channel, body: &Value| {
+            let decoded = DecodedFrame {
+                parsed_body: Default::default(),
+                confinement: None,
+                launch_restore: None,
+                codemode_policies: None,
+                frame: Frame::build(
+                    FrameType::Request,
+                    control_flags(),
+                    channel,
+                    1,
+                    7,
+                    serde_json::to_vec(body).unwrap(),
+                )
+                .unwrap(),
+                phase_trace: PhaseTrace::new(std::time::Instant::now()),
+            };
+            exchange_decoded_with_actor(decoded, &routes, &executor, &metrics, |req, ctx| {
+                crate::commands::zoom::handle_zoom(&req, ctx)
+            })
+        };
+        let offered = exchange(41, &body);
+        body["tools_not_offered"] = json!(["read", "zoom"]);
+        let (offered, hidden) = tokio::join!(offered, exchange(42, &body));
+        let text = |reply: WriterFrame| {
+            let value: Value = serde_json::from_slice(reply.body()).unwrap();
+            value["content"][0]["text"].as_str().unwrap().to_owned()
+        };
+        assert!(text(offered).contains("Use read for diffs; zoom does not support diff links"));
+        let hidden = text(hidden);
+        assert!(hidden.contains("does not support diff links"), "{hidden}");
+        assert!(!hidden.contains("Use read for diffs"), "{hidden}");
+        body["tools_not_offered"] = json!(["read", 7]);
+        assert!(text(exchange(42, &body).await).contains("Use read for diffs"));
+    }
+
+    #[tokio::test]
     async fn plugin_completion_ack_tool_call_owns_tasks_and_stays_out_of_catalog() {
         use crate::bash_background::persistence::{
             create_task_layout, read_task_at, write_task_at, PersistedTask,

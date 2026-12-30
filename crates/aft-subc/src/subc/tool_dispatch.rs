@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) mod harness_display;
+mod reply_availability;
 
 pub(super) fn dispatch_bash_status(
     identity: &RouteIdentity,
@@ -156,6 +157,7 @@ impl PlainToolRun {
                 approved_io_window,
                 reply_deadline,
             } = run_spec;
+            let _availability = format_context.enter_reply_availability();
             if let (Some(progress), Some(token)) =
                 (progress, crate::executor::current_job_cancellation())
             {
@@ -825,7 +827,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
         return send_reliable_writer_frame(tx, metrics, error, "unbound or reclaimed route error")
             .await;
     };
-    let envelope = match parsed_body.unwrap_or_else(|| serde_json::from_slice::<Value>(&frame.body))
+    let mut envelope = match parsed_body
+        .unwrap_or_else(|| serde_json::from_slice::<Value>(&frame.body))
     {
         Ok(envelope) => envelope,
         Err(error) => return refuse_undecodable_route_request(tx, frame, &error, metrics).await,
@@ -973,6 +976,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             return send_provider_error(tx, metrics, frame, error).await;
         }
     }
+    let not_offered = reply_availability::take_not_offered(&mut envelope);
     let mut route_request = if identity.role == tool_provider::RouteRole::ToolProviderV1 {
         note_route_tool_call(&identity, metrics);
         let mut envelope = envelope;
@@ -1378,10 +1382,13 @@ pub(super) async fn handle_tool_call_with_capabilities(
             .map_err(|error| log::warn!("subc tool call: {error}; using the default tool names"))
             .ok()
     });
-    format_context.bash_watch_available = Some(
-        role.has_bash_watch()
-            && crate::tool_gate::catalog_keeps("bash_watch", &identity.disabled_tools),
+    let reply_availability = crate::tool_gate::ReplyToolAvailability::new(
+        Arc::clone(&identity.disabled_tools),
+        not_offered,
     );
+    format_context.bash_watch_available =
+        Some(role.has_bash_watch() && reply_availability.offers("bash_watch"));
+    format_context.reply_availability = Some(reply_availability);
 
     let request_id = format!("subc-{}-{}", frame.header.channel, frame.header.corr);
     format_context.runner_notice =
@@ -1429,6 +1436,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         )
     };
     let history_refusal = executor.actor_context(&identity.root).and_then(|ctx| {
+        let _availability = format_context.enter_reply_availability();
         crate::commands::history_access::off_refusal(
             &ctx,
             &identity.harness,
@@ -2009,6 +2017,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         };
         let job: crate::context::ExecutorJob = Box::new(move |ctx| {
             let _names = format_context_for_run.reply_tool_names.enter();
+            let _availability = format_context_for_run.enter_reply_availability();
             let _io = crate::bounded_io::enter(Some(io_budget.clone()));
             let _fetch_deadline = secret_consent::FetchReplyDeadline::enter(fetch_reply_deadline);
             let _deferred_wake_scope = completion_wake.install();

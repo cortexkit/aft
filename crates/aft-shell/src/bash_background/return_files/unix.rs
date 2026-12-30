@@ -46,6 +46,24 @@ pub(super) fn stat_at(directory: &Directory, name: &OsStr) -> io::Result<Option<
     stat_name(directory.as_raw_fd(), name)
 }
 
+pub(super) fn open_existing(directory: &Directory, name: &OsStr) -> io::Result<fs::File> {
+    let name = c_name(name)?;
+    // SAFETY: `directory` is open and `name` outlives the call. A symlink
+    // swapped in before the open is not followed; a FIFO cannot block it.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and is owned by nothing else.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
 pub(super) fn stat_private(private: &PinnedDir, name: &OsStr) -> io::Result<Option<Entry>> {
     stat_name(private.as_raw_fd(), name)
 }

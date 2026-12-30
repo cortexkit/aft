@@ -16,6 +16,7 @@ use aft_edit::imports;
 use aft_edit::{edit, format};
 use aft_parse::{callgraph, callgraph_extractor, parser};
 
+pub mod agent_pattern;
 pub mod callgraph_store;
 pub mod calls;
 pub mod data_layer;
@@ -32,6 +33,7 @@ pub mod luau;
 pub mod memory_census;
 mod model_download;
 mod ort_install;
+pub use ort_install::managed::{with_install_lock, MANAGED_RUNTIME_MARKER};
 pub mod ort_pin;
 pub mod query_shape;
 pub mod search_b2;

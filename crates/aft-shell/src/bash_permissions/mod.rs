@@ -28,7 +28,8 @@ mod copied_links;
 mod copy_options;
 mod created_links;
 mod descriptor_aliases;
-pub(crate) mod empty_cd;
+mod empty_cd;
+mod empty_rm;
 mod executable_case;
 mod folder_options;
 mod function_scope;
@@ -158,6 +159,17 @@ pub fn with_no_shell_permission_responder<T>(value: bool, run: impl FnOnce() -> 
 
 pub fn no_shell_permission_responder() -> bool {
     NO_SHELL_PERMISSION_RESPONDER.get()
+}
+
+// Apply guards only to the launch payload. Test both against the original
+// text so neither guard's generated shell function affects the other.
+pub(crate) fn guard_empty_paths(source: &str) -> std::borrow::Cow<'_, str> {
+    let command = empty_cd::guard(source);
+    if empty_rm::needs_guard(source) {
+        std::borrow::Cow::Owned(format!("{}{command}", empty_rm::GUARD))
+    } else {
+        command
+    }
 }
 
 pub fn permission_required(

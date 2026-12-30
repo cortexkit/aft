@@ -1407,9 +1407,16 @@ pub(crate) fn assert_child_storage_isolated(command: &Command) {
         .or_else(|| explicit("XDG_DATA_HOME").filter(|v| !v.is_empty()))
         .or_else(|| explicit("HOME").filter(|v| !v.is_empty()))
         .expect("test child must have explicit isolated storage or host directories");
-    let path = Path::new(root)
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from(root));
+    // The folder itself may not exist yet. Resolve the nearest one that does,
+    // so that a short Windows name for the temp folder is still recognized.
+    let named = Path::new(root);
+    let path = named
+        .ancestors()
+        .find_map(|existing| {
+            let rest = named.strip_prefix(existing).ok()?;
+            Some(existing.canonicalize().ok()?.join(rest))
+        })
+        .unwrap_or_else(|| named.to_path_buf());
     let temporary = std::env::temp_dir()
         .canonicalize()
         .unwrap_or_else(|_| std::env::temp_dir());

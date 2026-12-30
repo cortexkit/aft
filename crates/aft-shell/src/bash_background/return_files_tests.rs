@@ -532,6 +532,80 @@ mod receiving {
         }
     }
 
+    #[test]
+    fn disk_full_returns_publish_exclusively_at_both_names() {
+        for race_at_side in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            fs::create_dir(root.join("dist")).unwrap();
+            let local = root.join("dist/hello.txt");
+            let beside = root.join(BESIDE);
+            let collision = if race_at_side {
+                fs::write(&local, "mine").unwrap();
+                beside.clone()
+            } else {
+                local.clone()
+            };
+            let (_dir, private) = private_folder();
+            let mut receiver = receiver(ONE_FILE, &root, &private);
+            receiver.return_after_disk_full();
+            let (report, _) = with_copy_for_test(|| {
+                with_before_publish_for_test(
+                    move |_| {
+                        if !collision.exists() {
+                            fs::write(&collision, "saved during delivery")?;
+                        }
+                        Ok(())
+                    },
+                    || feed(&mut receiver, ONE_FILE),
+                )
+            });
+            let copy = report[0].beside.as_ref().unwrap();
+            if race_at_side {
+                assert_eq!(copy.path, format!("{BESIDE}-2"));
+                assert_eq!(fs::read(beside).unwrap(), b"saved during delivery");
+                assert_eq!(fs::read(local).unwrap(), b"mine");
+            } else {
+                assert_eq!(copy.path, BESIDE);
+                assert_eq!(fs::read(local).unwrap(), b"saved during delivery");
+            }
+            assert_eq!(fs::read(root.join(&copy.path)).unwrap(), b"hello");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_full_returns_reuse_an_exact_match_without_changing_permissions() {
+        use std::os::unix::fs::MetadataExt;
+
+        let vector = "two-files-executable-and-non-executable";
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        receive(vector, &root);
+        let tool = root.join("dist/tool");
+        let original = fs::metadata(&tool).unwrap();
+        let deliver = || {
+            let (_dir, private) = private_folder();
+            let mut receiver = receiver(vector, &root, &private);
+            receiver.return_after_disk_full();
+            feed(&mut receiver, vector).0
+        };
+
+        let returned = deliver();
+        assert!(returned[0].beside.is_none());
+        assert!(render_report_with_cap(&returned, 0, true).contains(
+            &format!("dist/tool: returned ({} bytes), but the build server's disk was full, so it may be incomplete", original.len())
+        ));
+        assert_eq!(fs::metadata(&tool).unwrap().ino(), original.ino());
+
+        set_mode(&tool, original.mode() & 0o666);
+        let returned = deliver();
+        let copy = root.join(&returned[0].beside.as_ref().unwrap().path);
+        assert_eq!(fs::read(&tool).unwrap(), fs::read(&copy).unwrap());
+        assert_eq!(fs::metadata(&tool).unwrap().mode() & 0o111, 0);
+        assert_eq!(fs::metadata(copy).unwrap().mode(), original.mode());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_newer_local_file_with_the_returned_bytes_only_becomes_executable() {

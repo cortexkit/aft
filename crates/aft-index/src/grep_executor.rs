@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 pub(crate) const NO_FILES_IN_SCOPE_NOTE: &str =
     "(No files were found after default directory skips (.git, node_modules, target, etc.); nothing was searched.)";
 
+#[cfg(test)]
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 
@@ -1376,7 +1377,9 @@ fn execute_root_profiled(
     }
     let filters = &root.path_filters(filters, false);
 
-    if crate::data_layer::read_fence::active() {
+    if crate::data_layer::read_fence::active()
+        || aft_base::project_walk::WalkGuard::for_root(&root.search_root).is_active()
+    {
         let mut counts = ScopeFileCounts::default();
         let result = fallback_for_root(
             ctx,
@@ -1822,7 +1825,7 @@ pub fn fallback_project_walk_builder(
     search_root: &Path,
     coverage: WalkCoverage,
     filters: &PathFilters,
-) -> WalkBuilder {
+) -> aft_base::project_walk::GuardedWalkBuilder {
     target_walk_builder(
         search_root,
         coverage,
@@ -1861,7 +1864,7 @@ fn fallback_target_walk_builder(
     ignore_ancestors: bool,
     paths: WalkPaths<'_>,
     filters: &PathFilters,
-) -> Option<WalkBuilder> {
+) -> Option<aft_base::project_walk::GuardedWalkBuilder> {
     if !crate::data_layer::read_fence::admits_walk_root(search_root) {
         return None;
     }
@@ -1941,10 +1944,10 @@ fn target_walk_builder(
     paths: WalkPaths<'_>,
     max_depth: Option<usize>,
     filters: &PathFilters,
-) -> WalkBuilder {
+) -> aft_base::project_walk::GuardedWalkBuilder {
     #[cfg(test)]
     TARGET_WALK_BUILDERS.with(|count| count.set(count.get() + 1));
-    let mut builder = WalkBuilder::new(search_root);
+    let mut builder = aft_base::project_walk::GuardedWalkBuilder::new(search_root);
     let boundary = crate::walk_boundary::DeviceBoundary::for_root(search_root)
         .inspect_err(|error| coverage.record_error(search_root, error))
         .ok();
@@ -1970,6 +1973,7 @@ fn target_walk_builder(
     // A disappearing child mount can make ReadDir::drop panic on ENXIO and abort
     // the daemon, so never open directories outside this walk root's filesystem.
     builder
+        .as_mut()
         .same_file_system(true)
         .hidden(false)
         .max_depth(max_depth);
@@ -1993,15 +1997,15 @@ fn target_walk_builder(
         }
     }
     crate::data_layer::ignore_rules::apply_project_ignore_rules(
-        &mut builder,
+        builder.as_mut(),
         search_root,
         if active {
             crate::project_walk::IgnoreFileAccess::Fenced
         } else {
             crate::project_walk::IgnoreFileAccess::Allowed
         },
-    )
-    .filter_entry(move |entry| {
+    );
+    builder.filter_entry(move |entry| {
         let file_type = entry.file_type();
         let is_dir = file_type.as_ref().is_some_and(std::fs::FileType::is_dir);
         if !filters.admits_walk_entry(entry.path(), is_dir)
@@ -2110,12 +2114,16 @@ fn target_walk_builder(
         // without stopping at a nested repository's boundary, even inside a
         // Git work tree. The crate never filters depth zero, but still applies
         // its own precedence and pruning to every descendant.
-        builder.require_git(false);
+        builder.as_mut().require_git(false);
     }
     if ignore_ancestors {
         // Naming an ignored folder overrides rules above it, not ignore files
         // inside it or the walker's built-in content and directory exclusions.
-        builder.parents(false).git_global(false).git_exclude(false);
+        builder
+            .as_mut()
+            .parents(false)
+            .git_global(false)
+            .git_exclude(false);
     }
     builder
 }
@@ -2386,6 +2394,7 @@ fn ignored_entries_in_folder(
         return None;
     }
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(search_root);
+    let guard = aft_base::project_walk::WalkGuard::for_root(search_root);
     let mut result = IgnoredScopeEntries::default();
     for (visited, entry) in compared_directory_entries(search_root, &accepted)
         .ok()?
@@ -2399,7 +2408,7 @@ fn ignored_entries_in_folder(
             break;
         }
         let (entry, admitted) = entry.ok()?;
-        if admitted {
+        if admitted || guard.prunes(&entry.path()) {
             continue;
         }
         let kind = entry.file_type().ok()?;

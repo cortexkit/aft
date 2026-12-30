@@ -10,10 +10,15 @@ use crate::file_kind::{ContentKind, FileKind, FileKindCache};
 use crate::grep_executor::{
     self, parse_path_glob_list, plural, split_brace_aware, walk_coverage_note, GrepParams,
 };
-use crate::pattern_compile::{self, CompileOpts, CompileResult};
+use crate::pattern_compile::CompileOpts;
+#[cfg(test)]
+use crate::pattern_compile::{self, CompileResult};
 use crate::protocol::{RawRequest, Response};
 use crate::search_index::{
     build_path_filters, GrepMatch, GrepResult, GrepScanOrder, IndexStatus, WalkBound,
+};
+use aft_index::agent_pattern::{
+    compile_agent_pattern, AgentPattern, PatternRefusal, PatternRepair,
 };
 
 pub(crate) use crate::grep_executor::ripgrep_glob;
@@ -41,7 +46,7 @@ mod contract_tests {
             crate::config::Config::default(),
         );
         for offset in [100001, u64::MAX] {
-            let req = serde_json::from_value(serde_json::json!({"id": "offset", "command": "grep", "pattern": "[", "offset": offset})).unwrap();
+            let req = serde_json::from_value(serde_json::json!({"id": "offset", "command": "grep", "pattern": r"\q", "offset": offset})).unwrap();
             let response = handle_grep(&req, &ctx);
             assert_eq!(
                 response.data["code"], "invalid_request",
@@ -50,7 +55,7 @@ mod contract_tests {
             );
         }
         for offset in [0, 100000] {
-            let req = serde_json::from_value(serde_json::json!({"id": "offset", "command": "grep", "pattern": "[", "offset": offset})).unwrap();
+            let req = serde_json::from_value(serde_json::json!({"id": "offset", "command": "grep", "pattern": r"\q", "offset": offset})).unwrap();
             assert_eq!(handle_grep(&req, &ctx).data["code"], "invalid_pattern");
         }
     }
@@ -193,15 +198,15 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     // reports its total as a lower bound.
     let max_results = store_cap(&grep_executor::project_root(ctx), page_size);
 
-    let compiled = match pattern_compile::compile(
+    let AgentPattern { compiled, repair } = match compile_agent_pattern(
         pattern,
         CompileOpts {
             case_insensitive: !case_sensitive,
             ..CompileOpts::default()
         },
     ) {
-        CompileResult::Ok(compiled) => compiled,
-        CompileResult::InvalidPattern { message, .. } => {
+        Ok(pattern) => pattern,
+        Err(PatternRefusal::Invalid(message)) => {
             return Response::error_with_data(
                 &req.id,
                 "invalid_pattern",
@@ -209,7 +214,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
                 serde_json::json!({"pattern": pattern}),
             );
         }
-        CompileResult::UnsupportedSyntax { feature, .. } => {
+        Err(PatternRefusal::Unsupported(feature)) => {
             return Response::error_with_data(
                 &req.id,
                 "invalid_pattern",
@@ -450,6 +455,11 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         "truncated": result.truncated,
         "search_ms": (search_ms * 1000.0).round() / 1000.0,
     });
+    if offset.saturating_add(output.rendered) < output.display_total || output.counted_matches > 0 {
+        // `complete` is about the search. A program that reads only that would
+        // take the rows of this page for all matches.
+        body["matches_complete"] = serde_json::json!(false);
+    }
     if let Some(entries) = ignored_scope {
         attach_ignored_entries(&mut body, &entries);
     }
@@ -636,7 +646,40 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             )))
         });
     }
+    disclose_pattern_repair(&mut response.data, repair.as_ref());
     response
+}
+
+pub(super) fn disclose_pattern_repair(
+    body: &mut serde_json::Value,
+    repair: Option<&PatternRepair>,
+) {
+    let Some(repair) = repair else { return };
+    let mut characters = Vec::new();
+    for ch in &repair.escaped {
+        if !characters.contains(ch) {
+            characters.push(*ch);
+        }
+    }
+    let meaning = if characters.len() == 1 {
+        "a plain character"
+    } else {
+        "plain characters"
+    };
+    let characters = characters
+        .iter()
+        .map(|ch| format!("`{ch}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let displayed = repair
+        .pattern_used
+        .replace('\r', "\\r")
+        .replace('\n', "\\n");
+    let text = body["text"].as_str().unwrap_or_default();
+    body["text"] = serde_json::json!(format!(
+        "Read {characters} as {meaning}, because the pattern isn't a valid regular expression otherwise: `{displayed}`\n{text}"
+    ));
+    body["pattern_used"] = serde_json::json!(repair.pattern_used);
 }
 
 /// The path of a search that names exactly one place.

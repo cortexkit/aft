@@ -162,10 +162,7 @@ impl Fixture {
         let storage = root.join("storage");
         std::fs::create_dir(&project).unwrap();
         std::fs::create_dir(&storage).unwrap();
-        let launcher =
-            cortexkit_test_support::cargo_profile_dir_of(&std::env::current_exe().unwrap())
-                .unwrap()
-                .join("aft");
+        let launcher = cortexkit_test_support::cargo_profile_dir().join("aft");
         assert!(launcher.is_file(), "native aft launcher must be built");
         let ctx = spawn_test_context(&project, &storage);
         ctx.app().open_db(&storage.join("aft.db")).unwrap();

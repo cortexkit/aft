@@ -113,18 +113,33 @@ fn settings_approval_needs_the_announcement_and_the_answer() {
 #[test]
 fn settings_approval_admits_only_files_that_the_service_holds_back() {
     let folder = Folder::new();
-    let approval = FixedApproval::holding(&["sample.jsonc", "aft.jsonc", "magic-context.jsonc"]);
+    let approval = FixedApproval::holding(&[
+        "sample.jsonc",
+        "sample.module.jsonc",
+        "aft.jsonc",
+        "aft.module.jsonc",
+        "magic-context.jsonc",
+        "magic-context.module.jsonc",
+    ]);
     let _call = folder.call(&approval, Tool::Write);
     assert!(admit(&folder.settings.join("sample.jsonc")));
+    assert!(admit(&folder.settings.join("sample.module.jsonc")));
     assert!(!admit(&folder.settings.join("other.jsonc")));
-    assert_eq!(approval.asked.load(Ordering::SeqCst), 2);
+    assert_eq!(approval.asked.load(Ordering::SeqCst), 3);
 
     // Files that plugins read past the service keep the permission, whatever
     // the service answers.
-    for name in ["aft.jsonc", "AFT.jsonc", "magic-context.jsonc"] {
+    for name in [
+        "aft.jsonc",
+        "AFT.jsonc",
+        "aft.module.jsonc",
+        "AFT.MODULE.jsonc",
+        "magic-context.jsonc",
+        "magic-context.module.jsonc",
+    ] {
         assert!(!admit(&folder.settings.join(name)), "{name}");
     }
-    assert_eq!(approval.asked.load(Ordering::SeqCst), 2);
+    assert_eq!(approval.asked.load(Ordering::SeqCst), 3);
 }
 
 #[test]

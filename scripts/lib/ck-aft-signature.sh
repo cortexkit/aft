@@ -242,6 +242,19 @@ ck_aft_uuids() {
   xcrun dwarfdump --uuid "$1" | awk '/^UUID:/ { print $2, $3 }' | sort
 }
 
+# The Intel app must be able to start without any separately installed libraries.
+ck_aft_check_system_libraries() (
+  set -o pipefail
+  # Skip the first line (the executable's name), but require a library list.
+  otool -L "$1" | awk '
+    NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {
+      print "::error::unexpected linked library:" $0
+      failed = 1
+    }
+    END { if (NR < 2) print "::error::no linked libraries reported"; exit (NR < 2 || failed) }
+  '
+)
+
 # Keep the first cleanup failure fatal even if a retry can remove the directory.
 # A process still using the smoke workspace after warmup must not go unnoticed.
 ck_aft_cleanup_onnx_smoke() {

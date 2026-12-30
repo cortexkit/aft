@@ -761,7 +761,7 @@ fn parent_glob_names_a_ready_childs_unreadable_folder_beside_a_walked_child() {
         |root| {
             let locked = root.join("alpha/locked");
             write(&locked, "hidden.rs", "pub fn hidden() {}\n");
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
             let restore_on_panic = Restore(locked.clone());
             assert_eq!(
                 std::fs::read_dir(&locked)
@@ -1309,6 +1309,23 @@ fn search_status_parent_session_accepts_pattern_only_and_split_requests() {
         "{definition}\n1: pub fn cross_parent() {{}}\n\n{mention}\n2:     cross_parent();\n\n\
          2 files match (2 matching lines); one result per file, definitions first.\n[interpreted_as: regex]"
     )), "{}", pattern.data["text"]);
+
+    let repaired = wait_for_search_text_indexes(&parent, json!({"pattern":"cross_parent("}));
+    assert!(repaired.success, "{repaired:?}");
+    assert_eq!(files(&repaired.data), [definition, mention]);
+    let grep_repaired = grep(&parent, "cross_parent(");
+    assert_eq!(grep_repaired["total_matches"], 2, "{grep_repaired}");
+    for data in [&repaired.data, &grep_repaired] {
+        assert_eq!(data["pattern_used"], r"cross_parent\(");
+        assert_eq!(
+            data["text"]
+                .as_str()
+                .unwrap()
+                .matches("Read `(` as a plain character")
+                .count(),
+            1
+        );
+    }
 
     let page = search(json!({"pattern":"cross_parent", "offset":1, "topK":1}));
     assert!(page.success, "{page:?}");

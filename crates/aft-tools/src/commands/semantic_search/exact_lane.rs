@@ -443,8 +443,9 @@ impl ExactLane {
             };
             let stability = if stability_void { " - page stability void" } else { "" };
             format!(
-                "exact pass: bounded ({files_visited} files, {reason}){stability}; checked {coverage} (trigram index unavailable); source code and other files under {} not fully searched; use grep for an exhaustive check",
-                project_root.display()
+                "exact pass: bounded ({files_visited} files, {reason}){stability}; checked {coverage} (trigram index unavailable); source code and other files under {} not fully searched{hint}",
+                project_root.display(),
+                hint = aft_base::tool_gate::reply_hint("grep", "; use grep for an exhaustive check"),
             )
         });
 

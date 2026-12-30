@@ -8,6 +8,7 @@ use crate::protocol::Response;
 use serde_json::Value;
 
 mod argument_notes;
+mod bash_reply;
 mod denied_note;
 pub(crate) use argument_notes::prepend_argument_notes;
 pub use argument_notes::ArgumentNotes;
@@ -49,6 +50,8 @@ impl Eq for dyn CodeSearchNotice {}
 pub struct FormatContext {
     /// Catalog spelling used by this call, including after deferred execution.
     pub reply_tool_names: crate::host_tool_names::ReplyToolNames,
+    /// The requesting chat's tools, also used when the response is rendered later.
+    pub reply_availability: Option<aft_base::tool_gate::ReplyToolAvailability>,
     pub agent_specified_range: bool,
     pub outline_mode: OutlineMode,
     pub callgraph_op: Option<String>,
@@ -115,7 +118,9 @@ impl BashCodeSearchHint {
         // Only foreground terminal native replies carry both status and task
         // identity. Rewrites, background launches and replies handing a still-
         // running foreground task back to the caller are left alone.
-        if !crate::bash_rewrite::bash_hints::is_terminal_native_reply(response) {
+        if !crate::bash_rewrite::bash_hints::is_terminal_native_reply(response)
+            || !aft_base::tool_gate::reply_tool_available("bash")
+        {
             return;
         }
         use crate::bash_rewrite::bash_hints::{code_search_decision, Rejection};
@@ -159,6 +164,7 @@ impl Default for FormatContext {
     fn default() -> Self {
         Self {
             reply_tool_names: Default::default(),
+            reply_availability: None,
             agent_specified_range: false,
             outline_mode: OutlineMode::Text,
             callgraph_op: None,
@@ -183,6 +189,11 @@ impl Default for FormatContext {
 }
 
 impl FormatContext {
+    pub fn enter_reply_availability(
+        &self,
+    ) -> Option<aft_base::tool_gate::ReplyToolAvailabilityScope> {
+        self.reply_availability.as_ref().map(|tools| tools.enter())
+    }
     /// Recompute argument-derived fields without losing server-owned reply settings.
     pub fn with_normalized_arguments(
         &self,
@@ -192,6 +203,7 @@ impl FormatContext {
     ) -> Self {
         let mut context = Self::from_tool_call(bare_name, arguments, project_root);
         context.reply_tool_names = self.reply_tool_names;
+        context.reply_availability = self.reply_availability.clone();
         context.worker_session = self.worker_session;
         context.bash_watch_available = self.bash_watch_available;
         context.bash_hint_names = self.bash_hint_names;
@@ -211,6 +223,7 @@ impl FormatContext {
     pub fn from_tool_call(bare_name: &str, arguments: &Value, project_root: &Path) -> Self {
         Self {
             reply_tool_names: Default::default(),
+            reply_availability: None,
             agent_specified_range: agent_specified_read_range(arguments),
             outline_mode: outline_mode_for_call(bare_name, arguments, project_root),
             callgraph_op: callgraph_op_for_call(bare_name, arguments),
@@ -311,6 +324,7 @@ pub(crate) fn format_response_unbounded(
     response: &Response,
     ctx: &FormatContext,
 ) -> String {
+    let _availability = ctx.enter_reply_availability();
     let _names = ctx.reply_tool_names.enter();
     // The inspect tool is registered as `aft_inspect`; standalone tool calls
     // keep that spelling while subc hoists it to `inspect`. Both must reach
@@ -1339,11 +1353,7 @@ fn format_bash_status(
             }
         }
         if running {
-            let task_arg = hints.task_id;
-            let output_mode = hints.output_mode;
-            text.push_str(&format!(
-                "\nPTY task is still running. Use bash_status({{ {task_arg}: \"{task_id}\", {output_mode}: \"screen\" }}) to inspect, bash_write({{ {task_arg}: \"{task_id}\", input: \"...\" }}) to send keystrokes."
-            ));
+            bash_reply::append_pty_status(&mut text, task_id, hints);
         }
     } else {
         let preview = if !running {
@@ -1363,13 +1373,21 @@ fn format_bash_status(
         crate::commands::bash_orchestrate::append_input_advice(&mut text, data);
         if running {
             // Mirrors `runningTaskStatusHint` in the plugins.
-            text.push_str(if worker_session && bash_watch_available {
+            let hint = if worker_session
+                && bash_watch_available
+                && aft_base::tool_gate::reply_tool_available("bash_watch")
+            {
                 "\nTo wait for it, call bash_watch; don't poll."
             } else if worker_session {
-                "\nIt won't wake you when it finishes. Use bash_status to check whether it has finished."
+                text.push_str("\nIt won't wake you when it finishes.");
+                aft_base::tool_gate::reply_hint(
+                    "bash_status",
+                    " Use bash_status to check whether it has finished.",
+                )
             } else {
                 "\nA completion reminder will be delivered automatically; don't poll."
-            });
+            };
+            text.push_str(hint);
         }
     }
     text
@@ -1405,9 +1423,11 @@ fn format_bash_kill(data: &Value) -> String {
             Some("runner confirmed cancellation" | "runner reports job already ended")
         )
     {
-        outcome.push_str(
-            "\nTermination not confirmed. Check bash_status before starting a replacement.",
-        );
+        outcome.push_str("\nTermination not confirmed.");
+        outcome.push_str(aft_base::tool_gate::reply_hint(
+            "bash_status",
+            " Check bash_status before starting a replacement.",
+        ));
     }
     for key in ["kill_state_warning", "bot_write_revocation_warning"] {
         if let Some(warning) = data.get(key).and_then(Value::as_str) {
@@ -1623,9 +1643,9 @@ fn append_lsp_server_notes(output: &mut String, data: &Value) {
     if !pending.is_empty() {
         let status = status.unwrap_or("Diagnostics are incomplete for this call");
         output.push_str(&format!(
-            "\n\nNote: LSP server(s) did not respond in time: {}. {}; wait for the LSP update and use the next normal {inspect}, not repeated polling.",
+            "\n\nNote: LSP server(s) did not respond in time: {}. {}; wait for the LSP update{hint}, not repeated polling.",
             pending.join(", "), status,
-            inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect")
+            hint = aft_base::host_tool_names::reply_tool_hint("aft_inspect", " and use the next normal ", "")
         ));
     } else if data.get("lsp_complete").and_then(Value::as_bool) == Some(false) {
         if let Some(status) = status {
@@ -3385,14 +3405,11 @@ fn inspect_partial_header(data: &Value) -> Option<String> {
     if data.get("inspect_terminal").and_then(Value::as_str) != Some("partial") {
         return None;
     }
-    let inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect");
+    let hint = aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", "");
     let reason = data
         .get("partial_reason")
         .and_then(Value::as_str)
-        .map_or_else(
-            || format!("analysis incomplete; retry {inspect}."),
-            str::to_owned,
-        );
+        .map_or_else(|| format!("analysis incomplete{hint}."), str::to_owned);
     Some(format!("PARTIAL — {reason}"))
 }
 
@@ -3568,10 +3585,10 @@ pub(crate) fn format_diagnostics_summary_with(
 
     match status {
         Some("pending") => Some(format!(
-            "diagnostics: {} — still pending (servers: {}); wait for the LSP update and use the next normal {inspect}, not repeated polling",
+            "diagnostics: {} — still pending (servers: {}); wait for the LSP update{hint}, not repeated polling",
             provisional_framing(),
             diagnostics_server_summary(section),
-            inspect = aft_base::host_tool_names::reply_tool_name("aft_inspect")
+            hint = aft_base::host_tool_names::reply_tool_hint("aft_inspect", " and use the next normal ", "")
         )),
         Some("incomplete") => Some(format!(
             "diagnostics: {} (incomplete — servers: {})",
@@ -5194,14 +5211,21 @@ fn format_inspect_terminal(data: &Value) -> Option<String> {
             let detail = compact_inspect_terminal_field(data.get("failure_detail"), "not supplied");
             let reason = compact_inspect_terminal_field(data.get("failure_reason"), "not supplied");
             Some(format!(
-                "PHASE-FAILED — inspect could not complete: {detail} ({reason}). Retry {}, or narrow the scope.", aft_base::host_tool_names::reply_tool_name("aft_inspect")
+                "PHASE-FAILED — inspect could not complete: {detail} ({reason}). {}", inspect_retry_or_narrow()
             ))
         }
         "interrupted" => Some(format!(
-            "INTERRUPTED — inspect stopped before it could complete; no fresh snapshot was produced. Retry {}, or narrow the scope.", aft_base::host_tool_names::reply_tool_name("aft_inspect")
+            "INTERRUPTED — inspect stopped before it could complete; no fresh snapshot was produced. {}", inspect_retry_or_narrow()
         )),
         _ => None,
     }
+}
+
+fn inspect_retry_or_narrow() -> String {
+    aft_base::host_tool_names::offered_reply_name("aft_inspect").map_or_else(
+        || "Narrow the scope.".into(),
+        |tool| format!("Retry {tool}, or narrow the scope."),
+    )
 }
 
 fn compact_inspect_terminal_field(value: Option<&Value>, fallback: &str) -> String {

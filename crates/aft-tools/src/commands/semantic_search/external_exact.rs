@@ -294,8 +294,9 @@ impl SweepOutcome {
                 ""
             };
             format!(
-                "exact pass: bounded ({} files{limit}); checked {coverage} ({source}){oversized}; source code and other files under {root} not fully searched; use grep for an exhaustive check",
+                "exact pass: bounded ({} files{limit}); checked {coverage} ({source}){oversized}; source code and other files under {root} not fully searched{hint}",
                 self.files_checked,
+                hint = aft_base::tool_gate::reply_hint("grep", "; use grep for an exhaustive check"),
             )
         } else if !self.fully_covered() {
             let coverage = if self.walk_incomplete {
@@ -306,9 +307,9 @@ impl SweepOutcome {
             } else {
                 format!("{} of {} files", self.files_checked, self.files_discovered)
             };
-            format!(
-                "exact pass: checked {coverage} under {root} ({source}){oversized}; use grep for an exhaustive check"
-            )
+            let hint =
+                aft_base::tool_gate::reply_hint("grep", "; use grep for an exhaustive check");
+            format!("exact pass: checked {coverage} under {root} ({source}){oversized}{hint}")
         } else {
             format!(
                 "exact pass: complete; checked all {} files under {root} ({source})",

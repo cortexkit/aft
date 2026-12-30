@@ -3,8 +3,8 @@ use std::{fs, path::Path};
 
 #[test]
 fn harness_display_matches_plugin_vectors() {
-    let vectors =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/harness-display-v1");
+    let package = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    let vectors = Path::new(&package).join("../../test-vectors/harness-display-v1");
     for (app, harness) in [("opencode", Harness::OpenCode), ("pi", Harness::Pi)] {
         let mut count = 0;
         for dir in fs::read_dir(vectors.join(app)).unwrap() {

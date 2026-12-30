@@ -14,19 +14,44 @@ use aft_base::config_fix::{
 };
 use aft_base::feature_config::CARD_CHECK_KEY;
 use aft_base::pinned_dir::PinnedDir;
-use aft_base::subc_config::read_bounded_config;
+use aft_base::subc_config::{
+    module_user_config_path, read_bounded_config, MODULE_USER_CONFIG_NAME, USER_CONFIG_NAME,
+};
 use cortexkit_doctor::module::{FixOutcome, FixRefusal, PreflightError};
 use cortexkit_doctor::{Evidence, EvidenceValue, Finding, FindingId, Fix, PathCategory, Severity};
 
-const NAME: &str = "aft.jsonc";
 const CONFIG_LIMIT: usize = 1024 * 1024;
 
 use super::causes;
 use cortexkit_causes::Value as CauseValue;
 
-pub(super) fn card_check_move_finding(home: &PinnedDir) -> Option<Finding> {
-    let dir = home.open_dir_at(OsStr::new("cortexkit")).ok()?;
-    let file = dir.open_file(OsStr::new(NAME), false).ok()?;
+pub(super) fn selected_name(home: &Path) -> &'static str {
+    let shared = home.join("cortexkit").join(USER_CONFIG_NAME);
+    let selected = module_user_config_path(&shared, || shared.clone());
+    if selected == shared {
+        USER_CONFIG_NAME
+    } else {
+        MODULE_USER_CONFIG_NAME
+    }
+}
+
+pub(super) fn separate_settings_finding(home: &Path, name: &str) -> Option<Finding> {
+    (name == MODULE_USER_CONFIG_NAME && home.join("cortexkit").join(USER_CONFIG_NAME).is_file())
+        .then(|| {
+            Finding::new(
+                FindingId::new("config.module_user_file").expect("valid built-in finding id"),
+                Severity::Info,
+                "AFT under CortexKit uses aft.module.jsonc. The old plugins use aft.jsonc.",
+                Vec::new(),
+                Fix::none(false),
+            )
+            .expect("valid built-in finding")
+        })
+}
+
+pub(super) fn card_check_move_finding(home: &PinnedDir, name: &str) -> Option<Finding> {
+    let dir = settings_folder(home).ok()?;
+    let file = dir.open_file(OsStr::new(name), false).ok()?;
     let text = read_bounded_config(file, CONFIG_LIMIT).ok()?;
     let doc: serde_json::Value = serde_json::from_str(&aft_base::jsonc::strip_jsonc(&text)).ok()?;
     let asks_for_check = |block: &serde_json::Value| {
@@ -51,13 +76,18 @@ pub(super) fn card_check_move_finding(home: &PinnedDir) -> Option<Finding> {
     ))
 }
 
-fn retired_finding(names: &BTreeSet<String>) -> Finding {
+fn retired_finding(file_name: &str, names: &BTreeSet<String>) -> Finding {
     let id = FindingId::new("config.retired_keys").expect("valid built-in finding id");
     let fix = Fix::risky(
         &id,
         false,
         vec![
-            "Save a copy of AFT's settings file first.".into(),
+            if file_name == USER_CONFIG_NAME {
+                "Save a copy of AFT's settings file first.".into()
+            } else {
+                // The fix digest must change if the selected file changes.
+                format!("Save a copy of {file_name} first.")
+            },
             "Rename old setting names to their current names.".into(),
             "Remove settings this AFT no longer supports.".into(),
         ],
@@ -97,8 +127,20 @@ fn retired_finding(names: &BTreeSet<String>) -> Finding {
     )
 }
 
+/// The folder that holds AFT's settings. People keep theirs elsewhere, for
+/// example with their other settings, and put a link here; AFT itself follows it.
+fn settings_folder(home: &PinnedDir) -> io::Result<PinnedDir> {
+    let name = OsStr::new("cortexkit");
+    let folder = home.path().join(name);
+    if std::fs::symlink_metadata(&folder).is_ok_and(|entry| entry.is_symlink()) {
+        return PinnedDir::open(&folder.canonicalize()?);
+    }
+    home.open_dir_at(name)
+}
+
 pub(super) struct Migration {
     dir: PinnedDir,
+    name: &'static str,
     before: String,
     after: String,
     retired_keys: BTreeSet<String>,
@@ -107,14 +149,17 @@ pub(super) struct Migration {
 }
 
 impl Migration {
-    pub(super) fn preview(home: &PinnedDir) -> Result<Option<Self>, Unreadable> {
-        let path = home.path().join("cortexkit").join(NAME);
-        let dir = match home.open_dir_at(OsStr::new("cortexkit")) {
+    pub(super) fn preview(
+        home: &PinnedDir,
+        name: &'static str,
+    ) -> Result<Option<Self>, Unreadable> {
+        let path = home.path().join("cortexkit").join(name);
+        let dir = match settings_folder(home) {
             Ok(dir) => dir,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(Unreadable::io(path, error)),
         };
-        let file = match dir.open_file(OsStr::new(NAME), false) {
+        let file = match dir.open_file(OsStr::new(name), false) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(Unreadable::io(path, error)),
@@ -139,6 +184,7 @@ impl Migration {
         Ok(
             (migration.changed && !migration.retired_keys.is_empty()).then_some(Self {
                 dir,
+                name,
                 before,
                 after: migration.text,
                 retired_keys: migration.retired_keys,
@@ -149,11 +195,11 @@ impl Migration {
     }
 
     pub(super) fn finding(&self) -> Finding {
-        retired_finding(&self.retired_keys)
+        retired_finding(self.name, &self.retired_keys)
     }
 
     pub(super) fn preflight(&self) -> Result<(), PreflightError> {
-        check_replace_access(&self.dir)
+        check_replace_access(&self.dir, OsStr::new(self.name))
             .and_then(|()| {
                 if self.dir.same_identity(&PinnedDir::open(self.dir.path())?)? {
                     Ok(())
@@ -187,7 +233,7 @@ impl Migration {
     }
 
     fn replace(self, data_home: Option<&Path>) -> Result<Option<Evidence>, ReplaceError> {
-        let name = OsStr::new(NAME);
+        let name = OsStr::new(self.name);
         if !self.dir.same_identity(&PinnedDir::open(self.dir.path())?)? {
             return Ok(None);
         }
@@ -205,6 +251,7 @@ impl Migration {
             .ok_or(ReplaceError::Backup)?;
         let mut hooks = ConfigReplaceHooks {
             dir: &self.dir,
+            name,
             expected: self.before.as_bytes(),
             permissions,
             #[cfg(test)]
@@ -313,7 +360,13 @@ impl Unreadable {
     }
 
     pub(super) fn finding(&self) -> Finding {
-        let display = super::display_path(&self.path, "$XDG_CONFIG_HOME/cortexkit/aft.jsonc");
+        let name = self
+            .path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or(USER_CONFIG_NAME);
+        let display =
+            super::display_path(&self.path, &format!("$XDG_CONFIG_HOME/cortexkit/{name}"));
         self.finding_with_display_path(&display)
     }
 
@@ -367,6 +420,7 @@ impl std::error::Error for ConfigChanged {}
 
 struct ConfigReplaceHooks<'a> {
     dir: &'a PinnedDir,
+    name: &'a OsStr,
     expected: &'a [u8],
     permissions: Permissions,
     #[cfg(test)]
@@ -387,7 +441,7 @@ impl ReplaceHooks for ConfigReplaceHooks<'_> {
     }
 
     fn check_before_rename(&mut self) -> io::Result<()> {
-        let file = match self.dir.open_file(OsStr::new(NAME), false) {
+        let file = match self.dir.open_file(self.name, false) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(io::Error::other(ConfigChanged));
@@ -409,13 +463,13 @@ impl ReplaceHooks for ConfigReplaceHooks<'_> {
 }
 
 #[cfg(not(windows))]
-fn check_replace_access(dir: &PinnedDir) -> io::Result<()> {
+fn check_replace_access(dir: &PinnedDir, name: &OsStr) -> io::Result<()> {
     // POSIX open readers do not prevent an atomic replacement.
-    dir.open_file(OsStr::new(NAME), false).map(drop)
+    dir.open_file(name, false).map(drop)
 }
 
 #[cfg(windows)]
-fn check_replace_access(dir: &PinnedDir) -> io::Result<()> {
+fn check_replace_access(dir: &PinnedDir, name: &OsStr) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -427,7 +481,7 @@ fn check_replace_access(dir: &PinnedDir) -> io::Result<()> {
         .access_mode(DELETE)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(dir.path().join(NAME))?;
+        .open(dir.path().join(name))?;
     aft_base::pinned_dir::validate_regular_handle(&file)?;
     dir.ensure_current_identity()
 }
@@ -459,7 +513,79 @@ mod tests {
     }
 
     fn preview(home: &Path) -> Result<Option<Migration>, Unreadable> {
-        Migration::preview(&PinnedDir::open(home).unwrap())
+        Migration::preview(&PinnedDir::open(home).unwrap(), selected_name(home))
+    }
+
+    #[test]
+    fn doctor_config_reports_and_repairs_only_the_selected_module_file() {
+        let (home, legacy_migration) = prepared();
+        let data = tempfile::tempdir().unwrap();
+        let folder = home.path().join("cortexkit");
+        let shared = folder.join(USER_CONFIG_NAME);
+        let module = folder.join(MODULE_USER_CONFIG_NAME);
+        std::fs::write(&module, "not JSONC").unwrap();
+
+        let notice = separate_settings_finding(home.path(), selected_name(home.path())).unwrap();
+        assert_eq!(notice.severity(), Severity::Info);
+        assert_eq!(
+            notice.summary(),
+            "AFT under CortexKit uses aft.module.jsonc. The old plugins use aft.jsonc."
+        );
+        let unreadable = preview(home.path()).err().unwrap();
+        assert_eq!(unreadable.path, module);
+        assert!(unreadable
+            .finding()
+            .summary()
+            .contains(MODULE_USER_CONFIG_NAME));
+
+        std::fs::write(&module, OLD).unwrap();
+        let migration = preview(home.path()).unwrap().unwrap();
+        assert_ne!(
+            migration.finding().fix().plan().unwrap().steps(),
+            legacy_migration.finding().fix().plan().unwrap().steps()
+        );
+        migration.preflight().unwrap();
+        assert!(migration.replace(Some(data.path())).unwrap().is_some());
+        assert!(!std::fs::read_to_string(&module)
+            .unwrap()
+            .contains("tool_surface"));
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), OLD);
+        assert!(preview(home.path()).unwrap().is_none());
+
+        std::fs::remove_file(shared).unwrap();
+        assert_eq!(selected_name(home.path()), MODULE_USER_CONFIG_NAME);
+        assert!(separate_settings_finding(home.path(), selected_name(home.path())).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_config_follows_a_linked_settings_folder_like_aft_does() {
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let link = home.path().join("cortexkit");
+        std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+        let file = elsewhere.path().join(USER_CONFIG_NAME);
+        assert!(preview(home.path()).unwrap().is_none());
+        std::fs::write(&file, "{}").unwrap();
+        assert!(preview(home.path()).unwrap().is_none());
+
+        std::fs::write(&file, OLD).unwrap();
+        let migration = preview(home.path()).unwrap().unwrap();
+        migration.preflight().unwrap();
+        assert!(migration.replace(Some(data.path())).unwrap().is_some());
+        assert!(preview(home.path()).unwrap().is_none());
+        assert_ne!(std::fs::read_to_string(&file).unwrap(), OLD);
+        assert!(link.is_symlink());
+
+        // A broken file is still named by the path that the person knows.
+        std::fs::write(&file, "not JSONC").unwrap();
+        let broken = preview(home.path()).err().unwrap();
+        assert_eq!(broken.path, link.join(USER_CONFIG_NAME));
+
+        // A link to a folder that is gone means that there are no settings.
+        drop(elsewhere);
+        assert!(preview(home.path()).unwrap().is_none());
     }
 
     #[test]
@@ -479,7 +605,7 @@ mod tests {
             ),
         ] {
             std::fs::write(&path, text).unwrap();
-            let finding = card_check_move_finding(&pinned);
+            let finding = card_check_move_finding(&pinned, selected_name(home.path()));
             assert_eq!(finding.is_some(), expected, "{text}");
             if let Some(finding) = finding {
                 assert_eq!(finding.severity(), Severity::Info);
@@ -811,7 +937,7 @@ mod tests {
         let path = home
             .path()
             .join(format!("private@example.test\n{}", "界".repeat(350)))
-            .join(NAME);
+            .join(USER_CONFIG_NAME);
         let display = super::super::display_path_from_home(&path, Some(home.path()), "unused");
         let error = Unreadable {
             path: path.clone(),

@@ -24,6 +24,10 @@ pub trait SpawnHost: SandboxHost + TaskRegistryAccess {
     fn reload_released_filter_registry(&self);
     fn start_changed_files(&self, id: &str, plan: &SpawnPlan) -> Option<Arc<Capture>>;
     fn check_spawn_folder_revocation(&self, task: &str, session: &str);
+    #[cfg(target_os = "macos")]
+    fn registered_search_folders(&self, _session: &str) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
 }
 
 impl<T: SpawnHost + Send + ?Sized> SpawnHost for Arc<T> {
@@ -41,5 +45,10 @@ impl<T: SpawnHost + Send + ?Sized> SpawnHost for Arc<T> {
 
     fn check_spawn_folder_revocation(&self, task: &str, session: &str) {
         (**self).check_spawn_folder_revocation(task, session);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn registered_search_folders(&self, session: &str) -> Vec<std::path::PathBuf> {
+        (**self).registered_search_folders(session)
     }
 }

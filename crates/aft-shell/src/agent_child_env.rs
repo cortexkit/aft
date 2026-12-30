@@ -17,7 +17,10 @@ use crate::config::Config;
 
 #[cfg(unix)]
 pub(crate) mod cargo_git_fetch;
+mod git_hook_version;
 pub(crate) mod gradle_home;
+#[cfg(target_os = "macos")]
+pub(crate) mod guarded_search;
 pub(crate) use gradle_home::launcher_environment;
 mod launch_names;
 #[doc(hidden)]
@@ -29,6 +32,8 @@ pub(crate) use launch_names::launch_locale_is_safe;
 #[doc(hidden)]
 pub use launch_names::{bash_launch_environment_names, bash_launch_locale_is_safe};
 
+#[cfg(all(test, unix))]
+mod git_hooks_tests;
 #[cfg(all(test, unix))]
 mod hook_resolver_tests;
 #[cfg(unix)]
@@ -49,6 +54,10 @@ const NEXT_TEST_THREADS_ENV: &str = "NEXTEST_TEST_THREADS";
 const RUST_TEST_THREADS_ENV: &str = "RUST_TEST_THREADS";
 const GIT_HOOKS_QUARANTINE_DIR_NAME: &str = "quarantine";
 const PREPARE_COMMIT_MSG: &str = "prepare-commit-msg";
+const CONFIGURED_HOOK_EVENT: &str = "hook.aft-managed-co-author.event";
+const CONFIGURED_HOOK_COMMAND: &str = "hook.aft-managed-co-author.command";
+const CONFIGURED_HOOK_ENV: &str = "AFT_GIT_CONFIGURED_HOOK";
+const HOOKS_PATH_KEY: &str = "core.hooksPath";
 // This is the complete hook inventory documented by `githooks(5)`, including
 // receive-side and specialized hooks. Agent Git can operate on bare repositories
 // and invoke less-common porcelain, so limiting dispatch to commit hooks would
@@ -277,6 +286,9 @@ hook_name=@HOOK_NAME@
 # and exec back to it. File identity alone cannot detect that indirect cycle.
 # Exec preserves the PID; a separate Git invocation from a hook has a new PID
 # and must still run its own repository policy.
+# A worktree wrapper may still chain to the dispatcher it captured before Git
+# ran directory hooks natively. Finish that chain at the common hooks directory
+# without selecting the wrapper again or repeating configured attribution.
 if [ "${AFT_GIT_HOOK_DISPATCH_OWNER:-}" = "$$:$hook_name" ]; then
   reentered=1
 else
@@ -285,7 +297,9 @@ else
   export AFT_GIT_HOOK_DISPATCH_OWNER
 fi
 
-bounded_probe() (
+"#;
+
+const HOOK_BOUNDED_PROBE: &str = r#"bounded_probe() (
   # A resolver may spawn children that retain stdout after it exits or is killed.
   # Capture into a private regular file: reading a pipe to EOF could otherwise
   # keep the caller's command substitution open beyond the watchdog deadline.
@@ -345,7 +359,9 @@ probe_value() {
   fi
   return 0
 }
+"#;
 
+const GIT_HOOK_RESOLUTION: &str = r#"
 # Like probe_value, but returns the resolver's own exit status when it neither
 # timed out nor lost its output, so a caller can tell an absent config key (1)
 # from an option this Git does not know (129).
@@ -353,6 +369,18 @@ probe_value_status() {
   probe_value "$@" || return
   return "$probe_status"
 }
+if [ "${AFT_GIT_CONFIGURED_HOOK:-}" = 1 ] && [ -z "$reentered" ]; then
+  selected_hooks=$(probe_value_status git config --show-scope --get core.hooksPath)
+  case "$?" in
+    124|125) exit 1 ;;
+  esac
+  # Never let an inherited marker alone suppress policy. A legacy launch still
+  # selects its dispatcher with a command-scope core.hooksPath.
+  case "$selected_hooks" in
+    command*) ;;
+    *) reentered=1 ;;
+  esac
+fi
 if [ -z "$reentered" ]; then
   : # Most hooks have no attribution pre-dispatch step.
 @PRE_DISPATCH@
@@ -629,6 +657,27 @@ pub fn managed_git_hooks_dir(storage_root: &Path) -> PathBuf {
     .join(&managed_git_hook_set().key)
 }
 
+/// Configured hooks are not directory hooks, even when Git is using the legacy
+/// dispatcher directory. Keep their entry point separate from that inventory.
+pub fn configured_git_hooks_dir(storage_root: &Path) -> PathBuf {
+    managed_git_hooks_root_from(
+        crate::environment::non_empty_os_var,
+        cfg!(windows),
+        storage_root,
+    )
+    .join("configured")
+}
+
+fn configured_hook_command(directory: &Path) -> Option<String> {
+    let path = directory.join(PREPARE_COMMIT_MSG);
+    let path = path.to_str()?;
+    // Git parses this as shell text. Git for Windows' shell recognizes drive
+    // and UNC paths with forward slashes; Unix backslashes are literal bytes.
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    Some(format!("'{}'", path.replace('\'', "'\\''")))
+}
+
 /// Parent of the content-keyed hook directories. It follows the per-user AFT
 /// cache root the TypeScript side already uses for downloaded binaries
 /// (`getAftCacheRoot`): `AFT_CACHE_DIR` when set, then `%LOCALAPPDATA%\aft`
@@ -722,16 +771,44 @@ pub(crate) fn git_config_count_with<'a>(
         .then_some(count)
 }
 
-/// Add the managed `core.hooksPath` after the caller's own numbered Git
-/// configuration so those entries keep their indices and values. A malformed
-/// count already makes Git reject the whole set, so that case falls back to a
-/// single managed entry rather than refusing the child launch.
+#[cfg(test)]
 fn append_managed_git_config(environment: &mut HashMap<String, String>, storage_root: &Path) {
+    select_managed_git_config(environment, storage_root, false);
+}
+
+/// Append after the caller's numbered settings to retain their order and values.
+fn select_managed_git_config(
+    environment: &mut HashMap<String, String>,
+    storage_root: &Path,
+    configured: bool,
+) {
     // Re-injection into the same map must not stack a second managed entry.
     remove_managed_git_config(environment, storage_root);
+    environment.remove(CONFIGURED_HOOK_ENV);
+    if configured {
+        if let Some(command) = configured_hook_command(&configured_git_hooks_dir(storage_root)) {
+            let count = git_config_count(environment).unwrap_or(0);
+            environment.insert(
+                format!("GIT_CONFIG_KEY_{count}"),
+                CONFIGURED_HOOK_EVENT.into(),
+            );
+            environment.insert(
+                format!("GIT_CONFIG_VALUE_{count}"),
+                PREPARE_COMMIT_MSG.into(),
+            );
+            environment.insert(
+                format!("GIT_CONFIG_KEY_{}", count + 1),
+                CONFIGURED_HOOK_COMMAND.into(),
+            );
+            environment.insert(format!("GIT_CONFIG_VALUE_{}", count + 1), command);
+            environment.insert("GIT_CONFIG_COUNT".into(), (count + 2).to_string());
+            environment.insert(CONFIGURED_HOOK_ENV.into(), "1".into());
+            return;
+        }
+    }
     let count = git_config_count(environment).unwrap_or(0);
     environment.insert("GIT_CONFIG_COUNT".into(), (count + 1).to_string());
-    environment.insert(format!("GIT_CONFIG_KEY_{count}"), "core.hooksPath".into());
+    environment.insert(format!("GIT_CONFIG_KEY_{count}"), HOOKS_PATH_KEY.into());
     environment.insert(
         format!("GIT_CONFIG_VALUE_{count}"),
         managed_git_hooks_dir(storage_root)
@@ -803,6 +880,33 @@ pub(crate) fn append_secret_proxy_git_config(
     environment.insert("AFT_MANAGED_GIT_PROXY".into(), count.to_string());
 }
 
+/// A build server cannot read local managed scripts or use the local proxy.
+/// Repack only the numbered Git entries, without discarding the user's config.
+pub(crate) fn remove_local_git_settings(
+    environment: &mut crate::sandbox_spawn::ChildEnvironment,
+    storage_root: &Path,
+) {
+    let mut git = HashMap::new();
+    environment.retain(|name, value| {
+        if let Some(name) = name.to_str().filter(|name| is_git_config_env(name)) {
+            git.insert(name.to_owned(), value.clone());
+            false
+        } else {
+            !matches!(
+                name.to_str(),
+                Some(CONFIGURED_HOOK_ENV | GIT_CO_AUTHOR_ENV | GIT_CO_AUTHOR_LINE_ENV)
+            )
+        }
+    });
+    remove_managed_git_config(&mut git, storage_root);
+    environment.extend(git.into_iter().map(|(name, value)| (name.into(), value)));
+}
+
+fn is_git_config_env(name: &str) -> bool {
+    name.starts_with("GIT_CONFIG_")
+        || matches!(name, "AFT_MANAGED_GIT_PROXY" | "GIT_TERMINAL_PROMPT")
+}
+
 fn remove_managed_git_config<V: AsRef<std::ffi::OsStr> + From<String> + Clone>(
     environment: &mut HashMap<String, V>,
     storage_root: &Path,
@@ -850,14 +954,28 @@ fn remove_managed_git_config<V: AsRef<std::ffi::OsStr> + From<String> + Clone>(
         } else {
             0
         };
+    let configured_command = configured_hook_command(&configured_git_hooks_dir(storage_root));
+    let get = |kind, index| environment[&format!("GIT_CONFIG_{kind}_{index}")].as_ref();
+    let is_configured_pair = |index| {
+        index + 1 < count
+            && get("KEY", index) == CONFIGURED_HOOK_EVENT
+            && get("VALUE", index) == PREPARE_COMMIT_MSG
+            && get("KEY", index + 1) == CONFIGURED_HOOK_COMMAND
+            && configured_command
+                .as_deref()
+                .is_some_and(|command| get("VALUE", index + 1) == command)
+    };
     let mut entries = Vec::new();
     for index in 0..count {
-        if managed_proxy.is_some_and(|start| (start..start + proxy_len).contains(&index)) {
+        if managed_proxy.is_some_and(|start| (start..start + proxy_len).contains(&index))
+            || is_configured_pair(index)
+            || (index > 0 && is_configured_pair(index - 1))
+        {
             continue;
         }
         let key = environment[&format!("GIT_CONFIG_KEY_{index}")].clone();
         let value = environment[&format!("GIT_CONFIG_VALUE_{index}")].clone();
-        if key.as_ref() != std::ffi::OsStr::new("core.hooksPath")
+        if key.as_ref() != std::ffi::OsStr::new(HOOKS_PATH_KEY)
             || !is_managed_git_hooks_path(Path::new(value.as_ref()), storage_root)
         {
             entries.push((key, value));
@@ -890,9 +1008,9 @@ fn managed_git_hook_contents(hook_name: &str) -> String {
     } else {
         ""
     };
-    GIT_HOOK_DISPATCHER_TEMPLATE
-        .replace("@HOOK_NAME@", hook_name)
-        .replace("@PRE_DISPATCH@", pre_dispatch)
+    GIT_HOOK_DISPATCHER_TEMPLATE.replace("@HOOK_NAME@", hook_name)
+        + HOOK_BOUNDED_PROBE
+        + &GIT_HOOK_RESOLUTION.replace("@PRE_DISPATCH@", pre_dispatch)
 }
 
 /// Refresh managed files during configure or immediately before a child spawn.
@@ -915,6 +1033,7 @@ pub(crate) fn managed_sandbox_paths(
     }
     if config.git.co_author != "off" {
         paths.push(managed_git_hooks_dir(storage_root));
+        paths.push(configured_git_hooks_dir(storage_root));
     }
     if use_shim || config.git.co_author == "auto" {
         let binary = shim_binary(config)?;
@@ -953,7 +1072,7 @@ fn maintain_with_probe(
     }
 
     if config.git.co_author != "off" {
-        ensure_managed_git_hooks(&managed_git_hooks_dir(storage_root))?;
+        ensure_git_hooks(storage_root)?;
     }
     Ok(())
 }
@@ -963,7 +1082,22 @@ fn maintain_with_probe(
 /// this without changing the shim.
 #[doc(hidden)]
 pub fn ensure_git_hooks(storage_root: &Path) -> Result<(), String> {
-    ensure_managed_git_hooks(&managed_git_hooks_dir(storage_root))
+    ensure_managed_git_hooks(&managed_git_hooks_dir(storage_root))?;
+    ensure_configured_git_hook(&configured_git_hooks_dir(storage_root))
+}
+
+fn ensure_configured_git_hook(directory: &Path) -> Result<(), String> {
+    let _maintenance = lock_hook_maintenance(directory)?;
+    crate::private_storage::open_root(directory).map_err(|error| error.to_string())?;
+    let hook = directory.join(PREPARE_COMMIT_MSG);
+    if fs::symlink_metadata(&hook).is_ok_and(|metadata| !metadata.is_file()) {
+        return Err(format!(
+            "AFT Git hook {} is not a regular file",
+            hook.display()
+        ));
+    }
+    let script = format!("#!/bin/sh\nhook_name={PREPARE_COMMIT_MSG}\n{HOOK_BOUNDED_PROBE}{PREPARE_COMMIT_MSG_PRE_DISPATCH}exit 0\n");
+    write_hook_if_changed(&hook, script.as_bytes())
 }
 
 /// Remove inherited governance markers from THIS PROCESS's environment.
@@ -992,6 +1126,7 @@ pub fn scrub_inherited_process_markers() {
     }
     std::env::remove_var(GIT_CO_AUTHOR_ENV);
     std::env::remove_var(GIT_CO_AUTHOR_LINE_ENV);
+    std::env::remove_var(CONFIGURED_HOOK_ENV);
     std::env::remove_var(GH_SHIM_BINARY_ENV);
     std::env::remove_var(crate::gh_shim_paths::GH_SHIM_ENABLED_ENV);
     std::env::remove_var(crate::gh_shim::automatic::AUTOMATIC_ENV);
@@ -1002,7 +1137,7 @@ pub fn scrub_inherited_process_markers() {
         .filter_map(|(key, value)| {
             key.into_string()
                 .ok()
-                .filter(|key| key.starts_with("GIT_CONFIG_"))
+                .filter(|key| is_git_config_env(key))
                 .map(|key| (key, value))
         })
         .collect();
@@ -1234,6 +1369,7 @@ pub fn inject(
     }
     if !co_author_enabled {
         environment.remove(GIT_CO_AUTHOR_ENV);
+        environment.remove(CONFIGURED_HOOK_ENV);
         remove_managed_git_config(environment, storage_root);
     }
     if !use_shim && !co_author_enabled {
@@ -1298,7 +1434,8 @@ pub fn inject(
     }
 
     if co_author_enabled {
-        append_managed_git_config(environment, storage_root);
+        let configured = git_hook_version::supports_configured_hooks(environment);
+        select_managed_git_config(environment, storage_root, configured);
         environment.insert(GIT_CO_AUTHOR_ENV.to_string(), config.git.co_author.clone());
         if config.git.co_author == "auto" {
             if let Some(line) = COAUTHOR_LOOKUP.get().and_then(|lookup| lookup()) {
@@ -3342,7 +3479,8 @@ mod tests {
         config.github.shim = false;
         config.git.co_author = TEST_CO_AUTHOR.to_string();
         let mut environment = HashMap::new();
-        inject(&config, storage, &mut environment, None).unwrap();
+        git_hook_version::with_answer(false, || inject(&config, storage, &mut environment, None))
+            .unwrap();
         environment
     }
 
@@ -3904,12 +4042,18 @@ mod tests {
             ("GIT_CONFIG_KEY_1".into(), "core.hooksPath".into()),
             ("GIT_CONFIG_VALUE_1".into(), "/user/hooks".into()),
         ]);
-        inject(&config, storage.path(), &mut environment, None).unwrap();
+        git_hook_version::with_answer(false, || {
+            inject(&config, storage.path(), &mut environment, None)
+        })
+        .unwrap();
         assert_eq!(environment["GIT_CONFIG_COUNT"], "3");
         assert_eq!(environment["GIT_CONFIG_VALUE_0"], "Original");
         assert_eq!(environment["GIT_CONFIG_VALUE_1"], "/user/hooks");
         assert_eq!(environment["GIT_CONFIG_KEY_2"], "core.hooksPath");
-        inject(&config, storage.path(), &mut environment, None).unwrap();
+        git_hook_version::with_answer(false, || {
+            inject(&config, storage.path(), &mut environment, None)
+        })
+        .unwrap();
         assert_eq!(environment["GIT_CONFIG_COUNT"], "3", "re-injection stacked");
         config.git.co_author = "off".into();
         inject(&config, storage.path(), &mut environment, None).unwrap();
@@ -3917,6 +4061,62 @@ mod tests {
         assert_eq!(environment["GIT_CONFIG_VALUE_0"], "Original");
         assert_eq!(environment["GIT_CONFIG_VALUE_1"], "/user/hooks");
         assert!(!environment.contains_key("GIT_CONFIG_KEY_2"));
+    }
+
+    #[test]
+    fn git_hooks_replace_inherited_forms_and_keep_user_numbered_config() {
+        let storage = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.github.shim = false;
+        config.git.co_author = "Agent <agent@example.com>".into();
+        let mut environment = HashMap::from([
+            ("GIT_CONFIG_COUNT".into(), "4".into()),
+            ("GIT_CONFIG_KEY_0".into(), "hook.user-hook.event".into()),
+            ("GIT_CONFIG_VALUE_0".into(), PREPARE_COMMIT_MSG.into()),
+            ("GIT_CONFIG_KEY_1".into(), "hook.user-hook.command".into()),
+            ("GIT_CONFIG_VALUE_1".into(), "./user-hook".into()),
+            ("GIT_CONFIG_KEY_2".into(), HOOKS_PATH_KEY.into()),
+            ("GIT_CONFIG_VALUE_2".into(), "my hooks".into()),
+            ("GIT_CONFIG_KEY_3".into(), HOOKS_PATH_KEY.into()),
+            (
+                "GIT_CONFIG_VALUE_3".into(),
+                storage
+                    .path()
+                    .join(GIT_HOOKS_DIR_NAME)
+                    .display()
+                    .to_string(),
+            ),
+        ]);
+        git_hook_version::with_answer(true, || {
+            inject(&config, storage.path(), &mut environment, None)
+        })
+        .unwrap();
+        assert_eq!(environment["GIT_CONFIG_COUNT"], "5");
+        assert_eq!(environment["GIT_CONFIG_KEY_3"], CONFIGURED_HOOK_EVENT);
+        assert_eq!(environment["GIT_CONFIG_KEY_4"], CONFIGURED_HOOK_COMMAND);
+
+        let mut remote = environment
+            .iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+            .collect();
+        remove_local_git_settings(&mut remote, storage.path());
+        assert_eq!(remote[std::ffi::OsStr::new("GIT_CONFIG_COUNT")], "3");
+        assert!(!remote.contains_key(std::ffi::OsStr::new("GIT_CONFIG_VALUE_4")));
+
+        git_hook_version::with_answer(false, || {
+            inject(&config, storage.path(), &mut environment, None)
+        })
+        .unwrap();
+        assert_eq!(environment["GIT_CONFIG_COUNT"], "4");
+        assert_eq!(environment["GIT_CONFIG_KEY_3"], HOOKS_PATH_KEY);
+        config.git.co_author = "off".into();
+        inject(&config, storage.path(), &mut environment, None).unwrap();
+        assert_eq!(environment["GIT_CONFIG_COUNT"], "3");
+        assert_eq!(environment["GIT_CONFIG_KEY_0"], "hook.user-hook.event");
+        assert_eq!(environment["GIT_CONFIG_KEY_1"], "hook.user-hook.command");
+        assert_eq!(environment["GIT_CONFIG_VALUE_1"], "./user-hook");
+        assert_eq!(environment["GIT_CONFIG_VALUE_2"], "my hooks");
+        assert!(!environment.contains_key(CONFIGURED_HOOK_ENV));
     }
 
     #[test]

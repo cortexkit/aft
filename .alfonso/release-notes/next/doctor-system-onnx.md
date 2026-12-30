@@ -1,1 +1,0 @@
-- `aft doctor` says when AFT under CortexKit can't use the ONNX Runtime of your Linux system, and `--fix` downloads AFT's own copy (#1843, thanks @chpock).

@@ -87,6 +87,16 @@ pub struct SegmentWriter {
     seen: HashSet<SectionId>,
     block_digests: Vec<Digest128>,
     open: Option<OpenSection>,
+    limit: u64,
+    stop: Option<StopWriting>,
+}
+
+struct StopWriting(Box<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for StopWriting {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("StopWriting")
+    }
 }
 
 #[derive(Debug)]
@@ -127,11 +137,32 @@ impl SegmentWriter {
             seen: HashSet::new(),
             block_digests: Vec::new(),
             open: None,
+            limit: MAX_SEGMENT_LEN,
+            stop: None,
         };
         // The real header is written last, once its offsets and digests are
         // known; zeros until then mark the file as unfinished.
         writer.put(&[0; HEADER_LEN])?;
         Ok(writer)
+    }
+
+    /// Bounds scratch growth for a best-effort write. Section data, tables
+    /// and checksums all count toward this limit.
+    pub fn limit_len(&mut self, bytes: u64) {
+        self.limit = bytes.min(MAX_SEGMENT_LEN);
+    }
+
+    /// Lets a best-effort write stop at its work budget or on cancellation.
+    pub fn stop_when(&mut self, stop: impl Fn() -> bool + Send + Sync + 'static) {
+        self.stop = Some(StopWriting(Box::new(stop)));
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<(), SegmentError> {
+        if self.stop.as_ref().is_some_and(|stop| (stop.0)()) {
+            Err(self.error(ErrorKind::WriteStopped))
+        } else {
+            Ok(())
+        }
     }
 
     /// Starts a section. Its bytes follow through [`write`](Self::write) until
@@ -308,11 +339,10 @@ impl SegmentWriter {
     }
 
     fn put(&mut self, bytes: &[u8]) -> Result<(), SegmentError> {
+        self.checkpoint()?;
         let end = self.position + bytes.len() as u64;
-        if end > MAX_SEGMENT_LEN {
-            return Err(self.error(ErrorKind::TooLarge {
-                limit: MAX_SEGMENT_LEN,
-            }));
+        if end > self.limit {
+            return Err(self.error(ErrorKind::TooLarge { limit: self.limit }));
         }
         self.out
             .write_all(bytes)

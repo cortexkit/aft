@@ -1090,7 +1090,13 @@ assert open(sys.argv[2], 'rb').read() in open(paths[0], 'rb').read().replace(b'\
             config.sandbox.profile.worker = mode;
         });
         let gate = root.path().join(format!("go-{index}"));
-        let command = format!("{}; test -n \"$HTTPS_PROXY\" && test \"$HTTPS_PROXY\" = \"$https_proxy\" && test \"$HTTP_PROXY\" = \"$http_proxy\" && test -z \"${{NO_PROXY+x}}\" && test -z \"${{no_proxy+x}}\" && test -z \"${{ALL_PROXY+x}}\" && test -z \"${{all_proxy+x}}\" || exit 70; printf 'proxy-env-ok\\n' >&2; curl --connect-timeout 5 --max-time 10 --silent --show-error --fail -H 'Authorization: Bearer {{{{ck-secret:test}}}}' https://localhost:{}/api; curl --connect-timeout 5 --max-time 10 --silent --show-error --fail -H 'Authorization: Bearer {{{{ck-secret:test}}}}' https://localhost:{}/api; sleep 30", crate::test_gate::gate(&format!("'{}'", gate.display()), "sleep 0.05"), vault.port, vault.port);
+        let finish_gate = root.path().join("finish-after-replay");
+        let finish = if pty {
+            "sleep 30".to_owned()
+        } else {
+            crate::test_gate::gate(&format!("'{}'", finish_gate.display()), "sleep 0.05")
+        };
+        let command = format!("{}; test -n \"$HTTPS_PROXY\" && test \"$HTTPS_PROXY\" = \"$https_proxy\" && test \"$HTTP_PROXY\" = \"$http_proxy\" && test -z \"${{NO_PROXY+x}}\" && test -z \"${{no_proxy+x}}\" && test -z \"${{ALL_PROXY+x}}\" && test -z \"${{all_proxy+x}}\" || exit 70; printf 'proxy-env-ok\\n' >&2; curl --connect-timeout 5 --max-time 10 --silent --show-error --fail -H 'Authorization: Bearer {{{{ck-secret:test}}}}' https://localhost:{}/api; curl --connect-timeout 5 --max-time 10 --silent --show-error --fail -H 'Authorization: Bearer {{{{ck-secret:test}}}}' https://localhost:{}/api; {finish}", crate::test_gate::gate(&format!("'{}'", gate.display()), "sleep 0.05"), vault.port, vault.port);
         let command = format!(
             "python3 '{}' {} '{}' || exit 71; printf 'memory-and-bundle-ok\\n' >&2; {command}",
             memory_probe.display(),
@@ -1225,8 +1231,39 @@ assert open(sys.argv[2], 'rb').read() in open(paths[0], 'rb').read().replace(b'\
                 std::net::TcpStream::connect(address).is_err(),
                 "detach left listener alive while child was alive"
             );
-            assert!(aft_base::process_identity::is_process_alive(pid as u32));
-            aft_base::process::terminate_pgid(pid, None);
+            let replacement = crate::bash_background::registry::BgTaskRegistry::default();
+            replacement
+                .replay_session(storage.path(), "secret-bash")
+                .unwrap();
+            let snapshot = || {
+                replacement
+                    .status(
+                        task_id,
+                        "secret-bash",
+                        Some(root.path()),
+                        Some(storage.path()),
+                        8192,
+                    )
+                    .unwrap()
+            };
+            let running = snapshot();
+            assert!(!running.info.status.is_terminal());
+            let at = running
+                .secret_restart_notice_at
+                .expect("adopted saved-key command must warn while running");
+            std::fs::write(&finish_gate, b"go").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let finished = snapshot();
+                if finished.info.status.is_terminal() {
+                    assert_eq!(finished.exit_code, Some(0), "{finished:?}");
+                    assert_eq!(finished.secret_restart_notice_at, Some(at));
+                    break;
+                }
+                assert!(Instant::now() < deadline, "adopted command did not finish");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            replacement.detach();
         }
         assert!(
             std::net::TcpStream::connect(address).is_err(),

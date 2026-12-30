@@ -195,7 +195,8 @@ pub(crate) fn ignored_arguments_note(tool: &str, ignored: &[String]) -> Option<S
         .iter()
         .map(|argument| {
             if (tool, argument.as_str()) == ("aft_search", "include") {
-                return format!("Ignored: `include` isn't an argument of {name}, so all files were searched. Use grep to limit them.");
+                let hint = aft_base::tool_gate::reply_hint("grep", " Use grep to limit them.");
+                return format!("Ignored: `include` isn't an argument of {name}, so all files were searched.{hint}");
             }
             // The name comes from the call and can be any text of any length.
             let shown = match argument.char_indices().nth(80) {
@@ -225,11 +226,22 @@ pub(crate) fn read_count_note(arguments: &Value) -> Option<String> {
 /// The refusal of a `read` that names a web page.
 pub(super) fn web_address_refusal() -> TranslateError {
     use crate::host_tool_names::reply_tool_name;
-    invalid_request(format!(
-        "read opens local files. For a web page, use {} with this address, then {} on a heading.",
-        reply_tool_name("aft_outline"),
-        reply_tool_name("aft_zoom"),
-    ))
+    use aft_base::tool_gate::reply_tool_available;
+    let mut message = "read opens local files.".to_owned();
+    if reply_tool_available("outline") {
+        message.push_str(&format!(
+            " For a web page, use {} with this address",
+            reply_tool_name("aft_outline")
+        ));
+        if reply_tool_available("zoom") {
+            message.push_str(&format!(
+                ", then {} on a heading",
+                reply_tool_name("aft_zoom")
+            ));
+        }
+        message.push('.');
+    }
+    invalid_request(message)
 }
 
 #[cfg(test)]

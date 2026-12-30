@@ -1,1 +1,0 @@
-- Windows: Git also works in the sandbox when the project folder belongs to the group of administrators, for example because it was cloned in a terminal with administrator rights.

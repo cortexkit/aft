@@ -371,6 +371,49 @@ fn tree_reads(program: &str, parsed: Parsed<'_>, unquoted: bool) -> Result<Optio
     }))
 }
 
+/// Interpret an executed grep's argv using the same BSD/GNU reader rules as
+/// the permission scan. The returned indexes select the original byte words.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+pub(super) fn grep_argv_starts(program: &str, args: &[&[u8]]) -> Option<(bool, Vec<usize>)> {
+    let options = reader_options::for_program(program)?;
+    let texts: Vec<_> = args
+        .iter()
+        .map(|arg| String::from_utf8_lossy(arg))
+        .collect();
+    let words: Vec<_> = texts.iter().map(|text| Arg::literal(text, text)).collect();
+    let mut understood = false;
+    let mut recursive = false;
+    let mut starts = Vec::new();
+    for gnu in [false, true] {
+        let Some(parsed) = parse(&words, &options, gnu) else {
+            continue;
+        };
+        let pattern_option = parsed
+            .values
+            .iter()
+            .any(|(key, _)| matches!(*key, "e" | "regexp" | "f" | "file"));
+        let roots: Vec<_> = parsed
+            .operands
+            .iter()
+            .skip(usize::from(!pattern_option))
+            .filter_map(|operand| {
+                texts
+                    .iter()
+                    .position(|text| std::ptr::eq(*operand, text.as_ref()))
+            })
+            .collect();
+        let result = tree_reads(program, parsed, true).ok()?;
+        understood = true;
+        if result.is_some() {
+            recursive = true;
+            starts.extend(roots);
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    understood.then_some((recursive, starts))
+}
+
 /// `sed` without a script that can write (`w`, `W`) or run a command (`e`).
 /// Any script holding one of those letters anywhere counts, which also
 /// refuses some harmless text. A script whose text is not fixed (`"$s"`)

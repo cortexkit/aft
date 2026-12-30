@@ -495,7 +495,7 @@ fn format_url_outline(
     text.push('\n');
     if no_headings {
         text.push_str("No headings found on this page.");
-    } else {
+    } else if aft_base::tool_gate::reply_tool_available("zoom") {
         text.push_str(&format!(
             "Sections are read with {} using the same url plus a heading.",
             aft_base::host_tool_names::reply_tool_name("aft_zoom")
@@ -2040,7 +2040,12 @@ fn handle_outline_files_mode(
         .map(|entry| entry.path.clone())
         .collect::<Vec<_>>();
     if !unknown_lines.is_empty() {
-        text.push_str("\nLine counts unknown for unreadable files or text exceeding the 1048576-byte count budget; narrow: read a file range.\n");
+        text.push_str("\nLine counts unknown for unreadable files or text exceeding the 1048576-byte count budget");
+        text.push_str(aft_base::tool_gate::reply_hint(
+            "read",
+            "; narrow: read a file range",
+        ));
+        text.push_str(".\n");
     }
     let rollup_count = rows
         .iter()
@@ -3866,14 +3871,15 @@ fn discover_outline_files_unbounded(
     }
 }
 
-fn outline_target_walk_builder(directory: &Path) -> ignore::WalkBuilder {
-    let mut builder = ignore::WalkBuilder::new(directory);
+fn outline_target_walk_builder(directory: &Path) -> crate::project_walk::GuardedWalkBuilder {
+    let mut builder = crate::project_walk::GuardedWalkBuilder::new(directory);
     let read_ignores = !crate::context::confinement::active()
         && !crate::project_content::has_closed_cortexkit_ancestor(directory)
         && aft_base::project_walk::may_read_ignore_files(directory);
     // One ignore-aware walker loads the target's nested rules without reopening
     // each ancestor ignore file for every directory.
     builder
+        .as_mut()
         .hidden(false)
         .ignore(read_ignores)
         .git_ignore(read_ignores)
@@ -4058,8 +4064,12 @@ fn collect_outline_files_breadth_first_with_device_lookup(
     let root_stack = root_ignore_stack.clone();
     let mut pending = VecDeque::from([(directory.to_path_buf(), root_stack, false)]);
     let mut entries_examined = 0usize;
+    let guard = crate::project_walk::WalkGuard::for_root(directory);
 
     while let Some((current, inherited_ignores, load_child_rules)) = pending.pop_front() {
+        if guard.prunes(&current) {
+            continue;
+        }
         if progress.stopped() {
             *collection_truncated = true;
             return entries_examined;
@@ -4116,6 +4126,9 @@ fn collect_outline_files_breadth_first_with_device_lookup(
                 *collection_truncated = true;
                 continue;
             };
+            if guard.prunes(&entry.path()) {
+                continue;
+            }
             if !crate::bounded_io::walk_path(&entry.path()) {
                 *collection_truncated = true;
                 return entries_examined;

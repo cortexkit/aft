@@ -1,6 +1,8 @@
 use super::super::composed_checks::{callers_of, candidates_for, family, write};
 use super::*;
 
+mod cleaning;
+
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const KEEP_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -130,6 +132,111 @@ impl Store {
             }
         }
     }
+}
+
+#[test]
+fn upkeep_keeps_both_models_until_no_checkout_reaches_them() {
+    use crate::data_layer::vectors::{needed_vector_segments, FillBudget, Producer, VectorPlane};
+    use aft_store::vector::{ModelIdentity, VectorSegment};
+
+    let mut store = Store::new();
+    let root = store.project("keep old model");
+    let checkout = Arc::new(store.bind(&root));
+    checkout.build().unwrap();
+    for model in ["previous", "replacement"] {
+        let producer = Producer::for_stored_model(ModelIdentity {
+            name: model.into(),
+            revision: "1".into(),
+            dimensions: 2,
+            normalized: false,
+            text_template: 1,
+            chunk_template: 2,
+        });
+        VectorPlane::new(Arc::clone(&checkout), producer, 100)
+            .fill(
+                &mut |texts| Ok(vec![vec![1.0, 0.0]; texts.len()]),
+                FillBudget::default(),
+                &mut |_| {},
+            )
+            .unwrap();
+    }
+    let known = checkout.vector_parts().known;
+    drop(checkout);
+    let vectors = |store: &Store| {
+        let snapshot = store.family().snapshot().unwrap();
+        snapshot
+            .manifest()
+            .segments()
+            .iter()
+            .filter_map(|entry| {
+                let segment = snapshot
+                    .open_segment(
+                        entry.id,
+                        &known,
+                        Arc::new(aft_store::cache::BlockCache::new(1 << 20)),
+                    )
+                    .unwrap();
+                VectorSegment::open(&segment)
+                    .unwrap()
+                    .is_some()
+                    .then_some(segment)
+            })
+            .collect::<Vec<_>>()
+    };
+    let models = |store: &Store| {
+        vectors(store)
+            .iter()
+            .map(|segment| {
+                VectorSegment::open(segment)
+                    .unwrap()
+                    .unwrap()
+                    .model()
+                    .name
+                    .clone()
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let expected = ["previous".into(), "replacement".into()]
+        .into_iter()
+        .collect();
+    assert_eq!(models(&store), expected);
+
+    let expired = SystemTime::now() + KEEP_FOR + DAY;
+    let report = store.pass(expired, std::slice::from_ref(&root));
+    assert_eq!(report.gone + report.unused, 0);
+    assert_eq!(
+        models(&store),
+        expected,
+        "changing models does not orphan either model's vectors"
+    );
+    {
+        let segments = vectors(&store);
+        let segments = segments.iter().collect::<Vec<_>>();
+        let snapshot = store.family().snapshot().unwrap();
+        let state = snapshot
+            .checkout_state(checkout_id(&root))
+            .unwrap()
+            .unwrap();
+        let after_grace = segments
+            .iter()
+            .map(|segment| segment.created_unix_ms())
+            .max()
+            .unwrap()
+            + 600_000;
+        assert_eq!(
+            needed_vector_segments(&segments, &[&state], after_grace).unwrap(),
+            [true, true]
+        );
+        assert_eq!(
+            needed_vector_segments(&segments, &[], after_grace).unwrap(),
+            [false, false]
+        );
+    }
+    // The pass that protected this root updated its recorded last-use time.
+    // Advance the clock again so upkeep can retire the checkout.
+    let report = store.pass(expired + KEEP_FOR + DAY, &[]);
+    assert_eq!(report.unused, 1);
+    assert!(!store.holds(&root));
 }
 
 #[test]

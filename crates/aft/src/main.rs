@@ -371,6 +371,17 @@ mod local_secret_helper_dispatch_tests {
 const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> std::process::ExitCode {
+    #[cfg(unix)]
+    {
+        use aft::local_secret::output_reader;
+        let mut args = std::env::args_os().skip(1);
+        if args
+            .next()
+            .is_some_and(|arg| arg == output_reader::ENTRY_ARG)
+        {
+            return output_reader::run_entry(args);
+        }
+    }
     aft_base::awake_time::mark_process_start();
     #[cfg(windows)]
     clear_stdio_inheritance();
@@ -425,6 +436,10 @@ fn run_entry() -> std::process::ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
+    #[cfg(target_os = "macos")]
+    if args.first().is_some_and(|arg| arg == "--guarded-search") {
+        return cli::sandbox_launch::guarded_search::run(&args[1..]);
+    }
     // sudo askpass receives only the prompt as an argument, so it selects the
     // helper by executable name instead of the explicit helper-mode token.
     // Check before argument parsing, which would reject the prompt as a command.
@@ -475,6 +490,9 @@ fn run_entry() -> std::process::ExitCode {
 fn run_cache_command(path: &str, argv: Vec<std::ffi::OsString>) -> i32 {
     match path {
         "cache clean-old" => cli::clean_old::run(argv.into_iter().skip(3).collect()),
+        "cache clean-local-model" => {
+            cli::clean_local_model::run(argv.into_iter().skip(3).collect())
+        }
         _ => {
             cli::help::print_usage("cache");
             0
@@ -834,9 +852,9 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         // Nothing is known yet about settings approval, so leave the user's
         // settings file as it is until the service has said that it is off.
         aft_base::settings_approval::expect_service();
-        // Pass the user file path to Subconscious in the settings declaration.
-        // Only a daemon that does not advertise config.gate uses the legacy file read.
-        let user_config_path = aft::subc_config::startup_cortexkit_user_config_path();
+        // Keep the selected user file for the lifetime of the module, including
+        // local reads when a service cannot supply its settings.
+        let user_config_path = aft::subc_config::startup_module_user_config_path();
         // AFT_TEST_HOLD_ORT_SECTION holds an ORT section open during shutdown,
         // without loading ORT or relying on inference speed. Release builds
         // ignore the environment variable.
@@ -5467,7 +5485,8 @@ mod policy_environment_startup_tests {
         for (call, expected_count) in [
             ("aft::subc::AdoptedRegistration::adopt(", 1),
             ("cli::fix_config::run(", 1),
-            ("aft::subc_config::startup_cortexkit_user_config_path(", 2),
+            ("aft::subc_config::startup_cortexkit_user_config_path(", 1),
+            ("aft::subc_config::startup_module_user_config_path(", 1),
             ("AppContext::from_app(", 2),
             ("Config::default(", 2),
         ] {

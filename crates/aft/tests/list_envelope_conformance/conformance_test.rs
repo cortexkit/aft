@@ -463,7 +463,7 @@ fn producer_bounds_resolve_to_their_real_surfaces_or_internal_exclusions() {
         ),
         (
             "commands/read.rs",
-            "handle_streaming_range_read",
+            "render_text_read",
             "bounded streamed line window",
         ),
     ] {

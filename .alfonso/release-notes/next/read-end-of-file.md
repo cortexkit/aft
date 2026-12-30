@@ -1,1 +1,0 @@
-- A read that shows the last line of a file now says so, `(End of file - total N lines)`, in place of a hint that made agents ask for more (#2352, thanks @iceteaSA).

@@ -162,7 +162,17 @@ impl BgTaskRegistry {
                     .and_then(|remote| remote.job_id)
                     .map(|job_id| format!(" (job {job_id})"))
                     .unwrap_or_default();
-                format!("task {task_id}{job} from your cancelled call is still running; check it with bash_status or stop it with bash_kill")
+                use aft_base::tool_gate::reply_tool_available;
+                let hint = match (
+                    reply_tool_available("bash_status"),
+                    reply_tool_available("bash_kill"),
+                ) {
+                    (true, true) => "; check it with bash_status or stop it with bash_kill",
+                    (true, false) => "; check it with bash_status",
+                    (false, true) => "; stop it with bash_kill",
+                    (false, false) => "",
+                };
+                format!("task {task_id}{job} from your cancelled call is still running{hint}")
             };
             if !RESERVED.lock().unwrap().insert(Arc::as_ptr(&task) as usize) {
                 continue;

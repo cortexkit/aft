@@ -798,6 +798,95 @@ async fn exercise_bootstrap() {
     assert_eq!(report.detail.as_deref(), Some(PENDING_HEALTH));
 }
 
+#[tokio::test]
+async fn settings_module_declaration_path_refusal_recovers_only_when_approval_is_off() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for stamped in [false, true] {
+            let (writer, mut written) = mpsc::channel(16);
+            let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
+            let replies = readiness::PendingControlReplies::default();
+            let metrics = Arc::new(DispatchPathMetrics::new());
+            let control = readiness::DaemonControl::new(
+                writer.clone(),
+                metrics.clone(),
+                PROTOCOL_VERSION,
+                vec![subc_protocol::session::MODULE_TO_SUBC_OP_CATALOG_UPDATE.into()],
+                vec![],
+                replies.clone(),
+                2,
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let shared = dir.path().join(aft_base::subc_config::USER_CONFIG_NAME);
+            let module = dir
+                .path()
+                .join(aft_base::subc_config::MODULE_USER_CONFIG_NAME);
+            std::fs::write(&shared, r#"{"format_on_edit":false}"#).unwrap();
+            std::fs::write(&module, r#"{"format_on_edit":true}"#).unwrap();
+            let selected =
+                aft_base::subc_config::module_user_config_path(&shared, || shared.clone());
+            let ctx = Arc::new(AppContext::from_app(
+                crate::test_app(),
+                crate::config::Config {
+                    storage_dir: Some(dir.path().join("storage")),
+                    ..Default::default()
+                },
+            ));
+            let (boot, ()) = tokio::join!(
+                startup::wait_for_first_view(
+                    &control,
+                    &ctx,
+                    (Some(&selected), true),
+                    &mut incoming_rx,
+                    &replies,
+                    &writer,
+                    &metrics
+                ),
+                async {
+                    let (corr, request) = next(&mut written).await;
+                    assert_eq!(request["op"], "config.declare");
+                    assert_eq!(request["user_file"], module.to_str().unwrap());
+                    incoming(
+                        &incoming_tx,
+                        frame(
+                            FrameType::Error,
+                            corr,
+                            json!({"code":"path_invalid", "message":"unexpected name"}),
+                        ),
+                    )
+                    .await;
+                    let (corr, request) = next(&mut written).await;
+                    assert_eq!(request["op"], "config.modules");
+                    incoming(
+                        &incoming_tx,
+                        frame(
+                            FrameType::Response,
+                            corr,
+                            json!({"op":"config.modules", "stamped":stamped}),
+                        ),
+                    )
+                    .await;
+                    let (corr, catalog) = next(&mut written).await;
+                    assert_eq!(catalog["op"], "catalog.update");
+                    incoming(
+                        &incoming_tx,
+                        frame(FrameType::Response, corr, json!({"op":"catalog.update"})),
+                    )
+                    .await;
+                },
+            );
+            let session = boot.unwrap().ok().unwrap();
+            assert!(!session.project_views);
+            assert_eq!(ctx.config_unpinned().format_on_edit, !stamped);
+            assert!(
+                written.try_recv().is_err(),
+                "did not redeclare or ask for an active view"
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn settings_first_declaration_timeout_is_retried_without_a_push() {
     tokio::time::timeout(Duration::from_secs(600), async {

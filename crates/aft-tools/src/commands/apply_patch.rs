@@ -1981,9 +1981,12 @@ fn apply_patch(
 }
 
 fn partial_patch_summary(applied: usize, total: usize, failed_list: &str) -> String {
+    let hint = aft_base::host_tool_names::offered_reply_name("aft_safety")
+        .map_or_else(String::new, |tool| {
+            format!("; use `{tool}` to revert if you want to abort")
+        });
     format!(
-        "Patch partially applied — {applied} of {total} hunk(s) succeeded. Failed: {failed_list}. Successful changes are kept; use `{safety}` to revert if you want to abort.",
-        safety = aft_base::host_tool_names::reply_tool_name("aft_safety")
+        "Patch partially applied — {applied} of {total} hunk(s) succeeded. Failed: {failed_list}. Successful changes are kept{hint}."
     )
 }
 

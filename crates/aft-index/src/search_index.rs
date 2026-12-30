@@ -18,9 +18,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aft_base::project_walk::GuardedWalkBuilder;
 use aft_db::path_filters::to_glob_path;
 pub use aft_db::path_filters::{build_path_filters, NamedPath, PathFilters};
-use ignore::WalkBuilder;
 use rayon::prelude::*;
 use regex_syntax::hir::{Hir, HirKind};
 
@@ -3618,7 +3618,7 @@ fn walk_project_files_from_inner(
 }
 
 #[doc(hidden)]
-pub fn project_walk_builder(search_root: &Path) -> WalkBuilder {
+pub fn project_walk_builder(search_root: &Path) -> GuardedWalkBuilder {
     project_walk_builder_with_admission(
         search_root,
         crate::project_content::is_excluded_with_file_type,
@@ -3628,7 +3628,7 @@ pub fn project_walk_builder(search_root: &Path) -> WalkBuilder {
 fn project_walk_builder_with_admission(
     search_root: &Path,
     excludes: fn(&Path, Option<&std::fs::FileType>) -> bool,
-) -> WalkBuilder {
+) -> GuardedWalkBuilder {
     crate::io_accounting::WORK
         .full_walks
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3646,11 +3646,11 @@ fn project_walk_builder_pruned(
     search_root: &Path,
     excludes: fn(&Path, Option<&std::fs::FileType>) -> bool,
     descend: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
-) -> WalkBuilder {
-    let mut builder = WalkBuilder::new(search_root);
+) -> GuardedWalkBuilder {
+    let mut builder = GuardedWalkBuilder::new(search_root);
     // A disappearing child mount can make ReadDir::drop panic on ENXIO and abort
     // the daemon, so never open directories outside this walk root's filesystem.
-    builder.same_file_system(true).hidden(false);
+    builder.as_mut().same_file_system(true).hidden(false);
     // Nested linked worktrees of this repository index again under their own
     // roots; prune them here so every walk sharing this builder skips them.
     // The named root itself is always admitted (depth 0), so an explicitly
@@ -4684,11 +4684,11 @@ fn collect_ignore_rule_files(
     files: &mut Vec<PathBuf>,
     keep_going: &dyn Fn() -> bool,
 ) -> bool {
-    let mut builder = WalkBuilder::new(root);
+    let mut builder = GuardedWalkBuilder::new(root);
     // Nested ignore discovery is a background recursive walk. Staying on one
     // filesystem keeps a mount that disappears mid-walk from aborting the
     // daemon when its directory listing is dropped.
-    builder.same_file_system(true).hidden(false);
+    builder.as_mut().same_file_system(true).hidden(false);
     // Same rules as the project walk, so rule files inside ignored trees
     // (which cannot change what is indexed) are not discovered.
     aft_base::project_walk::apply_project_ignore_rules(
@@ -4749,8 +4749,8 @@ fn collect_ignore_rule_files(
 #[cfg(test)]
 pub(crate) fn count_ignore_rule_discovery_dirs(root: &Path) -> usize {
     let mut dirs = 0usize;
-    let mut builder = WalkBuilder::new(root);
-    builder.same_file_system(true).hidden(false);
+    let mut builder = GuardedWalkBuilder::new(root);
+    builder.as_mut().same_file_system(true).hidden(false);
     aft_base::project_walk::apply_project_ignore_rules(
         &mut builder,
         root,

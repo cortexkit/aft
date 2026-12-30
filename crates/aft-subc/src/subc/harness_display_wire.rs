@@ -34,11 +34,11 @@ pub(super) fn strip_unless(result: &mut Value, form: Option<Harness>) {
 
 pub(super) fn append(body: &mut Vec<u8>, value: &Value, limit: usize) {
     let Ok(data) = serde_json::to_vec(value) else {
-        log::debug!("harness display could not be serialized");
+        tracing::debug!("a tool call's display data is left out: it can't be written as JSON");
         return;
     };
     if body.last() != Some(&b'}') || body.len() + PREFIX.len() + data.len() + 1 > limit {
-        log::debug!("harness display omitted: insufficient reply capacity");
+        tracing::debug!("a tool call's display data is left out: the reply has no room for it");
         return;
     }
     #[derive(serde::Deserialize)]

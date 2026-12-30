@@ -6,6 +6,8 @@ pub mod approval;
 pub mod eligibility;
 pub mod helper;
 pub mod known_hosts;
+#[cfg(unix)]
+pub mod output_reader;
 pub mod scrub;
 pub mod ssh_agent;
 pub(crate) mod ssh_host_failure;

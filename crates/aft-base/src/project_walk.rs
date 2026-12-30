@@ -4,6 +4,24 @@ use std::path::Path;
 
 mod bounded_ignores;
 pub use bounded_ignores::BoundedIgnoreRules;
+mod guarded;
+pub use guarded::{GuardedWalkBuilder, WalkGuard};
+
+pub trait ProjectWalkBuilder {
+    fn ignore_builder(&mut self) -> &mut ignore::WalkBuilder;
+}
+
+impl ProjectWalkBuilder for ignore::WalkBuilder {
+    fn ignore_builder(&mut self) -> &mut ignore::WalkBuilder {
+        self
+    }
+}
+
+impl ProjectWalkBuilder for GuardedWalkBuilder {
+    fn ignore_builder(&mut self) -> &mut ignore::WalkBuilder {
+        self.as_mut()
+    }
+}
 
 /// Whether a traversal may open ignore files for the current request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,8 +66,10 @@ fn links_ignore_rules(folder: &Path) -> bool {
 fn holds_linked_ignore_rules(folder: &Path) -> bool {
     crate::network_share::rule_applies()
         && std::fs::read_dir(folder).is_ok_and(|entries| {
+            let guard = WalkGuard::for_root(folder);
             entries.flatten().any(|entry| {
-                entry.file_type().is_ok_and(|kind| kind.is_dir())
+                !guard.prunes(&entry.path())
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
                     && links_ignore_rules(&entry.path())
             })
         })
@@ -124,11 +144,11 @@ pub fn walk_leaves_out(
 ///
 /// When an ignore file at the walk root is a link to a network share, or one in
 /// a folder around or directly in it, the walk reads no ignore files at all.
-pub fn apply_project_ignore_rules<'a>(
-    builder: &'a mut ignore::WalkBuilder,
+pub fn apply_project_ignore_rules<'a, B: ProjectWalkBuilder>(
+    builder: &'a mut B,
     walk_root: &Path,
     access: IgnoreFileAccess,
-) -> &'a mut ignore::WalkBuilder {
+) -> &'a mut B {
     if access == IgnoreFileAccess::Fenced
         || crate::project_content::has_closed_cortexkit_ancestor(walk_root)
         || !may_read_ignore_files(walk_root)
@@ -136,20 +156,24 @@ pub fn apply_project_ignore_rules<'a>(
         // Ignore files can themselves be symlinks to another checkout. A
         // confined walk or a walk below a closed data folder loads its own
         // checked ignore rules instead of the walker's automatic sources.
-        return builder
+        builder
+            .ignore_builder()
             .ignore(false)
             .git_ignore(false)
             .git_global(false)
             .git_exclude(false)
             .parents(false)
             .require_git(false);
+        return builder;
     }
     builder
+        .ignore_builder()
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .add_custom_ignore_filename(".aftignore")
-        .require_git(is_inside_vcs_work_tree(walk_root))
+        .require_git(is_inside_vcs_work_tree(walk_root));
+    builder
 }
 
 /// Whether `path` or one of its ancestors holds `.git` (a directory, or the

@@ -1912,7 +1912,10 @@ impl SynapseState {
             .map_err(|error| classify_call_failure("route setup", &error))?;
         if !catalog_advertises_operations(listed.as_slice(), self.required_operations) {
             if listed.is_none() && synapse_is_not_configured(&consumer).await {
-                return Err(SynapseEmbeddingError::Off(MeaningOff::EngineNotInstalled));
+                return Err(SynapseEmbeddingError::Off(MeaningOff::without_engine(
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                )));
             }
             return Err(SynapseEmbeddingError::CapabilityUnavailable(format!(
                 "Synapse is not registered with required operations: {}",
@@ -3162,6 +3165,8 @@ mod tests {
         }
         let inner = SynapseRuntime::new().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
+        // The task has to outlive this block, so its handle is the result.
+        #[allow(clippy::async_yields_async)]
         let task = inner.block_on(async {
             let guard = NotifyDrop(tx);
             let task = tokio::spawn(async move {

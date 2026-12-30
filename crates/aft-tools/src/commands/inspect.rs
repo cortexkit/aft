@@ -1038,7 +1038,7 @@ fn handle_inspect_payload(
                 } else {
                     serde_json::json!({
                         "unavailable": true, "complete": false,
-                         "gaps": [{"kind": "analysis_incomplete", "producer": producer, "reason": format!("{reason}; retry {}", aft_base::host_tool_names::reply_tool_name("aft_inspect")) }]
+                         "gaps": [{"kind": "analysis_incomplete", "producer": producer, "reason": format!("{reason}{}", aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", "")) }]
                     })
                 };
                 *outcome = JobOutcome::Fresh { payload };
@@ -1387,10 +1387,13 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     let judged = crate::context::confinement::judged_call();
     let server_caller = crate::lsp::server_start::current();
     let reply_names = crate::host_tool_names::ReplyToolNames::current();
+    let reply_availability = crate::tool_gate::ReplyToolAvailability::current();
+    let timeout_availability = reply_availability.clone();
     std::thread::Builder::new()
         .name("aft-inspect-request".into())
         .spawn(move || {
             let _names = reply_names.enter();
+            let _availability = reply_availability.as_ref().map(|tools| tools.enter());
             #[cfg(test)]
             let (deadline, io_budget) =
                 deferred_terminal_tests::checkpoint_worker_budget(&request.id, deadline, io_budget);
@@ -1506,6 +1509,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                         settled = true;
                         timeout_cancellation.request_cancel();
                         let _names = reply_names.enter();
+                        let _availability = timeout_availability.as_ref().map(|tools| tools.enter());
                         Some(build_inspect_terminal(&timeout_id, &timeout_log,
                             InspectTerminal::Fresh(timeout_payload.get(), sections.clone())))
                     }
@@ -1942,7 +1946,7 @@ fn verify_response_stats(
         {
             response.data["complete"] = Value::Bool(false);
             let gap = serde_json::json!({"kind": "stat_verification_incomplete",
-                 "reason": format!("file freshness verification exceeded the request budget; retry {}", aft_base::host_tool_names::reply_tool_name("aft_inspect"))});
+                 "reason": format!("file freshness verification exceeded the request budget{}", aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", ""))});
             if !response.data["gaps"].is_array() {
                 response.data["gaps"] = serde_json::json!([]);
             }
@@ -2472,9 +2476,9 @@ fn partial_reason_from_parts(parts: &[InspectIncompleteReason]) -> Option<String
     }
     Some(if parts.iter().any(|part| part.retryable) {
         format!(
-            "{}; retry {}.",
+            "{}{}.",
             shown.join("; "),
-            aft_base::host_tool_names::reply_tool_name("aft_inspect")
+            aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", "")
         )
     } else {
         shown.join("; ")
@@ -2841,8 +2845,8 @@ fn finish_tier2_phases(
                 if payload["status"] == "pending" {
                     let reason = payload["reason"].as_str().unwrap_or("callgraph_building");
                     tier2_phase.fail(format!(
-                        "{reason}; retry {}",
-                        aft_base::host_tool_names::reply_tool_name("aft_inspect")
+                        "{reason}{}",
+                        aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; retry ", "")
                     ));
                 } else {
                     tier2_phase.complete();
@@ -3272,7 +3276,7 @@ fn build_inspect_payload_with_offset(
             let requested = sections.includes(*category);
             let mut category_summary = serde_json::json!({
                 "not_computed": true, "complete": !requested,
-                "reason": format!("not computed for scoped inspects; run {} without scope", aft_base::host_tool_names::reply_tool_name("aft_inspect"))
+                "reason": format!("not computed for scoped inspects{}", aft_base::host_tool_names::reply_tool_hint("aft_inspect", "; run ", " without scope"))
             });
             if requested {
                 let gap = serde_json::json!({

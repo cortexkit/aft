@@ -501,9 +501,10 @@ impl Runtime {
     }
 
     pub(crate) fn has_open_approval_card(&self) -> bool {
-        self.approval_waits.as_ref().is_some_and(|waits| {
-            waits.has_open_card(crate::secret::vault::now_ms().min(i64::MAX as u64) as i64)
-        })
+        self.proxy.has_open_saved_key_card()
+            || self.approval_waits.as_ref().is_some_and(|waits| {
+                waits.has_open_card(crate::secret::vault::now_ms().min(i64::MAX as u64) as i64)
+            })
     }
 
     #[cfg(all(unix, any(test, feature = "test-support")))]

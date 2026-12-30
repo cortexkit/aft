@@ -2820,14 +2820,17 @@ async fn worker_jail_private_hook_chain_executes_read_only() {
     // First create AFT's hook scripts, then copy them under an older content
     // key. A worktree manager can retain that older path in its hook chain
     // even after AFT starts selecting a newer set of scripts.
-    let selected = jail.bash("git config --path core.hooksPath").await;
+    // From Git 2.54 on, AFT sets its hook by a command instead of the folder.
+    let selected = jail
+        .bash("git config --path core.hooksPath || git config hook.aft-managed-co-author.command")
+        .await;
     let hook_root = jail.data.join("cortexkit/aft/cache/git-hooks");
     let managed = std::fs::read_dir(&hook_root)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| path.is_dir() && path.file_name().unwrap().len() == 32)
         .unwrap();
-    assert!(selected.contains(managed.to_str().unwrap()), "{selected}");
+    assert!(selected.contains(hook_root.to_str().unwrap()), "{selected}");
     let original = hook_root.join("0123456789abcdef0123456789abcdef");
     std::fs::create_dir_all(&original).unwrap();
     for entry in std::fs::read_dir(&managed).unwrap() {

@@ -1,1 +1,0 @@
-- When a Fonso starts OpenCode or Pi in its own shell, that program no longer picks up your personal CortexKit plugin by accident. AFT marks the commands of its own chats for that.

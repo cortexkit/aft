@@ -156,15 +156,17 @@ describe.serial("OpenCode Setup ownership", () => {
     await start();
     expect(loadConfig).not.toHaveBeenCalled();
     for (const step of startup) expect(step).not.toHaveBeenCalled();
-    expect(warn.mock.calls).toEqual([
-      ["The new CortexKit plugin does this now. You can remove this one from your settings."],
-    ]);
+    const steppedAside = [
+      "The new CortexKit plugin does this now. You can remove this one from your settings.",
+    ];
+    expect(warn.mock.calls).toEqual([steppedAside]);
 
     rmSync(marker);
     await start();
     expect(loadConfig).toHaveBeenCalledTimes(2);
     for (const step of startup) expect(step).toHaveBeenCalledTimes(1);
-    expect(warn).toHaveBeenCalledTimes(1);
+    // A normal start can have warnings of its own.
+    expect(warn.mock.calls.filter(([line]) => line === steppedAside[0])).toHaveLength(1);
   });
 });
 

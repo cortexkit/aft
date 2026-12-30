@@ -189,8 +189,10 @@ impl BgTaskRegistry {
         // An ungated child can edit the checkout as soon as it spawns. Keep
         // the guard here until launch succeeds so setup errors unregister it.
         let mut capture = if gated { None } else { start_capture() };
+        let mut reader = None;
         let spawn_child = |scope: Option<&super::super::super::task_scope::ScopeLaunch>,
-                           io_handles: &mut TaskIoHandles| {
+                           io_handles: &mut TaskIoHandles,
+                           reader: &mut Option<_>| {
             spawn_detached_child(
                 &local.plan,
                 &metadata.command,
@@ -211,15 +213,22 @@ impl BgTaskRegistry {
                 } else {
                     LocalIdentityGate::CommittedFallback
                 },
+                reader,
             )
         };
         let child_result = spawn_child(
             scope.as_ref(),
             state.io_handles.as_mut().ok_or("task handles absent")?,
+            &mut reader,
         )
         .and_then(|mut child| {
             if let Some(launch) = scope.as_ref() {
-                if self.place_task_scope(&mut child, launch, &capture_marks)? {
+                if self.place_task_scope(
+                    &mut child,
+                    launch,
+                    &capture_marks,
+                    reader.as_ref().map(|reader| (&task.paths, reader)),
+                )? {
                     scope = None;
                     state.metadata.task_scope_runtime_ms = None;
                     self.persist_task_locked(task, &state.metadata, &mut db)
@@ -229,6 +238,7 @@ impl BgTaskRegistry {
                     return spawn_child(
                         None,
                         state.io_handles.as_mut().ok_or("task handles absent")?,
+                        &mut reader,
                     );
                 }
                 #[cfg(target_os = "linux")]
@@ -270,6 +280,7 @@ impl BgTaskRegistry {
                 }
             }
         }
+        state.metadata.detached_output = reader.is_some();
         if let Some(mut monitor) = memory_monitor.take() {
             if let Err(error) = monitor.attach(child.id()) {
                 drop(state);
@@ -311,7 +322,7 @@ impl BgTaskRegistry {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .insert(task.task_id.clone(), monitor);
         }
-        if gated {
+        if gated || state.metadata.detached_output {
             if local.memory_limit_mib.is_none() {
                 state.metadata.status = BgTaskStatus::Starting;
                 state.metadata.child_pid = Some(child.id());
@@ -331,7 +342,7 @@ impl BgTaskRegistry {
                 .stdin
                 .take()
                 .ok_or("local identity launch gate missing")?;
-            capture = start_capture();
+            capture = capture.or_else(start_capture);
             release
                 .write_all(b"run\n")
                 .map_err(|error| error.to_string())?;

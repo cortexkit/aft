@@ -197,8 +197,11 @@ fn doctor_conformance_reports_unwritable_stdout() {
         .unwrap();
 
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(
-        output.stderr,
-        b"aft doctor: could not validate the manifest or produce output\n"
+    // Where the system reports the failed write, its reason stands on a line above.
+    assert!(
+        output
+            .stderr
+            .ends_with(b"aft doctor: could not validate the manifest or produce output\n"),
+        "{output:?}"
     );
 }

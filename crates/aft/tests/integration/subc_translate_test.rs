@@ -794,7 +794,7 @@ fn tool_call_zoom_merges_recorded_placeholder_target_shapes() {
     assert!(aft.shutdown().success());
 }
 
-// Benchmark harnesses detect split-query support by sending `pattern: "["`
+// Benchmark harnesses detect split-query support by sending an invalid escape
 // and expecting grep's stable `invalid_pattern` code. Pin that contract on
 // both entry points: the native NDJSON command and the translated tool call.
 #[test]
@@ -814,7 +814,7 @@ fn search_invalid_pattern_refuses_with_invalid_pattern_code_on_both_paths() {
         &json!({
             "id": "search-invalid-pattern-native",
             "command": "semantic_search",
-            "pattern": "[",
+            "pattern": r"\q",
         })
         .to_string(),
     );
@@ -824,7 +824,7 @@ fn search_invalid_pattern_refuses_with_invalid_pattern_code_on_both_paths() {
             "command": "tool_call",
             "session_id": "search-invalid-pattern",
             "name": "search",
-            "arguments": { "query": "where is config loaded", "pattern": "[" }
+            "arguments": { "query": "where is config loaded", "pattern": r"\q" }
         })
         .to_string(),
     );

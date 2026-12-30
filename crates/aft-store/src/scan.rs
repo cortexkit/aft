@@ -1139,7 +1139,7 @@ mod tests {
             }
         }
         let restore = Restore(locked.clone());
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(
             std::fs::read_dir(&locked)
                 .err()
@@ -1202,7 +1202,7 @@ mod tests {
             }
         }
         let restore = Restore(root.to_path_buf());
-        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(
             std::fs::read_dir(root)
                 .err()

@@ -1235,6 +1235,8 @@ fn exclusion_manifest_is_file(path: &Path) -> bool {
 pub struct WatcherWalkBoundary {
     root: PathBuf,
     device: Option<u64>,
+    #[cfg(target_os = "macos")]
+    guarded: aft_base::project_walk::WalkGuard,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1278,6 +1280,8 @@ impl WatcherWalkBoundary {
         Some(Self {
             root: root.to_path_buf(),
             device: exclusion_device(root, &metadata),
+            #[cfg(target_os = "macos")]
+            guarded: aft_base::project_walk::WalkGuard::for_root(root),
         })
     }
 
@@ -1348,6 +1352,10 @@ impl WatcherWalkBoundary {
                 return (ExclusionPathKind::Other, None);
             }
             current.push(component);
+            #[cfg(target_os = "macos")]
+            if self.guarded.prunes(&current) {
+                return (ExclusionPathKind::External, Some(current));
+            }
             match component_kind(&current) {
                 ExclusionPathKind::LocalDirectory => {}
                 ExclusionPathKind::External => return (ExclusionPathKind::External, Some(current)),

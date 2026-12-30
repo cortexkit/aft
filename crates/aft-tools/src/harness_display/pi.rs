@@ -115,7 +115,7 @@ fn mutation(reply: &Value) -> Map<String, Value> {
                 }
             }
             None => {
-                log::debug!("Pi mutation display diff exceeded its work budget");
+                tracing::debug!("the diff for Pi's card is left out: the change is too large");
                 details.insert("truncated".into(), json!(true));
             }
         }

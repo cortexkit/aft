@@ -412,7 +412,11 @@ Explicit whole-line `runon` requires the user-only live switch
 `remote_exec.enabled: true` (default false); projects cannot enable it. Turning that switch off
 hides and refuses `runon` without disabling legacy prefix routing.
 
-When remote runs are available, put `runon: "linux"` on build and test lines (cargo, bun test), including chains and pipes. A runon job's file changes are not copied back; only output, the exit code and return_paths files return. Edit locally first; name a file in return_paths to regenerate it remotely. Keep git, gh, interactive and file-editing commands local, and keep a line local if it needs this machine's own operating system or hardware (its sandbox, code signing, service manager, permission prompts or GUI frameworks) or runs a binary that already exists on this machine; a build or test that needs only macOS (its sandbox, code signing or file watching) can use runon: "macos" instead; building and testing still go remote, and a remote build leaves no binaries or target/ output here.
+When remote runs are available, put `runon: "linux"` on build and test lines (cargo, bun test), including chains and pipes. A runon job's file changes are not copied back; only output, the exit code and `return_paths` files return. Edit locally first; name a file in `return_paths` to regenerate it remotely. Keep git, gh, interactive and file-editing commands local, and keep a line local if it needs this machine's own operating system or hardware (its sandbox, code signing, service manager, permission prompts or GUI frameworks) or runs a binary that already exists on this machine; a build or test that needs only macOS (its sandbox, code signing or file watching) can use runon: "macos" instead; building and testing still go remote, and a remote build leaves no binaries or target/ output here.
+If the build server's disk was full, a returned file may be incomplete. AFT then keeps an existing
+local file and saves the returned one beside it as `NAME.returned-xxxxxxxx`. Without a local file, it
+writes the returned one at its path and says that it may be incomplete.
+
 The job sees exactly the CPUs it gets, so ask for what the command uses: 2c (the default) for a single test binary or script, 4c for `cargo check`/clippy on one crate, 8c for a workspace test suite, and 16c for a large release build.
 
 Who is offered `runon`:
@@ -1070,12 +1074,12 @@ only when the query has no semantic lane (identifier-shaped prose, or the semant
 still building) or when it is relevant to the query on its own (semantic or lexical score);
 otherwise the summary line still names it. The reply
 opens with a pattern summary line: how many files matched, how many
-the query also found, up to three definition sites (or "no definition found"), and "examined N
-of M candidate files" when the pattern's examination hit its bound. Each result carries
+the query also found, up to three definition sites (or "no definition found" and, for up to ten
+matching files, where the first three match), and "examined N of M candidate files" when the
+pattern's examination hit its bound. Each result carries
 `matched_by` (`query`, `pattern` or `both`). A reply is marked incomplete when either input
 was bounded. An invalid regex is refused with grep's `invalid_pattern` error and position.
-`pattern` alone ranks the files it matches, definitions first, one result per file. `pattern`
-cannot yet be combined with `path`.
+`pattern` alone ranks the files it matches, definitions first, one result per file.
 
 #### Cross-project search
 

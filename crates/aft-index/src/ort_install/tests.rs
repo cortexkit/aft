@@ -59,6 +59,8 @@ impl Server {
                     match listener.accept() {
                         Ok((socket, _)) => {
                             requests.fetch_add(1, Ordering::Relaxed);
+                            // On Windows an accepted socket doesn't wait either.
+                            socket.set_nonblocking(false).unwrap();
                             serve(socket, &zip, reply).unwrap();
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {

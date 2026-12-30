@@ -356,6 +356,8 @@ Commands that agents run can send data on their own. AFT doesn't check that.
 
 macOS protects some folders itself: Desktop, Documents, Downloads, Pictures, Music and Movies. When an agent opens a file there for the first time, macOS may ask whether Agent Foundational Toolkit may access the folder. That is AFT's name in macOS. Allow it only if you want your agents to work there.
 
+On macOS, when a search starts in your home folder or above it, AFT skips protected folders the search didn't name and tells you what it skipped. Start the search in a protected folder, or name that folder as a starting point, to include it. macOS may then ask for access as usual. This applies to AFT's search tools and to common recursive commands such as `find`, `rg`, and `grep -r` when invoked by name.
+
 If the answer was no, AFT shows a card with the way to change it: **System Settings > Privacy & Security > Files and Folders**. Allow Agent Foundational Toolkit for the folder, and try again. AFT doesn't ask for Full Disk Access, the camera, the microphone or control of other apps.
 
 Shell commands use the same permissions as AFT. To stop that, turn on `/bash/disclaim_privacy`.

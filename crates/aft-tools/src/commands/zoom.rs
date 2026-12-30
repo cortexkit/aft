@@ -1140,8 +1140,15 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
         && detect_language(&path) == Some(LangId::Json)
         && (start_line.is_some() || end_line.is_some())
     {
-        return Response::error(&req.id, "invalid_request",
-            "JSON URL zoom requires a top-level key in symbols; line ranges can select the entire JSON body. Use outline to list available keys, or narrow the URL with server-side filters.");
+        return Response::error(
+            &req.id,
+            "invalid_request",
+            if aft_base::tool_gate::reply_tool_available("outline") {
+                "JSON URL zoom requires a top-level key in symbols; line ranges can select the entire JSON body. Use outline to list available keys, or narrow the URL with server-side filters."
+            } else {
+                "JSON URL zoom requires a top-level key in symbols; line ranges can select the entire JSON body. Narrow the URL with server-side filters."
+            },
+        );
     }
 
     // Line-range mode: read arbitrary lines without requiring a symbol.
@@ -1246,7 +1253,11 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
                 "invalid_request",
                 deterministic_zoom_refusal(
                     "zoom: provide both 'start_line' and 'end_line' for line-range mode",
-                    "Use `symbols` in a `batch` entry for a symbol lookup, or read the local file.",
+                    if aft_base::tool_gate::reply_tool_available("read") {
+                        "Use `symbols` in a `batch` entry for a symbol lookup, or read the local file."
+                    } else {
+                        "Use `symbols` in a `batch` entry for a symbol lookup."
+                    },
                 ),
             );
         }
@@ -1571,7 +1582,11 @@ fn symbol_not_found_message(
 
     deterministic_zoom_refusal(
         format!("{item_label} '{symbol_name}' not found"),
-        "Read a symbol-less local file or choose a different `target` and `symbols` in the batch.",
+        if aft_base::tool_gate::reply_tool_available("read") {
+            "Read a symbol-less local file or choose a different `target` and `symbols` in the batch."
+        } else {
+            "Choose a different `target` and `symbols` in the batch."
+        },
     )
 }
 
@@ -2070,7 +2085,7 @@ fn zoom_one_symbol_inner(
         let kind_str = symbol_kind_string(&target.kind);
         let zoom_enabled = ctx.tool_enabled("aft_zoom");
         let menu = format!(
-            "{}. {} Pick one of the listed member names and {} it for its body.",
+            "{}. {}{}",
             render_container_member_menu(
                 target,
                 container_outline.as_ref().unwrap(),
@@ -2078,7 +2093,7 @@ fn zoom_one_symbol_inner(
                 resolved_lang
             ),
             RETRY_UNCHANGED_ZOOM_MESSAGE,
-            if zoom_enabled { "zoom" } else { "read" },
+            member_body_hint(zoom_enabled),
         );
         let resp = ZoomResponse {
             name: target.name.clone(),
@@ -2323,6 +2338,32 @@ fn empty_annotations() -> serde_json::Value {
         "calls_out": [],
         "called_by": [],
     })
+}
+
+fn member_body_hint(zoom_enabled: bool) -> &'static str {
+    if zoom_enabled {
+        " Pick one of the listed member names and zoom it for its body."
+    } else {
+        aft_base::tool_gate::reply_hint(
+            "read",
+            " Pick one of the listed member names and read it for its body.",
+        )
+    }
+}
+
+#[test]
+fn reply_availability_omits_member_followup_when_neither_tool_is_offered() {
+    use aft_base::tool_gate::ReplyToolAvailability;
+    assert_eq!(
+        member_body_hint(true),
+        " Pick one of the listed member names and zoom it for its body."
+    );
+    assert_eq!(
+        member_body_hint(false),
+        " Pick one of the listed member names and read it for its body."
+    );
+    let _scope = ReplyToolAvailability::configured(vec!["read".into(), "aft_zoom".into()]).enter();
+    assert_eq!(member_body_hint(false), "");
 }
 
 fn render_ambiguous_symbol_menu(

@@ -52,13 +52,14 @@ pub(super) fn spawn_detached_child(
     masks: Option<&crate::local_secret::scrub::Sessions>,
     session_id: &str,
     capture_pipeline_status: bool,
-    #[cfg(unix)] guard_empty_cd: bool,
+    #[cfg(unix)] guard_empty_paths: bool,
     #[cfg(unix)] memory_gated: bool,
     #[cfg(windows)] suspend: bool,
     #[cfg(windows)] memory_capped: bool,
     #[cfg(windows)] mxc_memory_limit: Option<u64>,
     scope: Option<&super::super::task_scope::ScopeLaunch>,
     #[cfg(unix)] identity_gate: LocalIdentityGate,
+    #[cfg(unix)] reader: &mut Option<crate::local_secret::scrub::ReaderProcess>,
     #[cfg(windows)] local_secret_job: Option<&crate::local_secret::windows_job::WindowsJob>,
     #[cfg(windows)] local_proxy: Option<&super::super::secrets::SharedRuntime>,
 ) -> Result<Child, String> {
@@ -76,17 +77,15 @@ pub(super) fn spawn_detached_child(
         let stderr = io_handles
             .clone_file(TaskArtifact::Stderr)
             .map_err(|e| format!("failed to clone stderr capture handle: {e}"))?;
-        let (stdout, stderr) = if let Some(masks) = masks {
-            // Protect the raw pipe until close-on-exec is set on macOS.
-            crate::process_spawn::with_spawn_lock(|_| {
-                masks.pipe_output(session_id, &paths.task_id, stdout, stderr)
-            })
-            .map_err(|error| format!("failed to create masked output pipes: {error}"))?
-        } else {
-            (stdout, stderr)
-        };
+        *reader = None;
         if crate::local_secret::sudo::pending() {
             use crate::local_secret::refusal::Program;
+            // The card can release a password to sudo itself even if no
+            // earlier password has been registered for this chat.
+            let masks = masks.ok_or("sudo requires local output masking")?;
+            let (stdout, stderr) = masks
+                .pipe_output(session_id, &paths.task_id, stdout, stderr)
+                .map_err(|error| format!("failed to create masked sudo output pipes: {error}"))?;
             crate::local_secret::sudo::name_task(&paths.task_id);
             let give_way = crate::give_way::requested(env);
             return crate::local_secret::sudo::spawn(command, workdir, stdout, stderr, give_way)
@@ -96,116 +95,140 @@ pub(super) fn spawn_detached_child(
                 })?
                 .ok_or_else(|| "sudo_not_started: sudo handoff disappeared".to_owned());
         }
-        let prepared = spawn_plan
-            .prepared_task()
-            .ok_or_else(|| "background task payload was not prepared".to_string())?;
-        let payload = prepared.invocation()?;
-        let exit = io_handles
-            .inheritable_file(TaskArtifact::Exit)
-            .map_err(|e| format!("failed to inherit exit marker handle: {e}"))?;
-        let failure = io_handles
-            .inheritable_file(TaskArtifact::SandboxUnavailable)
-            .map_err(|e| format!("failed to inherit sandbox failure marker handle: {e}"))?;
-        let shell_path = spawn_plan.host_shell_path().unwrap_or(shell_path);
-        let pipeline_shell = super::super::process::pipeline_shell_kind(shell_path).unwrap_or("");
-        // Native launchers disable path-based pipeline capture. Ordinary/host
-        // children can publish in io after the user's pipeline exits without
-        // giving native shells a path grant to their capture files.
-        let pipeline_status_path = if capture_pipeline_status {
-            paths.pipeline_status.as_os_str().to_owned()
-        } else {
-            OsString::new()
-        };
-        let base_executable = PathBuf::from("/bin/sh");
-        let payload_command = payload
-            .command_text
-            .to_str()
-            .expect("prepared command is UTF-8");
-        let payload_command = if guard_empty_cd && !shell.is_powershell() {
-            crate::bash_permissions::empty_cd::guard(payload_command)
-        } else {
-            std::borrow::Cow::Borrowed(payload_command)
-        };
-        // The wrapper text itself travels in the environment (set below), so
-        // the command line stays short in process listings.
-        let base_args = super::super::process::payload_wrapper_args(vec![
-            shell_path.as_os_str().to_os_string(),
-            OsString::from(super::super::process::shell_command_text(
-                shell,
-                &payload_command,
-            )),
-            OsString::from(crate::sandbox_spawn::CHILD_EXIT_FD.to_string()),
-            pipeline_status_path,
-            OsString::from(pipeline_shell),
-            OsString::from(match identity_gate {
-                LocalIdentityGate::Required => "wait-for-identity",
-                LocalIdentityGate::CommittedFallback => "",
-            }),
-            #[cfg(target_os = "linux")]
-            super::super::process::oom_priority_marker(spawn_plan.temp_dir(), &paths.io_dir)
-                .into_os_string(),
-        ]);
-        let manager_session = scope.map(|_| ManagerSession::for_plan(spawn_plan, env));
-        // `systemd-run` goes around the sandbox launcher: it needs the user's
-        // session bus, which a sandboxed command must not reach.
-        let (mut child_command, report) = crate::sandbox_spawn::detached_command_for_plan(
-            spawn_plan,
-            base_executable.as_os_str(),
-            &base_args,
-            &paths.json,
-            crate::sandbox_spawn::CHILD_EXIT_FD,
-            crate::sandbox_spawn::CHILD_FAILURE_FD,
-            |program, args| match (scope, &manager_session) {
-                (Some(scope), Some(session)) => {
-                    let (program, args) = session.with_command_environment(&program, args);
-                    scope.argv(&program, &args)
-                }
-                _ => (program, args),
-            },
-        )?;
-        io_handles.launch_report = report;
-        child_command.current_dir(workdir);
-        crate::agent_child_env::apply_to_command(&mut child_command, env);
-        crate::sandbox_spawn::apply_sandbox_environment(spawn_plan, &mut child_command, env);
-        for (name, value) in manager_session.iter().flat_map(|s| s.launcher_variables()) {
-            match value {
-                Some(value) => child_command.env(name, value),
-                None => child_command.env_remove(name),
+        let launch = |mut masks: Option<crate::local_secret::scrub::LaunchMasks<'_>>| {
+            let [stdout, stderr] = if let Some(masks) = masks.as_mut().filter(|m| m.has_mask()) {
+                let (lock, probe) = super::super::detached_output::create(paths)
+                    .map_err(|error| format!("failed to create output reader lock: {error}"))?;
+                let (writers, process) = masks
+                    .capture([stdout, stderr], lock, probe)
+                    .map_err(|error| format!("failed to start masked output reader: {error}"))?;
+                *reader = Some(process);
+                writers
+            } else {
+                [stdout, stderr]
             };
-        }
-        // After the plan's environment, which may clear everything set before.
-        child_command.env(
-            super::super::process::PAYLOAD_WRAPPER_ENV,
-            &payload.wrapper_text,
-        );
-        // Closes here with the end of this function. The runtime keeps its own until
-        // the command has started.
-        let agent_channel = spawn_plan.agent_channel();
-        let child = super::super::start_error::or_injected(|| {
-            crate::sandbox_spawn::spawn_detached_for_plan(
+            let identity_gate = if reader.is_some() {
+                LocalIdentityGate::Required
+            } else {
+                identity_gate
+            };
+            let prepared = spawn_plan
+                .prepared_task()
+                .ok_or_else(|| "background task payload was not prepared".to_string())?;
+            let payload = prepared.invocation()?;
+            let exit = io_handles
+                .inheritable_file(TaskArtifact::Exit)
+                .map_err(|e| format!("failed to inherit exit marker handle: {e}"))?;
+            let failure = io_handles
+                .inheritable_file(TaskArtifact::SandboxUnavailable)
+                .map_err(|e| format!("failed to inherit sandbox failure marker handle: {e}"))?;
+            let shell_path = spawn_plan.host_shell_path().unwrap_or(shell_path);
+            let pipeline_shell =
+                super::super::process::pipeline_shell_kind(shell_path).unwrap_or("");
+            // Native launchers disable path-based pipeline capture. Ordinary/host
+            // children can publish in io after the user's pipeline exits without
+            // giving native shells a path grant to their capture files.
+            let pipeline_status_path = if capture_pipeline_status {
+                paths.pipeline_status.as_os_str().to_owned()
+            } else {
+                OsString::new()
+            };
+            let base_executable = PathBuf::from("/bin/sh");
+            let payload_command = payload
+                .command_text
+                .to_str()
+                .expect("prepared command is UTF-8");
+            let payload_command = if guard_empty_paths && !shell.is_powershell() {
+                crate::bash_permissions::guard_empty_paths(payload_command)
+            } else {
+                std::borrow::Cow::Borrowed(payload_command)
+            };
+            // The wrapper text itself travels in the environment (set below), so
+            // the command line stays short in process listings.
+            let base_args = super::super::process::payload_wrapper_args(vec![
+                shell_path.as_os_str().to_os_string(),
+                OsString::from(super::super::process::shell_command_text(
+                    shell,
+                    &payload_command,
+                )),
+                OsString::from(crate::sandbox_spawn::CHILD_EXIT_FD.to_string()),
+                pipeline_status_path,
+                OsString::from(pipeline_shell),
+                OsString::from(match identity_gate {
+                    LocalIdentityGate::Required => "wait-for-identity",
+                    LocalIdentityGate::CommittedFallback => "",
+                }),
+                #[cfg(target_os = "linux")]
+                super::super::process::oom_priority_marker(spawn_plan.temp_dir(), &paths.io_dir)
+                    .into_os_string(),
+            ]);
+            let manager_session = scope.map(|_| ManagerSession::for_plan(spawn_plan, env));
+            // `systemd-run` goes around the sandbox launcher: it needs the user's
+            // session bus, which a sandboxed command must not reach.
+            let (mut child_command, report) = crate::sandbox_spawn::detached_command_for_plan(
                 spawn_plan,
-                &mut child_command,
-                env,
-                &crate::posix_spawn::PipeIo {
-                    gated_stdin: matches!(identity_gate, LocalIdentityGate::Required),
-                    stdout: &stdout,
-                    stderr: &stderr,
-                    exit: exit.as_raw_fd(),
-                    failure: failure.as_raw_fd(),
-                    channel: agent_channel.as_ref().map(AsRawFd::as_raw_fd),
+                base_executable.as_os_str(),
+                &base_args,
+                &paths.json,
+                crate::sandbox_spawn::CHILD_EXIT_FD,
+                crate::sandbox_spawn::CHILD_FAILURE_FD,
+                |program, args| match (scope, &manager_session) {
+                    (Some(scope), Some(session)) => {
+                        let (program, args) = session.with_command_environment(&program, args);
+                        scope.argv(&program, &args)
+                    }
+                    _ => (program, args),
                 },
-            )
-        })
-        .map_err(|error| {
-            super::super::format_spawn_failure(
-                "failed to spawn background bash command",
-                Path::new(child_command.get_program()),
-                child_command.get_current_dir().unwrap_or(workdir),
-                error,
-            )
-        });
-        drop((payload, exit, failure));
-        child
+            )?;
+            io_handles.launch_report = report;
+            child_command.current_dir(workdir);
+            crate::agent_child_env::apply_to_command(&mut child_command, env);
+            crate::sandbox_spawn::apply_sandbox_environment(spawn_plan, &mut child_command, env);
+            for (name, value) in manager_session.iter().flat_map(|s| s.launcher_variables()) {
+                match value {
+                    Some(value) => child_command.env(name, value),
+                    None => child_command.env_remove(name),
+                };
+            }
+            // After the plan's environment, which may clear everything set before.
+            child_command.env(
+                super::super::process::PAYLOAD_WRAPPER_ENV,
+                &payload.wrapper_text,
+            );
+            // Closes here with the end of this function. The runtime keeps its own until
+            // the command has started.
+            let agent_channel = spawn_plan.agent_channel();
+            let child = super::super::start_error::or_injected(|| {
+                crate::sandbox_spawn::spawn_detached_for_plan(
+                    spawn_plan,
+                    &mut child_command,
+                    env,
+                    &crate::posix_spawn::PipeIo {
+                        gated_stdin: matches!(identity_gate, LocalIdentityGate::Required),
+                        stdout: &stdout,
+                        stderr: &stderr,
+                        exit: exit.as_raw_fd(),
+                        failure: failure.as_raw_fd(),
+                        channel: agent_channel.as_ref().map(AsRawFd::as_raw_fd),
+                    },
+                )
+            })
+            .map_err(|error| {
+                super::super::format_spawn_failure(
+                    "failed to spawn background bash command",
+                    Path::new(child_command.get_program()),
+                    child_command.get_current_dir().unwrap_or(workdir),
+                    error,
+                )
+            });
+            drop((payload, exit, failure));
+            child
+        };
+        if let Some(masks) = masks {
+            masks.with_launch_masks(session_id, |masks| launch(Some(masks)))
+        } else {
+            launch(None)
+        }
     }
     #[cfg(windows)]
     {
@@ -542,7 +565,7 @@ fn detached_shell_command_for(
     }
 
     let command = if matches!(shell, WindowsShell::Posix(_)) {
-        crate::bash_permissions::empty_cd::guard(command)
+        crate::bash_permissions::guard_empty_paths(command)
     } else {
         std::borrow::Cow::Borrowed(command)
     };

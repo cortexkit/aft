@@ -88,6 +88,22 @@ describe("commands that need the native binary", () => {
     expect(rejected.stderr).toContain("npx @cortexkit/aft cache clean-old --help");
   });
 
+  test("aft cache clean-local-model forwards confirmation, JSON and native status", () => {
+    const version = `v${getSelfVersion()}`;
+    const install = cacheOnlyInstall("aft-cli-clean-local-model-", version);
+    const binary = join(install.cacheBinDir, version, getAftBinaryName());
+    rmSync(binary);
+    linkCachedExecutable(binary, `#!/bin/sh\nprintf '%s\\n' "$@"\nexit ${FIXTURE_EXIT_CODE}\n`);
+    const args = ["cache", "clean-local-model", "--json", "--yes"];
+    const result = runCli(args, install.env);
+    expect(result.status).toBe(FIXTURE_EXIT_CODE);
+    expect(result.stdout.trim().split("\n")).toEqual(args);
+    expect(result.stderr).toBe("");
+    const rejected = runCli([...args, "--yes"], install.env);
+    expect(rejected.status).toBe(2);
+    expect(JSON.parse(rejected.stdout).help).toContain("cache clean-local-model --help");
+  });
+
   test("aft index runs the binary that doctor --fix left in the cache", async () => {
     const install = cacheOnlyInstall("aft-cli-index-cache-only-", `v${getSelfVersion()}`);
 

@@ -194,7 +194,7 @@ async fn consent_head_read_under_inaccessible_outside_parent_still_holds() {
     let parent = f.dir.path().join("inaccessible");
     std::fs::create_dir(&parent).unwrap();
     let target = parent.join("unknown.txt");
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
     let before = std::fs::symlink_metadata(&target).unwrap_err().kind();
     let reply = f.read(&f.head, &target, 10).await;
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();

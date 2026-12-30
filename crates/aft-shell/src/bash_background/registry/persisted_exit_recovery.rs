@@ -27,6 +27,16 @@ pub(super) fn recover(
     past_modification_grace: bool,
     now_ms: u64,
 ) -> Option<PersistedTask> {
+    #[cfg(unix)]
+    let updated = {
+        let mut candidate = metadata.clone();
+        if !super::super::detached_output::replay_status(&mut candidate, paths) {
+            return None;
+        }
+        candidate
+    };
+    #[cfg(unix)]
+    let metadata = &updated;
     match read_exit_marker(paths).ok()? {
         Some(marker) => {
             let finished_at = open_task_artifact(paths, TaskArtifact::Exit)

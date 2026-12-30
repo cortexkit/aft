@@ -1,1 +1,0 @@
-- The card for a command outside the sandbox says why "Always allow" is missing when an agent could change one of its programs (#2361).

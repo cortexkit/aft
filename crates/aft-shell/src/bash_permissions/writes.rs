@@ -801,10 +801,19 @@ fn command_writes(
             if !writes {
                 Vec::new()
             } else if head == "cargo" {
-                args.windows(2)
+                // It writes the package's sources, never the manifest itself.
+                let manifest = args
+                    .windows(2)
                     .find(|pair| pair[0] == "--manifest-path")
-                    .map(|pair| vec![pair[1].clone()])
-                    .unwrap_or_else(|| vec![".".into()])
+                    .map(|pair| pair[1].as_str())
+                    .or_else(|| {
+                        args.iter()
+                            .find_map(|arg| arg.strip_prefix("--manifest-path="))
+                    });
+                let folder = manifest
+                    .and_then(|path| Path::new(path).parent()?.to_str())
+                    .filter(|folder| !folder.is_empty());
+                vec![folder.unwrap_or(".").into()]
             } else {
                 let start = usize::from(matches!(head, "biome" | "ruff"));
                 let files = operands(

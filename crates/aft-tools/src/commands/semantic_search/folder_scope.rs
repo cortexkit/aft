@@ -271,7 +271,12 @@ fn resolve(
                 }
                 GitRootResolutionError::NotAGitRoot => (
                     "not_a_git_root",
-                    format!("{search} cannot run a bounded lexical scan at this root: {raw}. Choose a narrower folder, or use grep or glob with path.", search = aft_base::host_tool_names::reply_tool_name("aft_search")),
+                    format!("{search} cannot run a bounded lexical scan at this root: {raw}. Choose a narrower folder{fallback}.", search = aft_base::host_tool_names::reply_tool_name("aft_search"), fallback = match (aft_base::tool_gate::reply_tool_available("grep"), aft_base::tool_gate::reply_tool_available("glob")) {
+                        (true, true) => ", or use grep or glob with path",
+                        (true, false) => ", or use grep with path",
+                        (false, true) => ", or use glob with path",
+                        (false, false) => "",
+                    }),
                 ),
                 GitRootResolutionError::ProtectedScanRoot => (
                     "not_a_git_root",

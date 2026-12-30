@@ -37,7 +37,12 @@ pub(super) fn install(
     let keys = starter
         .keys
         .iter()
-        .map(|key| [&key.name, &key.argument])
+        .map(|key| {
+            json!({
+                "name": key.name, "original": key.original,
+                "copy": key.argument, "prepended": key.prepended,
+            })
+        })
         .collect::<Vec<_>>();
     let config = json!({
         "program": program, "ssh": starter.ssh, "known_hosts": starter.option,

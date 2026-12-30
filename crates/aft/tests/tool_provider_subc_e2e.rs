@@ -328,7 +328,7 @@ fn hermetic_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
                 "env": module_env,
             }, "aft-test-scope-owner": {
                 "program": option_env!("CARGO_BIN_EXE_aft-test-scope-owner")
-                    .expect("build the test with --features test-scope-owner"),
+                    .unwrap_or_else(|| panic!("build the test with --features test-scope-owner")),
                 "args": [],
                 "enabled": true,
                 "env": module_env,

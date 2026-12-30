@@ -43,6 +43,13 @@ pub fn run(args: &[OsString]) -> ExitCode {
 fn run_module(args: &[OsString]) -> ExitCode {
     let original = RefCell::new(None);
     let data_home = home_path("XDG_DATA_HOME");
+    let config_home = home_path("XDG_CONFIG_HOME");
+    let user_file = config_home.as_deref().map(config::selected_name);
+    #[cfg(any(target_os = "linux", windows))]
+    let user_path = config_home
+        .as_deref()
+        .zip(user_file)
+        .map(|(home, name)| home.join("cortexkit").join(name));
     let check = |_: cortexkit_doctor::Mode| {
         let mut findings = Vec::new();
         // Index pauses live in the daemon, not on disk. The human doctor can
@@ -61,11 +68,14 @@ fn run_module(args: &[OsString]) -> ExitCode {
                 findings.extend(store::finding(&module));
             }
         }
-        if let Some(home) =
-            home_path("XDG_CONFIG_HOME").and_then(|path| PinnedDir::open(&path).ok())
+        if let Some((home, name)) = config_home
+            .as_deref()
+            .and_then(|path| PinnedDir::open(path).ok())
+            .zip(user_file)
         {
-            findings.extend(config::card_check_move_finding(&home));
-            match config::Migration::preview(&home) {
+            findings.extend(config::separate_settings_finding(home.path(), name));
+            findings.extend(config::card_check_move_finding(&home, name));
+            match config::Migration::preview(&home, name) {
                 Ok(Some(migration)) => {
                     findings.push(migration.finding());
                     original.borrow_mut().get_or_insert(migration);
@@ -76,11 +86,9 @@ fn run_module(args: &[OsString]) -> ExitCode {
         }
         findings.extend(plugins::check());
         #[cfg(target_os = "linux")]
-        findings.extend(sandbox::check(home_path("XDG_CONFIG_HOME").as_deref()));
+        findings.extend(sandbox::check(user_path.as_deref()));
         #[cfg(windows)]
-        findings.extend(windows_sandbox::check(
-            home_path("XDG_CONFIG_HOME").as_deref(),
-        ));
+        findings.extend(windows_sandbox::check(user_path.as_deref()));
         Ok::<_, CheckError>(findings)
     };
     let preflight = |_: &Finding| {

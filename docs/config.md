@@ -1,7 +1,7 @@
 # Configuration
 
 AFT uses a two-level config system: user-level defaults plus project-level overrides.
-Both files are JSONC (comments allowed). One location serves every harness:
+Both files are JSONC (comments allowed). These are the default locations:
 
 | Scope | Path |
 |---|---|
@@ -11,13 +11,19 @@ Both files are JSONC (comments allowed). One location serves every harness:
 Where this page names `~/.config/cortexkit`, Windows uses `%APPDATA%\cortexkit`. On every
 system, a set `XDG_CONFIG_HOME` moves the folder to `$XDG_CONFIG_HOME/cortexkit`.
 
+AFT under the CortexKit service uses `aft.module.jsonc` from the same folder if
+that file exists when AFT starts. It replaces `aft.jsonc` for the whole run;
+the two files are never merged. Standalone AFT and the OpenCode and Pi plugins
+continue to use `aft.jsonc` and never read `aft.module.jsonc`.
+
 Agents may read and edit files in the CortexKit settings folder after you allow it, or without a
 question if `file_access.outside_project` is `allow`. That includes any key or token files still there:
 secrets belong in the vault, never in the settings folder. When Subconscious's settings
 protection is on, an edit of a module's file that waits for approval becomes a proposal
 for you, and an agent's file tools edit that file without asking for access first.
 They still ask for `aft.jsonc` and `magic-context.jsonc`, which the OpenCode and Pi plugins
-also read without Subconscious, and for files that count as soon as they are saved. CortexKit's state
+also read without Subconscious, for their module-only counterparts, and for files whose changes
+take effect as soon as they are saved. CortexKit's state
 folder (`~/.local/state/cortexkit` or its `XDG_STATE_HOME` equivalent), AFT's storage
 directory, and the daemon connection file remain blocked. In CortexKit's data folder
 (`~/.local/share/cortexkit` or its `XDG_DATA_HOME` equivalent), file tools never open
@@ -28,16 +34,17 @@ message-bus data. Other files there follow the normal rules for paths outside th
 
 When Subconscious advertises `config.gate`, AFT declares its settings schema
 so the desktop app can display and edit them. AFT uses the user settings that
-Subconscious returns, not a separate read of `aft.jsonc`. On an unstamped install,
+Subconscious returns, not a separate read of the selected file. With settings protection off,
 Subconscious reads that file and supplies the effective values at generation 0.
 It notifies AFT when those values change, even though the generation stays at 0.
 Settings that require a restart still need one.
 
 On a stamped install, AFT uses the last approved view while a new declaration
 awaits approval. If there is no approved view, AFT does not become ready and
-does not fall back to the file. A refusal from the daemon never permits file
-fallback. Standalone AFT and older daemons that do not advertise `config.gate`
-keep the existing file-based settings behavior.
+does not fall back to the file. If an older service refuses the module file's
+name, AFT can read that same file itself when settings protection is off. Standalone
+AFT and older daemons that do not advertise `config.gate` keep the existing
+file-based settings behavior.
 
 `dev.text_overrides` is a hidden, user-only setting for benchmarks. **Do not use
 it outside a dedicated benchmark stack.** Map override names to absolute JSON file paths, for
@@ -918,7 +925,11 @@ The AFT sidebar and the OpenCode 2 prompt footer read their display settings fro
 
 ## Git co-authorship
 
-`git.co_author` controls commit attribution for AFT-spawned agent children. `"off"` is the default, `"auto"` uses the committing agent's GitHub identity from Entorhinal (the agent a worker acts on behalf of for worker shells), and an explicit `"Name <email>"` value is used verbatim. Auto attribution does not require the `gh` shim or a signed list. AFT caches each identity for ten minutes and refreshes it in the background. The first shell waits up to one second; without an identity or an answer by then, it gets no trailer. When enabled, AFT selects a complete dispatcher set through child-only `GIT_CONFIG_*` variables; it does not edit global or repository Git configuration. The dispatchers are identical for every project and storage root, so AFT writes them once per user to a directory named by a hash of their content, `<aft-cache>/git-hooks/<content-hash>`, where `<aft-cache>` is `AFT_CACHE_DIR` when set, otherwise `%LOCALAPPDATA%\aft` on Windows and `$XDG_CACHE_HOME/aft` or `~/.cache/aft` elsewhere (`<storage_root>/git-hooks/<content-hash>` when no home directory is known). The set is created atomically and never rewritten while intact, so each hook version is a single new executable per user. Each dispatcher preserves arguments, stdin, and exit status while chaining to the first executable repository hook from local `core.hooksPath`, the repository's Git directory, or `.githooks`. The `prepare-commit-msg` dispatcher adds attribution first so the repository hook can validate or amend it. AFT quarantines unknown or modified entries in its managed directory and regenerates the expected dispatchers before child launch. Project config may override this attribution key because attribution is not a trust boundary.
+`git.co_author` controls commit attribution for AFT-spawned agent children. `"off"` is the default, `"auto"` uses the committing agent's GitHub identity from Entorhinal (the agent a worker acts on behalf of for worker shells), and an explicit `"Name <email>"` value is used verbatim. Auto attribution does not require the `gh` shim. AFT caches each identity for ten minutes and refreshes it in the background. The first shell waits up to one second; without an identity or an answer by then, it gets no trailer. AFT sets its hook configuration in child-only `GIT_CONFIG_*` variables and does not edit global or repository Git configuration.
+
+With Git 2.54 or newer, AFT registers `hook.aft-managed-co-author` for `prepare-commit-msg`. Git runs it before the directory hook so the latter can see and validate the trailer. Git chooses and runs all directory hooks itself, including hooks from a worktree's `core.hooksPath`. `git -c core.hooksPath=…` still changes which directory Git uses; it does not disable AFT's configured hook. To skip AFT's step for a single command, use `git -c hook.aft-managed-co-author.enabled=false commit …` on Git versions that support that override.
+
+With an older or unknown Git version, AFT still sets `core.hooksPath` to its dispatcher directory. The dispatchers forward arguments, stdin, and exit status to the repository hook and add attribution before forwarding `prepare-commit-msg`. They can also find hooks in `.githooks` when no `core.hooksPath` is set and no default hook exists, a fallback that native Git does not provide. Managed scripts live under `<aft-cache>/git-hooks/`, where `<aft-cache>` is `AFT_CACHE_DIR` when set, otherwise `%LOCALAPPDATA%\aft` on Windows and `$XDG_CACHE_HOME/aft` or `~/.cache/aft` elsewhere. If no cache location is known, AFT uses the storage root instead. Project config may override the attribution setting because attribution is not a trust boundary.
 
 ## Project environment in agent shells (`shell.env_provider`)
 

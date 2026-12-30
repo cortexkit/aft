@@ -30,8 +30,8 @@ pub(super) fn replay_terminal_metadata(
     memory_reason: Option<String>,
 ) -> PersistedTask {
     if let Some(reason) = memory_reason {
-        let mut metadata =
-            terminal_metadata_from_marker(metadata, ExitMarker::Code(137), Some(reason));
+        let mut metadata = metadata;
+        metadata.mark_terminal(BgTaskStatus::Failed, Some(137), Some(reason));
         super::super::persistence::persist_terminal_exit(paths, &mut metadata);
         metadata
     } else {
@@ -248,9 +248,20 @@ impl BgTaskRegistry {
         child: &mut Child,
         scope: &super::super::task_scope::ScopeLaunch,
         captures: &CaptureMarks,
+        detached: Option<(&TaskPaths, &crate::local_secret::scrub::ReaderProcess)>,
     ) -> Result<bool, String> {
         // Keep the identity gate closed until placement. An open gate can cause a retry to run the payload two times.
-        match scope.await_placement(child.id(), Duration::from_secs(1)) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = detached;
+        match scope
+            .await_placement(child.id(), Duration::from_secs(1))
+            .and_then(|handle| {
+                #[cfg(target_os = "linux")]
+                if let Some((_, reader)) = detached {
+                    scope.attach_output_reader(reader.id())?;
+                }
+                Ok(handle)
+            }) {
             Ok(handle) => {
                 self.inner.task_scopes.register(handle);
                 Ok(false)
@@ -274,11 +285,12 @@ impl BgTaskRegistry {
                     // The command may have run, so the captures can be its output.
                     return Err(error);
                 }
-                // With masking on, AFT's readers write the captures. Cut them
-                // only after the readers have written the launcher's last bytes.
                 #[cfg(target_os = "linux")]
-                if let Some(masks) = self.local_secret_pipe_masks() {
-                    masks.finish_pipe_drain(scope.task_id(), Duration::from_secs(1));
+                if let Some((paths, _)) = detached {
+                    // A retry can reuse the captures only after the reader
+                    // has stopped writing the first launcher's output.
+                    super::super::detached_output::discard_launcher_capture(paths)
+                        .map_err(|error| error.to_string())?;
                 }
                 let launcher_output = captures.rewind();
                 if !exited {
@@ -601,7 +613,7 @@ impl BgTaskRegistry {
                 }
                 Ok(None) => return None,
                 Err(_) => {
-                    let reason = "Command stopped: memory monitor recovery failed.".to_string();
+                    let reason = super::super::memory_limit::MONITOR_RECOVERY_FAILED.to_owned();
                     state.pending_terminal_override = Some(BgTaskStatus::Failed);
                     state.metadata.status_reason = Some(reason.clone());
                     return Some(reason);

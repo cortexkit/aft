@@ -12,10 +12,12 @@ use crate::github_read::{
 use crate::protocol::{RawRequest, Response};
 
 fn safety_notice() -> String {
-    format!(
-        "Comments cannot be undone with {}; deleting a comment is a deliberate `gh` act.",
-        aft_base::host_tool_names::reply_tool_name("aft_safety")
-    )
+    match aft_base::host_tool_names::offered_reply_name("aft_safety") {
+        Some(safety) => format!(
+            "Comments cannot be undone with {safety}; deleting a comment is a deliberate `gh` act."
+        ),
+        None => "Deleting a comment is a deliberate `gh` act.".into(),
+    }
 }
 
 #[cfg(test)]

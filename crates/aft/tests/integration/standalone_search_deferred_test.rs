@@ -347,7 +347,7 @@ fn scoped_declaration_search_anchors_python_at_the_name_after_the_decorator() {
 /// or a read timeout that produced no bytes. The caller skips such attempts
 /// and goes back to accepting the next connection; the test still fails if no
 /// well-formed request arrives within its own overall bound.
-fn read_http_request(stream: &mut TcpStream) -> Option<String> {
+pub(super) fn read_http_request(stream: &mut TcpStream) -> Option<String> {
     read_http_request_with_timeout(stream, Duration::from_secs(2))
 }
 
