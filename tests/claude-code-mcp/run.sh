@@ -249,9 +249,6 @@ approval_policy = "never"
 web_search = "disabled"
 check_for_update_on_startup = false
 
-[features]
-tool_search = false
-
 [model_providers.fixture]
 name = "Fixture"
 base_url = {json.dumps(sys.argv[2] + "/v1")}
@@ -263,6 +260,7 @@ requires_openai_auth = false
 command = {json.dumps(sys.argv[1])}
 args = ["subc-mcp", "shim", "--harness", "codex"]
 required = true
+omit_tools_from = ["deferred"]
 ''')
 PY
 isolated env FIXTURE_API_KEY=not-a-real-api-key CODEX_HOME="$home/.codex" \
