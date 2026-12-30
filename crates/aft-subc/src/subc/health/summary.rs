@@ -67,7 +67,8 @@ impl Reason {
 /// Damage outranks every other state, and stays until the next start looks
 /// again. Only a database that can't be opened is `failing`: a new version that
 /// answers so is not put in place of the running one, and with one bad page
-/// AFT still works. The file's place is for operators only.
+/// AFT still works. The path goes into the detail,
+/// which only operators see.
 pub(super) fn apply_database_damage(
     app: &crate::context::App,
     report: &mut HealthReport,

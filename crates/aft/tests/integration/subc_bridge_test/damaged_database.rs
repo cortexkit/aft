@@ -257,8 +257,8 @@ impl Session {
         health(&mut self.stream, self.corr, &mut self.ready).await
     }
 
-    /// Ask until the answer has this summary. The database is opened and tended
-    /// beside the connection, so the first answers can come before that.
+    /// Ask until the answer has this summary. Other threads open and maintain the
+    /// database, so the first answers can come before they meet the damage.
     async fn damage_in_health(&mut self, fixture: &Fixture, status: &str, summary: &str) {
         let started = std::time::Instant::now();
         let health = loop {
@@ -410,7 +410,7 @@ fn damaged_database_page_met_late_refuses_only_the_calls_that_need_it() {
     });
 }
 
-/// The write statistics are folded once in a while and nobody waits for them.
+/// Only a periodic job reads the write statistics; no call waits for it.
 #[test]
 fn damaged_database_page_that_only_housekeeping_reads_stops_no_edit_or_command() {
     runtime().block_on(async {
@@ -499,8 +499,8 @@ fn damaged_database_table_of_undo_copies_refuses_edits_but_not_commands() {
     assert!(aft.shutdown().success());
 }
 
-/// What the doctor promises for this step: the copies for undo and the finished
-/// commands are files of their own.
+/// The doctor says that undo copies and finished commands survive when the
+/// damaged database is set aside: they are files of their own.
 #[test]
 fn damaged_database_set_aside_keeps_undo_and_finished_commands() {
     let fixture = Fixture::new(Damage::Empty);
