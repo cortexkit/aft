@@ -157,7 +157,12 @@ fn shim_program(path: &Path, storage: &Path) -> bool {
     })
 }
 
-fn find(name: &str, workdir: &Path, path: &OsStr, storage: &Path) -> Result<PathBuf, Reason> {
+pub(super) fn find(
+    name: &str,
+    workdir: &Path,
+    path: &OsStr,
+    storage: &Path,
+) -> Result<PathBuf, Reason> {
     if name.contains('/') {
         if name.starts_with("//") {
             return Err(Reason::Refused("not_absolute"));

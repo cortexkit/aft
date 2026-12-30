@@ -123,6 +123,14 @@ impl Request {
         params.check()?;
         Ok(Self(super::Params::ProgramInput(params)))
     }
+
+    /// Cancel only the start this checked request could have opened.
+    pub fn program_input_cancel(&self) -> Option<serde_json::Value> {
+        let super::Params::ProgramInput(params) = &self.0 else {
+            return None;
+        };
+        Some(serde_json::json!({"start_id": params.target.start_id, "stamp": params.stamp}))
+    }
 }
 
 #[derive(Deserialize)]
@@ -310,6 +318,21 @@ mod tests {
             "b".repeat(32),
             None,
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn program_input_cancel_keeps_only_the_start_id_and_scope_stamp() {
+        let stamp = serde_json::from_value(json!({
+            "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+            "kind":"head","ref":"head","scope_epoch":1,"owner_authorized":true,
+        }))
+        .unwrap();
+        let use_request = Request::program_input(&stamp, "backup", target()).unwrap();
+        assert_eq!(
+            use_request.program_input_cancel(),
+            Some(json!({"start_id":"b".repeat(32), "stamp":stamp}))
+        );
     }
 
     #[test]

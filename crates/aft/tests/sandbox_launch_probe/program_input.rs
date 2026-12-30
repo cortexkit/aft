@@ -152,18 +152,31 @@ fn request(
     fs::write(shims.join("reader"), "#!/bin/sh\nexit 99\n").unwrap();
     fs::set_permissions(shims.join("reader"), fs::Permissions::from_mode(0o700)).unwrap();
     let path = std::env::join_paths([&shims, &fixture.path]).unwrap();
-    aft::commands::bash::handle(
-        &RawRequest {
-            id: "program-input-test".into(),
-            command: "bash".into(),
-            session_id: Some(SESSION.into()),
-            lsp_hints: None,
-            params: json!({"command":command,"timeout":timeout,"background":background,"description":"Read a test password",
+    use aft::local_secret::password_approval::{Grant, Plan};
+    let mut request = RawRequest {
+        id: "program-input-test".into(),
+        command: "bash".into(),
+        session_id: Some(SESSION.into()),
+        lsp_hints: None,
+        params: json!({"command":command,"timeout":timeout,"background":background,"description":"Read a test password",
             "permissions_granted":grants,
             "env":{"DO_NOT_FORWARD":"test-only", "PATH":path.to_str().unwrap()}}),
-        },
-        &fixture.ctx,
-    )
+    };
+    let checked = aft::commands::bash::handle(&request, &fixture.ctx);
+    let Some(plan) = Plan::from_response(&checked) else {
+        return checked;
+    };
+    let approval =
+        aft::local_secret::sudo::run_async(async { plan.ask(fixture.ctx.db().unwrap())?.await });
+    let grant = match approval.and_then(|approval| Grant::new(plan.clone(), approval, || true)) {
+        Ok(grant) => grant,
+        Err(reason) => return plan.refused(&request.id, reason),
+    };
+    request.params["permissions_granted"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(grant.id()));
+    aft::commands::bash::handle(&request, &fixture.ctx)
 }
 
 #[test]

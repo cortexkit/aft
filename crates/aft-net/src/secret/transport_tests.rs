@@ -36,6 +36,52 @@ fn call(transport: &SubcSecretUseTransport, params: Value) -> Value {
 }
 
 #[test]
+#[cfg(unix)]
+fn program_input_cancel_opens_the_same_scope_as_its_stamp() {
+    use crate::local_secret::statement::{program_input::Target, Request};
+
+    let daemon = FakeClaustrum::start();
+    daemon.state.lock().unwrap().advertises_program_input = true;
+    let mut transport = transport(&daemon);
+    transport.test_principal = Some(principal("aft"));
+    let stamp: ScopeStamp = serde_json::from_value(golden(0)["stamp"].clone()).unwrap();
+    let start_id = "b".repeat(32);
+    let request = Request::program_input(
+        &stamp,
+        "backup",
+        Target::new(
+            "/bin/reader".into(),
+            "/bin/reader".into(),
+            "a".repeat(64),
+            Vec::new(),
+            "/work".into(),
+            start_id.clone(),
+            None,
+        ),
+    )
+    .unwrap();
+
+    for status in ["cancelled", "not_open"] {
+        let reply = transport.secret_cancel(&request).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply).unwrap(),
+            json!({"result":{"status":status}})
+        );
+    }
+    let state = daemon.state.lock().unwrap();
+    assert_eq!(state.cancels.len(), 2);
+    let selector = json!(ScopeSelector::new(
+        stamp.owner.clone(),
+        stamp.scope_ref.clone(),
+        Some(stamp.scope_epoch)
+    ));
+    for (scope, params) in &state.cancels {
+        assert_eq!(scope, &selector);
+        assert_eq!(params, &json!({"start_id":start_id, "stamp":stamp}));
+    }
+}
+
+#[test]
 fn secret_use_route_preserves_the_stamp_and_releases_only_after_phone_approval() {
     let daemon = FakeClaustrum::start();
     let transport = transport(&daemon);

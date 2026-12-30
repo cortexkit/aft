@@ -4,7 +4,7 @@ use super::sudo_shape::{bash_tree, is_wrapper, literal, text};
 use secret_rules::placeholder::{parse_at, parse_exact, PLACEHOLDER_PREFIX};
 use tree_sitter::Node;
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProgramInput {
     pub label: String,
     pub program: String,

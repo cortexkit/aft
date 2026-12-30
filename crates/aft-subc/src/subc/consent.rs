@@ -61,12 +61,12 @@ pub(in crate::subc) mod test_hooks;
 pub(super) mod answers;
 #[path = "consent_expiry.rs"]
 pub(super) mod expiry;
+#[cfg(unix)]
+pub(super) mod password;
 #[path = "card_presence.rs"]
 pub(super) mod presence;
 #[path = "sandbox_escape.rs"]
 pub(super) mod sandbox_escape;
-#[cfg(unix)]
-pub(super) mod sudo;
 
 pub(super) const CINGULATE_MODULE_ID: &str = "cingulate";
 
@@ -1103,7 +1103,17 @@ fn requested_permission(call: &HeldCall, response: &Response) -> Option<Permissi
     }
     let worker_escape = access_grants::alfonso_worker(&call.identity)
         && sandbox_escape::argument(&call.arguments).is_some();
-    if (call.identity.run_owner.is_none() && !worker_escape)
+    #[cfg(unix)]
+    let program_input = call
+        .arguments
+        .get("params")
+        .unwrap_or(&call.arguments)
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(aft_engine::local_secret::password_approval::is_input_command);
+    #[cfg(not(unix))]
+    let program_input = false;
+    if (call.identity.run_owner.is_none() && !worker_escape && !program_input)
         || !matches!(call.tool.as_str(), "bash" | "powershell")
         || response.data["code"] != crate::protocol::ERROR_PERMISSION_REQUIRED
     {
@@ -1915,8 +1925,9 @@ where
     Fut: Future<Output = Option<(Response, String)>>,
 {
     #[cfg(unix)]
-    if let Some(plan) = sudo::plan(&first.0) {
-        return sudo::run(&call, plan, &mut rerun).await;
+    if let Some(plan) = password::Plan::from_response(&first.0) {
+        drop(first);
+        return password::run(&call, plan, None, &mut rerun).await;
     }
     let Some(grant) = requested_permission(&call, &first.0) else {
         return Some((first.0, Some(first.1)));
@@ -1951,17 +1962,37 @@ where
         ));
     }
     let owner = SettlementOwner::new(&call);
+    #[cfg(unix)]
+    let mut ordinary = None;
+    #[cfg(unix)]
+    let result = run_held(
+        &call,
+        grant,
+        &mut |route: AskRoute, permissions: Vec<String>| {
+            // Only this callback, reached after the daemon hears the answer, can
+            // furnish the ordinary permission for a later password-card dispatch.
+            ordinary = Some((route.clone(), permissions.clone()));
+            rerun(route, permissions)
+        },
+        &owner.0,
+    )
+    .await;
+    #[cfg(not(unix))]
     let result = run_held(&call, grant, &mut rerun, &owner.0).await;
     owner.complete(&result);
     sandbox_escape::complete(&call, result.as_ref()).await;
     // A command whose shell permission was just approved can still need the
-    // person's sudo approval. It has not started, so its call waits again.
+    // person's password approval. It has not started, so its call waits again.
     #[cfg(unix)]
-    if let Some(plan) = result.as_ref().and_then(|(first, _)| sudo::plan(first)) {
+    if let Some(plan) = result
+        .as_ref()
+        .and_then(|(first, _)| password::Plan::from_response(first))
+    {
+        drop(result);
         if persist_permission_hold(&call).await.is_err() {
-            return sudo::unavailable(&call);
+            return password::unavailable(&call, &plan);
         }
-        return sudo::run(&call, plan, &mut rerun).await;
+        return password::run(&call, plan, ordinary, &mut rerun).await;
     }
     result
 }

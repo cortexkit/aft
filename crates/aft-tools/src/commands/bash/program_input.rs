@@ -55,7 +55,8 @@ fn handle(
     input: program_input_shape::ProgramInput,
 ) -> Response {
     use crate::bash_background::program_input::{self as launch, Launch};
-    use crate::local_secret::program_input::{self, Start};
+    use crate::local_secret::password_approval::{self, Plan};
+    use crate::local_secret::program_input::{self, approval::Start};
     let (label, program) = (input.label.clone(), input.program.clone());
     let refuse = |reason| {
         let (code, text) = program_input::refusal(reason, &program, &label);
@@ -75,11 +76,11 @@ fn handle(
             "wait and background cannot be used together",
         );
     }
-    let Some(db) = ctx.db() else {
+    if ctx.db().is_none() {
         return refuse(Reason::Other(
             crate::local_secret::refusal::Refusal::SecretApprovalUnavailable,
         ));
-    };
+    }
     let workdir = super::resolve_workdir(params.workdir.as_deref(), ctx);
     if let Err(response) = check_permissions(req, ctx, params, &input, &workdir) {
         return response;
@@ -99,20 +100,33 @@ fn handle(
         .map(std::ffi::OsString::from)
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_else(|| aft_base::effective_path::effective_path().to_os_string());
-    let handoff = match (Start {
+    let start = Start {
         input,
-        workdir: &workdir,
-        path: &path,
-        storage: &ctx.storage_dir(),
-        project_root: config.project_root.as_deref().unwrap_or(&workdir),
-        session: req.session(),
-        purpose: params.description.as_deref(),
-        scopes: &scopes,
-        db,
-        registry: ctx.bash_background(),
-    })
-    .authorize()
-    {
+        project_root: config
+            .project_root
+            .clone()
+            .unwrap_or_else(|| workdir.clone()),
+        workdir,
+        path,
+        storage: ctx.storage_dir(),
+        request_id: req.id.clone(),
+        command: params.command.clone(),
+        session: req.session().into(),
+        purpose: params.description.clone(),
+        authorization: scopes.authorization.stamp().clone(),
+        lifetime: scopes.lifetime.stamp().clone(),
+    };
+    let Some(grant) = params
+        .permissions_granted
+        .iter()
+        .find(|grant| password_approval::is_input_grant(grant))
+    else {
+        return match start.prepare() {
+            Ok(plan) => Plan::Input(plan).approval_required(&req.id),
+            Err(reason) => refuse(reason),
+        };
+    };
+    let handoff = match password_approval::take_input(grant, &start, ctx.bash_background()) {
         Ok(handoff) => handoff,
         Err(reason) => return refuse(reason),
     };

@@ -6,5 +6,5 @@ mod external_hook;
 mod registry;
 pub(super) mod remote;
 mod secret_audit_regressions;
-mod secret_bash;
+pub(super) mod secret_bash;
 mod secret_fetch;

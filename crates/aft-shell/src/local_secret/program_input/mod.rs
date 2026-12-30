@@ -1,145 +1,33 @@
 //! A single verified command receives the vault's password through stdin.
 
+pub mod approval;
 mod image;
 mod target;
 
-use super::approval::{Authorization, Broker, Context};
+use super::approval::Authorization;
 use super::program_input_shape::ProgramInput;
-use super::refusal::{program_input::Reason, Refusal};
-use super::statement::{program_input, Request};
-use crate::bash_background::BgTaskRegistry;
-use crate::secret::{eligibility::CallScopes, vault::Material};
+use super::refusal::program_input::Reason;
+use crate::secret::vault::Material;
 pub use image::{run_entry, ENTRY_ARG};
 use std::cell::RefCell;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, IoSlice, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use subc_protocol::scope::ScopeStamp;
 use target::Opened;
 
-// The shared local matcher rejects empty values and can mask any nonempty one.
-const MIN_CHARACTERS: usize = 1;
-
-pub struct Start<'a> {
-    pub input: ProgramInput,
-    pub workdir: &'a Path,
-    pub path: &'a OsStr,
-    pub storage: &'a Path,
-    pub project_root: &'a Path,
-    pub session: &'a str,
-    pub purpose: Option<&'a str>,
-    pub scopes: &'a CallScopes,
-    pub db: super::cards::CardDb,
-    pub registry: &'a BgTaskRegistry,
-}
-
 pub struct Handoff {
-    opened: Opened,
+    opened: Arc<Opened>,
     input: ProgramInput,
     material: Material,
     stamp: ScopeStamp,
     authorization: Arc<Authorization>,
     lost: tokio::sync::watch::Receiver<bool>,
     notice: Option<File>,
-}
-
-impl Start<'_> {
-    pub fn authorize(self) -> Result<Handoff, Reason> {
-        let stamp = self.scopes.authorization.stamp();
-        let authorization = super::authorization::for_call(stamp, self.scopes.lifetime.stamp())
-            .ok_or(Reason::Interrupted)?;
-        for attempt in 0..2 {
-            let opened = Opened::inspect(&self.input, self.workdir, self.path, self.storage)?;
-            let utf8 = |path: &Path| path.to_str().map(str::to_owned).ok_or(Reason::Unshowable);
-            let mut id = [0; 16];
-            getrandom::fill(&mut id)
-                .map_err(|_| Reason::Other(Refusal::SecretApprovalUnavailable))?;
-            let start_id = id.iter().map(|b| format!("{b:02x}")).collect::<String>();
-            let request = Request::program_input(
-                stamp,
-                &self.input.label,
-                program_input::Target::new(
-                    utf8(&opened.resolved)?,
-                    utf8(&opened.written)?,
-                    opened.sha256.clone(),
-                    self.input.args.clone(),
-                    utf8(&opened.workdir)?,
-                    start_id.clone(),
-                    self.purpose,
-                ),
-            )?;
-            let broker = Broker::production_sudo(
-                Context {
-                    stamp: stamp.clone(),
-                    project_root: self.project_root.to_path_buf(),
-                    session: self.session.into(),
-                    task_id: None,
-                    approval_waits: None,
-                    argv: std::iter::once(utf8(&opened.written)?)
-                        .chain(self.input.args.iter().cloned())
-                        .collect(),
-                    workdir: utf8(&opened.workdir)?,
-                    purpose: self.purpose.unwrap_or("Not specified.").into(),
-                },
-                self.db.clone(),
-                authorization.clone(),
-            )
-            .map_err(Reason::Other)?;
-            let lost = broker.lost.clone();
-            let pause =
-                crate::bash_background::ApprovalWindow::begin().ok_or(Reason::Interrupted)?;
-            let receipt = pause.receipt();
-            let answer = super::sudo::run_async(async move {
-                let approved = broker.program_input(request);
-                tokio::pin!(approved);
-                loop {
-                    tokio::select! {
-                        answer = &mut approved => break answer,
-                        () = tokio::time::sleep(Duration::from_millis(100)) => {
-                            if receipt.as_ref().is_some_and(|receipt| receipt.refused()) {
-                                break Err(Reason::Interrupted);
-                            }
-                        }
-                    }
-                }
-            });
-            drop(pause);
-            let approved = match answer {
-                Err(Reason::Stale) if attempt == 0 => continue,
-                other => other?,
-            };
-            let material = super::sudo::run_async(approved.deliver(|material| {
-                if std::str::from_utf8(material.expose())
-                    .map_err(|_| Reason::Unusable)?
-                    .chars()
-                    .count()
-                    < MIN_CHARACTERS
-                {
-                    return Err(Reason::TooShort(MIN_CHARACTERS));
-                }
-                self.registry.set_local_secret_scrubbing(true);
-                self.registry
-                    .register_local_secret_mask(self.session, stamp, &start_id, material.expose())
-                    .map_err(Reason::Other)?;
-                Ok(material)
-            }))
-            .map_err(Reason::Other)??;
-            return Ok(Handoff {
-                opened,
-                input: self.input,
-                material,
-                stamp: stamp.clone(),
-                authorization,
-                lost,
-                notice: None,
-            });
-        }
-        Err(Reason::Stale)
-    }
 }
 
 pub fn refusal(reason: Reason, program: &str, label: &str) -> (&'static str, String) {

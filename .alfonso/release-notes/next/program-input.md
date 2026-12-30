@@ -1,1 +1,1 @@
-A Fonso can give a saved password to one approved program through standard input on macOS and Linux, without seeing the password.
+- Mac and Linux: a Fonso can give a saved password to a program that you allowed for it, such as `restic`. You see the whole command on a card first, and the Fonso never sees the password.
