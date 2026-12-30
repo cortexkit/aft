@@ -271,15 +271,18 @@ impl Session {
         };
         assert_eq!(health["status"], status);
         let detail = health["detail"].as_str().unwrap();
-        // Windows' temporary folder can have a short name, and AFT shows the
-        // long one, without the extended-length prefix.
-        let file = if cfg!(windows) {
-            fs::canonicalize(&fixture.db).unwrap()
-        } else {
-            fixture.db.clone()
-        };
-        let shown = aft::windows_path::display_path_text(&file);
-        assert!(detail.contains(&format!("database {shown} is")), "{detail}");
+        // Each part of AFT names the file in the spelling it was given, and
+        // Windows' temporary folder has a short and a long one.
+        let shown = detail
+            .split_once("atabase ")
+            .and_then(|(_, rest)| rest.split_once(" is damaged ("))
+            .map_or("", |(path, _)| path);
+        assert!(!shown.starts_with(r"\\?\"), "{detail}");
+        assert_eq!(
+            fs::canonicalize(shown).ok(),
+            fs::canonicalize(&fixture.db).ok(),
+            "{detail}"
+        );
     }
 
     async fn works(&mut self, tool: &str, fixture: &Fixture) {
