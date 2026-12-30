@@ -216,13 +216,20 @@ pub(super) fn spawn_image(
     let (program, args, report) =
         sandbox_spawn::command_argv_for_plan(plan, image.as_os_str(), args, &paths.json, None)?;
     io.launch_report = report;
-    let env = HashMap::from([
+    let mut env = HashMap::from([
         (
             "PATH".to_owned(),
             crate::local_secret::sudo::SUDO_COMMAND_PATH.to_owned(),
         ),
         ("LC_ALL".to_owned(), "C".to_owned()),
     ]);
+    // The account's own values, never the command's: a program that gets a
+    // password must not take its configuration from a place the command named.
+    for name in input::ACCOUNT_NAMES {
+        if let Ok(value) = std::env::var(name) {
+            env.insert(name.to_owned(), value);
+        }
+    }
     let manager = scope.map(|_| super::scope_start::ManagerSession::for_plan(plan, &env));
     let program = PathBuf::from(program);
     // The target cannot also be a launcher image: its pre-exec process would
