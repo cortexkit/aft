@@ -9,6 +9,34 @@ use serde_json::json;
 use std::time::Instant;
 use subc_protocol::FrameType;
 
+pub(super) fn durably_withdrawn(call: &LedgerCall) -> Option<&'static str> {
+    call.withdrawn
+        .filter(|reason| matches!(*reason, "withdrawn" | "scope_ended"))
+}
+
+impl super::LedgerEdge {
+    pub(in crate::subc) fn withdrawn_shell_completion(
+        &self,
+        route: super::super::RouteChannel,
+        corr: u64,
+        ver: u8,
+        flags: subc_protocol::Flags,
+    ) -> Option<Result<subc_protocol::Frame, subc_protocol::FrameBuildError>> {
+        let calls = self.calls.lock().unwrap();
+        let call = calls.get(&(route, corr)).filter(|call| call.shell)?;
+        let record = ledger::not_started(&call.key, durably_withdrawn(call)?);
+        Some(subc_protocol::Frame::build_with_version(
+            ver,
+            record.ty,
+            flags,
+            route.channel,
+            route.epoch,
+            corr,
+            record.body,
+        ))
+    }
+}
+
 /// Settles `call` with `record`. `source` is the complete tool result to keep
 /// for replay, and `projection_error` why it could not be read. A `detached`
 /// call already got a held reply. `told_to_retry` marks a refusal because AFT is

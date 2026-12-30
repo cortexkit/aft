@@ -4179,6 +4179,15 @@ impl LedgerEdge {
                     }
                     continue;
                 };
+                // The withdrawal or scope end already settled the ledger.
+                // A hold answered this correlation, so its completion only
+                // releases the in-memory attachment.
+                if call.shell
+                    && call.detached
+                    && ledger_settlement::durably_withdrawn(&call).is_some()
+                {
+                    continue;
+                }
                 let display_result = proxy_body(&mut parsed, &outgoing.body);
                 publish_call_display(
                     outgoing.bash_display_handoff.take(),

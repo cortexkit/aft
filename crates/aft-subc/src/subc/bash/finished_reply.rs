@@ -50,15 +50,37 @@ pub(in crate::subc) async fn deliver_bash_completion(
     replies: &deferred_reply::Delivery,
     tx: &WriterSender,
     mut done: BashDeferredCompletion,
-    (routes, custody_identity): (
+    (routes, custody_identity, ledger): (
         &HashMap<RouteChannel, RouteIdentity>,
         Option<&RouteIdentity>,
+        Option<&crate::subc::tool_provider::LedgerEdge>,
     ),
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     route_bash_cancels: &mut HashMap<RouteChannel, RouteBashCancel>,
     shutdown: &Arc<Notify>,
     metrics: &DispatchPathMetrics,
 ) -> Result<(), SubcError> {
+    if let Some(frame) = ledger.filter(|_| done.settles_hold).and_then(|ledger| {
+        ledger.withdrawn_shell_completion(done.route, done.corr, done.ver, done.flags)
+    }) {
+        // Even a silent completion retires the held call. The ledger already
+        // settled the withdrawal, so never publish the continuation's result.
+        super::super::stop_session::retire_bash_hold(
+            done.route,
+            done.corr,
+            &done.root,
+            live_roots,
+            route_bash_cancels,
+            metrics,
+        );
+        let frame = frame.map_err(SubcError::FrameBuild)?;
+        send_reliable_writer_frame(tx, metrics, frame, "withdrawn shell completion").await?;
+        if done.fatal {
+            signal_fatal_teardown(tx, Some(done.route), done.ver, done.corr, shutdown, metrics)
+                .await;
+        }
+        return Ok(());
+    }
     let (identity, result) = match (
         routes.get(&done.route).or(custody_identity),
         done.result.take(),
@@ -190,7 +212,7 @@ mod tests {
                 &self.responses.replies,
                 &self.writer,
                 done,
-                (&self.routes, None),
+                (&self.routes, None, None),
                 &mut HashMap::new(),
                 &mut HashMap::new(),
                 &self.shutdown,
