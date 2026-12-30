@@ -2773,6 +2773,15 @@ fn handed_back_wrapper_is_reaped_by_the_watchdog() {
     unsafe {
         libc::kill(pgid, libc::SIGSTOP);
     }
+    // The stop takes effect a moment later. A SIGTERM that arrives before it
+    // would still end the wrapper.
+    until(|| {
+        std::fs::read_to_string(format!("/proc/{pgid}/stat")).is_ok_and(|stat| {
+            stat.rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('T'))
+        })
+    });
     let faults = super::super::task_scope::ListingFaults {
         pidfd_errno: Some(libc::EMFILE),
         ..Default::default()
