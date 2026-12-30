@@ -110,6 +110,7 @@ impl BgTaskRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bash_background::registry::test_support::insert_terminal_piped_task;
 
     #[test]
     fn structured_service_prefix_masks_captured_credentials() {
@@ -117,14 +118,8 @@ mod tests {
         let registry = BgTaskRegistry::default();
         let secret = "fixture-private-api-value";
         let output = format!("chosen={secret}\n{}\n", "x".repeat(1_100_000));
-        let (_, task) = super::super::super::test_support::insert_terminal_piped_task(
-            &registry,
-            &dir,
-            "printf result",
-            &output,
-            "",
-            false,
-        );
+        let (_, task) =
+            insert_terminal_piped_task(&registry, &dir, "printf result", &output, "", false);
         *task.completion_secrets.lock().unwrap() =
             Some(crate::log_redact::SecretValues::from_environment([(
                 std::ffi::OsStr::new("API_TOKEN"),
@@ -156,14 +151,8 @@ mod tests {
             "x".repeat(SERVICE_OUTPUT_JSON_BYTES - first.len() - 3)
         );
         let stderr = format!("{second}\n{}", "y".repeat(9000));
-        let (_, task) = super::super::super::test_support::insert_terminal_piped_task(
-            &registry,
-            &dir,
-            "printf result",
-            &stdout,
-            &stderr,
-            false,
-        );
+        let (_, task) =
+            insert_terminal_piped_task(&registry, &dir, "printf result", &stdout, &stderr, false);
         *task.completion_secrets.lock().unwrap() =
             Some(crate::log_redact::SecretValues::from_environment([(
                 std::ffi::OsStr::new("API_TOKEN"),
