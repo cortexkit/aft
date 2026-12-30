@@ -146,7 +146,7 @@ async fn answer(call: &HeldCall, plan: Plan, route_hold: &RouteHold) -> Answer {
                     Ok(Err(refusal)) => Answer::Refused(refusal),
                     Err(error) => {
                         if matches!(plan, Plan::Sudo(_)) {
-                            log::warn!("sudo approval wait failed: {error}");
+                            tracing::warn!(%error, "sudo approval wait failed");
                         }
                         Answer::Refused(plan.stopped(NothingGiven::SudoNotStarted))
                     }

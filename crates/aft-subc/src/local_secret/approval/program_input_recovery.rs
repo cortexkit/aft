@@ -124,7 +124,10 @@ fn cancel(
             stamp: start.stamp.clone(),
         })
     });
-    log::debug!("program input vault cancellation: {answer:?}");
+    tracing::debug!(
+        ?answer,
+        "the vault answered the cancellation of a program-input start"
+    );
     let conn = db.lock().map_err(|_| unavailable())?;
     let ended = answer != CancelAnswer::Unavailable || now_ms() >= start.expires_at_ms;
     if ended {
