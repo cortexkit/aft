@@ -10903,7 +10903,7 @@ mod edit_latency_tests {
         let _ = pool
             .lock()
             .unwrap()
-            .query_row("SELECT count(*) FROM standing_roots", [], |row| {
+            .query_row("SELECT * FROM standing_roots", [], |row| {
                 row.get::<_, i64>(0)
             });
         assert!(crate::db::damage::known(&database).is_some_and(|damage| damage.opened));
