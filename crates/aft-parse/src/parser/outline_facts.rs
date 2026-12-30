@@ -101,19 +101,14 @@ impl FileParser {
     ) -> Option<CachedOutline> {
         let cached = self.symbol_cache.read().ok()?.cached(path)?;
         let has_error = cached.has_error?;
-        let facts = match cached.outline_facts {
-            Some(facts) => facts,
-            None if has_error || !need_structure => Arc::default(),
-            None => return None,
-        };
-        if !is_fresh(&cached) {
+        if (cached.outline_facts.is_none() && !has_error && need_structure) || !is_fresh(&cached) {
             return None;
         }
         Some(CachedOutline {
             symbols: cached.symbols,
             modules: cached.modules,
             has_error,
-            facts,
+            facts: cached.outline_facts.unwrap_or_default(),
         })
     }
 }
