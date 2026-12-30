@@ -210,10 +210,13 @@ impl PlainToolRun {
             let _secret_scope = secret_consent::SecretScopeGuard::install(secret_scopes);
             let _identity = installed_routes::ToolIdentity::enter(&identity_for_run);
             let _saved_outputs = crate::saved_outputs::enter(identity_for_run.saved_output_route());
-            let personal_rules_only = identity_for_run.personal_permissions()
-                && matches!(identity_for_run.harness.as_str(), "opencode" | "opencode2")
-                && ctx.request_outside_roots(&request_id_for_force)
-                    == crate::access_policy::OutsideRoots::Allow;
+            let personal_rules_only = personal_permissions::outside_rules_only(
+                ctx,
+                &identity_for_run,
+                &request_id_for_force,
+                &bare_name,
+                &arguments,
+            );
             // Translation resolves tool paths before dispatch. Keep the agent's
             // spelling for messages about folders a walk could not read, without
             // changing the translated paths.
@@ -395,12 +398,9 @@ impl PlainToolRun {
                             }
                             let personal_outside_ask = identity_for_run.personal_permissions()
                                 && consent::requested_ask(&result.response).is_some();
-                            if personal_outside_ask
-                                && personal_rules_only
-                                && ctx.config().file_access.outside_project
-                                    == crate::config::OutsideProject::Allow
-                            {
-                                result.response.data["_personal_rules_only"] = json!(true);
+                            if personal_outside_ask && personal_rules_only {
+                                result.response.data[personal_permissions::file::ASK_RULES_ONLY] =
+                                    json!(true);
                             }
                             if let Some(args) = display_args.as_ref() {
                                 harness_display::attach(
@@ -1681,8 +1681,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 let outside = executor.actor_context(&identity.root).map_or(
                     crate::access_policy::OutsideRoots::Deny,
                     |ctx| {
-                        let _pi = (identity.harness == "pi")
-                            .then(|| crate::access_policy::personal_pi_ask_route(Vec::new()));
+                        let _pi = (identity.harness == "pi").then(|| {
+                            crate::access_policy::personal_pi_ask_route(Vec::new(), false)
+                        });
                         ctx.request_outside_roots(&request_id)
                     },
                 );

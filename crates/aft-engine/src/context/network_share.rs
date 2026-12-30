@@ -72,6 +72,11 @@ impl AppContext {
         }
         let policy = self.shared_access_policy(req_id)?;
         let route = self.ask_route();
+        let outside = if shell {
+            policy.outside.clone()
+        } else {
+            policy.outside_for_file_call()
+        };
         // Where a file tool needs no question, it needs none for a share.
         let everywhere = !self.request_force_restrict(req_id)
             && match route {
@@ -84,7 +89,7 @@ impl AppContext {
                 AskRoute::Plugin { .. } if shell => false,
                 _ => {
                     policy.mode == ApprovalMode::FullAccess
-                        || (policy.outside == AccessDecision::Allow
+                        || (outside == AccessDecision::Allow
                             && policy.scope_grants_denial.is_none())
                 }
             };
@@ -173,7 +178,7 @@ impl AppContext {
         if self.missing_ask_route() {
             return Err(path_access::route_missing_response(self, req_id));
         }
-        if !allow_approval && policy.outside == AccessDecision::Allow
+        if !allow_approval && policy.outside_for_file_call() == AccessDecision::Allow
             || decision == AccessDecision::Ask && !allow_approval
         {
             return Err(self.outside_project_refusal(req_id, path));

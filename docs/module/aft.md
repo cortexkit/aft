@@ -462,7 +462,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/file_access/outside_project`
 
-**Access outside the project.** Choose what AFT's file tools may do outside the project. With `ask_to_change`, a Fonso reads there without a question and asks you before it writes, moves or deletes something. With `ask`, it asks before reading, too. Workers always ask. Saved logins stay closed in every case. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.
+**Access outside the project.** Choose what AFT's file tools may do outside the project. With `ask_to_change`, a Fonso reads there without a question and asks you before it writes, moves or deletes something. In AFT 1.0, `ask_to_change` also lets your own OpenCode or Pi chat read outside the project through CortexKit, subject to your OpenCode permission rules. With `ask`, it asks before reading, too. Workers always ask. Saved logins stay closed in every case. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.
 
 - **Values:** `allow`, `ask_to_change` (Ask before a change), `ask` (Ask before reading too), `refuse`
 - **Default:** `ask_to_change`

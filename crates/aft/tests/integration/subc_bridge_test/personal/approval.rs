@@ -9,7 +9,7 @@ fn personal_pi_external_access_ask_false_skips_the_outside_question() {
         |input| async move {
             std::fs::write(
                 &input.user_config_path,
-                r#"{"pi":{"external_access_ask":false}}"#,
+                r#"{"pi":{"external_access_ask":false},"file_access":{"outside_project":"ask"}}"#,
             )
             .unwrap();
             let FakeDaemonSession {
@@ -65,6 +65,7 @@ fn personal_permission_repeats_count_only_terminal_answers() {
         "personal_permission_repeats_count_only_terminal_answers",
         Duration::from_secs(60),
         |input| async move {
+            outside::set_outside(&input, "ask");
             let FakeDaemonSession {
                 mut stream,
                 root1,

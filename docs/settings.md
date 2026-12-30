@@ -64,7 +64,7 @@ Tool names that are not registered; every other AFT tool is registered. When abs
 
 ## file_access.outside_project
 
-**Access outside the project.** The default, `ask_to_change`, lets a Fonso's file tools read outside the project and asks before a change. With `ask`, it asks before reading too. Standalone AFT and the plugins follow their host's `ask` rules for `ask_to_change`. An existing grant can still permit access, and other safety checks still apply.
+**Access outside the project.** The default, `ask_to_change`, lets a Fonso's file tools read outside the project and asks before a change. With `ask`, it asks before reading too. In AFT 1.0, `ask_to_change` also lets your own OpenCode or Pi chat read outside the project through CortexKit, subject to your OpenCode permission rules. Standalone AFT and the old plugins still follow their host's `ask` rules for `ask_to_change`. An existing grant can still permit access, and other safety checks still apply.
 
 ## indexes
 

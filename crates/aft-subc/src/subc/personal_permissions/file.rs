@@ -2,7 +2,7 @@
 
 use super::bash_elicitation::reverse::Answer;
 use super::*;
-use crate::access_policy::{AskRoute, OutsideRoots};
+use crate::access_policy::AskRoute;
 use crate::commands::edit_approval::{self, Baseline};
 use crate::subc::tool_dispatch::PlainToolRun;
 
@@ -159,7 +159,7 @@ struct Preview {
     baseline: Option<Baseline>,
 }
 
-const ASK_RULES_ONLY: &str = "_personal_rules_only";
+pub(in crate::subc) const ASK_RULES_ONLY: &str = "_personal_rules_only";
 
 fn prepare(
     run: &PlainToolRun,
@@ -172,8 +172,13 @@ fn prepare(
         use crate::bash_background::task_identity_scope;
         let _task = task_identity_scope(Some(run.identity.task_identity()));
         let read = run.bare_name == "read";
-        let rules_only = ctx.request_outside_roots(&run.request_id) == OutsideRoots::Allow
-            && matches!(run.identity.harness.as_str(), "opencode" | "opencode2");
+        let rules_only = outside_rules_only(
+            ctx,
+            &run.identity,
+            &run.request_id,
+            &run.bare_name,
+            &run.arguments,
+        );
         let route = AskRoute::Elicitation { once: grants };
         let _budget = crate::bounded_io::enter(Some(tool_dispatch::tool_call_io_budget(
             tool_dispatch::plain_run_io_budget(0),
@@ -468,11 +473,7 @@ fn prepare(
             },
             |result| {
                 let mut response = result.unwrap_or_else(|error| error);
-                if rules_only
-                    && ctx.config().file_access.outside_project
-                        == crate::config::OutsideProject::Allow
-                    && consent::requested_ask(&response).is_some()
-                {
+                if rules_only && consent::requested_ask(&response).is_some() {
                     response.data[ASK_RULES_ONLY] = json!(true);
                 }
                 response

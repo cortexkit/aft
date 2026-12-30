@@ -34,7 +34,10 @@ async fn submit(
     .await;
 }
 
-async fn answers(stream: &mut tokio::net::TcpStream, expected: &[u64]) -> (Vec<Frame>, Vec<Value>) {
+pub(super) async fn answers(
+    stream: &mut tokio::net::TcpStream,
+    expected: &[u64],
+) -> (Vec<Frame>, Vec<Value>) {
     let mut replies = Vec::new();
     let mut asks = Vec::new();
     for _ in 0..64 {
@@ -70,7 +73,7 @@ fn dispatch_read_rules_probe(req: RawRequest, ctx: &AppContext) -> Response {
     }
 }
 
-fn dispatch_only_deferred_probe(req: RawRequest, ctx: &AppContext) -> Response {
+pub(super) fn dispatch_only_deferred_probe(req: RawRequest, ctx: &AppContext) -> Response {
     match req.command.as_str() {
         "semantic_search" | "inspect" => Response::error(
             req.id,
