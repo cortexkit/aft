@@ -3,6 +3,7 @@ FROM rust:1.95-bookworm
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     ca-certificates \
+    cmake \
     curl \
     git \
     unzip \
@@ -33,8 +34,7 @@ ENV PATH="/root/.bun/bin:${PATH}"
 WORKDIR /workspace
 COPY . /workspace
 
-RUN bun install --frozen-lockfile
-RUN cargo build --release -p agent-file-tools
+RUN cargo build --release -p agent-file-tools --bin aft-pipe --features wasm-grammars,stdin-loop
 
 WORKDIR /workspace/benchmarks/codegraph-replication
 ENTRYPOINT ["bash", "scripts/run-docker.sh"]

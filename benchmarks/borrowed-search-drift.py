@@ -23,6 +23,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/telemetry"))
+import aft_pipe
+
 DRIFT_COUNTS = (0, 250, 1_000)
 DEFAULT_FILE_COUNT = 4_000
 DEFAULT_FILE_SIZE = 128 * 1024
@@ -335,7 +339,7 @@ def measure_generation_reload(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True, help="release AFT binary")
+    parser.add_argument("--binary", type=Path, help="release aft-pipe by default; pass an older aft explicitly")
     parser.add_argument(
         "--work-dir",
         type=Path,
@@ -355,9 +359,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    binary = args.binary.expanduser().resolve()
-    if not binary.is_file():
-        raise FileNotFoundError(binary)
+    binary = aft_pipe.ensure_binary(ROOT, args.binary)
+    build = aft_pipe.identity(binary, None if args.binary else "release", None if args.binary else aft_pipe.features())
     if args.file_count < max(DRIFT_COUNTS):
         raise ValueError(f"--file-count must be at least {max(DRIFT_COUNTS)}")
     if args.file_size < 64:
@@ -378,6 +381,7 @@ def main() -> int:
 
     client: AftClient | None = None
     try:
+        emit({"event": "measurement_binary", **build})
         owner = base / "owner"
         storage = base / "storage"
         initialize_owner(owner, args.file_count, args.file_size)

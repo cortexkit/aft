@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { existsSync } from "node:fs";
+import { basename } from "node:path";
 import { parseArgs } from "node:util";
 import { loadCorpus } from "./corpus";
 import { createDriver } from "./drivers";
@@ -90,7 +91,13 @@ function buildReport(
     summary: aggregateResults(results),
     results,
     metadata: {
-      binaryPath: options.binaryPath,
+      ...(driverName === "aft" || driverName === "aft-grep" ? {
+        binaryPath: options.binaryPath,
+        program: basename(options.binaryPath),
+        profile: options.profile,
+        features: options.features,
+        publishedArtifactEvidence: false,
+      } : {}),
       latencyNote:
         "latencySamplesMs are wall-clock measurements around each actual driver dispatch",
       harnessDir: HARNESS_DIR,
@@ -106,7 +113,9 @@ function parseCliArgs(): CliOptions {
       driver: { type: "string", default: "aft" },
       corpus: { type: "string", default: "codegraph" },
       codebase: { type: "string", default: REPO_ROOT },
-      binary: { type: "string", default: `${REPO_ROOT}/target/release/aft` },
+      binary: { type: "string" },
+      profile: { type: "string" },
+      features: { type: "string" },
       "out-dir": { type: "string", default: `${HARNESS_DIR}/results` },
       topK: { type: "string", default: "10" },
       runs: { type: "string", default: "1" },
@@ -123,12 +132,12 @@ function parseCliArgs(): CliOptions {
 CodeGraph replication benchmark for AFT
 
 Usage:
-  bun run bench:codegraph-replication --driver aft --corpus codegraph
-  bun run bench:codegraph-replication --driver ripgrep --corpus codegraph --codebase /path/to/repo
+  bun run bench --driver aft --corpus codegraph
+  bun run bench --driver ripgrep --corpus codegraph --codebase /path/to/repo
 
 Drivers:
-  aft          AFT hybrid semantic+lexical search via BinaryBridge semantic_search
-  aft-grep     AFT indexed grep via BinaryBridge grep
+  aft          AFT hybrid semantic+lexical search via aft-pipe
+  aft-grep     AFT indexed grep via aft-pipe
   ripgrep      rg -F lexical baseline
   list-files   naive file listing sanity baseline
 
@@ -154,7 +163,9 @@ Corpora:
     driver,
     corpus: String(values.corpus),
     codebasePath: String(values.codebase),
-    binaryPath: String(values.binary),
+    binaryPath: values.binary ?? `${REPO_ROOT}/target/release/aft-pipe${process.platform === "win32" ? ".exe" : ""}`,
+    profile: values.profile ?? (values.binary ? "unknown" : "release"),
+    features: values.features?.split(",").filter(Boolean) ?? (values.binary ? null : ["wasm-grammars", "stdin-loop", ...(process.platform === "win32" ? ["built-in-windows-launcher"] : [])]),
     outDir: String(values["out-dir"]),
     topK,
     runs,

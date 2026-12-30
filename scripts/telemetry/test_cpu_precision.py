@@ -209,7 +209,8 @@ class PreparedCorpusTests(unittest.TestCase):
             binary.write_bytes(b"fixture")
             args = SimpleNamespace(self_test=False, baseline=root / "baseline.json", write_baseline_from=None,
                                    write_baseline=True, ignore_platform=False, repo="hugo", cache_dir=root / "cache",
-                                   results_dir=root / "results", aft_binary=None, budget_min=15)
+                                   results_dir=root / "results", aft_binary=None, budget_min=15,
+                                   binary_profile=None, binary_features=None)
             with patch.object(gate, "parse_args", return_value=args), \
                     patch.object(gate, "load_baseline", return_value=baseline), \
                     patch.object(gate, "current_platform", return_value="darwin-arm64"), \
@@ -326,12 +327,13 @@ class ColdIndexMeasurementTests(unittest.TestCase):
         })
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            binary = root / "aft"
+            binary = root / "aft-pipe"
             binary.write_bytes(b"fixture")
             args = SimpleNamespace(
                 self_test=False, baseline=root / "baseline.json", write_baseline_from=None,
                 write_baseline=False, ignore_platform=False, repo="hugo", cache_dir=root / "cache",
                 results_dir=root / "results", aft_binary=None, budget_min=15,
+                binary_profile=None, binary_features=None,
             )
             run = gate.RunData(Path("fixture.csv"), "hugo", {"peak_rss_mb": 180.0}, {}, True,
                                {"measurement_profile": MEASURED_PROFILE})
@@ -343,6 +345,11 @@ class ColdIndexMeasurementTests(unittest.TestCase):
                     patch.object(gate, "run_matrix_once", return_value=([run], root / "fixture.csv")) as measure:
                 self.assertEqual(gate.main(), 0)
             self.assertEqual(measure.call_count, 2)
+            build = measure.call_args.args[-1]
+            self.assertEqual(build, {"program": "aft-pipe", "profile": "release",
+                                     "features": ["wasm-grammars", "stdin-loop"],
+                                     "published_artifact_evidence": False})
+            self.assertEqual(json.loads(next(args.results_dir.glob("*/measurement.json")).read_text()), build)
 
     def test_writers_require_measured_profiles_and_preserve_partial_migration(self):
         profile = MEASURED_PROFILE

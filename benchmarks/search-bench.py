@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """AFT vs codedb vs ripgrep vs ast-grep — search benchmark across multiple codebases."""
 import subprocess, json, time, sys, os, select, tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/telemetry"))
+import aft_pipe
 
 # ─── Config ───
 CODEDB = os.path.expanduser("~/Work/OSS/codedb/zig-out/bin/codedb")
-AFT = os.path.expanduser("~/.cache/aft/bin/v0.8.1/aft")  # or target/release/aft
+AFT = None
 REPOS = [
     ("opencode-aft", os.path.expanduser("~/Work/OSS/opencode-aft"), "~500 files"),
     ("reth", os.path.expanduser("~/Work/OSS/reth"), "~1.2K Rust files"),
@@ -251,15 +256,9 @@ QUERIES = {
 # ─── Main ───
 def main():
     global AFT
-    # Check binaries
-    if not os.path.exists(AFT):
-        # Try target/release
-        alt = os.path.join(os.path.dirname(os.path.dirname(__file__)), "target", "release", "aft")
-        if os.path.exists(alt):
-            AFT = alt
-        else:
-            print(f"{R}AFT binary not found at {AFT}{N}")
-            sys.exit(1)
+    override = os.environ.get("AFT_BINARY")
+    AFT = aft_pipe.ensure_binary(ROOT, override)
+    print(json.dumps(aft_pipe.identity(AFT, None if override else "release", None if override else aft_pipe.features())))
 
     if not os.path.exists(CODEDB):
         print(f"{R}codedb binary not found at {CODEDB}{N}")

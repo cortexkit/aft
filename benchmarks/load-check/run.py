@@ -18,6 +18,9 @@ import sys
 import time
 import unittest
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/telemetry"))
+import aft_pipe
 
 TOOLS = ("grep", "glob", "search", "read", "outline", "zoom", "callgraph")
 
@@ -115,7 +118,11 @@ def parse_timing(line):
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--binary", type=Path, help="defaults to release aft-pipe for standalone; required for subc")
+    parser.add_argument("--binary-profile", help="Cargo profile of an explicit --binary")
+    parser.add_argument("--binary-features", help="Comma-separated Cargo features of an explicit --binary")
+    parser.add_argument("--pipe-binary", type=Path, help="candidate aft-pipe for the standalone arm of a paired matrix")
+    parser.add_argument("--baseline-pipe-binary", type=Path, help="baseline aft-pipe (omit only for an older stdin-capable --baseline)")
     parser.add_argument("--transport", choices=("standalone", "subc"), default="standalone")
     parser.add_argument("--broker", type=Path, help="views_perf_daemon example binary for subc")
     parser.add_argument("--baseline", type=Path, help="Run paired lifecycle matrix against this binary")
@@ -139,17 +146,35 @@ def arguments():
     parser.add_argument("--profile-on-failure", action="store_true")
     args = parser.parse_args()
     if not args.self_test:
-        if not args.binary or not args.repo or not args.out:
-            parser.error("--binary, --repo and --out are required")
+        if not args.repo or not args.out or ((args.transport == "subc" or args.baseline) and not args.binary):
+            parser.error("--repo and --out are required; subc and paired runs also require --binary")
         if platform.system() != "Linux":
             parser.error("Linux /proc process accounting is required")
         if (not 150 <= args.rate <= 600 or args.sessions < 2 or args.inflight < args.sessions
                 or args.duration <= 0 or args.timeout <= 0 or args.ready_timeout <= 0):
             parser.error("use 150..600 calls/minute, >=2 sessions, inflight >= sessions, "
                          "and positive duration/timeouts")
-        args.binary = args.binary.resolve(strict=True)
+        override = args.binary
+        try:
+            args.binary = (args.binary.resolve(strict=True) if args.transport == "subc" or args.baseline
+                           else aft_pipe.ensure_binary(ROOT, args.binary))
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+            parser.error(str(error))
+        args.build = aft_pipe.identity(
+            args.binary, args.binary_profile or (None if override else "release"),
+            args.binary_features.split(",") if args.binary_features else (None if override else aft_pipe.features()),
+        )
         if args.baseline:
             args.baseline = args.baseline.resolve(strict=True)
+            try:
+                supplied = args.pipe_binary
+                args.pipe_binary = aft_pipe.ensure_binary(ROOT, supplied)
+                args.pipe_build = aft_pipe.identity(args.pipe_binary, None if supplied else "release",
+                                                    None if supplied else aft_pipe.features())
+                if args.baseline_pipe_binary:
+                    args.baseline_pipe_binary = aft_pipe.require_binary(args.baseline_pipe_binary)
+            except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+                parser.error(str(error))
         if args.broker:
             args.broker = args.broker.resolve(strict=True)
         if (args.transport == "subc" or args.baseline) and not args.broker:
@@ -517,7 +542,7 @@ async def main(args):
         (state / directory).mkdir(parents=True, exist_ok=True)
     for path in (state / "config/cortexkit/aft.jsonc", state / "home/.config/cortexkit/aft.jsonc"):
         path.write_text(json.dumps(config))
-    result = {"schema_version": 3, "label": args.label, "transport": args.transport,
+    result = {"schema_version": 3, "label": args.label, "transport": args.transport, "build": args.build,
               "phase": args.phase,
               "binary_sha256": digest.hexdigest(), "state": str(state),
               "repository": repository_info(args.repo), "config": config,
@@ -678,12 +703,16 @@ async def paired_matrix(args):
     matrix = {"schema_version": 1, "repository": original, "workload": inputs,
               "affinity": sorted(getattr(os, "sched_getaffinity")(0)), "cases": []}
     for transport in ("standalone", "subc"):
-        for label, binary in (("baseline", args.baseline), ("candidate", args.binary)):
+        candidate = args.pipe_binary if transport == "standalone" else args.binary
+        baseline = (args.baseline_pipe_binary or args.baseline) if transport == "standalone" else args.baseline
+        for label, binary in (("baseline", baseline), ("candidate", candidate)):
             warm_state = None
             for phase in ("cold-alone", "in-process-warm", "warm-restart"):
                 case = argparse.Namespace(**vars(args))
                 case.baseline = None
                 case.binary, case.label, case.transport = binary, label, transport
+                case.build = (aft_pipe.identity(binary, None, None) if label == "baseline" else
+                              args.pipe_build if transport == "standalone" else args.build)
                 case.phase = phase
                 case.out = args.out / f"{transport}-{label}-{phase}"
                 case.state = warm_state if phase == "warm-restart" else None
@@ -695,7 +724,7 @@ async def paired_matrix(args):
                     warm_state = Path(result["state"])
                 matrix["cases"].append({"transport": transport, "label": label,
                     "phase": phase, "exit_code": code, "path": case.out.name,
-                    "binary_sha256": result["binary_sha256"], "summary": result["summary"],
+                    "binary_sha256": result["binary_sha256"], "build": result["build"], "summary": result["summary"],
                     "readiness": result.get("readiness"), "binds": result.get("binds"),
                     "phase_peak_rss_bytes": result["phase_peak_rss_bytes"],
                     "checkout_startup_memory_budget": result["checkout_startup_memory_budget"]})

@@ -125,6 +125,8 @@ export interface CliOptions {
   corpus: string;
   codebasePath: string;
   binaryPath: string;
+  profile: string;
+  features: string[] | null;
   outDir: string;
   topK: number;
   runs: number;

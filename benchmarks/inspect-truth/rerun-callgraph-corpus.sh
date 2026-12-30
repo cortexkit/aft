@@ -38,14 +38,17 @@ def load_harness(directory):
 
 def binary_info(path, baseline=False):
     if not path.is_file() or not os.access(path, os.X_OK):
-        raise ValueError(f"not an executable binary: {path}")
+        raise ValueError(f"not executable: {path}; supply aft-pipe for current sources or aft from an older revision")
     result = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=30)
     version = (result.stdout + result.stderr).strip()
-    if result.returncode or not re.search(r"\baft\s+\d", version):
-        raise ValueError(f"{path}: aft --version failed: {version}")
+    if result.returncode or not re.search(r"\baft(?:-pipe)?\s+\d", version):
+        raise ValueError(f"{path}: --version failed: {version}")
     if baseline and not re.search(r"\b0\.58\.2\b", version):
         raise ValueError("BASE_BIN must be the campaign's 0.58.2 binary built at 13dd9cb71")
-    return {"path": str(path), "version": version, "sha256": sha256(path)}
+    declared = os.environ.get("BASE_FEATURES" if baseline else "CAND_FEATURES")
+    return {"path": str(path), "version": version, "sha256": sha256(path),
+            "program": path.name, "profile": "release",
+            "features": declared.split(",") if declared else None, "published_artifact_evidence": False}
 
 
 def read_record(path, pin):
@@ -200,7 +203,7 @@ def rerun(h, corpus, specs, base, candidate, output, judgments, candidate_revisi
 
 def main(directory):
     if sys.argv[2:] == ["--help"]:
-        print("BASE_BIN=/path/to/aft-0.58.2 CAND_BIN=/path/to/aft CORPUS_DIR=/copied/corpus bash rerun-callgraph-corpus.sh\n"
+        print("BASE_BIN=/path/to/aft-0.58.2 CAND_BIN=/path/to/aft-pipe CORPUS_DIR=/copied/corpus bash rerun-callgraph-corpus.sh\n"
               "Optional: OUT_DIR (new directory), CAND_REV (binary's known Git revision), PYTHON.\n"
               "Uses frozen oracles, no fetch/install/build/network. Exit: 0 pass, 1 lowered cell, 2 incomplete/invalid input.")
         return 0

@@ -1,5 +1,10 @@
 # AFT vs CodeGraph agent benchmark (Path B)
 
+**Archive.** The driver needs the old OpenCode plugin and stdin-capable AFT.
+Its last compatible source is AFT 0.82.0 before the stdin split
+(`abb867fb4fe5ae8fdce62255596b773e16675c0a`). The instructions below apply to
+that checkout. The recorded results are unchanged.
+
 This benchmark runs OpenCode CLI against the same deterministic task set with two tool surfaces:
 
 - `aft`: AFT OpenCode plugin enabled.

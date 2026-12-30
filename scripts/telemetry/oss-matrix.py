@@ -25,6 +25,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+import aft_pipe
+
 DEFAULT_REPOS = (
     "tmignore-rs", "rails", "laravel", "home-assistant", "nx", "mdn", "kotlin", "roslyn",
     "spark", "kubernetes", "elasticsearch", "llvm", "linux", "_nongit-24k", "chromium",
@@ -1089,16 +1091,16 @@ def write_markdown(path: Path, rows: list[dict[str, str]], scratch: Path) -> Non
             handle.write("- No per-repository measurement gaps were recorded.\n")
 
 
-def default_binary(repo_root: Path) -> Path:
-    return Path(os.environ.get("AFT_BINARY", repo_root / "target" / "release" / "aft")).expanduser()
-
-
 def run_matrix(args: argparse.Namespace) -> tuple[Path, Path, list[dict[str, str]]]:
     script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parents[1]
-    binary = Path(args.aft_binary).expanduser() if args.aft_binary else default_binary(repo_root)
-    if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise RuntimeError(f"release AFT binary is not executable: {binary} (set AFT_BINARY to override)")
+    override = args.aft_binary or os.environ.get("AFT_BINARY")
+    binary = aft_pipe.ensure_binary(repo_root, override)
+    measurement = aft_pipe.identity(
+        binary, getattr(args, "binary_profile", None) or (None if override else "release"),
+        args.binary_features.split(",") if getattr(args, "binary_features", None) else
+        (None if override else aft_pipe.features()),
+    )
     result_dir = Path(args.results_dir).expanduser().resolve()
     result_dir.mkdir(parents=True, exist_ok=True)
     stamp = args.date or date.today().isoformat()
@@ -1106,6 +1108,7 @@ def run_matrix(args: argparse.Namespace) -> tuple[Path, Path, list[dict[str, str
     md_path = result_dir / f"oss-matrix-{stamp}.md"
     scratch = Path(args.scratch).expanduser().resolve() if args.scratch else result_dir / f"oss-matrix-{stamp}-storage-{datetime.now().strftime('%H%M%S')}"
     scratch.mkdir(parents=True, exist_ok=False)
+    (result_dir / f"oss-matrix-{stamp}.measurement.json").write_text(json.dumps(measurement, indent=2) + "\n")
     rows: list[dict[str, str]] = []
     for index, root in enumerate(load_roots(Path(args.list_file).expanduser() if args.list_file else None), start=1):
         slug = re.sub(r"[^A-Za-z0-9._-]+", "-", root.name) or f"repo-{index}"
@@ -1404,7 +1407,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--budget-min", type=float, default=45.0, help="Per-repository ready budget in minutes (default: 45)")
     parser.add_argument("--results-dir", default="results", help="CSV/Markdown output directory (default: results)")
     parser.add_argument("--scratch", help="Fresh storage parent; must not already exist")
-    parser.add_argument("--aft-binary", help="Release binary (default: $AFT_BINARY or target/release/aft)")
+    parser.add_argument("--aft-binary", help="Measurement binary (default: $AFT_BINARY or target/release/aft-pipe)")
+    parser.add_argument("--binary-profile", help="Cargo profile of an explicit binary")
+    parser.add_argument("--binary-features", help="Comma-separated Cargo features of an explicit binary")
     parser.add_argument("--date", help="Output date suffix, YYYY-MM-DD (default: today)")
     parser.add_argument("--self-test", action="store_true", help="Run tmignore-rs positive and short-budget negative controls")
     parser.add_argument("--self-test-phases", action="store_true", help="Check the phase-attribution helpers; needs no corpus, binary, or /proc")
@@ -1423,6 +1428,6 @@ if __name__ == "__main__":
         if arguments.self_test_store:
             raise SystemExit(store_self_test())
         raise SystemExit(self_test(arguments) if arguments.self_test else (run_matrix(arguments) and 0))
-    except (AssertionError, RuntimeError, OSError, ValueError) as error:
+    except (AssertionError, RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"oss-matrix: {error}", file=sys.stderr)
         raise SystemExit(1)

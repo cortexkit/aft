@@ -16,10 +16,10 @@ many files, and resuming it. The overflow is not guaranteed on every attempt,
 so the harness retries and reports whether a rescan was observed in the log.
 
 Usage:
-    python3 benchmarks/worktree-overlay-reconcile.py --binary target/debug/aft --rescan
+    python3 benchmarks/worktree-overlay-reconcile.py --rescan
 
     # Reconciliation cost on a clone of a real repository:
-    python3 benchmarks/worktree-overlay-reconcile.py --binary target/stage/aft \
+    python3 benchmarks/worktree-overlay-reconcile.py \
         --source-repo . --worktree-ref HEAD~200
 """
 
@@ -36,6 +36,10 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/telemetry"))
+import aft_pipe
 
 JsonObject = dict[str, Any]
 
@@ -322,7 +326,7 @@ def cost_phase(args: argparse.Namespace, base: Path, env: dict[str, str]) -> lis
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--binary", type=Path, help="release aft-pipe by default; pass an older aft explicitly")
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--filler", type=int, default=0, help="extra unchanged files in the fixture")
     parser.add_argument("--rescan", action="store_true", help="also run the watcher-rescan phase")
@@ -336,14 +340,16 @@ def main() -> int:
     parser.add_argument("--worktree-ref", default="HEAD")
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
-    args.binary = args.binary.resolve()
+    override = args.binary
+    args.binary = aft_pipe.ensure_binary(ROOT, override)
+    build = aft_pipe.identity(args.binary, None if override else "release", None if override else aft_pipe.features())
 
     base = Path(tempfile.mkdtemp(prefix="aft-overlay-", dir=args.work_dir))
     base = base.resolve()
     env = isolated_env(base)
     phase = cost_phase if args.source_repo else startup_phase
     for row in phase(args, base, env):
-        print(json.dumps(row), flush=True)
+        print(json.dumps({**row, "build": build}), flush=True)
     print(json.dumps({"work_dir": str(base)}), flush=True)
     return 0
 

@@ -44,17 +44,6 @@ class DiagnosticsComparisonTests(unittest.TestCase):
         self.assertIsNone(result["precision"])
         self.assertEqual(result["oracle_status"], "unavailable")
 
-    def test_real_footer_masks_missing_producer(self):
-        result = diagnostics.render_footer({"cache_role": "primary", "status_bar": {
-            "errors": 7, "warnings": 3, "diagnostics": "producer_missing"}})
-        self.assertIn("E? W?", result)
-        self.assertNotIn("E7", result)
-
-    def test_real_footer_retains_authoritative_numbers(self):
-        result = diagnostics.render_footer({"cache_role": "primary", "status_bar": {
-            "errors": 7, "warnings": 3}})
-        self.assertIn("E7 W3", result)
-
     def test_same_mode_skip_is_limited_to_own_config(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

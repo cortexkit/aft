@@ -2,9 +2,9 @@
 """Serial warm-query latency comparison for AFT's index and ripgrep.
 
 Examples:
-  python3 benchmarks/grep-glob-vs-rg.py --aft after=target/release/aft
+  python3 benchmarks/grep-glob-vs-rg.py
   python3 benchmarks/grep-glob-vs-rg.py \
-    --aft before=/tmp/aft-before --aft after=target/release/aft \
+    --aft before=/path/to/old/aft --aft after=target/release/aft-pipe \
     --corpus aft=. --corpus openclaw=~/Work/OSS/openclaw --output /tmp/results.json
 
 AFT is measured through its persistent NDJSON protocol. ripgrep is measured as the
@@ -30,6 +30,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/telemetry"))
+import aft_pipe
 
 GREP_QUERIES = [
     ("common_identifier", "SearchIndex", True, None),
@@ -384,8 +387,15 @@ def main() -> int:
     parser.add_argument("--max-load-per-cpu", type=float, default=0.75)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    if not args.aft:
-        parser.error("at least one --aft NAME=PATH is required")
+    default_build = not args.aft
+    try:
+        if default_build:
+            args.aft = [NamedPath("current", aft_pipe.ensure_binary(ROOT))]
+        else:
+            for entry in args.aft:
+                aft_pipe.require_binary(entry.path)
+    except (RuntimeError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
     if not args.corpus:
         args.corpus = [NamedPath("repo", Path.cwd().resolve())]
     if subprocess.run(["rg", "--version"], stdout=subprocess.DEVNULL).returncode != 0:
@@ -413,6 +423,8 @@ def main() -> int:
         for aft in args.aft:
             print(f"  AFT {aft.name}: {aft.path}", flush=True)
             result = bench_aft(aft.path, corpus.path, args.iterations, args.warmups, args.ready_timeout)
+            result["build"] = aft_pipe.identity(aft.path, "release" if default_build else None,
+                                                aft_pipe.features() if default_build else None)
             result["grep_classes"] = summarize_classes(result["grep"])
             result["glob_classes"] = summarize_classes(result["glob"])
             corpus_result["aft"][aft.name] = result

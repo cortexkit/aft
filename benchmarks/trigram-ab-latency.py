@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Before/after query-latency A/B for the disk-backed trigram index.
 
+Frozen: this replay needs the two historical stdin binaries below.
+
 BEFORE = resident HashMap index (commit dae42377, pre-rewrite).
 AFTER  = disk-backed pread index (commit 0a44b734).
 The two binaries differ ONLY in the search storage layer, so any latency delta

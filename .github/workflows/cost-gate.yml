@@ -188,8 +188,8 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - name: Build release binary
-        run: cargo build --features wasm-grammars --release -p agent-file-tools --quiet
+      - name: Build release-profile measurement binary
+        run: cargo build --features wasm-grammars,stdin-loop --release -p agent-file-tools --bin aft-pipe --quiet
 
       - name: Compare fixed OSS matrix
         env:
@@ -233,9 +233,12 @@ jobs:
       - name: Gate exact lexical recall
         if: ${{ inputs.write_baseline != true }}
         run: |
+          echo 'Measurement program: aft-pipe; profile: release; features: wasm-grammars,stdin-loop; not release evidence' >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$AFT_COST_GATE_RESULTS_DIR"
+          echo '{"program":"aft-pipe","profile":"release","features":["wasm-grammars","stdin-loop"],"published_artifact_evidence":false}' > "$AFT_COST_GATE_RESULTS_DIR/exact-recall.measurement.json"
           python3 benchmarks/aft-search/setup_corpus.py
           scripts/telemetry/cost-gate.sh --exact-recall \
-            --binary "${{ github.workspace }}/target/release/aft" \
+            --binary "${{ github.workspace }}/target/release/aft-pipe" \
             --out "$AFT_COST_GATE_RESULTS_DIR/exact-recall.json" \
             --summary "$GITHUB_STEP_SUMMARY"
 

@@ -595,7 +595,9 @@ def build_summary(
             "container_uname": command_output(["uname", "-a"]),
             "container_arch": command_output(["uname", "-m"]),
             "nproc": command_output(["nproc"]),
-            "aft_version": command_output(["aft", "--version"]),
+            "aft_version": command_output(["aft-pipe", "--version"]),
+            "build": {"program": "aft-pipe", "profile": "release",
+                      "features": ["wasm-grammars", "stdin-loop"], "published_artifact_evidence": False},
             "ort_dylib_path": os.environ.get("ORT_DYLIB_PATH"),
             "fastembed_cache_dir": os.environ.get("FASTEMBED_CACHE_DIR"),
             "storage_dir": latest_status.get("storage_dir") if isinstance(latest_status, dict) else None,
@@ -687,7 +689,9 @@ def main() -> int:
             "RUST_LOG": env.get("RUST_LOG", "info"),
         }
     )
-    client = AftClient("aft", state, out_dir, env)
+    if not shutil.which("aft-pipe"):
+        raise SystemExit("aft-pipe is missing; build the settle-time benchmark image with ./run.sh")
+    client = AftClient("aft-pipe", state, out_dir, env)
     samples: list[dict[str, Any]] = []
     stop_sampler = threading.Event()
     sampler_thread = start_sampler(client.pid, state, samples, stop_sampler, interval=sample_interval)

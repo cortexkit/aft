@@ -486,13 +486,13 @@ jobs:
       # 103 real-query rows, ranked_paths included, were byte-identical.
       # Shipped binaries are built by release.yml and stay fat LTO.
       - name: Build shared search-quality AFT
-        run: cargo build --features wasm-grammars --profile ci-storm --locked -p agent-file-tools --bin aft
+        run: cargo build --features wasm-grammars,stdin-loop --profile ci-storm --locked -p agent-file-tools --bin aft-pipe
       - name: Verify search-quality executable can self-report
-        run: target/ci-storm/aft --version
+        run: target/ci-storm/aft-pipe --version
       - uses: ./.github/actions/upload-artifact-retry
         with:
           name: search-quality-aft-${{ github.sha }}
-          path: target/ci-storm/aft
+          path: target/ci-storm/aft-pipe
           if-no-files-found: error
           retention-days: 1
       # Upload first so a compatibility failure does not make the search gate
@@ -505,11 +505,13 @@ jobs:
         run: |
           tag="v$(node -p 'require("./packages/aft-bridge/package.json").version')"
           python3 scripts/lib/previous_public_release.py --candidate "$tag" --target linux-x64 "$RUNNER_TEMP/aft-previous"
-      - name: Verify compatibility with the search-quality binary
+      - name: Verify compatibility with the product binary
         if: steps.step-from-release.outcome == 'success' && steps.step-from-release.outputs.program != ''
         env:
           OLD_PROGRAM: ${{ steps.step-from-release.outputs.program }}
-        run: python3 scripts/step-from-release.py "$OLD_PROGRAM" target/ci-storm/aft target/step-from-public-release
+        run: |
+          cargo build --features wasm-grammars --profile ci-storm --locked -p agent-file-tools --bin aft
+          python3 scripts/step-from-release.py "$OLD_PROGRAM" target/ci-storm/aft target/step-from-public-release
 
   search-quality-gate:
     name: search-quality-gate
@@ -541,7 +543,7 @@ jobs:
           python3 benchmarks/aft-search/search_quality.py --mode check-descriptor \
             --base-ref "$PR_BASE_SHA" --head "$PR_HEAD_SHA" --branch "$QUALITY_BRANCH"
       # Deliberately a single attempt, not the retrying download action: when
-      # this download leaves target/ci-storm/aft absent, the next steps build
+      # this download leaves target/ci-storm/aft-pipe absent, the next steps build
       # the binary instead, so an artifact-service outage cannot fail the
       # check, and retrying would only delay that fallback by minutes when the
       # producing job did not upload.
@@ -558,8 +560,8 @@ jobs:
         id: release-aft
         shell: bash
         run: |
-          if [[ -f target/ci-storm/aft ]]; then
-            chmod +x target/ci-storm/aft
+          if [[ -f target/ci-storm/aft-pipe ]]; then
+            chmod +x target/ci-storm/aft-pipe
             echo "available=true" >> "$GITHUB_OUTPUT"
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
@@ -570,9 +572,9 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - name: Build the product binary when the artifact is absent
+      - name: Build aft-pipe when the measurement artifact is absent
         if: ${{ github.event_name != 'pull_request' && steps.release-aft.outputs.available != 'true' }}
-        run: cargo build --features wasm-grammars --profile ci-storm --locked -p agent-file-tools --bin aft
+        run: cargo build --features wasm-grammars,stdin-loop --profile ci-storm --locked -p agent-file-tools --bin aft-pipe
       - name: Provision search-quality corpora at their pinned commits
         if: ${{ github.event_name != 'pull_request' }}
         # The only network-enabled step: evaluation itself runs offline against
@@ -591,7 +593,7 @@ jobs:
           QUALITY_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
           AFT_SEARCH_NETWORK_POLICY: loopback-only
           AFT_SEARCH_CACHE_DIR: ${{ runner.temp }}/empty-aft-search-cache
-          AFT_BINARY_PATH: ${{ github.workspace }}/target/ci-storm/aft
+          AFT_BINARY_PATH: ${{ github.workspace }}/target/ci-storm/aft-pipe
         run: |
           # Capture this step from its FIRST line. Two earlier attempts put the
           # capture partway down and the step died above it, leaving an empty
@@ -600,6 +602,7 @@ jobs:
           mkdir -p benchmarks/aft-search/.bench/search-quality
           exec > >(tee benchmarks/aft-search/.bench/search-quality/gate.log) 2>&1
           set -x
+          echo 'Measurement program: aft-pipe; profile: ci-storm; features: wasm-grammars,stdin-loop; not release evidence'
           # Without an initial reference pair, ordinary evaluation cannot run.
           # The existing dry-run bootstrap checks provisioning without silently
           # downgrading evaluation to verify; it cannot authorize queue landing.

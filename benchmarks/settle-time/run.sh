@@ -9,20 +9,10 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-BUILD_IMAGE="${AFT_SETTLE_BUILD_IMAGE:-aft-build-linux}"
 RUNTIME_IMAGE="${AFT_SETTLE_IMAGE:-aft-settle-time}"
 PLATFORM="${AFT_SETTLE_PLATFORM:-linux/amd64}"
 
-mkdir -p "$SCRIPT_DIR/.docker" "$SCRIPT_DIR/results" "$SCRIPT_DIR/cache"
-
-echo "==> Building Linux AFT binary with tests/docker/Dockerfile.build-linux ($PLATFORM)"
-docker build --platform "$PLATFORM" -t "$BUILD_IMAGE" -f "$REPO_ROOT/tests/docker/Dockerfile.build-linux" "$REPO_ROOT"
-CID="$(docker create "$BUILD_IMAGE" true)"
-trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
-docker cp "$CID:/build/target/release/aft" "$SCRIPT_DIR/.docker/aft-linux-x64"
-docker rm -f "$CID" >/dev/null
-trap - EXIT
-chmod +x "$SCRIPT_DIR/.docker/aft-linux-x64"
+mkdir -p "$SCRIPT_DIR/results" "$SCRIPT_DIR/cache"
 
 echo "==> Building settle-time benchmark image ($PLATFORM)"
 docker build --platform "$PLATFORM" -t "$RUNTIME_IMAGE" -f "$SCRIPT_DIR/Dockerfile" "$REPO_ROOT"
