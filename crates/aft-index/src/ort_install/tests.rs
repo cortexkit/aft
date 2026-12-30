@@ -523,65 +523,92 @@ async fn late_arrival_from_absent_to_downloading_to_ready_without_restart() {
     );
 }
 
-#[tokio::test]
-async fn rust_and_bridge_share_the_installed_cache_layout() {
-    if std::env::var_os("AFT_ORT_TEST_BUN").is_none() {
-        eprintln!("set AFT_ORT_TEST_BUN=1 to run the Bun cache interoperability check");
-        return;
+#[test]
+fn platform_pins_select_each_supported_nuget_library() {
+    for (os, arch, entry) in [
+        (
+            "macos",
+            "aarch64",
+            "runtimes/osx-arm64/native/libonnxruntime.dylib",
+        ),
+        (
+            "linux",
+            "x86_64",
+            "runtimes/linux-x64/native/libonnxruntime.so",
+        ),
+        (
+            "linux",
+            "aarch64",
+            "runtimes/linux-arm64/native/libonnxruntime.so",
+        ),
+        (
+            "windows",
+            "x86_64",
+            "runtimes/win-x64/native/onnxruntime.dll",
+        ),
+        (
+            "windows",
+            "aarch64",
+            "runtimes/win-arm64/native/onnxruntime.dll",
+        ),
+    ] {
+        let pin = platform_pin(os, arch).unwrap_or_else(|| panic!("no pin for {os}/{arch}"));
+        assert_eq!(pin.entry, entry);
+        assert_eq!(pin.version, download_version());
+        assert_eq!(pin.sha256.len(), 64);
+        assert!(pin
+            .sha256
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
     }
-    let rust = tempfile::tempdir().unwrap();
-    let ts = tempfile::tempdir().unwrap();
+    assert!(platform_pin("macos", "x86_64").is_none());
+}
+
+#[tokio::test]
+async fn installed_cache_layout_remains_compatible_with_082() {
+    let installed = tempfile::tempdir().unwrap();
+    let legacy = tempfile::tempdir().unwrap();
     let pin = fixture_pin();
-    let base = rust.path().join("onnxruntime");
+    let base = installed.path().join("onnxruntime");
     let server = Server::new(fixture::zip(pin.entry, LIBRARY), Reply::Ranges);
     install(&base, pin, server.url.clone()).await.unwrap();
-    let package = aft_base::test_support::manifest_dir().join("../../packages/aft-bridge");
-    let output = Command::new("bun").current_dir(package).args(["-e", r#"
-        import { strict as assert } from 'node:assert';
-        import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-        import { join } from 'node:path';
-        import { sha256File } from './src/binary-identity.ts';
-        import { __test__ as ort } from './src/onnx-runtime.ts';
-        const { RUST_ORT_ROOT, BRIDGE_ORT_ROOT, ORT_LIB } = process.env;
-        const rustVersion = join(RUST_ORT_ROOT, 'onnxruntime', ort.ORT_VERSION);
-        assert.equal(ort.resolveCachedOnnxRuntimeDir(rustVersion, ORT_LIB), rustVersion);
-        const meta = JSON.parse(readFileSync(join(rustVersion, ort.ONNX_INSTALLED_META_FILE), 'utf8'));
-        assert.equal(meta.version, ort.ORT_VERSION);
-        assert.equal(new Date(meta.installedAt).toISOString(), meta.installedAt);
-        const resolved = await ort.resolveOnnxRuntime(RUST_ORT_ROOT, {
-            platformInfo: { rid: 'fixture', libName: ORT_LIB, librarySha256: meta.sha256 },
-            download() { throw new Error('Rust cache was not accepted'); },
-            systemSearchPaths: [],
-        });
-        assert.equal(resolved, rustVersion);
-        assert.equal(await sha256File(join(resolved, ORT_LIB)), meta.sha256);
-        const bridgeVersion = join(BRIDGE_ORT_ROOT, 'onnxruntime', ort.ORT_VERSION);
-        mkdirSync(join(BRIDGE_ORT_ROOT, 'onnxruntime'));
-        await ort.stageOnnxLibrary(bridgeVersion, ORT_LIB, readFileSync(join(resolved, ORT_LIB)));
-        writeFileSync(join(bridgeVersion, ort.ONNX_INSTALLED_META_FILE), JSON.stringify({
-            version: ort.ORT_VERSION, installedAt: new Date().toISOString(),
-            sha256: await sha256File(join(bridgeVersion, ORT_LIB)),
-        }));
-    "#]).env("RUST_ORT_ROOT", rust.path()).env("BRIDGE_ORT_ROOT", ts.path()).env("ORT_LIB", pin.lib())
-        .output().expect("run the Bun cache interoperability test");
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let version = base.join(pin.version);
+    let library = version.join(pin.lib());
+    let marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(version.join(".aft-onnx-installed")).unwrap()).unwrap();
+    assert_eq!(marker["version"], pin.version);
+    assert_eq!(
+        marker["sha256"],
+        crate::ort_pin::sha256_file(&library).unwrap()
     );
-    let detected = managed::find_compatible(ts.path(), |path| {
+    assert_eq!(fs::read(&library).unwrap(), LIBRARY);
+    let timestamp = marker["installedAt"].as_str().expect("install time");
+    assert!(
+        regex::Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+            .unwrap()
+            .is_match(timestamp),
+        "{timestamp}"
+    );
+
+    // A flat cache with the marker fields and UTC timestamp used by 0.82.
+    let legacy_version = legacy.path().join("onnxruntime/1.24.4");
+    fs::create_dir_all(&legacy_version).unwrap();
+    let legacy_library = legacy_version.join(pin.lib());
+    fs::write(&legacy_library, LIBRARY).unwrap();
+    let legacy_marker = serde_json::json!({
+        "version": "1.24.4",
+        "installedAt": "2026-12-01T00:00:00.000Z",
+        "sha256": pin.sha256,
+    });
+    fs::write(
+        legacy_version.join(".aft-onnx-installed"),
+        legacy_marker.to_string(),
+    )
+    .unwrap();
+    let detected = managed::find_compatible(legacy.path(), |path| {
         crate::ort_pin::sha256_file(path).is_ok_and(|hash| hash == pin.sha256)
     });
-    assert_eq!(
-        detected,
-        Some(
-            ts.path()
-                .join("onnxruntime")
-                .join(pin.version)
-                .join(pin.lib())
-        )
-    );
+    assert_eq!(detected, Some(legacy_library));
 }
 
 #[tokio::test]

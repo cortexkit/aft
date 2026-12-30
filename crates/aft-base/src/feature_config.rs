@@ -133,7 +133,7 @@ pub const CALLGRAPH_CHUNK_KEY: &str = "callgraph_chunk_size";
 /// Kept for older files but not applied. Only `doctor --fix` deletes it.
 pub const CARD_CHECK_KEY: &str = "approvals.card_check";
 pub const CALLGRAPH_CHUNK_REFUSED_FROM: (u64, u64) = (0, 67);
-pub const CALLGRAPH_CHUNK_NOTE: &str = "callgraph_chunk_size never had an effect, so the setting can be removed. From 0.67.0 AFT refuses a user config file that still sets it; run npx @cortexkit/aft doctor --fix.";
+pub const CALLGRAPH_CHUNK_NOTE: &str = "callgraph_chunk_size never had an effect. Remove it from your settings. Run `ck doctor` to check your settings.";
 
 /// The remaining version-gated data-layer rename. The removed no-effect keys
 /// already follow [`REFUSED_RETIRED_PATHS`]' user-only refusal policy.
@@ -255,7 +255,7 @@ fn removed_block_key_errors(
                     if name == RETIRED_OUTSIDE_PROJECT.0 {
                         format!("removed_config_key:{name}; {RETIRED_OUTSIDE_PROJECT_NOTE}")
                     } else {
-                        format!("removed_config_key:{name}; run npx @cortexkit/aft doctor --fix")
+                        format!("removed_config_key:{name}; run ck doctor")
                     }
                 }),
         );
@@ -263,9 +263,7 @@ fn removed_block_key_errors(
     if refuse_retired && release >= DATA_LAYER_KEYS_REFUSED_FROM {
         for path in DATA_LAYER_RETIRED_PATHS {
             if has_path(map, path) {
-                errors.push(format!(
-                    "removed_config_key:{path}; run npx @cortexkit/aft doctor --fix"
-                ));
+                errors.push(format!("removed_config_key:{path}; run ck doctor"));
             }
         }
     }
@@ -274,7 +272,7 @@ fn removed_block_key_errors(
         && map.contains_key(CALLGRAPH_CHUNK_KEY)
     {
         errors.push(format!(
-            "removed_config_key:{CALLGRAPH_CHUNK_KEY}; run npx @cortexkit/aft doctor --fix"
+            "removed_config_key:{CALLGRAPH_CHUNK_KEY}; run ck doctor"
         ));
     }
     errors
@@ -287,9 +285,7 @@ fn removed_opencode_key_errors(map: &Map<String, Value>) -> Vec<String> {
     let mut errors = Vec::new();
     for (path, _) in REMOVED_OPENCODE_PATHS {
         if opencode.contains_key(path.strip_prefix("opencode.").unwrap()) {
-            errors.push(format!(
-                "removed_config_key:{path}; run npx @cortexkit/aft doctor --fix"
-            ));
+            errors.push(format!("removed_config_key:{path}; run ck doctor"));
         }
     }
     errors
@@ -1361,12 +1357,11 @@ fn retired_keys_notice(
 }
 
 /// Notice for a project config file whose retired keys were translated in
-/// memory. The file itself is never written: it is shared through the repository. Mirrors the
-/// TypeScript `legacyConfigNoticeMessage`.
+/// memory. AFT does not rewrite a file shared through the repository.
 pub fn project_retired_keys_notice(path: &str, translation: &DocumentTranslation) -> String {
     retired_keys_notice(translation, true, |keys| {
         format!(
-            "{path} uses retired keys ({keys}); AFT applied their current equivalents, with the same limits a project config has for those keys. Run `npx @cortexkit/aft doctor --fix` to update the file."
+            "{path} uses retired keys ({keys}); AFT applied their current equivalents, with the same limits a project config has for those keys. Run `ck doctor` to check the settings."
         )
     })
 }
@@ -1395,7 +1390,7 @@ pub fn user_config_not_migrated_notice(
 ) -> String {
     retired_keys_notice(translation, true, |keys| {
         format!(
-            "{path} uses retired keys ({keys}); AFT applied their current equivalents but could not update the file ({reason}). Run `npx @cortexkit/aft doctor --fix` to update it."
+            "{path} uses retired keys ({keys}); AFT applied their current equivalents but could not update the file ({reason}). Run `ck doctor` to check the settings."
         )
     })
 }
@@ -1701,7 +1696,7 @@ mod tests {
     }
 
     #[test]
-    fn removed_config_key_errors_match_shared_rust_typescript_fixtures() {
+    fn removed_config_key_errors_match_shared_settings_fixtures() {
         let fixture: Value = serde_json::from_str(include_str!(
             "../../aft/tests/fixtures/feature_config/removed_config_key_errors.json"
         ))
@@ -1722,7 +1717,13 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|error| error.as_str().unwrap())
+                .map(|error| {
+                    let error = error.as_str().unwrap();
+                    // The fixture pins the old loader's decision, not its install instructions.
+                    error
+                        .strip_suffix("; run npx @cortexkit/aft doctor --fix")
+                        .map_or_else(|| error.to_owned(), |code| format!("{code}; run ck doctor"))
+                })
                 .collect::<Vec<_>>();
             assert_eq!(errors, expected, "fixture {}", case["name"]);
             if let Some(translated) = case.get("translated") {
@@ -1733,7 +1734,10 @@ mod tests {
                 if let Some(notice) = case.get("notice") {
                     assert_eq!(
                         project_retired_keys_notice("/project/aft.jsonc", &out),
-                        notice.as_str().unwrap(),
+                        notice.as_str().unwrap().replace(
+                            "Run `npx @cortexkit/aft doctor --fix` to update the file.",
+                            "Run `ck doctor` to check the settings.",
+                        ),
                         "fixture {}",
                         case["name"]
                     );
@@ -2015,7 +2019,7 @@ mod tests {
         assert!(project.starts_with(
             "/repo/.cortexkit/aft.jsonc uses retired keys (hoist_builtin_tools, search_index); AFT applied their current equivalents"
         ));
-        assert!(project.contains("npx @cortexkit/aft doctor --fix"));
+        assert!(project.contains("`ck doctor`"));
         let migrated = user_config_migrated_notice("/u/aft.jsonc", "/u/aft.jsonc.bak-1", &out);
         assert!(migrated.contains("/u/aft.jsonc.bak-1"));
         let (_, out) = translate(json!({"enabled": false}));
@@ -2069,7 +2073,7 @@ mod tests {
         }));
         assert_eq!(
             project_retired_keys_notice("/repo/.cortexkit/aft.jsonc", &out),
-            format!("/repo/.cortexkit/aft.jsonc uses retired keys (search_index); AFT applied their current equivalents, with the same limits a project config has for those keys. Run `npx @cortexkit/aft doctor --fix` to update the file. {RETIRED_HANG_THRESHOLD_NOTE}")
+            format!("/repo/.cortexkit/aft.jsonc uses retired keys (search_index); AFT applied their current equivalents, with the same limits a project config has for those keys. Run `ck doctor` to check the settings. {RETIRED_HANG_THRESHOLD_NOTE}")
         );
         assert_eq!(
             user_config_migrated_notice("/u/aft.jsonc", "/u/aft.jsonc.bak-1", &out),
@@ -2077,7 +2081,7 @@ mod tests {
         );
         assert_eq!(
             user_config_not_migrated_notice("/u/aft.jsonc", "read-only", &out),
-            format!("/u/aft.jsonc uses retired keys (search_index); AFT applied their current equivalents but could not update the file (read-only). Run `npx @cortexkit/aft doctor --fix` to update it. {RETIRED_HANG_THRESHOLD_NOTE}")
+            format!("/u/aft.jsonc uses retired keys (search_index); AFT applied their current equivalents but could not update the file (read-only). Run `ck doctor` to check the settings. {RETIRED_HANG_THRESHOLD_NOTE}")
         );
         let (_, out) = translate(json!({"enabled": false, "bridge": {"hang_threshold": 3}}));
         assert!(project_retired_keys_notice("/p", &out).ends_with(&format!(
@@ -2145,7 +2149,7 @@ mod tests {
         let out = translate_document(&mut map, DocumentTier::Project);
         assert_eq!(
             project_retired_keys_notice("/p", &out),
-            format!("/p uses retired keys (search_index); AFT applied their current equivalents, with the same limits a project config has for those keys. Run `npx @cortexkit/aft doctor --fix` to update the file. {RETIRED_HANG_THRESHOLD_NOTE}")
+            format!("/p uses retired keys (search_index); AFT applied their current equivalents, with the same limits a project config has for those keys. Run `ck doctor` to check the settings. {RETIRED_HANG_THRESHOLD_NOTE}")
         );
     }
 
@@ -2212,14 +2216,12 @@ mod tests {
             }
             assert_eq!(
                 removed_config_key_errors_at(base.as_object().unwrap(), (0, 65)),
-                vec![format!(
-                    "removed_config_key:{path}; run npx @cortexkit/aft doctor --fix"
-                )]
+                vec![format!("removed_config_key:{path}; run ck doctor")]
             );
             assert_eq!(
                 removed_config_key_errors_at(harness.as_object().unwrap(), (0, 65)),
                 vec![format!(
-                    "removed_config_key:harnesses.pi.{path}; run npx @cortexkit/aft doctor --fix"
+                    "removed_config_key:harnesses.pi.{path}; run ck doctor"
                 )]
             );
             assert_eq!(
@@ -2244,7 +2246,12 @@ mod tests {
         ] {
             let map = doc.as_object().unwrap();
             assert!(removed_errors(map, (0, 66), true).is_empty());
-            assert_eq!(removed_errors(map, (0, 67), true), vec![format!("removed_config_key:{prefix}callgraph_chunk_size; run npx @cortexkit/aft doctor --fix")]);
+            assert_eq!(
+                removed_errors(map, (0, 67), true),
+                vec![format!(
+                    "removed_config_key:{prefix}callgraph_chunk_size; run ck doctor"
+                )]
+            );
             assert!(removed_errors(map, (0, 67), false).is_empty());
             let mut translated = map.clone();
             let out = translate_document(&mut translated, DocumentTier::Project);
@@ -2273,9 +2280,7 @@ mod tests {
                 let map = doc.as_object().unwrap();
                 assert_eq!(
                     removed_errors(map, (0, 65), true),
-                    vec![format!(
-                        "removed_config_key:{prefix}{path}; run npx @cortexkit/aft doctor --fix"
-                    )]
+                    vec![format!("removed_config_key:{prefix}{path}; run ck doctor")]
                 );
                 assert!(removed_errors(map, (0, 65), false).is_empty(), "{path}");
             }
@@ -2378,7 +2383,7 @@ mod tests {
         );
         let (_, both) = translate(json!({"views": {"idle_checkout_hours": 24, "enabled": true}}));
         assert_eq!(project_retired_keys_notice("/p", &both),
-            format!("/p uses retired keys (views.idle_checkout_hours); AFT applied their current equivalents, with the same limits a project config has for those keys. Run `npx @cortexkit/aft doctor --fix` to update the file. {} {}", retired_idle_checkout_hours_note(), REMOVED_DATA_LAYER_NOTES[1].1));
+            format!("/p uses retired keys (views.idle_checkout_hours); AFT applied their current equivalents, with the same limits a project config has for those keys. Run `ck doctor` to check the settings. {} {}", retired_idle_checkout_hours_note(), REMOVED_DATA_LAYER_NOTES[1].1));
     }
 
     /// Adding a data-layer key to a file whose notice was acknowledged is a

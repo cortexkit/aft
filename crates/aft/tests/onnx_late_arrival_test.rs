@@ -217,7 +217,7 @@ fn semantic_build_waits_for_a_running_download_then_fails_when_none_arrives() {
         failed["error"]
             .as_str()
             .is_some_and(|error| error.starts_with("ONNX Runtime not found.")
-                && error.contains("doctor --fix")),
+                && error.contains("`ck doctor`")),
         "{failed}"
     );
     assert!(aft.shutdown().success());

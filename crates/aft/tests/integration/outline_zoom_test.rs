@@ -1613,9 +1613,8 @@ fn typescript_outline_preserves_call_target_resolution() {
 
 #[test]
 fn outline_existing_large_interface_is_a_nested_member_menu() {
-    let file = crate::test_helpers::manifest_dir()
-        .join("../..")
-        .join("packages/aft-bridge/src/subc-transport.ts");
+    let file =
+        crate::test_helpers::manifest_dir().join("tests/fixtures/outline-transport-options.ts");
     let mut aft = AftProcess::spawn();
     let outline = send(
         &mut aft,

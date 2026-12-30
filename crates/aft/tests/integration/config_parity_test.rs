@@ -181,7 +181,14 @@ fn assert_case(dir: &Path) -> Option<String> {
 
     // A rejected TypeScript load must be rejected by Rust with the same codes.
     if let Some(rejected) = golden.get("rejected") {
-        let want: Vec<String> = serde_json::from_value(rejected.clone()).expect("rejected codes");
+        let mut want: Vec<String> =
+            serde_json::from_value(rejected.clone()).expect("rejected codes");
+        // Keep the 0.x loader's refusal codes and keys, but expect current guidance.
+        for error in &mut want {
+            if let Some(code) = error.strip_suffix("; run npx @cortexkit/aft doctor --fix") {
+                *error = format!("{code}; run ck doctor");
+            }
+        }
         // The engine names the refused `bash.env` key and the plugin reports
         // the section code; both reject the same candidate for the same
         // reason, so code the engine's message as that section.

@@ -116,7 +116,7 @@ fn has_stale_snapshot_warning(response: &Value) -> bool {
         warnings.iter().any(|warning| {
             warning.as_str().is_some_and(|text| {
                 text.contains("last usable standing-root CLI snapshot")
-                    && text.contains("npx @cortexkit/aft index")
+                    && text.contains("`ck-aft index`")
             })
         })
     })

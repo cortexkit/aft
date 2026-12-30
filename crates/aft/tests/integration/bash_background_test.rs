@@ -2016,21 +2016,9 @@ fn piped_terminal_preview_normalizes_crlf_and_overprints_without_changing_artifa
     assert!(aft.shutdown().success());
 }
 
-/// The OpenCode plugin's drain doubles, and a reply it keeps captured from this
-/// daemon, assume `bash_drain_completions` entries carry no `session_id`: the
-/// reply is scoped by its request, and only `bash_completed` push frames name
-/// the session. A plugin check that required the field once dropped every
-/// standalone OpenCode 2 completion wake. Pin the shape on both sides.
+/// A drain reply is scoped by its request; only a push frame needs to name the session.
 #[test]
-fn drain_completion_entries_match_the_plugin_wire_fixture() {
-    let fixture_path = crate::test_helpers::manifest_dir().join(
-        "../../packages/opencode-plugin/src/__tests__/fixtures/bash-drain-completions-reply.json",
-    );
-    let fixture: Value =
-        serde_json::from_str(&std::fs::read_to_string(&fixture_path).unwrap()).unwrap();
-    let fixture_entry = &fixture["bg_completions"][0];
-    assert!(fixture_entry.is_object(), "fixture lists no completion");
-
+fn drain_completion_entries_are_scoped_by_the_request() {
     let mut aft = AftProcess::spawn();
     let _dir = configure_background(&mut aft);
     let session = "drain-wire-session";
@@ -2073,21 +2061,11 @@ fn drain_completion_entries_match_the_plugin_wire_fixture() {
         std::thread::sleep(Duration::from_millis(50));
     };
 
-    for (label, value) in [("daemon", &entry), ("fixture", fixture_entry)] {
-        assert!(
-            value.get("session_id").is_none(),
-            "{label} drain entry carries session_id: {value:?}"
-        );
-        assert!(
-            value.get("type").is_none(),
-            "{label} drain entry carries type: {value:?}"
-        );
-        for key in ["task_id", "status", "exit_code", "command"] {
-            assert!(
-                value.get(key).is_some(),
-                "{label} drain entry lacks {key}: {value:?}"
-            );
-        }
-    }
+    assert!(entry.get("session_id").is_none(), "{entry:?}");
+    assert!(entry.get("type").is_none(), "{entry:?}");
+    assert_eq!(entry["task_id"], task_id);
+    assert_eq!(entry["status"], "completed");
+    assert_eq!(entry["exit_code"], 0);
+    assert_eq!(entry["command"], quick_success_command());
     assert!(aft.shutdown().success());
 }

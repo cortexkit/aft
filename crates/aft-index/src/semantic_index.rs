@@ -999,24 +999,10 @@ pub use crate::ort_pin::ONNX_RUNTIME_MISSING_PREFIX;
 
 /// What the daemon tells a user whose ONNX Runtime is missing.
 ///
-/// It deliberately names no per-platform install command. Whether AFT can fetch
-/// the runtime itself is answered in exactly one place — the downloader's
-/// platform table behind `isOrtAutoDownloadSupported`
-/// (packages/aft-bridge/src/onnx-runtime.ts), which
-/// packages/aft-cli/src/lib/onnx.ts asks before it prints any manual
-/// instruction. The daemon cannot consult that table from here, and guessing it
-/// is how the old hint came to recommend Homebrew to Apple Silicon users whose
-/// runtime AFT downloads for them, in the same sentence as saying the download
-/// is automatic. `doctor --fix` is the command that asks the owner: it installs
-/// the runtime where AFT can fetch one and prints the manual route where it
-/// cannot, so pointing at it is the whole answer on every platform.
-///
-/// Starts with `ONNX_RUNTIME_MISSING_PREFIX` so readers can classify it; a test
-/// holds the two together.
+/// Let `ck doctor` diagnose the installation rather than guessing a platform-specific
+/// fix. Keep the missing-runtime prefix so callers can classify the error.
 const ONNX_RUNTIME_INSTALL_HINT: &str =
-    "ONNX Runtime not found. Run `npx @cortexkit/aft doctor --fix`: it installs \
-     the runtime where AFT can download one for this platform and prints the \
-     manual install command where it cannot.";
+    "ONNX Runtime not found. Run `ck doctor` to check the installation.";
 
 const SEMANTIC_INDEX_VERSION_V1: u8 = 1;
 const SEMANTIC_INDEX_VERSION_V2: u8 = 2;
@@ -3767,7 +3753,7 @@ fn probe_onnx_runtime(load_path: Option<&Path>, shown: &str) -> Result<(), Strin
                 };
                 return Err(format!(
                     "{ONNX_RUNTIME_MISSING_PREFIX} dlopen('{shown}') failed: {msg}. \
-                     Run `npx @cortexkit/aft doctor --fix` to install it."
+                     Run `ck doctor` to check the installation."
                 ));
             }
 
@@ -3867,7 +3853,7 @@ fn probe_onnx_runtime(load_path: Option<&Path>, shown: &str) -> Result<(), Strin
                 let err = std::io::Error::last_os_error();
                 return Err(format!(
                     "{ONNX_RUNTIME_MISSING_PREFIX} LoadLibraryExW('{}') failed: {}. \
-                     Run `npx @cortexkit/aft doctor --fix` to install it.",
+                     Run `ck doctor` to check the installation.",
                     lib_name, err
                 ));
             }
@@ -13662,7 +13648,7 @@ public class Greeter {
         );
 
         assert!(message.starts_with(ONNX_RUNTIME_MISSING_PREFIX));
-        assert!(message.contains("npx @cortexkit/aft doctor --fix"));
+        assert!(message.contains("`ck doctor`"));
         assert!(message.contains("Original error:"));
     }
 
@@ -13876,12 +13862,7 @@ public class Greeter {
         );
     }
 
-    /// The hint must not answer "can AFT download the runtime here?" itself.
-    /// That question has one owner (`isOrtAutoDownloadSupported` in
-    /// packages/aft-bridge/src/onnx-runtime.ts, asked by the CLI before it
-    /// prints anything manual), and the daemon cannot reach it. The old hint
-    /// guessed: it listed brew/apt/PATH instructions and then said the download
-    /// was automatic, which is wrong advice on every platform AFT downloads for.
+    /// The hint must work whether or not a managed download exists for the platform.
     #[test]
     fn onnx_install_hint_leaves_the_platform_question_to_its_one_owner() {
         let hint = ONNX_RUNTIME_INSTALL_HINT;
@@ -13893,8 +13874,8 @@ public class Greeter {
             );
         }
         assert!(
-            hint.contains("npx @cortexkit/aft doctor --fix"),
-            "hint must name the command that installs the runtime, not just one that diagnoses: {hint}"
+            hint.contains("`ck doctor`"),
+            "hint must name the command that diagnoses the runtime: {hint}"
         );
         // Readers classify by this prefix; the hint is one of the messages they
         // classify, so it has to carry it.
@@ -15768,14 +15749,9 @@ public class Greeter {
         assert!(normalize_base_url("http://127.0.0.1:9999").is_ok());
         assert!(normalize_base_url("http://localhost:8080").is_ok());
     }
-    /// Pin the user-facing wording of the ONNX version-mismatch error.
-    /// The auto-fix path MUST be listed first because it's the only safe
-    /// option that doesn't require sudo or risk breaking other apps that
-    /// link the system library. Regression of any of these strings would
-    /// either mislead users (system rm before auto-fix) or break the
-    /// `aft doctor --fix` discovery path.
+    /// Check the diagnosis before suggesting changes that may affect other apps.
     #[test]
-    fn ort_mismatch_message_recommends_auto_fix_first() {
+    fn ort_mismatch_message_recommends_diagnostics_first() {
         let msg =
             format_ort_version_mismatch("1.9.0", "/usr/lib/x86_64-linux-gnu/libonnxruntime.so");
 
@@ -15790,23 +15766,14 @@ public class Greeter {
         );
         assert!(msg.contains("v1.20+"), "should state requirement: {msg}");
 
-        // Solution ordering: auto-fix is #1, system rm is #2, install is #3.
-        let auto_fix_pos = msg
-            .find("Auto-fix")
-            .expect("Auto-fix solution missing — users won't discover --fix");
+        let doctor_pos = msg.find("`ck doctor`").expect("diagnostic command missing");
         let remove_pos = msg
             .find("Remove the old library")
             .expect("system-rm solution missing");
-        assert!(
-            auto_fix_pos < remove_pos,
-            "Auto-fix must come before manual rm — see PR comment thread"
-        );
-
-        // The auto-fix command must be runnable as-is on a fresh system.
-        assert!(
-            msg.contains("npx @cortexkit/aft doctor --fix"),
-            "auto-fix command must be present and copy-pasteable: {msg}"
-        );
+        let install_pos = msg
+            .find("install ONNX Runtime")
+            .expect("manual install missing");
+        assert!(doctor_pos < remove_pos && remove_pos < install_pos, "{msg}");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -15835,12 +15802,9 @@ public class Greeter {
         let msg = format_ort_version_mismatch("1.9.0", "/opt/homebrew/lib/libonnxruntime.dylib");
         assert!(msg.contains("v1.9.0"));
         assert!(msg.contains("/opt/homebrew/lib/libonnxruntime.dylib"));
-        // The dylib path must appear in the auto-fix paragraph (single
-        // quotes around it) AND in the manual-rm paragraph; verify
-        // both placements survived the format string.
         assert!(
-            msg.contains("'/opt/homebrew/lib/libonnxruntime.dylib'"),
-            "system path should be quoted in the auto-fix sentence: {msg}"
+            msg.contains("without changing '/opt/homebrew/lib/libonnxruntime.dylib'"),
+            "system path should be quoted in the diagnostic step: {msg}"
         );
     }
 

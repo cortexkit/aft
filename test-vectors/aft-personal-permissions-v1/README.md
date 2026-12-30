@@ -1,25 +1,20 @@
 # Personal permission samples
 
-These samples run through the OpenCode and Pi tool registrations with a fake
-host and a real AFT binary. Paths in the recording use `/harness-fixture` for
-the project and `/harness-outside` for the neighbouring checkout. The Pi files
-record what the person sees, not the ordinary questions its adapter answers
-without putting up a dialog. OpenCode files record the permission arguments it
-hands to the host, including the `shell` action used in OpenCode 2.
+These are frozen AFT 0.82.0 recordings from OpenCode and Pi tool registrations
+with a fake host and a real AFT binary. Paths use `/harness-fixture` for the
+project and `/harness-outside` for the neighbouring checkout.
 
-To record against a built `target/debug/aft`, build the bridge and run:
+- Each `opencode/*.json` file records the permission arguments for the named
+  case, including the OpenCode 2 `shell` action. Rust replays these files in
+  `personal_trial_opencode_plugin_vectors`.
+- Each `pi/*.json` file records what the person sees in the named case, not
+  the ordinary questions answered without a dialog. Rust replays these files
+  in `personal_trial_pi_plugin_vectors`.
 
-```sh
-bun run --cwd packages/aft-bridge build
-AFT_WRITE_PERSONAL_PERMISSION_VECTORS=1 bun test packages/opencode-plugin/src/__tests__/e2e/personal-permission-vectors.test.ts packages/pi-plugin/src/__tests__/e2e/personal-permission-vectors.test.ts
-```
-
-Leave `AFT_WRITE_PERSONAL_PERMISSION_VECTORS` unset to compare without
-overwriting the samples. Set `AFT_PERSONAL_VECTOR_BINARY` to use a different
-local AFT binary or `AFT_PERSONAL_PERMISSION_VECTORS_DIR` to write the
-recordings in a different directory. No fixture talks to GitHub: the fixture
-`gh` can only return the existing comment, and a denied publishing call must
-not invoke even that.
+Both tests live in
+[`personal/vectors.rs`](../../crates/aft/tests/integration/subc_bridge_test/personal/vectors.rs).
+No fixture talks to GitHub. The fixture `gh` can only return the existing
+comment, and a denied publishing call must not invoke even that.
 
 ## Text sent to a running terminal
 
