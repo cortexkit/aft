@@ -14,7 +14,10 @@ use std::path::PathBuf;
 use aft_base::network_share::apply_rule_on_every_system;
 use serde_json::{json, Value};
 
-use super::*;
+use crate::dispatch::dispatch;
+use aft::config::Config;
+use aft::context::AppContext;
+use aft::protocol::RawRequest;
 
 const SOURCE: &str = "pub fn alpha() -> u32 {\n    beta()\n}\n\npub fn beta() -> u32 {\n    1\n}\n";
 

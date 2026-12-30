@@ -126,7 +126,8 @@ select_path() {
     crates/aft-edit/src/lib.rs|crates/aft-github/src/lib.rs|crates/aft-index/src/lib.rs|\
     crates/aft-inspect/src/lib.rs|crates/aft-shell/src/lib.rs)
       shared=1 ;;
-    crates/aft/src/main.rs)
+    crates/aft/src/main.rs|crates/aft/src/startup.rs|crates/aft/src/dispatch.rs|\
+    crates/aft/src/signals.rs|crates/aft/src/pipe/*)
       add_job bin aft '' ;;
     crates/aft/src/*.rs|crates/aft-engine/src/*.rs|crates/aft-tools/src/*.rs|crates/aft-subc/src/*.rs|\
     crates/aft-edit/src/*.rs|crates/aft-github/src/*.rs|crates/aft-index/src/*.rs|\

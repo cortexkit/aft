@@ -11,7 +11,7 @@ fn canonical_operation() -> &'static str {
 fn canonical_name_fixture_matches_the_management_operation() {
     assert_eq!(HEALTH_DIGEST_OPERATION, canonical_operation());
 
-    let main_source = include_str!("../src/main.rs");
+    let main_source = include_str!("../src/dispatch.rs");
     assert_eq!(
         main_source
             .matches("aft::commands::health_digest::HEALTH_DIGEST_OPERATION =>")

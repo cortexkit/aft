@@ -312,7 +312,7 @@ fn search_and_outline_translate_every_supported_include_tests_true_shape() {
 
 #[test]
 fn main_dispatch_has_no_agent_edit_or_search_aliases() {
-    let src = include_str!("../../src/main.rs");
+    let src = include_str!("../../src/dispatch.rs");
     for pat in ["\"edit\" =>", "\"search\" =>"] {
         assert!(
             !src.contains(pat),
