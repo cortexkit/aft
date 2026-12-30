@@ -4554,7 +4554,8 @@ async fn live_patch_alias_executes_legacy_pins() {
         let reply = response_json(&frame);
         assert_eq!(frame.header.ty, FrameType::Response, "{pin}: {reply}");
         assert_eq!(
-            std::fs::read_to_string(root.path().join("project").join(path)).unwrap(),
+            std::fs::read_to_string(root.path().join("project").join(path))
+                .unwrap_or_else(|error| panic!("{pin}: {error}: {reply}")),
             "written by patch\n",
             "{pin}: {reply}"
         );

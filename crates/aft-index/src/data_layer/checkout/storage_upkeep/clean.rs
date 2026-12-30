@@ -71,6 +71,20 @@ impl Victim {
     }
 }
 
+/// The victims that free the most, as long as what is still read of them fits
+/// into `room` bytes. One that is too large doesn't stop the smaller ones.
+fn fitting(mut victims: Vec<Victim>, mut room: u64) -> Vec<Victim> {
+    victims.sort_unstable_by_key(|victim| (std::cmp::Reverse(victim.freed()), victim.place));
+    victims.retain(|victim| {
+        let fits = victim.live <= room;
+        if fits {
+            room -= victim.live;
+        }
+        fits
+    });
+    victims
+}
+
 #[derive(Debug)]
 pub(super) struct Cleaned {
     pub victims: Vec<SegmentId>,
@@ -175,21 +189,9 @@ pub(super) fn survey(
             victims.push(Victim { place, len, live });
         }
     }
-    victims.sort_unstable_by_key(|victim| (std::cmp::Reverse(victim.freed()), victim.place));
     // The estimate can be too low, so half of the limit stays free for that.
-    let estimate_limit = limits.max_written / 2;
-    let mut copied = 0;
-    let mut freed = 0;
-    let mut selected = Vec::new();
-    for victim in victims {
-        if victim.live > estimate_limit.saturating_sub(copied) {
-            break;
-        }
-        copied += victim.live;
-        freed += victim.freed();
-        selected.push(victim);
-    }
-    if freed < limits.min_freed {
+    let selected = fitting(victims, limits.max_written / 2);
+    if selected.iter().map(Victim::freed).sum::<u64>() < limits.min_freed {
         return Ok(Survey::Empty(retry_at));
     }
     // Check even the unread blocks of a victim. Do not repair corruption by
@@ -363,5 +365,29 @@ impl Plan {
             Err(DataError::DiskFullWaiting) => Ok(Written::Busy),
             result => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_segment_that_does_not_fit_leaves_room_for_smaller_ones() {
+        let segment = |place, len, live| Victim { place, len, live };
+        let places = |victims: Vec<Victim>, room| {
+            let chosen = fitting(victims, room);
+            chosen.iter().map(|victim| victim.place).collect::<Vec<_>>()
+        };
+        let segments = || {
+            vec![
+                segment(0, 1 << 27, 1 << 20),
+                segment(1, 1 << 30, 50 << 20),
+                segment(2, 1 << 28, 2 << 20),
+            ]
+        };
+        assert_eq!(places(segments(), 32 << 20), [2, 0]);
+        assert_eq!(places(segments(), 52 << 20), [1, 2]);
+        assert_eq!(places(segments(), 1 << 30), [1, 2, 0]);
     }
 }
