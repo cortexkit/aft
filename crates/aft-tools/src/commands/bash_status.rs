@@ -632,6 +632,7 @@ pub(crate) fn append_ending_notices(
     crate::bash_background::sandbox_refusal::append_notices(
         &mut snapshot.output_preview,
         snapshot.app_launch_blocked,
+        snapshot.escape_advice,
         snapshot.missed_login.as_ref(),
         snapshot.saved_key_write_refused,
         snapshot.macos_exec_refusal,

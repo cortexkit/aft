@@ -52,41 +52,47 @@ pub fn submit_deferred_bash(
 ) {
     let reply_budget = reply_budget.into();
     metrics.set_bash_unanswered_deadline(route, corr, reply_budget.deadline);
-    let escape = consent::sandbox_escape::argument(&arguments).is_some();
     let identity = secret_consent::current_identity();
-    if escape {
+    let escape = if consent::sandbox_escape::argument(&arguments).is_some() {
         use aft_engine::sandbox_spawn::sandbox_escape::{NO_CARD, REFUSED_CODE};
-        let refusal = match identity.as_ref() {
-            Some(identity) => consent::sandbox_escape::preflight_response(
-                executor,
-                identity,
-                &request_id,
-                &arguments,
-            ),
-            None => Some(Response::error(&request_id, REFUSED_CODE, NO_CARD)),
-        };
-        if let Some(response) = refusal {
-            let result = bash_result_from_response(response, &format_context);
-            let completion_tx = completion_tx.clone();
-            let metrics = metrics.clone();
-            tokio::spawn(async move {
-                send_bash_deferred_completion(
-                    &completion_tx,
-                    &metrics,
-                    route,
-                    corr,
-                    flags,
-                    ver,
-                    root,
-                    request_id,
-                    Some(result),
-                    false,
+        let check = identity.as_ref().map_or_else(
+            || Err(Response::error(&request_id, REFUSED_CODE, NO_CARD)),
+            |identity| {
+                consent::sandbox_escape::preflight_for_call(
+                    executor,
+                    identity,
+                    &request_id,
+                    &arguments,
                 )
-                .await;
-            });
-            return;
+            },
+        );
+        match check {
+            Ok(escape) => escape,
+            Err(response) => {
+                let result = bash_result_from_response(response, &format_context);
+                let completion_tx = completion_tx.clone();
+                let metrics = metrics.clone();
+                tokio::spawn(async move {
+                    send_bash_deferred_completion(
+                        &completion_tx,
+                        &metrics,
+                        route,
+                        corr,
+                        flags,
+                        ver,
+                        root,
+                        request_id,
+                        Some(result),
+                        false,
+                    )
+                    .await;
+                });
+                return;
+            }
         }
-    }
+    } else {
+        false
+    };
     // A sudo command waits for the person before it starts. Submit it as a call
     // that can be held, so the wait takes no startup time and no executor lane.
     #[cfg(unix)]

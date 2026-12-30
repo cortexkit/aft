@@ -2,13 +2,26 @@
 //! whose bash schema has that argument.
 
 use super::*;
+use aft_engine::bash_background::closed_login::MissedLogin;
 use aft_engine::bash_background::persistence::{
     read_task, resolve_task_layout, session_tasks_dir, PersistedTask,
 };
 
 /// Run a command in the session's sandbox and return its record.
-async fn run(f: &Fixture, identity: &RouteIdentity, name: &str) -> PersistedTask {
-    let (completed, _touched) = submit_scoped_bash(f, identity, name, json!({"command": "exit 3"}));
+async fn run(
+    f: &Fixture,
+    identity: &RouteIdentity,
+    name: &str,
+    pin: Option<String>,
+) -> PersistedTask {
+    let (completed, _touched) = submit_head_dispatch(
+        f,
+        identity,
+        name,
+        json!({"command": "exit 3"}),
+        pin,
+        |req, ctx| crate::commands::bash::handle(&req, ctx),
+    );
     let done = escape_reply(completed).await;
     let response = done.response_for_test();
     assert_eq!(response.data["exit_code"], 3, "{response:?}");
@@ -66,14 +79,47 @@ async fn closed_login_line_offers_escape_where_the_schema_does() {
             offered,
             "{name}"
         );
-        let task = run(&f, identity, name).await;
+        let task = run(&f, identity, name, Some(shell_catalog_pin(bash))).await;
         let closed = task.closed_logins.expect(name);
-        assert_eq!(closed.can_ask, offered, "{name}");
+        let line = MissedLogin::Place {
+            place: "~/.ssh".into(),
+            escape_advice: closed.escape_advice,
+        }
+        .notice();
+        assert_eq!(
+            line.contains("with escape_sandbox"),
+            offered,
+            "{name}: {line}"
+        );
         assert!(!closed.gh_broker && !closed.git_cards, "{name}");
+    }
+    // The old head schema without the argument has the same digest as the
+    // schema still offered to a session that can't file a card.
+    let no_argument = shell_catalog_pin(&shell_catalog_entry(&f, &f.worker));
+    for (name, pin, suffix) in [
+        (
+            "closed-login-old-head",
+            Some(no_argument),
+            "ask the person to run the command.",
+        ),
+        (
+            "closed-login-pinless-head",
+            None,
+            "if your shell tool has no `escape_sandbox`, ask them to run it.",
+        ),
+    ] {
+        let task = run(&f, &head, name, pin).await;
+        let line = MissedLogin::Place {
+            place: "~/.ssh".into(),
+            escape_advice: task.closed_logins.expect(name).escape_advice,
+        }
+        .notice();
+        assert!(line.ends_with(suffix), "{name}: {line}");
+        assert!(!line.contains("with escape_sandbox"), "{name}: {line}");
     }
     // At `off` the logins are open.
     f.ctx
         .update_config(|config| config.sandbox.profile.head = SandboxMode::Off);
-    let task = run(&f, &head, "closed-login-off").await;
+    let task = run(&f, &head, "closed-login-off", None).await;
     assert_eq!(task.closed_logins, None);
 }
