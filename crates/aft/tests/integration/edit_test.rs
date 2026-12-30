@@ -2131,7 +2131,7 @@ fn batch_overlapping_ranges_returns_overlapping_edits_error() {
     assert_eq!(resp["code"], "overlapping_edits");
     assert_eq!(
         resp["message"],
-        "batch: edits overlap — edit at bytes [2..6) overlaps with edit at bytes [3..7)"
+        "edits[0] (lines 1-1) and edits[1] (lines 1-1) overlap. Combine them into one edit; every edit is matched against the file as it was before the call."
     );
     assert_eq!(fs::read_to_string(&target).unwrap(), original);
 
