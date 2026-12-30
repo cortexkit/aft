@@ -91,6 +91,10 @@ pub(super) async fn run_module_loop_with_task_scopes(
         Arc::clone(&dispatch_path_metrics),
     );
     let (ledger_edge, mut ledger_ready_rx) = tool_provider::LedgerEdge::new();
+    #[cfg(all(test, unix))]
+    let _ = consent_withdraw_wire_tests::TEST_LEDGER_EDGE.try_with(|slot| {
+        assert!(slot.set(Arc::downgrade(&ledger_edge)).is_ok());
+    });
     let raw_writer_tx = writer_tx.clone();
     let (writer_tx, mut ledger_writer_task) = ledger_edge.proxy(
         writer_tx,
