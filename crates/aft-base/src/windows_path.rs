@@ -111,6 +111,33 @@ pub fn normalize_windows_path(path: &Path) -> PathBuf {
     PathBuf::from(normalized)
 }
 
+/// Expand short (8.3) path components without replacing a link's name with its target.
+/// This is only a comparison spelling, not a resolved permission identity.
+#[cfg(windows)]
+pub(crate) fn long_path_spelling(path: &Path) -> Option<PathBuf> {
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+    };
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+
+    let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return None;
+    }
+    name.push(0);
+    // The sizing call accepts a null output pointer. The second call gets a
+    // buffer of exactly that size, including room for the terminating nul.
+    let size = unsafe { GetLongPathNameW(name.as_ptr(), std::ptr::null_mut(), 0) };
+    if size == 0 {
+        return None;
+    }
+    let mut expanded = vec![0; size as usize];
+    let written = unsafe { GetLongPathNameW(name.as_ptr(), expanded.as_mut_ptr(), size) };
+    (written != 0 && written < size)
+        .then(|| PathBuf::from(OsString::from_wide(&expanded[..written as usize])))
+}
+
 /// String form of the strict verbatim-prefix conversion, for APIs that require a command line
 /// or URI rather than a [`Path`].
 pub fn non_verbatim_path_text(path: &str) -> Option<String> {

@@ -67,17 +67,81 @@ fn collect_paths(
 }
 
 fn eligible_as_shown(path: &Path, home: &Path) -> DirectoryScopeAnswer {
+    eligible_as_shown_with(path, home, directory_is_root_alias)
+}
+
+pub(super) fn eligible_as_shown_with(
+    path: &Path,
+    home: &Path,
+    root_alias_check: impl Fn(&Path, &Path) -> Option<bool>,
+) -> DirectoryScopeAnswer {
+    use std::io::ErrorKind::NotFound;
+
     // Eligibility takes canonical paths. Don't offer a link as if its text
     // were a folder, or save a link's new target after the answer comes back.
     let resolved =
         aft_base::policy_path::try_policy_path(path).map_err(|_| "directory identity unknown")?;
-    if resolved != path
+    if !aft_base::policy_path::advertised_matches_resolved(path, &resolved)
         || home.starts_with(&resolved)
-        || !std::fs::metadata(&resolved).is_ok_and(|entry| entry.is_dir())
     {
         return Ok(false);
     }
-    probe_directory_scope_at_home(&resolved, home, directory_is_root_alias)
+    match std::fs::symlink_metadata(path) {
+        Ok(entry) if entry.is_dir() => {
+            probe_directory_scope_at_home(&resolved, home, root_alias_check)
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == NotFound => {
+            if resolved.as_os_str() != path.as_os_str() {
+                return Ok(false);
+            }
+            for ancestor in path.ancestors().skip(1) {
+                // A dangling link is an entry, not a missing path component.
+                match std::fs::symlink_metadata(ancestor) {
+                    Ok(entry) if entry.is_dir() => {
+                        return missing_directory_is_narrow(path, home, ancestor, root_alias_check);
+                    }
+                    Ok(_) => return Ok(false),
+                    Err(error) if error.kind() == NotFound => {}
+                    Err(_) => return Err("directory metadata unavailable"),
+                }
+            }
+            Err("existing directory ancestor unknown")
+        }
+        Err(_) => Err("directory metadata unavailable"),
+    }
+}
+
+fn missing_directory_is_narrow(
+    path: &Path,
+    home: &Path,
+    ancestor: &Path,
+    root_alias_check: impl Fn(&Path, &Path) -> Option<bool>,
+) -> DirectoryScopeAnswer {
+    let resolved = aft_base::policy_path::try_policy_path(ancestor)
+        .map_err(|_| "directory ancestor identity unknown")?;
+    if resolved.as_os_str() != ancestor.as_os_str()
+        || aft_base::path_identity::directory_is_system_tree(ancestor)
+    {
+        return Ok(false);
+    }
+    // Measure breadth at the offered path, not at the existing ancestor:
+    // home and volume-level folders may contain eligible missing children.
+    let (volume, _) = crate::volume::volume_anchor(ancestor).ok_or("volume identity unknown")?;
+    let volume =
+        aft_base::policy_path::try_policy_path(&volume).map_err(|_| "volume identity unknown")?;
+    if !directory_scope_is_narrow(path, home, &volume) {
+        return Ok(false);
+    }
+    let root = ancestor.ancestors().last().unwrap_or(ancestor);
+    if root_alias_check(ancestor, root).ok_or("root alias identity unknown or scan unavailable")?
+        || (root != volume
+            && root_alias_check(ancestor, &volume)
+                .ok_or("volume alias identity unknown or scan unavailable")?)
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Resolve the chosen folder again without reusing any eligibility result
@@ -97,6 +161,111 @@ pub fn recheck_folder_choice(folder: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_folder_scope_suggests_parent_unless_there_is_a_repository() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = crate::policy_path::policy_path(sandbox.path());
+        let home = root.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let repo = home.join("papers");
+        let parent = repo.join("letters/2026");
+        let suggest = |path| head_folder_at_home(path, &home, |_, _| Some(false)).unwrap();
+
+        assert_eq!(
+            suggest(&parent),
+            Some(parent.clone()),
+            "all below home missing"
+        );
+        std::fs::create_dir(&repo).unwrap();
+        assert_eq!(
+            suggest(&parent),
+            Some(parent.clone()),
+            "some below home missing"
+        );
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        assert_eq!(suggest(&parent), Some(repo.clone()));
+        assert_eq!(
+            collect_paths(Some(&parent), &repo, &home, |path| {
+                eligible_as_shown_with(path, &home, |_, _| Some(false))
+            }),
+            Some(vec![
+                parent.clone(),
+                parent.parent().unwrap().to_path_buf(),
+                repo
+            ])
+        );
+
+        let outside_home = root.join("other/letters");
+        assert_eq!(suggest(&outside_home), Some(outside_home.clone()));
+        assert_eq!(suggest(&home), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_folder_scope_refuses_links_and_system_trees() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = crate::policy_path::policy_path(sandbox.path());
+        let home = root.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let link = home.join("link");
+        let real = home.join("real");
+        symlink(&real, &link).unwrap();
+        let eligible = |path| eligible_as_shown_with(path, &home, |_, _| Some(false));
+        assert_eq!(eligible(&link), Ok(false), "dangling final component");
+        assert_eq!(
+            eligible(&link.join("missing")),
+            Ok(false),
+            "dangling ancestor"
+        );
+        std::fs::create_dir(&real).unwrap();
+        assert_eq!(
+            eligible(&link.join("missing")),
+            Ok(false),
+            "link in existing part"
+        );
+
+        let system = crate::policy_path::policy_path(Path::new("/etc"));
+        let name = sandbox.path().file_name().unwrap();
+        assert_eq!(eligible(&system.join(name)), Ok(false));
+        assert_eq!(
+            eligible_as_shown_with(&real.join("missing"), &home, |path, _| Some(path == real)),
+            Ok(false),
+            "existing ancestor is a root alias"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_folder_scope_allows_second_level_but_not_root_level() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let name = sandbox.path().file_name().unwrap();
+        let home = Path::new("/home/alice");
+        let eligible = |path| eligible_as_shown_with(path, home, |_, _| Some(false));
+        let missing = Path::new("/tmp").join(name).with_extension("missing");
+        assert_eq!(eligible(&missing), Ok(true));
+        assert_eq!(eligible(&Path::new("/").join(name)), Ok(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_choice_recheck_allows_missing_or_real_folder_but_not_link() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = crate::policy_path::policy_path(sandbox.path());
+        let folder = root.join("missing");
+        assert!(recheck_folder_choice(&folder));
+        std::fs::create_dir(&folder).unwrap();
+        assert!(recheck_folder_choice(&folder));
+        let target = root.join("target");
+        std::fs::rename(&folder, &target).unwrap();
+        symlink(&target, &folder).unwrap();
+        assert!(!recheck_folder_choice(&folder));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -184,16 +353,18 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn folder_choice_windows_drive_and_share_never_offer_the_volume() {
-        for (file, home, wide, narrow) in [
+        for (file, home, volume, wide, narrow) in [
             (
                 r"C:\Users\Alice\Work\Repo\x.rs",
                 r"C:\Users\Alice",
+                r"C:\",
                 r"C:\Users\Alice\Work",
                 r"C:\Users\Alice\Work\Repo",
             ),
             (
                 r"\\server\share\Users\Work\Repo\x.rs",
                 r"C:\Users\Alice",
+                r"\\server\share\",
                 r"\\server\share\Users\Work",
                 r"\\server\share\Users\Work\Repo",
             ),
@@ -202,7 +373,13 @@ mod tests {
                 Path::new(file).parent(),
                 Path::new(wide),
                 Path::new(home),
-                |path| Ok(path.parent().and_then(Path::parent).is_some()),
+                |path| {
+                    Ok(directory_scope_is_narrow(
+                        path,
+                        Path::new(home),
+                        Path::new(volume),
+                    ))
+                },
             );
             assert_eq!(
                 actual,
