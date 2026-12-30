@@ -1,1 +1,0 @@
-- A tool call's page in Alfonso knows which file a name or a found line belongs to, so the next version of the app can open it there.

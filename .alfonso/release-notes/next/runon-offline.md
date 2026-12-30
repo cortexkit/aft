@@ -1,1 +1,0 @@
-- An agent can say that a build needs no internet (`runon: "linux,offline"`). Such a build can start on more servers, so it often waits less. Requires Remote Builds 0.1.1 or newer.
