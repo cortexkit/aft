@@ -36,6 +36,9 @@ impl Fixture {
         // The helper deploys the fixture binary on the temp filesystem so
         // each task can link it in its startup image instead of copying it.
         let binary = aft_binary::aft_binary();
+        // A command with a password to mask gets AFT's own program as the
+        // reader of its output, and this test program isn't that.
+        aft::local_secret::output_reader::use_program_for_test(binary.clone());
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         let storage = root.path().join("storage");

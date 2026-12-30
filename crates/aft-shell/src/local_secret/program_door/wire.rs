@@ -259,7 +259,7 @@ pub enum Reply {
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Stop {
-    /// The frame was invalid, so there is no request to display.
+    /// The frame was invalid, or AFT failed while it prepared the start.
     Protocol,
     /// The client uses its own program name even when the frame wasn't read.
     TooLong,

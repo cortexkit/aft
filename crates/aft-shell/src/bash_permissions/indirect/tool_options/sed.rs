@@ -24,7 +24,12 @@ fn check_args(mut args: Words<'_>, bsd: bool) -> Known<()> {
             value
         } else {
             prefix = decode_literal_prefix(&arg.raw);
-            if flags && (!arg.is_scalar() || matches!(prefix.as_str(), "" | "-" | "--")) {
+            // Bash puts the home folder's full path in place of an unquoted
+            // `~`, so this word is never an option. A line that gives HOME
+            // another value is refused before this check.
+            let home_path = arg.raw == "~" || arg.raw.starts_with("~/");
+            let may_be_option = !home_path && matches!(prefix.as_str(), "" | "-" | "--");
+            if flags && (!arg.is_scalar() || may_be_option) {
                 return Err(());
             }
             &prefix

@@ -1319,7 +1319,7 @@ impl BgTaskRegistry {
         #[cfg(unix)]
         if super::program_starts::restore_door_results(&mut metadata, &paths) {
             if let Err(error) = self.persist_task(&paths, &metadata) {
-                crate::slog_warn!("program door: could not checkpoint recovered results: {error}");
+                tracing::warn!(error = %error, "the recovered results of started programs could not be saved");
             }
         }
         if metadata.remote.is_some() && metadata.is_terminal() {

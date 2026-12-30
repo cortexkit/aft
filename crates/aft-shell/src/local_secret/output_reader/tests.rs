@@ -39,7 +39,7 @@ fn output_reader_keeps_masking_both_pipes_after_control_owner_leaves() {
         result.unwrap();
         largest
     });
-    let mut control = Control::ready(parent).unwrap();
+    let mut control = Control::ready(parent, || Ok(false)).unwrap();
     control.install(FIRST_ID, FIRST).unwrap();
     write_out.write_all(FIRST).unwrap();
     // Both existing streams must have installed the new mask before release.
@@ -87,10 +87,25 @@ fn output_reader_keeps_masking_both_pipes_after_control_owner_leaves() {
 fn output_reader_does_not_accept_an_acknowledgment_after_timeout() {
     let (parent, peer) = UnixDatagram::pair().unwrap();
     peer.send(READY).unwrap();
-    let mut control = Control::ready(parent).unwrap();
+    let mut control = Control::ready(parent, || Ok(false)).unwrap();
     let start = Instant::now();
     assert!(control.install(FIRST_ID, FIRST).is_err());
     assert!(start.elapsed() < START_LIMIT);
     let _ = peer.send(INSTALLED);
     assert!(control.install(NEXT_ID, NEXT).is_err());
+}
+
+#[test]
+fn output_reader_that_ends_at_its_start_is_noticed_at_once() {
+    let (parent, peer) = UnixDatagram::pair().unwrap();
+    let start = Instant::now();
+    let error = Control::ready(parent, || Ok(true)).err().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(error.to_string().contains("ended"), "{error}");
+    drop(peer);
+
+    // It said that it's ready and ended right after.
+    let (parent, peer) = UnixDatagram::pair().unwrap();
+    peer.send(READY).unwrap();
+    assert!(Control::ready(parent, || Ok(true)).is_ok());
 }

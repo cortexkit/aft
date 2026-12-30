@@ -76,6 +76,16 @@ pub fn cortexkit_user_config_path() -> Option<PathBuf> {
     Some(selected_user_config_path(&canonical, legacy.as_deref()))
 }
 
+/// Both user settings names at each location, without selecting or migrating a
+/// file. Cache cleanup must protect settings used by the module and the plugins.
+pub fn user_config_paths_for_cache_cleanup() -> impl Iterator<Item = PathBuf> {
+    let (canonical, legacy) = user_config_paths();
+    std::iter::once(canonical).chain(legacy).flat_map(|shared| {
+        let module = shared.with_file_name(MODULE_USER_CONFIG_NAME);
+        [shared, module]
+    })
+}
+
 pub(crate) fn is_legacy_user_config_path(path: &Path) -> bool {
     user_config_paths().1.as_deref() == Some(path)
 }

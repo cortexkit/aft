@@ -13,28 +13,21 @@ pub(crate) struct Started {
 }
 
 pub(crate) fn spawn(outputs: [File; 2], lock: File) -> io::Result<Started> {
-    #[cfg(feature = "test-support")]
-    if let Some(executable) = TEST_IMAGE.with(|slot| slot.borrow().clone()) {
-        return spawn_at(&executable, outputs, lock);
+    #[cfg(feature = "test-hooks")]
+    if let Some(program) = TEST_PROGRAM.get() {
+        return spawn_at(program, outputs, lock);
     }
     spawn_at(&crate::pinned_executable::path()?, outputs, lock)
 }
 
-#[cfg(feature = "test-support")]
-thread_local! {
-    static TEST_IMAGE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
-}
+#[cfg(feature = "test-hooks")]
+static TEST_PROGRAM: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-#[cfg(feature = "test-support")]
-pub fn with_test_image<T>(path: &Path, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<std::path::PathBuf>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            TEST_IMAGE.with(|slot| slot.replace(self.0.take()));
-        }
-    }
-    let _restore = Restore(TEST_IMAGE.with(|slot| slot.replace(Some(path.to_path_buf()))));
-    run()
+/// The reader is AFT's own program. A test program that starts commands isn't
+/// that program and names it here.
+#[cfg(feature = "test-hooks")]
+pub fn use_program_for_test(program: std::path::PathBuf) {
+    TEST_PROGRAM.get_or_init(|| program);
 }
 
 fn spawn_at(executable: &Path, outputs: [File; 2], lock: File) -> io::Result<Started> {
@@ -80,7 +73,7 @@ fn spawn_at(executable: &Path, outputs: [File; 2], lock: File) -> io::Result<Sta
     // Drop the parent's copy; the reader has the only handle that may hold
     // this lock. The completion probe opens the file separately.
     drop(lock);
-    match Control::ready(control) {
+    match Control::ready(control, || Ok(child.try_wait()?.is_some())) {
         Ok(control) => Ok(Started {
             control,
             writers,

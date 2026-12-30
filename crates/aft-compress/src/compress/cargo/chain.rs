@@ -5,24 +5,63 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// Recognize literal commands only. In particular, an `&&` inside a shell
-/// word, substitution or comment must never turn mixed output into Cargo output.
+/// Recognize two or more Cargo commands joined by `&&`, `||`, `;` or line ends,
+/// with nothing else between them than shell settings, assignments, `exit` and
+/// `echo`. A pipe, a substitution or any other program makes the output mixed,
+/// and then nothing is left out.
 fn cargo_chain(command: &str) -> bool {
-    command.contains("&&")
-        && command.split("&&").all(|stage| {
-            if !stage
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b" \t_+-./:=,@".contains(&b))
-            {
-                return false;
+    // A quoted text without anything the shell would act on is one plain word.
+    static QUOTED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""[A-Za-z0-9 _+\-./:=,@]*""#).unwrap());
+    static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;\n]").unwrap());
+    let command = QUOTED.replace_all(command, "quoted");
+    let mut cargo_commands = 0;
+    for stage in SEPARATOR.split(&command) {
+        let mut words = stage
+            .split_ascii_whitespace()
+            .skip_while(|word| is_assignment(word))
+            .peekable();
+        match words.peek() {
+            None => continue,
+            Some(&"exit") => {
+                if words.any(|word| !word.bytes().all(|b| is_plain(b) || b == b'$')) {
+                    return false;
+                }
+                continue;
             }
-            let mut words = stage.split_ascii_whitespace();
-            if words.next() != Some("cargo") {
-                return false;
+            _ => {}
+        }
+        if !stage.bytes().all(|b| is_plain(b) || b" \t".contains(&b)) {
+            return false;
+        }
+        match words.next() {
+            Some("set" | "echo") => {}
+            Some("cargo") => {
+                let subcommand = words.find(|word| !word.starts_with('+'));
+                if !matches!(
+                    subcommand,
+                    Some("build" | "check" | "clippy" | "test" | "fmt")
+                ) {
+                    return false;
+                }
+                cargo_commands += 1;
             }
-            let subcommand = words.find(|word| !word.starts_with('+'));
-            matches!(subcommand, Some("build" | "check" | "clippy" | "test"))
-        })
+            _ => return false,
+        }
+    }
+    cargo_commands > 1
+}
+
+fn is_plain(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"_+-./:=,@".contains(&byte)
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, value)| {
+        !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && value.bytes().all(is_plain)
+    })
 }
 
 pub(in crate::compress) fn without_progress<'a>(command: &str, output: &'a str) -> Cow<'a, str> {
@@ -67,7 +106,13 @@ mod tests {
         let tests = "running 13 tests\ntest result: ok. 13 passed; 0 failed\n";
         let summary = "    Finished `test` profile in 5s\nwarning: keep me\n    Finished `dev` profile in 1m 19s\n";
         let output = format!("{tests}{}{summary}", progress());
-        for command in [COMMAND, "cargo +stable check&&cargo test && cargo build"] {
+        for command in [
+            COMMAND,
+            "cargo +stable check&&cargo test && cargo build",
+            "set -e; cargo fmt --all --check; cargo test --lib -- one::; cargo clippy --tests -- -D warnings",
+            "rc=0; cargo test -p a -- b || rc=1; RUSTFLAGS=\"-D warnings\" cargo check -q || rc=1; exit $rc",
+            "set -euo pipefail\ncargo test\necho tested\ncargo clippy\n",
+        ] {
             let result = compress_with_registry_exit_code(
                 command,
                 &output,
@@ -93,8 +138,10 @@ mod tests {
             (COMMAND, Some(1)),
             ("cargo test && printf done", Some(0)),
             ("cargo check | head && cargo test", Some(0)),
-            ("cargo build && cargo test; echo done", Some(0)),
-            ("cargo test || cargo clippy", Some(0)),
+            ("cargo build && cargo test; ./report", Some(0)),
+            ("cargo test; cargo clippy 2>&1 | tail -3", Some(0)),
+            ("rc=$(cargo build); cargo test", Some(0)),
+            ("echo done; cargo test", Some(0)),
             ("cargo test && cargo run", Some(0)),
             ("cargo test 'a && cargo build' && cargo check", Some(0)),
             ("cargo test $(echo hi) && cargo check", Some(0)),

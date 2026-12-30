@@ -81,6 +81,12 @@ export const CLI_LEVELS = [
     options: [flag("--yes", "Confirm removal without prompting.")],
   },
   {
+    path: "cache clean-local-model",
+    description: "Preview or remove AFT's unused local search model, runtime, and vectors.",
+    options: [flag("--yes", "Remove instead of previewing the removal."), json],
+    json: "--json",
+  },
+  {
     path: "doctor",
     description: "Check the health of your AFT installation.",
     options: [harness, verbose],
@@ -287,7 +293,7 @@ export function parseCli(argv: readonly string[]): ParseResult {
     if (option) {
       const equals = arg.indexOf("=");
       const name = equals < 0 ? arg : arg.slice(0, equals);
-      if (path === "cache clean-old" && seen.has(option))
+      if ((path === "cache clean-old" || path === "cache clean-local-model") && seen.has(option))
         return error(`'${name}' was given more than once.`);
       seen.add(option);
       if (option.value) {

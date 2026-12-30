@@ -118,7 +118,9 @@ fn collect_sockets(directory: &Path, sockets: &mut BTreeSet<PathBuf>) {
             if walked > MAX_WALKED_ENTRIES {
                 static WARNED: std::sync::Once = std::sync::Once::new();
                 WARNED.call_once(|| {
-                    log::warn!("sandbox: a service folder has too many entries to look for all of its sockets");
+                    tracing::warn!(
+                        "a service folder has too many entries to look for all of its sockets"
+                    );
                 });
                 return;
             }

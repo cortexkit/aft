@@ -338,6 +338,9 @@ The canonical field list is the `Response` doc comment in
   escape the root.
 - **Check a Windows network path by its text first.** Opening or resolving one
   signs in to the server (`crates/aft-base/src/network_share.rs`).
+- **Guard broad walks on macOS.** Walk trees with `GuardedWalkBuilder`
+  (`crates/aft-base/src/project_walk/guarded.rs`), which skips protected folders
+  such as Documents unless the search starts inside them.
 - **Internet connections use `aft_base::outbound_proxy`.** A failed proxy never
   falls back to a direct attempt.
 - **Never open a second file descriptor on a live SQLite file set.** Closing

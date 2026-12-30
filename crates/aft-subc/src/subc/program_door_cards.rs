@@ -317,7 +317,7 @@ impl QueuedDoorCards {
             .await
             .is_err()
         {
-            log::warn!("program door execution report failed");
+            tracing::warn!("Approvals was not told how a started program ended");
         }
     }
 }

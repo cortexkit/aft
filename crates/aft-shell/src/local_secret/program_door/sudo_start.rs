@@ -12,7 +12,7 @@ use super::super::{
 use super::*;
 use crate::local_secret::approval::{Approved, SudoDoorDisplay};
 use crate::local_secret::cards::CardDb;
-use crate::local_secret::refusal::{Program, Refusal};
+use crate::local_secret::refusal::{Program, Refusal, SudoShapeReason};
 use crate::local_secret::{sudo, sudo_approval, sudo_shape};
 use crate::secret::vault::Material;
 use std::ffi::OsString;
@@ -42,6 +42,29 @@ impl SudoOptions {
             context: crate::secret::call_context::current_secret_consent_context(),
             project_root,
             db,
+        }
+    }
+}
+
+fn not_started(error: std::io::Error) -> Stop {
+    crate::local_secret::program_door::decision::log_not_started("sudo", &error);
+    Stop::Protocol
+}
+
+/// The texts of `Refusal` speak of `sudo` as the whole command. Here it may
+/// stand in a script, and a shell has already put its arguments together.
+fn shape_line(reason: SudoShapeReason) -> &'static str {
+    use SudoShapeReason::*;
+    match reason {
+        NoCommand => "`sudo` has no command to run here. It didn't start.",
+        UnsupportedOption => {
+            "`sudo` didn't start, because AFT can use only its option `-u <account>`."
+        }
+        PreserveEnvironment | EnvironmentArgument | PrecedingAssignment => {
+            "`sudo` didn't start, because AFT passes no variables to it."
+        }
+        LongerCommand | TimeoutWatchOrScript | VariablesOrSubstitutions => {
+            "`sudo` didn't start, because AFT doesn't run a shell or a program such as `env` or `timeout` as the administrator. Put `sudo` in front of the program itself."
         }
     }
 }
@@ -89,7 +112,7 @@ pub(super) async fn adjudicate(
             let executable = trusted_sudo(&target.session_id)
                 .filter(|executable| executable == &target.executable)
                 .ok_or(Stop::Protocol)?;
-            let identity = ProgramIdentity::inspect(&executable).map_err(|_| Stop::Protocol)?;
+            let identity = ProgramIdentity::inspect(&executable).map_err(not_started)?;
             let raw: Vec<_> = request.arguments().map(OsString::from).collect();
             let key = CallKey::checked(
                 request,
@@ -134,6 +157,9 @@ pub(super) async fn adjudicate(
         .collect();
     let command = match sudo_shape::parse_invocation(&args) {
         Ok(command) => command,
+        Err(Refusal::SudoShapeRefused { reason }) => {
+            return refuse(&mut connection, shape_line(reason).to_owned()).await
+        }
         Err(error) => return refuse(&mut connection, error.render_for(Program::Sudo)).await,
     };
     if let Err(error) = sudo::validate_account(&command) {
@@ -146,14 +172,15 @@ pub(super) async fn adjudicate(
         return negative(&mut connection, answer, &shown).await;
     }
     let slot = turn.card(registry.clone(), task.clone(), shown.clone());
-    crate::slog_info!(
-        "program door: program=sudo decision=ask reason={} duration_ms={}",
-        if matches!(next, Next::Password) {
-            "password"
-        } else {
-            "sudo_consent"
-        },
-        received_at.elapsed().as_millis()
+    let reason = if matches!(next, Next::Password) {
+        "password"
+    } else {
+        "sudo_consent"
+    };
+    tracing::info!(
+        reason,
+        duration_ms = received_at.elapsed().as_millis() as u64,
+        "sudo asks the person before it starts"
     );
     match next {
         Next::Consent { fingerprint } => {
@@ -199,7 +226,7 @@ pub(super) async fn adjudicate(
                                 },
                             )
                         })
-                        .map_err(|_| Stop::Protocol)
+                        .map_err(not_started)
                 })();
                 (connection, result)
             })
@@ -468,6 +495,7 @@ async fn run_password(
                         stderr: start.descriptors.stderr.into(),
                         give_way: false,
                     },
+                    &task.paths.task_id,
                     || {
                         reply(&mut stream, Reply::Started { shown_call: Some(shown.clone()), notices })?;
                         started = true;
@@ -488,6 +516,9 @@ async fn run_password(
                 let pid = child.id();
                 let (status, stalled_input) = wait_for_sudo(&mut child, &stream);
                 let input_stalled = stalled_input.is_some();
+                if status.as_ref().is_none_or(|status| status.signal().is_some()) {
+                    sudo::stop_door_input(pid);
+                }
                 let lost_input = sudo::finish_door_input(pid);
                 let warning = (lost_input && !input_stalled && status.as_ref().is_some_and(|s| s.signal().is_none()))
                     .then_some(unread_input);

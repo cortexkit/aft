@@ -3,8 +3,17 @@ use aft::config::SandboxEscape;
 use aft::local_secret::program_door::decision::{Card, CardAnswer, NegativeAnswer};
 use aft::local_secret::program_door::queue;
 use aft::local_secret::sudo_approval::test_support::{self, FakeSudo};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const RECORDED: &str = include_str!("../../../aft-shell/tests/fixtures/sudo-listings/macos-26.txt");
+const PASSWORD: &str = "invented-sudo-door-test-password";
+const INPUT_SESSION: &str = "sudo-password-head";
+static REQUESTED: AtomicUsize = AtomicUsize::new(0);
+type HeldAnswer = (
+    std::sync::mpsc::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+static HELD_ANSWER: Mutex<Option<HeldAnswer>> = Mutex::new(None);
 
 fn install_stand_in(
     f: &Fixture,
@@ -254,20 +263,10 @@ fn native_program_door_sudo_remembers_declines_and_refuses_bad_shape_before_a_ca
     assert!(!f.project.join("starts").exists());
 }
 
-#[test]
-fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects() {
-    skip_if_landlock_absent!();
+fn password_provider() {
     use aft::local_secret::approval::{Approved, Provider};
     use aft::local_secret::refusal::{Program, Refusal};
     use aft::secret::vault;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    const PASSWORD: &str = "invented-sudo-door-test-password";
-    static REQUESTED: AtomicUsize = AtomicUsize::new(0);
-    type HeldAnswer = (
-        std::sync::mpsc::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    );
-    static HELD_ANSWER: Mutex<Option<HeldAnswer>> = Mutex::new(None);
     fn now_ms() -> i64 {
         vault::now_ms().min(i64::MAX as u64) as i64
     }
@@ -284,7 +283,9 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
                     broker.context.argv[..4],
                     ["/usr/bin/sudo", "-S", "-k", "--"]
                 );
-                REQUESTED.fetch_add(1, Ordering::Relaxed);
+                if broker.context.session == INPUT_SESSION {
+                    REQUESTED.fetch_add(1, Ordering::Relaxed);
+                }
                 if display.command.ends_with("vanished") {
                     let (filed, yes) = HELD_ANSWER.lock().unwrap().take().unwrap();
                     filed.send(()).unwrap();
@@ -305,25 +306,19 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
         ssh_sign: |_, _| unreachable!(),
         git: |_, _| unreachable!(),
     });
-    let f = Fixture::new();
-    let session = "sudo-password-head";
+}
+
+fn password_door(
+    f: &Fixture,
+    session: &str,
+) -> (
+    Decision,
+    test_support::Installed,
+    tokio::sync::watch::Sender<bool>,
+) {
+    password_provider();
     fs::create_dir(f.path.join("pam.d")).unwrap();
     fs::write(f.path.join("pam.d/sudo"), "auth required pam_permit.so\n").unwrap();
-    f.executable("read-under-bash", "exit 98");
-    fs::write(
-        f.path.join("read-under-bash"),
-        "#!/bin/bash\nIFS= read -r line && printf '%s\\n' \"$line\" > \"$1\"\n",
-    )
-    .unwrap();
-    f.executable(
-        "read-one",
-        "IFS= read -r line && printf 'read-one:%s\\n' \"$line\"",
-    );
-    f.executable(
-        "close-input",
-        "exec 0<&-; /bin/sleep .4; printf 'survived closed stdin\\n'",
-    );
-    f.executable("signal-input", "exec 0<&-; /bin/sleep .3; kill -TERM $$");
     f.executable(
         "sudo-password",
         &format!(
@@ -341,6 +336,26 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
                 [ "$password" = {PASSWORD} ] || exit 96 ;;
         esac
         case "$2" in
+            *mask-output*)
+                printf 'out\000<%s>|<%s' "$password" "${{password%door-test-password}}"
+                printf 'err\377<%s>|<%s' "$password" "${{password%door-test-password}}" >&2
+                /bin/sleep .15
+                printf '%s>\000end' "${{password#invented-sudo-}}"
+                printf '%s>\377end' "${{password#invented-sudo-}}" >&2
+                exit 0 ;;
+            *late-output*)
+                (
+                    attempts=0
+                    while [ ! -e late-release ] && [ "$attempts" -lt 250 ]; do
+                        /bin/sleep .02
+                        attempts=$((attempts + 1))
+                    done
+                    [ -e late-release ] || exit 1
+                    printf 'late-out<%s>\n' "$password"
+                    printf 'late-err<%s>\n' "$password" >&2
+                ) &
+                exit 0 ;;
+            *binary-output*|*burst-pid*) exec "$@" ;;
             *no-prompt-timeout*|*password-timeout*)
                 /bin/bash -c 'IFS= read -r extra; printf "input or EOF reached an unverified reader\n"' ;;
             *no-prompt-disconnect*)
@@ -374,18 +389,42 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
             shell_path(&f.project.join("starts"))
         ),
     );
-    let (fake, _keep) = FakeSudo::without_approval_sources(f.path.join("sudo-password"));
-    let _installed = test_support::install(session, fake);
+    let (fake, keep) = FakeSudo::without_approval_sources(f.path.join("sudo-password"));
+    let installed = test_support::install(session, fake);
     let db = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&f.storage.join("password-card.db")).unwrap(),
     ));
     let options = queue::SudoOptions::for_call(true, Some(f.project.clone()), Some(db));
     let handler = decision_with_options(
-        &f,
+        f,
         SandboxMode::Strict,
         Arc::new(|_, _| panic!("a password request must not file ordinary consent")),
         options,
     );
+    (handler, installed, keep)
+}
+
+#[test]
+fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects() {
+    skip_if_landlock_absent!();
+    let f = Fixture::new();
+    let session = INPUT_SESSION;
+    f.executable("read-under-bash", "exit 98");
+    fs::write(
+        f.path.join("read-under-bash"),
+        "#!/bin/bash\nIFS= read -r line && printf '%s\\n' \"$line\" > \"$1\"\n",
+    )
+    .unwrap();
+    f.executable(
+        "read-one",
+        "IFS= read -r line && printf 'read-one:%s\\n' \"$line\"",
+    );
+    f.executable(
+        "close-input",
+        "exec 0<&-; /bin/sleep .4; printf 'survived closed stdin\\n'",
+    );
+    f.executable("signal-input", "exec 0<&-; /bin/sleep .3; kill -TERM $$");
+    let (handler, _installed, _keep) = password_door(&f, session);
     let output = launch(
         &f,
         session,
@@ -450,6 +489,153 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
     check_input_relay(&f, session, handler.clone());
     check_unread_input(&f, session, handler.clone());
     check_sudo_disconnect(&f, session, handler, &HELD_ANSWER);
+}
+
+#[test]
+fn native_program_door_sudo_password_masks_output_and_preserves_pipe_lifetime() {
+    skip_if_landlock_absent!();
+    // The first task of this chat starts without any existing output mask.
+    let f = Fixture::new();
+    let session = "sudo-forwarding-head";
+    let (handler, _installed, _keep) = password_door(&f, session);
+    check_sudo_output(&f, session, handler.clone(), PASSWORD);
+    check_sudo_output_pipes(&f, session, handler);
+}
+
+fn assert_masked_file(f: &Fixture, name: &str, password: &str, expected: &[u8]) {
+    let bytes = fs::read(f.project.join(name)).unwrap();
+    assert!(!bytes
+        .windows(password.len())
+        .any(|part| part == password.as_bytes()));
+    let prefix = b"{{ck-secret:local-";
+    let mut normalized = Vec::new();
+    let mut rest = bytes.as_slice();
+    // The shim writes its own environment notices before sudo starts.
+    if name.ends_with("-err") {
+        while rest.starts_with(b"aft: ") {
+            let newline = rest.iter().position(|&byte| byte == b'\n').unwrap();
+            rest = &rest[newline + 1..];
+        }
+    }
+    while let Some(i) = rest.windows(prefix.len()).position(|part| part == prefix) {
+        normalized.extend_from_slice(&rest[..i]);
+        let label = i + prefix.len();
+        assert!(rest[label..label + 32].iter().all(u8::is_ascii_hexdigit));
+        assert_eq!(&rest[label + 32..label + 34], b"}}");
+        normalized.extend_from_slice(b"MASK");
+        rest = &rest[label + 34..];
+    }
+    normalized.extend_from_slice(rest);
+    assert_eq!(normalized, expected, "{name}");
+}
+
+fn check_sudo_output(f: &Fixture, session: &str, handler: Decision, password: &str) {
+    launch(
+        f,
+        session,
+        "sudo /bin/echo mask-output </dev/null >masked-out 2>masked-err",
+        handler.clone(),
+    );
+    assert_masked_file(f, "masked-out", password, b"out\0<MASK>|<MASK>\0end");
+    assert_masked_file(f, "masked-err", password, b"err\xff<MASK>|<MASK>\xffend");
+
+    let payload: Vec<u8> = (0..=255).cycle().take(20 * 1024 * 1024).collect();
+    fs::write(f.project.join("binary-output"), &payload).unwrap();
+    let response = f.spawn_with_limit(
+        session,
+        "{ sudo /bin/cat binary-output </dev/null || exit; printf 'script-next\\n'; } >binary-saved",
+        Some(handler.clone()),
+        Default::default(),
+        Duration::from_secs(30),
+    );
+    assert!(response.success, "{response:?}");
+    f.finish_with_limit(
+        response.data["task_id"].as_str().unwrap(),
+        session,
+        Duration::from_secs(32),
+    );
+    let saved = fs::read(f.project.join("binary-saved")).unwrap();
+    let (binary, next) = saved.split_at(payload.len());
+    assert_eq!(blake3::hash(binary), blake3::hash(&payload));
+    assert_eq!(next, b"script-next\n");
+
+    let started = Instant::now();
+    launch(
+        f,
+        session,
+        "{ sudo /bin/echo late-output </dev/null 2>late-err || exit; printf 'script-next\\n'; : > late-release; } >>late-out",
+        handler,
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "sudo waited for the descendant's pipe to close"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !fs::read(f.project.join("late-err")).is_ok_and(|bytes| bytes.ends_with(b">\n"))
+        || !fs::read(f.project.join("late-out")).is_ok_and(|bytes| bytes.ends_with(b">\n"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the descendant's output didn't arrive"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_masked_file(f, "late-out", password, b"script-next\nlate-out<MASK>\n");
+    assert_masked_file(f, "late-err", password, b"late-err<MASK>\n");
+}
+
+fn check_sudo_output_pipes(f: &Fixture, session: &str, handler: Decision) {
+    f.executable(
+        "door-burst",
+        "echo $$ > \"$1\"; exec /usr/bin/yes door-output",
+    );
+    let burst = shell_path(&f.path.join("door-burst"));
+    let start = Instant::now();
+    let output = launch(
+        f,
+        session,
+        &format!("set +o pipefail; sudo {burst} head-burst-pid </dev/null | /usr/bin/head -n 1; echo script-next"),
+        handler.clone(),
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "head did not unblock sudo"
+    );
+    assert!(output.contains("door-output\nscript-next"), "{output}");
+    let pid: libc::pid_t = fs::read_to_string(f.project.join("head-burst-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+
+    let response = f.spawn_for_session(
+        session,
+        &format!("sudo {burst} blocked-burst-pid </dev/null | /bin/bash -c 'read -r _; : > blocked-ready; exec /bin/sleep 20'"),
+        Some(handler),
+        Default::default(),
+    );
+    assert!(response.success, "{response:?}");
+    let id = response.data["task_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !f.project.join("blocked-ready").exists() {
+        assert!(Instant::now() < deadline, "the pipeline never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Let the endless writer fill the pipe now that its reader has stopped.
+    std::thread::sleep(Duration::from_millis(100));
+    let stopping = Instant::now();
+    f.ctx.bash_background().kill(id, session).unwrap();
+    f.wait_finished_snapshot(id, session, Duration::from_secs(4));
+    assert!(
+        stopping.elapsed() < Duration::from_secs(4),
+        "Stop waited on blocked output"
+    );
 }
 
 fn check_unread_input(f: &Fixture, session: &str, handler: Decision) {

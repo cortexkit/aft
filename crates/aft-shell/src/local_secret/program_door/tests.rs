@@ -3,6 +3,7 @@ use crate::secret::{call_context::SecretScopeGuard, Ineligibility, SecretScope};
 use std::ffi::{OsStr, OsString};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStringExt;
+use std::path::Path;
 
 #[test]
 fn eligibility_is_local_head_only_and_open_serves_only_sudo() {
@@ -80,6 +81,9 @@ fn outside_environment_only_picks_up_permitted_command_changes() {
         ("AWS_CONFIG_FILE".into(), "/closed/aws".into()),
         ("HTTPS_PROXY".into(), "call-proxy".into()),
         ("LC_TIME".into(), "".into()),
+        ("AFT_MANAGED_GIT_PROXY".into(), "0".into()),
+        ("GIT_CONFIG_COUNT".into(), "1".into()),
+        ("GIT_CONFIG_KEY_0".into(), "http.proxy".into()),
     ]
     .into();
     let sources = EnvironmentSources {
@@ -199,6 +203,30 @@ fn executable_pin_accepts_identical_content_but_keeps_the_found_name() {
     std::fs::write(&second, "#!/bin/sh\nexit 43\n").unwrap();
     assert!(!pin.matches_current());
     assert!(ProgramIdentity::inspect(&std::env::current_exe().unwrap()).is_err());
+}
+
+#[test]
+fn only_a_system_program_may_be_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    let sudo = Path::new("/usr/bin/sudo");
+    if sudo.exists() {
+        let pin = ProgramIdentity::inspect(sudo).unwrap();
+        assert!(pin.matches_current());
+        // On macOS only root can read it, so there is no checksum to compare.
+        #[cfg(target_os = "macos")]
+        assert_eq!(pin.sha256, None);
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let own = folder.path().join("vercel");
+    std::fs::write(&own, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o111)).unwrap();
+    assert_eq!(
+        ProgramIdentity::inspect(&own).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
 }
 
 #[test]

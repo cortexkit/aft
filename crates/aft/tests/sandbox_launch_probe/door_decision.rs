@@ -14,15 +14,22 @@ use aft_base::project_permission::ProjectLookup;
 use std::collections::HashMap;
 
 struct State {
-    db: DbMutex,
+    db: Arc<DbMutex>,
     seen: Mutex<Vec<String>>,
     revokes: Arc<aft_engine::late_result_bus::grant_revokes::Gate>,
+}
+
+/// Saved approvals and the tasks' rows share one database, as in AFT itself.
+fn shared_database(fixture: &Fixture, name: &str) -> Arc<DbMutex> {
+    let db = Arc::new(DbMutex::new(db::open(&fixture.storage.join(name)).unwrap()));
+    fixture.ctx.bash_background().set_db_pool(db.clone());
+    db
 }
 
 impl State {
     fn new(fixture: &Fixture) -> Arc<Self> {
         Arc::new(Self {
-            db: DbMutex::new(db::open(&fixture.storage.join("door-grants.db")).unwrap()),
+            db: shared_database(fixture, "door-grants.db"),
             seen: Mutex::default(),
             revokes: Arc::default(),
         })
@@ -207,9 +214,7 @@ pub(super) fn queued_decision(
         closed_to_escapes: Vec::new(),
         sandbox_closes: Arc::new(move |path| path.canonicalize().is_ok_and(|path| path == closed)),
         grants: Some(Arc::new(queue::GrantContext {
-            db: Arc::new(DbMutex::new(
-                db::open(&f.storage.join("queue-grants.db")).unwrap(),
-            )),
+            db: shared_database(f, "queue-grants.db"),
             revoke_gate,
             project_root: f.project.clone(),
             project: ProjectLookup::Resolved {

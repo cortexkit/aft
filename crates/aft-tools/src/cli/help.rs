@@ -240,6 +240,10 @@ pub const COMMANDS: &[Command] = &[
     command!("cache clean-old", "[options]", "Remove old caches after moving them to a separate device.", options: &[
         OptionSpec::flag(&["--yes"], "Confirm removal without prompting."),
     ], details: CLEAN_OLD_DETAILS),
+    command!("cache clean-local-model", "[options]", "Preview or remove AFT's unused local search model, runtime, and vectors.", options: &[
+        OptionSpec::flag(&["--yes"], "Remove instead of previewing the removal."),
+        JSON,
+    ], json_flag: Some("--json")),
     command!("sandbox-launch", "[options] -- <command> [args...]", "Run a command in a sandbox. Specify exactly one profile source.", options: &[
         value!("--profile-fd", "fd", "Read the sandbox profile from a file descriptor.", true),
         value!("--profile-file", "path", "Read the sandbox profile from a file.", true),
@@ -518,7 +522,9 @@ impl<'a> Invocation<'a> {
         while let Some(arg) = args.next() {
             let raw = arg.to_string_lossy();
             if let Some(option) = self.level.option(&raw) {
-                if self.path() == "cache clean-old" && seen.contains(&option.names[0]) {
+                if matches!(self.path(), "cache clean-old" | "cache clean-local-model")
+                    && seen.contains(&option.names[0])
+                {
                     return Err(format!("'{raw}' was given more than once"));
                 }
                 seen.push(option.names[0]);

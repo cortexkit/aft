@@ -902,7 +902,7 @@ pub(crate) fn remove_local_git_settings(
     environment.extend(git.into_iter().map(|(name, value)| (name.into(), value)));
 }
 
-fn is_git_config_env(name: &str) -> bool {
+pub(crate) fn is_git_config_env(name: &str) -> bool {
     name.starts_with("GIT_CONFIG_")
         || matches!(name, "AFT_MANAGED_GIT_PROXY" | "GIT_TERMINAL_PROMPT")
 }

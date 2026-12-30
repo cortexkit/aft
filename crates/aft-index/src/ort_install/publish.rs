@@ -8,7 +8,7 @@ use reqwest::{Client, Url};
 
 use super::{check_cancel, http::Package, invalid, lock, private_file, zip_entry, Pin};
 
-const INSTALL_META: &str = ".aft-onnx-installed";
+pub(super) const INSTALL_META: &str = ".aft-onnx-installed";
 const POLL: Duration = Duration::from_secs(1);
 const RECEIVE_LIMIT: Duration = Duration::from_secs(180);
 

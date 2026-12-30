@@ -124,13 +124,15 @@ impl PreparedStart {
     }
 
     /// Capture the approval pin from the decision, not from disk after the card.
-    pub fn grant_pin(&self) -> Pin {
-        Pin {
+    /// What a saved approval remembers. None when the program has no checksum,
+    /// because a changed program could then not be told from the approved one.
+    pub fn grant_pin(&self) -> Option<Pin> {
+        Some(Pin {
             name: self.call.program.clone(),
             resolved_path: self.call.executable.resolved_path.clone(),
-            sha256: self.call.executable.sha256,
+            sha256: self.call.executable.sha256?,
             file: self.call.executable.file.clone(),
-        }
+        })
     }
 
     pub(crate) fn stage(self, connection: &Connection, command: Command) -> io::Result<Staged> {

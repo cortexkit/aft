@@ -38,6 +38,7 @@ async function main(): Promise<number> {
       );
     case "cache":
     case "cache clean-old":
+    case "cache clean-local-model":
       return (await import("./commands/cache.js")).runCache(
         path === "cache" ? [] : [path.slice("cache ".length), ...args],
       );

@@ -50,7 +50,7 @@ pub(super) fn separate_settings_finding(home: &Path, name: &str) -> Option<Findi
 }
 
 pub(super) fn card_check_move_finding(home: &PinnedDir, name: &str) -> Option<Finding> {
-    let dir = home.open_dir_at(OsStr::new("cortexkit")).ok()?;
+    let dir = settings_folder(home).ok()?;
     let file = dir.open_file(OsStr::new(name), false).ok()?;
     let text = read_bounded_config(file, CONFIG_LIMIT).ok()?;
     let doc: serde_json::Value = serde_json::from_str(&aft_base::jsonc::strip_jsonc(&text)).ok()?;
@@ -127,6 +127,17 @@ fn retired_finding(file_name: &str, names: &BTreeSet<String>) -> Finding {
     )
 }
 
+/// The folder that holds AFT's settings. People keep theirs elsewhere, for
+/// example with their other settings, and put a link here; AFT itself follows it.
+fn settings_folder(home: &PinnedDir) -> io::Result<PinnedDir> {
+    let name = OsStr::new("cortexkit");
+    let folder = home.path().join(name);
+    if std::fs::symlink_metadata(&folder).is_ok_and(|entry| entry.is_symlink()) {
+        return PinnedDir::open(&folder.canonicalize()?);
+    }
+    home.open_dir_at(name)
+}
+
 pub(super) struct Migration {
     dir: PinnedDir,
     name: &'static str,
@@ -143,7 +154,7 @@ impl Migration {
         name: &'static str,
     ) -> Result<Option<Self>, Unreadable> {
         let path = home.path().join("cortexkit").join(name);
-        let dir = match home.open_dir_at(OsStr::new("cortexkit")) {
+        let dir = match settings_folder(home) {
             Ok(dir) => dir,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(Unreadable::io(path, error)),
@@ -544,6 +555,37 @@ mod tests {
         std::fs::remove_file(shared).unwrap();
         assert_eq!(selected_name(home.path()), MODULE_USER_CONFIG_NAME);
         assert!(separate_settings_finding(home.path(), selected_name(home.path())).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_config_follows_a_linked_settings_folder_like_aft_does() {
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let link = home.path().join("cortexkit");
+        std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+        let file = elsewhere.path().join(USER_CONFIG_NAME);
+        assert!(preview(home.path()).unwrap().is_none());
+        std::fs::write(&file, "{}").unwrap();
+        assert!(preview(home.path()).unwrap().is_none());
+
+        std::fs::write(&file, OLD).unwrap();
+        let migration = preview(home.path()).unwrap().unwrap();
+        migration.preflight().unwrap();
+        assert!(migration.replace(Some(data.path())).unwrap().is_some());
+        assert!(preview(home.path()).unwrap().is_none());
+        assert_ne!(std::fs::read_to_string(&file).unwrap(), OLD);
+        assert!(link.is_symlink());
+
+        // A broken file is still named by the path that the person knows.
+        std::fs::write(&file, "not JSONC").unwrap();
+        let broken = preview(home.path()).err().unwrap();
+        assert_eq!(broken.path, link.join(USER_CONFIG_NAME));
+
+        // A link to a folder that is gone means that there are no settings.
+        drop(elsewhere);
+        assert!(preview(home.path()).unwrap().is_none());
     }
 
     #[test]
