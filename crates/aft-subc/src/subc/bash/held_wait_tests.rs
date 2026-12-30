@@ -147,7 +147,7 @@ async fn a_persons_message_wakes_the_held_call() {
         assert_eq!(sent.data["detached"], true, "{sent:?}");
         let reply = held.reply("the message").await;
         assert!(
-            reply.data.to_string().contains("a user message arrived"),
+            reply.data.to_string().contains("a message arrived"),
             "{reply:?}"
         );
     }
