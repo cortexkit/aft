@@ -114,6 +114,8 @@ fn powershell_restricted_and_full_private_wrapper() {
             for (command, code, marker_text) in [
                 ("Write-Output hello; cmd /c exit 3", 3, "3"),
                 ("Write-Output hello; exit 5", 5, ""),
+                // The wrapper is a UTF-8 file without a mark that says so.
+                ("if ('ü'.Length -eq 1) { 'hello' }; cmd /c exit 4", 4, "4"),
             ] {
                 std::fs::write(&marker, b"").unwrap();
                 // Match a reader that allows a rename, but not an in-place write.

@@ -104,7 +104,7 @@ impl WindowsShell {
                     concat!(
                         "$aftWrapperPath = {path}; ",
                         "if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {{ ",
-                        "Invoke-Expression (Get-Content -LiteralPath $aftWrapperPath -Raw -ErrorAction Stop) ",
+                        "Invoke-Expression (Get-Content -LiteralPath $aftWrapperPath -Raw -Encoding UTF8 -ErrorAction Stop) ",
                         "}} else {{ & ([scriptblock]::Create([System.IO.File]::ReadAllText($aftWrapperPath))) }}"
                     ),
                     path = powershell_single_quote(&wrapper_path.display().to_string())
@@ -1617,7 +1617,7 @@ mod tests {
                 concat!(
                     r"$aftWrapperPath = 'C:\tmp\owner''s ! task.bat'; ",
                     "if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { ",
-                    "Invoke-Expression (Get-Content -LiteralPath $aftWrapperPath -Raw -ErrorAction Stop) ",
+                    "Invoke-Expression (Get-Content -LiteralPath $aftWrapperPath -Raw -Encoding UTF8 -ErrorAction Stop) ",
                     "} else { & ([scriptblock]::Create([System.IO.File]::ReadAllText($aftWrapperPath))) }"
                 ).to_string(),
             ]

@@ -1,1 +1,1 @@
-Windows: PowerShell commands also work when your organization enforces Constrained Language Mode.
+- Windows: PowerShell commands return their output also where a company has set PowerShell to its restricted mode (Constrained Language Mode).
