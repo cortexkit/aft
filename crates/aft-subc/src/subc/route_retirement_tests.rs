@@ -1,5 +1,5 @@
 use super::*;
-use subc_protocol::scope::{ScopeAttributes, ScopeKind};
+use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 
 const RETIREMENT_MESSAGE: &str = "This version of AFT works with CortexKit's own plugin. Update it with \"ck setup --with aft\"; AFT's old plugin needs AFT 0.x.";
 
