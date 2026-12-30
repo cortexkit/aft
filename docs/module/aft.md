@@ -16,7 +16,7 @@ These modules give AFT's tools to agents:
 
 - [Model Runner](https://docs.cortexkit.io/modules/broca), for Fonsos and their workers. A worker is a helper that a Fonso gives a task to.
 - [Third-Party Harnesses](https://docs.cortexkit.io/modules/thalamus-harness), for Fonsos and workers that run in OpenCode, Pi or Claude Code.
-- [MCP Gateway](https://docs.cortexkit.io/modules/subc-mcp), for other apps that you connect.
+- [MCP Gateway](https://docs.cortexkit.io/modules/subc-mcp), for other apps that you connect. By default, the gateway offers the AFT tools that the app doesn't already have.
 
 AFT uses these modules when they are there:
 
