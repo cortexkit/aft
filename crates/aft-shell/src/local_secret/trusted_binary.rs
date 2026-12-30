@@ -172,7 +172,6 @@ fn verify_path_for_plan_inner(
     )
 }
 
-#[cfg(unix)]
 pub(crate) fn resolve_for_plan(
     name: &OsStr,
     path: &OsStr,
