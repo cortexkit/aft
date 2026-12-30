@@ -719,6 +719,18 @@ pub fn same_permission_path(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Compare an advertised path with its freshly resolved identity. Do not
+/// resolve the advertised spelling here: a link's own name must not compare
+/// equal to a different target just because it now points there.
+pub fn advertised_matches_resolved(advertised: &Path, resolved: &Path) -> bool {
+    let same = same_permission_path(&normalize_path(advertised), resolved);
+    #[cfg(windows)]
+    let same = same
+        || crate::windows_path::long_path_spelling(advertised)
+            .is_some_and(|spelling| same_permission_path(&normalize_path(&spelling), resolved));
+    same
+}
+
 #[cfg(target_os = "macos")]
 pub fn contains_resolved(path: &Path, prefix: &Path) -> bool {
     use std::ffi::c_void;

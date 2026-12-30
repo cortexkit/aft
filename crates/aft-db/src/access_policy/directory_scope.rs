@@ -43,33 +43,71 @@ pub fn worker_read_scope(grant: &AccessGrant) -> AccessGrant {
 /// A main agent's read or write card can name the nearest eligible repository.
 /// Only main agents keep the temp guards under a whole shared temp grant.
 pub fn head_file_scope(grant: &AccessGrant) -> AccessGrant {
-    #[cfg(unix)]
-    if grant.kind == GrantKind::File && !aft_base::network_share::outside_allowance(&grant.path) {
-        if let Some(parent) = grant
-            .path
-            .parent()
-            .filter(|path| super::temp::is_shared_root(path))
-        {
-            let deadline = Instant::now() + directory_scope_probe_budget();
-            let Some(permit) = DIRECTORY_SCOPE_PROBE_LIMITER.acquire_until(deadline) else {
-                return grant.clone();
-            };
-            let eligible = crate::bounded_io::run(parent, Some(deadline), move |directory| {
-                let _permit = permit;
-                Ok(shared_temp_directory_is_eligible(&directory))
-            });
-            return if matches!(eligible, Ok(true)) {
-                AccessGrant {
-                    path: parent.to_path_buf(),
-                    kind: GrantKind::Subtree,
-                    operation: grant.operation,
-                }
-            } else {
-                grant.clone()
-            };
-        }
+    if grant.kind != GrantKind::File || aft_base::network_share::outside_allowance(&grant.path) {
+        return grant.clone();
     }
-    repository_or_folder_scope(grant)
+    let Some(parent) = grant.path.parent() else {
+        return grant.clone();
+    };
+    #[cfg(unix)]
+    if super::temp::is_shared_root(parent) {
+        let deadline = Instant::now() + directory_scope_probe_budget();
+        let Some(permit) = DIRECTORY_SCOPE_PROBE_LIMITER.acquire_until(deadline) else {
+            return grant.clone();
+        };
+        let eligible = crate::bounded_io::run(parent, Some(deadline), move |directory| {
+            let _permit = permit;
+            Ok(shared_temp_directory_is_eligible(&directory))
+        });
+        return if matches!(eligible, Ok(true)) {
+            AccessGrant {
+                path: parent.to_path_buf(),
+                kind: GrantKind::Subtree,
+                operation: grant.operation,
+            }
+        } else {
+            grant.clone()
+        };
+    }
+    // Missing folders can appear at any time. Probe them fresh rather than
+    // sharing an eligibility answer with the existing-directory-only callers.
+    let deadline = Instant::now() + directory_scope_probe_budget();
+    let Some(permit) = DIRECTORY_SCOPE_PROBE_LIMITER.acquire_until(deadline) else {
+        return grant.clone();
+    };
+    let scope = crate::bounded_io::run(parent, Some(deadline), move |directory| {
+        let _permit = permit;
+        Ok(scope_home().and_then(|home| {
+            head_folder_at_home(&directory, &home, directory_is_root_alias)
+                .ok()
+                .flatten()
+        }))
+    });
+    match scope {
+        Ok(Some(path)) if Instant::now() < deadline => AccessGrant {
+            path,
+            kind: GrantKind::Subtree,
+            operation: grant.operation,
+        },
+        _ => grant.clone(),
+    }
+}
+
+fn head_folder_at_home(
+    directory: &Path,
+    home: &Path,
+    root_alias_check: impl Fn(&Path, &Path) -> Option<bool>,
+) -> Result<Option<PathBuf>, &'static str> {
+    let repository = try_repository_scope(directory, |ancestor| {
+        choices::eligible_as_shown_with(ancestor, home, &root_alias_check)
+    })?;
+    if repository.is_some() {
+        return Ok(repository);
+    }
+    Ok(
+        choices::eligible_as_shown_with(directory, home, root_alias_check)?
+            .then(|| directory.to_path_buf()),
+    )
 }
 
 #[cfg(unix)]
@@ -127,20 +165,27 @@ pub(crate) fn repository_scope_with(
     directory: &Path,
     eligible: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
+    try_repository_scope(directory, |ancestor| Ok(eligible(ancestor))).ok().flatten()
+}
+}
+
+fn try_repository_scope(
+    directory: &Path,
+    eligible: impl Fn(&Path) -> DirectoryScopeAnswer,
+) -> Result<Option<PathBuf>, &'static str> {
     for ancestor in directory.ancestors() {
         match std::fs::symlink_metadata(ancestor.join(".git")) {
             Ok(entry) if entry.is_dir() || entry.is_file() => {
                 // Stop at the nearest repository even if it is ineligible:
                 // a home repository must not select an outer repository.
-                return eligible(ancestor).then(|| ancestor.to_path_buf());
+                return Ok(eligible(ancestor)?.then(|| ancestor.to_path_buf()));
             }
-            Ok(_) => return None,
+            Ok(_) => return Ok(None),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
+            Err(_) => return Err("repository probe unavailable"),
         }
     }
-    None
-}
+    Ok(None)
 }
 
 pub(crate) const DIRECTORY_SCOPE_PROBE_BUDGET: Duration = Duration::from_millis(250);
@@ -611,6 +656,23 @@ pub(crate) fn scan_root_alias(directory: &Path, root: &Path) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn head_missing_scope_does_not_change_the_shared_memo_or_survive_creation_as_a_file() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let parent = crate::policy_path::policy_path(sandbox.path()).join("missing");
+        let grant = AccessGrant {
+            path: parent.join("document.txt"),
+            kind: GrantKind::File,
+            operation: AccessOperation::Write,
+        };
+        assert_eq!(directory_scope(&grant), grant);
+        assert_eq!(head_file_scope(&grant).path, parent);
+        assert_eq!(worker_read_scope(&grant), grant);
+        std::fs::write(&parent, "not a directory").unwrap();
+        assert_eq!(head_file_scope(&grant), grant);
+    }
 
     #[cfg(unix)]
     #[test]
