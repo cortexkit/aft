@@ -334,6 +334,7 @@ fn scan_sources(root: &Path) -> (usize, Vec<String>) {
         root.join("lib.rs"),
         root.join("main.rs"),
         root.join("aft_pipe.rs"),
+        root.join("start_modules.rs"),
     ]
     .into_iter()
     .filter(|path| path.is_file())
@@ -378,7 +379,7 @@ fn scan_sources(root: &Path) -> (usize, Vec<String>) {
         let parent = path.parent().unwrap();
         let module_dir = if matches!(
             name.as_ref(),
-            "lib.rs" | "main.rs" | "aft_pipe.rs" | "mod.rs"
+            "lib.rs" | "main.rs" | "aft_pipe.rs" | "start_modules.rs" | "mod.rs"
         ) {
             parent.to_path_buf()
         } else {

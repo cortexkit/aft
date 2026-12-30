@@ -1,5 +1,19 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+include!("start_modules.rs");
+
+#[cfg(all(test, feature = "stdin-loop"))]
+mod pipe;
+
+#[cfg(test)]
+mod backup_bookkeeping_dispatch_tests;
+#[cfg(test)]
+mod cause_catalog_tests;
+#[cfg(all(test, unix))]
+mod judged_request_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod network_share_matrix_tests;
+
 /// Every heap allocation of the binary passes through the tracer, which
 /// names the operation behind a large allocation or a burst of many.
 #[global_allocator]
@@ -15,8 +29,30 @@ mod linux_allocator_tests;
 #[path = "alloc_trace/process_tests.rs"]
 mod alloc_trace_process_tests;
 
+#[cfg(test)]
+#[path = "../tests/helpers/context_storage.rs"]
+mod context_storage;
+
+#[cfg(all(test, feature = "stdin-loop"))]
+#[path = "../tests/helpers/executable_cache.rs"]
+mod executable_cache;
+
+#[cfg(all(test, feature = "stdin-loop"))]
+mod test_env {
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    static PROCESS_ENV_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+    pub(crate) fn process_env_lock() -> MutexGuard<'static, ()> {
+        PROCESS_ENV_MUTEX
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 fn main() -> std::process::ExitCode {
-    aft::run_process(
+    startup::run_process(
         None,
         option_env!("AFT_BUILD_GIT_SHA"),
         option_env!("AFT_BUILD_GIT_SHA_ABSENCE_REASON"),

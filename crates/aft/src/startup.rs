@@ -302,7 +302,7 @@ mod local_secret_helper_dispatch_tests {
 /// with a stack overflow. Executor workers use the same 8 MiB.
 const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-pub fn run_process(
+pub(super) fn run_process(
     stdin_loop: Option<fn(Dispatch)>,
     build_git_sha: Option<&'static str>,
     build_git_sha_absence_reason: Option<&'static str>,
@@ -995,7 +995,7 @@ mod policy_environment_startup_tests {
         }
         #[cfg(feature = "stdin-loop")]
         {
-            assert!(include_str!("aft_pipe.rs").contains("Some(aft::pipe::run)"));
+            assert!(include_str!("aft_pipe.rs").contains("Some(pipe::run)"));
             let pipe = include_str!("pipe/mod.rs");
             for call in [
                 "aft::subc_config::startup_cortexkit_user_config_path(",

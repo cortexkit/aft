@@ -1,10 +1,10 @@
 use super::{
-    dispatch_panic_response, panic_payload_message, standalone_log_session,
-    wake_standalone_loop_for_deferred_response,
+    attach_command_for_request, dispatch_panic_response, panic_payload_message,
+    standalone_log_session, wake_standalone_loop_for_deferred_response,
 };
 use crate::dispatch::{
-    attach_command_for_request, cancelled_deferred_response, run_with_history,
-    standalone_history_inputs, tool_call_name, with_standalone_history, Dispatch,
+    cancelled_deferred_response, run_with_history, standalone_history_inputs, tool_call_name,
+    with_standalone_history, Dispatch,
 };
 use aft::config::Config;
 use aft::context::AppContext;

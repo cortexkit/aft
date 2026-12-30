@@ -33,6 +33,7 @@ path = "src/main.rs"
 name = "aft-pipe"
 path = "src/aft_pipe.rs"
 required-features = ["stdin-loop"]
+test = false
 
 [[example]]
 name = "grammar_hardened_smoke"

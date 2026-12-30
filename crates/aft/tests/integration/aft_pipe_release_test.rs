@@ -28,6 +28,7 @@ fn aft_pipe_is_not_selected_for_release_builds_or_cargo_install() {
     let required = pipe["required-features"].as_array().unwrap();
     assert_eq!(required.len(), 1);
     assert_eq!(required[0].as_str(), Some("stdin-loop"));
+    assert_eq!(pipe["test"].as_bool(), Some(false));
 
     let features = &manifest["features"];
     for selected in [
@@ -44,6 +45,7 @@ fn aft_pipe_is_not_selected_for_release_builds_or_cargo_install() {
 #[test]
 fn aft_pipe_sources_are_not_in_the_crate_package() {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let target = tempfile::tempdir().expect("isolated cargo package target");
     let output = Command::new(cargo)
         .args([
             "package",
@@ -54,6 +56,7 @@ fn aft_pipe_sources_are_not_in_the_crate_package() {
             "agent-file-tools",
         ])
         .current_dir(crate::test_helpers::cargo_manifest_dir())
+        .env("CARGO_TARGET_DIR", target.path())
         .output()
         .expect("list the crate's published files");
     assert!(
@@ -63,7 +66,12 @@ fn aft_pipe_sources_are_not_in_the_crate_package() {
     );
     let listing = String::from_utf8(output.stdout).unwrap().replace('\\', "/");
     let files: BTreeSet<_> = listing.lines().collect();
-    for path in ["src/main.rs", "src/lib.rs", "src/dispatch/commands.rs"] {
+    for path in [
+        "src/main.rs",
+        "src/lib.rs",
+        "src/start_modules.rs",
+        "src/dispatch/commands.rs",
+    ] {
         assert!(files.contains(path), "missing {path} in package listing");
     }
     assert!(!files.contains("src/aft_pipe.rs"));
