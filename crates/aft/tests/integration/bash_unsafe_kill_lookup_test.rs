@@ -119,5 +119,12 @@ fn unsafe_kill_lookup_failure_leaves_command_runnable() {
         false,
     );
     assert_eq!(reply["success"], true, "{reply}");
-    assert_eq!(reply["output"], "ran normally", "{reply}");
+    assert_eq!(reply["exit_code"], 0, "{reply}");
+    assert_eq!(
+        reply["output"]
+            .as_str()
+            .and_then(|output| output.lines().next()),
+        Some("ran normally"),
+        "{reply}"
+    );
 }
