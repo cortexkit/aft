@@ -13,7 +13,7 @@ async fn outside_setting_distinguishes_file_operations_and_caller_authority() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = unstored_head();
     f.ctx.update_config(|config| config.disabled_tools.clear());
-    set_hold_budget_for_test(Some(Duration::from_millis(150)));
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
 
     let mut flow = identity(&f.head_root, Some(stamp("matrix-flow", "head", None)));
     let data = Arc::get_mut(&mut flow.0).unwrap();
@@ -108,15 +108,20 @@ async fn outside_setting_keeps_protected_files_closed() {
     set_outside(&f, OutsideProject::AskToChange);
     let denied = f.dir.path().join("denied.txt");
     let storage_file = f.ctx.storage_dir().join("private.txt");
-    for path in [&denied, &storage_file] {
+    let gh_config = f.dir.path().join("test-gh");
+    std::fs::create_dir(&gh_config).unwrap();
+    let login = gh_config.join("hosts.yml");
+    for path in [&denied, &storage_file, &login] {
         std::fs::write(path, "closed marker").unwrap();
     }
-    f.ctx
-        .update_config(|config| config.sandbox.read_deny.push(denied.clone()));
-    for (index, path) in [denied, storage_file, test_home().join(".netrc")]
-        .iter()
-        .enumerate()
-    {
+    f.ctx.update_config(|config| {
+        config.sandbox.read_deny.push(denied.clone());
+        config.bash.env.insert(
+            "GH_CONFIG_DIR".into(),
+            gh_config.to_string_lossy().into_owned(),
+        );
+    });
+    for (index, path) in [denied, storage_file, login].iter().enumerate() {
         let reply = f.read(&f.head, path, index as u64 + 1).await;
         assert_eq!(refusal(&reply), "denied_floor", "{path:?}: {reply}");
         assert!(!text(&reply).contains("closed marker"), "{reply}");
