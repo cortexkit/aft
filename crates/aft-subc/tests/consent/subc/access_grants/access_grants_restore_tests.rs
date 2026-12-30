@@ -94,7 +94,7 @@ impl WireRestore {
         let path = dir.path().to_path_buf();
         // The program gives this loop the same stack; a thread's default is smaller.
         let module = std::thread::Builder::new()
-            .stack_size(crate::subc::MODULE_RUNTIME_STACK_BYTES)
+            .stack_size(MODULE_RUNTIME_STACK_BYTES)
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()

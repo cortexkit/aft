@@ -77,7 +77,8 @@ class CratesPublicationTests(unittest.TestCase):
         path.chmod(0o755)
 
     def run_publish(self, *, already=(), fail="", mismatch=False, tag="v1.2.3",
-                    split_crates=SPLIT_CRATES, missing=(), extra_manifests=(), rate_limited=""):
+                    split_crates=SPLIT_CRATES, missing=(), extra_manifests=(), rate_limited="",
+                    stale_index="", stale_times=0):
         with self.fixture() as directory:
             root = Path(directory)
             manifests = dict(extra_manifests)
@@ -116,6 +117,16 @@ if package == os.environ["RATE_LIMITED"] and "--dry-run" not in args and not lim
           "too many new crates in a short period of time. Please try again after Fri, 04 Dec 2026 03:31:22 GMT "
           "and see https://crates.io/docs/rate-limits for more details.", file=sys.stderr)
     sys.exit(101)
+stale = pathlib.Path("stale-index")
+if package == os.environ["STALE_INDEX"] and "--dry-run" not in args:
+    seen = len(stale.read_text()) if stale.exists() else 0
+    if seen < int(os.environ["STALE_TIMES"]):
+        stale.write_text("x" * (seen + 1))
+        version = os.environ["TAG"][1:]
+        print("error: failed to prepare local package for uploading\\n\\nCaused by:\\n"
+              f'  failed to select a version for the requirement `aft-subc = "={version}"`\\n'
+              "  candidate versions found which didn't match: 0.79.0, 0.78.0, 0.77.7, ...", file=sys.stderr)
+        sys.exit(101)
 if package == os.environ["FAIL"]:
     print("crates.io refused the package", file=sys.stderr)
     sys.exit(23)
@@ -128,7 +139,8 @@ with pathlib.Path("events").open("a") as log:
             result = subprocess.run(
                 ["bash", str(ROOT / "scripts/publish-crates.sh"), tag], cwd=root,
                 env={**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
-                     "ALREADY": json.dumps(already), "FAIL": fail, "RATE_LIMITED": rate_limited, "MISMATCH": "1" if mismatch else ""},
+                     "ALREADY": json.dumps(already), "FAIL": fail, "RATE_LIMITED": rate_limited, "STALE_INDEX": stale_index,
+                     "STALE_TIMES": str(stale_times), "TAG": tag, "MISMATCH": "1" if mismatch else ""},
                 capture_output=True, text=True,
             )
             events = root / "events"
@@ -280,6 +292,20 @@ version = "1.2.3"
             ["publish", "--package", "aft-engine"],
         ]
         self.assertEqual(events, expected)
+
+    def test_dependency_missing_in_a_slow_index_is_waited_for_with_a_limit(self):
+        retry = [
+            ["publish", "--package", "agent-file-tools", "--dry-run"],
+            ["sleep", "30"],
+            ["publish", "--package", "agent-file-tools"],
+        ]
+        result, events = self.run_publish(stale_index="agent-file-tools", stale_times=2)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(events, self.publish_trace(PACKAGES) + retry * 2)
+
+        result, events = self.run_publish(stale_index="agent-file-tools", stale_times=99)
+        self.assertEqual(result.returncode, 101)
+        self.assertEqual(events, self.publish_trace(PACKAGES) + retry * 5 + retry[:1])
 
     def test_version_mismatch_or_non_tag_input_cannot_publish(self):
         for mismatch, tag in ((True, "v1.2.3"), (False, "main")):
