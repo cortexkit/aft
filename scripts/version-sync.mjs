@@ -11,8 +11,9 @@
  *   node scripts/version-sync.mjs 0.2.0 --dry-run  # preview changes without writing
  *
  * Updates the platform package manifests, bridge, OpenCode plugin, Pi plugin,
- * CLI, and the publishable Cargo manifests. Plugin optional dependencies and
- * bridge dependency versions are synchronized along with each package's version.
+ * CLI, the publishable Cargo manifests, and the workspace versions in bun.lock.
+ * Plugin optional dependencies and bridge dependency versions are synchronized
+ * along with each package's version.
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
@@ -119,6 +120,28 @@ function updateJsonFile(filePath, version, updates, dryRun) {
   return { path: filePath, changes };
 }
 
+// An old version in bun.lock goes unnoticed until the new packages are on npm.
+// Then `bun install --frozen-lockfile` finds them and refuses the lockfile.
+function syncBunLock(version, dryRun) {
+  const path = join(root, "bun.lock");
+  const content = readFileSync(path, "utf-8");
+  const changes = [];
+  const raise = (label) => (line, prefix, old, end) => {
+    if (old === version) return line;
+    changes.push(`  ${label}: ${old} → ${version}`);
+    return `${prefix}${version}${end}`;
+  };
+  const updated = content
+    .replace(
+      /("name": "@cortexkit\/aft(?:-bridge|-opencode|-pi)?",\r?\n\s*"version": ")([^"]+)(")/g,
+      raise("workspace version"),
+    )
+    .replace(/("@cortexkit\/aft-[\w-]+": ")(\d[^"]*)(")/g, raise("dependency"));
+  if (changes.length === 0) return { path, changes: ["  (already at target version)"] };
+  if (!dryRun) writeFileSync(path, updated, "utf-8");
+  return { path, changes };
+}
+
 function readCargoManifest(path) {
   const content = readFileSync(path, "utf-8");
   const tables = content.split(/^(?=[ \t]*\[[^\r\n]+\][ \t]*(?:#.*)?\r?$)/m);
@@ -221,6 +244,7 @@ const cliPath = join(root, "packages", "aft-cli", "package.json");
 results.push(updateJsonFile(cliPath, version, { internalDeps: true }, dryRun));
 
 results.push(...syncCargoWorkspace(version, dryRun));
+results.push(syncBunLock(version, dryRun));
 
 // Report
 let updateCount = 0;
