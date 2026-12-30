@@ -76,6 +76,48 @@ async fn allow_shell(stream: &mut tokio::net::TcpStream, channel: u16, reverse: 
     .await;
 }
 
+async fn wait_for_shell_start(
+    stream: &mut tokio::net::TcpStream,
+    inbox: &mut Inbox,
+    channel: u16,
+    corr: u64,
+    pid_file: &Path,
+    personal: bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok())
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "bash did not start on route {channel}"
+        );
+        inbox.collect_for(stream, Duration::from_millis(50)).await;
+        while let Some(index) = inbox.frames.iter().position(|f| {
+            f.header.channel == channel
+                && ((personal && f.header.ty == FrameType::Request)
+                    || (f.header.corr == corr
+                        && matches!(f.header.ty, FrameType::Response | FrameType::Error)))
+        }) {
+            let frame = inbox.frames.remove(index);
+            let received = body(&frame);
+            assert_eq!(
+                frame.header.ty,
+                FrameType::Request,
+                "bash on route {channel}: {received}"
+            );
+            assert_eq!(received["method"], "elicitation/create");
+            assert_eq!(
+                received["params"]["_meta"]["cortexkit/harness-permission"]["in_reply_to"],
+                corr
+            );
+            allow_shell(stream, channel, frame.header.corr).await;
+        }
+    }
+}
+
 async fn assert_setting_off(
     stream: &mut tokio::net::TcpStream,
     inbox: &mut Inbox,
@@ -316,11 +358,15 @@ fn person_message_yield_uses_the_bound_harness_and_ignores_managed_settings() {
                             "command":held_command(&pid_file, &release)}),
                 )
                 .await;
-                if channel != 4 {
-                    let ask = shell_permission(stream, &mut inbox, channel, base + 100).await;
-                    allow_shell(stream, channel, ask).await;
-                }
-                read_pid(&pid_file).await;
+                wait_for_shell_start(
+                    stream,
+                    &mut inbox,
+                    channel,
+                    base + 100,
+                    &pid_file,
+                    channel != 4,
+                )
+                .await;
                 if allowed {
                     let request = serde_json::to_vec(&yield_body(&key, PERSON_MESSAGE)).unwrap();
                     request_handoff(stream, &mut inbox, channel, base + 200, &request).await;
