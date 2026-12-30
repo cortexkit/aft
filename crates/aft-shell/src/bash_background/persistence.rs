@@ -1,6 +1,6 @@
 #[path = "scope_records.rs"]
 mod scope_records;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) use scope_records::{
     discover_storage_task_records, reread_storage_task_record, StorageTaskRecordCursor,
     TaskRecordRef,
@@ -453,6 +453,15 @@ pub(super) fn sandbox_marker_present(paths: &TaskPaths) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedTask {
+    /// Starts AFT allowed before handoff, with outcomes learned from the supervisor.
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_door_results: Option<Vec<crate::local_secret::program_door::results::StartResult>>,
+    /// The AFT process that receives supervisor outcomes. The shell's launch
+    /// owner clears when the shell starts, but AFT still owns these receipts.
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_door_result_owner: Option<ProcessIdentity>,
     /// Absent in older task files. Approved sudo is direct host execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<String>,
@@ -542,6 +551,8 @@ pub struct PersistedTask {
     /// records written before AFT recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_used: Option<AwakeTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) program_door_paused_ms: Option<u64>,
     /// Whether `timeout_ms` is AFT's default background limit rather than a
     /// caller's `timeout`. Only the default may be extended while a delegated
     /// worker waits on the task, and that must still hold after a restart
@@ -826,6 +837,10 @@ impl PersistedTask {
         let completion_has_secret_placeholders = Some(!super::secrets::labels(&command).is_empty());
         let metadata = Self {
             schema_version: SCHEMA_VERSION,
+            #[cfg(unix)]
+            program_door_results: None,
+            #[cfg(unix)]
+            program_door_result_owner: None,
             shell_call,
             shell_revision: 0,
             shell_fingerprint: None,
@@ -853,6 +868,7 @@ impl PersistedTask {
             duration_ms: None,
             timeout_ms,
             time_used: Some(AwakeTime::start()),
+            program_door_paused_ms: None,
             default_hard_kill: false,
             timeout_explicitly_extended: false,
             exit_code: None,
@@ -993,6 +1009,7 @@ impl PersistedTask {
         self.finished_at = Some(finished_at);
         self.duration_ms = Some(finished_at.saturating_sub(self.started_at));
         self.time_used = None;
+        self.program_door_paused_ms = None;
         self.child_pid = None;
         self.status_reason = reason;
         // Reconciliation uses the undelivered-task index. Keep awaited results
@@ -1070,6 +1087,10 @@ impl From<BashTaskRow> for PersistedTask {
         let finished_at = row.completed_at.and_then(|value| u64::try_from(value).ok());
         Self {
             schema_version: SCHEMA_VERSION,
+            #[cfg(unix)]
+            program_door_results: None,
+            #[cfg(unix)]
+            program_door_result_owner: None,
             harness: Some(row.harness.clone()),
             shell_call: None,
             shell_revision: 0,
@@ -1092,6 +1113,7 @@ impl From<BashTaskRow> for PersistedTask {
             duration_ms: finished_at.map(|finished_at| finished_at.saturating_sub(started_at)),
             timeout_ms: row.timeout_ms.and_then(|value| u64::try_from(value).ok()),
             time_used: None,
+            program_door_paused_ms: None,
             default_hard_kill: false,
             timeout_explicitly_extended: false,
             exit_code: row.exit_code,
@@ -1278,6 +1300,21 @@ pub(crate) fn task_store_root(session_dir: &Path) -> Option<&Path> {
         return None;
     }
     tasks.parent()
+}
+
+/// The storage folder that holds the results of this task's program starts.
+/// It has no level for the harness, unlike the folder of some tasks.
+#[cfg(unix)]
+pub(super) fn door_result_storage<'a>(
+    metadata: &PersistedTask,
+    session_dir: &'a Path,
+) -> Option<&'a Path> {
+    let storage = task_store_root(session_dir)?;
+    let harness = metadata.harness.as_deref();
+    if harness.is_some_and(|harness| storage.file_name().is_some_and(|name| name == harness)) {
+        return storage.parent();
+    }
+    Some(storage)
 }
 
 pub fn session_tasks_dir(storage_dir: &Path, session_id: &str) -> PathBuf {
@@ -2580,6 +2617,24 @@ pub fn delete_resolved_task(task: &ResolvedTask) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
+fn remove_door_results(metadata: &PersistedTask, paths: &TaskPaths) -> io::Result<()> {
+    use crate::local_secret::program_door::results::ROOT;
+
+    let Some(storage) = door_result_storage(metadata, &paths.session_dir) else {
+        return Ok(());
+    };
+    let remove = || {
+        let root = PinnedDir::open(&storage.canonicalize()?)?.open_dir_at(OsStr::new(ROOT))?;
+        remove_tree_contents(&root.open_dir_at(OsStr::new(&paths.task_id))?)?;
+        remove_dir_entry(&root, &paths.task_id)
+    };
+    match remove() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 fn remove_directory_task(task: &ResolvedTask) -> io::Result<()> {
     remove_directory_task_with_io_cleanup(task, remove_tree_contents)
 }
@@ -2620,6 +2675,13 @@ fn remove_directory_task_with_io_cleanup(
                     ));
                 }
                 crate::sandbox_spawn::cleanup_task_temp_dir(temp_dir)?;
+            }
+            if metadata.program_door_results.is_some() {
+                // These stand outside the bundle, too, where its command can't
+                // write. A leftover is small; it mustn't keep the task alive.
+                if let Err(error) = remove_door_results(&metadata, &task.paths) {
+                    tracing::warn!(error = %error, "the results of started programs could not be removed");
+                }
             }
         }
         let tombstone = rename_task_to_tombstone(task)?;

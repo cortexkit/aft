@@ -328,6 +328,11 @@ impl ConsentCall {
 pub trait ConsentTransport: Send + Sync {
     fn call(&self, call: ConsentCall) -> ConsentFuture;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn offers_sandbox_escape(&self) -> presence::CapabilityFuture {
+        Box::pin(async { false })
+    }
+
     fn supports_card_presence(&self, _timeout: Duration) -> presence::CapabilityFuture {
         Box::pin(async { false })
     }
@@ -966,6 +971,23 @@ impl SharedSubcConsent {
 impl ConsentTransport for SharedSubcConsent {
     fn call(&self, call: ConsentCall) -> ConsentFuture {
         Box::pin(Arc::clone(&self.0).send(call))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn offers_sandbox_escape(&self) -> presence::CapabilityFuture {
+        let transport = self.0.clone();
+        Box::pin(async move {
+            use subc_protocol::manifest::ProviderRole;
+            transport.cingulate().await.is_some_and(|listed| {
+                listed.iter().any(|entry| {
+                    aft_base::protocol::catalog_presence::is_present(entry)
+                        && entry.roles.iter().any(|role| {
+                            matches!(role, ProviderRole::ManagementSurface { operations, .. }
+                                if operations.iter().any(|operation| operation.name == "consent.request"))
+                        })
+                })
+            })
+        })
     }
 
     fn supports_card_presence(&self, timeout: Duration) -> presence::CapabilityFuture {
@@ -2768,7 +2790,7 @@ pub enum Settlement {
     Refused(String),
 }
 
-fn malformed(what: &str) -> ConsentError {
+pub(super) fn malformed(what: &str) -> ConsentError {
     ConsentError::Unavailable(format!("cingulate's reply is not understood: {what}"))
 }
 

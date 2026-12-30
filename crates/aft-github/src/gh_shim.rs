@@ -69,7 +69,7 @@ use state_paths::{open_plain, write_plain, StatePaths};
 #[doc(hidden)]
 pub mod live_owners;
 mod local_text;
-mod native_guard;
+pub mod native_guard;
 mod operator_refusal;
 mod origin_remote;
 mod prefrontal_route;

@@ -72,19 +72,21 @@ When an agent needs your approval, a card appears in the Alfonso apps on your de
 | --- | --- |
 | Read or change files outside the project | This one call, or the shown file or folder until that agent's session ends. |
 | Run a command outside the sandbox | This one command, with the folders outside the project that the card shows. On macOS and Linux, the card can also offer **Always allow these programs for this project**. |
+| [Start a listed program outside the sandbox](#when-a-program-starts) | This one start, or future starts of the same program in this project if the card offers **Always allow in this project**. |
+| [Run `sudo`](#when-a-command-starts-sudo) | This one start. The card never offers **Always allow**. |
 | Use a saved secret | The use that the card describes. |
 | Let a Fonso on another of your computers work in a folder here | What the card shows. |
 
 A worker's question about a folder goes to its Fonso first. The Fonso can answer it, or pass it on to you. A worker's request to leave the sandbox comes to you; with `/sandbox/worker_escape_route`, you can let its Fonso see it first. The Fonso can never approve such a request.
 
-If a card stays open for a while, the agent stops waiting. It gets your answer later and tries again.
+For cards that ask about a program start, the command's time limit pauses while the card is open. If the card expires, the program doesn't start. Some other cards, such as a card for a saved web secret, can stay open after the command ends.
 
 ### See and remove what you allowed
 
 Open the Permissions page in the Alfonso apps. AFT lists the folders that you allowed for an agent and the programs that may run outside the sandbox.
 
 - **You remove a folder:** the agent has to ask again the next time. AFT also stops a command that still runs in a sandbox with that folder.
-- **You remove programs:** the next command with them asks again. A command that already runs goes on.
+- **You remove programs:** a later command or program start can't use the permission you removed. A command or program that already runs goes on.
 
 ### Choose how strict AFT is
 
@@ -151,6 +153,28 @@ The part after `vault:` is the credential's name in Credential Vault. AFT refuse
 An agent can use a secret from Credential Vault in a web request without ever seeing it. It writes a placeholder such as `{{ck-secret:weather-api}}` where the key belongs. When the command sends the request, AFT asks you if needed, and puts the real value in on the way out. This works on macOS and Linux, only for `https` requests, and only to the web address that the secret is meant for. A secret can also be meant for a server at another port or at an IP address. The card stays open for up to a day, also when the command has ended or AFT restarts. If you allow it later, the agent gets a message and can run the command again. The same goes for SSH, Git and `sudo` with a secret from Credential Vault. If AFT couldn't put the value in, the agent sees that in the command's result.
 
 If your company inspects encrypted traffic, it can read these keys, too.
+
+### When a program starts
+
+On macOS and Linux, a local Fonso command that can show approval cards starts in its usual sandbox. When the command calls a listed program by name, such as `docker ps`, AFT can ask before the program starts. The card shows the call and its working folder. As the card says: “Only this program runs outside the sandbox. The rest of the command stays inside.” If you decline, the program doesn't start. **Run once** covers only that start, even in a loop.
+
+AFT doesn't ask about every call to a listed program. For example, `npm test` doesn't ask, but `npm publish` can ask when it uses a saved login. A call that supplies its own token, or one that needs no saved login, can stay inside. Starting a program by its full path or otherwise skipping the command wrapper doesn't take it out of the sandbox. To reach a closed Docker socket without starting `docker`, use `escape_sandbox` for the whole command.
+
+This way of asking doesn't apply to workers, terminal (`pty`) commands, commands with a secret placeholder, remote commands, standalone AFT, Windows, or routes that can't show approval cards. Workers can still ask for the whole command to leave the sandbox where `escape_sandbox` is available. At Open (`off`), only `sudo` uses this way of asking.
+
+**Always allow in this project** saves a permission for this program, not the whole shell command. It can cover registered worktrees if you include them on the card. With `/sandbox/escape` set to `ask`, AFT asks again if the program's file changes contents. The pin covers only the file AFT starts. It doesn't cover a script's interpreter or modules, or what the program reads or runs from the project. Publishing cards never offer **Always allow**. With `/sandbox/escape` set to `allow`, ordinary listed programs that would ask can run outside without a card; `sudo`, `su`, `doas` and `pkexec` don't use that setting for their approval.
+
+To add a program of your own or keep a listed one inside without asking, use [`/sandbox/programs`](#sandboxprograms) in your user settings. Keeping a program inside doesn't open its logins or sockets. Remove your entry to restore the default.
+
+A path such as `/dev/fd/63` from shell process substitution (`<(…)`) doesn't work outside the sandbox. On macOS, Stop can't reach a process that has left the program's group and session if AFT can no longer trace it back to the program.
+
+### When a command starts `sudo`
+
+For the same local Fonso commands, `sudo` by name can ask at every level, including Open. When `sudo` needs a password and **Sign-in cards** is on, AFT asks for it on a password card. When Sign-in cards is off and the Mac's fingerprint module for `sudo` is set up, an ordinary approval card asks first; after you approve, macOS asks for your fingerprint or password. If neither is available, AFT can't ask for the password.
+
+If AFT can confirm that `sudo` needs no password, it still shows an approval card at a level with a sandbox, but there is no fingerprint or password prompt. At Open, the call runs without a card. You can't save an approval for future `sudo` calls.
+
+For eligible commands at Open, AFT refuses a literal call to `sudo` by absolute path in the command text. There is no sandbox to enforce this for every `sudo` call. A script file that names `/usr/bin/sudo`, or a command that puts `/usr/bin` first on `PATH`, starts it without an AFT card.
 
 ### Run commands on a build server
 
@@ -236,7 +260,7 @@ AFT runs in your user account, so AFT itself can open every file that you can op
 
 - **File tools** work in the project and in the temporary folder. For any other place, AFT asks you, unless you chose `allow` or `refuse` for `/file_access/outside_project`. With `ask`, a worker needs your permission for the temporary folder, too.
 - **Some places are open for reading without a question.** Fonsos and workers can read the downloaded source code of Rust libraries. A Fonso can also read the other checkouts (working copies) of its own Git project, and the folders that you approved for its project. Workers can't. With `refuse`, these places are closed to a Fonso.
-- **Saved logins are closed to sandboxed commands.** They can't open the usual places for passwords and keys. Examples are SSH and GPG keys, and the logins of the GitHub, cloud, Docker, npm, Python, Kubernetes and Cargo tools.
+- **Saved logins are closed to sandboxed commands.** They can't open the usual places for passwords and keys. Examples are SSH and GPG keys, and the logins of the GitHub, cloud, Docker, npm, Python, Kubernetes and Cargo tools. For the additional places covered by the program list, see [Service sockets and other login files](#service-sockets-and-other-login-files).
 - **File tools always refuse your saved logins, too:** those of SSH, GPG, AWS, Google Cloud, Azure, GitHub's `gh`, Git, npm, Docker, Kubernetes, Cargo and Python, and `.netrc`. This also counts if you chose `allow` for `/file_access/outside_project` or saved a permission. Searches leave these files out. Edit such a file yourself. Files with the same names inside a project, such as its own `.npmrc`, are not closed.
 - **The most sensitive CortexKit data is closed to file tools:** databases, keys, connection files, saved state and AFT's own storage. They can't change the Message Bus's files. For other files of a module, AFT asks you, as for any place outside the project. To close almost all of the CortexKit data folder, turn on `/sandbox/close_cortexkit_data`.
 - **The CortexKit settings folder.** File tools follow `/file_access/outside_project` and ask by default. Shell commands don't ask for file permission, even in the sandbox. On Linux, even `strict` lets commands write to the settings folder. If you turn on **Settings protection** in Alfonso's Settings, a change to a module's settings takes effect only after you approve it. Keys and other secrets never belong there; use Credential Vault.
@@ -267,7 +291,7 @@ On Linux with bubblewrap, a small program that hides files from a command:
 
 On Linux without bubblewrap:
 
-- A command can't open your saved keys itself, and it can't ask the system to start a program outside its limits. It reaches only programs that listen in the project's folder. So Docker, a database outside the project, your own SSH agent and desktop windows don't work. In some containers this protection can't work; `ck doctor` says so there.
+- A command can't open your saved keys itself, and it can't ask the system to start a program outside its limits. The launcher normally blocks local socket connections outside the project, the task's temporary folder and AFT's own sockets. See [the two exceptions](#service-sockets-and-other-login-files).
 - At `credentials` and `standard`, nothing stops a command from changing files, not even in the folders in `/sandbox/write_deny`.
 - CortexKit's own files aren't protected.
 - `strict` still limits where a command can write, but doesn't protect settings files inside the project.
@@ -300,6 +324,14 @@ On every system:
 - **A project can choose a stricter level than you, never a looser one.**
 - **A command that leaves the sandbox can do everything that you can do.** The same is true for each program that you allow always, and for every program that it starts. Don't allow a shell, or a tool that runs scripts from the project, unless you trust everything it may run.
 
+### Service sockets and other login files
+
+On macOS and Linux, at every level with a sandbox, AFT closes additional saved logins and service sockets for local Fonso and worker commands that can ask to leave the sandbox. This includes terminal and secret-placeholder commands that can use `escape_sandbox`, even though they can't ask at each program start.
+
+The closed places include Docker and Podman sockets, sockets and keys for tools such as Lima and Colima, and saved logins such as Helm's registry config and Vercel's `auth.json`. AFT also closes a Unix socket named by `DOCKER_HOST` or `CONTAINER_HOST` in the command's starting environment. These added shell restrictions don't apply to routes that can't request `escape_sandbox`, remote runs, standalone AFT or Windows. Existing restrictions still apply. The file tools refuse the additional login files and folders regardless of the route or sandbox level.
+
+On Linux with Landlock alone, there are two known gaps in local socket protection. AFT can't filter these connections in a container that blocks `pidfd_getfd`. At `credentials` and `standard`, a command can still reach a socket hard-linked into the project.
+
 ### GitHub commands
 
 With `/github/shim` on, AFT checks each `gh` command that an agent runs:
@@ -320,7 +352,7 @@ Without this setting, the same rules apply only to repositories that have a bot.
 
 With `/github/shim` off, `gh` works as it does without AFT. A worker's `gh` doesn't get your login at `standard` and `strict` on macOS and on Linux with bubblewrap.
 
-**Your own GitHub login** is one of your saved logins, and a sandbox closes those. So `gh` can use it only in a command without a sandbox: when the level for Fonsos is `off`, or when you allow the command to run outside the sandbox. Otherwise `gh` says that nobody is logged in. The Fonso can ask you, and on the card you can allow `gh` for the whole project.
+**Your own GitHub login** is one of your saved logins, and a sandbox closes those. The managed `gh` command keeps its usual checks. If it would start the real `gh` with your own login, it can [ask at program start](#when-a-program-starts). That question doesn't change the rules for bots or workers. A Fonso can also ask to run the whole command outside the sandbox. At `off`, there is no sandbox to close the login.
 
 ### Secrets
 
@@ -497,6 +529,15 @@ A CortexKit safety level sets these AFT settings:
 
 - **Values:** `allow`, `ask` (Ask me)
 - **Default:** `ask`
+- **Set in:** your user settings only
+- **Applies:** at once
+
+### `/sandbox/programs`
+
+**Programs that ask before they start.** These programs use your logins or work outside the sandbox. When a Fonso's command starts one, you're asked. Add your own programs, or let one run inside the sandbox without a question.
+
+- **Values:** `ask` (Ask me), `inside` (Run inside the sandbox)
+- **Default:** empty
 - **Set in:** your user settings only
 - **Applies:** at once
 

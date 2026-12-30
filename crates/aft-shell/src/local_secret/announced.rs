@@ -1,37 +1,67 @@
-//! Connections to a call's SSH agent that the sandbox launcher passes on.
+//! Connections to a call's helpers that the sandbox launcher passes on.
 //!
-//! The agent answers only a process of its call that is ssh. On Linux without
-//! bubblewrap a service of the launcher makes every connection of the command, so the
-//! kernel names that service and never the program. For this one socket the service
-//! therefore connects to nothing: it gives the program one end of a new pair, and
-//! sends AFT the other one over a channel, with the number of the process that asked
-//! and a descriptor for that process (a pidfd). Only the launcher holds the other
-//! end of the channel, so the command can't send such a message.
+//! On Linux without bubblewrap a service of the launcher makes every connection
+//! of the command, so the kernel names that service and never the program. For a
+//! registered helper socket the service gives the program one end of a new pair,
+//! and sends AFT the other end with the socket index, the number of the process
+//! that asked, and a descriptor for that process (a pidfd). Only the launcher
+//! holds the other end of the channel, so the command can't send such a message.
 //!
 //! The number means that process only as long as the pidfd says that it lives. So
 //! whoever uses it reads `/proc/<number>` first and asks the pidfd afterwards. It says
 //! who connected, as the kernel does for a direct connection, and not which program
 //! uses the connection later. See the agent's own rules for a signature.
 
-use super::refusal::{Program, Refusal};
+use super::{
+    ancillary,
+    refusal::{Program, Refusal},
+};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use tokio::io::unix::AsyncFd;
+use tokio::sync::mpsc;
 
 /// Longer than any valid message, so that a longer one is cut and refused.
 const LONGEST_MESSAGE: usize = 64;
-/// More than a valid message has, so that a few too many are counted. The kernel
-/// closes those beyond this room and marks the message as cut.
-const MOST_DESCRIPTORS: usize = 8;
 
-/// One connection to the call's agent.
+/// One connection to a call's helper.
 #[derive(Debug)]
-pub(super) struct Announced {
+pub(crate) struct Announced {
+    index: usize,
     pub stream: UnixStream,
     /// The process that asked, while `process` says that it lives.
     pub pid: u32,
     pub process: OwnedFd,
+}
+
+/// Start the receiver for a prepared launch. Its destinations are fixed in the
+/// same order as the profile's sockets. The task holds the launcher end until
+/// spawn, and after that the receiver runs until the launcher closes its end.
+pub(crate) fn route(destinations: Vec<mpsc::Sender<Announced>>) -> io::Result<OwnedFd> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    let (mut channel, launchers_end) = {
+        let _entered = runtime.enter();
+        channel()?
+    };
+    std::thread::Builder::new()
+        .name("aft-helper-router".into())
+        .spawn(move || {
+            runtime.block_on(async move {
+                while let Some(message) = channel.read().await {
+                    if let Message::Connection(connection) = message {
+                        if let Some(destination) = destinations.get(connection.index) {
+                            // A busy or closed listener must not block other sockets.
+                            // Dropping the connection closes the program's peer.
+                            let _ = destination.try_send(connection);
+                        }
+                    }
+                }
+            });
+        })?;
+    Ok(launchers_end)
 }
 
 /// What arrived on the channel.
@@ -65,96 +95,55 @@ impl Channel {
     /// The next connection, or an error for a message that isn't one. After the
     /// channel's end this stays pending: the listener goes on without it.
     pub async fn next(&mut self, program: Program) -> Result<Announced, Refusal<'static>> {
+        match self.read().await {
+            Some(Message::Connection(connection)) if connection.index == 0 => Ok(connection),
+            Some(_) => Err(Refusal::SecretCallerUnverified { program }),
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn read(&mut self) -> Option<Message> {
         while let Some(channel) = &self.0 {
             let received = match channel.readable().await {
                 Ok(mut ready) => ready.try_io(|channel| receive(channel.get_ref())),
                 Err(error) => Ok(Err(error)),
             };
             match received {
-                Ok(Ok(Message::Connection(connection))) => return Ok(connection),
-                Ok(Ok(Message::Malformed)) => {
-                    return Err(Refusal::SecretCallerUnverified { program })
-                }
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
                 Ok(Ok(Message::End) | Err(_)) => self.0 = None,
+                Ok(Ok(message)) => return Some(message),
                 // Another wakeup than for a message.
                 Err(_) => {}
             }
         }
-        std::future::pending().await
+        None
     }
 }
 
 /// Take one message without waiting for it.
 fn receive(channel: &impl AsRawFd) -> io::Result<Message> {
     let mut text = [0_u8; LONGEST_MESSAGE];
-    let mut part = libc::iovec {
-        iov_base: text.as_mut_ptr().cast(),
-        iov_len: text.len(),
-    };
-    // Numbers of eight bytes, because the kernel's headers in it need that alignment.
-    let mut control = [0_u64; 8 + MOST_DESCRIPTORS];
-    // SAFETY: every field may be zero, and the pointers set below outlive the call.
-    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_iov = &mut part;
-    message.msg_iovlen = 1;
-    message.msg_control = control.as_mut_ptr().cast();
-    // SAFETY: this only calculates a size, which is below that of `control`.
-    message.msg_controllen =
-        unsafe { libc::CMSG_SPACE((MOST_DESCRIPTORS * size_of::<RawFd>()) as u32) } as _;
-    // SAFETY: `message` describes live buffers with their sizes.
-    let length = unsafe {
-        libc::recvmsg(
-            channel.as_raw_fd(),
-            &mut message,
-            libc::MSG_CMSG_CLOEXEC | libc::MSG_DONTWAIT,
-        )
-    };
-    let Ok(length) = usize::try_from(length) else {
-        return Err(io::Error::last_os_error());
-    };
-    // Own every descriptor before anything is judged, so that each one closes.
-    let descriptors = take_descriptors(&message);
-    if length == 0 && message.msg_flags & libc::MSG_CTRUNC == 0 && descriptors.is_empty() {
+    let received = ancillary::receive(channel.as_raw_fd(), &mut text)?;
+    if received.truncated {
+        return Ok(Message::Malformed);
+    }
+    if received.bytes == 0 && received.descriptors.is_empty() {
         return Ok(Message::End);
     }
-    let whole = message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) == 0;
-    let connection = whole
-        .then(|| connection(&text[..length], descriptors))
-        .flatten();
+    let connection = connection(&text[..received.bytes], received.descriptors);
     Ok(connection.map_or(Message::Malformed, Message::Connection))
 }
 
-fn take_descriptors(message: &libc::msghdr) -> Vec<OwnedFd> {
-    let mut descriptors = Vec::new();
-    // SAFETY: the kernel filled the control buffer that `message` describes. Each
-    // number after a header of this type is a new descriptor of this process.
-    unsafe {
-        let mut header = libc::CMSG_FIRSTHDR(message);
-        while !header.is_null() {
-            if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
-                let size = ((*header).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
-                let numbers = libc::CMSG_DATA(header).cast::<RawFd>();
-                for index in 0..size / size_of::<RawFd>() {
-                    let number = numbers.add(index).read_unaligned();
-                    descriptors.push(OwnedFd::from_raw_fd(number));
-                }
-            }
-            header = libc::CMSG_NXTHDR(message, header);
-        }
-    }
-    descriptors
-}
-
-/// `ck-peer/1 <index> <pid>` with the connection and a pidfd of that process. AFT
-/// names one socket to the launcher, so the index is always 0.
+/// `ck-peer/1 <index> <pid>` with the connection and a pidfd of that process.
 fn connection(text: &[u8], descriptors: Vec<OwnedFd>) -> Option<Announced> {
-    let number = std::str::from_utf8(text)
+    let (index, number) = std::str::from_utf8(text)
         .ok()?
-        .strip_prefix("ck-peer/1 0 ")?;
+        .strip_prefix("ck-peer/1 ")?
+        .split_once(' ')?;
+    let parsed_index = index.parse::<usize>().ok()?;
     let pid = number.parse::<libc::pid_t>().ok().filter(|pid| *pid > 0)?;
     // `parse` also takes a sign and leading zeros.
-    if pid.to_string() != number {
+    if pid.to_string() != number || parsed_index.to_string() != index {
         return None;
     }
     let pid = u32::try_from(pid).ok()?;
@@ -162,6 +151,7 @@ fn connection(text: &[u8], descriptors: Vec<OwnedFd>) -> Option<Announced> {
     let connected = socket_option(&stream, libc::SO_DOMAIN) == Some(libc::AF_UNIX)
         && socket_option(&stream, libc::SO_TYPE) == Some(libc::SOCK_STREAM);
     (connected && process_of(&process) == Some(pid)).then(|| Announced {
+        index: parsed_index,
         stream: stream.into(),
         pid,
         process,

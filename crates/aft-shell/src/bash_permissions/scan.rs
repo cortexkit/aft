@@ -74,6 +74,8 @@ mod list_arguments;
 mod operands;
 mod process_path;
 mod written_paths;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use escape_arguments::literal_argv_targets;
 pub use escape_arguments::{
     capture_escape_argument_check, capture_escape_argument_report, capture_escape_argument_targets,
     EscapeArgumentReport,

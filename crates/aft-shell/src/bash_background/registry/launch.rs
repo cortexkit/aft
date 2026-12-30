@@ -376,6 +376,47 @@ impl BgTaskRegistry {
         shell_path: PathBuf,
         session_id: String,
         workdir: PathBuf,
+        env: HashMap<String, String>,
+        hard_kill: super::super::HardKill,
+        memory_limit_mib: Option<u64>,
+        storage_dir: PathBuf,
+        slot: super::super::TaskSlot,
+        notify_on_completion: bool,
+        compressed: bool,
+        project_root: Option<PathBuf>,
+        linux_scope: bool,
+    ) -> Result<String, RegistryError> {
+        self.spawn_with_shell_and_door(
+            spawn_plan,
+            command,
+            shell,
+            shell_path,
+            session_id,
+            workdir,
+            env,
+            hard_kill,
+            memory_limit_mib,
+            storage_dir,
+            slot,
+            notify_on_completion,
+            compressed,
+            project_root,
+            linux_scope,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            None,
+        )
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_shell_and_door(
+        &self,
+        spawn_plan: SpawnPlan,
+        command: &str,
+        shell: super::super::BashShell,
+        shell_path: PathBuf,
+        session_id: String,
+        workdir: PathBuf,
         mut env: HashMap<String, String>,
         hard_kill: super::super::HardKill,
         memory_limit_mib: Option<u64>,
@@ -385,6 +426,9 @@ impl BgTaskRegistry {
         compressed: bool,
         project_root: Option<PathBuf>,
         linux_scope: bool,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] door: Option<
+            crate::local_secret::program_door::DoorLaunch,
+        >,
     ) -> Result<String, RegistryError> {
         let canonical_project_root =
             canonicalized_path(project_root.as_deref().unwrap_or(&workdir));
@@ -467,6 +511,22 @@ impl BgTaskRegistry {
         let task_id = task_layout.paths.task_id.clone();
         let paths = task_layout.paths.clone();
         let spawn_log_root = project_root.as_deref().unwrap_or(&workdir).to_path_buf();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let door = door
+            .map(|door| {
+                door.prepare(
+                    self,
+                    &mut spawn_plan,
+                    &task_layout,
+                    &session_id,
+                    &workdir,
+                    &shell_path,
+                    &env,
+                )
+            })
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .flatten();
 
         if self.holds_registered_task(&task_id) {
             let _ = delete_resolved_task(&task_layout);
@@ -486,6 +546,10 @@ impl BgTaskRegistry {
             compressed,
         );
         metadata.harness = metadata.harness.or_else(|| self.fallback_db_harness());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if door.is_some() {
+            metadata.program_door_results = Some(Vec::new());
+        }
         if host_sudo {
             metadata.execution_mode = Some("host_sudo".into());
         }
@@ -534,7 +598,17 @@ impl BgTaskRegistry {
             Some(completion_secrets.has_non_ticket_secrets);
         metadata.completion_ticket_digest = completion_secrets.ticket_digest.clone();
         attach_sandbox_metadata(&mut metadata, &spawn_plan);
-        self.note_closed_logins(&mut metadata, &spawn_plan, &env, shell.is_powershell());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let door_hints = door.as_ref().map(|door| &door.hints);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let door_hints = None;
+        self.note_closed_logins(
+            &mut metadata,
+            &spawn_plan,
+            &env,
+            shell.is_powershell(),
+            door_hints,
+        );
         let mut scope = self
             .inner
             .task_scopes
@@ -611,6 +685,8 @@ impl BgTaskRegistry {
                 memory_limit_mib.is_some(),
                 scope,
                 LocalIdentityGate::Required,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                door.as_ref().map(|door| door.path.as_os_str()),
                 reader,
             )
         };
@@ -631,6 +707,8 @@ impl BgTaskRegistry {
             }
             Ok(child)
         });
+        #[cfg(target_os = "linux")]
+        spawn_plan.finish_helper_launch();
         let mut child = match child_result {
             Ok(child) => child,
             Err(error) => {
@@ -666,7 +744,10 @@ impl BgTaskRegistry {
                 }
             }
         }
-        if let Err(error) = self.arm_secret_proxy(&spawn_plan, &task_id, child_pid) {
+        let armed = self.arm_secret_proxy(&spawn_plan, &task_id, child_pid);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let armed = armed.and_then(|()| door.as_ref().map_or(Ok(()), |door| door.arm(child_pid)));
+        if let Err(error) = armed {
             drop(_admission);
             log_bash_kill(
                 &task_id,
@@ -761,7 +842,12 @@ impl BgTaskRegistry {
             local_secret_job: Mutex::new(None),
             #[cfg(windows)]
             local_secret_job_released: std::sync::Condvar::new(),
-            local_secret_listeners: Mutex::new(Some(Vec::new())),
+            local_secret_listeners: Mutex::new(Some(
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                door.into_iter().map(|door| door.listener).collect(),
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                Vec::new(),
+            )),
             start_view: Mutex::new(None),
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
@@ -832,6 +918,7 @@ impl BgTaskRegistry {
                 launch_failure_written: false,
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
+                program_door_wait: None,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
                 display_text_cache: Default::default(),
                 terminal_output_cache: None,
@@ -1117,7 +1204,13 @@ impl BgTaskRegistry {
             Some(completion_secrets.has_non_ticket_secrets);
         metadata.completion_ticket_digest = completion_secrets.ticket_digest.clone();
         attach_sandbox_metadata(&mut metadata, &spawn_plan);
-        self.note_closed_logins(&mut metadata, &spawn_plan, &env, shell.is_powershell());
+        self.note_closed_logins(
+            &mut metadata,
+            &spawn_plan,
+            &env,
+            shell.is_powershell(),
+            None,
+        );
         metadata.mode = BgMode::Pty;
         metadata.secret_helpers = secret_launch.helpers();
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
@@ -1419,6 +1512,7 @@ impl BgTaskRegistry {
                 launch_failure_written: false,
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
+                program_door_wait: None,
                 buffer: BgBuffer::registered(&paths, BgMode::Pty),
                 display_text_cache: Default::default(),
                 terminal_output_cache: None,

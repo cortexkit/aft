@@ -1054,6 +1054,34 @@ fn project_cannot_remove_person_worker_escape_route_until_reconnect() {
 }
 
 #[test]
+fn sandbox_programs_reload_replaces_the_user_map() {
+    use crate::config::SandboxProgramPolicy::{Ask, Inside};
+
+    const KEY: &str = "sandbox.programs";
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, user_path, _) = sandbox_profile_context(
+        dir.path(),
+        r#"{"sandbox":{"programs":{"docker":"inside","custom":"ask"}}}"#,
+        r#"{"sandbox":{"programs":{"docker":"ask","project-tool":"ask"}}}"#,
+    );
+    assert_eq!(
+        ctx.config().sandbox.programs,
+        std::collections::BTreeMap::from([("custom".into(), Ask), ("docker".into(), Inside)])
+    );
+
+    std::fs::write(&user_path, r#"{"sandbox":{"programs":{"custom":"ask"}}}"#).unwrap();
+    reload_worker_sandbox(&ctx, &[KEY], &[]);
+    assert_eq!(
+        ctx.config().sandbox.programs,
+        std::collections::BTreeMap::from([("custom".into(), Ask)])
+    );
+
+    std::fs::write(&user_path, "{}").unwrap();
+    reload_worker_sandbox(&ctx, &[KEY], &[]);
+    assert!(ctx.config().sandbox.programs.is_empty());
+}
+
+#[test]
 fn shell_env_provider_changes_apply_to_the_next_call() {
     let published = Config::default();
     let mut candidate = published.clone();

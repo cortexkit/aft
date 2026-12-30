@@ -361,6 +361,7 @@ pub(super) fn check_and_schedule_timeout_kill(
         return false;
     };
     let due = state.metadata.remote.is_none()
+        && state.metadata.program_door_paused_ms.is_none()
         && state.metadata.timeout_ms.is_some_and(|timeout_ms| {
             elapsed(task, &state.metadata) >= Duration::from_millis(timeout_ms)
         });

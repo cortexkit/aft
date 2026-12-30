@@ -54,7 +54,7 @@ pub(super) fn for_captured_head(args: &[OsString]) -> bool {
         && crate::environment::non_empty_var(WORKER_POLICY_ENV).as_deref() != Some("1")
 }
 
-fn is_exact(args: &[OsString]) -> bool {
+pub(super) fn is_exact(args: &[OsString]) -> bool {
     // Match the whole argv, not command_head's first two positionals. Flags
     // and trailing arguments must not inherit the local-text exception.
     match args {

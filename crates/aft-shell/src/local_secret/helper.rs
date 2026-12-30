@@ -92,6 +92,8 @@ pub struct Listener {
     /// endpoint. Kept until the command has started.
     #[cfg(target_os = "linux")]
     launchers_end: Mutex<Option<std::os::fd::OwnedFd>>,
+    #[cfg(target_os = "linux")]
+    announced_inbox: tokio::sync::mpsc::Sender<announced::Announced>,
     #[cfg(windows)]
     capability: Option<Arc<CallCapability>>,
 }
@@ -107,8 +109,7 @@ impl Listener {
         let parent = {
             let root = local_secret_temp_root()?;
             static CLEANUP: std::sync::Once = std::sync::Once::new();
-            // Only opted-in SSH calls need the sweep. Never enumerate the
-            // shared temp directory or delay startup when there is no SSH call.
+            // Sweep only when binding a helper, not on ordinary launches.
             CLEANUP.call_once(|| {
                 cleanup_dead_in(&root);
             });
@@ -187,13 +188,18 @@ impl Listener {
             }
             (endpoint, directory, server)
         };
+        #[cfg(target_os = "linux")]
+        let (announced_inbox, routed) = tokio::sync::mpsc::channel(32);
         #[cfg(unix)]
         let server = Doors {
             server,
             #[cfg(target_os = "linux")]
             announced: None,
+            #[cfg(target_os = "linux")]
+            routed,
         };
-        // Of these helpers only the agent for ssh is asked from inside the sandbox.
+        // SSH-only launches retain their original channel; launches with a
+        // program door use a separate indexed channel for both listeners.
         #[cfg(target_os = "linux")]
         let (server, launchers_end) = if program == Program::Ssh {
             let (channel, launchers_end) = announced::channel()?;
@@ -274,6 +280,8 @@ impl Listener {
             endpoint,
             #[cfg(target_os = "linux")]
             launchers_end: Mutex::new(launchers_end),
+            #[cfg(target_os = "linux")]
+            announced_inbox,
             #[cfg(windows)]
             capability,
         })
@@ -287,6 +295,22 @@ impl Listener {
 
     pub fn endpoint(&self) -> &Path {
         &self.endpoint
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn announced_inbox(&self) -> tokio::sync::mpsc::Sender<announced::Announced> {
+        self.announced_inbox.clone()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn announced_channel_for_test(listeners: &[&Self]) -> io::Result<std::os::fd::OwnedFd> {
+        announced::route(
+            listeners
+                .iter()
+                .map(|listener| listener.announced_inbox())
+                .collect(),
+        )
     }
 
     /// A copy of the channel's end for the sandbox launcher of this call, before the
@@ -555,6 +579,8 @@ struct Doors {
     /// Connections that the sandbox launcher passes on instead of making them.
     #[cfg(target_os = "linux")]
     announced: Option<announced::Channel>,
+    #[cfg(target_os = "linux")]
+    routed: tokio::sync::mpsc::Receiver<announced::Announced>,
 }
 
 /// A connection whose other end isn't verified yet.
@@ -574,14 +600,23 @@ impl Doors {
     /// waiting for this.
     async fn next(&mut self, #[allow(unused)] program: Program) -> Option<Arrival> {
         #[cfg(target_os = "linux")]
-        if let Some(announced) = &mut self.announced {
+        {
             return tokio::select! {
                 accepted = self.server.accept() => accepted.ok().map(|(stream, _)| Arrival::Direct(stream)),
-                announced = announced.next(program) => Some(announced.map_or_else(Arrival::Refused, Arrival::Announced)),
+                Some(routed) = self.routed.recv() => Some(Arrival::Announced(routed)),
+                announced = async {
+                    match &mut self.announced {
+                        Some(channel) => channel.next(program).await,
+                        None => std::future::pending().await,
+                    }
+                } => Some(announced.map_or_else(Arrival::Refused, Arrival::Announced)),
             };
         }
-        let accepted = self.server.accept().await;
-        accepted.ok().map(|(stream, _)| Arrival::Direct(stream))
+        #[cfg(not(target_os = "linux"))]
+        {
+            let accepted = self.server.accept().await;
+            accepted.ok().map(|(stream, _)| Arrival::Direct(stream))
+        }
     }
 }
 
@@ -825,8 +860,81 @@ pub struct Connection {
 }
 
 impl Connection {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn door_disconnected(&self) -> impl Future<Output = ()> + use<> {
+        let stream = self.stream.clone();
+        let mut stop = self.stop.clone();
+        async move {
+            // This only withdraws a card that nobody waits for any more; a start
+            // checks the connection itself. A card can stay open for hours.
+            let mut probe = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = probe.tick() => {
+                        if !door_peer_connected(&stream) { break; }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn duplicate_door_stream(&self) -> Result<std::os::unix::net::UnixStream> {
+        use std::os::fd::AsFd;
+        self.while_door_live(|| self.stream.as_fd().try_clone_to_owned().map(Into::into))
+            .map_err(|_| Refusal::SecretNotDelivered)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn while_door_live<T>(
+        &self,
+        action: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let gate = self
+            .shared
+            .gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.shared.program != Program::Door {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.check(&gate)
+            .map_err(|_| io::ErrorKind::PermissionDenied)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !door_peer_connected(&self.stream) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        action()
+    }
+
     pub fn caller(&self) -> &VerifiedCaller {
         &self.caller
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) async fn receive_with_descriptors(
+        &mut self,
+        bytes: &mut [u8],
+    ) -> Result<super::ancillary::Received> {
+        use std::os::fd::AsRawFd;
+
+        loop {
+            if self.closed || *self.stop.borrow() {
+                return Err(Refusal::SecretNotDelivered);
+            }
+            let result = tokio::select! {
+                biased;
+                _ = self.stop.changed() => return Err(unverified(self.shared.program)),
+                result = self.stream.async_io(tokio::io::Interest::READABLE, || {
+                    super::ancillary::receive(self.stream.as_raw_fd(), bytes)
+                }) => result,
+            };
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                _ => return result.map_err(|_| Refusal::SecretNotDelivered),
+            }
+        }
     }
 
     /// The call's checks, and then whether an announced process still lives. In this
@@ -938,6 +1046,22 @@ impl Connection {
         }
         Ok(())
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn door_peer_connected(stream: &Stream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut status = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        // macOS reports a hangup only when it's asked for.
+        events: libc::POLLHUP,
+        revents: 0,
+    };
+    // Signal bytes belong to the supervisor; hangup detection must not read them.
+    // SAFETY: status describes exactly one live descriptor.
+    let result = unsafe { libc::poll(&mut status, 1, 0) };
+    (result >= 0 || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted)
+        && status.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0
 }
 
 const SYNC_SEND_TIMEOUT: Duration = Duration::from_millis(500);

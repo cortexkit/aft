@@ -315,10 +315,7 @@ jobs:
           CROSS_BUILD_OPTS: --no-cache
 
       - name: Install ARM64 debug extraction tools
-        run: |
-          # Retry the index update while an Ubuntu mirror is mid-sync.
-          for attempt in 1 2 3 4; do sudo apt-get update -o Acquire::Retries=5 && break; [ "$attempt" = 4 ] && exit 1; sleep 30; done
-          sudo apt-get install --no-install-recommends -y -o Acquire::Retries=5 binutils-aarch64-linux-gnu
+        run: bash scripts/apt-install.sh binutils-aarch64-linux-gnu
       - name: Split and verify Linux debug symbols
         run: python3 scripts/release-debug-symbols.py linux --binary target/aarch64-unknown-linux-gnu/release/aft --objcopy aarch64-linux-gnu-objcopy --archive release-debug/aft-linux-arm64-debug.zip
       - name: Check for build machine paths

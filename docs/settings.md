@@ -214,9 +214,19 @@ Additional absolute paths sandboxed commands may not read. AFT's file tools refu
 
 ## sandbox.escape
 
-**Sandbox escape.** Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`.
+**Sandbox escape.** Choose whether a sandboxed main agent needs your approval to run a whole command or an eligible listed program outside its sandbox. This setting does not apply to workers or to approval for `sudo`, `su`, `doas` or `pkexec` program starts. Default: `ask`.
 
 Values: `allow`, `ask`. This setting must be at the top level of the user settings file. Changes apply without restarting.
+
+## sandbox.programs
+
+Map program names to `ask` or `inside`. The map is empty by default. It controls [approval at program start](module/aft.md#when-a-program-starts), not approvals for a whole command. Set it in your user settings; project settings can't set it. Changes take effect for new commands without restarting. With Settings protection on, changing the map asks you to **Verify it's you**.
+
+- `ask` uses the normal rules for a listed program. For your own program name, it asks on calls other than help, version and shell completion. The program must be on the command's `PATH` when the command starts.
+- `inside` turns off the question for that name without opening its login files or service sockets. You can't set `sudo`, `su`, `doas` or `pkexec` to `inside`.
+- Remove an entry to restore the default for that name.
+
+The map accepts at most 200 names, each at most 64 characters, using only letters `A`–`Z` or `a`–`z`, digits, and `.`, `_`, `+` or `-`.
 
 ## approvals
 

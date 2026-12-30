@@ -395,6 +395,7 @@ pub(super) fn build_relaxed_profile(
     let mut profile = SandboxProfile {
         secret_proxy: false,
         local_secret: None,
+        program_door: None,
         v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
         mode: SandboxMode::Standard,
         worker_jail: false,

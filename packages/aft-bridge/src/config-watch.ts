@@ -139,6 +139,7 @@ export function aftLiveConfigKeys<C>(
     pathKey<C>("configure_warnings_delivery"),
     pathKey<C>("file_access.outside_project"),
     pathKey<C>("sandbox.escape"),
+    pathKey<C>("sandbox.programs"),
     pathKey<C>("revision_reads"),
     pathKey<C>("durability.macos_full_sync"),
     pathKey<C>("backup.enabled"),

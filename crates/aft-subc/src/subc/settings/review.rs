@@ -7,6 +7,7 @@ const RERANK_REFUSAL: &str = "A project or workspace file can only set search re
 const CHANGED_FILES_REFUSAL: &str =
     "A project or workspace file can only set bash changed-file reporting to off.";
 const ENV_REFUSAL: &str = "A project or workspace file can't set environment variables that choose which programs run, which libraries load, or how the shell starts.";
+const PRIVILEGED_REFUSAL: &str = "sudo, su, doas and pkexec always ask you first, because they give a command administrator rights. Choose \"Ask me\" for them, or remove the row.";
 
 pub(super) async fn response(
     schema: &Arc<Schema>,
@@ -101,6 +102,12 @@ fn review(
                     refusal.project_id = project_id.clone();
                     return Err(refusal);
                 }
+            } else if let Some(program) = crate::config_resolve::privileged_program_inside(&value) {
+                return Err(ConfigReviewRefusal::new(
+                    "value_invalid",
+                    vec![format!("/sandbox/programs/{program}")],
+                    vec![PRIVILEGED_REFUSAL.into()],
+                ));
             }
             layers.push(LayerValue::new(layer, value));
         }

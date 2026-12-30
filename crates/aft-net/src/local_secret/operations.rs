@@ -82,6 +82,13 @@ pub struct SudoRequest {
     pub computer: String,
     pub expects: String,
     pub undoable: Undoable,
+    pub door_display: Option<SudoDoorDisplay>,
+}
+
+/// A door card shows the redacted invocation, not the vault's signed argv.
+pub struct SudoDoorDisplay {
+    pub command: String,
+    pub description: Option<String>,
 }
 
 /// Provenance comes from the identity listing; it is never an agent argument.

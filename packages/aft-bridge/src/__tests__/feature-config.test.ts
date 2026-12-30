@@ -12,6 +12,7 @@ import {
   dropRemovedDataLayerKeys,
   dropSandboxEscapeOverride,
   getRunningRelease,
+  isSandboxPrograms,
   LEGACY_TOOL_ALIASES,
   legacyConfigNoticeMessage,
   noticeDigest,
@@ -23,6 +24,7 @@ import {
   RETIRED_HANG_THRESHOLD_NOTE,
   removedConfigKeyErrors,
   resolveSandboxEscape,
+  resolveSandboxPrograms,
   retiredIdleCheckoutHours,
   retiredIdleCheckoutHoursNote,
   SEMANTIC_COST_NOTICE,
@@ -86,6 +88,43 @@ test("sandbox.escape overrides drop only the escape policy and report why", () =
     expect(resolveSandboxEscape(sandbox)).toBe("ask");
     expect(dropSandboxEscapeOverride(sandbox, tier)).toBeUndefined();
   }
+});
+
+test("sandbox.programs validates the Rust resolver's name and entry limits", () => {
+  const atLimit = Object.fromEntries(
+    Array.from({ length: 200 }, (_, i) => [`prog-${String(i).padStart(57, "0")}.+`, "ask"]),
+  );
+  expect(isSandboxPrograms(atLimit)).toBe(true);
+  expect(isSandboxPrograms({})).toBe(true);
+  for (const invalid of [
+    { ...atLimit, sudo: "inside" },
+    { ["a".repeat(65)]: "inside" },
+    { "": "ask" },
+    { "bin/custom": "ask" },
+    { "tool\n": "ask" },
+    { café: "ask" },
+    { docker: "allow" },
+    ["docker"],
+    null,
+  ]) {
+    expect(isSandboxPrograms(invalid)).toBe(false);
+  }
+});
+
+test("sandbox.programs drops only inside policies for the exact privileged names", () => {
+  expect(
+    resolveSandboxPrograms({
+      "acme-tool_2.0+build": "ask",
+      docker: "inside",
+      sudo: "inside",
+      su: "inside",
+      doas: "inside",
+      pkexec: "inside",
+      SUDO: "inside",
+    }),
+  ).toEqual({ "acme-tool_2.0+build": "ask", docker: "inside", SUDO: "inside" });
+  const asks = { sudo: "ask", su: "ask", doas: "ask", pkexec: "ask" } as const;
+  expect(resolveSandboxPrograms(asks)).toEqual(asks);
 });
 
 test("retired runon gate translates user blocks and drops project gates with a notice", () => {

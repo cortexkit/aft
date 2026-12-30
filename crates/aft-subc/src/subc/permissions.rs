@@ -18,8 +18,8 @@
 //! worker instead of "until revoked"; a head's scope outlives its revivals,
 //! so its rows leave the member out. `scope` takes one of AFT's four tokens:
 //! `read` and `read_write` for a folder, `file_read` and `file_read_write`
-//! for a single file. A `programs` row records one sandbox escape approval and
-//! lasts until revoked, even when its holder ends. `scope_label` is the
+//! for a single file. A `programs` row approves a whole command or an individual
+//! program to run outside the sandbox and lasts until revoked. `scope_label` is the
 //! sentence the page shows as given.
 use super::{
     app_causes,
@@ -32,7 +32,7 @@ use super::{
 use crate::access_policy::{AccessOperation, GrantKind};
 use crate::db::access_grant_rows::{self, GrantHolder, GrantRow, Revoke};
 use crate::db::access_grants::ScopeKey;
-use crate::db::{program_grants, remote_grant_rows};
+use crate::db::{door_grants, program_grants, remote_grant_rows};
 use crate::executor::Executor;
 use crate::late_result_bus::grant_revokes::{self, Outcome};
 use aft_base::project_permission::{registered_id, ProjectIndex};
@@ -406,52 +406,66 @@ pub(super) fn row_json(row: &GrantRow, homes: &[PathBuf]) -> Value {
 const PROGRAM_SCOPE: &str = "programs";
 
 fn program_row_json(row: program_grants::Row) -> Value {
-    let subject = row
-        .project_root
-        .file_name()
-        .unwrap_or(row.project_root.as_os_str());
-    let programs = paths_value(&row.programs);
-    let scope_label = if row.worktrees.is_empty() {
-        card_words::ROW_PROGRAMS.text([programs])
+    project_program_row_json(
+        &row.id,
+        &row.project_root,
+        &row.programs,
+        &row.worktrees,
+        row.granted_at_ms,
+        &row.card_ref,
+    )
+}
+
+fn project_program_row_json(
+    id: &str,
+    project_root: &Path,
+    programs: &[PathBuf],
+    worktrees: &[PathBuf],
+    granted_at_ms: i64,
+    card_ref: &str,
+) -> Value {
+    let subject = project_root.file_name().unwrap_or(project_root.as_os_str());
+    let names = paths_value(programs);
+    let scope_label = if worktrees.is_empty() {
+        card_words::ROW_PROGRAMS.text([names])
     } else {
-        card_words::ROW_PROGRAMS_WITH_CHECKOUTS.text([programs, paths_value(&row.worktrees)])
+        card_words::ROW_PROGRAMS_WITH_CHECKOUTS.text([names, paths_value(worktrees)])
     };
     let mut value = json!({
-        "id": row.id,
-        "holder": {"kind": "project", "project_root": row.project_root},
+        "id": id,
+        "holder": {"kind": "project", "project_root": project_root},
         "module": MODULE_ID,
         "subject_label": subject.to_string_lossy(),
         "scope": PROGRAM_SCOPE,
         "scope_label": scope_label.english,
-        "granted_at_ms": row.granted_at_ms,
+        "granted_at_ms": granted_at_ms,
         "source": "person",
-        "card_ref": row.card_ref,
+        "card_ref": card_ref,
     });
     add_row_words(
         &mut value,
-        scope_label.words.filter(|_| !row.programs.is_empty()),
+        scope_label.words.filter(|_| !programs.is_empty()),
     );
     value
 }
 
-fn current_program_row(
-    conn: &rusqlite::Connection,
-    mut row: program_grants::Row,
-    projects: Option<&ProjectIndex>,
-) -> Result<Value, ErrorBody> {
-    if let Some(projects) = projects {
-        let id = registered_id(row.project_id.as_deref());
-        let owner = id.or_else(|| projects.legacy_owner(&row.project_root));
-        if let Some(owner) = owner {
-            if id.is_none() {
-                program_grants::bind_legacy(conn, &row, owner).map_err(read_failure)?;
-            }
-            if let Some(root) = projects.current_root(owner, &row.project_root) {
-                row.project_root = root.to_path_buf();
-            }
-        }
+fn current_grant_root<'a>(
+    root: &'a Path,
+    id: Option<&str>,
+    projects: Option<&'a ProjectIndex>,
+    bind_legacy: impl FnOnce(&str) -> rusqlite::Result<()>,
+) -> Result<&'a Path, ErrorBody> {
+    let Some(projects) = projects else {
+        return Ok(root);
+    };
+    let id = registered_id(id);
+    let Some(owner) = id.or_else(|| projects.legacy_owner(root)) else {
+        return Ok(root);
+    };
+    if id.is_none() {
+        bind_legacy(owner).map_err(read_failure)?;
     }
-    Ok(program_row_json(row))
+    Ok(projects.current_root(owner, root).unwrap_or(root))
 }
 
 fn paths_value(paths: &[PathBuf]) -> (String, PhraseValue) {
@@ -572,8 +586,31 @@ fn list_with_projects(
             .map(|row| remote_row_json(row, homes)),
     );
     if agent_id.is_none() {
-        for row in program_grants::list(conn, None).map_err(read_failure)? {
-            grants.push(current_program_row(conn, row, projects)?);
+        for mut row in program_grants::list(conn, None).map_err(read_failure)? {
+            row.project_root = current_grant_root(
+                &row.project_root,
+                row.project_id.as_deref(),
+                projects,
+                |owner| program_grants::bind_legacy(conn, &row, owner),
+            )?
+            .to_path_buf();
+            grants.push(program_row_json(row));
+        }
+        for row in door_grants::list(conn).map_err(read_failure)? {
+            let project_root = current_grant_root(
+                &row.project_root,
+                row.project_id.as_deref(),
+                projects,
+                |owner| door_grants::bind_legacy(conn, &row, owner),
+            )?;
+            grants.push(project_program_row_json(
+                &row.id,
+                project_root,
+                &[row.found_path],
+                &row.worktrees,
+                row.granted_at_ms,
+                &row.card_ref,
+            ));
         }
     }
     let mut result = json!({ "grants": grants });
@@ -651,7 +688,9 @@ fn confirmation_summary(db: Option<&GrantDb>, id: &str) -> Result<Option<String>
             .map_err(|_| database_unavailable("grant database lock poisoned", Some(Started::NO)))?;
         // The desktop confirmation names an agent's folder. Project program
         // grants are revoked through Cingulate, which confirms on its own route.
-        if program_grants::exists(&conn, id).map_err(before_revoke_failure)? {
+        if program_grants::exists(&conn, id).map_err(before_revoke_failure)?
+            || door_grants::exists(&conn, id).map_err(before_revoke_failure)?
+        {
             return Err(confirmation_unavailable());
         }
         match remote_grant_rows::folder(&conn, id).map_err(before_revoke_failure)? {
@@ -816,16 +855,20 @@ pub fn apply_revoke(
     let conn = db
         .lock()
         .map_err(|_| database_unavailable("grant database lock poisoned", Some(Started::NO)))?;
-    let (program, compaction) =
-        program_grants::revoke_committed(&conn, id).map_err(revoke_failure)?;
-    match program {
-        Revoke::Revoked(()) => {
-            drop(conn);
-            crate::db::store_journal::finish_revocation(compaction);
-            return Ok((Outcome::Revoked, 0));
+    for revoke_program in [
+        program_grants::revoke_committed,
+        door_grants::revoke_committed,
+    ] {
+        let (program, compaction) = revoke_program(&conn, id).map_err(revoke_failure)?;
+        match program {
+            Revoke::Revoked(()) => {
+                drop(conn);
+                crate::db::store_journal::finish_revocation(compaction);
+                return Ok((Outcome::Revoked, 0));
+            }
+            Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
+            Revoke::NotFound => {}
         }
-        Revoke::KeptRegranted => return Ok((Outcome::KeptRegranted, 0)),
-        Revoke::NotFound => {}
     }
     let (remote, compaction) =
         remote_grant_rows::revoke_committed(&conn, id, requested_at_ms).map_err(revoke_failure)?;

@@ -98,7 +98,10 @@ impl AlwaysPrograms {
             })
     }
 
-    fn for_project(root: &Path, programs: &std::collections::BTreeSet<PathBuf>) -> Option<Self> {
+    pub(crate) fn for_project(
+        root: &Path,
+        programs: &std::collections::BTreeSet<PathBuf>,
+    ) -> Option<Self> {
         let project_root = root
             .to_str()
             .filter(|s| Self::path_is_representable(s))?
@@ -489,7 +492,7 @@ pub const fn refusal(code: &'static str, message: &'static str) -> Refusal {
     Refusal { code, message }
 }
 
-fn has_forbidden_command_character(command: &str) -> bool {
+pub(crate) fn has_forbidden_command_character(command: &str) -> bool {
     command.chars().any(|character| {
         (character.is_control() && !matches!(character, '\n' | '\t'))
             || matches!(
@@ -506,13 +509,25 @@ fn has_forbidden_command_character(command: &str) -> bool {
 /// Validate the fields AFT must reject locally. Cingulate remains the authority
 /// for the same bounds when the closed card body arrives.
 pub fn validate_fields(command: &str, reason: &str) -> Option<Refusal> {
+    validate_card_fields(command, reason, false)
+}
+
+/// A door card can have no description. Whole-command escapes still require one.
+pub fn validate_door_fields(command: &str, reason: &str) -> Option<Refusal> {
+    validate_card_fields(command, reason, true)
+}
+
+fn validate_card_fields(command: &str, reason: &str, empty_reason: bool) -> Option<Refusal> {
     if command.trim().is_empty() || command.chars().count() > 2_000 {
         return Some(refusal(REFUSED_CODE, COMMAND_INVALID));
     }
     if has_forbidden_command_character(command) {
         return Some(refusal(REFUSED_CODE, COMMAND_UNSHOWABLE));
     }
-    if reason.trim().is_empty() || reason.chars().count() > 160 || reason.contains(['\r', '\n']) {
+    if (reason.trim().is_empty() && !(empty_reason && reason.is_empty()))
+        || reason.chars().count() > 160
+        || reason.contains(['\r', '\n'])
+    {
         return Some(refusal(REFUSED_CODE, REASON_INVALID));
     }
     None

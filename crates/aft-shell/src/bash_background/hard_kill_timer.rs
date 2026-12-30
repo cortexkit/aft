@@ -167,9 +167,14 @@ pub(super) fn arm(registry: &BgTaskRegistry, task: &Arc<BgTask>) {
             return;
         };
         match state.metadata.timeout_ms {
-            Some(limit_ms) if state.metadata.remote.is_none() => Some(
-                Duration::from_millis(limit_ms).saturating_sub(task.time_used(&state.metadata)),
-            ),
+            Some(limit_ms)
+                if state.metadata.remote.is_none()
+                    && state.metadata.program_door_paused_ms.is_none() =>
+            {
+                Some(
+                    Duration::from_millis(limit_ms).saturating_sub(task.time_used(&state.metadata)),
+                )
+            }
             _ => None,
         }
     };
@@ -313,6 +318,7 @@ fn check_deadline(registry: &BgTaskRegistry, task: &Arc<BgTask>) -> Option<Durat
     if state.metadata.status != BgTaskStatus::Running
         || state.kill_in_flight
         || state.metadata.remote.is_some()
+        || state.metadata.program_door_paused_ms.is_some()
     {
         return None;
     }

@@ -738,6 +738,13 @@ pub enum SandboxEscape {
     Ask,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxProgramPolicy {
+    Ask,
+    Inside,
+}
+
 // Who first sees a worker's request to run one command outside its sandbox.
 // `Person` files the approval card at once. `Head` asks the worker's head
 // first; the head can run the command itself, decline, or pass the request on
@@ -771,6 +778,8 @@ pub struct SandboxConfig {
     /// Restore the whole CortexKit data-folder floor for file tools.
     pub close_cortexkit_data: bool,
     pub escape: SandboxEscape,
+    /// Overrides for individual program names, from the user settings only.
+    pub programs: BTreeMap<String, SandboxProgramPolicy>,
     /// User tier only: a project may choose `person` but never `head`.
     pub worker_escape_route: SandboxWorkerEscapeRoute,
 }

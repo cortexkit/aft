@@ -1377,6 +1377,39 @@
           ],
           "x-ck-level": "advanced"
         },
+        "programs": {
+          "description": "These programs use your logins or work outside the sandbox. When a Fonso's command starts one, you're asked. Add your own programs, or let one run inside the sandbox without a question.",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "title": "Programs that ask before they start",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": {},
+          "patternProperties": {
+            "^[A-Za-z0-9._+-]{1,64}$": {
+              "type": "string",
+              "oneOf": [
+                {
+                  "title": "Ask me",
+                  "const": "ask"
+                },
+                {
+                  "title": "Run inside the sandbox",
+                  "const": "inside"
+                }
+              ],
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "description": "These programs use your logins or work outside the sandbox. When a Fonso's command starts one, you're asked. Add your own programs, or let one run inside the sandbox without a question."
+            }
+          },
+          "x-ck-level": "advanced"
+        },
         "worker_escape_route": {
           "description": "Who first sees a worker's request to run one command outside its sandbox. \"Ask the worker's Fonso\" sends it to the Fonso that started the worker when that Fonso's sandbox is looser than the worker's. The Fonso can run the command itself, decline, or pass the request to you, but it can never approve it. Otherwise the request comes to you. A project can choose \"Ask you\" but not \"Ask the worker's Fonso\".",
           "type": "string",

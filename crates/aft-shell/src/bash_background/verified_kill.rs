@@ -76,6 +76,15 @@ pub(super) struct GroupEvidence {
 }
 
 impl GroupEvidence {
+    #[cfg(unix)]
+    pub(super) fn for_program_start(identity: ProcessIdentity, pgid: i32) -> Self {
+        Self {
+            pgid,
+            owned_leader: None,
+            identities: vec![identity],
+        }
+    }
+
     /// Evidence from a task's saved record: its child (or the group leader,
     /// whose pid is the group number) at its saved start, and the members a
     /// check of the group recorded.
@@ -362,7 +371,7 @@ pub(super) fn taskkill_without_job_note(failure: Option<String>) -> String {
 /// instead, re-proven before each signal. Returns the note a kill reply should
 /// carry, if any.
 #[cfg(target_os = "linux")]
-fn terminate_scope_or_group(
+pub(super) fn terminate_scope_or_group(
     scope: &super::super::task_scope::ScopeHandle,
     mut evidence: Option<&mut GroupEvidence>,
     before_first_signal: &mut dyn FnMut(),

@@ -519,6 +519,16 @@ fn handle_projected(
                         data["folder_wait_note"] = json!(line);
                     }
                 }
+                if in_flight {
+                    if let Some(wait) = ctx
+                        .bash_background()
+                        .program_door_wait(&task_id, task_session)
+                    {
+                        data["program_door_wait_note"] = json!(wait.line);
+                    }
+                } else if let Some(note) = snapshot.program_door_result_note.as_deref() {
+                    data["program_door_result_note"] = json!(note);
+                }
                 pages.finish(&mut snapshot, same_session);
                 let mut response = Response::success(&req.id, data);
                 if structured_output && !in_flight {

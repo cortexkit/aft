@@ -12,6 +12,18 @@ mod garbage_collection;
 mod kill;
 mod launch;
 mod pipe_tail;
+mod program_door_wait;
+#[cfg(unix)]
+mod program_starts;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use program_door_wait::OpenProgramDoorWait;
+pub use program_door_wait::ProgramDoorWait;
+#[cfg(all(unix, feature = "test-support"))]
+pub use program_starts::with_supervisor_for_test;
+#[cfg(unix)]
+mod saved_door_grants;
+#[cfg(unix)]
+pub use saved_door_grants::{SavedDoorGrants, SavedDoorStart};
 mod recovery;
 mod replay_memo;
 mod scope_control;
@@ -716,6 +728,8 @@ struct CachedRunonLaunchState {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BgTaskSnapshot {
+    #[serde(skip)]
+    pub program_door_result_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2001,10 +2015,10 @@ thread_local! {
     static TERMINAL_PERSIST_AFTER_DIRTY_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const CLEANUP_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[derive(Default)]
 struct TaskScopeCleanupSlot {
     running: bool,
@@ -2015,7 +2029,7 @@ struct TaskScopeCleanupSlot {
     runs: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn task_scope_cleanup_slots() -> &'static Mutex<HashMap<PathBuf, TaskScopeCleanupSlot>> {
     static SLOTS: std::sync::OnceLock<Mutex<HashMap<PathBuf, TaskScopeCleanupSlot>>> =
         std::sync::OnceLock::new();

@@ -14,6 +14,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub(super) mod places;
+mod program_hints;
+pub(crate) use program_hints::DoorHints;
+#[cfg(unix)]
+pub(crate) use program_hints::ProgramFloor;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use program_hints::ProgramTargetKind;
 
 /// The line that AFT adds to the result of a command that failed this way.
 /// `{program}` stands for the program's name.
@@ -42,6 +48,12 @@ pub struct ClosedLogins {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)] // Keep reading the program-only object in existing task records.
 pub enum MissedLogin {
+    ProgramFloor {
+        floor_program: String,
+        socket: bool,
+        by_name: bool,
+        can_ask: bool,
+    },
     Program {
         program: LoginProgram,
         can_ask: bool,
@@ -55,6 +67,9 @@ pub enum MissedLogin {
 impl MissedLogin {
     pub fn notice(&self) -> String {
         let (mut line, can_ask, way_out) = match self {
+            Self::ProgramFloor { floor_program, socket, by_name, can_ask } => {
+                return program_hints::notice(floor_program, *socket, *by_name, *can_ask);
+            }
             Self::Program { program, can_ask } => (NOTICE.replace("{program}", program.name()), can_ask, WAY_OUT),
             Self::Place { place, can_ask } => (
                 format!("AFT's sandbox keeps {place} closed to this shell, so its files look as if they weren't there."),
@@ -91,6 +106,10 @@ pub fn can_ask_scope(offered: bool) -> CanAskScope {
     CanAskScope(CAN_ASK.with(|slot| slot.replace(offered)))
 }
 
+pub(crate) fn can_ask() -> bool {
+    CAN_ASK.with(std::cell::Cell::get)
+}
+
 /// Keep what [`find`] needs to know about the launch.
 /// `git_cards` says whether Git's approval cards for logins are switched on.
 pub(super) fn note_launch(
@@ -99,13 +118,54 @@ pub(super) fn note_launch(
     env: &HashMap<String, String>,
     git_cards: bool,
     powershell: bool,
+    door: Option<&DoorHints>,
 ) {
     metadata.closed_logins = plan.enforced_level().map(|_| ClosedLogins {
-        can_ask: CAN_ASK.with(std::cell::Cell::get),
+        can_ask: can_ask(),
         gh_broker: env.contains_key(crate::gh_shim_worker_broker::SOCKET_ENV),
         git_cards,
-        places: Some(places::AtLaunch::scan(metadata, plan, powershell)),
+        places: Some(places::AtLaunch::scan(
+            metadata, plan, env, powershell, door,
+        )),
     });
+}
+
+/// Forget which places the launch closed once the command has ended. The outcome
+/// is decided by then, and the list would be most of the saved record.
+pub(super) fn drop_program_floor(metadata: &mut PersistedTask) {
+    if let Some(places) = metadata
+        .closed_logins
+        .as_mut()
+        .and_then(|closed| closed.places.as_mut())
+    {
+        places.programs = None;
+    }
+}
+
+pub(super) fn find_program_floor(
+    metadata: &PersistedTask,
+    lines: &[String],
+    enforced: &Enforced,
+) -> Option<MissedLogin> {
+    let closed = metadata.closed_logins.as_ref()?;
+    closed
+        .places
+        .as_ref()?
+        .programs
+        .as_ref()?
+        .find(metadata, lines, enforced, closed.can_ask)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn note_program_ran_inside(metadata: &mut PersistedTask, program: &str) {
+    if let Some(programs) = metadata
+        .closed_logins
+        .as_mut()
+        .and_then(|closed| closed.places.as_mut())
+        .and_then(|places| places.programs.as_mut())
+    {
+        programs.inside(program);
+    }
 }
 
 /// The first program whose message about a missing login is in the output, if

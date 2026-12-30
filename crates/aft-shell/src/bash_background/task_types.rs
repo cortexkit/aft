@@ -185,6 +185,7 @@ impl BgTask {
         }
         // Before anybody learns of the end and changes the files again.
         self.finish_settings_watch(metadata);
+        crate::bash_background::closed_login::drop_program_floor(metadata);
         self.terminal_published.store(true, Ordering::Release);
         self.remote_control.command_ended(&metadata.status);
     }
@@ -226,6 +227,7 @@ pub(super) struct TerminalNotification {
 
 pub struct BgTaskState {
     pub(super) awaited_runtime: awaited_work::Runtime,
+    pub(super) program_door_wait: Option<ProgramDoorWait>,
     pub(crate) metadata: PersistedTask,
     pub(super) display_text_cache: std::cell::RefCell<Option<Box<CachedTaskDisplayText>>>,
     /// Latest pre-acceptance progress. Only queue timing is saved in metadata.

@@ -69,6 +69,43 @@ fn hard_kill_fires_at_its_deadline_while_watchdog_passes_skip_the_check() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn program_door_queue_pauses_and_rearms_the_background_timeout() {
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let id = spawn(&registry, dir.path(), "sleep 30", Duration::from_secs(10));
+    let task = registry.task(&id).unwrap();
+    let card = registry
+        .open_program_door_wait(task.clone(), "vercel deploy")
+        .unwrap();
+    let frozen = registry.hard_kill_remaining(&id, "session").unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(registry.hard_kill_remaining(&id, "session"), Some(frozen));
+    assert_eq!(
+        registry.program_door_wait(&id, "session").unwrap().line,
+        "Waiting for the person to allow `vercel deploy`."
+    );
+    // Make the limit due while the card is open. Neither timeout path may
+    // schedule a kill until the pause guard restores the elapsed clock.
+    task.lock_state().unwrap().metadata.timeout_ms = Some(0);
+    assert!(!super::watchdog::check_and_schedule_timeout_kill(
+        &registry,
+        &task,
+        super::registry::BgTask::time_used
+    ));
+    hard_kill_timer::arm_now_for_test(&registry, &task);
+    let until = Instant::now() + Duration::from_secs(2);
+    while hard_kill_timer::is_armed_for_test(&task) {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!task.is_terminal());
+    drop(card);
+    assert!(registry.program_door_wait(&id, "session").is_none());
+    assert_eq!(wait_terminal(&registry, &id), BgTaskStatus::TimedOut);
+}
+
 /// A full kill queue must not consume the task's only deadline. Once the
 /// next attempt can use the queue, the timer still schedules the timeout kill.
 #[test]

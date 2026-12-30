@@ -2,10 +2,35 @@
 
 use super::*;
 use std::process::Stdio;
+use std::sync::OnceLock;
 
 pub(super) mod gh_config;
 #[cfg(windows)]
 mod windows_child;
+
+type ProgramDoor = fn(&[OsString]) -> Option<i32>;
+static PROGRAM_DOOR: OnceLock<ProgramDoor> = OnceLock::new();
+
+/// Install the program-door client in the managed shim process. A client returning
+/// `None` leaves native delegation and its environment unchanged.
+#[doc(hidden)]
+pub fn install_program_door(client: ProgramDoor) {
+    let _ = PROGRAM_DOOR.set(client);
+}
+
+/// Find the upstream program at task launch, leaving the managed entry in place.
+#[doc(hidden)]
+pub fn door_target(managed: &Path, path: &OsStr, cwd: &Path) -> Option<PathBuf> {
+    let image = managed.join("gh");
+    if !image.is_file() {
+        return None;
+    }
+    let directories = std::env::split_paths(path)
+        .map(|dir| cwd.join(dir))
+        .filter(|dir| !aft_base::pinned_executable::is_image_shims_dir(dir));
+    let path = std::env::join_paths(directories).ok()?;
+    super::real_gh::resolve_real_gh_in_path(&image, &path, Some(managed))
+}
 
 pub(super) fn check_host() -> Result<(), &'static str> {
     if std::env::var_os("GH_HOST").is_some_and(|host| !host.to_str().is_some_and(bare_hostname)) {
@@ -216,9 +241,20 @@ fn delegate_allowed(guard: Option<&manifest_guard::ManifestGuard<'_>>, args: &[O
 }
 
 fn execute_gh(real_gh: PathBuf, args: &[OsString], isolate_config: bool) -> i32 {
+    let quiet = environment_admin::targets_secret(args);
+    // The operator bypass needs an alias-free config, and secret input must
+    // keep the existing stream suppression. Neither uses the generic door.
+    if !isolate_config && !quiet {
+        if let Some(status) = PROGRAM_DOOR
+            .get()
+            .filter(|_| !is_local_program_door_call(args))
+            .and_then(|client| client(args))
+        {
+            return status;
+        }
+    }
     let mut command = Command::new(real_gh);
     command.args(args);
-    let quiet = environment_admin::targets_secret(args);
     if quiet {
         // stdin goes straight to gh. An upstream diagnostic or debug dump
         // could include the input, so suppress both output streams.
@@ -257,6 +293,39 @@ fn execute_gh(real_gh: PathBuf, args: &[OsString], isolate_config: bool) -> i32 
             RefusalCode::NoRealGh,
             "unable to start upstream gh for environment secret set",
         ),
+    }
+}
+
+fn is_local_program_door_call(args: &[OsString]) -> bool {
+    (local_text::is_exact(args) || unbound_safe::help_requested(args))
+        && !automatic::may_be_an_alias(args)
+}
+
+#[cfg(test)]
+mod door_tests {
+    use super::*;
+    use crate::gh_shim::v22_tests::EnvGuard;
+
+    #[test]
+    fn gh_door_keeps_builtin_help_inside_but_not_alias_or_extension() {
+        let _lock = aft_base::test_env::process_env_lock();
+        let config = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set("GH_CONFIG_DIR", config.path().to_str());
+        let local = |args: &[&str]| {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            is_local_program_door_call(&args)
+        };
+        assert!(local(&["pr", "--help"]));
+        assert!(local(&["--help", "pr"]));
+        assert!(local(&["help", "pr"]));
+        assert!(!local(&["extension", "exec", "help", "--help"]));
+        assert!(!local(&["unknown-extension", "--help"]));
+        fs::write(
+            config.path().join("config.yml"),
+            "aliases:\n  'help pr': '!true'\n",
+        )
+        .unwrap();
+        assert!(!local(&["help", "pr"]));
     }
 }
 

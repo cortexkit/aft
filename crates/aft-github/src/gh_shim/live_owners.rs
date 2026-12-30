@@ -36,6 +36,11 @@ pub(super) use texts::{
 };
 pub(crate) use texts::{belongs_to_another, unusable_bot as unusable_bot_text};
 pub(super) use unread::owner_required;
+#[cfg(unix)]
+mod door;
+#[cfg(unix)]
+#[doc(hidden)]
+pub use door::{DoorOwners, DOOR_OWNERS_CHANGED};
 
 /// Service Connections names this in `role.describe` when its list of bots is
 /// the authority on who owns a repository.

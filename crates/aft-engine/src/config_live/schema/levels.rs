@@ -117,6 +117,7 @@ fn approved_level(path: &str) -> Level {
         | "sandbox.escape"
         | "sandbox.profile.head"
         | "sandbox.profile.worker"
+        | "sandbox.programs"
         | "sandbox.read_deny"
         | "sandbox.write_allow"
         | "sandbox.write_deny"
