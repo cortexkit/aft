@@ -417,8 +417,10 @@ impl SpawnReceipt {
     }
 
     #[doc(hidden)]
-    pub fn with_launch_reply(mut self, track: bool) -> Self {
-        self.launch_reply = track.then(Default::default);
+    pub fn with_launch_reply(mut self, track_explicit_runon: bool) -> Self {
+        self.launch_reply = Some(registry::launch_reply::LaunchReply::new(
+            track_explicit_runon,
+        ));
         self
     }
 

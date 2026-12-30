@@ -138,11 +138,15 @@ fn body(
         }
         _ => None,
     };
-    let preview = match refusal {
+    let preview = match frame {
+        PushFrame::BashCompleted(_) => metadata.no_start_completion_text(),
+        _ => None,
+    }
+    .unwrap_or_else(|| match refusal {
         Some(reason) if preview.is_empty() => mask(reason),
         Some(reason) => mask(&format!("{reason}\n{preview}")),
         None => mask(preview),
-    };
+    });
     // Bound the other fields as well, including when every byte needs escaping
     // in JSON. If the combined body is too large, give up preview bytes first.
     let mut data = super::records::object(json!({

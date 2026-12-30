@@ -668,6 +668,10 @@ pub struct PersistedTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_temp_delete_at: Option<u64>,
     pub status_reason: Option<String>,
+    /// AFT ended the launch before the command could execute. The capture
+    /// files may contain launcher diagnostics, but no command output.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) command_not_started: bool,
     /// The timeout was committed before closing the command's helpers.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) timeout_before_helper_stop: bool,
@@ -935,6 +939,7 @@ impl PersistedTask {
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
+            command_not_started: false,
             output_incomplete: false,
             detached_output: false,
             call_key,
@@ -1185,6 +1190,7 @@ impl From<BashTaskRow> for PersistedTask {
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
+            command_not_started: false,
             output_incomplete: false,
             detached_output: false,
             call_key: None,

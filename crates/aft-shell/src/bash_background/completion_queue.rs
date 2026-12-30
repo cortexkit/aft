@@ -176,7 +176,7 @@ impl BgTaskRegistry {
         metadata: &PersistedTask,
         paths: &TaskPaths,
     ) -> Option<TerminalOutputCache> {
-        if metadata.mode == BgMode::Pty {
+        if metadata.command_not_started || metadata.mode == BgMode::Pty {
             return None;
         }
         let mut buffer = BgBuffer::registered(paths, BgMode::Pipes);
@@ -242,7 +242,7 @@ impl BgTaskRegistry {
         if let Some(buffer) = buffer {
             self.finish_db_hint(metadata, buffer);
         }
-        let owned_render = if terminal_render.is_none() {
+        let owned_render = if terminal_render.is_none() && !metadata.command_not_started {
             render_buffer.map(|buffer| {
                 let mut capped_buffer = buffer.clone();
                 let disk_truncation = capped_buffer.enforce_terminal_cap();
@@ -331,10 +331,10 @@ impl BgTaskRegistry {
             original_tokens: token_counts.original_tokens,
             compressed_tokens: token_counts.compressed_tokens,
             tokens_skipped: token_counts.tokens_skipped,
-            status_reason: metadata.status_reason.clone(),
+            status_reason: metadata.completion_status_reason(),
             remote_oom_kill: remote::remote_oom_kill(metadata),
             remote_result_warning: remote::remote_result_warning(metadata),
-            output_incomplete: metadata.output_incomplete,
+            output_incomplete: metadata.output_incomplete && !metadata.command_not_started,
             live_descendants: metadata.live_descendants.clone(),
             live_descendants_omitted: metadata.live_descendants_omitted,
             live_descendants_unavailable: live_descendants_unavailable(metadata),

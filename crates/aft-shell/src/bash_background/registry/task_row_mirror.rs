@@ -51,15 +51,14 @@ impl BgTaskRegistry {
         if crate::db::damage::met_here() == met {
             return Ok(());
         }
-        let error = crate::db::damage::PART_REFUSAL.to_owned();
-        if super::super::spawn_receipt_committed() {
-            metadata.notify_on_completion = true;
-            metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
-            let _ = self.persist_task(paths, metadata);
-            self.register_failed_local_launch(metadata, paths, canonical_project_root.into());
-        } else {
-            let _ = delete_task_bundle(paths);
-        }
+        metadata.command_not_started = metadata.remote.is_none();
+        let error = self.finish_local_launch_failure(
+            metadata,
+            paths,
+            canonical_project_root.into(),
+            crate::db::damage::PART_REFUSAL,
+            &Default::default(),
+        );
         Err(error.into())
     }
 

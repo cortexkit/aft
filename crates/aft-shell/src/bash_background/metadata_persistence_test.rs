@@ -48,6 +48,55 @@ fn metadata_persistence_read_decodes_task_once() {
 }
 
 #[test]
+fn completion_preview_no_start_metadata_is_an_optional_fact_in_the_same_schema() {
+    // Older readers ignore unknown fields, including when the child birth
+    // identity is flattened into the same record as the execution facts.
+    #[derive(serde::Deserialize)]
+    struct LegacyRecord {
+        schema_version: u32,
+        status: BgTaskStatus,
+        status_reason: Option<String>,
+        #[serde(flatten)]
+        child_native_birth: Option<crate::process_identity::LinuxBirth>,
+    }
+
+    let storage = tempfile::tempdir().unwrap();
+    let task = allocate_task_layout(storage.path(), "metadata-persistence").unwrap();
+    let mut metadata = metadata(&task);
+    metadata.mark_terminal(BgTaskStatus::Failed, None, Some("scope refused".into()));
+    write_task_at(&task, &metadata).unwrap();
+    let old = fs::read(&task.paths.json).unwrap();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&old).unwrap()["command_not_started"].is_null()
+    );
+    let saved = read_task_at(&task).unwrap();
+    assert_eq!(saved.no_start_completion_text(), None);
+
+    metadata.command_not_started = true;
+    write_task_at(&task, &metadata).unwrap();
+    let new = fs::read(&task.paths.json).unwrap();
+    let legacy: LegacyRecord = serde_json::from_slice(&new).unwrap();
+    assert_eq!(legacy.schema_version, SCHEMA_VERSION);
+    assert_eq!(legacy.status, BgTaskStatus::Failed);
+    assert_eq!(legacy.status_reason.as_deref(), Some("scope refused"));
+    assert_eq!(legacy.child_native_birth, None);
+    assert_eq!(
+        read_task_at(&task)
+            .unwrap()
+            .no_start_completion_text()
+            .as_deref(),
+        Some("Command did not run: scope refused")
+    );
+    let already_explained =
+        "The command didn't run, because its sandbox couldn't start: scope refused";
+    metadata.status_reason = Some(already_explained.into());
+    assert_eq!(
+        metadata.no_start_completion_text().as_deref(),
+        Some(already_explained)
+    );
+}
+
+#[test]
 fn metadata_persistence_future_shape_is_refused_before_decode_error() {
     let storage = tempfile::tempdir().unwrap();
     for version in [u64::from(SCHEMA_VERSION) + 1, u64::MAX] {

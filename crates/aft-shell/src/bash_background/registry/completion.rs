@@ -1349,6 +1349,9 @@ impl BgTaskRegistry {
                     saved.output_truncated,
                     saved.bash_output_list_envelope,
                 )
+            } else if let Some(preview) = metadata.no_start_completion_text() {
+                let saved = self.save_completion_preview(&task.task_id, &preview, false, &None);
+                (saved.output_preview, false, None)
             } else {
                 let (mut output_preview, output_truncated, blob_lines, cache) =
                     if snapshot.info.mode == BgMode::Pty {
@@ -1414,10 +1417,10 @@ impl BgTaskRegistry {
             original_tokens: None,
             compressed_tokens: None,
             tokens_skipped: false,
-            status_reason: snapshot.info.status_reason,
+            status_reason: metadata.completion_status_reason(),
             remote_oom_kill: snapshot.remote_oom_kill,
             remote_result_warning: snapshot.remote_result_warning,
-            output_incomplete: snapshot.output_incomplete,
+            output_incomplete: snapshot.output_incomplete && !metadata.command_not_started,
             live_descendants: snapshot.live_descendants,
             live_descendants_omitted: snapshot.live_descendants_omitted,
             live_descendants_unavailable: snapshot.live_descendants_unavailable,

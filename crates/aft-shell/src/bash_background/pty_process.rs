@@ -140,6 +140,7 @@ pub(super) fn spawn_pty_for_command(
     wake_tx: crossbeam_channel::Sender<()>,
     io_handles: &mut TaskIoHandles,
     spawned_pgid: &mut Option<i32>,
+    payload_may_have_run: &mut bool,
     #[cfg(unix)] memory_monitor: &mut Option<super::memory_limit::Monitor>,
     #[cfg(unix)] publish_memory_policy: &mut dyn FnMut(
         &super::memory_limit::MemoryPolicy,
@@ -251,6 +252,7 @@ pub(super) fn spawn_pty_for_command(
             wake_tx,
             io_handles,
             spawned_pgid,
+            payload_may_have_run,
             memory_monitor,
             publish_memory_policy,
             defer_bootstrap,
@@ -391,6 +393,7 @@ pub(super) fn spawn_pty_for_command(
                 wake_tx.clone(),
                 io_handles,
                 spawned_pgid,
+                payload_may_have_run,
                 job,
                 publish_job,
                 defer_bootstrap,
@@ -451,6 +454,7 @@ fn try_spawn_pty(
     wake_tx: crossbeam_channel::Sender<()>,
     io_handles: &mut TaskIoHandles,
     spawned_pgid: &mut Option<i32>,
+    payload_may_have_run: &mut bool,
     #[cfg(unix)] memory_monitor: &mut Option<super::memory_limit::Monitor>,
     #[cfg(unix)] publish_memory_policy: &mut dyn FnMut(
         &super::memory_limit::MemoryPolicy,
@@ -561,6 +565,9 @@ fn try_spawn_pty(
             error,
         )
     })?;
+    #[cfg(unix)]
+    let launch_gated = launch_token.is_some();
+    *payload_may_have_run |= !launch_gated;
     // The PTY library offers no choice of creation flags on Windows, and Linux
     // can weigh a session only once it exists.
     #[cfg(windows)]
@@ -809,6 +816,9 @@ fn try_spawn_pty(
     // Open the start gate only once nothing else can fail: a command must not
     // run when its launch is then reported as failed.
     if !defer_bootstrap {
+        // A release error does not necessarily mean no part of the release
+        // reached the gate (some backends release before a later handoff).
+        *payload_may_have_run = true;
         if let Err(error) = runtime.release_bootstrap() {
             // The write may have sent the whole token without its newline.
             // Stop the child before the writer closes: its closing newline
@@ -964,6 +974,7 @@ mod release_write_failure_test {
             crossbeam_channel::unbounded().0,
             &mut handles,
             &mut None,
+            &mut false,
             &mut monitor,
             &mut |_| Ok(()),
             false,
@@ -1774,6 +1785,7 @@ fn lifecycle_pty_setup_failure_terminates_and_reaps_child() {
         crossbeam_channel::unbounded().0,
         &mut handles,
         &mut spawned_pgid,
+        &mut false,
         &mut None,
         &mut |_| Ok(()),
         false,
@@ -1819,6 +1831,7 @@ fn approved_pty_worker_admission_failure(worker: super::worker_thread::Worker) {
                 crossbeam_channel::unbounded().0,
                 &mut handles,
                 &mut spawned_pgid,
+                &mut false,
                 &mut None,
                 &mut |_| Ok(()),
                 false,

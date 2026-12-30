@@ -540,10 +540,8 @@ fn failed_spawn_immediately_pushes_completion_to_its_session() {
     assert_eq!(completion.session_id, session_id);
     assert_eq!(completion.status, BgTaskStatus::Failed);
     assert_eq!(completion.exit_code, None);
-    assert_eq!(completion.status_reason.as_deref(), Some(error.as_str()));
-    assert!(completion
-        .output_preview
-        .contains("working directory does not exist"));
+    assert!(completion.status_reason.is_none());
+    assert_eq!(completion.output_preview, format!("Command did not run: {error}"));
     let snapshot = registry
         .status(
             &completion.task_id,
@@ -554,11 +552,7 @@ fn failed_spawn_immediately_pushes_completion_to_its_session() {
         )
         .unwrap();
     assert_eq!(snapshot.info.status_reason.as_deref(), Some(error.as_str()));
-    assert!(completion
-        .status_reason
-        .as_deref()
-        .unwrap_or_default()
-        .contains("No such file or directory"));
+    assert!(completion.output_preview.contains("No such file or directory"));
     registry.shutdown();
 }
 
@@ -666,7 +660,14 @@ fn written_memory_setup_failure_suppresses_completion_but_keeps_status() {
     let error = "memory scope setup failed";
     with_spawn_receipt(receipt.clone(), || {
         crate::bash_background::commit_spawn_receipt(&task).unwrap();
-        registry.fail_memory_spawn(&mut metadata, &paths, error, storage.path().into());
+        metadata.command_not_started = true;
+        registry.finish_local_launch_failure(
+            &mut metadata,
+            &paths,
+            storage.path().into(),
+            error,
+            &Default::default(),
+        );
     });
     assert_written_failure(&registry, &receipt, session, &task, error);
     registry.shutdown();
@@ -726,7 +727,7 @@ fn launch_failure_is_delivered_once_whichever_of_reply_and_promotion_comes_first
             .watchdog_started
             .store(true, Ordering::SeqCst);
         let task = lifecycle_running_fixture(&registry, &storage);
-        let slot = LaunchReply::default();
+        let slot = LaunchReply::new(background);
         slot.hold(&registry, Arc::clone(&task), LaunchKind::LocalFailure);
         {
             let mut db = DeferredDbWrites::new(&registry, &task);

@@ -404,18 +404,6 @@ impl BgTaskRegistry {
         super::super::memory_limit::Monitor::prepare(mib, task_id).map(Some)
     }
 
-    pub(super) fn fail_memory_spawn(
-        &self,
-        metadata: &mut PersistedTask,
-        paths: &TaskPaths,
-        error: &str,
-        canonical_project_root: PathBuf,
-    ) {
-        metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.into()));
-        let _ = self.persist_task(paths, metadata);
-        self.register_failed_local_launch(metadata, paths, canonical_project_root);
-    }
-
     #[cfg(target_os = "linux")]
     pub(super) fn scoped_memory_limit(
         &self,

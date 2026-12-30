@@ -504,6 +504,12 @@ async fn stop_withdraws_the_card_and_takes_no_password() {
     assert_eq!(stopped.len(), 1);
     call.ended_silently().await;
     f.assert_withdrawn_unanswered().await;
+    let registry = f.ctx.bash_background();
+    assert!(
+        registry.list(0).is_empty(),
+        "the command never reached launch"
+    );
+    assert!(!registry.has_completions_for_session(Some(&f.identity.session)));
 }
 
 #[tokio::test]
