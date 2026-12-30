@@ -11,13 +11,6 @@
         "typescript": "^5.8.0",
       },
     },
-    "benchmarks": {
-      "name": "aft-benchmarks",
-      "version": "0.1.0",
-      "devDependencies": {
-        "typescript": "^5.7.0",
-      },
-    },
     "packages/aft-bridge": {
       "name": "@cortexkit/aft-bridge",
       "version": "0.82.0",
@@ -513,8 +506,6 @@
     "@types/ws": ["@types/ws@8.18.1", "", { "dependencies": { "@types/node": "*" } }, "sha512-ThVF6DCVhA8kUGy+aazFQ4kXQ7E1Ty7A3ypFOe0IcJV8O/M511G99AW24irKrW56Wt44yG9+ij8FaqoBGkuBXg=="],
 
     "abbrev": ["abbrev@4.0.0", "", {}, "sha512-a1wflyaL0tHtJSmLSOVybYhy22vRih4eduhhrkcjgrWGnRfrZtovJ2FRjxuTtkkj47O/baf0R86QU5OuYpz8fA=="],
-
-    "aft-benchmarks": ["aft-benchmarks@workspace:benchmarks"],
 
     "agent-base": ["agent-base@9.0.0", "", {}, "sha512-TQf59BsZnytt8GdJKLPfUZ54g/iaUL2OWDSFCCvMOhsHduDQxO8xC4PNeyIkVcA5KwL2phPSv0douC0fgWzmnA=="],
 
