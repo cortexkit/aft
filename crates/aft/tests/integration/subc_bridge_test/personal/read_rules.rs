@@ -172,12 +172,28 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
             assert!(asks.iter().any(|ask| ask["permission"] == "read" && ask["patterns"] == json!(["open.rs"])), "{asks:?}");
             let text = tool_result_text(&replies[0]);
             assert!(!tool_result_is_error(&replies[0]), "{text}");
+            // Scoped inventory is available even when a cold TODO scan has
+            // not published. It must not count the denied file in either case.
+            assert!(text.contains("scope: 2 roots, 1 file\n"), "{text}");
             assert!(
-                text.contains("open deferred rule probe")
-                    && !text.contains("closed deferred rule probe"),
+                !text.contains("closed.rs") && !text.contains("closed deferred rule probe"),
                 "{text}"
             );
             assert!(text.contains("1 file left out by read rules."), "{text}");
+            submit(
+                &mut stream,
+                CH,
+                482,
+                "inspect",
+                json!({"scope":[".","open.rs"],"sections":["todos"]}),
+                None,
+            )
+            .await;
+            let (replies, _) = answers(&mut stream, &[482]).await;
+            let control = tool_result_text(&replies[0]);
+            assert!(!tool_result_is_error(&replies[0]), "{control}");
+            assert!(control.contains("scope: 2 roots, 2 files\n"), "{control}");
+            assert!(!control.contains("left out by read rules"), "{control}");
             send_connection_goodbye(&mut stream).await;
         },
         |_, _, _| {},
