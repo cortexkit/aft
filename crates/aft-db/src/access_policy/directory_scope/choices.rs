@@ -125,9 +125,8 @@ fn missing_directory_is_narrow(
     {
         return Ok(false);
     }
-    if !std::fs::metadata(home)
-        .map_err(|_| "home identity unknown")?
-        .is_dir()
+    if aft_base::network_share::withheld(home)
+        || !std::fs::metadata(home).is_ok_and(|entry| entry.is_dir())
     {
         return Err("home identity unknown");
     }
@@ -206,10 +205,9 @@ mod tests {
         let outside_home = root.join("other/letters");
         assert_eq!(suggest(&outside_home), Some(outside_home.clone()));
         assert_eq!(suggest(&home), None);
+        let unknown_home = root.join("unknown-home");
         assert_eq!(
-            eligible_as_shown_with(&outside_home, &root.join("unknown-home"), |_, _| Some(
-                false
-            )),
+            eligible_as_shown_with(&outside_home, &unknown_home, |_, _| Some(false)),
             Err("home identity unknown")
         );
     }
