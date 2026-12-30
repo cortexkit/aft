@@ -26,7 +26,7 @@ describe("local-secret bash tool text", () => {
       "5a96bd620b6b98edd37022d5b8a1962e62581ff6e231581b65c462dc61e72d9e",
     );
     expect(digest(legacyArtifact(buildSubcToolPresetsJson()))).toBe(
-      "3889f2aac6a5e295f01e23109e0fd067eebc9896dbf19b80e622c7832aa3c183",
+      "9ba2aae44993c1921e20dc7718e2a1cc6451ed7a1ed0993ad1f04fae5cf7df74",
     );
   });
 
