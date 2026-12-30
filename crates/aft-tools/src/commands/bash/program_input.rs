@@ -98,7 +98,7 @@ fn handle(
         })
         .map(std::ffi::OsString::from)
         .or_else(|| std::env::var_os("PATH"))
-        .unwrap_or_else(|| crate::effective_path::effective_path().to_os_string());
+        .unwrap_or_else(|| aft_base::effective_path::effective_path().to_os_string());
     let handoff = match (Start {
         input,
         workdir: &workdir,
