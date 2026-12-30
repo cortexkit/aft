@@ -47,7 +47,7 @@ fn outline_files_deadline_keeps_counts_and_already_admitted_names() {
     }
     assert_eq!(
         body["content_files"],
-        serde_json::json!([root.join("a.rs")])
+        serde_json::json!([crate::capture::native_path(&root.join("a.rs"))])
     );
     let trailer = "shown 1 of ≥3 files (time limit) · narrow: path";
     let text = body["text"].as_str().unwrap();

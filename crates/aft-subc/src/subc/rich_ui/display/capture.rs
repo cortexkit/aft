@@ -534,7 +534,7 @@ mod tests {
         let before = counters::value_for_test(Registered);
         register(&key, &route, &served);
         assert!(counters::value_for_test(Registered) > before);
-        let file = dir.path().join("input.txt");
+        let file = route.project_root.as_path().join("input.txt");
         std::fs::write(&file, "first\nsecond\n").unwrap();
         let context = crate::subc::test_support::inspect_context(dir.path());
         let request = RawRequest {

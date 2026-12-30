@@ -9,6 +9,9 @@ mod crash;
 mod disclosures;
 #[path = "remote/environment.rs"]
 mod environment;
+#[path = "remote/memory_kill.rs"]
+mod memory_kill;
+pub(crate) use memory_kill::RemoteOomKillText;
 #[path = "remote/output_progress.rs"]
 mod output_progress;
 #[path = "remote/phase_timing.rs"]
@@ -87,55 +90,6 @@ use worker::{
     on_heap, proves_no_start, remote_unknown_outcome, resubmit, run_diagnosed, terminal_outcome,
     RemoteFinish,
 };
-
-pub(crate) trait RemoteOomKillText {
-    fn message(&self) -> String;
-}
-
-fn memory_size(mib: u64) -> String {
-    if mib % 1024 == 0 {
-        format!("{} GiB", mib / 1024)
-    } else {
-        format!("{mib} MiB")
-    }
-}
-
-impl RemoteOomKillText for RemoteOomKill {
-    fn message(&self) -> String {
-        let peak = self
-            .memory_peak_working_mib
-            .map(|mib| format!(" (peak {mib} MiB)"))
-            .unwrap_or_default();
-        match self.cause.as_str() {
-            OOM_KILL_CAUSE_JOB_LIMIT => {
-                let limit = self
-                    .memory_stated_mib
-                    .map_or_else(String::new, |mib| format!(" of {}", memory_size(mib)));
-                format!("killed: it went over its memory limit{limit}{peak}; rerun with a larger limit")
-            }
-            // A job may use memory that others leave free. When the server runs
-            // short, a job above its own reservation would be stopped again.
-            OOM_KILL_CAUSE_HOST_PRESSURE | OOM_KILL_CAUSE_HOST_OOM
-                if self
-                    .memory_peak_working_mib
-                    .zip(self.memory_stated_mib)
-                    .is_some_and(|(peak, stated)| peak > stated) =>
-            {
-                format!(
-                    "killed: the build server ran short of memory, and this job used {} of the {} it asked for; ask for more memory, or check why it needs so much",
-                    memory_size(self.memory_peak_working_mib.unwrap_or_default()),
-                    memory_size(self.memory_stated_mib.unwrap_or_default()),
-                )
-            }
-            OOM_KILL_CAUSE_HOST_PRESSURE | OOM_KILL_CAUSE_HOST_OOM => format!(
-                "killed: the build server ran out of memory, not this job's limit{peak}; rerun as is"
-            ),
-            _ => format!(
-                "killed for memory{peak}; the build server reported an unrecognized OOM cause"
-            ),
-        }
-    }
-}
 
 pub(super) fn remote_oom_kill(metadata: &super::PersistedTask) -> Option<RemoteOomKill> {
     if (!metadata.is_terminal() || metadata.status == BgTaskStatus::Killed)

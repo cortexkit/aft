@@ -88,25 +88,6 @@ fn exec_remote_bash_oom_optional_measurements_and_unknown_cause() {
 }
 
 #[test]
-fn a_job_above_its_reservation_is_not_told_to_repeat_as_is() {
-    let message = |peak, stated| {
-        RemoteOomKill {
-            cause: "host_oom".to_owned(),
-            memory_stated_mib: stated,
-            memory_peak_working_mib: Some(peak),
-        }
-        .message()
-    };
-    assert_eq!(
-        message(12_260, Some(8192)),
-        "killed: the build server ran short of memory, and this job used 12260 MiB of the 8 GiB it asked for; ask for more memory, or check why it needs so much"
-    );
-    for within in [message(8192, Some(8192)), message(12_260, None)] {
-        assert!(within.ends_with("; rerun as is"), "{within}");
-    }
-}
-
-#[test]
 fn remote_admission_progress_detail_is_normalized_redacted_and_character_bounded() {
     use exec::types::{Progress, ProgressPhase};
     let token = format!("ghp_{}", "a".repeat(36));
