@@ -3,7 +3,7 @@
 //! An orphan is not protected unless a saved identity, group or task cgroup
 //! still proves its owner.
 
-use super::{scope_for_spawn, BgTaskRegistry};
+use super::{scope_for_spawn, task_records::ScopeKey, BgTaskRegistry};
 use crate::bash_background::{TaskIdentity, TaskIdentityAuth};
 use crate::bash_permissions::unsafe_kill::{self, Lookup, Platform};
 use aft_base::process::by_name::{self, Process};
@@ -13,7 +13,6 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use subc_protocol::scope::ScopeStamp;
 
 const BUDGET: Duration = Duration::from_secs(1);
 
@@ -23,15 +22,15 @@ pub(in crate::bash_background) fn refusal(
     registry: &BgTaskRegistry,
     plan: &crate::sandbox_spawn::SpawnPlan,
 ) -> Option<String> {
-    let started = Instant::now();
     let lookups = unsafe_kill::lookups(source, Platform::host()?);
     if lookups.is_empty() || plan.confines_signals() {
         return None;
     }
+    let started = Instant::now();
     let caller = Caller {
         session: session.to_owned(),
         identity: TaskIdentity::current(),
-        scope: scope_for_spawn(),
+        scope: scope_for_spawn().as_ref().map(ScopeKey::from_stamp),
     };
     let registry = registry.clone();
     let message = bounded(started + BUDGET, move |deadline| {
@@ -70,7 +69,7 @@ fn bounded<T: Send + 'static>(
 struct Caller {
     session: String,
     identity: Option<TaskIdentity>,
-    scope: Option<ScopeStamp>,
+    scope: Option<ScopeKey>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,8 +113,8 @@ impl Owners {
                     && caller
                         .scope
                         .as_ref()
-                        .zip(metadata.scope.as_ref())
-                        .is_none_or(|(a, b)| a.matches(b));
+                        .zip(task.scope_key.as_ref())
+                        .is_none_or(|(a, b)| a == b);
                 let owner = if own {
                     Owner::Caller
                 } else {
