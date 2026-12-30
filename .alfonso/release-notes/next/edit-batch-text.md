@@ -1,1 +1,0 @@
-- `edit` tells agents that several edits in one call are matched against the file as it was before, and names the two that overlap (#2369, thanks @tobwen).
