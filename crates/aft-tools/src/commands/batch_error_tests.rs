@@ -22,7 +22,7 @@ fn batch_overlap_identifies_call_order_and_affected_lines() {
         json!([
             {"oldString": "two\nthree", "newString": "x"},
             {"oldString": "one", "newString": "z"},
-            {"startLine": 1, "endLine": 2, "content": "y"}
+            {"line_start": 1, "line_end": 2, "content": "y"}
         ]),
     );
     assert_eq!(response.data["code"], "overlapping_edits");
@@ -72,7 +72,7 @@ fn batch_miss_only_mentions_earlier_new_text_containing_the_exact_needle() {
     for edits in [
         json!([{"oldString": "missing", "newString": "x"}, {"oldString": "alpha", "newString": "missing"}]),
         json!([{"oldString": "alpha", "newString": "MISSING"}, {"oldString": "missing", "newString": "x"}]),
-        json!([{"startLine": 1, "endLine": 1, "content": "other", "newString": "missing"}, {"oldString": "missing", "newString": "x"}]),
+        json!([{"line_start": 1, "line_end": 1, "content": "other", "newString": "missing"}, {"oldString": "missing", "newString": "x"}]),
     ] {
         let response = run("alpha\n", edits);
         assert_eq!(response.data["code"], "batch_edit_failed");
