@@ -1220,6 +1220,8 @@ A configuration AFT cannot use — a file that does not parse or a missing
 returns the error and how to fix it, the sidebar and status show it, and no
 indexing starts until the file is fixed and the host restarted.
 
+When `subc.connection_file` points to a running CortexKit service with AFT 1.0 or later, the OpenCode and Pi plugins use their own AFT program for the project instead, just as if the setting were absent. They show a notice once and keep using their own program until restarted. An unreachable or broken service still reports an error; it does not switch the plugins to their own program.
+
 When `FASTEMBED_CACHE_DIR` is not set, the local embedding model is cached in
 `$XDG_CACHE_HOME/fastembed` if `XDG_CACHE_HOME` is an absolute path, otherwise
 `~/.cache/fastembed`.

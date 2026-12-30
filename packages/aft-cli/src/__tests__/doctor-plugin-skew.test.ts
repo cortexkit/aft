@@ -10,7 +10,9 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SubcClient, SubcError } from "@cortexkit/subc-client";
 import { acquireEnv } from "../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
+import { RetirementStandIn } from "../../../aft-bridge/src/__tests__/test-utils/retirement-stand-in.js";
 import { OpenCodeAdapter } from "../adapters/opencode.js";
 import type { HarnessConfigPaths } from "../adapters/types.js";
 import {
@@ -234,6 +236,50 @@ async function doctorOutput(entry: string, cachedVersion: string): Promise<[numb
   });
   return [code, stripAnsi(lines.join("\n"))];
 }
+
+test("doctor reports a retired OpenCode 1 bind without offering the new plugin", async () => {
+  const { adapter } = fixture(PINNED, CLI_VERSION);
+  const connection = join(root, "service.json");
+  writeFileSync(connection, "{}");
+  writeFileSync(
+    join(root, "aft.jsonc"),
+    JSON.stringify({
+      subc: { connection_file: connection },
+      indexes: { semantic: false },
+    }),
+  );
+  const service = new RetirementStandIn();
+  service.bindError = new SubcError("plugins have retired", "plugin_retired");
+  const connect = spyOn(SubcClient, "connect").mockResolvedValue(service.asClient());
+  try {
+    const lines = captureOutput();
+    await runDoctor({
+      clear: false,
+      fix: false,
+      force: false,
+      issue: false,
+      argv: [],
+      resolveAdapters: async () => [adapter],
+      collectRemovalHealth: async () => ({ available: false, message: "fixture" }),
+      detectOpenCodeHost: () => V1,
+      runNative: () => ({
+        ok: true,
+        stdout: JSON.stringify({ plan_version: 1, features: [] }),
+        stderr: "",
+        status: 0,
+      }),
+    });
+    expect(stripAnsi(lines.join("\n"))).toContain(
+      "The CortexKit service now runs AFT 1.0, which this plugin can't use. AFT goes on with its own program.",
+    );
+    expect(lines.join("\n")).not.toContain("ck setup --with aft");
+    expect(service.binds).toHaveLength(1);
+    expect(service.requests).toEqual([]);
+    expect(service.closed).toBe(true);
+  } finally {
+    connect.mockRestore();
+  }
+});
 
 /** One line in the OpenCode section and one entry under Issues found, worded alike. */
 function expectOneIssue(output: string, message: string, remediation: string): void {

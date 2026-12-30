@@ -27,6 +27,7 @@ import {
   getLifecycleRegistry,
   type LifecycleRegistry,
 } from "./lifecycle-registry.js";
+import { type AftPluginRetiredError, standaloneAfterRetirementError } from "./plugin-retirement.js";
 import { BridgePool, type PoolOptions } from "./pool.js";
 import { RevivableTransportPool } from "./revivable-transport.js";
 import { type BgNudgeRef, SubcTransportPool } from "./subc-transport.js";
@@ -51,6 +52,11 @@ export interface AftTransportFactoryOptions {
    * relative paths are resolved against the user's home directory.
    */
   subcConnectionFile?: string;
+  /** Use the host's normal standalone resolution only after confirmed retirement. */
+  pluginRetirement?: {
+    resolveBinary(): Promise<string | null>;
+    notify(): void;
+  };
   /** Test/in-process override for route principal identity. Production leaves this undefined. */
   subcConsumerIdentity?: ConsumerIdentity | null;
   /**
@@ -96,6 +102,14 @@ function resolveConnectionFilePath(raw: string): string {
 
 const SUBC_CLIENT_REAPER_PROCESS_KEY = "subc_client_reaper";
 
+const retirementKey = Symbol.for("@cortexkit/aft-bridge/retired-service-connections");
+type RetirementHost = typeof globalThis & { [retirementKey]?: Map<string, AftPluginRetiredError> };
+
+interface RetirementHooks {
+  /** A Location must acquire its usual shared standalone owner, not a private pool. */
+  acquireStandalone?: (opts: AftTransportFactoryOptions) => Promise<AftTransportPool>;
+}
+
 function booleanOption(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
 }
@@ -109,6 +123,7 @@ function booleanOption(value: unknown): boolean | undefined {
  */
 export async function createAftTransportPool(
   opts: AftTransportFactoryOptions,
+  hooks: RetirementHooks = {},
 ): Promise<AftTransportPool> {
   let binaryPath = opts.binaryPath;
   const configuredReaper = booleanOption(opts.configOverrides[SUBC_CLIENT_REAPER_PROCESS_KEY]);
@@ -121,6 +136,35 @@ export async function createAftTransportPool(
   const concreteOptions = { ...opts, configOverrides };
   const lifecycleRegistry = opts.lifecycleRegistry ?? getLifecycleRegistry();
   let wrapper: RevivableTransportPool | null = null;
+  const file = opts.subcConnectionFile?.trim();
+  const support = file ? opts.pluginRetirement : undefined;
+  const connectionKey = file ? JSON.stringify([opts.harness, resolveConnectionFilePath(file)]) : "";
+  const retirements = ((globalThis as RetirementHost)[retirementKey] ??= new Map());
+  let retirement = support ? retirements.get(connectionKey) : undefined;
+
+  const createPool = async (): Promise<AftTransportPool> => {
+    if (!support || !retirement) {
+      return createConcreteAftTransportPool(
+        { ...concreteOptions, binaryPath },
+        support
+          ? (error) => {
+              retirement = error;
+              retirements.set(connectionKey, error);
+              wrapper?.retireActivePool();
+              support.notify();
+            }
+          : undefined,
+      );
+    }
+    try {
+      binaryPath ??= await support.resolveBinary();
+      if (!binaryPath) throw new Error("a compatible AFT binary was not found or downloaded");
+      const standalone = { ...concreteOptions, binaryPath, subcConnectionFile: undefined };
+      return await (hooks.acquireStandalone ?? createConcreteAftTransportPool)(standalone);
+    } catch (error) {
+      throw standaloneAfterRetirementError(retirement, error);
+    }
+  };
 
   const registerConcretePool = (pool: AftTransportPool): void => {
     if (!(pool instanceof SubcTransportPool)) return;
@@ -135,9 +179,9 @@ export async function createAftTransportPool(
   // Construct the initial concrete pool without lifecycle participation. Create
   // the wrapper before binding its callback, then register the concrete pool only
   // after the wrapper exists so lifecycle cleanup can safely inspect it.
-  const initialPool = await createConcreteAftTransportPool({ ...concreteOptions, binaryPath });
+  const initialPool = retirement ? null : await createPool();
   const createRegisteredPool = async (): Promise<AftTransportPool> => {
-    const replacement = await createConcreteAftTransportPool({ ...concreteOptions, binaryPath });
+    const replacement = await createPool();
     // ensureActivePool publishes a replacement only after this promise settles.
     registerConcretePool(replacement);
     return replacement;
@@ -154,7 +198,8 @@ export async function createAftTransportPool(
         }
       : undefined,
   );
-  registerConcretePool(initialPool);
+  if (initialPool) registerConcretePool(initialPool);
+  else support?.notify();
   return wrapper;
 }
 
@@ -177,6 +222,7 @@ export async function subcConnectionFileError(
 
 async function createConcreteAftTransportPool(
   opts: AftTransportFactoryOptions,
+  onPluginRetired?: (error: AftPluginRetiredError) => void,
 ): Promise<AftTransportPool> {
   const raw = opts.subcConnectionFile?.trim();
   if (raw && raw.length > 0) {
@@ -192,6 +238,7 @@ async function createConcreteAftTransportPool(
     return new SubcTransportPool({
       connectionFile,
       harness: opts.harness,
+      onPluginRetired,
       consumerIdentity: opts.subcConsumerIdentity,
       onBgEventsNudge: opts.onBgEventsNudge,
       onBgEventsNudgeRef: opts.onBgEventsNudgeRef,

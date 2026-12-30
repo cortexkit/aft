@@ -881,7 +881,7 @@ export function createV2RuntimeConsumer(
       // SubC owns session-event subscriptions and retries pending wakes after
       // host admission fails. A parallel standalone drain would open streams
       // outside SubC's recovery window and could deliver the same wake twice.
-      if (!getBridge || disposed || subcPool) return;
+      if (!getBridge || disposed || (subcPool && !getStandaloneOwner())) return;
       const drainKey = JSON.stringify([sessionID, root]);
       const active = draining.get(drainKey);
       if (active) return active;
@@ -988,7 +988,7 @@ export function createV2RuntimeConsumer(
         detachWaitsForCompletion(completion.session_id, text, bridge, getConfig());
 
       if (acknowledge) {
-        if (subcPool) {
+        if (subcPool && !getStandaloneOwner()) {
           consumeBgCompletion(completion.session_id, completion.task_id);
           const acked = await markBgCompletionDelivered(
             {
@@ -1093,7 +1093,7 @@ export function createV2RuntimeConsumer(
     },
     standaloneCompletion: async (completion, bridge, owner) => {
       if (owner !== getStandaloneOwner()) return;
-      if (subcPool) {
+      if (subcPool && !getStandaloneOwner()) {
         await route.completion(completion, bridge);
         return;
       }
@@ -1292,7 +1292,7 @@ export function createV2RuntimeConsumer(
         nudgeRef?: BgNudgeRef,
         resolvedBridge?: AftProjectTransport,
       ) => {
-        if (disposed) return Promise.resolve();
+        if (disposed || getStandaloneOwner()) return Promise.resolve();
         const drained = handleSubcBgEventsNudge({
           ctx: { pool: getPool() },
           directory: root,
@@ -1371,10 +1371,11 @@ export function createV2RuntimeConsumer(
           if (disposed) return Promise.resolve();
           const bridge = getPool().getBridge(root);
           registerSession(sessionID, bridge);
+          if (getStandaloneOwner()) return Promise.resolve();
           return drain(sessionID, undefined, bridge);
         },
         restoreSession: async (sessionID) => {
-          if (disposed) return;
+          if (disposed || getStandaloneOwner()) return;
           const bridge = getPool().getBridge(root);
           registerSession(sessionID, bridge);
           await drain(sessionID, undefined, bridge);

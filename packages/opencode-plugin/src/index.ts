@@ -4,7 +4,9 @@ import {
   getManualInstallHint,
   isOrtAutoDownloadSupported,
   markAnnouncementSeen,
+  notifyPluginRetirementOnce,
   observeFreshSessionStart,
+  pluginRetirementNotice,
   resolveCortexKitStorageRoot,
   setActiveLogger,
   shouldShowAnnouncement,
@@ -33,6 +35,7 @@ import {
   applyToolSurfaceOverrides,
   createProjectAcceptance,
   createSharedPoolOptions,
+  defaultBridgeBootstrapDependencies,
   prepareBridgeEnvironment,
   reportHashlineDowngrade,
   resolveBootstrapConfig,
@@ -435,6 +438,13 @@ async function initializePluginForDirectory(input: Parameters<Plugin>[0]) {
     poolOptions,
     configOverrides,
     subcConnectionFile: aftConfig.subc?.connection_file,
+    pluginRetirement: {
+      resolveBinary: () => defaultBridgeBootstrapDependencies.resolveBinary(PLUGIN_VERSION),
+      notify: () =>
+        notifyPluginRetirementOnce("opencode1", () => {
+          deliverConfigMigrationWarnings(registrationRoot, [pluginRetirementNotice(false)]);
+        }),
+    },
     // Reaping-disabled pools have no root generation, so their nudges cannot carry
     // BgNudgeRef provenance. Keep the root/session callback wired as the delivery
     // path for those pools; bg-notifications coalesces it with provenance callbacks.
