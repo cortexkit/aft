@@ -2663,9 +2663,10 @@ fn subc_bridge_rejects_malformed_fed_harness_on_bind() {
 
 #[test]
 fn subc_bridge_untrusted_bind_cannot_observe_trusted_bash() {
-    run_subc_bridge_production_test_with_dispatch(
+    run_subc_bridge_production_test_with_user_config(
         "subc_bridge_untrusted_bind_cannot_observe_trusted_bash",
         Duration::from_secs(90),
+        r#"{"file_access":{"outside_project":"allow"}}"#,
         drive_cross_bind_trust_isolation_daemon,
         |_, _, _| {},
         real_configure_bridge_dispatch,
@@ -9483,13 +9484,6 @@ async fn drive_malformed_fed_harness_bind_production_daemon(
 }
 
 async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
-    // Both routes share an actor with outside access allowed by its user.
-    // Only the trusted route may use that permission.
-    std::fs::write(
-        &input.user_config_path,
-        r#"{"file_access":{"outside_project":"allow"}}"#,
-    )
-    .unwrap();
     let FakeDaemonSession {
         mut stream,
         root1,
@@ -9520,13 +9514,14 @@ async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
     )
     .await;
 
-    let trusted_write = call_tool_frame(
+    // The personal route can ask the user to approve an outside write. The
+    // MCP route shares the actor but must stay inside the project.
+    personal::bind(&mut stream, &root1).await;
+    let trusted_write = personal::approved_tool(
         &mut stream,
-        1,
         303,
         "write",
-        json!({ "filePath": trusted_outside.to_string_lossy(), "content": "trusted unaffected\n" }),
-        "trusted cross-bind out-of-root write",
+        json!({ "path": trusted_outside.to_string_lossy(), "content": "trusted unaffected\n" }),
     )
     .await;
     assert!(
@@ -11003,30 +10998,6 @@ async fn read_tool_response_allowing_bg_events(
             .unwrap_or_else(|| panic!("timed out waiting for {label}"));
         if is_expected_bg_event_stream_data(&frame, bg_channel, bg_corr) {
             continue;
-        }
-        assert_no_bg_events_terminal(&frame, bg_channel, bg_corr, label);
-        match frame.header.ty {
-            FrameType::Push => {}
-            FrameType::Response if frame.header.corr == corr => return tool_response_json(&frame),
-            other => panic!("unexpected frame while waiting for {label}: {other:?}"),
-        }
-    }
-}
-
-async fn read_tool_response_rejecting_bg_events(
-    stream: &mut tokio::net::TcpStream,
-    corr: u64,
-    bg_channel: u16,
-    bg_corr: u64,
-    label: &str,
-) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let frame = read_any_frame_until(stream, deadline, label)
-            .await
-            .unwrap_or_else(|| panic!("timed out waiting for {label}"));
-        if is_expected_bg_event_stream_data(&frame, bg_channel, bg_corr) {
-            panic!("unexpected bg_events StreamData while waiting for {label}");
         }
         assert_no_bg_events_terminal(&frame, bg_channel, bg_corr, label);
         match frame.header.ty {

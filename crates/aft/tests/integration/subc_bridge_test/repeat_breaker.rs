@@ -32,7 +32,9 @@ pub(super) fn run_bash_answer_paths() {
         bash_repeat_dispatch,
         bridge_executor_config(),
         None,
-        None,
+        // A native sandbox owns execution and bypasses in-process rewrite.
+        // The temporary user's settings must allow the rewrite branch here.
+        Some(r#"{"sandbox":{"profile":{"head":"off"}}}"#),
         None,
     );
 }
@@ -55,13 +57,6 @@ fn bash_repeat_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
 /// foreground wait when the command finishes, or by promoting a command that
 /// outlives the wait.
 async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
-    // A native sandbox owns execution when enabled, so bash cannot take the
-    // in-process rewrite path. This fixture uses a temporary user's settings.
-    std::fs::write(
-        &input.user_config_path,
-        r#"{"sandbox":{"profile":{"head":"off"}}}"#,
-    )
-    .unwrap();
     let FakeDaemonSession {
         mut stream,
         root1,
@@ -83,6 +78,18 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
         }),
     )
     .await;
+    let root_id =
+        aft::path_identity::ProjectRootId::from_path(&root1).expect("repeat fixture root");
+    let context = executor
+        .actor_context(&root_id)
+        .expect("repeat fixture actor");
+    context
+        .wait_for_database_settled(Instant::now().into_std() + Duration::from_secs(30))
+        .await;
+    assert!(
+        context.db().is_some(),
+        "personal repeat calls need the call ledger"
+    );
     fixture::shorten_repeat_span(&executor, &root1);
 
     let gate = tempfile::tempdir_in(&root1).expect("repeat promotion gate");

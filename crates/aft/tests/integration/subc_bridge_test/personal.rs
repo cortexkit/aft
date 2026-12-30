@@ -753,7 +753,12 @@ pub(in crate::subc_bridge_test) async fn approved_tool(
             assert_eq!(question["in_reply_to"], corr, "{question}");
             allow(stream, ask_corr).await;
         } else {
-            assert_eq!(frame.header.ty, FrameType::Response);
+            assert_eq!(
+                frame.header.ty,
+                FrameType::Response,
+                "{name} correlation {corr}: {}",
+                String::from_utf8_lossy(&frame.body)
+            );
             assert_eq!((frame.header.channel, frame.header.corr), (CH, corr));
             return frame;
         }
