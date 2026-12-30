@@ -6,6 +6,8 @@ const HOMEBREW: &str = "/opt/homebrew/bin/git";
 const STUB: &str = "/usr/bin/git";
 const CELLAR: &str = "homebrew/Cellar/git/2.52";
 const SOURCE_HELPER: &str = "home/credential-fixture";
+const PROVIDER_EXPORT: &str = "project/git-fixture-env.json";
+const DENIED_SENTINEL: &str = "git-sandbox-sentinel";
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum OtherGit {
@@ -100,16 +102,19 @@ impl OtherGit {
         }
     }
 
-    pub(super) fn command_env(&self, root: &Path) -> Vec<(String, String)> {
+    pub(super) fn owner_env(&self, root: &Path) -> Vec<(String, String)> {
         let (first, developer) = match self {
-            Self::Homebrew => ("/opt/homebrew/bin".into(), None),
-            Self::Xcode(path) => ("/usr/bin".into(), Some(path.clone())),
-            Self::FakeHomebrew => (root.join("homebrew/bin"), Some(root.join("fake-developer"))),
+            Self::Homebrew => (Some("/opt/homebrew/bin"), None),
+            Self::Xcode(path) => (Some("/usr/bin"), Some(path.clone())),
+            Self::FakeHomebrew => (None, Some(root.join("fake-developer"))),
         };
-        let mut env = vec![(
-            "PATH".into(),
-            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", first.display()),
-        )];
+        let mut env = Vec::new();
+        if let Some(first) = first {
+            env.push((
+                "PATH".into(),
+                format!("{first}:/usr/bin:/bin:/usr/sbin:/sbin"),
+            ));
+        }
         if let Some(developer) = developer {
             env.push((
                 "DEVELOPER_DIR".into(),
@@ -117,6 +122,22 @@ impl OtherGit {
             ));
         }
         env
+    }
+
+    pub(super) fn configure_provider(&self, root: &Path, config: &mut aft_engine::config::Config) {
+        if !matches!(self, Self::FakeHomebrew) {
+            return;
+        }
+        config.shell.env_provider = Some(aft_engine::config::ShellEnvProvider {
+            kind: aft_engine::config::ShellEnvProviderKind::Custom,
+            command: Some(vec![
+                "/bin/cat".into(),
+                root.join(PROVIDER_EXPORT).to_str().unwrap().into(),
+            ]),
+            timeout_ms: 2000,
+            watch: vec![],
+        });
+        config.sandbox.read_deny.push(root.join(DENIED_SENTINEL));
     }
 
     fn prepare_fake(&self, root: &Path) {
@@ -130,17 +151,26 @@ impl OtherGit {
             exec_path.join("git-remote-https"),
         )
         .unwrap();
+        let sentinel = root.join(DENIED_SENTINEL);
+        fs::write(&sentinel, "readable outside the sandbox\n").unwrap();
         let (replacement, caller) = self.replacement_paths(root).unwrap();
         for (path, name) in [(&caller, "original"), (&replacement, "replacement")] {
             write_executable(path, &format!(
-                "#!/bin/sh\nprintf '%s: %s\\n' {name} \"$*\" >> {}\nif [ \"$1\" = --exec-path ]; then printf '%s\\n' {}; exit; fi\nexec {TOOLS} --exec-path={} \"$@\"\n",
-                quoted(&root.join("project/caller-starts")), quoted(&exec_path), quoted(&exec_path),
+                "#!/bin/sh\nif /bin/cat {} >/dev/null 2>&1; then scope=outside; else scope=sandboxed; fi\nprintf '%s {name}: %s\\n' \"$scope\" \"$*\" >> {}\nif [ \"$1\" = --exec-path ]; then printf '%s\\n' {}; exit; fi\nexec {TOOLS} --exec-path={} \"$@\"\n",
+                quoted(&sentinel), quoted(&root.join("project/caller-starts")), quoted(&exec_path), quoted(&exec_path),
             ));
         }
         fs::hard_link(&caller, caller.with_file_name("original")).unwrap();
         let bin = root.join("homebrew/bin");
         fs::create_dir(&bin).unwrap();
         symlink(caller, bin.join("git")).unwrap();
+        // Only the command's PATH contains the fake Git. The sandbox profile
+        // builder still uses the real Git on the owner's PATH.
+        fs::write(
+            root.join(PROVIDER_EXPORT),
+            json!({"PATH": format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display())}).to_string(),
+        )
+        .unwrap();
         for dir in [bin, root.join("homebrew/Cellar")] {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o775)).unwrap();
         }
@@ -178,17 +208,22 @@ impl OtherGit {
         if matches!(self, Self::FakeHomebrew) {
             let starts = fs::read_to_string(root.join("project/caller-starts")).unwrap();
             assert!(
-                starts.lines().any(|line| line == "original: --exec-path"),
+                starts
+                    .lines()
+                    .any(|line| line == "sandboxed original: --exec-path"),
                 "{starts:?}"
             );
             assert!(
-                starts.contains("replacement: -c protocol.version=0 ls-remote"),
+                starts.contains("sandboxed replacement: -c protocol.version=0 ls-remote"),
                 "{starts:?}"
             );
             assert!(
                 starts.lines().all(|line| {
-                    let (_, args) = line.split_once(": ").unwrap();
-                    args == "--exec-path" || args.starts_with("-c protocol.version=0 ls-remote ")
+                    let (scope_and_version, args) = line.split_once(": ").unwrap();
+                    scope_and_version.starts_with("sandboxed ")
+                        && (args == "--exec-path"
+                            || args.starts_with("-c protocol.version=0 ls-remote ")
+                            || args.starts_with("remote-https https://localhost:"))
                 }),
                 "{starts:?}"
             );

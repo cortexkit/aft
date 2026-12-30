@@ -249,7 +249,7 @@ impl Owner {
                 .env("PATH", format!("{TOOLS}:/usr/bin:/bin:/usr/sbin:/sbin"))
                 .env_remove("DEVELOPER_DIR");
             if let Some(other_git) = other_git {
-                owner.envs(other_git.command_env(root));
+                owner.envs(other_git.owner_env(root));
             }
         }
         let process = owner
@@ -517,8 +517,9 @@ fn restart_owner_fixture() {
             SandboxMode::Strict
         };
         #[cfg(target_os = "macos")]
-        if setup.other_git.is_some() {
+        if let Some(other_git) = &setup.other_git {
             config.sandbox.profile.head = SandboxMode::Standard;
+            other_git.configure_provider(&root, config);
         }
         if let Some(agent) = &setup.ssh_agent {
             config
