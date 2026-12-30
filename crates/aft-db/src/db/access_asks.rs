@@ -251,7 +251,8 @@ pub fn refresh_pending(
     pending: &Permission,
 ) -> rusqlite::Result<bool> {
     Ok(conn.execute(
-        "UPDATE access_asks SET pending=?6 WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND args_hash=?4 AND call_key=?5",
+        "UPDATE access_asks SET pending=json_patch(?6, json_object('_aft_ledger', json_extract(pending, '$._aft_ledger')))
+         WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND args_hash=?4 AND call_key=?5",
         params![
             key.scope.owner,
             key.scope.scope_ref,
