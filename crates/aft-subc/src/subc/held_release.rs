@@ -1,6 +1,6 @@
 //! The durable half of `tool.yield` for a call that already sent a held reply.
 
-use super::call_yield::{self, NotYieldable, YieldAnswer};
+use super::call_yield::{self, NotYieldable, YieldAnswer, YieldReason};
 use super::{DispatchPathMetrics, RouteIdentity};
 use crate::context::Executor;
 use crate::db::call_ledger::{self as ledger, HeldReleaseTarget};
@@ -12,9 +12,9 @@ pub(super) async fn try_release(
     identity: RouteIdentity,
     metrics: Arc<DispatchPathMetrics>,
     key: ledger::Key,
-    handoff: bool,
+    reason: YieldReason,
 ) -> YieldAnswer {
-    match tokio::task::spawn_blocking(move || begin(&executor, &identity, &metrics, key, handoff))
+    match tokio::task::spawn_blocking(move || begin(&executor, &identity, &metrics, key, reason))
         .await
     {
         Ok(Ok(Release::Answer(answer))) => answer,
@@ -42,7 +42,7 @@ fn begin(
     identity: &RouteIdentity,
     metrics: &DispatchPathMetrics,
     key: ledger::Key,
-    handoff: bool,
+    reason: YieldReason,
 ) -> Result<Release, String> {
     let Some(stamp) = identity.scope.as_ref() else {
         return Ok(YieldAnswer::UnknownCall.into());
@@ -61,7 +61,7 @@ fn begin(
     let Some(target) = target else {
         return Ok(YieldAnswer::UnknownCall.into());
     };
-    if !handoff {
+    if !reason.is_handoff() {
         return Ok(YieldAnswer::NotYieldable(NotYieldable::Reason).into());
     }
     if let Some(reason) = call_yield::route_refusal(identity) {
@@ -77,6 +77,9 @@ fn begin(
             return Ok(YieldAnswer::NotYieldable(NotYieldable::Tool).into())
         }
     };
+    if let Some(refusal) = reason.setting_refusal(identity) {
+        return Ok(YieldAnswer::NotYieldable(refusal).into());
+    }
     let mut registry = ctx.bash_background().clone();
     let mut metadata = registry.notice_metadata(task_id);
     if metadata.is_none() {

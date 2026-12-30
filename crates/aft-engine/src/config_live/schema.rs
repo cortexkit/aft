@@ -31,20 +31,19 @@ const PLUGIN_ONLY_KEYS: &[&str] = &[
     "configure_warnings_delivery",
     "bash.host_fallback",
     "bash.subagent_background",
-    "bash.detach_on_user_message",
     "bash.match_unreadable_text",
     "subc.client_reaper",
 ];
 
-// The Settings page serves the stack, so it also hides these settings that
-// only plugins act on: `subc` holds the connection file that only plugins
-// read, every stack session runs as one harness so per-app overrides never
-// apply there, and the persona alone picks a stack session's tools. Stack main
-// agents don't get `bash_watch`, and workers wait up to `worker_wait_max_ms`.
+// The managed Settings page hides these settings: plugins use `subc` to connect,
+// and managed sessions neither use per-app overrides nor honor the toggle for
+// yielding on a person's message. The persona picks a managed session's tools;
+// main agents don't get `bash_watch`, and workers wait up to `worker_wait_max_ms`.
 const STACK_HIDDEN_SETTINGS: &[&str] = &[
     "subc",
     "harnesses",
     "disabled_tools",
+    "bash.detach_on_user_message",
     "bash.watch_sync_max_ms",
 ];
 

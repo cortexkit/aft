@@ -1949,6 +1949,7 @@ fn copy_terminal_body(body: &[u8]) -> Vec<u8> {
 }
 struct ReceivedCall {
     key: crate::db::call_ledger::Key,
+    yieldable: Option<super::call_yield::YieldableTool>,
     live: tokio::sync::watch::Sender<bool>,
 }
 
@@ -2458,13 +2459,13 @@ impl LedgerEdge {
         let Ok(body) = decoded.body() else {
             return;
         };
+        let Some(name) = body.get("name").and_then(Value::as_str) else {
+            return;
+        };
         if body
             .get("op")
             .is_some_and(|op| op.as_str() != Some("tool.call"))
-            || body
-                .get("name")
-                .and_then(Value::as_str)
-                .is_none_or(recognized_operation)
+            || recognized_operation(name)
         {
             return;
         }
@@ -2480,6 +2481,7 @@ impl LedgerEdge {
             .entry((route, decoded.frame.header.corr))
             .or_insert_with(|| ReceivedCall {
                 key: Self::key(identity, call_key),
+                yieldable: super::call_yield::YieldableTool::of(name),
                 live: tokio::sync::watch::channel(false).0,
             });
     }
@@ -3426,11 +3428,12 @@ impl LedgerEdge {
         metrics: &super::DispatchPathMetrics,
         route: super::RouteChannel,
         key: &crate::db::call_ledger::Key,
-        restart: bool,
-        handoff: bool,
+        reason: super::call_yield::YieldReason,
         received_during_admission: bool,
     ) -> TriedYield {
-        use super::call_yield::{NotYieldable, YieldAnswer, YieldableTool};
+        use super::call_yield::{self, NotYieldable, YieldAnswer, YieldReason, YieldableTool};
+        let restart = reason == YieldReason::RunnerRestart;
+        let setting_refusal = reason.setting_refusal(identity);
         let mut handed_back = None;
         let mut held_watch = None;
         let answer = {
@@ -3442,24 +3445,36 @@ impl LedgerEdge {
                     && call.withdrawn.is_none()
             }) {
                 None if received_during_admission => {
-                    YieldAnswer::NotYieldable(NotYieldable::NotWaiting)
+                    // A call can still be queued for admission. Refuse the
+                    // yield before it can be kept and retried on that call.
+                    let refusal = setting_refusal.filter(|_| {
+                        call_yield::route_refusal(identity).is_none()
+                            && self.received.lock().unwrap().iter().any(|((r, _), call)| {
+                                *r == route
+                                    && call.key == *key
+                                    && call.yieldable.is_some()
+                                    && !*call.live.borrow()
+                            })
+                    });
+                    YieldAnswer::NotYieldable(refusal.unwrap_or(NotYieldable::NotWaiting))
                 }
                 None => YieldAnswer::UnknownCall,
                 // A restart-held call can only be released through the ledger.
                 Some((_, call)) if call.yielded => YieldAnswer::UnknownCall,
                 Some((&(_, corr), call)) => {
-                    let refusal = if identity.call_yield && !restart && !handoff {
+                    let refusal = if identity.call_yield && reason == YieldReason::Unsupported {
                         Some(NotYieldable::Reason)
                     } else if restart {
-                        super::call_yield::restart_route_refusal(identity)
+                        call_yield::restart_route_refusal(identity)
                     } else {
-                        super::call_yield::route_refusal(identity)
+                        call_yield::route_refusal(identity)
                     };
                     let decision = if let Some(refusal) = refusal {
                         Err(refusal)
                     } else {
                         match call.yieldable {
                             None => Err(NotYieldable::Tool),
+                            Some(_) if setting_refusal.is_some() => Err(NotYieldable::SettingOff),
                             Some(YieldableTool::Bash) => metrics
                                 .held_bash_calls
                                 .claim_for_yield(route, corr, restart)
@@ -3523,12 +3538,14 @@ impl LedgerEdge {
     /// Tries a hand-back again until the call begins to wait, ends, or `until`
     /// has passed. A call can be there without waiting: behind an earlier call
     /// of the same step, or while its command starts.
+    #[allow(clippy::too_many_arguments)]
     async fn yield_once_waiting(
         &self,
         identity: &super::RouteIdentity,
         metrics: &super::DispatchPathMetrics,
         route: super::RouteChannel,
         key: &crate::db::call_ledger::Key,
+        reason: super::call_yield::YieldReason,
         mut tried: TriedYield,
         until: tokio::time::Instant,
     ) -> TriedYield {
@@ -3545,7 +3562,7 @@ impl LedgerEdge {
                 KEPT_YIELD_LATE_POLL
             };
             tokio::time::sleep(poll).await;
-            tried = self.try_yield(identity, metrics, route, key, false, true, true);
+            tried = self.try_yield(identity, metrics, route, key, reason, true);
         }
         tried
     }
@@ -3561,6 +3578,7 @@ impl LedgerEdge {
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
         route: super::RouteChannel,
         key: &crate::db::call_ledger::Key,
+        reason: super::call_yield::YieldReason,
     ) {
         let kept = (route, key.clone());
         if !self.call_is_open(route, key) || !self.kept_yields.lock().unwrap().insert(kept.clone())
@@ -3572,9 +3590,9 @@ impl LedgerEdge {
         tokio::spawn(async move {
             let (route, key) = &kept;
             let until = tokio::time::Instant::now() + KEPT_YIELD_LIMIT;
-            let tried = edge.try_yield(&identity, &metrics, *route, key, false, true, true);
+            let tried = edge.try_yield(&identity, &metrics, *route, key, reason, true);
             let tried = edge
-                .yield_once_waiting(&identity, &metrics, *route, key, tried, until)
+                .yield_once_waiting(&identity, &metrics, *route, key, reason, tried, until)
                 .await;
             edge.kept_yields.lock().unwrap().remove(&kept);
             if tried.answer == super::call_yield::YieldAnswer::Accepted {
@@ -3632,7 +3650,7 @@ impl LedgerEdge {
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
         received_during_admission: bool,
     ) {
-        use super::call_yield::{NotYieldable, YieldAnswer};
+        use super::call_yield::{NotYieldable, YieldAnswer, YieldReason};
         let request = decoded.frame;
         let writer = writer.clone();
         let metrics = metrics.clone();
@@ -3649,18 +3667,14 @@ impl LedgerEdge {
         // Calls are recorded under the route's attested carrier, so this key
         // finds only the caller's own calls.
         let key = Self::key(identity, &yielded.call_key);
-        let restart = yielded.reason == super::call_yield::RUNNER_RESTART;
-        let handoff = matches!(
-            yielded.reason.as_str(),
-            super::call_yield::PERSON_MESSAGE | super::call_yield::URGENT_NOTICE
-        );
+        let reason = YieldReason::of(&yielded.reason);
+        let restart = reason == YieldReason::RunnerRestart;
         let tried = self.try_yield(
             identity,
             metrics.as_ref(),
             route,
             &key,
-            restart,
-            handoff,
+            reason,
             received_during_admission,
         );
         let edge = self.clone();
@@ -3668,13 +3682,13 @@ impl LedgerEdge {
         let executor = executor.clone();
         tokio::spawn(async move {
             let mut tried = tried;
-            if handoff && tried.not_waiting() {
+            if reason.is_handoff() && tried.not_waiting() {
                 let answer_by = tokio::time::Instant::now() + edge.yield_admission_wait;
                 tried = edge
-                    .yield_once_waiting(&identity, &metrics, route, &key, tried, answer_by)
+                    .yield_once_waiting(&identity, &metrics, route, &key, reason, tried, answer_by)
                     .await;
                 if tried.not_waiting() {
-                    edge.keep_yield(&identity, &writer, &metrics, route, &key);
+                    edge.keep_yield(&identity, &writer, &metrics, route, &key, reason);
                 }
             }
             let TriedYield {
@@ -3688,7 +3702,7 @@ impl LedgerEdge {
                     identity.clone(),
                     metrics.clone(),
                     key.clone(),
-                    handoff,
+                    reason,
                 )
                 .await;
             }
@@ -13617,6 +13631,62 @@ mod ledger_terminal_tests {
                 .map(|call| call.yielded);
             assert_eq!(yielded, (!ends_instead).then_some(true));
         }
+    }
+
+    #[tokio::test]
+    async fn person_message_yield_with_setting_off_is_not_kept_during_admission() {
+        use crate::subc::*;
+
+        let (_dir, root) = test_support::test_root("yield-off-during-admission");
+        let mut identity =
+            test_support::route_identity(&root, "session").with_detach_on_user_message(false);
+        let data = std::sync::Arc::get_mut(&mut identity.0).unwrap();
+        data.role = RouteRole::ToolProviderV1;
+        data.call_yield = true;
+        let mut stamp = subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "thalamus-harness".into(),
+            },
+            "scope",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )
+        .with_owner_authorized(true);
+        stamp.attributes.personal = Some(true);
+        data.scope = Some(stamp);
+
+        let (edge, _) = LedgerEdge::new_with_yield_admission_wait(Duration::from_millis(20));
+        let request = yield_admission_request(
+            7,
+            json!({
+                "name":"bash_watch", "call_key":"queued-watch", "arguments":{"taskId":"pending-watch"}
+            }),
+        );
+        edge.note_received(
+            &request,
+            &std::collections::HashMap::from([(route_key(42, 1), identity.clone())]),
+        );
+        let metrics = std::sync::Arc::new(DispatchPathMetrics::new());
+        let executor = std::sync::Arc::new(crate::context::Executor::new());
+        let (writer, mut receiver) = tokio::sync::mpsc::channel(10);
+        let body = json!({"name":"tool.yield", "arguments":{"call_key":"queued-watch", "reason":"person_message"}});
+        edge.call_yield(
+            yield_admission_request(8, body.clone()),
+            &body,
+            &identity,
+            &executor,
+            &writer,
+            &metrics,
+        );
+        let reply = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.body).unwrap(),
+            json!({"answer":"not_yieldable", "reason":"setting_off"})
+        );
+        assert!(edge.kept_yields.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

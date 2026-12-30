@@ -100,6 +100,8 @@ pub struct RouteIdentity(
     Option<crate::lsp::BoundApplicabilityRoute>,
     Option<PersistentCancelSignal>,
     Option<aft_tools::harness_display::Harness>,
+    // Resolved at bind, so calls on a shared root keep their own harness settings.
+    bool,
 );
 
 impl RouteIdentityData {
@@ -189,7 +191,16 @@ impl RouteIdentity {
     }
 
     pub fn new(data: Arc<RouteIdentityData>) -> Self {
-        Self(data, None, None, None, None, None, None)
+        Self(data, None, None, None, None, None, None, true)
+    }
+
+    pub(super) fn with_detach_on_user_message(mut self, enabled: bool) -> Self {
+        self.7 = enabled;
+        self
+    }
+
+    pub(super) fn detach_on_user_message(&self) -> bool {
+        self.7
     }
 
     pub(super) fn with_personal_permissions(mut self, enabled: bool) -> Self {
@@ -278,7 +289,7 @@ impl RouteIdentity {
         drop(self.1);
         drop(self.2);
         drop(self.4);
-        Self(self.0, None, None, self.3, None, self.5, self.6)
+        Self(self.0, None, None, self.3, None, self.5, self.6, self.7)
     }
 }
 
@@ -288,7 +299,8 @@ impl Clone for RouteIdentity {
         // can keep its identity without keeping the route open.
         let mut identity = Self::new(Arc::clone(&self.0))
             .inherit_reply_custody(self)
-            .with_harness_display(self.6);
+            .with_harness_display(self.6)
+            .with_detach_on_user_message(self.7);
         identity.5 = self.5.clone();
         identity
     }

@@ -11,6 +11,8 @@ use std::path::Path;
 
 #[path = "call_yield_test/held_release.rs"]
 mod held_release;
+#[path = "call_yield_test/personal.rs"]
+mod personal;
 
 const SESSION: &str = "yield-session";
 const OTHER_SESSION: &str = "yield-other-session";
