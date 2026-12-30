@@ -126,8 +126,13 @@ mod tests {
         ] {
             assert!(detail.contains(part), "{part}: {detail}");
         }
-        assert_eq!(found.commands().len(), 1);
-        assert!(found.commands()[0].ends_with("aft.db.damaged-2'"));
+        // A command with a masked path couldn't run, so the doctor leaves it out.
+        if detail.contains("[redacted]") {
+            assert!(found.commands().is_empty());
+        } else {
+            assert_eq!(found.commands().len(), 1);
+            assert!(found.commands()[0].ends_with("aft.db.damaged-2'"));
+        }
         super::super::cause_list()
             .allows(&found.causes()[0])
             .unwrap();

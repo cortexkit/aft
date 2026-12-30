@@ -320,7 +320,7 @@ fn normalize_sample(tool: &str, sample: &mut Value) -> Value {
 #[test]
 #[ignore = "measures the publication bytes on the repository checkout"]
 fn measure_file_open_pages() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
         .join("../..")
         .canonicalize()
         .unwrap();
