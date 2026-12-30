@@ -1954,6 +1954,7 @@ mod unsupported {
             &self,
             executable: &std::path::Path,
             args: &[std::ffi::OsString],
+            _output_reader: bool,
         ) -> (std::path::PathBuf, Vec<std::ffi::OsString>) {
             (executable.into(), args.into())
         }
