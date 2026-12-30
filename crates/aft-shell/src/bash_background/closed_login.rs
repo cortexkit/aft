@@ -416,11 +416,20 @@ fn is_word(text: &str) -> bool {
 
 /// Whether the command could read this login file after all.
 fn stayed_open(file: &Path, enforced: &Enforced) -> bool {
+    // On Windows either side can carry the `\\?\` prefix.
+    let plain = |path: &Path| {
+        if cfg!(windows) {
+            crate::windows_path::normalize_windows_path(path)
+        } else {
+            path.to_path_buf()
+        }
+    };
     let is_open = |file: &Path| {
+        let file = plain(file);
         enforced
             .open_reads
             .iter()
-            .any(|open| file.starts_with(open))
+            .any(|open| file.starts_with(plain(Path::new(open))))
     };
     // The launcher names a path with its links resolved.
     is_open(file) || std::fs::canonicalize(file).is_ok_and(|resolved| is_open(&resolved))
