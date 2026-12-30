@@ -169,7 +169,34 @@ fn request(
 #[test]
 fn native_program_input_uses_vault_and_verifies_before_writing() {
     skip_if_landlock_absent!();
+    #[cfg(target_os = "linux")]
+    if !shows_hardened_peer_birth() {
+        assert_ne!(
+            std::env::var("AFT_TEST_REQUIRE_PEER_BIRTH").as_deref(),
+            Ok("1"),
+            "/proc hides hardened processes; the native program-input proof cannot run"
+        );
+        eprintln!("SKIP native program-input sandbox proof: /proc hides hardened processes");
+        return;
+    }
+    check_program_input(SandboxMode::Standard);
+}
+
+#[test]
+fn native_program_input_uses_the_same_handoff_without_a_sandbox_in_open_mode() {
+    check_program_input(SandboxMode::Off);
+}
+
+fn check_program_input(mode: SandboxMode) {
+    // Both sandbox levels use the same test vault session.
+    static SESSION_LOCK: Mutex<()> = Mutex::new(());
+    let _session = SESSION_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
+    fixture
+        .ctx
+        .update_config(|config| config.sandbox.profile.head = mode);
     let workdir = fixture.project.canonicalize().unwrap();
     let program = install_binary(&fixture, "reader", SOURCE);
     let sha256 = format!("{:x}", Sha256::digest(fs::read(&program).unwrap()));
@@ -216,17 +243,6 @@ fn native_program_input_uses_vault_and_verifies_before_writing() {
         "the masked password appeared in the output"
     );
     assert!(finished.contains("{{ck-secret:local-"), "{finished}");
-    fixture
-        .ctx
-        .update_config(|config| config.sandbox.profile.head = SandboxMode::Off);
-    let open = invoke(ReplyMode::Yes, "read", 5000, false);
-    assert!(open.success, "{open:?}");
-    assert!(fixture
-        .finish_for_session(open.data["task_id"].as_str().unwrap(), SESSION)
-        .contains("stdout received"));
-    fixture
-        .ctx
-        .update_config(|config| config.sandbox.profile.head = SandboxMode::Standard);
     let entered = fixture.project.join("entered-reader");
     fs::remove_file(&entered).unwrap();
 
@@ -282,6 +298,58 @@ fn native_program_input_uses_vault_and_verifies_before_writing() {
     );
 
     check_permission_order(&fixture, &workdir);
+}
+
+#[cfg(target_os = "linux")]
+fn shows_hardened_peer_birth() -> bool {
+    use std::io::{self, Read};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    parent
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (parent_fd, child_fd) = (parent.as_raw_fd(), child.as_raw_fd());
+    // The forked child uses only syscalls and exits without Rust destructors.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+    if pid == 0 {
+        unsafe {
+            libc::close(parent_fd);
+            let ready = u8::from(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) == 0);
+            libc::write(child_fd, std::ptr::addr_of!(ready).cast(), 1);
+            let mut release = 0u8;
+            libc::read(child_fd, std::ptr::addr_of_mut!(release).cast(), 1);
+            libc::_exit(0);
+        }
+    }
+    drop(child);
+    let mut ready = [0];
+    let received = parent.read_exact(&mut ready);
+    // A non-dumpable child's executable is protected even on a normal proc
+    // mount. The descendant walk needs its thread directory, not that link.
+    let threads = fs::read_dir(format!("/proc/{pid}/task"));
+    drop(parent);
+    while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0 {
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            panic!("waitpid: {}", io::Error::last_os_error());
+        }
+    }
+    received.unwrap();
+    assert_eq!(ready, [1], "could not harden the test child");
+    match threads {
+        Ok(_) => true,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            false
+        }
+        Err(error) => panic!("could not check /proc visibility: {error}"),
+    }
 }
 
 fn check_permission_order(fixture: &Fixture, workdir: &Path) {

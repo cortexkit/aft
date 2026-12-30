@@ -147,6 +147,52 @@ pub(super) fn find(root: u32, target: &Opened, deadline: Instant) -> Option<u32>
     None
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn hidden_launcher(pid: u32) -> bool {
+    std::fs::read_dir(format!("/proc/{pid}/task")).is_err_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+        )
+    }) && aft_base::process::child_running(pid)
+        && std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|mounts| hides_peers(&mounts))
+}
+
+#[cfg(target_os = "linux")]
+fn hides_peers(mounts: &str) -> bool {
+    mounts.lines().any(|line| {
+        let Some((point, options)) = line.split_once(" - proc ") else {
+            return false;
+        };
+        point.split_whitespace().nth(4) == Some("/proc")
+            && options.split_whitespace().nth(1).is_some_and(|options| {
+                options.split(',').any(|option| {
+                    matches!(
+                        option.strip_prefix("hidepid="),
+                        Some("1" | "2" | "4" | "noaccess" | "invisible" | "ptraceable")
+                    )
+                })
+            })
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn program_input_detects_hidden_peers_on_the_proc_mount() {
+    assert!(hides_peers(
+        "1108 1068 0:60 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=invisible"
+    ));
+    assert!(hides_peers(
+        "39 24 0:22 / /proc rw - proc proc rw,hidepid=2,gid=8"
+    ));
+    assert!(!hides_peers(
+        "39 24 0:22 / /proc rw - proc proc rw,hidepid=off"
+    ));
+    assert!(!hides_peers(
+        "39 24 0:22 / /other/proc rw - proc proc rw,hidepid=2"
+    ));
+}
+
 #[cfg(target_os = "macos")]
 #[path = "mac_image.rs"]
 mod mac;

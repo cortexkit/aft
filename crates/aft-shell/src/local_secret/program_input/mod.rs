@@ -274,8 +274,14 @@ impl Handoff {
         if *self.lost.borrow() {
             return Err(Reason::Interrupted);
         }
-        if Instant::now() >= deadline || !self.opened.unchanged() || !self.opened.written_matches()
-        {
+        if !self.opened.unchanged() || !self.opened.written_matches() {
+            return Err(Reason::Unverified);
+        }
+        if Instant::now() >= deadline {
+            #[cfg(target_os = "linux")]
+            if image::hidden_launcher(child.id()) {
+                return Err(Reason::HiddenProcesses);
+            }
             return Err(Reason::Unverified);
         }
         let Some(pid) = image::find(child.id(), &self.opened, deadline) else {

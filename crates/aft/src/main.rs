@@ -409,20 +409,6 @@ fn main() -> std::process::ExitCode {
         {
             return program_input::run_entry(args);
         }
-        let mut args = std::env::args_os().skip(1);
-        if args.next().is_some_and(|arg| arg == "sandbox-launch")
-            && args.any(|arg| arg == "--")
-            && args.next().is_some()
-            && args
-                .next()
-                .is_some_and(|arg| arg == program_input::ENTRY_ARG)
-        {
-            // The caller must be able to follow the launcher's PID through
-            // exec. Replacing the process from a secondary thread can make
-            // that PID disappear from the process filesystem, even though
-            // the target runs.
-            return run_entry();
-        }
     }
     aft_base::awake_time::mark_process_start();
     #[cfg(windows)]
