@@ -563,7 +563,11 @@ mod tests {
         assert_eq!(observed[0].body["root"], root);
         assert_eq!(observed[1].kind, DisplayKind::Detail);
         assert_eq!(observed[1].body["root"], root);
-        assert_eq!(observed[1].body["path"], "input.txt");
+        assert_eq!(
+            observed[1].body["path"], "input.txt",
+            "{:?}",
+            observed[1].body
+        );
         assert!(observed[1].body.get("lines").is_none());
         let view = crate::subc::tool_views::view(&pin).unwrap();
         validate_record(observed[0].body.as_object().unwrap(), &view.record_schema).unwrap();

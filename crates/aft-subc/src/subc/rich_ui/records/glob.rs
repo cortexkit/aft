@@ -356,10 +356,10 @@ mod tests {
         let names: Vec<_> = ["a", "z"]
             .into_iter()
             .flat_map(|dir| {
-                let folder = Path::new("scope").join(dir);
+                // A page addresses files with slashes, also on Windows.
                 (0..11)
                     .rev()
-                    .map(move |index| folder.join(format!("{index:02}.rs")))
+                    .map(move |index| format!("scope/{dir}/{index:02}.rs"))
             })
             .collect();
         assert_eq!(detail.unwrap(), json!({"names": names}));
