@@ -259,6 +259,31 @@ impl BgTaskRegistry {
         captures: &CaptureMarks,
         detached: Option<(&TaskPaths, &crate::local_secret::scrub::ReaderProcess)>,
     ) -> Result<bool, String> {
+        self.place_task_scope_inner(child, scope, captures, detached, true)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn place_task_scope_once(
+        &self,
+        child: &mut Child,
+        scope: &super::super::task_scope::ScopeLaunch,
+        captures: &CaptureMarks,
+        detached: Option<(&TaskPaths, &crate::local_secret::scrub::ReaderProcess)>,
+    ) -> Result<bool, String> {
+        // A direct exec uses stdin only for the password: holding its writer
+        // does not prove that the approved executable hasn't run yet.
+        self.place_task_scope_inner(child, scope, captures, detached, false)
+    }
+
+    #[cfg(unix)]
+    fn place_task_scope_inner(
+        &self,
+        child: &mut Child,
+        scope: &super::super::task_scope::ScopeLaunch,
+        captures: &CaptureMarks,
+        detached: Option<(&TaskPaths, &crate::local_secret::scrub::ReaderProcess)>,
+        retry_before_release: bool,
+    ) -> Result<bool, String> {
         // Keep the identity gate closed until placement. An open gate can cause a retry to run the payload two times.
         #[cfg(not(target_os = "linux"))]
         let _ = detached;
@@ -290,7 +315,7 @@ impl BgTaskRegistry {
                 }
                 let _ = scope.stop();
                 let _ = child.wait();
-                if !gate_held {
+                if !gate_held || !retry_before_release {
                     // The command may have run, so the captures can be its output.
                     return Err(error);
                 }

@@ -1,7 +1,8 @@
 //! The program-input variant of the scoped `secret.use` request.
 
-use super::{decode_material, invalid, reject_nulls, Answer, Grant, Refusal, Request, WipedText};
+use super::{decode_material, invalid, Answer, Grant, Refusal, Request};
 use crate::local_secret::refusal::{program_input::Reason, NothingGiven, Program};
+use crate::secret::wire_owned::{present, Text};
 use crate::secret::{vault::Material, wire::ApprovalRequest};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -127,26 +128,30 @@ impl Request {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Release {
-    status: String,
-    kind: String,
-    r#use: String,
-    value: WipedText,
+    status: Text,
+    kind: Text,
+    r#use: Text,
+    value: Text,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Approval {
-    status: String,
+    status: Text,
+    #[serde(default, deserialize_with = "present")]
     request_id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     expires_at_ms: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
     statement_b64url: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Error {
-    code: String,
-    class: String,
-    reason: Option<WipedText>,
+    code: Text,
+    class: Text,
+    #[serde(default, deserialize_with = "present")]
+    reason: Option<Text>,
 }
 
 // Borrow the envelope's result. An untagged enum would first copy every JSON
@@ -160,9 +165,13 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, Refusal<'static>> {
     }
     #[derive(Deserialize)]
     struct Frame {
+        #[serde(default, deserialize_with = "present")]
         result: Option<serde::de::IgnoredAny>,
+        #[serde(default, deserialize_with = "present")]
         code: Option<serde::de::IgnoredAny>,
+        #[serde(default, deserialize_with = "present")]
         error: Option<serde::de::IgnoredAny>,
+        #[serde(default, deserialize_with = "present")]
         value: Option<serde::de::IgnoredAny>,
     }
     #[derive(Deserialize)]
@@ -170,7 +179,6 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, Refusal<'static>> {
     struct ErrorOnly {
         error: Error,
     }
-    reject_nulls(bytes)?;
     let frame = |bytes| serde_json::from_slice::<Frame>(bytes).map_err(|_| invalid());
     let outer = frame(bytes)?;
     if outer.code.is_some() {
@@ -187,29 +195,29 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, Refusal<'static>> {
     };
     let form = frame(bytes)?;
     let answer = if form.value.is_some() {
-        let mut release: Release = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        if release.status != "released"
-            || release.kind != "agent_api_key"
-            || release.r#use != "program_input"
+        let release: Release = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        if release.status.as_str() != "released"
+            || release.kind.as_str() != "agent_api_key"
+            || release.r#use.as_str() != "program_input"
         {
             return Err(invalid());
         }
-        if release.value.0.len() > 1024
+        if release.value.as_str().len() > 1024
             || release
                 .value
-                .0
+                .as_str()
                 .chars()
                 .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
         {
             Answer::ProgramInputRefused(Reason::Unusable)
         } else {
             Answer::Granted(Grant::ProgramInput(Material::new(
-                std::mem::take(&mut release.value.0).into_bytes(),
+                release.value.into_bytes(),
             )))
         }
     } else if form.error.is_some() {
         let ErrorOnly { error } = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        let reason = error.reason.as_ref().map(|reason| reason.0.as_str());
+        let reason = error.reason.as_ref().map(Text::as_str);
         match (error.class.as_str(), error.code.as_str(), reason) {
             ("transient", "program_stale", None) => Answer::ProgramInputRefused(Reason::Stale),
             ("permanent", "program_not_listed", None) => {
@@ -246,7 +254,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, Refusal<'static>> {
         }
     } else {
         let approval: Approval = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        if approval.status != "approval_required" {
+        if approval.status.as_str() != "approval_required" {
             return Err(invalid());
         }
         match (
@@ -291,6 +299,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(unix)]
     fn target() -> Target {
         Target::new(
             "/bin/reader".into(),
@@ -361,6 +370,13 @@ mod tests {
         match decode_answer(release).unwrap() {
             Answer::Granted(Grant::ProgramInput(value)) => {
                 assert_eq!(value.expose(), b"invented-password")
+            }
+            answer => panic!("expected a program-input release, got {answer:?}"),
+        }
+        let escaped = br#"{"status":"released","kind":"agent_api_key","use":"program_input","value":"a\"b\uD83C\uDF35"}"#;
+        match decode_answer(escaped).unwrap() {
+            Answer::Granted(Grant::ProgramInput(value)) => {
+                assert_eq!(value.expose(), "a\"b🌵".as_bytes())
             }
             answer => panic!("expected a program-input release, got {answer:?}"),
         }

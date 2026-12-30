@@ -726,12 +726,13 @@ impl BgTaskRegistry {
         };
         let child_result = spawn_child(scope.as_ref(), &mut reader).and_then(|mut child| {
             if let (Some(launch), Some(marks)) = (scope.as_ref(), &capture_marks) {
-                if self.place_task_scope(
-                    &mut child,
-                    launch,
-                    marks,
-                    reader.as_ref().map(|reader| (&paths, reader)),
-                )? {
+                let detached = reader.as_ref().map(|reader| (&paths, reader));
+                let retry = if program_input {
+                    self.place_task_scope_once(&mut child, launch, marks, detached)?
+                } else {
+                    self.place_task_scope(&mut child, launch, marks, detached)?
+                };
+                if retry {
                     scope = None;
                     memory_monitor = Self::prepare_memory_limit(memory_limit_mib, &task_id)?;
                     return spawn_child(None, &mut reader);

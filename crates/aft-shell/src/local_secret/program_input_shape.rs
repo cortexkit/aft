@@ -9,6 +9,8 @@ pub struct ProgramInput {
     pub label: String,
     pub program: String,
     pub args: Vec<String>,
+    /// End of the literal argv in the original command, for permission scanning.
+    pub words_end: usize,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -58,6 +60,7 @@ fn simple(root: Node<'_>, source: &str) -> Option<ProgramInput> {
     let mut words = Vec::new();
     let mut label = None;
     let mut merged = false;
+    let mut words_end = 0;
     for node in parts {
         match node.kind() {
             "herestring_redirect" if label.is_none() && !words.is_empty() => {
@@ -74,6 +77,7 @@ fn simple(root: Node<'_>, source: &str) -> Option<ProgramInput> {
                     return None;
                 }
                 words.push(word);
+                words_end = node.end_byte();
             }
             _ => return None,
         }
@@ -81,12 +85,29 @@ fn simple(root: Node<'_>, source: &str) -> Option<ProgramInput> {
     let mut words = words.into_iter();
     let program = words
         .next()
-        .filter(|name| !name.is_empty() && !is_wrapper(name))?;
+        .filter(|name| !name.is_empty() && !wrapper(name))?;
     Some(ProgramInput {
         label: label?.to_owned(),
         program,
         args: words.collect(),
+        words_end,
     })
+}
+
+fn wrapper(program: &str) -> bool {
+    is_wrapper(program)
+        || matches!(
+            program.rsplit('/').next().unwrap_or(program),
+            "command"
+                | "builtin"
+                | "exec"
+                | "time"
+                | "env"
+                | "nohup"
+                | "nice"
+                | "setsid"
+                | "stdbuf"
+        )
 }
 
 fn command_parts<'tree>(node: Node<'tree>, parts: &mut Vec<Node<'tree>>) -> Option<()> {
@@ -148,17 +169,42 @@ fn placeholder_payload(raw: &str) -> Option<&str> {
 }
 
 fn input_mention<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    let local = match node.kind() {
-        "herestring_redirect" => here_word(node, source, true).and_then(placeholder_payload),
-        "heredoc_body" => placeholder_payload(text(node, source)),
-        "pipeline" => producer_label(node, source),
-        _ => None,
-    };
-    local.or_else(|| named(node).find_map(|child| input_mention(child, source)))
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        let label = match node.kind() {
+            "herestring_redirect" => here_word(node, source, true).and_then(placeholder_payload),
+            "heredoc_body" => placeholder_payload(text(node, source)),
+            "pipeline" => producer_label(node, source),
+            "raw_string" | "string" | "word" | "concatenation"
+                if source[..node.start_byte()]
+                    .trim_end()
+                    .strip_suffix("<<<")
+                    .is_some_and(|before| !before.ends_with(['\\', '<'])) =>
+            {
+                // Bash's grammar can split a redirect with an explicit fd
+                // into a redirect error and the actual operand node.
+                placeholder_payload(text(node, source))
+            }
+            _ => None,
+        };
+        if label.is_some() {
+            return label;
+        }
+        if matches!(node.kind(), "raw_string" | "heredoc_body") {
+            continue;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        pending.extend(children.into_iter().rev());
+    }
+    None
 }
 
 fn producer_label<'a>(pipeline: Node<'_>, source: &'a str) -> Option<&'a str> {
-    let start = named(pipeline).next()?;
+    let mut start = named(pipeline).next()?;
+    while start.kind() == "redirected_statement" {
+        start = start.child_by_field_name("body")?;
+    }
     let mut words = named(start);
     let name = literal(text(words.next()?, source))?;
     let name = name.rsplit(['/', '\\']).next()?;
@@ -201,6 +247,7 @@ mod tests {
                         args: ["-r", "/Volumes/My Backup", "snapshots"]
                             .map(str::to_owned)
                             .to_vec(),
+                        words_end: command.find(" snapshots").unwrap() + " snapshots".len(),
                     }),
                     "{command}"
                 );

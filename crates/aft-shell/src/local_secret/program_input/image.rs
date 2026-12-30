@@ -3,6 +3,7 @@ use std::ffi::{CString, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::time::Instant;
 
 pub const ENTRY_ARG: &str = "--aft-program-input-image";
 
@@ -110,13 +111,13 @@ fn exec(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn find(root: u32, target: &Opened) -> Option<u32> {
+pub(super) fn find(root: u32, target: &Opened, deadline: Instant) -> Option<u32> {
     // Walk only from the child that AFT spawned. A name match or a process in
     // the same session alone cannot prove custody of this stdin pipe.
     let mut work = vec![root];
     let mut seen = std::collections::HashSet::new();
     while let Some(pid) = work.pop() {
-        if seen.len() >= 128 {
+        if seen.len() >= 128 || Instant::now() >= deadline {
             break;
         }
         if !seen.insert(pid) {
@@ -131,6 +132,9 @@ pub(super) fn find(root: u32, target: &Opened) -> Option<u32> {
             continue;
         };
         for thread in threads.flatten() {
+            if Instant::now() >= deadline {
+                return None;
+            }
             if let Ok(children) = std::fs::read_to_string(thread.path().join("children")) {
                 work.extend(
                     children

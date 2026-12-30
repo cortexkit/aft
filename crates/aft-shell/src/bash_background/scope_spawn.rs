@@ -101,6 +101,7 @@ pub(super) fn spawn_detached_child(
             return super::super::program_input::spawn_image(
                 spawn_plan,
                 &args,
+                shell_path,
                 paths,
                 workdir,
                 io_handles,

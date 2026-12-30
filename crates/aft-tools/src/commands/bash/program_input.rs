@@ -81,6 +81,9 @@ fn handle(
         ));
     };
     let workdir = super::resolve_workdir(params.workdir.as_deref(), ctx);
+    if let Err(response) = check_permissions(req, ctx, params, &input, &workdir) {
+        return response;
+    }
     let project_trusted = !ctx.config_live().daemon_managed() && super::project_env_trusted(ctx);
     let path = params
         .env
@@ -95,7 +98,7 @@ fn handle(
         })
         .map(std::ffi::OsString::from)
         .or_else(|| std::env::var_os("PATH"))
-        .unwrap_or_else(|| "/usr/bin:/bin".into());
+        .unwrap_or_else(|| crate::effective_path::effective_path().to_os_string());
     let handoff = match (Start {
         input,
         workdir: &workdir,
@@ -136,6 +139,50 @@ fn handle(
         return refuse(Reason::Unverified);
     }
     response
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_permissions(
+    req: &RawRequest,
+    ctx: &AppContext,
+    params: &BashParams,
+    input: &program_input_shape::ProgramInput,
+    workdir: &std::path::Path,
+) -> Result<(), Response> {
+    use crate::bash_permissions::{self, PermissionKind};
+    let command = params.command[..input.words_end].trim();
+    let (mut asks, part) = bash_permissions::scan_report::unreadable_part_of(|| {
+        super::scanner_permission_asks(
+            params,
+            ctx,
+            command,
+            workdir,
+            req.session(),
+            true,
+            None,
+            true,
+            false,
+            bash_permissions::scan::ScanShell::ThisComputer,
+        )
+    });
+    let principal = crate::sandbox_spawn::current_authenticated_principal();
+    ctx.filter_bash_outside_asks(
+        &req.id,
+        &mut asks,
+        !crate::sandbox_spawn::principal_requires_strict(&principal),
+    )?;
+    if !ctx.config().bash_permissions && !params.permissions_requested {
+        // The extra scan checks file access rules. It doesn't enable the
+        // separate Bash command-pattern permission preference.
+        asks.retain(|ask| ask.kind != PermissionKind::Bash);
+    }
+    if super::permissions_granted_cover(&asks, &params.permissions_granted) {
+        return Ok(());
+    }
+    let part = part.filter(|_| asks.iter().any(|ask| ask.unreadable));
+    let mut response = bash_permissions::permission_required(&req.id, &params.command, asks);
+    bash_permissions::name_unreadable_part(&mut response, command, part.as_deref());
+    Err(response)
 }
 
 #[cfg(test)]

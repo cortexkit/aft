@@ -13,14 +13,13 @@ pub use image::{run_entry, ENTRY_ARG};
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, IoSlice, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subc_protocol::scope::ScopeStamp;
 use target::Opened;
-use zeroize::Zeroizing;
 
 // The shared local matcher rejects empty values and can mask any nonempty one.
 const MIN_CHARACTERS: usize = 1;
@@ -205,6 +204,18 @@ pub(crate) fn launch_args() -> Option<Vec<OsString>> {
     })
 }
 
+pub(crate) fn is_opened_image(image: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    HANDOFF.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|handoff| {
+            image.metadata().is_ok_and(|meta| {
+                meta.dev() == handoff.opened.identity.file.device
+                    && meta.ino() == handoff.opened.identity.file.inode
+            })
+        })
+    })
+}
+
 pub(crate) fn notice_pipe(pipe: File) {
     HANDOFF.with(|slot| {
         if let Some(handoff) = slot.borrow_mut().as_mut() {
@@ -248,7 +259,7 @@ impl Handoff {
             {
                 return Err(Reason::Unverified);
             }
-            if let Some(pid) = image::find(child.id(), &self.opened) {
+            if let Some(pid) = image::find(child.id(), &self.opened, until) {
                 break pid;
             }
             if !matches!(child.try_wait(), Ok(None)) {
@@ -264,19 +275,12 @@ impl Handoff {
         if *lost {
             return Err(Reason::Interrupted);
         }
-        let mut line = Zeroizing::new(Vec::with_capacity(self.material.len() + 1));
-        line.extend_from_slice(self.material.expose());
-        line.push(b'\n');
         let fd = pipe.as_raw_fd();
-        // A nonblocking write of at most PIPE_BUF bytes is all or nothing.
-        let (bound, flags) = unsafe {
-            (
-                libc::fpathconf(fd, libc::_PC_PIPE_BUF),
-                libc::fcntl(fd, libc::F_GETFL),
-            )
-        };
-        if bound < line.len() as libc::c_long
-            || flags < 0
+        // The freshly created pipe has no other writer. Nonblocking I/O
+        // bounds the handoff even if the program never reads. PIPE_BUF is an
+        // atomicity guarantee for competing writers, not the pipe's capacity.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0
             || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
             || Instant::now() >= end
             || !self.opened.unchanged()
@@ -288,8 +292,6 @@ impl Handoff {
         if unsafe { libc::kill(pid as i32, libc::SIGCONT) } != 0 {
             return Err(Reason::Closed);
         }
-        #[cfg(target_os = "linux")]
-        let _ = pid;
         #[cfg(feature = "test-hooks")]
         BEFORE_WRITE.with(|slot| {
             if let Some(run) = slot.take() {
@@ -297,17 +299,26 @@ impl Handoff {
             }
         });
         #[cfg(target_os = "linux")]
-        if std::fs::read_link(format!("/proc/{pid}/fd/0"))
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
-            // A bubblewrap waiter may still hold its inherited descriptor.
-            // A closed descriptor in the program itself cannot read our pipe.
-            return Err(Reason::Closed);
-        }
-        match pipe.write(&line) {
-            Ok(n) if n == line.len() => Ok(()),
+        verify_stdin(pid, &pipe)?;
+        let value = self.material.expose();
+        match pipe.write_vectored(&[IoSlice::new(value), IoSlice::new(b"\n")]) {
+            Ok(n) if n == value.len() + 1 => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(Reason::Closed),
             _ => Err(Reason::Unverified),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn verify_stdin(pid: u32, pipe: &File) -> Result<(), Reason> {
+    use std::os::unix::fs::MetadataExt;
+    let output = pipe.metadata().map_err(|_| Reason::Unverified)?;
+    // A bubblewrap waiter may still hold its inherited descriptor. Check that
+    // the receiving program, not just a waiting supervisor, still has the pipe.
+    match std::fs::metadata(format!("/proc/{pid}/fd/0")) {
+        Ok(input) if input.dev() == output.dev() && input.ino() == output.ino() => Ok(()),
+        Ok(_) => Err(Reason::Closed),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(Reason::Closed),
+        Err(_) => Err(Reason::Unverified),
     }
 }

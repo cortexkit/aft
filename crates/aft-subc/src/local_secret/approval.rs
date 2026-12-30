@@ -1319,6 +1319,16 @@ fn vault_reply(vault: &dyn SecretUseTransport, request: &Request, approved: bool
             failed(unavailable(), VaultFault::NoCardSaved)
         }
         Ok(answer) => VaultReply::Answer(answer),
+        Err(
+            refusal @ (Refusal::SecretApprovalUnavailable | Refusal::SecretVaultFeatureOff { .. }),
+        ) if request.is_program_input() => VaultReply::Answer(Answer::ProgramInputRefused(
+            aft_net::local_secret::refusal::program_input::Reason::Other(refusal),
+        )),
+        Err(refusal) if request.is_program_input() => {
+            // The program-input decoder already classified recognized refusals.
+            // A malformed program-input reply must not enter the other reply decoder.
+            failed(refusal, VaultFault::UnreadableReply)
+        }
         Err(refusal) => failed(refusal, statement::fault(&reply)),
     }
 }

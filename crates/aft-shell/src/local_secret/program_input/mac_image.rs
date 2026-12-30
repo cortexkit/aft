@@ -2,17 +2,10 @@ use super::Opened;
 use std::ffi::CStr;
 use std::mem::{size_of, MaybeUninit};
 use std::os::unix::ffi::OsStrExt;
+use std::time::Instant;
 
-const PROC_PIDTBSDINFO: i32 = 3;
 const PROC_PIDREGIONPATHINFO: i32 = 8;
 const SSTOP: u32 = 4;
-
-#[repr(C)]
-struct BsdInfo {
-    flags: u32,
-    status: u32,
-    rest: [u64; 16],
-}
 
 // Layout of XNU's proc_regionwithpathinfo, with only the fields used below
 // named. The vnode stat is reported by the VM region query, not by a path lookup.
@@ -30,23 +23,20 @@ struct Region {
     path: [libc::c_char; 1024],
 }
 
-#[link(name = "proc")]
-extern "C" {
-    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut libc::c_void, size: i32) -> i32;
-}
-
 fn info<T>(pid: i32, flavor: i32, offset: u64) -> Option<T> {
     let mut buffer = MaybeUninit::<T>::zeroed();
     let size = size_of::<T>() as i32;
-    let read = unsafe { proc_pidinfo(pid, flavor, offset, buffer.as_mut_ptr().cast(), size) };
+    let read = unsafe { libc::proc_pidinfo(pid, flavor, offset, buffer.as_mut_ptr().cast(), size) };
     (read == size).then(|| unsafe { buffer.assume_init() })
 }
 
-pub(in super::super) fn find(pid: u32, target: &Opened) -> Option<u32> {
-    let stopped =
-        || info::<BsdInfo>(pid as i32, PROC_PIDTBSDINFO, 0).is_some_and(|p| p.status == SSTOP);
-    let mut path = [0; 4096];
+pub(in super::super) fn find(pid: u32, target: &Opened, deadline: Instant) -> Option<u32> {
+    let stopped = || {
+        info::<libc::proc_bsdinfo>(pid as i32, libc::PROC_PIDTBSDINFO, 0)
+            .is_some_and(|p| p.pbi_status == SSTOP)
+    };
     let actual_path = || {
+        let mut path = [0; 4096];
         let length =
             unsafe { libc::proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32) };
         length > 0
@@ -58,6 +48,9 @@ pub(in super::super) fn find(pid: u32, target: &Opened) -> Option<u32> {
     }
     let mut address = 0;
     for _ in 0..1024 {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let region = info::<Region>(pid as i32, PROC_PIDREGIONPATHINFO, address)?;
         let end = region.address.checked_add(region.size)?;
         if end <= address {

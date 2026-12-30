@@ -99,8 +99,12 @@ impl Opened {
 
     pub(super) fn written_matches(&self) -> bool {
         self.written
-            .metadata()
-            .is_ok_and(|meta| Identity::of(&meta) == self.identity)
+            .canonicalize()
+            .is_ok_and(|path| path == self.resolved)
+            && self
+                .written
+                .metadata()
+                .is_ok_and(|meta| Identity::of(&meta) == self.identity)
     }
 }
 
@@ -137,15 +141,27 @@ fn capabilities(_: &File) -> bool {
 }
 
 fn shim_program(path: &Path, storage: &Path) -> bool {
+    let shared = storage.join(aft_base::gh_shim_paths::SHIMS_DIR_NAME);
     path.parent().is_some_and(|folder| {
         crate::pinned_executable::is_image_shims_dir(folder)
-            || folder == storage.join(aft_base::gh_shim_paths::SHIMS_DIR_NAME)
+            || folder == shared
+            || folder == shared.join("worker")
             || super::super::program_door::is_task_shims(folder)
+            || [
+                aft_base::gh_shim_paths::GH_SHIMS_DIR_ENV,
+                "AFT_WORKER_SHIMS_DIR",
+            ]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .any(|entry| Path::new(&entry) == folder)
     })
 }
 
 fn find(name: &str, workdir: &Path, path: &OsStr, storage: &Path) -> Result<PathBuf, Reason> {
     if name.contains('/') {
+        if name.starts_with("//") {
+            return Err(Reason::Refused("not_absolute"));
+        }
         let path = absolute_without_dots(&workdir.join(name)).map_err(|_| Reason::NotFound)?;
         if shim_program(&path, storage) {
             return Err(Reason::Refused("not_a_program"));
@@ -153,6 +169,7 @@ fn find(name: &str, workdir: &Path, path: &OsStr, storage: &Path) -> Result<Path
         return Ok(path);
     }
     std::env::split_paths(path)
+        .filter(|directory| !directory.as_os_str().as_encoded_bytes().starts_with(b"//"))
         .filter_map(|directory| absolute_without_dots(&workdir.join(directory)).ok())
         .map(|directory| directory.join(name))
         .filter(|file| {

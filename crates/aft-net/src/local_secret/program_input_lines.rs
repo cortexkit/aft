@@ -29,7 +29,7 @@ pub enum Reason {
 
 impl Reason {
     pub fn render(self, program: &str, label: &str) -> (&'static str, String) {
-        let line = |refusal: Refusal<'_>| (refusal.code(), refusal.render_for(Program::Sudo));
+        let line = |refusal: Refusal<'_>| (refusal.code(), refusal.render());
         let why = |reason| match reason {
             "script" => "it's a script",
             "shell" => "it's a shell",
@@ -54,10 +54,7 @@ impl Reason {
             Self::NoPassword => ("not_found", format!("The vault has no password with the name `{label}` for you, so the command did not run. Ask the person to check the name.")),
             Self::Declined => ("secret_not_approved", format!("The person declined to give `{label}` to `{program}`, so the program didn't start. They can be asked again a minute after their answer.")),
             Self::Expired => ("secret_approval_expired", format!("Nobody answered the card for `{label}` in time, so the program didn't start.")),
-            Self::TooManyOpen => {
-                let refusal = Refusal::nothing(Program::Door, NothingGiven::TooManyOpen);
-                (refusal.code(), refusal.render())
-            }
+            Self::TooManyOpen => line(Refusal::nothing(Program::Door, NothingGiven::TooManyOpen)),
             Self::ComputerRemoved => line(Refusal::SecretComputerRemoved),
             Self::Unverified => ("program_input_unverified", format!("AFT couldn't confirm that the program it started is the `{program}` that the person allowed. It ended the program and gave it no password.")),
             Self::TooShort(n) => ("secret_not_maskable", format!("The saved password `{label}` is shorter than {n} characters. AFT can't hide so short a password in the output, so it doesn't use it. The program didn't start.")),
@@ -83,4 +80,27 @@ pub fn visible(text: &str) -> String {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_input_refusal_lines_name_the_requested_program_and_label() {
+        for (reason, sentence) in [
+            (Reason::NotListed, "The saved password `backup` isn't allowed for `reader`, so the command did not run. Only the person can add the program, in Alfonso under \"Sign-ins & keys\" or with `ck auth`."),
+            (Reason::Changed, "`reader` has changed since the person allowed it for `backup`, for example by an update, so the command did not run. Ask the person to confirm the new version, in Alfonso under \"Sign-ins & keys\" or with `ck auth`."),
+            (Reason::Refused("script"), "`reader` can't get a saved password because it's a script, so the command did not run."),
+            (Reason::NoPassword, "The vault has no password with the name `backup` for you, so the command did not run. Ask the person to check the name."),
+            (Reason::Declined, "The person declined to give `backup` to `reader`, so the program didn't start. They can be asked again a minute after their answer."),
+            (Reason::Expired, "Nobody answered the card for `backup` in time, so the program didn't start."),
+            (Reason::Unverified, "AFT couldn't confirm that the program it started is the `reader` that the person allowed. It ended the program and gave it no password."),
+            (Reason::Unusable, "The saved password `backup` isn't one line of text, so AFT can't give it to a program. The program didn't start."),
+            (Reason::StartUsed, "The answer to this start got lost, so the program didn't start. Run the command again; the person is asked once more."),
+            (Reason::Stale, "`reader` was being changed just now, so the program didn't start. Run the command again."),
+        ] {
+            assert_eq!(reason.render("reader", "backup").1, sentence, "{reason:?}");
+        }
+    }
 }

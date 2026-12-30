@@ -159,6 +159,7 @@ pub fn spawn(ctx: &dyn SpawnHost, request: Launch<'_>) -> Response {
 pub(super) fn spawn_image(
     plan: &SpawnPlan,
     args: &[OsString],
+    seed_launcher: &Path,
     paths: &TaskPaths,
     workdir: &Path,
     io: &mut TaskIoHandles,
@@ -175,9 +176,7 @@ pub(super) fn spawn_image(
             task_launcher,
             ..
         } => task_launcher.as_ref().unwrap_or(launcher_path).clone(),
-        SpawnPlan::Unsandboxed => {
-            crate::pinned_executable::path().map_err(|error| error.to_string())?
-        }
+        SpawnPlan::Unsandboxed => seed_launcher.to_path_buf(),
         _ => return Err("no direct launcher for this sandbox policy".into()),
     };
     let (program, args, report) =
@@ -192,6 +191,11 @@ pub(super) fn spawn_image(
     ]);
     let manager = scope.map(|_| super::scope_start::ManagerSession::for_plan(plan, &env));
     let program = PathBuf::from(program);
+    // The target cannot also be a launcher image: its pre-exec process would
+    // otherwise have the same executable identity as the approved program.
+    if input::is_opened_image(&image) || input::is_opened_image(&program) {
+        return Err("the approved target is an AFT launcher image".into());
+    }
     let (program, args) = if let Some((scope, manager)) = scope.zip(manager.as_ref()) {
         let (program, args) = manager.with_command_environment(&program, args);
         scope.argv(&program, &args)

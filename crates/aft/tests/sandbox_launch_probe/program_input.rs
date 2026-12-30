@@ -3,6 +3,7 @@ use aft::local_secret::sudo_approval::test_support;
 use aft::protocol::{RawRequest, Response};
 use aft::secret::vault::SecretUseTransport;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const PASSWORD: &str = "invented-program-input-test";
 const SESSION: &str = "program-input-probe";
@@ -52,6 +53,7 @@ struct Vault {
     seen: Mutex<Vec<Value>>,
     program: PathBuf,
     workdir: PathBuf,
+    sha256: String,
 }
 
 impl SecretUseTransport for Vault {
@@ -72,7 +74,7 @@ impl SecretUseTransport for Vault {
         assert_eq!(target["workdir"], self.workdir.to_str().unwrap());
         assert_eq!(target["purpose"], "Read a test password");
         assert_eq!(target["start_id"].as_str().unwrap().len(), 32);
-        assert_eq!(target["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(target["sha256"], self.sha256);
         let mut seen = self.seen.lock().unwrap();
         let count = seen.len();
         if count == 1 {
@@ -115,6 +117,7 @@ fn request(
     command: String,
     timeout: u64,
     background: bool,
+    grants: &[String],
 ) -> Response {
     sudo_door::password_provider();
     fixture.ctx.set_db(Arc::new(aft::db::DbMutex::new(
@@ -134,6 +137,7 @@ fn request(
     }))
     .unwrap();
     let scope = SecretScope::from_stamp(&stamp);
+    aft::local_secret::authorization::isolate_from_runtime_end(&stamp);
     let _scope = SecretScopeGuard::install(Some(Ok((
         CallScopes {
             authorization: scope.clone(),
@@ -153,6 +157,7 @@ fn request(
             session_id: Some(SESSION.into()),
             lsp_hints: None,
             params: json!({"command":command,"timeout":timeout,"background":background,"description":"Read a test password",
+            "permissions_granted":grants,
             "env":{"DO_NOT_FORWARD":"test-only", "PATH":path.to_str().unwrap()}}),
         },
         &fixture.ctx,
@@ -165,12 +170,14 @@ fn native_program_input_uses_vault_and_verifies_before_writing() {
     let fixture = Fixture::new();
     let workdir = fixture.project.canonicalize().unwrap();
     let program = install_binary(&fixture, "reader", SOURCE);
+    let sha256 = format!("{:x}", Sha256::digest(fs::read(&program).unwrap()));
     let vault = |mode| {
         Arc::new(Vault {
             mode,
             seen: Mutex::default(),
             program: program.clone(),
             workdir: workdir.clone(),
+            sha256: sha256.clone(),
         })
     };
     let invoke = |mode, argument, timeout, background| {
@@ -180,6 +187,7 @@ fn native_program_input_uses_vault_and_verifies_before_writing() {
             format!("reader {argument} <<< '{{{{ck-secret:backup}}}}' 2>&1"),
             timeout,
             background,
+            &[],
         )
     };
     let started = invoke(ReplyMode::Yes, "read", 5000, true);
@@ -193,6 +201,17 @@ fn native_program_input_uses_vault_and_verifies_before_writing() {
         "the masked password appeared in the output"
     );
     assert!(finished.contains("{{ck-secret:local-"), "{finished}");
+    fixture
+        .ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Off);
+    let open = invoke(ReplyMode::Yes, "read", 5000, false);
+    assert!(open.success, "{open:?}");
+    assert!(fixture
+        .finish_for_session(open.data["task_id"].as_str().unwrap(), SESSION)
+        .contains("stdout received"));
+    fixture
+        .ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Standard);
     let entered = fixture.project.join("entered-reader");
     fs::remove_file(&entered).unwrap();
 
@@ -245,5 +264,63 @@ fn native_program_input_uses_vault_and_verifies_before_writing() {
     assert!(
         !fixture.project.join("entered-replacement").exists(),
         "the replacement ran"
+    );
+
+    check_permission_order(&fixture, &workdir);
+}
+
+fn check_permission_order(fixture: &Fixture, workdir: &Path) {
+    use aft::config::OutsideProject;
+
+    // Files in the OS temp directory are exempt from the usual outside policy.
+    let outside = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let file = outside.path().join("outside.txt");
+    fs::write(&file, "not a password").unwrap();
+    let file = file.canonicalize().unwrap();
+    let program = install_binary(fixture, "ls", SOURCE);
+    let sha256 = format!("{:x}", Sha256::digest(fs::read(&program).unwrap()));
+    let vault = Arc::new(Vault {
+        mode: ReplyMode::Yes,
+        seen: Mutex::default(),
+        program,
+        workdir: workdir.to_path_buf(),
+        sha256,
+    });
+    let command = format!("ls '{}' <<< '{{{{ck-secret:backup}}}}'", file.display());
+    let invoke =
+        |grants: &[String]| request(fixture, vault.clone(), command.clone(), 5000, false, grants);
+
+    fixture
+        .ctx
+        .update_config(|config| config.file_access.outside_project = OutsideProject::Refuse);
+    let denied = invoke(&[]);
+    assert_eq!(denied.data["code"], "path_outside_root", "{denied:?}");
+    assert!(
+        vault.seen.lock().unwrap().is_empty(),
+        "a denied command contacted the vault"
+    );
+
+    fixture
+        .ctx
+        .update_config(|config| config.file_access.outside_project = OutsideProject::Ask);
+    let asked = invoke(&[]);
+    assert_eq!(
+        asked.data["code"],
+        aft::protocol::ERROR_PERMISSION_REQUIRED,
+        "{asked:?}"
+    );
+    assert!(
+        vault.seen.lock().unwrap().is_empty(),
+        "the vault was asked before the file permission"
+    );
+
+    let accepted = invoke(&[file.to_str().unwrap().to_owned()]);
+    assert!(accepted.success, "{accepted:?}");
+    let out = fixture.finish_for_session(accepted.data["task_id"].as_str().unwrap(), SESSION);
+    assert!(out.contains("stdout received"), "{out}");
+    assert_eq!(
+        vault.seen.lock().unwrap().len(),
+        2,
+        "one filed card and its release poll"
     );
 }
