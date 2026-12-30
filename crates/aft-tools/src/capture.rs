@@ -12,6 +12,28 @@ use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
 mod file_path;
 pub use file_path::{display_file_path, native_path};
 
+/// Add the optional display claim only after the list itself fits.
+pub fn fit_whole_output(
+    detail: &mut serde_json::Map<String, serde_json::Value>,
+    bytes: usize,
+    limit: usize,
+) {
+    if limit.saturating_sub(bytes) >= br#","wholeOutput":true"#.len() {
+        detail.insert("wholeOutput".into(), serde_json::Value::Bool(true));
+    }
+}
+
+pub(crate) fn has_read_disclosures(response: &crate::protocol::Response) -> bool {
+    let data = &response.data;
+    data.get("closed_paths_left_out").is_some()
+        || data["skipped_denied"].as_u64().unwrap_or(0) > 0
+        || ["skipped_files", "gaps"].into_iter().any(|key| {
+            data[key]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
+        })
+}
+
 pub enum Facts {
     Read(ReadFacts),
     Grep(GrepFacts),
@@ -59,6 +81,17 @@ impl Slot {
 
     pub fn take(&self) -> Option<Facts> {
         self.facts.lock().take()
+    }
+
+    pub(crate) fn finish_grep_output(&self, response: &crate::protocol::Response) {
+        // The I/O and policy wrappers can disclose unread files after grep
+        // has captured the rows. Their notes must keep the reply visible.
+        if let Some(Facts::Grep(facts)) = self.facts.lock().as_mut() {
+            facts.whole_output &= response.success
+                && response.data["complete"] == true
+                && response.data["matches_list_envelope"]["reason"].is_null()
+                && !has_read_disclosures(response);
+        }
     }
 }
 

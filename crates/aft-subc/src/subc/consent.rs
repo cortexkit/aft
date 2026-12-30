@@ -3777,11 +3777,14 @@ async fn finish(
                 .as_ref()
                 .and(call.ledger_key.clone());
             let scope = selected.is_some();
-            let (grant, resolved) = match selected {
-                Some(selected) => (Permission::File(selected.grant), selected.resolved),
-                None => (prep.grant.clone(), false),
-            };
-            let saved_folder = resolved.then(|| grant.path().to_path_buf());
+            let saved_folder = selected
+                .as_ref()
+                .filter(|selected| selected.chosen_folder)
+                .map(|selected| selected.grant.path.clone());
+            let grant = selected.map_or_else(
+                || prep.grant.clone(),
+                |selected| Permission::File(selected.grant),
+            );
             let Some(ctx) = call.executor.actor_context(&call.identity.root) else {
                 return Hold::Answer(unavailable_answer(
                     call,
@@ -3818,7 +3821,7 @@ async fn finish(
                 // The captured owner keeps the claim alive through the commit.
                 #[cfg(any(test, feature = "test-hooks"))]
                 test_hooks::wait_at_finish(&request_id, false);
-                let applied = apply_allow_with_resolution(
+                let applied = apply_allow(
                     &db,
                     &ctx,
                     &identity,
@@ -3829,7 +3832,6 @@ async fn finish(
                     ledger_key.as_ref(),
                     scope,
                     by_user,
-                    resolved,
                 );
                 #[cfg(any(test, feature = "test-hooks"))]
                 test_hooks::wait_at_finish(&request_id, true);
@@ -3900,8 +3902,8 @@ fn presence_answer(call: &HeldCall, grant: &Permission) -> Hold {
 
 /// Record an allow answer: claim the ask's approvals and, for a scope answer,
 /// store the grant. A head's answer is first checked against the head's
-/// current policy, resolved on disk with the aft.db lock released.
-#[cfg(any(test, feature = "test-hooks"))]
+/// current policy, resolved on disk with the aft.db lock released. The grant
+/// to save has already been checked against the advertised path.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_allow(
     db: &crate::db::DbMutex,
@@ -3914,25 +3916,6 @@ pub fn apply_allow(
     ledger_key: Option<&crate::db::call_ledger::Key>,
     scope: bool,
     by_user: bool,
-) -> Result<Applied, String> {
-    apply_allow_with_resolution(
-        db, ctx, identity, key, call_key, claimant, grant, ledger_key, scope, by_user, false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_allow_with_resolution(
-    db: &crate::db::DbMutex,
-    ctx: &AppContext,
-    identity: &RouteIdentity,
-    key: &AskKey,
-    call_key: &str,
-    claimant: &str,
-    grant: &Permission,
-    ledger_key: Option<&crate::db::call_ledger::Key>,
-    scope: bool,
-    by_user: bool,
-    resolved: bool,
 ) -> Result<Applied, String> {
     if scope {
         if let Some(reason) = access_grants::scope_grants_denial(identity) {
@@ -3952,24 +3935,9 @@ fn apply_allow_with_resolution(
             && scope
             && head_holds
             && file.is_some_and(|file| access_grants::head_default_allows(head.as_ref(), file));
-        let saved = file.filter(|_| scope && head_holds).and_then(|file| {
-            let mut saved = file.clone();
-            // The database key uses the policy's canonical path spelling.
-            // Leave relative paths invalid, as on the ordinary insert path.
-            // A folder choice has already been resolved and compared with
-            // the offer. Resolving it again could follow a newly swapped link.
-            if !resolved && saved.path.is_absolute() {
-                saved.path = crate::policy_path::policy_path(&saved.path);
-            }
-            // A shared temp approval must not become an ordinary folder grant
-            // if the folder now resolves outside the shared temporary roots.
-            if crate::access_policy::temp::is_shared_subtree(file)
-                && !crate::access_policy::temp::is_shared_root(&saved.path)
-            {
-                return None;
-            }
-            Some(saved)
-        });
+        // Resolving again after the comparison with the card could follow a
+        // newly swapped link. Insert only the grant the caller checked.
+        let saved = file.filter(|_| scope && head_holds).cloned();
         CheckedAllow {
             head_holds,
             head_default_allows,
@@ -4246,7 +4214,7 @@ async fn reconcile_scope_answer(
             return None;
         }
     }
-    let chosen = lasting.resolved.then(|| lasting.grant.path.clone());
+    let chosen = lasting.chosen_folder.then(|| lasting.grant.path.clone());
     let key = save_scope_answer(ctx, identity, db, prep, lasting, elicitation).await?;
     Some((key, chosen))
 }
@@ -4255,7 +4223,7 @@ async fn reconcile_scope_answer(
 struct LastingAllow {
     grant: AccessGrant,
     by_user: bool,
-    resolved: bool,
+    chosen_folder: bool,
 }
 
 /// `None` when there is nothing to save. The answer then stays on its call,
@@ -4275,14 +4243,16 @@ async fn lasting_allow(
     if !presence::accepts(&prep.request, record) {
         return None;
     }
-    let folder_choice::ScopeToSave { grant, resolved } =
-        folder_choice::scope_to_save(prep, record, None)
-            .await
-            .ok()??;
+    let folder_choice::ScopeToSave {
+        grant,
+        chosen_folder,
+    } = folder_choice::scope_to_save(prep, record, None)
+        .await
+        .ok()??;
     Some(LastingAllow {
         grant,
         by_user,
-        resolved,
+        chosen_folder,
     })
 }
 
@@ -4296,7 +4266,7 @@ async fn save_scope_answer(
     LastingAllow {
         grant,
         by_user,
-        resolved,
+        chosen_folder: _,
     }: LastingAllow,
     elicitation: String,
 ) -> Option<String> {
@@ -4316,7 +4286,7 @@ async fn save_scope_answer(
         let holder = asks::new_holder();
         // Reuse the transactional claim, live-scope checks and current head
         // policy check. Consuming the claim runs no call-bound approvals.
-        match apply_allow_with_resolution(
+        match apply_allow(
             &db,
             &ctx,
             &identity,
@@ -4327,7 +4297,6 @@ async fn save_scope_answer(
             None,
             true,
             by_user,
-            resolved,
         ) {
             Ok(Applied::Run(_)) => {
                 let journal = db.lock().ok().and_then(|conn| {

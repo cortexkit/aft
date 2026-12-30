@@ -135,10 +135,10 @@ mod tests {
         assert_eq!(found.id().as_str(), "store.damaged");
         assert_eq!(found.severity(), Severity::Error);
         assert!(found.summary().ends_with(". Nothing was changed."));
-        // This folder doesn't lie under the home folder.
-        let detail = found.detail().unwrap();
+        let elsewhere = describe(&database, None);
+        let detail = elsewhere.detail().unwrap();
         assert!(detail.starts_with("The file aft.db in AFT's data folder is damaged."));
-        assert!(found.commands().is_empty());
+        assert!(elsewhere.commands().is_empty());
 
         let described = describe(&database, Some(home.path()));
         let detail = described.detail().unwrap();

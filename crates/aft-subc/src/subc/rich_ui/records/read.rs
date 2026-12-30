@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn read_reply_matches_pre_capture_wire_goldens() {
         let (dir, mut route) = setup("read-reply-golden");
-        let ctx = subc::test_support::inspect_context(dir.path());
+        let ctx = subc::test_support::inspect_context(route.project_root.as_path());
         std::fs::write(dir.path().join("short.txt"), "zero\nquoted \"é\"\nlast\n").unwrap();
         write_picture(&dir.path().join("pixel.png"), 2, 1);
         for (params, ranged, goldens) in [
@@ -327,8 +327,8 @@ mod tests {
         #[tokio::test]
         async fn elided_read_keeps_rendered_lines_and_the_elided_run() {
             let (dir, route) = setup("read-record-elided");
-            let ctx = subc::test_support::inspect_context(dir.path());
-            enable_hashline(&ctx, dir.path());
+            let ctx = subc::test_support::inspect_context(route.project_root.as_path());
+            enable_hashline(&ctx, route.project_root.as_path());
             let line = "x".repeat(1800);
             let mut text = format!("{line}\n").repeat(60);
             text.push_str("suffix\n");
@@ -355,7 +355,7 @@ mod tests {
         #[tokio::test]
         async fn folder_and_picture_keep_only_display_metadata() {
             let (dir, route) = setup("read-record-media");
-            let ctx = subc::test_support::inspect_context(dir.path());
+            let ctx = subc::test_support::inspect_context(route.project_root.as_path());
             let folder = dir.path().join("folder");
             std::fs::create_dir(&folder).unwrap();
             for name in ["a", "b", "c", "d"] {

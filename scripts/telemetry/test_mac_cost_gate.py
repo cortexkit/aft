@@ -191,8 +191,11 @@ class CIHoldTests(unittest.TestCase):
         self.hold_path = self.holds / "hold.json"
         self.grant_path = self.grants / "granted.json"
         self.owner = "aft-tests-1001-2-unit-macos-libtest-shard-3"
-        self.request = {"owner": self.owner, "expires_at": "2026-11-20T14:55:00Z"}
+        self.request = {"owner": self.owner, "expires_at": self.stamp(ci.GRANT_WAIT)}
         self.initial_record = {"owner": self.owner, "expires_at": "2026-11-20T17:05:00Z"}
+
+    def stamp(self, after_start):
+        return (self.now + after_start).isoformat().replace("+00:00", "Z")
 
     def test_job_owner_differs_across_runs_attempts_jobs_and_matrix_shards(self):
         self.assertEqual(ci.job_owner(self.env, "3"), self.owner)
@@ -226,7 +229,7 @@ class CIHoldTests(unittest.TestCase):
             with self.subTest(foreign_grant=foreign_grant):
                 if foreign_grant:
                     mac.write_json(self.grant_path, self.request | {"owner": "other-job"})
-                deadline = self.now + timedelta(minutes=50)
+                deadline = self.now + ci.GRANT_WAIT
                 near_deadline = deadline - timedelta(seconds=3)
                 times = [self.now, self.now, self.now, near_deadline, near_deadline, deadline]
                 with patch.object(ci.protocol, "utcnow", side_effect=times), patch.object(ci.protocol.time, "sleep") as sleep:
@@ -238,20 +241,22 @@ class CIHoldTests(unittest.TestCase):
 
     def test_renewal_without_ack_times_out_at_original_deadline_and_releases(self):
         now = self.now
+        late_grant = ci.GRANT_WAIT - timedelta(minutes=1)
+        renewed_expiry = self.stamp(late_grant + ci.protocol.MAX_HOLD_DURATION)
 
         def miss_renewal(_delay):
             nonlocal now
             if now == self.now:
-                now += timedelta(minutes=49)
+                now += late_grant
                 mac.write_json(self.grant_path, self.request)
             else:
                 self.assertEqual(mac.read_hold_record(self.hold_path), {
-                    "owner": self.owner, "expires_at": "2026-11-20T17:54:00Z",
+                    "owner": self.owner, "expires_at": renewed_expiry,
                 })
-                now = self.now + timedelta(minutes=50)
+                now = self.now + ci.GRANT_WAIT
 
         with patch.object(ci.protocol, "utcnow", side_effect=lambda: now), patch.object(ci.protocol.time, "sleep", side_effect=miss_renewal) as sleep:
-            with self.assertRaisesRegex(RuntimeError, "Timed out waiting for MOTOR grant.*17:54:00Z"):
+            with self.assertRaisesRegex(RuntimeError, f"Timed out waiting for MOTOR grant.*{renewed_expiry}"):
                 ci.acquire(self.owner, self.holds, self.grants)
         self.assertEqual(sleep.call_count, 2)
         self.assertFalse(self.hold_path.exists())

@@ -1,6 +1,20 @@
 use super::*;
 
 impl SpawnPlan {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn confines_signals(&self) -> bool {
+        self.changed_files_read_profile()
+            .is_some_and(super::native_profile::scopes_signals)
+            // Both native Linux backends apply the Landlock signal scope,
+            // but only kernels with ABI 6 or later implement it.
+            && {
+                #[cfg(target_os = "linux")]
+                { super::level_policy::linux_landlock_abi() >= 6 }
+                #[cfg(target_os = "macos")]
+                { true }
+            }
+    }
+
     /// The level at which the launcher confines this command. At every level
     /// but `off` it closes the person's saved logins and keeps the command
     /// from having the system start a program.

@@ -152,28 +152,42 @@ pub(super) fn could_cover(prep: &Prepared, pending: &AccessGrant) -> bool {
 
 pub(super) struct ScopeToSave {
     pub(super) grant: AccessGrant,
-    pub(super) resolved: bool,
+    pub(super) chosen_folder: bool,
 }
 
-/// Match the reply against what was actually filed, not a fresh list. A missing
-/// choice can come from older Approvals; it authorizes the original call only.
+/// Match the reply against what was filed, then check that the advertised
+/// permission still names the same place before saving it.
 pub(super) async fn scope_to_save(
     prep: &Prepared,
     record: &Value,
     call: Option<&HeldCall>,
 ) -> Result<Option<ScopeToSave>, &'static str> {
     let Some(choice) = prep.request.get(STORED) else {
-        return if may_be_saved(&prep.grant).await {
-            let grant = advertised_scope(prep)
-                .ok_or("the advertised scope does not match the requested permission")?;
-            Ok(Some(ScopeToSave {
-                grant,
-                resolved: false,
-            }))
-        } else {
-            Ok(None)
+        if !may_be_saved(&prep.grant).await {
+            return Ok(None);
+        }
+        let grant = advertised_scope(prep)
+            .ok_or("the advertised scope does not match the requested permission")?;
+        let check_path = grant.path.clone();
+        let shared_temp = crate::access_policy::temp::is_shared_subtree(&grant);
+        let check = move || {
+            crate::bounded_io::run(&check_path, None, move |path| {
+                Ok(unchanged_advertised_path(path, shared_temp))
+            })
+            .ok()
+            .flatten()
         };
+        let Some(path) = run_recheck(call, &grant.path, check).await.flatten() else {
+            warn_unverified_path(prep);
+            return Ok(None);
+        };
+        return Ok(Some(ScopeToSave {
+            grant: AccessGrant { path, ..grant },
+            chosen_folder: false,
+        }));
     };
+    // Older Approvals may omit the chosen pattern. The original call can
+    // still run once, but no choice was made that can be saved.
     let Some(granted) = record
         .get("granted_pattern")
         .filter(|value| !value.is_null())
@@ -204,14 +218,47 @@ pub(super) async fn scope_to_save(
     }
     let path = folder.path.clone();
     let check = move || recheck_folder_choice(&path);
-    let checked = match call {
-        Some(call) => probe_for_call(call, &folder.path, check).await,
-        None => tokio::task::spawn_blocking(check).await.ok(),
-    };
-    Ok((checked == Some(true)).then_some(ScopeToSave {
+    if run_recheck(call, &folder.path, check).await != Some(true) {
+        warn_unverified_path(prep);
+        return Ok(None);
+    }
+    Ok(Some(ScopeToSave {
         grant: folder,
-        resolved: true,
+        chosen_folder: true,
     }))
+}
+
+async fn run_recheck<T: Send + 'static>(
+    call: Option<&HeldCall>,
+    path: &Path,
+    check: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    match call {
+        Some(call) => probe_for_call(call, path, check).await,
+        None => tokio::task::spawn_blocking(check).await.ok(),
+    }
+}
+
+fn unchanged_advertised_path(path: PathBuf, shared_temp: bool) -> Option<PathBuf> {
+    use aft_base::policy_path::{advertised_matches_resolved, try_policy_path};
+
+    if !path.is_absolute() {
+        return None;
+    }
+    let resolved = try_policy_path(&path).ok()?;
+    if shared_temp {
+        // On macOS, /tmp and /private/tmp name the same shared temp folder.
+        return crate::access_policy::temp::is_shared_root(&resolved).then_some(resolved);
+    }
+    advertised_matches_resolved(&path, &resolved).then_some(path)
+}
+
+fn warn_unverified_path(prep: &Prepared) {
+    tracing::warn!(
+        code = "consent_saved_path_unverified",
+        call_key = %prep.call_key,
+        "the path on the card no longer names the same place, so nothing was saved"
+    );
 }
 
 pub(super) fn append_saved_folders(text: &mut String, folders: &[PathBuf]) {

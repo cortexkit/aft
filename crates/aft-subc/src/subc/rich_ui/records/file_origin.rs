@@ -10,6 +10,11 @@ pub(in crate::subc::rich_ui) fn with_file_origin(
     let origin = fields::take_file_origin(record);
     let mut detail = detail.unwrap_or_else(|| json!({}));
     detail.as_object_mut()?.extend(origin);
+    // The address is added after the list producer budgets its rows. Drop
+    // the optional claim before letting that extra cost evict any rows.
+    if detail.get("wholeOutput").is_some() && size(&detail) > limit {
+        detail.as_object_mut()?.remove("wholeOutput");
+    }
     cut_detail(detail, limit)
 }
 
@@ -48,4 +53,21 @@ pub(super) fn cut_file_list(mut body: Value, limit: usize) -> Option<Value> {
         body["omittedItems"] = json!(omitted);
     }
     Some(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_output_yields_to_the_origin_without_cutting_any_names() {
+        let mut record = json!({"root":"/project"});
+        let detail = json!({"names":["src/a.rs"],"wholeOutput":true});
+        let expected = json!({"root":"/project","names":["src/a.rs"]});
+        let limit = size(&expected);
+        assert_eq!(
+            with_file_origin(&mut record, Some(detail), limit),
+            Some(expected)
+        );
+    }
 }

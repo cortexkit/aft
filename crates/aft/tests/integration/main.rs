@@ -40,6 +40,8 @@ mod bash_tasks_dual_write_test;
 mod bash_tasks_retention_test;
 mod bash_test;
 mod bash_token_count_test;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod bash_unsafe_kill_lookup_test;
 mod bash_watch_test;
 #[cfg(windows)]
 mod bash_windows_test;

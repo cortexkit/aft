@@ -1,0 +1,34 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [],
+  "note": "Sign-ins and saved keys that go on working when AFT restarts, the tool groups for outside apps, an outline that returns what it has when time runs out, runon without internet, and clearer refusals. In the search files only the list of page surfaces and display records changed; candidates, scoring, order and rendering stay. Ranked rows must stay byte-identical to the committed reference. The one declared row is unchanged since AFT 0.80.0, whose text change the committed reference doesn't hold yet.",
+  "presentation_rows": {
+    "followup-census:910002": {
+      "before": [
+        "[pattern `subagent_type`: 1 file matched the regex; no definition found]",
+        "",
+        "benchmarks/codegraph-replication/corpora/codegraph.json:115",
+        "            \"query\": \"How are background bash tasks persisted and restored after restart?\",",
+        "",
+        "benchmarks/codegraph-replication/results/aft-grep-codegraph-2026-05-26T09-41-35-269Z.json:629",
+        "                \"text\": \"      \\\"query\\\": \\\"How are background bash tasks persisted and restored after restart?\\\",\"",
+        ""
+      ],
+      "after": [
+        "[pattern `subagent_type`: 1 file matched the regex; no definition found; it matches in crates/aft/tests/integration/query_shape_test.rs:47]",
+        "",
+        "benchmarks/codegraph-replication/corpora/codegraph.json:115",
+        "            \"query\": \"How are background bash tasks persisted and restored after restart?\",",
+        "",
+        "benchmarks/codegraph-replication/results/aft-grep-codegraph-2026-05-26T09-41-35-269Z.json:629",
+        "                \"text\": \"      \\\"query\\\": \\\"How are background bash tasks persisted and restored after restart?\\\",\"",
+        ""
+      ]
+    }
+  }
+}

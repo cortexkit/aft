@@ -66,7 +66,7 @@ pub(super) fn check_request<'a>(
     Ok(Cow::Owned(base))
 }
 
-fn fixture_with_choice(enabled: bool) -> (Fixture, PathBuf, PathBuf, PathBuf) {
+fn head_with_choice(enabled: bool) -> Fixture {
     let fake = FakeCingulate::up();
     fake.state.lock().unwrap().folder_choice = enabled;
     let mut f = fixture(fake);
@@ -75,6 +75,11 @@ fn fixture_with_choice(enabled: bool) -> (Fixture, PathBuf, PathBuf, PathBuf) {
     stamp.attributes.agent_id = Some("agent-choice".into());
     f.head = identity(&f.head_root, Some(stamp));
     access_grants::register(&f.head, &f.ctx).unwrap();
+    f
+}
+
+fn fixture_with_choice(enabled: bool) -> (Fixture, PathBuf, PathBuf, PathBuf) {
+    let f = head_with_choice(enabled);
     let outer = aft_base::policy_path::policy_path(&f.dir.path().join("outer"));
     let repo = outer.join("repo");
     let parent = repo.join("src");
@@ -306,6 +311,248 @@ async fn folder_choice_write_saves_only_write_and_the_chosen_folder() {
             path: parent,
             kind: GrantKind::Subtree,
             operation: AccessOperation::Write,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn folder_choice_missing_tree_saves_a_level_and_matches_resolved_writes() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = head_with_choice(true);
+    let base = aft_base::policy_path::policy_path(f.dir.path());
+    let selected = base.join("papers");
+    let parent = selected.join("june").join("letters");
+    let first = parent.join("first.txt");
+    let send = |path: &Path, corr| {
+        f.send_tool(
+            &f.head,
+            "write",
+            json!({"path":path, "content":"new contents"}),
+            corr,
+            scope_dispatch,
+        )
+    };
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
+    let pending = receive_tool_reply(send(&first, 881).await).await;
+    assert_eq!(code(&pending), "access_pending", "{pending}");
+    let request = &f.fake.calls("consent.request")[0];
+    assert_eq!(request["pattern"], folder_pattern(&parent));
+    assert_eq!(request["suggested_is"], "folder");
+    assert_eq!(
+        request["scopes"].as_array().unwrap()[..3],
+        [
+            folder_pattern(&parent),
+            folder_pattern(&selected.join("june")),
+            folder_pattern(&selected)
+        ]
+        .map(|name| json!(name))
+    );
+    assert!(!selected.exists());
+
+    answer(&f, request, Some(folder_pattern(&selected)));
+    let reply = f.settled_reply(send(&first, 882)).await;
+    assert_eq!(
+        std::fs::read_to_string(&first).unwrap(),
+        "new contents",
+        "{reply}"
+    );
+    assert_eq!(
+        head_grants(&f),
+        [AccessGrant {
+            path: selected.clone(),
+            kind: GrantKind::Subtree,
+            operation: AccessOperation::Write,
+        }]
+    );
+    let count = f.fake.calls("consent.request").len();
+    let second = selected.join("second.txt");
+    let reply = receive_tool_reply(send(&second, 883).await).await;
+    assert_eq!(
+        std::fs::read_to_string(&second).unwrap(),
+        "new contents",
+        "{reply}"
+    );
+    assert_eq!(f.fake.calls("consent.request").len(), count);
+
+    let adjacent = base.join("adjacent.txt");
+    let pending = receive_tool_reply(send(&adjacent, 884).await).await;
+    assert_eq!(code(&pending), "access_pending", "{pending}");
+    assert!(!adjacent.exists());
+
+    let target = base.join("elsewhere");
+    std::fs::rename(&selected, &target).unwrap();
+    link_folder(&target, &selected);
+    let redirected = selected.join("redirected.txt");
+    let pending = receive_tool_reply(send(&redirected, 885).await).await;
+    assert_eq!(code(&pending), "access_pending", "{pending}");
+    assert!(!target.join("redirected.txt").exists());
+    let requests = f.fake.calls("consent.request");
+    assert_eq!(
+        requests.last().unwrap()["paths"],
+        json!([target.join("redirected.txt")])
+    );
+    assert_eq!(head_grants(&f)[0].path, selected);
+}
+
+#[tokio::test]
+async fn folder_choice_worker_missing_tree_keeps_the_file_only() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = head_with_choice(true);
+    let path = f
+        .head_root
+        .join("missing")
+        .join("letters")
+        .join("first.txt");
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
+    let pending = f
+        .tool("write", json!({"path":path, "content":"new"}), 886)
+        .await;
+    assert_eq!(code(&pending), "access_pending", "{pending}");
+    let requests = f.fake.calls("consent.request");
+    assert_eq!(requests[0]["pattern"], json!(path));
+    assert!(requests[0].get("scopes").is_none());
+}
+
+async fn request_at(f: &Fixture, index: usize) -> Value {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(request) = f.fake.calls("consent.request").get(index) {
+                break request.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the requested permission was filed")
+}
+
+#[tokio::test]
+async fn folder_choice_head_single_missing_folder_never_saves_a_new_link_target() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = head_with_choice(false);
+    let base = aft_base::policy_path::policy_path(f.dir.path());
+    let folder = base.join("missing");
+    let path = folder.join("first.txt");
+    let target = base.join("target");
+    std::fs::create_dir(&target).unwrap();
+    let send = |corr| {
+        f.send_tool(
+            &f.head,
+            "write",
+            json!({"path":path,"content":"new"}),
+            corr,
+            scope_dispatch,
+        )
+    };
+    set_hold_budget_for_test(None);
+    let replies = send(887).await;
+    let original = request_at(&f, 0).await;
+    assert_eq!(original["pattern"], folder_pattern(&folder));
+    assert!(original.get("scopes").is_none());
+    assert!(!folder.exists());
+    link_folder(&target, &folder);
+    answer(&f, &original, None);
+
+    let next = request_at(&f, 1).await;
+    assert_eq!(next["paths"], json!([target.join("first.txt")]));
+    assert!(head_grants(&f).is_empty());
+    assert!(!target.join("first.txt").exists());
+    f.fake.answer(
+        next["call_key"].as_str().unwrap(),
+        json!({"state":"settled", "outcome":"deny"}),
+    );
+    assert_eq!(code(&receive_tool_reply(replies).await), "access_declined");
+    #[cfg(unix)]
+    std::fs::remove_file(&folder).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(&folder).unwrap();
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
+    assert_eq!(
+        code(&receive_tool_reply(send(888).await).await),
+        "access_pending"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_choice_legacy_worker_folder_and_head_file_do_not_follow_new_links() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    for worker in [true, false] {
+        let f = head_with_choice(false);
+        let base = aft_base::policy_path::policy_path(&f.head_root);
+        // A file directly under home cannot offer its containing folder.
+        let home_file = (!worker).then(|| tempfile::NamedTempFile::new_in(test_home()).unwrap());
+        let (shown, target, tool_path, target_path) = if worker {
+            let shown = base.join("folder");
+            std::fs::create_dir(&shown).unwrap();
+            let child = file(&shown, "first.txt");
+            let target = base.join("target");
+            (shown, target.clone(), child, target.join("first.txt"))
+        } else {
+            let shown = aft_base::policy_path::policy_path(home_file.as_ref().unwrap().path());
+            let target = file(base.parent().unwrap(), "target.txt");
+            (shown.clone(), target.clone(), shown, target)
+        };
+        let identity = if worker { &f.worker } else { &f.head };
+        set_hold_budget_for_test(None);
+        let replies = f.send_read(identity, &tool_path, 889).await;
+        let original = request_at(&f, 0).await;
+        let pattern = if worker {
+            folder_pattern(&shown)
+        } else {
+            shown.display().to_string()
+        };
+        assert_eq!(original["pattern"], pattern);
+        assert!(original.get("scopes").is_none());
+        let parked = base.join("parked");
+        std::fs::rename(&shown, &parked).unwrap();
+        std::os::unix::fs::symlink(&target, &shown).unwrap();
+        if worker {
+            std::fs::rename(&parked, &target).unwrap();
+        }
+        answer(&f, &original, None);
+
+        let next = request_at(&f, 1).await;
+        assert_eq!(next["paths"], json!([target_path]));
+        assert!(f.worker_grants().is_empty());
+        assert!(head_grants(&f).is_empty());
+        f.fake.answer(
+            next["call_key"].as_str().unwrap(),
+            json!({"state":"settled", "outcome":"deny"}),
+        );
+        assert_eq!(code(&receive_tool_reply(replies).await), "access_declined");
+        std::fs::remove_file(&shown).unwrap();
+        let restore = if worker { &target } else { &parked };
+        std::fs::rename(restore, &shown).unwrap();
+        set_hold_budget_for_test(Some(Duration::from_millis(300)));
+        let pending = f.read(identity, &tool_path, 890).await;
+        assert_eq!(code(&pending), "access_pending", "{pending}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn folder_choice_legacy_file_saves_through_macos_var_alias() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let temp = tempfile::tempdir_in("/var/tmp").unwrap();
+    let original = file(temp.path(), "through-var.txt");
+    let shown = aft_base::policy_path::policy_path(&original);
+    assert!(shown.starts_with("/private/var/tmp"));
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
+    let pending = f.read(&f.worker, &original, 891).await;
+    assert_eq!(code(&pending), "access_pending", "{pending}");
+    let request = &f.fake.calls("consent.request")[0];
+    assert_eq!(request["pattern"], json!(shown));
+    answer(&f, request, None);
+    let reply = f.settled_read(&f.worker, &original, 892).await;
+    assert!(text(&reply).contains("through-var.txt"), "{reply}");
+    assert_eq!(
+        f.worker_grants(),
+        [AccessGrant {
+            path: shown,
+            kind: GrantKind::File,
+            operation: AccessOperation::Read,
         }]
     );
 }

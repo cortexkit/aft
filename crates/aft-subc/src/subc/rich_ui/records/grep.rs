@@ -99,11 +99,15 @@ fn detail(facts: GrepFacts, leaving: Vec<(&'static str, Value)>, limit: usize) -
         let files_bytes = facts.files.iter().map(|file| file.bytes).sum::<usize>()
             + facts.files.len().saturating_sub(1);
         let mut detail = fields::move_record_fields(base.clone(), leaving.clone(), limit)?;
-        if canonical_body(&detail).ok()?.len() + files_bytes <= limit {
+        let full_bytes = canonical_body(&detail).ok()?.len() + files_bytes;
+        if full_bytes <= limit {
             detail.insert(
                 "files".into(),
                 Value::Array(facts.files.into_iter().map(|file| file.body).collect()),
             );
+            if facts.whole_output && detail.get("recordOmitted").is_none() {
+                aft_tools::capture::fit_whole_output(&mut detail, full_bytes, limit);
+            }
             return Some(Value::Object(detail));
         }
     }
@@ -563,6 +567,7 @@ mod tests {
                     total_hits: 0,
                     total_files: 0,
                     complete: true,
+                    whole_output: false,
                     offset: 0,
                     cut_reasons: vec![],
                     files: vec![],
@@ -603,6 +608,7 @@ mod tests {
                 total_files: 2,
                 total_hits: 11,
                 complete: false,
+                whole_output: false,
                 offset: 70,
                 cut_reasons: vec!["store_cap", "time_limit"],
                 files: vec![],

@@ -250,7 +250,7 @@ mod tests {
         let (key, call) = call(&route, "read", "read-resolver", test_record_pin("read"));
         let file = dir.path().join("input.txt");
         std::fs::write(&file, "public read result\n").unwrap();
-        let context = crate::subc::test_support::inspect_context(dir.path());
+        let context = crate::subc::test_support::inspect_context(route.project_root.as_path());
         let request = RawRequest {
             id: "read-resolver".into(),
             command: "read".into(),
@@ -525,7 +525,7 @@ mod tests {
 
     #[test]
     fn served_read_side_pins_admit_their_own_tool_without_the_test_resolver() {
-        let (dir, route) = setup("display-served-read-side");
+        let (_dir, route) = setup("display-served-read-side");
         sink();
         let pin = crate::subc::tool_views::read_side_pin("read")
             .unwrap()
@@ -534,9 +534,9 @@ mod tests {
         let before = counters::value_for_test(Registered);
         register(&key, &route, &served);
         assert!(counters::value_for_test(Registered) > before);
-        let file = dir.path().join("input.txt");
+        let file = route.project_root.as_path().join("input.txt");
         std::fs::write(&file, "first\nsecond\n").unwrap();
-        let context = crate::subc::test_support::inspect_context(dir.path());
+        let context = crate::subc::test_support::inspect_context(route.project_root.as_path());
         let request = RawRequest {
             id: "served-read".into(),
             command: "read".into(),
@@ -563,7 +563,11 @@ mod tests {
         assert_eq!(observed[0].body["root"], root);
         assert_eq!(observed[1].kind, DisplayKind::Detail);
         assert_eq!(observed[1].body["root"], root);
-        assert_eq!(observed[1].body["path"], "input.txt");
+        assert_eq!(
+            observed[1].body["path"], "input.txt",
+            "{:?}",
+            observed[1].body
+        );
         assert!(observed[1].body.get("lines").is_none());
         let view = crate::subc::tool_views::view(&pin).unwrap();
         validate_record(observed[0].body.as_object().unwrap(), &view.record_schema).unwrap();

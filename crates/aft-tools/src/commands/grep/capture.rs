@@ -11,6 +11,7 @@ pub struct GrepFacts {
     pub total_hits: usize,
     pub total_files: usize,
     pub complete: bool,
+    pub whole_output: bool,
     pub offset: usize,
     pub cut_reasons: Vec<&'static str>,
     pub files: Vec<GrepDetailFile>,
@@ -120,6 +121,7 @@ impl Page {
         result: &GrepResult,
         output: &GrepPageOutput<'_>,
         scan_complete: bool,
+        no_notes: bool,
     ) -> GrepFacts {
         let cut_reasons = [
             (
@@ -136,14 +138,16 @@ impl Page {
         ]
         .into_iter()
         .filter_map(|(cut, reason)| cut.then_some(reason))
-        .collect();
+        .collect::<Vec<_>>();
+        let complete = scan_complete && !result.truncated && !result.engine_capped;
         GrepFacts {
             folder,
             shown_files: self.shown_files,
             shown_hits: output.rendered,
             total_hits: result.total_matches,
             total_files: result.files_with_matches,
-            complete: scan_complete && !result.truncated && !result.engine_capped,
+            complete,
+            whole_output: complete && no_notes && output.whole_output && cut_reasons.is_empty(),
             offset,
             cut_reasons,
             files: self.files,

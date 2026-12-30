@@ -717,6 +717,7 @@ fn handle_semantic_search_with_disk_fallback(
             &project_root,
         );
         if external_root.is_none() {
+            entry::capture::plain_ranked_reply(false);
             SearchLaneStatus::observe_current(ctx).attach_labels(&mut response, ctx, req);
         }
     }
@@ -6068,7 +6069,7 @@ fn handle_semantic_or_hybrid_search(
         };
         recall_audit::attach_semantic_coverage(audit, project_root, full_ranking, true);
     }
-    let mut results = engine_ranking.results;
+    let mut results = std::mem::take(&mut engine_ranking.results);
 
     if mode == SearchMode::Semantic
         && shape.kind == QueryKind::NaturalLanguage
@@ -6127,13 +6128,13 @@ fn handle_semantic_or_hybrid_search(
     );
     extras.insert(
         "structuredContent".to_string(),
-        engine_ranking.structured_content,
+        std::mem::take(&mut engine_ranking.structured_content),
     );
     extras.insert(
         "rendered_results".to_string(),
         serde_json::json!(rendered_results),
     );
-    if let Some(audit) = engine_ranking.recall_audit {
+    if let Some(audit) = engine_ranking.recall_audit.take() {
         extras.insert("recall_audit".to_string(), audit);
     }
     if let Some(pending) = mass_refresh_pending {
@@ -6141,12 +6142,7 @@ fn handle_semantic_or_hybrid_search(
         text = format!("{disclosure}\n\n{text}");
         extras.insert("note".to_string(), serde_json::json!(disclosure));
     }
-    disclose_missing_on_disk(engine_ranking.missing_on_disk, &mut text, &mut extras);
-    disclose_rerank_note(&engine_ranking.rerank_note, &mut text);
-    disclose_anchored_admission(engine_ranking.anchored_admission, &mut text, &mut extras);
-    disclose_excluded_test_match(engine_ranking.excluded_test_name_match, &mut text);
-    disclose_exact_gaps(&engine_ranking.exact_disclosures, &mut text, &mut extras);
-    disclose_index_gaps(&engine_ranking.index_disclosures, &mut text, &mut extras);
+    entry::disclose_ranked_extras(&engine_ranking, results.is_empty(), &mut text, &mut extras);
     let gaps_unrelated = semantic_gaps
         .as_ref()
         .is_some_and(|gaps| gaps.disclose(ctx, req, &results, &mut text, &mut extras));
