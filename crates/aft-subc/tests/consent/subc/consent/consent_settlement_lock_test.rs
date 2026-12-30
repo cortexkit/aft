@@ -105,12 +105,16 @@ async fn consent_head_policy_resolves_with_database_unlocked() {
     );
     assert_eq!(f.worker_grants(), vec![grant]);
     let path_probes = path_probes.borrow();
-    for expected in [path_probe::Kind::SqliteFloor, path_probe::Kind::Resolve] {
-        assert!(
-            path_probes.iter().any(|(kind, _, _)| *kind == expected),
-            "missing {expected:?}: {path_probes:?}"
-        );
-    }
+    assert!(
+        path_probes.iter().any(|(kind, _, _)| *kind == path_probe::Kind::SqliteFloor),
+        "missing SQLite floor check: {path_probes:?}"
+    );
+    // The card's path is checked before transactional apply. Resolving it
+    // again inside apply could follow a link swapped in after that check.
+    assert!(
+        path_probes.iter().all(|(kind, _, _)| *kind != path_probe::Kind::Resolve),
+        "the checked grant path was resolved again: {path_probes:?}"
+    );
     assert!(
         path_probes.iter().all(|(_, db, scope)| *db && *scope),
         "a path probe held aft.db or the scope fence: {path_probes:?}"

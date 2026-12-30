@@ -111,7 +111,7 @@ pub fn normalize_windows_path(path: &Path) -> PathBuf {
     PathBuf::from(normalized)
 }
 
-/// Expand short (8.3) path components without replacing a link's name with its target.
+/// Expand abbreviated Windows file and folder names without following links.
 /// This is only a comparison spelling, not a resolved permission identity.
 #[cfg(windows)]
 pub(crate) fn long_path_spelling(path: &Path) -> Option<PathBuf> {

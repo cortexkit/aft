@@ -125,6 +125,12 @@ fn missing_directory_is_narrow(
     {
         return Ok(false);
     }
+    if !std::fs::metadata(home)
+        .map_err(|_| "home identity unknown")?
+        .is_dir()
+    {
+        return Err("home identity unknown");
+    }
     // Measure breadth at the offered path, not at the existing ancestor:
     // home and volume-level folders may contain eligible missing children.
     let (volume, _) = crate::volume::volume_anchor(ancestor).ok_or("volume identity unknown")?;
@@ -171,7 +177,7 @@ mod tests {
         std::fs::create_dir(&home).unwrap();
         let repo = home.join("papers");
         let parent = repo.join("letters/2026");
-        let suggest = |path| head_folder_at_home(path, &home, |_, _| Some(false)).unwrap();
+        let suggest = |path: &Path| head_folder_at_home(path, &home, |_, _| Some(false)).unwrap();
 
         assert_eq!(
             suggest(&parent),
@@ -200,6 +206,12 @@ mod tests {
         let outside_home = root.join("other/letters");
         assert_eq!(suggest(&outside_home), Some(outside_home.clone()));
         assert_eq!(suggest(&home), None);
+        assert_eq!(
+            eligible_as_shown_with(&outside_home, &root.join("unknown-home"), |_, _| Some(
+                false
+            )),
+            Err("home identity unknown")
+        );
     }
 
     #[cfg(unix)]
@@ -214,7 +226,7 @@ mod tests {
         let link = home.join("link");
         let real = home.join("real");
         symlink(&real, &link).unwrap();
-        let eligible = |path| eligible_as_shown_with(path, &home, |_, _| Some(false));
+        let eligible = |path: &Path| eligible_as_shown_with(path, &home, |_, _| Some(false));
         assert_eq!(eligible(&link), Ok(false), "dangling final component");
         assert_eq!(
             eligible(&link.join("missing")),
@@ -243,8 +255,8 @@ mod tests {
     fn missing_folder_scope_allows_second_level_but_not_root_level() {
         let sandbox = tempfile::tempdir().unwrap();
         let name = sandbox.path().file_name().unwrap();
-        let home = Path::new("/home/alice");
-        let eligible = |path| eligible_as_shown_with(path, home, |_, _| Some(false));
+        let home = crate::policy_path::policy_path(sandbox.path());
+        let eligible = |path: &Path| eligible_as_shown_with(path, &home, |_, _| Some(false));
         let missing = Path::new("/tmp").join(name).with_extension("missing");
         assert_eq!(eligible(&missing), Ok(true));
         assert_eq!(eligible(&Path::new("/").join(name)), Ok(false));

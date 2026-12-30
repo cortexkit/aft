@@ -72,10 +72,18 @@ async fn consent_saved_answer_for_a_process_folder_covers_one_call() {
     std::os::unix::fs::symlink(&folder, &alias).unwrap();
     let reply = answered(&f, &alias, 12, "allow_scope").await;
     assert_eq!(code(&reply), "served", "{reply}");
+    assert!(
+        f.worker_grants().is_empty(),
+        "the older card showed the alias, not its target"
+    );
+
+    let folder = aft_base::policy_path::policy_path(&folder);
+    let reply = answered(&f, &folder, 13, "allow_scope").await;
+    assert_eq!(code(&reply), "served", "{reply}");
     assert_eq!(
         f.worker_grants(),
         [AccessGrant {
-            path: aft_base::policy_path::policy_path(&folder),
+            path: folder,
             kind: GrantKind::Subtree,
             operation: AccessOperation::Read,
         }]
