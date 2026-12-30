@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 fn pinned_vocabulary_matches_all_definition_digests() {
     assert_eq!(
         format!("{:x}", Sha256::digest(BYTES)),
-        "0ab1a79e3ea410beb61786353568f1359e33eb39d86efbaffc39a2d18611b3d7"
+        "8b7b859a7bbb685311eb6958373ea8d403d3b4fb94801b42051ad27cbe9d71ec"
     );
     assert!(
         !BYTES.ends_with(b"\n"),
@@ -228,4 +228,23 @@ fn comment_delete_actions_resolve_to_their_v1_6_digests() {
             "write_digest resolves {id}"
         );
     }
+}
+
+#[test]
+fn issue_label_action_resolves_to_its_v1_7_digest() {
+    let action = &loaded().unwrap().actions["issue_label"];
+    assert_eq!(action.effect, Effect::Change);
+    assert_eq!(
+        action.definition,
+        [
+            "add_labels_to_issue",
+            "github.issue.get",
+            "github.label.list",
+            "remove_labels_from_issue",
+        ]
+    );
+    assert_eq!(
+        action.definition_digest,
+        "5e547a4b98d2e9f9d111282d3af2926ceac86bc441aca37673ba103ed49edfb3"
+    );
 }
