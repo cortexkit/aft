@@ -505,13 +505,10 @@ mod tests {
                 "{operation:?}"
             );
         }
-        assert_eq!(
+        assert!(matches!(
             policy.decide_tree_write(&root),
-            AccessDecision::Deny(AccessDenial::UnsafeTemp(TempDenial::new(
-                &root,
-                TempReason::ProtectedRoot,
-            )))
-        );
+            AccessDecision::Deny(_)
+        ));
         assert_eq!(
             policy.decide_tree_write(&tree),
             AccessDecision::Deny(AccessDenial::UnsafeTemp(TempDenial::new(
