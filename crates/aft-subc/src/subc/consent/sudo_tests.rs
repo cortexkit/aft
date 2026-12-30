@@ -9,6 +9,7 @@ use aft_engine::local_secret::approval::{ApprovalFuture, Consent};
 use aft_engine::local_secret::sudo_approval::test_support::{
     self as fakes, unused_approvals, FakeSudo,
 };
+use aft_engine::secret::vault::Material;
 use base64::Engine;
 use subc_protocol::scope::ScopeStamp;
 
@@ -35,6 +36,18 @@ struct Card {
 }
 
 impl Person {
+    fn file(&self, params: Value) -> String {
+        let mut cards = self.cards.lock().unwrap();
+        cards.push(Card {
+            params,
+            answer: None,
+            withdrawn: false,
+            taken: false,
+        });
+        self.filed.notify_one();
+        format!("el_{}", cards.len())
+    }
+
     /// Approve the newest card. False when it was withdrawn before.
     fn approve(&self) -> bool {
         let mut cards = self.cards.lock().unwrap();
@@ -116,15 +129,7 @@ impl Consent for Person {
     ) -> ApprovalFuture<'a, String> {
         Box::pin(async move {
             crate::local_secret::approval::validate_filed_card(&params).unwrap();
-            let mut cards = self.cards.lock().unwrap();
-            cards.push(Card {
-                params,
-                answer: None,
-                withdrawn: false,
-                taken: false,
-            });
-            self.filed.notify_one();
-            Ok(format!("el_{}", cards.len()))
+            Ok(self.file(params))
         })
     }
 
@@ -360,8 +365,12 @@ impl Fixture {
 
     /// Submit a sudo command and wait until its card is on the person's screen.
     async fn ask(&self) -> Call {
+        self.ask_arguments(Self::arguments()).await
+    }
+
+    async fn ask_arguments(&self, arguments: Value) -> Call {
         let before = self.person.filed_count();
-        let mut call = self.submit(Self::arguments());
+        let mut call = self.submit(arguments);
         tokio::select! {
             () = self.person.wait_filed(before + 1) => {}
             reply = call.reply() => panic!("no card was filed: {reply:?}"),
@@ -654,6 +663,28 @@ async fn wait_all_finished(f: &Fixture) {
 async fn other_commands_of_the_project_start_while_a_card_is_open() {
     let f = Fixture::new("others");
     let mut waiting = f.ask().await;
+    check_project_progress(&f, &mut waiting).await;
+    assert!(f.person.approve());
+    let reply = waiting.reply().await;
+    assert!(reply.success, "{reply:?}");
+    assert_eq!(f.starts(), started_once());
+}
+
+async fn check_project_progress(f: &Fixture, waiting: &mut Call) {
+    let edit = f.identity.project_root.join("edit-while-waiting");
+    let edit_in_lane = edit.clone();
+    let reply = f.executor.submit_async(
+        f.identity.root.clone(),
+        crate::executor::Lane::Mutating,
+        "edit-while-waiting".into(),
+        Box::new(move |_| {
+            std::fs::write(&edit_in_lane, "the edit ran").unwrap();
+            Response::success("edit-while-waiting", json!({}))
+        }),
+    );
+    let response = within(reply).await.unwrap();
+    assert!(response.success, "{response:?}");
+    assert_eq!(std::fs::read_to_string(edit).unwrap(), "the edit ran");
     for _ in 0..3 {
         let mut other = f.submit(json!({"command":"printf other-command", "wait":true}));
         let reply = other.reply().await;
@@ -671,11 +702,11 @@ async fn other_commands_of_the_project_start_while_a_card_is_open() {
         }
     })
     .await;
-    assert!(f.person.approve());
-    let reply = waiting.reply().await;
-    assert!(reply.success, "{reply:?}");
-    assert_eq!(f.starts(), started_once());
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "program_input_tests.rs"]
+mod program_input;
 
 #[tokio::test]
 async fn a_restart_while_a_card_is_open_leaves_nothing_usable() {

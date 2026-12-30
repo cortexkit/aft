@@ -393,7 +393,7 @@ impl BgTaskRegistry {
         };
         #[cfg(target_os = "linux")]
         let (executable, args) = if let Some(scope) = &scope_launch {
-            scope.argv(&executable, &args)
+            scope.argv(&executable, &args, false)
         } else {
             (executable, args.to_vec())
         };

@@ -4,7 +4,7 @@
 use super::test_support::lifecycle_running_fixture;
 use super::*;
 use crate::bash_background::closed_login::{
-    places::AtLaunch, ClosedLogins, MissedLogin, TEST_HOME, WAY_OUT,
+    places::AtLaunch, ClosedLogins, EscapeAdvice, MissedLogin, TEST_HOME, WAY_OUT,
 };
 use crate::bash_background::persistence::{read_task, write_task};
 use crate::bash_background::sandbox_refusal::{Enforced, Found};
@@ -12,6 +12,86 @@ use aft_db::login_files::LoginProgram;
 
 const MESSAGE: &str = "npm error code ENEEDAUTH\n";
 const LINE: &str = "AFT's sandbox keeps the person's saved logins closed to this shell, so `npm` finds none, even if they are logged in.";
+
+#[test]
+fn closed_login_path_requires_a_diagnostic_for_a_place_that_stayed_closed() {
+    let _home = home(true);
+    // The temporary folder can stand under a short name on Windows, and a home
+    // folder doesn't.
+    let home = crate::policy_path::policy_path(_home.path());
+    let path = home.join(".npmrc");
+    let login = path.to_str().unwrap();
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let task = lifecycle_running_fixture(&registry, &dir);
+    let mut metadata = task.lock_state().unwrap().metadata.clone();
+    metadata.closed_logins = Some(ClosedLogins {
+        places: Some(AtLaunch::diagnostic_fixture(home)),
+        ..ClosedLogins::default()
+    });
+    let buffer = BgBuffer::registered(&task.paths, BgMode::Pipes);
+    let closed = Enforced::default();
+    let opened = Enforced {
+        open_reads: vec![login.to_owned()],
+        ..Enforced::default()
+    };
+    for (diagnostic, expected) in [
+        (
+            "warning: failed to load config: open PATH: operation not permitted",
+            true,
+        ),
+        ("open PATH: permission denied", true),
+        ("stat PATH: no such file or directory", true),
+        (
+            "error: read PATH: Operation not permitted (os error 1)",
+            true,
+        ),
+        ("error: read PATH: Permission denied (os error 13)", true),
+        (
+            "error: read PATH: No such file or directory (os error 2)",
+            true,
+        ),
+        ("EPERM: operation not permitted, open 'PATH'", true),
+        ("EACCES: permission denied, open 'PATH'", true),
+        ("ENOENT: no such file or directory, open 'PATH'", true),
+        (
+            "Error: ENOENT: no such file or directory, scandir 'PATH'",
+            true,
+        ),
+        ("ENOENT: no such file or directory, stat 'PATH'", true),
+        ("ENOENT: no such file or directory, mkdir 'PATH'", true),
+        (
+            "PermissionError: [Errno 1] Operation not permitted: 'PATH'",
+            true,
+        ),
+        (
+            "The manual mentions permission denied when discussing PATH.",
+            false,
+        ),
+        ("loading login file PATH", false),
+        ("open PATH\noperation not permitted", false),
+        ("read PATH: Permission denied (os error 2)", false),
+        ("EPERM: permission denied, open 'PATH'", false),
+    ] {
+        let text = diagnostic.replace("PATH", login);
+        std::fs::write(&task.paths.stderr, &text).unwrap();
+        let missed = Found::search(&metadata, Some(1), &buffer, &closed).login;
+        assert_eq!(
+            missed,
+            expected.then(|| MissedLogin::Place {
+                place: "~/.npmrc".into(),
+                escape_advice: EscapeAdvice::default(),
+            }),
+            "{text}"
+        );
+        assert!(
+            Found::search(&metadata, Some(1), &buffer, &opened)
+                .login
+                .is_none(),
+            "{text}"
+        );
+    }
+}
 
 /// A home folder on this thread, with or without npm's login file.
 fn home(login: bool) -> tempfile::TempDir {
@@ -27,7 +107,7 @@ fn home(login: bool) -> tempfile::TempDir {
 fn a_closed_login_adds_its_line_once_to_the_completion() {
     let closed = |can_ask| {
         Some(ClosedLogins {
-            can_ask,
+            escape_advice: EscapeAdvice::from_schema(can_ask, Some(can_ask)),
             ..ClosedLogins::default()
         })
     };
@@ -69,7 +149,7 @@ fn a_closed_login_adds_its_line_once_to_the_completion() {
         }
         let expected = expected.map(|can_ask| MissedLogin::Program {
             program: LoginProgram::Npm,
-            can_ask,
+            escape_advice: EscapeAdvice::from_schema(can_ask, Some(can_ask)),
         });
         let saved = read_task(&task.paths.json).unwrap();
         assert_eq!(saved.missed_login, expected, "{label}");

@@ -1,5 +1,6 @@
 use super::*;
 use crate::subc::{access_grants, consent, secret_consent, stop_session};
+use futures_util::FutureExt as _;
 
 #[cfg(any(test, feature = "test-hooks"))]
 #[derive(Default)]
@@ -115,7 +116,10 @@ pub(super) fn may_ask_about_returned_files(
             .try_actor_context(root)
             .flatten()
             .is_none_or(|ctx| {
-                ctx.config().file_access.outside_project == crate::config::OutsideProject::Ask
+                matches!(
+                    ctx.config().file_access.outside_project,
+                    crate::config::OutsideProject::AskToChange | crate::config::OutsideProject::Ask
+                )
             })
 }
 
@@ -124,7 +128,7 @@ pub(super) fn may_ask_about_returned_files(
 /// questions from that: its command is treated like any other of the session.
 pub(super) fn waits_only_for_returned_files(arguments: &Value) -> bool {
     #[cfg(unix)]
-    return !consent::sudo::requested(arguments);
+    return !consent::password::requested(arguments);
     #[cfg(not(unix))]
     {
         let _ = arguments;
@@ -135,14 +139,14 @@ pub(super) fn waits_only_for_returned_files(arguments: &Value) -> bool {
 /// The refusal of a call that needs the person but can't be held for them.
 fn consent_refusal(response: Response) -> Response {
     #[cfg(unix)]
-    let response = consent::sudo::without_plan(response);
+    let response = consent::password::Plan::without_plan(response);
     response
 }
 
 /// Whether only the person's approval card may put this grant on a call.
 fn from_card(grant: &str) -> bool {
     #[cfg(unix)]
-    if consent::sudo::is_grant(grant) {
+    if consent::password::is_sudo_grant(grant) || consent::password::is_input_grant(grant) {
         return true;
     }
     grant.starts_with("esc_")
@@ -151,8 +155,8 @@ fn from_card(grant: &str) -> bool {
 /// The grants an approved rerun carries. A first-party head without a run
 /// owner answers the shell scanner's asks itself and retries with those
 /// grants in its own arguments; they are kept beside the approved grants so
-/// the rerun still passes the scanner. An escape or sudo grant comes only from
-/// the person's approval card, so the head's own entries of those are dropped.
+/// the rerun still passes the scanner. Password calls only carry grants from
+/// the daemon. The initial caller cannot grant itself an exit from the sandbox.
 /// Every other caller reruns with the approved grants alone.
 pub(super) fn rerun_grants(
     approved: Vec<String>,
@@ -160,6 +164,14 @@ pub(super) fn rerun_grants(
     head: bool,
 ) -> Vec<String> {
     let mut grants = approved;
+    #[cfg(unix)]
+    let head = head
+        && args.get("sudo").is_none_or(Value::is_null)
+        && !aft_engine::local_secret::password_approval::is_input_command(
+            args.get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
     if head {
         let own: Vec<String> = args
             .get("permissions_granted")
@@ -245,7 +257,13 @@ pub(super) fn submit(
             .map(|key| crate::subc::tool_provider::LedgerEdge::key(&identity, key)),
         shell_claim: Some(approval.claim.clone()),
     };
-    tokio::spawn(async move {
+    let panic_completion = (
+        completion_tx.clone(),
+        metrics.clone(),
+        root.clone(),
+        request_id.clone(),
+    );
+    let work = async move {
         let handed_off = Arc::new(AtomicBool::new(false));
         // Consent handles the reply body and may replace it with a refusal.
         // Keep the worker's display capture for the matching task reply only.
@@ -368,7 +386,7 @@ pub(super) fn submit(
             }
         };
         let Some(first) = first else {
-            if approval.stop_owns_terminal() && !handed_off.load(Ordering::SeqCst) {
+            if !handed_off.load(Ordering::SeqCst) {
                 send_bash_deferred_completion(
                     &completion_tx,
                     &metrics,
@@ -393,16 +411,17 @@ pub(super) fn submit(
             )
         );
         #[cfg(unix)]
-        let sudo_card = consent::sudo::plan(&first.0).is_some();
+        let password_card = consent::password::Plan::from_response(&first.0).is_some();
         #[cfg(not(unix))]
-        let sudo_card = false;
+        let password_card = false;
         // A program's question about a file has its own handling already.
         let file_card = identity.run_owner.is_none() && consent::requested_ask(&first.0).is_some();
-        let needs_permission = needs_permission || sudo_card || file_card;
+        let needs_permission = needs_permission || password_card || file_card;
         // The held reply tells the caller that the result comes later. A
         // caller that never announced support for it would take it for the
         // command's result, so its request stays open while the card waits.
-        let reply_held = call_key.is_some() && (!(sudo_card || file_card) || identity.held_reply);
+        let reply_held =
+            call_key.is_some() && (!(password_card || file_card) || identity.held_reply);
         if needs_permission {
             if let Err(terminal_owned) = approval.wait_for_permission() {
                 let result = (!terminal_owned).then(|| {
@@ -533,5 +552,33 @@ pub(super) fn submit(
             },
         )
         .await;
+    };
+    tokio::spawn(async move {
+        if std::panic::AssertUnwindSafe(work)
+            .catch_unwind()
+            .await
+            .is_err()
+        {
+            let (completion_tx, metrics, root, request_id) = panic_completion;
+            let text = "the shell permission task panicked";
+            let response = Response::error(&request_id, "actor_fatal", text);
+            note_fatal_panic_response(&response);
+            send_bash_deferred_completion(
+                &completion_tx,
+                &metrics,
+                route,
+                corr,
+                flags,
+                ver,
+                root,
+                request_id,
+                Some(ToolCallResult {
+                    response,
+                    text: text.into(),
+                }),
+                true,
+            )
+            .await;
+        }
     });
 }

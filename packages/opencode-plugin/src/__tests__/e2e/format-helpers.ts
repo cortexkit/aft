@@ -193,8 +193,8 @@ export interface FakeFormatterShim {
  * Set up a temp project with the given formatter preset, install any fake
  * shims, configure the bridge, and return the harness.
  *
- * Leave `file_access.outside_project` at its default, `ask`, so outside paths
- * are not automatically refused.
+ * Leave `file_access.outside_project` at its default, which follows the
+ * OpenCode host's ask rules rather than refusing every outside path.
  *
  * @param preparedBinary   from `prepareBinary()` in `helpers.ts`
  * @param preset           formatter preset (BIOME_TS_PRESET etc)

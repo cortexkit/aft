@@ -94,7 +94,7 @@ mod output;
 mod sign;
 
 #[cfg(unix)]
-const SUDO_COMMAND_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+pub(crate) const SUDO_COMMAND_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Only kernel metadata, not setuid-process arguments, environment or executable.
 #[derive(Clone, Debug)]

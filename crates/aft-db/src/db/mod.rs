@@ -33,6 +33,7 @@ pub mod compression_events;
     feature = "test-hooks"
 ))]
 pub mod contention_probe;
+pub mod damage;
 pub mod deferred_checkpoint;
 pub mod display_records;
 pub mod door_grants;
@@ -452,6 +453,8 @@ pub enum OpenError {
         to: u32,
         error: rusqlite::Error,
     },
+    /// SQLite calls the file damaged. This process doesn't open it again.
+    Damaged(std::sync::Arc<damage::Damage>),
 }
 
 impl fmt::Display for OpenError {
@@ -470,19 +473,59 @@ impl fmt::Display for OpenError {
             OpenError::MigrationFailed { from, to, error } => {
                 write!(f, "database migration {from}->{to} failed: {error}")
             }
+            OpenError::Damaged(damage) => write!(f, "database is damaged: {}", damage.error),
         }
     }
 }
 
 impl OpenError {
-    pub fn is_busy(&self) -> bool {
-        let error = match self {
+    fn sqlite(&self) -> Option<&rusqlite::Error> {
+        match self {
             Self::Sqlite(error)
             | Self::InitializationFailed { error, .. }
-            | Self::MigrationFailed { error, .. } => error,
-            _ => return false,
-        };
-        is_busy_error(error)
+            | Self::MigrationFailed { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.sqlite().is_some_and(is_busy_error)
+    }
+
+    pub fn is_damage(&self) -> bool {
+        matches!(self, Self::Damaged(_)) || self.sqlite().is_some_and(damage::is_damage)
+    }
+
+    /// Remember a damaged file at `path`; every other error stays as it is.
+    pub fn recorded_at(self, path: &Path) -> Self {
+        match self.sqlite() {
+            Some(error) if damage::is_damage(error) => {
+                Self::Damaged(damage::record(path, &error.to_string()))
+            }
+            _ => self,
+        }
+    }
+
+    /// The error of a step that ran on `conn` right after it was opened at
+    /// `path`. If the file is damaged, closing `conn` must not write to it.
+    pub fn after_open(conn: &TrackedConnection, path: &Path, error: rusqlite::Error) -> Self {
+        if damage::is_damage(&error) {
+            conn.stop_writes();
+        }
+        Self::Sqlite(error).recorded_at(path)
+    }
+
+    /// The error of a start-up step that ran on `pool` before it was published.
+    /// The step's own guard may have noted the damage as one part of an open
+    /// database, but this database never becomes usable.
+    pub fn before_publishing(pool: &DbMutex, path: &Path, error: rusqlite::Error) -> Self {
+        if !damage::is_damage(&error) {
+            return Self::Sqlite(error);
+        }
+        if let Ok(conn) = pool.lock() {
+            conn.stop_writes();
+        }
+        Self::Damaged(damage::record_unpublished(path, &error.to_string()))
     }
 }
 
@@ -722,6 +765,13 @@ pub fn binary_unit_test_fence_enabled() -> bool {
 }
 
 pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, OpenError> {
+    if let Some(damage) = damage::unusable(path) {
+        return Err(OpenError::Damaged(damage));
+    }
+    open_unrecorded(path, mode).map_err(|error| error.recorded_at(path))
+}
+
+fn open_unrecorded(path: &Path, mode: OpenMode) -> Result<TrackedConnection, OpenError> {
     #[cfg(test)]
     crate::test_storage::assert_database(path);
     #[cfg(all(not(test), feature = "test-support"))]
@@ -744,14 +794,17 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
     // Refuse a newer schema before the PRAGMAs below, which would otherwise
     // switch journal modes and create tables on a database this build cannot
     // read. `run_migrations` repeats the check for databases this peek cannot
-    // open read-only.
-    if let Some(db_version) = peek_schema_version(path) {
-        if db_version > CURRENT_SCHEMA_VERSION {
+    // open read-only. A damaged file ends here too: only a writable connection
+    // could change it.
+    match try_peek_schema_version(path) {
+        Ok(Some(db_version)) if db_version > CURRENT_SCHEMA_VERSION => {
             return Err(OpenError::DowngradeRefused {
                 db_version,
                 supported: CURRENT_SCHEMA_VERSION,
             });
         }
+        Err(error) if error.is_damage() => return Err(error),
+        _ => {}
     }
 
     if mode == OpenMode::SingleAttempt {
@@ -759,21 +812,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
         #[cfg(feature = "test-hooks")]
         contention_probe::wait_for_single_attempt_release();
         let mut conn = TrackedConnection::open(path, SqliteStore::AftDb)?;
-        apply_pragmas_with_timeout(&conn, TOOL_RETRY_BUSY_WAIT)?;
-        run_migrations(&mut conn)?;
-        ensure_additive_indexes(&conn)?;
-        call_ledger::ensure_first_reply_held(&conn)?;
-        display_records::install(&conn)?;
-        gh_speech::install(&conn)?;
-        sandbox_escape_records::install(&conn)?;
-        program_grants::install(&conn)?;
-        door_grants::install(&conn)?;
-        crate::local_secret::install(&conn)?;
-        codemode_owners::install(&conn)?;
-        access_scope_ends::install(&conn)?;
-        clear_stored_compression_commands(&mut conn)?;
-        access_grants::migrate_prefrontal_owner(&mut conn)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        prepare_opened(&mut conn, TOOL_RETRY_BUSY_WAIT)?;
         return Ok(conn);
     }
 
@@ -795,33 +834,11 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
         // WAL journal transitions can return BUSY without calling SQLite's busy
         // handler. Retry initialization on the owning connection, not a second
         // descriptor; failed migration transactions have rolled back by here.
-        let result = (|| {
-            apply_pragmas_with_timeout(
-                &conn,
-                deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .min(Duration::from_millis(100)),
-            )?;
-            run_migrations(&mut conn)?;
-            ensure_additive_indexes(&conn)?;
-            call_ledger::ensure_first_reply_held(&conn)?;
-            display_records::install(&conn)?;
-            gh_speech::install(&conn)?;
-            sandbox_escape_records::install(&conn)?;
-            program_grants::install(&conn)?;
-            door_grants::install(&conn)?;
-            crate::local_secret::install(&conn)?;
-            codemode_owners::install(&conn)?;
-            access_scope_ends::install(&conn)?;
-            clear_stored_compression_commands(&mut conn)?;
-            access_grants::migrate_prefrontal_owner(&mut conn)?;
-            Ok::<(), OpenError>(())
-        })();
-        match result {
-            Ok(()) => {
-                conn.busy_timeout(Duration::from_secs(5))?;
-                return Ok(conn);
-            }
+        let wait = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_millis(100));
+        match prepare_opened(&mut conn, wait) {
+            Ok(()) => return Ok(conn),
             Err(error) if error.is_busy() && std::time::Instant::now() < deadline => {
                 std::thread::sleep(
                     backoff.min(deadline.saturating_duration_since(std::time::Instant::now())),
@@ -833,11 +850,41 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
     }
 }
 
+/// Bring a connection that was just opened to the state AFT works with.
+fn prepare_opened(conn: &mut TrackedConnection, busy_wait: Duration) -> Result<(), OpenError> {
+    let prepared = (|| {
+        apply_pragmas_with_timeout(conn, busy_wait)?;
+        run_migrations(conn)?;
+        ensure_additive_indexes(conn)?;
+        call_ledger::ensure_first_reply_held(conn)?;
+        display_records::install(conn)?;
+        gh_speech::install(conn)?;
+        sandbox_escape_records::install(conn)?;
+        program_grants::install(conn)?;
+        door_grants::install(conn)?;
+        crate::local_secret::install(conn)?;
+        codemode_owners::install(conn)?;
+        access_scope_ends::install(conn)?;
+        clear_stored_compression_commands(conn)?;
+        access_grants::migrate_prefrontal_owner(conn)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(())
+    })();
+    if prepared.as_ref().is_err_and(OpenError::is_damage) {
+        // Closing a writable connection copies the write-ahead log into the file.
+        conn.stop_writes();
+    }
+    prepared
+}
+
 /// Open an existing AFT database without creating, migrating, or mutating it.
 ///
 /// Doctor uses this path for removal-time reporting, so checking state cannot
 /// itself create an AFT database or race a running bridge's write transaction.
 pub fn open_readonly(path: &Path) -> Result<TrackedConnection, OpenError> {
+    if let Some(damage) = damage::unusable(path) {
+        return Err(OpenError::Damaged(damage));
+    }
     let conn = TrackedConnection::open_path_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -853,24 +900,26 @@ pub fn open_readonly(path: &Path) -> Result<TrackedConnection, OpenError> {
 /// right now: the peek never waits, because the full open that follows has
 /// its own bounded busy handling and repeats the version check.
 pub fn peek_schema_version(path: &Path) -> Option<u32> {
+    try_peek_schema_version(path).ok().flatten()
+}
+
+fn try_peek_schema_version(path: &Path) -> Result<Option<u32>, OpenError> {
     if !path.is_file() {
-        return None;
+        return Ok(None);
     }
     #[cfg(any(test, feature = "test-support"))]
     SCHEMA_PEEKS.with(|count| count.set(count.get() + 1));
-    let conn = open_readonly(path).ok()?;
-    conn.busy_timeout(Duration::ZERO).ok()?;
-    let has_table: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version')",
-            [],
-            |row| row.get(0),
-        )
-        .ok()?;
+    let conn = open_readonly(path)?;
+    conn.busy_timeout(Duration::ZERO)?;
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version')",
+        [],
+        |row| row.get(0),
+    )?;
     if !has_table {
-        return None;
+        return Ok(None);
     }
-    current_schema_version(&conn).ok()
+    Ok(Some(current_schema_version(&conn)?))
 }
 
 #[cfg(any(test, feature = "test-support"))]

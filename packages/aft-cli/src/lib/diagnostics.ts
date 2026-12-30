@@ -11,6 +11,7 @@ import { join } from "node:path";
 import {
   isOrtAutoDownloadSupported,
   isPinnedOnnxRuntimeLibrary,
+  probePluginRetirement,
   resolveCortexKitProjectConfigPath,
 } from "@cortexkit/aft-bridge";
 
@@ -152,6 +153,8 @@ export interface HarnessDiagnostic {
    * so hand-built reports (tests, older callers) still type-check.
    */
   pluginLoad?: PluginLoadEvaluation;
+  /** The configured service is reachable but no longer accepts this plugin. */
+  subcPluginRetired?: boolean;
 }
 
 export async function collectDiagnostics(adapters: HarnessAdapter[]): Promise<DiagnosticReport> {
@@ -256,13 +259,27 @@ async function diagnoseHarness(adapter: HarnessAdapter): Promise<HarnessDiagnost
   const cachedPinMismatch =
     cachedOrtDir !== null &&
     !(await isPinnedOnnxRuntimeLibrary(join(cachedOrtDir, getOnnxLibraryName())));
+  const hostInstalled = adapter.isInstalled();
+  const pluginRegistered = adapter.hasPluginEntry();
+  const subcPluginRetired = Boolean(
+    hostInstalled &&
+      pluginRegistered &&
+      pluginLoad.blockers.length === 0 &&
+      pluginLoad.subcConnectionPath &&
+      (await probePluginRetirement(
+        pluginLoad.subcConnectionPath,
+        process.cwd(),
+        adapter.kind === "opencode" ? "opencode" : "pi",
+      )),
+  );
 
   return {
     kind: adapter.kind,
     displayName: adapter.displayName,
-    hostInstalled: adapter.isInstalled(),
+    hostInstalled,
     hostVersion: adapter.getHostVersion(),
-    pluginRegistered: adapter.hasPluginEntry(),
+    pluginRegistered,
+    ...(subcPluginRetired ? { subcPluginRetired } : {}),
     configPaths,
     aftConfig: {
       exists: existsSync(configPaths.aftConfig),
@@ -309,6 +326,7 @@ export function subcSystemOnnxIssue(harness: HarnessDiagnostic): DiagnosticIssue
   const runtime = harness.onnxRuntime;
   if (
     !harness.pluginLoad?.usesSubc ||
+    harness.subcPluginRetired ||
     !harness.aftConfig.enabled ||
     !runtime.required ||
     !runtime.systemPath ||

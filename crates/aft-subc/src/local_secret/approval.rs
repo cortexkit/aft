@@ -38,8 +38,10 @@ use aft_net::local_secret::operations::{
 };
 
 mod card_text;
+mod program_input_recovery;
 mod sudo_grants;
 use card_text::encode_card;
+use program_input_recovery::CancelProgramStart;
 use sudo_grants::{SudoGrants, SudoLease};
 
 /// How long AFT's own cards stay open, and a vault's card without a named end.
@@ -59,6 +61,7 @@ struct HeldCard {
     pending: PendingCard,
     /// Set if the card shows the vault's statement.
     vault: Option<VaultCard>,
+    recorded: bool,
     sudo_queue: Option<aft_net::local_secret::approval_wait::ApprovalWaits>,
 }
 
@@ -83,11 +86,12 @@ impl std::ops::Deref for HeldCard {
 }
 
 impl HeldCard {
-    /// End the card with its command. A card with the vault's statement ends
-    /// only when the chat has ended.
+    /// End the card with its command, unless a later command can use its answer.
     async fn withdraw(&self, consent: &dyn Consent) -> Withdrawal {
         match &self.vault {
-            Some(vault) if vault.authorization.is_current(&vault.stamp) => Withdrawal::Replied,
+            Some(vault) if !self.recorded && vault.authorization.is_current(&vault.stamp) => {
+                Withdrawal::Replied
+            }
             _ => consent.withdraw(&self.pending).await,
         }
     }
@@ -97,6 +101,7 @@ impl HeldCard {
 struct VaultRequest {
     consent: SecretConsentRequest,
     expires_at_ms: i64,
+    single_start: bool,
 }
 
 struct PendingCleanup {
@@ -311,6 +316,105 @@ impl Broker {
         }
     }
 
+    pub(crate) async fn program_input(
+        &self,
+        wire: Request,
+    ) -> aft_engine::local_secret::approval::ProgramInputApproval {
+        use aft_net::local_secret::refusal::program_input::Reason;
+        let program = Program::Door;
+        let refusal = |error| match error {
+            Refusal::SecretDeclined { .. } => Reason::Declined,
+            Refusal::SecretApprovalExpired { .. } => Reason::Expired,
+            Refusal::SecretCardLost
+            | Refusal::NothingGiven {
+                reason: NothingGiven::WaitInterrupted,
+                ..
+            } => Reason::Interrupted,
+            other => Reason::Other(other),
+        };
+        aft_net::secret_proxy::protect_secret_process()
+            .map_err(|_| Reason::Other(unavailable()))?;
+        let mut held = None;
+        let mut log = CardLog::default();
+        let mut cleanup = PendingCleanup {
+            card: None,
+            consent: self.consent.clone(),
+            db: self.db.clone(),
+        };
+        self.consent.ready().await.map_err(refusal)?;
+        self.check(program).map_err(refusal)?;
+        let mut cancel = CancelProgramStart::record(self, &wire).map_err(refusal)?;
+        for _ in 0..2 {
+            let answer = match self
+                .ask_vault(&wire, program, held.is_some(), None, Some(&mut cancel))
+                .await
+            {
+                Ok(answer) => answer,
+                Err(error) => {
+                    cancel.refused(&error);
+                    return Err(refusal(error));
+                }
+            };
+            match answer {
+                Answer::Granted(Grant::ProgramInput(value)) => {
+                    cancel.finished();
+                    let approved = self
+                        .approved(value, program, held, log)
+                        .await
+                        .map_err(refusal)?;
+                    cleanup.card.take();
+                    return Ok(approved);
+                }
+                Answer::ProgramInputRefused(reason) => {
+                    if !cancel.saw_card
+                        || matches!(
+                            reason,
+                            Reason::Declined
+                                | Reason::Expired
+                                | Reason::NotListed
+                                | Reason::Changed
+                                | Reason::Refused(_)
+                                | Reason::Unusable
+                                | Reason::StartUsed
+                                | Reason::NoPassword
+                                | Reason::ComputerRemoved
+                                | Reason::Other(Refusal::SecretVaultFeatureOff { .. })
+                                | Reason::Other(Refusal::NothingGiven {
+                                    reason: NothingGiven::VaultRefusedUnasked,
+                                    ..
+                                })
+                        )
+                    {
+                        cancel.finished();
+                    }
+                    return Err(reason);
+                }
+                Answer::ApprovalRequired(approval) if held.is_none() => {
+                    cancel.card(Some(approval.expires_at_ms)).map_err(refusal)?;
+                    let params = vault_card(&self.context, &approval);
+                    let mut vault =
+                        vault_request(&self.context, &approval, program).map_err(refusal)?;
+                    vault.single_start = true;
+                    let result = self
+                        .card(params, None, program, None, Some(vault), None)
+                        .await;
+                    let (_, card, asked) = match result {
+                        Ok(approved) => approved,
+                        Err(error) => {
+                            cancel.refused(&error);
+                            return Err(refusal(error));
+                        }
+                    };
+                    cleanup.card = Some(card.clone());
+                    held = Some(card);
+                    log = asked;
+                }
+                _ => break,
+            }
+        }
+        Err(Reason::Other(nothing(program, NothingGiven::VaultRefused)))
+    }
+
     pub async fn sudo(&self, request: SudoRequest) -> Result<Approved<Material>> {
         validate_card_text(&self.context, Card::Sudo(&request))?;
         aft_net::secret_proxy::protect_secret_process()
@@ -348,7 +452,7 @@ impl Broker {
             }
         };
         let answer = self
-            .ask_vault(&wire, Program::Sudo, false, Some(&lease))
+            .ask_vault(&wire, Program::Sudo, false, Some(&lease), None)
             .await?;
         let (value, card, log) = match answer {
             Answer::Granted(Grant::SudoPassword(value)) => {
@@ -628,7 +732,7 @@ impl Broker {
                 self.check(program)?;
             }
             let answer = match self
-                .ask_vault(&wire, program, approved.is_some(), None)
+                .ask_vault(&wire, program, approved.is_some(), None, None)
                 .await
             {
                 Ok(answer) => answer,
@@ -693,8 +797,8 @@ impl Broker {
     }
 
     /// Ask the vault, and repeat the same request while a card that the vault
-    /// filed itself is open. AFT holds no card for such a wait, so there is
-    /// nothing to withdraw when it ends early.
+    /// filed itself is open. Program-input starts can be cancelled by start ID
+    /// even when the vault, rather than AFT, filed the card.
     /// `approved` says that the person already said yes to a card of AFT.
     async fn ask_vault(
         &self,
@@ -702,7 +806,12 @@ impl Broker {
         program: Program,
         approved: bool,
         sudo_lease: Option<&SudoLease>,
+        mut cancel: Option<&mut CancelProgramStart<'_>>,
     ) -> Result<Answer> {
+        if cancel.is_none() {
+            // Program input already waited before recording its start.
+            self.consent.ready().await?;
+        }
         let mut open_ms = CARD_OPEN_MS;
         let mut wait = VaultCardWait::default();
         let mut deadline = None;
@@ -742,6 +851,9 @@ impl Broker {
             }
             let step = match &reply {
                 VaultReply::Answer(Answer::CardFiled(card)) => {
+                    if let Some(cancel) = &mut cancel {
+                        cancel.card(card.expires_at_ms)?;
+                    }
                     let now = now_ms();
                     let step = wait.card(card, now.max(0) as u64);
                     let previous_end = deadline;
@@ -784,8 +896,17 @@ impl Broker {
             }
             match step {
                 Step::AskAgain => {}
-                Step::Declined => return Err(declined(program)),
-                Step::Expired => return Err(expired(program, open_ms)),
+                Step::Declined | Step::Expired => {
+                    if !matches!(reply, VaultReply::Answer(Answer::CardFiled(_))) {
+                        if let Some(cancel) = &mut cancel {
+                            cancel.finished();
+                        }
+                    }
+                    return Err(match step {
+                        Step::Declined => declined(program),
+                        _ => expired(program, open_ms),
+                    });
+                }
                 Step::GiveUp => {
                     return match reply {
                         VaultReply::Answer(answer) => Ok(answer),
@@ -844,6 +965,7 @@ impl Broker {
             .as_ref()
             .map_or(asked_at_ms + CARD_OPEN_MS, |vault| vault.expires_at_ms);
         let request_id = vault.as_ref().map(|vault| vault.consent.request_id.clone());
+        let recorded = vault.as_ref().is_none_or(|vault| vault.single_start);
         let vault = vault.map(|vault| {
             let authorization = self.authorization.clone();
             (vault.consent, authorization, self.context.stamp.clone())
@@ -890,13 +1012,11 @@ impl Broker {
                     stamp,
                     _hold: consent.hold_vault_card(request).map(Arc::new),
                 });
-                // AFT withdraws the recorded cards when it starts, and a card
-                // with the vault's statement stays open over a restart.
-                let recorded = vault.is_none();
                 let cleanup = PendingCleanup {
                     card: Some(HeldCard {
                         pending: pending.clone(),
                         vault,
+                        recorded,
                         // The vault reuses its signed request; withdrawing that
                         // card would block the same call. Keep the queue only
                         // for ordinary cards that AFT really withdraws.
@@ -1043,7 +1163,7 @@ impl Broker {
         }
         // Keep the approved id until delivery, so a racing revocation can also
         // withdraw a card that Cingulate has just answered.
-        if held.vault.is_none() {
+        if held.recorded {
             self.db
                 .lock()
                 .map_err(|_| ())
@@ -1244,6 +1364,14 @@ fn vault_reply(vault: &dyn SecretUseTransport, request: &Request, approved: bool
     };
     let reply = match reply {
         Ok(reply) => reply,
+        Err(detail)
+            if request.is_program_input()
+                && detail == statement::program_input::MISSING_CAPABILITY =>
+        {
+            return VaultReply::Answer(Answer::ProgramInputRefused(
+                aft_net::local_secret::refusal::program_input::Reason::VaultTooOld,
+            ));
+        }
         Err(detail) => return failed(unavailable(), VaultFault::from_transport(&detail)),
     };
     let answer = statement::decode_answer(request, &reply)
@@ -1253,6 +1381,16 @@ fn vault_reply(vault: &dyn SecretUseTransport, request: &Request, approved: bool
             failed(unavailable(), VaultFault::NoCardSaved)
         }
         Ok(answer) => VaultReply::Answer(answer),
+        Err(
+            refusal @ (Refusal::SecretApprovalUnavailable | Refusal::SecretVaultFeatureOff { .. }),
+        ) if request.is_program_input() => VaultReply::Answer(Answer::ProgramInputRefused(
+            aft_net::local_secret::refusal::program_input::Reason::Other(refusal),
+        )),
+        Err(refusal) if request.is_program_input() => {
+            // The program-input decoder already classified recognized refusals.
+            // A malformed program-input reply must not enter the other reply decoder.
+            failed(refusal, VaultFault::UnreadableReply)
+        }
         Err(refusal) => failed(refusal, statement::fault(&reply)),
     }
 }
@@ -1396,6 +1534,7 @@ fn vault_request(
     Ok(VaultRequest {
         consent: vault_consent(context, approval),
         expires_at_ms: card_end(Some(approval.expires_at_ms), now_ms()),
+        single_start: false,
     })
 }
 
@@ -1413,6 +1552,9 @@ pub(crate) fn install_shell_provider() {
     aft_engine::local_secret::approval::install_provider(Provider {
         consent: production_consent,
         sudo: |sources, request| Box::pin(async move { broker_for(sources).sudo(request).await }),
+        program_input: |sources, request| {
+            Box::pin(async move { broker_for(sources).program_input(request).await })
+        },
         ssh_sign: |sources, request| {
             Box::pin(async move { broker_for(sources).ssh_sign(request).await })
         },
@@ -1437,7 +1579,7 @@ pub(crate) fn install_transport(transport: Arc<dyn crate::subc::ConsentTransport
     });
 }
 
-fn broker_for(sources: aft_engine::local_secret::approval::Broker) -> Broker {
+pub(crate) fn broker_for(sources: aft_engine::local_secret::approval::Broker) -> Broker {
     Broker::new(
         sources.context,
         sources.db,
@@ -1472,6 +1614,17 @@ pub(crate) fn runtime_guard() -> RuntimeGuard {
 /// The transport is installed before recovery; new cards wait for recovery to
 /// finish so an earlier process's card can never authorize a new operation.
 pub(crate) async fn startup(db: CardDb) -> Result<()> {
+    startup_with_vault(db, || {
+        crate::secret::transport::for_start_recovery()
+            .map(|vault| Arc::new(vault) as Arc<dyn SecretUseTransport>)
+    })
+    .await
+}
+
+async fn startup_with_vault(
+    db: CardDb,
+    vault: impl Fn() -> Option<Arc<dyn SecretUseTransport>>,
+) -> Result<()> {
     let (transport, ready, lost) = {
         let runtime = RUNTIME.lock().map_err(|_| unavailable())?;
         let runtime = runtime.as_ref().ok_or_else(unavailable)?;
@@ -1481,41 +1634,65 @@ pub(crate) async fn startup(db: CardDb) -> Result<()> {
             runtime.lost.subscribe(),
         )
     };
-    loop {
-        let transport = transport.clone();
-        let recovery = cards::withdraw_pending(&db, now_ms(), move |card| {
-            let transport = transport.clone();
-            async move {
-                match raw_call(
-                    &transport,
-                    card.scope.selector(),
-                    PathBuf::new(),
-                    String::new(),
-                    "consent.withdraw",
-                    super::sealed_text::release_params(&card.elicitation_id),
-                )
-                .await
-                {
-                    Ok(_)
-                    | Err(
-                        crate::subc::ConsentError::Refused { .. }
-                        | crate::subc::ConsentError::ScopeGone(_),
-                    ) => Withdrawal::Replied,
-                    Err(_) => Withdrawal::Unavailable,
+    // Every start has an ID of its own, so an old one can't authorize a new
+    // one. New questions therefore wait only for AFT's own old cards.
+    let old_starts = async {
+        let mut pause = Duration::from_secs(1);
+        loop {
+            match program_input_recovery::recover(&db, &vault).await {
+                Ok(false) => return,
+                Ok(true) => {}
+                Err(_) => {
+                    tracing::warn!("could not cancel the program-input starts of an earlier run");
+                    return;
                 }
             }
-        })
-        .await
-        .map_err(|_| unavailable())?;
-        if recovery.retry == 0 {
-            ready.send_replace(true);
-            return Ok(());
+            if *lost.borrow() {
+                return;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(30));
         }
-        if *lost.borrow() {
-            return Err(Refusal::SecretCardLost);
+    };
+    let old_cards = async {
+        loop {
+            let transport = transport.clone();
+            let recovery = cards::withdraw_pending(&db, now_ms(), move |card| {
+                let transport = transport.clone();
+                async move {
+                    match raw_call(
+                        &transport,
+                        card.scope.selector(),
+                        PathBuf::new(),
+                        String::new(),
+                        "consent.withdraw",
+                        super::sealed_text::release_params(&card.elicitation_id),
+                    )
+                    .await
+                    {
+                        Ok(_)
+                        | Err(
+                            crate::subc::ConsentError::Refused { .. }
+                            | crate::subc::ConsentError::ScopeGone(_),
+                        ) => Withdrawal::Replied,
+                        Err(_) => Withdrawal::Unavailable,
+                    }
+                }
+            })
+            .await
+            .map_err(|_| unavailable())?;
+            if recovery.retry == 0 {
+                ready.send_replace(true);
+                return Ok(());
+            }
+            if *lost.borrow() {
+                return Err(Refusal::SecretCardLost);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    };
+    let (old_cards, ()) = tokio::join!(old_cards, old_starts);
+    old_cards
 }
 
 pub(crate) fn ready_without_recovery() {
@@ -1596,6 +1773,8 @@ fn raw_call<'a>(
 #[cfg(test)]
 mod tests {
     mod card_log;
+    #[cfg(unix)]
+    mod program_input_recovery;
 
     use super::super::statement::fake::{Duration as VaultDuration, Record, StrictVault};
     use super::*;
@@ -2964,6 +3143,7 @@ mod tests {
                         sudo_queue: None,
                         pending: card,
                         vault: None,
+                        recorded: true,
                     }),
                     CardLog::default(),
                 )
@@ -3622,11 +3802,7 @@ impl Consent for ProductionConsent {
         Some(self.runtime.clone())
     }
 
-    fn request<'a>(
-        &'a self,
-        mut params: Value,
-        key: Option<&'a SealedText>,
-    ) -> ApprovalFuture<'a, String> {
+    fn ready(&self) -> ApprovalFuture<'_, ()> {
         Box::pin(async move {
             let mut ready = self.ready.clone();
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -3640,6 +3816,17 @@ impl Consent for ProductionConsent {
             if *self.lost.borrow() {
                 return Err(Refusal::SecretCardLost);
             }
+            Ok(())
+        })
+    }
+
+    fn request<'a>(
+        &'a self,
+        mut params: Value,
+        key: Option<&'a SealedText>,
+    ) -> ApprovalFuture<'a, String> {
+        Box::pin(async move {
+            self.ready().await?;
             if let Some(key) = key {
                 params
                     .as_object_mut()

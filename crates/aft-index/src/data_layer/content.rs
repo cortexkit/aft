@@ -411,8 +411,20 @@ fn markers_language(path: &Path) -> Option<String> {
 /// The record holding only the TODO markers of `source`, whose comments are
 /// read as `name` (a [`MARKERS_PREFIX`] language without its prefix).
 fn markers_record(source: &[u8], language: &str) -> Result<ContentRecord, ManifestJoinError> {
+    Ok(ContentRecord {
+        language: language.to_string(),
+        extractor_version: EXTRACTOR_VERSION.to_string(),
+        data: RecordBody::Markers,
+        todos: Some(marker_comments(source, language)?),
+    })
+}
+
+fn marker_comments(
+    source: &[u8],
+    language: &str,
+) -> Result<aft_store::content::TodoMarkers, ManifestJoinError> {
     let name = language.strip_prefix(MARKERS_PREFIX).unwrap_or(language);
-    let todos = match TodoLanguage::from_name(name) {
+    Ok(match TodoLanguage::from_name(name) {
         Some(TodoLanguage::Lexical) => todos::markers_lexical(source),
         Some(TodoLanguage::Tree(lang))
             if parsed_text(source)
@@ -427,12 +439,6 @@ fn markers_record(source: &[u8], language: &str) -> Result<ContentRecord, Manife
             todos::markers_from_tree(source, lang, &tree)
         }
         None => return Err(ManifestJoinError::UnsupportedLanguage(language.to_string())),
-    };
-    Ok(ContentRecord {
-        language: language.to_string(),
-        extractor_version: EXTRACTOR_VERSION.to_string(),
-        data: RecordBody::Markers,
-        todos: Some(todos),
     })
 }
 
@@ -454,11 +460,54 @@ pub fn add_config_markers(
     if !matches!(record.data, RecordBody::Config { .. }) {
         return Ok(());
     }
-    if let Some(TodoLanguage::Tree(lang)) = todos::path_todo_language(Path::new(path)) {
-        let tree = parse(source, lang)?;
-        record.todos = Some(todos::markers_from_tree(source, lang, &tree));
+    if let Some(markers) = config_comments(source, Path::new(path))? {
+        record.todos = Some(markers);
     }
     Ok(())
+}
+
+fn config_comments(
+    source: &[u8],
+    path: &Path,
+) -> Result<Option<aft_store::content::TodoMarkers>, ManifestJoinError> {
+    match todos::path_todo_language(path) {
+        Some(TodoLanguage::Tree(lang)) => {
+            let tree = parse(source, lang)?;
+            Ok(Some(todos::markers_from_tree(source, lang, &tree)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Reads the same comments as a full extraction, without assembling symbols,
+/// calls or dead-code facts just to answer a TODO query.
+pub(super) fn source_todos(
+    source: &[u8],
+    language: &str,
+    path: &Path,
+) -> Result<Option<aft_store::content::TodoMarkers>, ManifestJoinError> {
+    super::grammar::request(language)?;
+    #[cfg(any(test, feature = "test-support"))]
+    if super::grammar::extraction_for_test(source) == Some(super::grammar::TestExtraction::Failure)
+    {
+        return Err(ManifestJoinError::UnsupportedLanguage(language.into()));
+    }
+    if is_config_language(language) {
+        // A bad comment grammar does not invalidate a resolver's config.
+        return Ok(config_comments(source, path).unwrap_or(None));
+    }
+    if language.starts_with(MARKERS_PREFIX) {
+        return marker_comments(source, language).map(Some);
+    }
+    let lang = join::language_id(language)
+        .ok_or_else(|| ManifestJoinError::UnsupportedLanguage(language.to_string()))?;
+    let tree = if lang == LangId::SystemVerilog {
+        crate::parser::downloaded::parse_hdl(path, parsed_text(source)?)
+            .map_err(join::extraction_error)?
+    } else {
+        parse(source, lang)?
+    };
+    Ok(Some(todos::markers_from_tree(source, lang, &tree)))
 }
 
 /// Extracts the record of `source` in `language` (as [`language_for`]
@@ -1190,6 +1239,45 @@ fn blob_ref_kind(kind: RefKind) -> BlobRefKind {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_todos_match_full_extraction_markers() {
+        for (path, language, source) in [
+            (
+                "lib.rs",
+                "rust",
+                "// TODO(reader): keep this\nconst S: &str = \"BUG: not a comment\";",
+            ),
+            (
+                "main.java",
+                "java",
+                "class Main { /* FIXME: keep this */ String s = \"TODO: not a comment\"; }",
+            ),
+            (
+                "Cargo.toml",
+                "config-toml",
+                "# HACK: keep this\n[workspace]\nmembers = []\n",
+            ),
+            ("opaque.h", "markers-lexical", "// TODO: keep this\n"),
+        ] {
+            let source = source.as_bytes();
+            let mut record = super::extract(source, language).unwrap();
+            super::add_config_markers(&mut record, path, source).unwrap();
+            assert!(
+                record
+                    .todos
+                    .as_ref()
+                    .and_then(|markers| markers.items.as_ref())
+                    .is_some_and(|items| items.len() == 1),
+                "{path}"
+            );
+            assert_eq!(
+                super::source_todos(source, language, std::path::Path::new(path)).unwrap(),
+                record.todos,
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn graph_version_includes_downloaded_extension_even_without_a_parse() {
         use aft_store::checkout::{CheckoutState, PathKind, PathRecord, StatEvidence};

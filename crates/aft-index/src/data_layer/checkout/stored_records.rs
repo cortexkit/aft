@@ -1,7 +1,7 @@
 //! Content lookup shared by cold builds and call-graph refreshes.
 
 use super::{known_sections, Checkout, DataError, Extracted};
-use aft_store::content::{ContentRecord, ContentSegment, EncodedRecord, RecordKey};
+use aft_store::content::{ContentRecord, ContentSegment, EncodedRecord, RecordKey, TodoMarkers};
 use aft_store::family::Snapshot;
 use aft_store::segment::Segment;
 use std::collections::HashMap;
@@ -40,6 +40,16 @@ impl StoredRecords {
             content.record(ordinal).ok()
         })
     }
+
+    /// Reads the TODO portion of a matching family record, without loading
+    /// its body. The outer option distinguishes a miss from no markers.
+    pub(super) fn todos(&self, key: RecordKey) -> Option<Option<TodoMarkers>> {
+        self.segments.iter().rev().find_map(|segment| {
+            let content = ContentSegment::open(segment).ok().flatten()?;
+            let ordinal = content.find(key).ok().flatten()?;
+            content.todos(ordinal).ok()
+        })
+    }
 }
 
 impl Checkout {
@@ -64,7 +74,7 @@ impl Checkout {
             .changes
             .values()
             .filter_map(|change| match change.content.peek() {
-                Some(Extracted::Parse(key, _, record)) => Some((key.clone(), Arc::clone(record))),
+                Some(Extracted::Parse(key, record)) => Some((key.clone(), Arc::clone(record))),
                 _ => None,
             })
             .collect()

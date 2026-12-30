@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as bridge from "@cortexkit/aft-bridge";
+import { SubcClient, SubcError } from "@cortexkit/subc-client";
 /**
  * Pi plugin init must never execute the `aft` binary on the host thread.
  *
@@ -29,6 +30,7 @@ import * as bridge from "@cortexkit/aft-bridge";
  */
 import { linkCachedExecutable } from "../../../aft-bridge/src/__tests__/test-utils/cached-executable.js";
 import { acquireEnv } from "../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
+import { RetirementStandIn } from "../../../aft-bridge/src/__tests__/test-utils/retirement-stand-in.js";
 import { writeBinaryIdentitySidecar } from "../../../aft-bridge/src/binary-identity.js";
 
 type PiPlugin = typeof import("../index.js").default;
@@ -185,6 +187,54 @@ describe.serial.skipIf(process.platform === "win32")(
       expect(existsSync(execLog)).toBe(false);
     });
 
+    test("the Pi extension uses its binary and shows a notice when the service retires the bind", async () => {
+      const connection = join(tempDir, "retired-service.json");
+      writeFileSync(connection, "{}");
+      writeUserConfig({
+        lsp: { auto_install: false },
+        indexes: { semantic: false },
+        subc: { connection_file: connection },
+      });
+      const service = new RetirementStandIn();
+      service.bindError = new SubcError("plugins have retired", "plugin_retired");
+      spyOn(SubcClient, "connect").mockResolvedValue(service.asClient());
+      const resolveBinary = spyOn(bridge, "findBinarySync").mockReturnValue(cachedAft);
+      const standalone = spyOn(bridge.BinaryBridge.prototype, "toolCall").mockResolvedValue({
+        success: true,
+        text: "Pi's own program",
+      });
+      const notices: string[] = [];
+      const pi = Object.assign(makePi(), {
+        ui: { notify: (message: string) => notices.push(message) },
+      });
+      let read: Parameters<typeof pi.registerTool>[0] | undefined;
+      pi.registerTool = (tool) => {
+        if (tool.name === "read") read = tool;
+      };
+      let shutdown: (() => Promise<void>) | undefined;
+      pi.on = ((event: string, handler: () => Promise<void>) => {
+        if (event === "session_shutdown") shutdown = handler;
+      }) as typeof pi.on;
+      await (await loadPlugin())(pi);
+      try {
+        expect(resolveBinary).not.toHaveBeenCalled();
+        if (!read) throw new Error("Pi did not register read");
+        const reply = await read.execute("call", { path: "file.txt" }, undefined, undefined, {
+          cwd: process.cwd(),
+          hasUI: false,
+        } as Parameters<typeof read.execute>[4]);
+        expect(reply.content).toContainEqual({ type: "text", text: "Pi's own program" });
+        expect(standalone).toHaveBeenCalledTimes(1);
+        expect(service.requests).toEqual([]);
+        expect(resolveBinary).toHaveBeenCalledTimes(1);
+        expect(notices.filter((message) => message.includes("now runs AFT 1.0"))).toEqual([
+          "The CortexKit service now runs AFT 1.0, which this plugin can't use. AFT goes on with its own program. To move to the new version, run `ck setup --with aft`.",
+        ]);
+      } finally {
+        await shutdown?.();
+      }
+    });
+
     test("missing binary instructions tell Pi users to install aft-pi", async () => {
       rmSync(cachedAft, { force: true });
       spyOn(globalThis, "fetch").mockImplementation(async () => {
@@ -279,7 +329,16 @@ describe.serial.skipIf(process.platform === "win32")(
         ...(scenario === "OMP with marker" ? { registerFileWriteFallback: () => {} } : {}),
       });
 
+      const shared = globalThis as Record<symbol, unknown>;
+      const stepsAside = Symbol.for("cortexkit.steps-aside/v1");
+      // An earlier start in this process stepped aside.
+      shared[stepsAside] = new Set(["@cortexkit/aft-pi"]);
       await (await loadPlugin())(pi);
+      const announced = shared[stepsAside];
+      delete shared[stepsAside];
+      if (scenario !== "OMP with marker") {
+        expect(announced).toEqual(new Set(scenario === "Pi takeover" ? ["@cortexkit/aft-pi"] : []));
+      }
       if (scenario === "Pi takeover") {
         expect(notify.mock.calls).toEqual([
           [

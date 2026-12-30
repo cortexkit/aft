@@ -1533,6 +1533,14 @@ pub(super) fn finalized_bash_result(
         session_id,
         allow_bg_completions,
     );
+    crate::response_finalize::append_bash_conflict_hint(
+        &mut text,
+        &response,
+        ctx.bash_background(),
+        session_id,
+        "bash",
+        format_context.bash_conflicts_tool,
+    );
     ctx.bash_background().capture_display_reply(&response.data);
     ToolCallResult { text, response }
 }
@@ -2585,9 +2593,11 @@ fn submit_admitted_bash(
         );
     }
     let submit_cancel = spawn_cancel.clone();
-    let escape_cancel = super::consent::sandbox_escape::argument(&arguments)
-        .is_some()
-        .then(|| cancel.clone());
+    let escape_cancel = (super::consent::sandbox_escape::argument(&arguments).is_some()
+        && secret_identity
+            .as_ref()
+            .is_some_and(|identity| super::consent::sandbox_escape::active(&spawn_ctx, identity)))
+    .then(|| cancel.clone());
     let permissions_granted = permissions_granted.filter(|granted| {
         !granted.is_empty()
             || program_call
@@ -2706,14 +2716,19 @@ fn submit_admitted_bash(
                     // A worker's sandbox escape honors `bash_permissions`, and the
                     // consent layer asks the person its shell questions through
                     // Cingulate, so it never counts as a call without a responder.
-                    let worker_escape = worker_jail && translated.args.contains_key("escape_sandbox");
+                    let worker_escape = worker_jail && escape_cancel.is_some();
                     let no_shell_permission_responder = no_shell_permission_responder && !worker_escape;
                     if let Some(grants) = permissions_granted {
                         // Programs and worker escapes honor `bash_permissions`.
                         // Every head keeps the scanner, including a head whose
                         // route has nobody to answer shell questions: its
                         // outside-project and host deny rules still apply.
-                        if (!program_call && !worker_escape) || matches!(bind_trust, BindTrust::Untrusted) {
+                        #[cfg(unix)]
+                        let input = translated.args.get("command").and_then(Value::as_str)
+                            .is_some_and(aft_engine::local_secret::password_approval::is_input_command);
+                        #[cfg(not(unix))]
+                        let input = false;
+                        if (!program_call && !worker_escape && !input) || matches!(bind_trust, BindTrust::Untrusted) {
                             translated.args.insert("permissions_requested".to_string(), Value::Bool(true));
                         }
                         let head = !program_call
@@ -2777,12 +2792,17 @@ fn submit_admitted_bash(
                                 &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, allow_bg_completions, &mut repeat_for_spawn);
                         }
                     }
-                    if program_approval {
-                        if let Some(key) = &ledger_key {
-                            if let Err(response) = super::tool_provider::begin_approved_call(ctx, key, &request_id_for_spawn, secret_identity.as_ref().expect("program approval has an authenticated identity")) {
-                                return finish_bash_spawn_immediate(response, ctx, &session_for_spawn,
-                                    &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, allow_bg_completions, &mut repeat_for_spawn);
-                            }
+                    if let Some(key) = &ledger_key {
+                        let begun = if program_approval {
+                            super::tool_provider::begin_approved_call(ctx, key, &request_id_for_spawn, secret_identity.as_ref().expect("program approval has an authenticated identity"))
+                        } else if let Some(identity) = secret_identity.as_ref().filter(|_| follows_approval) {
+                            super::tool_provider::begin_answered_call(ctx, key, &request_id_for_spawn, identity)
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(response) = begun {
+                            return finish_bash_spawn_immediate(response, ctx, &session_for_spawn,
+                                &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, allow_bg_completions, &mut repeat_for_spawn);
                         }
                     }
                     let _display = super::rich_ui::display::enter(ledger_key.as_ref());
@@ -2797,7 +2817,7 @@ fn submit_admitted_bash(
                                 super::settings::record_settings_edits(ctx, identity, bind_trust)
                             });
                             let _awaited = awaited_for_spawn.as_ref().map(|item| item.prepare(ctx.bash_background()));
-                            let _can_ask = super::consent::sandbox_escape::offered_scope(ctx, secret_identity.as_ref());
+                            let _can_ask = super::consent::sandbox_escape::offered_scope(ctx, secret_identity.as_ref(), schema_pin.as_deref());
                             let _head_default = super::consent::sandbox_escape::head_launch_scope(ctx, secret_identity.as_ref(), worker_jail);
                             // Check restoration after both guards drop.
                             #[cfg(test)]
@@ -6605,7 +6625,7 @@ mod grant_path_tests {
                 response
                     .data
                     .to_string()
-                    .contains("Detached because a user message arrived"),
+                    .contains("Detached because a message arrived"),
                 wait,
                 "{response:?}"
             );

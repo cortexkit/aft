@@ -156,7 +156,7 @@ async fn pong_overtakes_saturated_bulk_without_losing_any_terminal() {
     };
     let (mut daemon, module_stream) = tokio::io::duplex(1024 * 1024);
     let module_gate = gate.clone();
-    let module = std::thread::spawn(move || {
+    let module = crate::subc::task_scope_runtime::spawn_module_loop(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

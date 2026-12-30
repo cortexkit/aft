@@ -843,6 +843,24 @@ impl TrackedConnection {
         self.store
     }
 
+    /// Keep this connection from changing a file that SQLite called damaged,
+    /// by a statement or by the checkpoint that closing it would run.
+    pub(crate) fn stop_writes(&self) {
+        self.background_close.store(false, Ordering::Relaxed);
+        for result in [
+            self.pragma_update(None, "query_only", true),
+            self.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            )
+            .map(|_| ()),
+        ] {
+            if let Err(error) = result {
+                tracing::warn!(error = %error, "could not close a damaged database to writes");
+            }
+        }
+    }
+
     pub(super) fn compression_fold_revision(&self) -> u64 {
         self.compression_fold_revision
     }
@@ -924,6 +942,7 @@ impl TrackedConnection {
         store: SqliteStore,
         root_id: impl Into<String>,
     ) -> rusqlite::Result<Self> {
+        super::damage::watch();
         let protected = connection.path().is_some_and(|path| {
             !path.is_empty() && crate::production_storage::protected(Path::new(path))
         });

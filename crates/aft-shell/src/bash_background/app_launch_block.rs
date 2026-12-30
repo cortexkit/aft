@@ -8,7 +8,14 @@
 use super::persistence::PersistedTask;
 
 /// The line that AFT adds to the result of a command that failed this way.
-pub const NOTICE: &str = "AFT's sandbox blocks opening apps, files and links from this shell. If you need it, run the command again with escape_sandbox.";
+pub const NOTICE: &str = "AFT's sandbox blocks opening apps, files and links from this shell.";
+
+pub(super) fn notice(advice: super::closed_login::EscapeAdvice) -> String {
+    advice.explain(
+        NOTICE.to_owned(),
+        "If you need it, run the command again with escape_sandbox.",
+    )
+}
 
 /// Whether the command's sandbox keeps it from opening things. `mounts` says
 /// whether bubblewrap ran, if AFT knows.

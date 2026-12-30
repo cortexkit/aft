@@ -145,6 +145,18 @@ pub(super) fn start_claim_services(
 // module loop and its callees need headroom even with their futures boxed.
 pub const MODULE_RUNTIME_STACK_BYTES: usize = 16 * 1024 * 1024;
 
+/// A test's module loop on a thread of its own, with the stack that it has in
+/// AFT. A plain test thread has 2 MiB, which a debug build can overflow.
+#[cfg(test)]
+pub(super) fn spawn_module_loop<T: Send + 'static>(
+    run: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::Builder::new()
+        .stack_size(MODULE_RUNTIME_STACK_BYTES)
+        .spawn(run)
+        .unwrap()
+}
+
 pub(super) fn with_module_runtime_stack<T: Send>(run: impl FnOnce() -> T + Send) -> io::Result<T> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()

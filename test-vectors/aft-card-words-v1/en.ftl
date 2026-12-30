@@ -121,19 +121,19 @@ permission_write_file = Covers reading and changing this file only.
 permission_write_tree = Covers reading and changing everything in this folder and the folders in it. Places that are always closed, such as saved logins, stay closed.
 
 # Warning in the note under the command on a sandbox escape card for a program with all of the person's login privileges.
-program_door_can_change_whole_login = `{ $program }` can change everything that your login can change.
+program_door_can_change_whole_login = "{ $program }" can change everything that your login can change.
 
 # Warning in the note under the command on a sandbox escape card for a program that can open any folder.
-program_door_can_open_any_folder = `{ $program }` can open any folder on this computer for a command.
+program_door_can_open_any_folder = "{ $program }" can open any folder on this computer for a command.
 
 # Last line of the note on a sandbox escape card when a previously allowed program has changed.
-program_door_pin_changed = `{ $program }` has changed since you allowed it.
+program_door_pin_changed = "{ $program }" has changed since you allowed it.
 
 # Warning in the note under the command on a sandbox escape card for a program that can run project code.
-program_door_runs_project_code = `{ $program }` runs files from this project. With "Always allow", a Fonso can run anything outside the sandbox through it.
+program_door_runs_project_code = "{ $program }" runs files from this project. With "Always allow", a Fonso can run anything outside the sandbox through it.
 
 # Warning in the note under the command on a sandbox escape card for a program that can run project code, when the card does not offer to allow it always.
-program_door_runs_project_files = `{ $program }` runs files from this project.
+program_door_runs_project_files = "{ $program }" runs files from this project.
 
 # Note below an outside-the-sandbox command when a Fonso could change a program it might start.
 sandbox_escape_agent_writable = You're asked each time, because a Fonso could change a program that this command may start.

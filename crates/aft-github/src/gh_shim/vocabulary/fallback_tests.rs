@@ -10,6 +10,7 @@ const V1_1: &[u8] = include_bytes!("../../../fixtures/gh_shim/github-vocabulary-
 const V1_3: &[u8] = include_bytes!("../../../fixtures/gh_shim/github-vocabulary-v1.3.json");
 /// The vocabulary v1.5 that preceded the comment deletion actions.
 const V1_5: &[u8] = include_bytes!("../../../fixtures/gh_shim/github-vocabulary-v1.5.json");
+const V1_6: &[u8] = include_bytes!("../../../fixtures/gh_shim/github-vocabulary-v1.6.json");
 /// Repository reads with the kind they select, or "refused". The provider runs
 /// the same file against its own matcher. It was written for v1.3; none of its
 /// reads has a path that a later vocabulary denies.
@@ -357,7 +358,7 @@ fn formats_with_and_without_a_fallback_are_told_apart() {
     for format in [
         "github-vocabulary/v1.2",
         "github-vocabulary/v1.30",
-        "github-vocabulary/v1.7",
+        "github-vocabulary/v1.8",
     ] {
         without["kind"] = json!(format);
         assert_eq!(
@@ -521,8 +522,12 @@ fn v1_6_preserves_every_v1_5_action_and_adds_comment_deletion() {
         format!("{:x}", Sha256::digest(V1_5)),
         "0c28061ded9c6217d032a0fcb8356bfa7b3852ae1807258ca4fa82c3cda5eab9"
     );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(V1_6)),
+        "0ab1a79e3ea410beb61786353568f1359e33eb39d86efbaffc39a2d18611b3d7"
+    );
     let before: Value = serde_json::from_slice(V1_5).unwrap();
-    let now = document();
+    let now: Value = serde_json::from_slice(V1_6).unwrap();
     assert_eq!(now["kind"], "github-vocabulary/v1.6");
 
     for list in ["actions", "kinds", "groups"] {
@@ -579,7 +584,7 @@ fn v1_6_preserves_every_v1_5_action_and_adds_comment_deletion() {
     );
 
     let before_vocab = Vocabulary::load(V1_5).unwrap();
-    let now_vocab = loaded().unwrap();
+    let now_vocab = Vocabulary::load(V1_6).unwrap();
     assert_eq!(before_vocab.actions.len() + 2, now_vocab.actions.len());
     for (id, action) in &before_vocab.actions {
         let now_action = &now_vocab.actions[id];
@@ -612,6 +617,27 @@ fn v1_6_preserves_every_v1_5_action_and_adds_comment_deletion() {
             case["request"]
         );
     }
+}
+
+#[test]
+fn v1_7_preserves_every_v1_6_action_kind_and_group() {
+    let before: Value = serde_json::from_slice(V1_6).unwrap();
+    let now = document();
+    assert_eq!(now["kind"], "github-vocabulary/v1.7");
+    for (list, added) in [("actions", 1), ("kinds", 3), ("groups", 1)] {
+        let before_items = before[list].as_array().unwrap();
+        let now_items = now[list].as_array().unwrap();
+        assert_eq!(now_items.len(), before_items.len() + added, "{list}");
+        for item in before_items {
+            assert!(
+                now_items.contains(item),
+                "v1.6 {list} entry changed: {item}"
+            );
+        }
+    }
+    assert!(now["groups"].as_array().unwrap().iter().any(|group| {
+        group["id"] == "github.group.label_issues" && group["members"] == json!(["issue_label"])
+    }));
 }
 
 #[test]

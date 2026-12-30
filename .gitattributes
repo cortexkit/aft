@@ -151,3 +151,4 @@ crates/aft-index/tests/fixtures/graph_segment/** binary
 crates/aft-compress/tests/fixtures/** text eol=lf
 # The cause list is compared byte for byte with what `aft --causes` prints.
 causes-aft.json -text
+crates/aft-subc/tests/consent/fixtures/folder-choice-v1-pretag/** -text

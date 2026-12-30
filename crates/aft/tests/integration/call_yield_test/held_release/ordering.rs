@@ -121,7 +121,7 @@ fn held_release_entry_is_the_live_person_handoff_reply() {
 
         let text = released["content"][0]["text"].as_str().unwrap();
         assert!(
-            text.contains("Detached because a user message arrived.")
+            text.contains("Detached because a message arrived.")
                 && text.contains("(the `timeout` you passed)"),
             "the release must name the task's kill deadline: {text}"
         );
@@ -200,7 +200,7 @@ fn completion_inside_the_release_commit_window_notifies_once() {
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert!(entries[0]["result"]["content"]
             .to_string()
-            .contains("Detached because a user message arrived."));
+            .contains("Detached because a message arrived."));
 
         let mut count = 0;
         let until = Instant::now() + Duration::from_secs(15);
@@ -274,7 +274,7 @@ fn held_release_after_a_withdrawal_is_unknown_call() {
         assert!(
             !result
                 .to_string()
-                .contains("Detached because a user message arrived."),
+                .contains("Detached because a message arrived."),
             "a withdrawn call must not be released: {result}"
         );
         assert_eq!(
@@ -508,7 +508,7 @@ fn confirmed_scope_end_inside_the_release_window_keeps_one_entry() {
         assert_eq!(row.state, aft::db::call_ledger::State::Settled);
         let terminal = String::from_utf8(row.frame.expect("terminal frame").body).unwrap();
         assert!(
-            terminal.contains("Detached because a user message arrived."),
+            terminal.contains("Detached because a message arrived."),
             "the committed release must stay the call's one terminal entry: {terminal}"
         );
         send_connection_goodbye(stream).await;

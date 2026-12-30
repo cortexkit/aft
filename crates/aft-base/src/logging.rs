@@ -271,6 +271,13 @@ pub fn capture_log_lines_into<R>(capture: Arc<Mutex<Vec<String>>>, f: impl FnOnc
     // Keep the test representative of a libtest process where another test
     // may already have installed the global logger.
     let _ = env_logger::builder().is_test(true).try_init();
+    // While `tracing` knows of a single subscriber, it asks only the thread
+    // that first reaches a log call whether anybody wants its events, and keeps
+    // that answer for the whole process. Another test's thread, which doesn't
+    // capture, would switch the call off for this one. A second subscriber
+    // that never goes away makes it ask all of them.
+    static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    SECOND.get_or_init(|| tracing::Dispatch::new(frontend::EventSubscriber::default()));
     let previous = LOG_LINE_CAPTURE.with(|slot| slot.replace(Some(capture)));
     let result = tracing::subscriber::with_default(frontend::EventSubscriber::default(), f);
     LOG_LINE_CAPTURE.with(|slot| slot.replace(previous));

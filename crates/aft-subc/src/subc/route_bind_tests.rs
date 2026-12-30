@@ -120,6 +120,7 @@ async fn route_bind_ack_precedes_route_egress_in_writer_queue() {
         route,
         identity,
         bind_root_id: root.clone(),
+        bind_log: None,
         inserted_new_actor: false,
         expected_snapshot_id: None,
         gh_shim_enabled: false,
@@ -262,6 +263,7 @@ async fn answered_route_bind_is_counted_in_the_bind_ack_window() {
         route,
         identity,
         bind_root_id: root.clone(),
+        bind_log: None,
         inserted_new_actor: false,
         expected_snapshot_id: None,
         gh_shim_enabled: false,
@@ -3106,7 +3108,10 @@ fn unchanged_bind_passes_a_waiting_settings_change_and_then_follows_it() {
         still_in_force,
         "the unchanged bind saw the settings in force"
     );
-    assert_eq!(in_force.file_access.outside_project, OutsideProject::Ask);
+    assert_eq!(
+        in_force.file_access.outside_project,
+        OutsideProject::AskToChange
+    );
 
     let changing = changing.blocking_recv().unwrap();
     assert!(changing.success, "{}", changing.data);

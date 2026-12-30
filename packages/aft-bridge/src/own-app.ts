@@ -8,7 +8,7 @@ export type OwnApp = "opencode2" | "pi";
 
 export type OwnAppDecision =
   | { kind: "continue"; debug?: string }
-  | { kind: "step-aside"; message: string };
+  | { kind: "step-aside"; state: keyof typeof MESSAGES; message: string };
 
 const CONTINUE = { kind: "continue" } as const;
 const MAX_FILE_BYTES = 16 * 1024;
@@ -112,7 +112,7 @@ async function decideOwnApp(
   const settings = await settingsIdentity(settingsDir, signal);
   for (const dir of config_dirs) {
     if ((await settingsIdentity(dir, signal)) === settings) {
-      return { kind: "step-aside", message: MESSAGES[state] };
+      return { kind: "step-aside", state, message: MESSAGES[state] };
     }
   }
   return CONTINUE;

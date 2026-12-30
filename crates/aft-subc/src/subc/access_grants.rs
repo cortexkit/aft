@@ -760,6 +760,9 @@ impl PolicySnapshot {
         // are installed here rather than while the database lock is held.
         let mut grants = self.grants;
         grants.extend(self.handed_over.resolve());
+        // The shared temp folder permission is only for the head's own file
+        // tools. A parent snapshot can only lend ordinary file permissions.
+        grants.retain(|grant| !crate::access_policy::temp::is_shared_subtree(grant));
         policy.install_scope_grants(grants, self.role);
         // A parent link names a session, not what kind it is. Without a row
         // that says it is a main agent, `allow` doesn't count for it.

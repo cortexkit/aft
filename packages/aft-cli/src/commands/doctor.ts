@@ -17,6 +17,7 @@ import {
   NPM_INSTALL_TIMEOUT_MS,
   npmInvocation,
   npmSpawnEnv,
+  pluginRetirementNotice,
   type ResolvedNpm,
   resolveCortexKitUserConfigReadPath,
   resolveNpm,
@@ -449,6 +450,16 @@ export async function runDoctor(options: DoctorOptions): Promise<number> {
       log.info(`  plugin registered: ${h.pluginRegistered ? "yes" : "no"}`);
     }
     log.info(`  plugin version: ${describePluginVersion(h.pluginCache)}`);
+    if (h.subcPluginRetired) {
+      if (h.kind === "opencode" && hostDetection?.status === "ambiguous") {
+        log.info(`  OpenCode 1: ${pluginRetirementNotice(false)}`);
+        log.info(`  OpenCode 2: ${pluginRetirementNotice(true)}`);
+      } else {
+        log.info(
+          `  ${pluginRetirementNotice(h.kind === "pi" || (hostDetection?.status === "v2" && h.kind === "opencode"))}`,
+        );
+      }
+    }
     if (!h.aftConfig.enabled) {
       log.info(
         `  AFT disabled by config${h.aftConfig.enabledSource ? ` (${h.aftConfig.enabledSource})` : ""}; plugin will stay inert`,

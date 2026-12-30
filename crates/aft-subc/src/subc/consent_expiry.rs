@@ -17,6 +17,7 @@ use tokio::sync::watch;
 
 #[path = "consent_expiry/orphaned_escape.rs"]
 mod orphaned_escape;
+pub(super) use orphaned_escape::{attach_escape_retry, link_escape_card};
 
 /// An agent that asked has ended its turn and waits for the answer, and nobody
 /// tells it that AFT took the question back. So a question stays long enough for
@@ -201,6 +202,7 @@ struct Candidate {
     last_use: i64,
     /// The card needs no withdrawal; the row only waited for a repeat of its call.
     left: bool,
+    ended_call: Option<String>,
 }
 
 fn candidates(
@@ -208,40 +210,48 @@ fn candidates(
     cursor: i64,
     limit: i64,
     before_restart: Option<i64>,
+    ended_only: bool,
 ) -> rusqlite::Result<Vec<Candidate>> {
     let mut stmt = conn.prepare(
-        "SELECT rowid,owner,scope_ref,epoch,args_hash,call_key,elicitation_id,created_at,holder IS ?3
+        "SELECT rowid,owner,scope_ref,epoch,args_hash,call_key,elicitation_id,created_at,holder IS ?3,
+                CASE WHEN json_extract(pending,'$._aft_ledger.withdraw')=1
+                     THEN json_extract(pending,'$._aft_ledger.key') END AS ended_call
          FROM access_asks WHERE rowid>?1 AND call_key IS NOT NULL
-         AND ((?4 IS NULL AND (json_extract(pending,'$.mode') IN ('read','write') OR holder IS ?3))
-              OR (?4 IS NOT NULL AND created_at<=?4 AND holder IS NOT ?3
-                  AND elicitation_id IS NOT NULL AND json_extract(pending,'$.escapes_level') IS NOT NULL))
+         AND ((NOT ?5 AND ?4 IS NULL AND (json_extract(pending,'$.mode') IN ('read','write') OR holder IS ?3))
+              OR ((?5 AND ended_call IS NOT NULL OR NOT ?5 AND created_at<=?4 AND ended_call IS NULL)
+                  AND holder IS NOT ?3 AND elicitation_id IS NOT NULL
+                  AND json_extract(pending,'$.escapes_level') IS NOT NULL))
          ORDER BY rowid LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![cursor, limit, asks::LEFT, before_restart], |row| {
-        let epoch: String = row.get(3)?;
-        let epoch = epoch.parse().map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                3,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })?;
-        Ok(Candidate {
-            rowid: row.get(0)?,
-            key: AskKey {
-                scope: ScopeKey {
-                    owner: row.get(1)?,
-                    scope_ref: row.get(2)?,
-                    epoch,
+    let rows = stmt.query_map(
+        params![cursor, limit, asks::LEFT, before_restart, ended_only],
+        |row| {
+            let epoch: String = row.get(3)?;
+            let epoch = epoch.parse().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            Ok(Candidate {
+                rowid: row.get(0)?,
+                key: AskKey {
+                    scope: ScopeKey {
+                        owner: row.get(1)?,
+                        scope_ref: row.get(2)?,
+                        epoch,
+                    },
+                    args_hash: row.get(4)?,
                 },
-                args_hash: row.get(4)?,
-            },
-            call_key: row.get(5)?,
-            elicitation: row.get(6)?,
-            last_use: row.get(7)?,
-            left: row.get(8)?,
-        })
-    })?;
+                call_key: row.get(5)?,
+                elicitation: row.get(6)?,
+                last_use: row.get(7)?,
+                left: row.get(8)?,
+                ended_call: row.get(9)?,
+            })
+        },
+    )?;
     rows.collect()
 }
 
@@ -331,7 +341,7 @@ impl Sweep {
         let deadline = now() + budget;
         let cutoff = time.wall_ms.saturating_sub(IDLE_MS);
         let cursor = self.cursor;
-        let rows = blocking(db, move |conn| candidates(conn, cursor, limit, None)).await?;
+        let rows = blocking(db, move |conn| candidates(conn, cursor, limit, None, false)).await?;
         let end = (rows.len() as i64) < limit;
         for row in rows {
             if now() >= deadline {
@@ -538,6 +548,7 @@ pub fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
                     continue;
                 }
                 _ = interval.tick() => {},
+                _ = crate::db::call_ledger::approval_cards::WAKE.notified() => {},
             }
             if db.is_none() {
                 let app = Arc::clone(&app);
@@ -556,6 +567,7 @@ pub fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
                             super::secret_consent::recover_local_cards(&db, pending).map(Box::pin);
                         Some(db)
                     }
+                    Ok(Err(crate::db::OpenError::Damaged(_))) => None,
                     Ok(Err(error)) => {
                         log::warn!("idle consent sweep could not open aft.db: {error}");
                         None

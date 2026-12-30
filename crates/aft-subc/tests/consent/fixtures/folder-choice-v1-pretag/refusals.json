@@ -1,0 +1,868 @@
+{
+  "above-home": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[1]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "above-home",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/**",
+          "/Users/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "command": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"operation\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "command",
+        "command": "ls",
+        "kind": "tool_permission",
+        "operation": "exec",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/**",
+          "/Users/alice/Work/orchard/plans/2027/may/**",
+          "/Users/alice/Work/orchard/plans/2027/**",
+          "/Users/alice/Work/orchard/plans/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "disjoint": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[1]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "disjoint",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard-other/**",
+          "/Users/alice/Work/orchard/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "drive-root": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[1]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "drive-root",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "C:\\Users\\zoe\\**",
+          "C:\\**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "duplicate": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[1]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "duplicate",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/orchard/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "empty-scopes": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "empty-scopes",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "glob-folder": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[0]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "glob-folder",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/*/plans/**",
+          "/Users/alice/Work/orchard/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "kind-of-suggestion": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"suggested_is\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "kind-of-suggestion",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/**",
+          "/Users/alice/Work/orchard/plans/2027/may/**",
+          "/Users/alice/Work/orchard/plans/2027/**",
+          "/Users/alice/Work/orchard/plans/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/**"
+        ],
+        "suggested_is": "workspace",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "macos": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "kind": "macos_permission",
+        "scopes": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/**",
+          "/Users/alice/Work/orchard/plans/2027/may/**",
+          "/Users/alice/Work/orchard/plans/2027/**",
+          "/Users/alice/Work/orchard/plans/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/**"
+        ]
+      }
+    }
+  },
+  "not-a-tree": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[0]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "not-a-tree",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/plans/*",
+          "/Users/alice/Work/orchard/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "not-list": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "not-list",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": null,
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "not-string": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[0]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "not-string",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          42,
+          "/Users/alice/Work/orchard/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "one-scope": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "one-scope",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "pattern-mismatch": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"pattern\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "pattern-mismatch",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/elsewhere/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/**",
+          "/Users/alice/Work/orchard/plans/2027/may/**",
+          "/Users/alice/Work/orchard/plans/2027/**",
+          "/Users/alice/Work/orchard/plans/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "quick-session": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "quick-session",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/**",
+          "/Users/alice/Work/orchard/plans/2027/may/**",
+          "/Users/alice/Work/orchard/plans/2027/**",
+          "/Users/alice/Work/orchard/plans/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "relative-folder": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[0]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "relative-folder",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "orchard/plans/**",
+          "/Users/alice/Work/orchard/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "share-root": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[1]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "share-root",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "\\\\server\\share\\garden\\**",
+          "\\\\server\\share\\**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "suggestion-without-scopes": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"suggested_is\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "suggestion-without-scopes",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "the-home": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[1]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "the-home",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "too-many": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "too-many",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/orchard/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "unix-root": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[1]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "unix-root",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/**",
+          "/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "unnamed-file": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"paths\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "unnamed-file",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/**",
+          "/Users/alice/Work/orchard/plans/2027/may/**",
+          "/Users/alice/Work/orchard/plans/2027/**",
+          "/Users/alice/Work/orchard/plans/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "upward-folder": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[0]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "upward-folder",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/../plans/**",
+          "/Users/alice/Work/orchard/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "windows-slash": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[0]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "windows-slash",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "C:\\Windows/Users\\**",
+          "C:\\Windows\\**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "worker": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "worker",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/**",
+          "/Users/alice/Work/orchard/plans/2027/may/**",
+          "/Users/alice/Work/orchard/plans/2027/**",
+          "/Users/alice/Work/orchard/plans/**",
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  },
+  "wrong-order": {
+    "reply": {
+      "error": {
+        "code": "invalid_params",
+        "message": "{\"field\":\"scopes[1]\"}"
+      }
+    },
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "wrong-order",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/inventory.txt"
+        ],
+        "pattern": "/Users/alice/Work/orchard/**",
+        "reason": "Update the orchard inventory.",
+        "scopes": [
+          "/Users/alice/Work/orchard/**",
+          "/Users/alice/Work/orchard/plans/2027/may/week-two-inventory-archive/**"
+        ],
+        "suggested_is": "project",
+        "tool": "write",
+        "words": {
+          "reason": {
+            "code": "permission_write_tree"
+          }
+        }
+      }
+    }
+  }
+}

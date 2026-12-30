@@ -732,17 +732,11 @@ impl BgTaskRegistry {
         });
         #[cfg(not(unix))]
         let pty_evidence: Option<verified_kill::GroupEvidence> = None;
-        let mut approval_timeout = false;
+        let mut helper_timeout = false;
         let plan = {
             let mut state = task
                 .lock_state()
                 .map_err(|_| "background task lock poisoned".to_string())?;
-            let card_open = defer_helper_stop
-                && terminal_status == BgTaskStatus::TimedOut
-                && state.metadata.status != BgTaskStatus::Killing
-                && !state.metadata.status.is_terminal()
-                && pending_resource_stop_reason(&state).is_none()
-                && self.has_open_local_secret_card(task_id);
             if state.metadata.status.is_terminal() {
                 if person_stop_label(reason.as_deref()).is_some() {
                     drop(state);
@@ -895,10 +889,22 @@ impl BgTaskRegistry {
                 let mut killing = state.metadata.clone();
                 if !was_already_killing {
                     killing.status = BgTaskStatus::Killing;
-                    // The marker check above let any exit already observed win.
-                    // After this decision, an exit may be caused by closing the
-                    // helper even when no signal has been sent yet.
-                    killing.timeout_waiting_on_local_approval = card_open;
+                    if defer_helper_stop
+                        && terminal_status == BgTaskStatus::TimedOut
+                        && pending_resource_stop_reason(&state).is_none()
+                    {
+                        let proxy = self.local_secret_proxy_status(task_id);
+                        let has_listeners = task
+                            .local_secret_listeners
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .as_ref()
+                            .is_some_and(|listeners| !listeners.is_empty());
+                        // The marker check let an existing exit win. From now on
+                        // a command with helpers may exit because we close them.
+                        killing.timeout_before_helper_stop = proxy.is_some() || has_listeners;
+                        killing.timeout_waiting_on_local_approval = proxy.unwrap_or(false);
+                    }
                 }
                 // Both plans below signal the task's whole process group, so
                 // any member found afterwards survived the kill.
@@ -917,9 +923,9 @@ impl BgTaskRegistry {
                     );
                 }
                 state.metadata = killing;
-                approval_timeout = state.metadata.has_committed_approval_timeout();
+                helper_timeout = state.metadata.has_committed_helper_timeout();
                 if resource_kill
-                    || approval_timeout
+                    || helper_timeout
                     || (!was_already_killing
                         && state.metadata.mode == BgMode::Pty
                         && matches!(
@@ -1076,7 +1082,7 @@ impl BgTaskRegistry {
                         natural_exit_before_signal = marker.filter(|marker| {
                             !resource_kill && matches!(marker, ExitMarker::Code(_))
                         });
-                        if (natural_exit_before_signal.is_none() || approval_timeout)
+                        if (natural_exit_before_signal.is_none() || helper_timeout)
                             && !state.metadata.status.is_terminal()
                         {
                             // Serialize the signal decision with marker finalization.
@@ -1142,7 +1148,7 @@ impl BgTaskRegistry {
                     );
                 }
                 let child_exit_observed = verified_kill::reap_within(&mut child);
-                let approval_exit_observed = approval_timeout
+                let helper_exit_observed = helper_timeout
                     && (child_exit_observed
                         || matches!(read_exit_marker(&task.paths), Ok(Some(ExitMarker::Code(_)))));
                 #[cfg(unix)]
@@ -1208,7 +1214,7 @@ impl BgTaskRegistry {
                         .then(|| "Task outcome is unknown: sudo did not confirm exit.".to_owned())
                     })
                     .filter(|_| {
-                        !approval_exit_observed
+                        !helper_exit_observed
                             && (scope_result.is_err() || natural_exit_before_signal.is_none())
                     });
                     if let Some(unconfirmed) = unconfirmed {
@@ -1218,7 +1224,7 @@ impl BgTaskRegistry {
                             unconfirmed,
                         );
                     } else if let Some(marker) =
-                        natural_exit_before_signal.filter(|_| !resource_kill && !approval_timeout)
+                        natural_exit_before_signal.filter(|_| !resource_kill && !helper_timeout)
                     {
                         let gap = pipe_drain.gap();
                         let mut metadata = terminal_metadata_from_marker(
@@ -1238,7 +1244,7 @@ impl BgTaskRegistry {
                         state.metadata = metadata;
                         state.metadata.output_incomplete |= gap.is_some();
                     } else {
-                        if approval_timeout {
+                        if helper_timeout {
                             state.metadata.output_incomplete |= pipe_drain.gap().is_some();
                         }
                         let marker_written = if let Some(handles) = state.io_handles.as_mut() {

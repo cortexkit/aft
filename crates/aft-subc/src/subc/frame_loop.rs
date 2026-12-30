@@ -91,6 +91,10 @@ pub(super) async fn run_module_loop_with_task_scopes(
         Arc::clone(&dispatch_path_metrics),
     );
     let (ledger_edge, mut ledger_ready_rx) = tool_provider::LedgerEdge::new();
+    #[cfg(all(test, unix))]
+    let _ = consent_withdraw_wire_tests::TEST_LEDGER_EDGE.try_with(|slot| {
+        assert!(slot.set(Arc::downgrade(&ledger_edge)).is_ok());
+    });
     let raw_writer_tx = writer_tx.clone();
     let (writer_tx, mut ledger_writer_task) = ledger_edge.proxy(
         writer_tx,
@@ -1377,6 +1381,48 @@ pub(super) async fn run_module_loop_with_task_scopes(
                             .and_then(|key| pending_bash_asks.remove(&key));
                         let Some(pending) = ask else {
                             ledger_edge.mark_withdrawn(route, corr);
+                            // The call may be waiting for a person's card in a
+                            // task of its own. End that wait as a client's
+                            // Cancel does, so that the card goes away and a
+                            // late yes starts nothing.
+                            let active = cancel_active_tool_call(
+                                &active_tool_calls,
+                                executor.as_ref(),
+                                route,
+                                corr,
+                                "withdrawn while waiting",
+                            );
+                            dispatch_path_metrics
+                                .held_bash_calls
+                                .request_cancel(route, corr);
+                            // A held shell reports its own completion after
+                            // closing the card. Sending a terminal here too
+                            // would race with that completion after a yes.
+                            let Some(request) = active else {
+                                continue;
+                            };
+                            if let Some(terminal) = ledger_edge.withdrawn_frame(
+                                route,
+                                corr,
+                                request.ver,
+                                request.flags,
+                            ) {
+                                let sent = match terminal.map_err(SubcError::FrameBuild) {
+                                    Ok(terminal) => {
+                                        send_reliable_writer_frame(
+                                            &writer_tx,
+                                            &dispatch_path_metrics,
+                                            terminal,
+                                            "withdrawn waiting call",
+                                        )
+                                        .await
+                                    }
+                                    Err(error) => Err(error),
+                                };
+                                if let Err(error) = sent {
+                                    break Err(error);
+                                }
+                            }
                             continue;
                         };
                         if let Err(error) = end_withdrawn_bash_ask(
@@ -1751,7 +1797,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     &pending_responses.replies,
                     &writer_tx,
                     done,
-                    (&routes, custody.as_ref()),
+                    (&routes, custody.as_ref(), Some(&ledger_edge)),
                     &mut live_roots,
                     &mut route_bash_cancels,
                     &shutdown,

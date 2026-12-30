@@ -871,6 +871,9 @@ async fn consent_user_answer_is_not_rechecked_against_the_head() {
 async fn consent_stamped_head_with_explicit_ask_requests_user_and_full_access_opts_out() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     let target = f.dir.path().join("elsewhere.txt");
     set_hold_budget_for_test(Some(Duration::from_millis(300)));
     let pending = f.read(&f.head, &target, 6).await;
@@ -2292,6 +2295,9 @@ async fn macos_blocked_or_refused_card_does_not_block_or_replace_tool_denial() {
 async fn consent_pending_messages_pin_worker_and_head_recipients() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+    });
     set_hold_budget_for_test(Some(Duration::from_millis(300)));
     let target = aft_base::policy_path::policy_path(&f.dir.path().join("elsewhere.txt"));
     let worker = f.read(&f.worker, &target, 71).await;

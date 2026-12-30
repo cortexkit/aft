@@ -357,7 +357,7 @@ fn shim_root(path: &Path) -> Option<&Path> {
         .then_some(root)
 }
 
-pub(super) fn is_task_shims(directory: &Path) -> bool {
+pub(crate) fn is_task_shims(directory: &Path) -> bool {
     shim_root(&directory.join("gh")).is_some()
 }
 

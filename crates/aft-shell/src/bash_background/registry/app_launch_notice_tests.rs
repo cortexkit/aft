@@ -113,7 +113,10 @@ fn saved_key_write_notice_is_saved_and_shown_once_for_a_refused_write() {
             true,
         ),
         (true, 1, "file not found\n", false),
-        (true, 0, "touch: /outside/file: Permission denied\n", false),
+        // A later command of the script ended well.
+        (true, 0, "touch: /outside/file: Permission denied\n", true),
+        (true, 0, "done\n", false),
+        (false, 0, "touch: /outside/file: Permission denied\n", false),
         (false, 1, "touch: /outside/file: Permission denied\n", false),
     ] {
         let registry = BgTaskRegistry::default();
@@ -189,7 +192,7 @@ fn windows_msys_refusal_requires_a_crash_in_the_windows_sandbox() {
 
 #[test]
 fn windows_msys_refusal_is_saved_and_shown_once_without_changing_the_capture() {
-    use crate::bash_background::closed_login::{ClosedLogins, TEST_HOME};
+    use crate::bash_background::closed_login::{ClosedLogins, EscapeAdvice, TEST_HOME};
 
     const LINE: &str = "Git hooks and Git Bash can't start in the sandbox with this Git for Windows. They work from version 2.98.0 on.";
     let home = tempfile::tempdir().unwrap();
@@ -211,7 +214,7 @@ fn windows_msys_refusal_is_saved_and_shown_once_without_changing_the_capture() {
             state.metadata.sandbox_native = true;
             state.metadata.app_launch_denied = true;
             state.metadata.closed_logins = Some(ClosedLogins {
-                can_ask,
+                escape_advice: EscapeAdvice::from_schema(can_ask, Some(can_ask)),
                 ..ClosedLogins::default()
             });
             let mut metadata =
@@ -308,7 +311,7 @@ fn macos_exec_refusal_reports_only_a_failed_native_sandbox_diagnostic() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_exec_refusal_appears_once_in_completion_and_leaves_raw_output_unchanged() {
-    use crate::bash_background::closed_login::ClosedLogins;
+    use crate::bash_background::closed_login::{ClosedLogins, EscapeAdvice};
 
     for (diagnostic, can_ask, expected) in [
         (
@@ -331,7 +334,7 @@ fn macos_exec_refusal_appears_once_in_completion_and_leaves_raw_output_unchanged
             state.metadata.sandbox_native = true;
             state.metadata.app_launch_denied = true;
             state.metadata.closed_logins = Some(ClosedLogins {
-                can_ask,
+                escape_advice: EscapeAdvice::from_schema(can_ask, Some(can_ask)),
                 ..ClosedLogins::default()
             });
             state.metadata.notify_on_completion = true;

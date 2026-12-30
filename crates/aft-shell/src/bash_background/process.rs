@@ -358,6 +358,29 @@ pub(crate) fn shell_command_text(shell: super::BashShell, command: &str) -> Stri
     }
 }
 
+pub(super) fn guard_posix_paths<'a>(
+    command: &'a str,
+    plan: &crate::sandbox_spawn::SpawnPlan,
+    env: &std::collections::HashMap<String, String>,
+) -> std::borrow::Cow<'a, str> {
+    // A prepared task may have a different home than either AFT or the request.
+    #[cfg(unix)]
+    let home = plan
+        .prepared_task()
+        .and_then(|task| task.environment().get(std::ffi::OsStr::new("HOME")))
+        .and_then(|home| home.to_str());
+    #[cfg(not(unix))]
+    let home = {
+        let _ = plan;
+        None
+    };
+    if let Some(home) = home.or_else(|| env.get("HOME").map(String::as_str)) {
+        crate::bash_permissions::guard_empty_paths_with_home(command, Some(home))
+    } else {
+        crate::bash_permissions::guard_empty_paths(command)
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn pipeline_shell_kind(shell: &Path) -> Option<&'static str> {
     match shell.file_name().and_then(|name| name.to_str()) {
@@ -419,7 +442,8 @@ mod tests {
 
         let command = "Write-Output 'hello'; exit 3";
         let text = shell_command_text(BashShell::Powershell, command);
-        assert!(text.contains("Invoke-Expression 'Write-Output ''hello''; exit 3'"));
+        assert!(text.contains("$aftCommand = 'Write-Output ''hello''; exit 3';"));
+        assert!(text.contains("Invoke-Expression $aftCommand |"));
         assert!(text.contains("finally { $aftOut.End() }"));
         let args = payload_wrapper_args([
             OsString::from("/usr/bin/pwsh"),

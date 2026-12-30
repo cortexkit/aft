@@ -9,6 +9,13 @@ use crate::subc::*;
 use aft_engine::test_bridge::display_data::AppContextTestExt as _;
 use std::sync::Arc;
 
+#[cfg(unix)]
+impl LedgerEdge {
+    pub(in crate::subc) fn tracks_request(&self, route: RouteChannel, corr: u64) -> bool {
+        self.calls.lock().unwrap().contains_key(&(route, corr))
+    }
+}
+
 fn ledger_ctx(dir: &tempfile::TempDir) -> Arc<crate::context::AppContext> {
     let ctx = test_support::test_ctx();
     ctx.set_db(Arc::new(crate::db::DbMutex::new(

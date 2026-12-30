@@ -127,6 +127,16 @@ jobs:
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
             cargo test --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- \
             program_door::native_program_door_coexists_with_both_kinds_of_ssh_agent --exact --nocapture
+      - name: Hand a saved password to a program with active bubblewrap
+        shell: bash
+        env:
+          AFT_REQUIRE_LANDLOCK: '1'
+          AFT_TEST_REQUIRE_BWRAP: '1'
+          AFT_TEST_REQUIRE_PEER_BIRTH: '1'
+        run: |
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- \
+            door_shims::program_input::native_program_input_uses_vault_and_verifies_before_writing --exact --nocapture
       - name: Ask before a listed program starts, with the program as it ships
         shell: bash
         env:
@@ -147,16 +157,24 @@ jobs:
           run_test() { bash crates/aft/tests/sandbox_acceptance/ci-test.sh "$@"; }
           run_test cargo test -p aft-tools --features test-timing-hooks --lib -- bwrap_roles bwrap_core bwrap_failures bwrap_symlink bwrap_linked bwrap_credentials_mode --nocapture
           run_test cargo test -p aft-shell --features test-hooks --lib -- bwrap_composition --nocapture
-          # Expand the cgroup path within the new scope, not in this shell.
+      - name: Keep a command's memory limit under bubblewrap in a real systemd scope
+        shell: bash
+        run: |
+          # A hosted machine starts no systemd session for this user by itself.
+          sudo loginctl enable-linger "$USER"
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
+          timeout 60 sh -c 'until systemctl --user show-environment >/dev/null 2>&1; do sleep 1; done'
+          # Only the shell in the new scope may expand the cgroup path, neither
+          # this one nor systemd-run.
           # shellcheck disable=SC2016
-          if systemd-run --user --scope --quiet --property=MemoryMax=256M /bin/sh -c '
+          systemd-run --user --scope --quiet --expand-environment=no --property=MemoryMax=256M /bin/sh -c '
             group=$(cut -d: -f3 /proc/self/cgroup)
             test "$(cat "/sys/fs/cgroup${group}/memory.max")" = 268435456
-          '; then
-            run_test cargo test -p aft-shell --features test-hooks --lib -- bwrap_composition_memory_uses_the_real_task_scope --ignored --nocapture
-          else
-            echo 'No user systemd scope with an effective cgroup memory limit; memory composition case not run.'
-          fi
+          '
+          export AFT_TEST_BWRAP_AFT="${CARGO_TARGET_DIR:-$PWD/target}/debug/aft"
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test -p aft-shell --features test-hooks --lib -- bwrap_composition_memory_uses_the_real_task_scope --ignored --nocapture
 
   macos:
     name: Sandbox acceptance (macOS Seatbelt)

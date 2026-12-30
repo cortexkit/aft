@@ -217,6 +217,13 @@ impl Drop for DbGuard<'_> {
             .flatten()
             .unwrap_or_default();
         let store = self.guard.store().label();
+        if let Some(error) = sql
+            .damage
+            .filter(|_| self.guard.store() == super::SqliteStore::AftDb)
+        {
+            let path = self.guard.path().filter(|path| !path.is_empty());
+            super::damage::met(path.map(Path::new), error);
+        }
         // SAFETY: `guard` is dropped exactly once, here, and never used again.
         unsafe { ManuallyDrop::drop(&mut self.guard) };
         let hold = Hold {
@@ -241,6 +248,8 @@ pub struct SqlDuringHold {
     pub slowest: Duration,
     /// The start of the slowest statement's SQL text, whitespace collapsed.
     pub slowest_sql: String,
+    /// SQLite's words for a damaged part of the file that a statement met.
+    pub damage: Option<&'static str>,
 }
 
 impl SqlDuringHold {
@@ -260,6 +269,20 @@ thread_local! {
     /// finished; a released guard removes only its own entry.
     static ACTIVE_HOLDS: RefCell<Vec<(u64, SqlDuringHold)>> = const { RefCell::new(Vec::new()) };
     static NEXT_HOLD_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Called from SQLite's error log, on the thread whose statement met a damaged
+/// part of a file. It runs inside SQLite, so it only leaves a note for the
+/// release of the guard taken last. A database that this thread uses without a
+/// guard has its own error handling.
+pub(super) fn note_damage(error: &'static str) {
+    let _ = ACTIVE_HOLDS.try_with(|holds| {
+        if let Ok(mut holds) = holds.try_borrow_mut() {
+            if let Some((_, hold)) = holds.last_mut() {
+                hold.damage.get_or_insert(error);
+            }
+        }
+    });
 }
 
 /// Called by the SQLite profile hook of a tracked `aft.db` connection when a

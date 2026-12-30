@@ -21,7 +21,8 @@ fn truthful_counts_and_inspect_payload_stay_out_of_agent_response_transport_seam
     let inspect = include_str!("../../aft-tools/src/commands/inspect.rs");
     let response_finalize = include_str!("../../aft-tools/src/response_finalize.rs");
     let subc_format = include_str!("../../aft-tools/src/subc_format.rs");
-    let main = include_str!("../src/main.rs");
+    let dispatch = include_str!("../src/dispatch.rs");
+    let pipe = include_str!("../src/pipe/mod.rs");
 
     assert!(context.contains("pub struct StatusBarCountValues"));
     assert!(context.contains("pub errors: Option<usize>"));
@@ -43,7 +44,7 @@ fn truthful_counts_and_inspect_payload_stay_out_of_agent_response_transport_seam
         "subc formatting may not bypass response finalization with truthful counts"
     );
     assert!(
-        !main.contains("status_bar_count_values"),
+        !dispatch.contains("status_bar_count_values") && !pipe.contains("status_bar_count_values"),
         "the main transport dispatch may not inject truthful counts directly"
     );
     assert!(inspect.contains("let payload = build_inspect_payload("));

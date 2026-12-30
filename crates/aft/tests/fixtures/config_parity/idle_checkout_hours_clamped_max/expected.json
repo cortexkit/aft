@@ -8,7 +8,7 @@
   "experimental_bash_compress": true,
   "experimental_bash_rewrite": true,
   "file_access": {
-    "outside_project": "ask"
+    "outside_project": "ask_to_change"
   },
   "idle": {
     "checkout_hours": 8760

@@ -562,7 +562,7 @@ mod tests {
         let words = json!(note.words);
         assert!(note
             .text
-            .contains("`terraform` runs files from this project. `terraform` has"));
+            .contains("\"terraform\" runs files from this project. \"terraform\" has"));
         assert_eq!(words["of"][2]["code"], "program_door_runs_project_files");
         card.always = Some(AlwaysPrograms {
             project_root: "/example/project".into(),
@@ -575,9 +575,9 @@ mod tests {
         let words = json!(note.words);
         assert_eq!(note.text, concat!(
             "Only this program runs outside the sandbox. The rest of the command stays inside. ",
-            "`terraform` can change everything that your login can change. ",
-            "`terraform` runs files from this project. With \"Always allow\", a Fonso can run anything outside the sandbox through it. ",
-            "`terraform` has changed since you allowed it."
+            "\"terraform\" can change everything that your login can change. ",
+            "\"terraform\" runs files from this project. With \"Always allow\", a Fonso can run anything outside the sandbox through it. ",
+            "\"terraform\" has changed since you allowed it."
         ));
         assert_eq!(words["join"], "sentences");
         assert_eq!(
@@ -585,9 +585,9 @@ mod tests {
             json!({"code": "only_this_program_runs_outside"})
         );
         for (index, (code, english)) in [
-            ("program_door_can_change_whole_login", "`terraform` can change everything that your login can change."),
-            ("program_door_runs_project_code", "`terraform` runs files from this project. With \"Always allow\", a Fonso can run anything outside the sandbox through it."),
-            ("program_door_pin_changed", "`terraform` has changed since you allowed it."),
+            ("program_door_can_change_whole_login", "\"terraform\" can change everything that your login can change."),
+            ("program_door_runs_project_code", "\"terraform\" runs files from this project. With \"Always allow\", a Fonso can run anything outside the sandbox through it."),
+            ("program_door_pin_changed", "\"terraform\" has changed since you allowed it."),
         ].into_iter().enumerate() {
             let phrase = &words["of"][index + 1];
             assert_eq!(phrase["code"], code);

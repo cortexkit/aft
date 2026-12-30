@@ -20,9 +20,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as bridge from "@cortexkit/aft-bridge";
+import { SubcClient } from "@cortexkit/subc-client";
 import { Effect } from "effect";
 import { withHermeticGitEnv } from "../../../../tests/helpers/git-env.js";
 import { acquireEnv } from "../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
+import { RetirementStandIn } from "../../../aft-bridge/src/__tests__/test-utils/retirement-stand-in.js";
 import { makeServerEffect } from "../entry/server-runtime.mjs";
 import * as logger from "../logger.js";
 
@@ -83,6 +85,100 @@ function firstBridgeConfigure(pool: bridge.AftTransportPool, root: string): Over
   return { ...built.configOverrides };
 }
 
+test("OpenCode 2 Locations switch to the same standalone owner and report it once", async () => {
+  tempDir = mkdtempSync(join(tmpdir(), "aft-v2-plugin-retirement-"));
+  const project = join(tempDir, "project");
+  const other = join(tempDir, "other");
+  const connection = join(tempDir, "subc.json");
+  mkdirSync(project);
+  mkdirSync(other);
+  writeFileSync(connection, "{}");
+  releaseEnv = await acquireEnv({
+    OPENCODE_CONFIG_DIR: join(tempDir, "opencode"),
+    XDG_CONFIG_HOME: join(tempDir, "config"),
+    XDG_DATA_HOME: join(tempDir, "data"),
+  });
+  const service = new RetirementStandIn("1.0.0-alpha.1");
+  const connect = spyOn(SubcClient, "connect").mockResolvedValue(service.asClient());
+  const ownProgram = spyOn(bridge.BinaryBridge.prototype, "toolCall").mockResolvedValue({
+    success: true,
+    text: "OpenCode's own program",
+  });
+  const warn = spyOn(logger, "warn").mockImplementation(() => {});
+  const resolveBinary = mock(async () => "/aft/plugin");
+  const pools: bridge.AftTransportPool[] = [];
+  const registrations: bridge.EditRegistration[] = [];
+  const start = makeServerEffect({
+    ...inertV2Surface,
+    loadConfig: () => ({ indexes: { semantic: false }, subc: { connection_file: connection } }),
+    configLoadErrors: () => [],
+    migrateConfigLocations: () => [],
+    resolveVersion: () => "test",
+    resolveBinary,
+    resolveStorageRoot: () => join(tempDir as string, "storage"),
+    buildConfigureParams: () => ({}),
+    buildToolMap: () => ({}),
+    registerRpc: (
+      _context: unknown,
+      _location: unknown,
+      pool: bridge.AftTransportPool,
+      ctx: { editRegistration: bridge.EditRegistration },
+    ) => {
+      pools.push(pool);
+      registrations.push(ctx.editRegistration);
+      return Effect.succeed({ dispose: async () => {} });
+    },
+    registerPromptHook: () => Effect.void,
+    registerToolHooks: () => Effect.void,
+    registerWorkflowHints: () => Effect.void,
+    startLiveConfigReload: () => ({ stop: () => {} }),
+  });
+  try {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* start(v2Host(project));
+          expect(resolveBinary).not.toHaveBeenCalled();
+          expect(bridge.getStandaloneBridgeOwner(pools[0])).toBeUndefined();
+          const first = yield* Effect.promise(() =>
+            pools[0]
+              .getBridge(project)
+              .toolCall("one", "read", {}, { editRegistration: registrations[0] }),
+          );
+          expect(first.text).toBe("OpenCode's own program");
+          expect(registrations[0]?.lease).toBeDefined();
+          yield* start(v2Host(other));
+          const second = yield* Effect.promise(() =>
+            pools[1]
+              .getBridge(other)
+              .toolCall("two", "read", {}, { editRegistration: registrations[1] }),
+          );
+          expect(second.text).toBe("OpenCode's own program");
+          const owner = bridge.getStandaloneBridgeOwner(pools[0]);
+          expect(owner).toBeDefined();
+          expect(bridge.getStandaloneBridgeOwner(pools[1])).toBe(owner);
+          expect(ownProgram).toHaveBeenCalledTimes(2);
+          expect(service.binds).toEqual([]);
+          expect(connect).toHaveBeenCalledTimes(1);
+          expect(
+            warn.mock.calls
+              .flat()
+              .filter((message) => String(message).includes("now runs AFT 1.0")),
+          ).toEqual([
+            "The CortexKit service now runs AFT 1.0, which this plugin can't use. AFT goes on with its own program. To move to the new version, run `ck setup --with aft`.",
+          ]);
+        }),
+      ),
+    );
+  } finally {
+    // Logger spies can be shared by other startup tests in this Bun process.
+    warn.mockClear();
+    warn.mockRestore();
+    connect.mockRestore();
+    ownProgram.mockRestore();
+  }
+});
+
 describe.serial("OpenCode Setup ownership", () => {
   test("V2 skips all startup work with a matching marker, and starts normally without it", async () => {
     tempDir = mkdtempSync(join(tmpdir(), "aft-v2-ownership-"));
@@ -116,6 +212,12 @@ describe.serial("OpenCode Setup ownership", () => {
     const registerToolHooks = mock(() => Effect.void);
     const registerWorkflowHints = mock(() => Effect.void);
     const startLiveConfigReload = mock(() => ({ stop: () => {} }));
+    const steppingAside = () => [
+      ...(((globalThis as Record<symbol, unknown>)[Symbol.for("cortexkit.steps-aside/v1")] as
+        | Set<string>
+        | undefined) ?? []),
+    ];
+    let whileRunning: string[] = [];
     const start = () =>
       Effect.runPromise(
         Effect.scoped(
@@ -138,7 +240,13 @@ describe.serial("OpenCode Setup ownership", () => {
             registerToolHooks,
             registerWorkflowHints,
             startLiveConfigReload,
-          })(v2Host(settings)),
+          })(v2Host(settings)).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                whileRunning = steppingAside();
+              }),
+            ),
+          ),
         ),
       );
     const startup = [
@@ -160,13 +268,32 @@ describe.serial("OpenCode Setup ownership", () => {
       "The new CortexKit plugin does this now. You can remove this one from your settings.",
     ];
     expect(warn.mock.calls).toEqual([steppedAside]);
+    // CortexKit's new plugin works in this folder only while it finds this entry.
+    expect(whileRunning).toEqual([`@cortexkit/aft-opencode\n${settings}`]);
+    expect(steppingAside()).toEqual([]);
+
+    const now = Date.now();
+    writeFileSync(
+      marker,
+      JSON.stringify({
+        ...sample,
+        config_dirs: [settings],
+        state: "moving",
+        until_ms: now + 60_000,
+      }),
+    );
+    await start();
+    expect(whileRunning).toEqual([]);
+    expect(loadConfig).not.toHaveBeenCalled();
+    warn.mockClear();
 
     rmSync(marker);
     await start();
+    expect(whileRunning).toEqual([]);
     expect(loadConfig).toHaveBeenCalledTimes(2);
     for (const step of startup) expect(step).toHaveBeenCalledTimes(1);
     // A normal start can have warnings of its own.
-    expect(warn.mock.calls.filter(([line]) => line === steppedAside[0])).toHaveLength(1);
+    expect(warn.mock.calls.filter(([line]) => line === steppedAside[0])).toHaveLength(0);
   });
 });
 

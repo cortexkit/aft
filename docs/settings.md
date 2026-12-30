@@ -64,7 +64,7 @@ Tool names that are not registered; every other AFT tool is registered. When abs
 
 ## file_access.outside_project
 
-**Access outside the project.** Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`.
+**Access outside the project.** The default, `ask_to_change`, lets a Fonso's file tools read outside the project and asks before a change. With `ask`, it asks before reading too. Standalone AFT and the plugins follow their host's `ask` rules for `ask_to_change`. An existing grant can still permit access, and other safety checks still apply.
 
 ## indexes
 

@@ -886,10 +886,13 @@ mod linux {
                 stop_warning_logged: AtomicBool::new(false),
             })
         }
+        /// `output_reader` says that a process which AFT started outside the
+        /// scope joins it later, see [`Self::attach_output_reader`].
         pub(crate) fn argv(
             &self,
             executable: &Path,
             args: &[OsString],
+            output_reader: bool,
         ) -> (PathBuf, Vec<OsString>) {
             let mut wrapped = prefix(self.launcher.supports_expand_environment);
             wrapped.extend([
@@ -906,6 +909,10 @@ mod linux {
                 format!("--property=RuntimeMaxSec={}ms", self.runtime.as_millis()).into(),
                 "--property=TimeoutStopSec=2s".into(),
             ]);
+            if output_reader {
+                // systemd lets a process join only a delegated unit.
+                wrapped.push("--property=Delegate=yes".into());
+            }
             if let Some(bytes) = self.memory_bytes {
                 // A detached output reader lives in this scope and shares its
                 // cap. A group OOM can stop it before it saves the last bytes.
@@ -1449,7 +1456,7 @@ mod linux {
             description: scope_description(id, Path::new("/fixture")),
             stop_warning_logged: AtomicBool::new(false),
         }
-        .argv(executable, args)
+        .argv(executable, args, false)
     }
 
     #[cfg(test)]
@@ -1851,10 +1858,26 @@ mod linux {
                 )
                 .unwrap();
                 assert!(launch
-                    .argv(Path::new("/bin/true"), &[])
+                    .argv(Path::new("/bin/true"), &[], false)
                     .1
                     .contains(&OsString::from(expected)));
             }
+        }
+        #[test]
+        fn task_scope_is_delegated_only_for_a_joining_output_reader() {
+            let argv = |joins| {
+                launch_for_test("bash-0123456789abcdef")
+                    .argv(Path::new("/bin/true"), &[], joins)
+                    .1
+            };
+            let mut with_reader = argv(true);
+            let at = with_reader
+                .iter()
+                .position(|arg| arg == "--property=Delegate=yes")
+                .unwrap();
+            assert!(at < with_reader.iter().position(|arg| arg == "--").unwrap());
+            with_reader.remove(at);
+            assert_eq!(with_reader, argv(false));
         }
         #[test]
         fn task_scope_unified_visibility_decision() {
@@ -1931,6 +1954,7 @@ mod unsupported {
             &self,
             executable: &std::path::Path,
             args: &[std::ffi::OsString],
+            _output_reader: bool,
         ) -> (std::path::PathBuf, Vec<std::ffi::OsString>) {
             (executable.into(), args.into())
         }

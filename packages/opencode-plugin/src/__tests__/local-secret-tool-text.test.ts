@@ -23,10 +23,10 @@ describe("local-secret bash tool text", () => {
   test("off catalog bytes match the committed main artifacts", () => {
     // Local secret delivery must not change the default artifacts.
     expect(digest(legacyArtifact(buildSubcToolSchemasJson()))).toBe(
-      "4970f1802fa313e52621a869a8f13e32236e98a0f983283eef9fe3edc59fdd87",
+      "5a96bd620b6b98edd37022d5b8a1962e62581ff6e231581b65c462dc61e72d9e",
     );
     expect(digest(legacyArtifact(buildSubcToolPresetsJson()))).toBe(
-      "3889f2aac6a5e295f01e23109e0fd067eebc9896dbf19b80e622c7832aa3c183",
+      "9ba2aae44993c1921e20dc7718e2a1cc6451ed7a1ed0993ad1f04fae5cf7df74",
     );
   });
 
@@ -42,7 +42,7 @@ describe("local-secret bash tool text", () => {
       ),
     );
     expect(digest(legacyArtifact(bytes))).toBe(
-      "563ad96538ad72a50f95a951b8aa08a756e8c3a81ca66259293e98b1ccc70726",
+      "21e74f2762a0b93b3834e5fc0b6333b8471168bec67adb6d56e44c1253520d6e",
     );
     const variants = JSON.parse(bytes);
     for (const [mode, presets] of Object.entries(variants)) {

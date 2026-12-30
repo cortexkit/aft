@@ -716,7 +716,7 @@ async fn tool_result_ast_search_t6_complete_and_budget_cut_on_negotiated_route()
     executor.register_actor(root_id, ctx.clone());
     let loop_executor = executor.clone();
     let (mut daemon, module) = tokio::io::duplex(64 * 1024);
-    let module_thread = std::thread::spawn(move || {
+    let module_thread = crate::subc::task_scope_runtime::spawn_module_loop(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -901,7 +901,7 @@ async fn tool_result_oversized_first_search_result_is_visible_saved_and_counted_
     let module_root = root.clone();
     let loop_executor = executor.clone();
     let (mut daemon, module) = tokio::io::duplex(64 * 1024);
-    let module_thread = std::thread::spawn(move || {
+    let module_thread = crate::subc::task_scope_runtime::spawn_module_loop(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1245,7 +1245,7 @@ async fn tool_result_capability_is_selected_per_bind_not_per_call() {
     let _actors = FixtureActors(executor.clone());
     let loop_executor = executor.clone();
     let (mut daemon, module) = tokio::io::duplex(64 * 1024);
-    let module_thread = std::thread::spawn(move || {
+    let module_thread = crate::subc::task_scope_runtime::spawn_module_loop(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1410,7 +1410,7 @@ async fn tool_result_non_negotiating_routes_keep_legacy_success_and_error_bytes(
     let executor = Arc::new(Executor::new());
     let _actors = FixtureActors(executor.clone());
     let (mut daemon, module) = tokio::io::duplex(64 * 1024);
-    let module_thread = std::thread::spawn(move || {
+    let module_thread = crate::subc::task_scope_runtime::spawn_module_loop(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

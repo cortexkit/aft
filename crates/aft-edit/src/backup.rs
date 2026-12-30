@@ -22,6 +22,7 @@ pub mod boundary;
 mod bridge_fixture;
 mod capture_reads;
 mod case_changes;
+mod database;
 mod depth;
 mod entry_meta;
 mod history_reads;
@@ -1249,23 +1250,10 @@ impl BackupStore {
     }
 
     #[doc(hidden)]
-    pub fn uses_db_pool(&self, conn: &Arc<DbMutex>) -> bool {
-        self.db_pool
-            .read()
-            .is_ok_and(|slot| slot.as_ref().is_some_and(|pool| Arc::ptr_eq(pool, conn)))
-    }
-
     pub fn set_db_pool(&self, conn: Arc<DbMutex>) {
         crate::db::deferred_checkpoint::register_shared(&conn);
         if let Ok(mut slot) = self.db_pool.write() {
             *slot = Some(conn);
-        }
-        self.clear_db_mirror_sync();
-    }
-
-    pub fn clear_db_pool(&self) {
-        if let Ok(mut slot) = self.db_pool.write() {
-            *slot = None;
         }
         self.clear_db_mirror_sync();
     }
@@ -2339,12 +2327,6 @@ impl BackupStore {
         (format!("backup-{}", n), order)
     }
 
-    fn db_pool_and_harness(&self) -> Option<(Arc<DbMutex>, String)> {
-        let pool = self.db_pool.read().ok().and_then(|slot| slot.clone())?;
-        let harness = self.effective_db_harness()?;
-        Some((pool, harness))
-    }
-
     /// Harness namespace of the on-disk store for the current request: the
     /// issuing route's harness when one is installed, else the configured one.
     /// A store configured without a harness keeps its unscoped layout.
@@ -2729,6 +2711,8 @@ impl BackupStore {
         if !self.append_allowed(admitted) {
             return Ok(false);
         }
+        self.try_row_if_damaged(session, key, &entry)?;
+        let damage_met = crate::db::damage::met_here();
         entry.history_generation = admitted.generation();
         let session_order = self.session_order_lock(session);
         let mut highest = session_order.as_ref().map(|order| {
@@ -2868,6 +2852,7 @@ impl BackupStore {
         if std::mem::take(&mut self.release_after_next_snapshot) {
             self.release_session_memory(session);
         }
+        self.refuse_met_damage(damage_met)?;
         Ok(true)
     }
 
@@ -10900,6 +10885,46 @@ mod edit_latency_tests {
             test_hooks::wait_finished_after(&db_file, finished_before, Duration::from_secs(10)),
             "the background checkpoint never finished"
         );
+    }
+
+    /// With a damaged part of aft.db known, an edit first tries its row. While
+    /// another user holds the connection, that try must not make the edit wait
+    /// longer than the row itself would.
+    #[test]
+    fn a_known_damaged_part_does_not_make_an_edit_wait_for_a_busy_database() {
+        let storage = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("edited.txt");
+        fs::write(&path, "original").unwrap();
+        let database = storage.path().join("aft.db");
+        drop(crate::db::open(&database).unwrap());
+        crate::db::damage::overwrite_root_page_for_test(&database, "standing_roots");
+        let pool = Arc::new(crate::db::DbMutex::new(crate::db::open(&database).unwrap()));
+        let _ = pool
+            .lock()
+            .unwrap()
+            .query_row("SELECT * FROM standing_roots", [], |row| {
+                row.get::<_, i64>(0)
+            });
+        assert!(crate::db::damage::known(&database).is_some_and(|damage| damage.opened));
+        let mut store = BackupStore::new();
+        store.set_storage_dir(storage.path().to_path_buf());
+        store.set_db_pool(Arc::clone(&pool));
+        store.set_db_harness(Harness::Opencode);
+        store.set_db_project_key("project".to_string());
+        let held = pool.lock().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let snapshot = std::thread::spawn(move || {
+            let result = store
+                .snapshot_with_op("busy-damaged", &path, "edit", Some("op"))
+                .map(|id| id.is_some());
+            let _ = done.send(result);
+        });
+        let outcome = finished.recv_timeout(Duration::from_secs(20));
+        drop(held);
+        let result = outcome.expect("the edit waited until the connection was released");
+        assert!(matches!(result, Ok(true)), "{result:?}");
+        snapshot.join().unwrap();
     }
 
     /// Other aft.db users hold the shared connection's mutex for their whole

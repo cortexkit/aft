@@ -4,7 +4,7 @@
   "experimental_bash_background": true,
   "experimental_bash_compress": true,
   "experimental_bash_rewrite": true,
-  "file_access": {"outside_project": "ask"},
+  "file_access": {"outside_project": "ask_to_change"},
   "indexes": {"callgraph": true, "semantic": true, "trigram": true},
   "sandbox": {
     "programs": {

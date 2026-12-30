@@ -4,6 +4,7 @@ import {
   formatSearchIndexLabel,
   formatSemanticIndexStatus,
   indexDiskPauseMessage,
+  OUTSIDE_PROJECT_VALUES,
   type OutsideProject,
   type SemanticIndexStatusKind,
   semanticIndexStatusKind,
@@ -393,9 +394,7 @@ export function coerceAftStatus(
       validate_on_edit: readString(features.validate_on_edit, "off"),
       file_access: {
         outside_project:
-          outsideProject === "allow" || outsideProject === "refuse"
-            ? outsideProject
-            : DEFAULT_OUTSIDE_PROJECT,
+          OUTSIDE_PROJECT_VALUES.find((mode) => mode === outsideProject) ?? DEFAULT_OUTSIDE_PROJECT,
       },
       search_index: readBoolean(features.search_index ?? features.experimental_search_index),
       semantic_search: readBoolean(

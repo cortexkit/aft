@@ -13,8 +13,9 @@ use crate::context::AppContext;
 use crate::inspect::cache::ResolverConfigObservation;
 use crate::inspect::diagnostics_category::{
     indexing_wait_reason, inspect_request_timeout, run_diagnostics_category, scope_walk_gap,
-    scoped_coverage_candidates, start_inspect_rust_checks, InspectProducerWaitGap,
-    InspectRustCheck, ScopeWalkBudget, OUTSIDE_PROJECT_REASON, OUTSIDE_PROJECT_REASON_CODE,
+    scoped_coverage_all_files, scoped_coverage_candidates, start_inspect_rust_checks,
+    InspectProducerWaitGap, InspectRustCheck, ScopeWalkBudget, OUTSIDE_PROJECT_REASON,
+    OUTSIDE_PROJECT_REASON_CODE,
 };
 use crate::inspect::{
     format_wait_text, InspectCache, InspectCategory, InspectPhaseEntry, InspectPhaseId,
@@ -660,7 +661,7 @@ fn handle_inspect_payload(
     let include_tests = include_inspect_tests(req);
     let scope_walk_deadline =
         request_deadline.map(|deadline| deadline.phase_deadline(INSPECT_PHASE_WAIT_CAP));
-    let scope_candidates = scope_roots.map(|_| {
+    let mut scope_candidates = scope_roots.map(|_| {
         scoped_coverage_candidates(
             &snapshot,
             &scope,
@@ -671,7 +672,7 @@ fn handle_inspect_payload(
     });
     // File accounting describes the selected corpus, not a scanner's progress.
     // Blocking requests already captured this inventory for stat verification.
-    let scoped_inventory = scope_roots.map(|roots| {
+    let scoped_inventory: Option<ScopeInventory<'_>> = scope_roots.map(|roots| {
         let (mut files, in_root_complete) = scoped_in_root_files(
             &snapshot.project_root,
             roots,
@@ -700,6 +701,28 @@ fn handle_inspect_payload(
                 .is_none_or(|candidates| candidates.walk_complete);
         (roots, files.len() as u64, complete.into())
     });
+    let mut empty_diagnostics_scope = false;
+    if sections.requests_scoped_diagnostics()
+        && (sections.detail_categories.is_empty() || sections.diagnostics_only())
+        && scoped_inventory.is_some_and(|(_, count, completeness)| {
+            completeness.is_complete() && (count == 0 || sections.diagnostics_only())
+        })
+        && scope_candidates
+            .as_ref()
+            .is_some_and(|candidates| candidates.files.is_empty() && candidates.walk_complete)
+    {
+        // The source census can include files without diagnostic producers. Only
+        // enumerate those when no candidate can satisfy the requested checks.
+        let all = scoped_coverage_all_files(
+            &snapshot,
+            &scope,
+            &snapshot.config,
+            scope_walk_deadline,
+            include_tests,
+        );
+        empty_diagnostics_scope = all.files.is_empty() && all.walk_complete;
+        scope_candidates = Some(all);
+    }
     if let (Some(timeout), Some(inventory), Some(candidates)) =
         (timeout_payload, scoped_inventory, &scope_candidates)
     {
@@ -965,6 +988,23 @@ fn handle_inspect_payload(
         if let Some(JobOutcome::Fresh { payload }) = outcomes.get_mut(&InspectCategory::Diagnostics)
         {
             mark_applicability_walk_pending(payload);
+        }
+    }
+
+    if empty_diagnostics_scope {
+        if let Some(JobOutcome::Fresh { payload }) = outcomes.get_mut(&InspectCategory::Diagnostics)
+        {
+            payload["complete"] = Value::Bool(false);
+            let gaps = payload
+                .as_object_mut()
+                .expect("diagnostics payload")
+                .entry("gaps")
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .expect("diagnostics gaps");
+            gaps.push(
+                serde_json::json!({"kind": "empty_scope", "reason": "no files in this scope"}),
+            );
         }
     }
 

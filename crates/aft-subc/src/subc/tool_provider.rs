@@ -173,15 +173,41 @@ pub(super) fn begin_approved_call(
             crate::db::store_journal::append(journal);
             Ok(())
         }
-        result => Err(crate::protocol::Response::error(
-            request_id,
-            "database_unavailable",
-            match result {
-                Err(error) => error,
-                _ => "Durable authorization transition was not applied".to_owned(),
-            },
+        result => Err(crate::context::AppContext::explain_damage(
+            crate::protocol::Response::error(
+                request_id,
+                "database_unavailable",
+                match result {
+                    Err(error) => error,
+                    _ => "Durable authorization transition was not applied".to_owned(),
+                },
+            ),
         )),
     }
+}
+
+/// Record that a call starts after a person's answer. While the card was open,
+/// a held reply had put the call back into the state that a withdrawal may end.
+/// If it stayed there, a restart would say that the running command never
+/// started, and a withdrawal would report success without stopping it.
+/// A call whose reply was not held has started already. One that was withdrawn
+/// or whose scope ended meanwhile is refused.
+pub(super) fn begin_answered_call(
+    ctx: &crate::context::AppContext,
+    key: &crate::db::call_ledger::Key,
+    request_id: &str,
+    identity: &super::RouteIdentity,
+) -> Result<(), crate::protocol::Response> {
+    let row = ctx.db().and_then(|db| {
+        let conn = db.lock().ok()?;
+        crate::db::call_ledger::get(&conn, key).ok()
+    });
+    if row.is_some_and(|row| {
+        row.is_none_or(|row| row.state == crate::db::call_ledger::State::DispatchStarted)
+    }) {
+        return Ok(());
+    }
+    begin_approved_call(ctx, key, request_id, identity)
 }
 
 pub fn check_program_scope(
@@ -4153,6 +4179,15 @@ impl LedgerEdge {
                     }
                     continue;
                 };
+                // The withdrawal or scope end already settled the ledger.
+                // A hold answered this correlation, so its completion only
+                // releases the in-memory attachment.
+                if call.shell
+                    && call.detached
+                    && ledger_settlement::durably_withdrawn(&call).is_some()
+                {
+                    continue;
+                }
                 let display_result = proxy_body(&mut parsed, &outgoing.body);
                 publish_call_display(
                     outgoing.bash_display_handoff.take(),

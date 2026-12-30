@@ -130,6 +130,11 @@ describe("tool surface transport invariance", () => {
     expect(description).toContain(
       "`symbol` and `content` are only meaningful together; a call carrying one without the other is incomplete.",
     );
+    expect(description).toContain(
+      "Every edit is matched against the file as it was before the call, so one edit can't build on another, and edits must not overlap.",
+    );
+    expect(description).toContain("put `oldString` and `newString` in an item of `edits[]`");
+    expect(description).toContain("an empty `newString` deletes it");
     const editArgs = edit?.args as Record<string, { description?: string } | undefined> | undefined;
     expect(editArgs?.symbol?.description).toContain("only meaningful together with `content`");
     expect(editArgs?.symbol?.description).toContain("one without the other is incomplete");

@@ -434,6 +434,11 @@ export {
 // --- platform helpers ---
 export { PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "./platform.js";
 export { createPluginLog, type LogLevel, type PluginLog } from "./plugin-log.js";
+export {
+  notifyPluginRetirementOnce,
+  pluginRetirementNotice,
+  probePluginRetirement,
+} from "./plugin-retirement.js";
 export type { BridgeToolCallRuntime, PoolOptions } from "./pool.js";
 export { BridgePool, HomeProjectRootError, isHomeDirectoryRoot } from "./pool.js";
 // --- project-root identity (single canonicalizer; mirrors cortexkit-paths) ---
@@ -485,6 +490,7 @@ export {
   semanticIndexStatusKind,
 } from "./semantic-status.js";
 export { parseSemver } from "./semver.js";
+export { announceStepAside, clearStepAside } from "./steps-aside.js";
 export {
   isTestEnvironment,
   resolveAftLogPath,

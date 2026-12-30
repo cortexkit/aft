@@ -31,7 +31,9 @@
 import { createRequire } from "node:module";
 import {
   type AftTransportPool,
+  announceStepAside,
   canonicalizeProjectRoot,
+  clearStepAside,
   createAftTransportPool,
   ensureBinary,
   ensureOnnxRuntime,
@@ -42,7 +44,9 @@ import {
   getOnnxRuntimeInstallFailure,
   getPiAgentDir,
   isHomeDirectoryRoot,
+  notifyPluginRetirementOnce,
   observeFreshSessionStart,
+  pluginRetirementNotice,
   RevivableTransportPool,
   readOwnApp,
   resolveCortexKitStorageRoot,
@@ -390,9 +394,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     }
   };
 
-  if (detectPiHarness(pi) === "pi") {
+  const piHarness = detectPiHarness(pi);
+  if (piHarness === "pi") {
     const ownership = await readOwnApp("pi", getPiAgentDir(), Date.now());
+    // Pi loads its extensions again in the same process when settings change.
+    clearStepAside("@cortexkit/aft-pi");
     if (ownership.kind === "step-aside") {
+      if (ownership.state === "new_plugin") announceStepAside("@cortexkit/aft-pi");
       deliverStartupNotices([ownership.message]);
       return;
     }
@@ -538,24 +546,32 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   // (default) OR the subc daemon, selected by the USER-tier subc.connection_file.
   // Fails loud if subc is selected but its connection file is absent.
   let replacementBinaryPath: string | undefined;
+  const resolveStandaloneBinary = async () => {
+    const explicitBinary = Boolean(process.env.AFT_BINARY_PATH?.trim());
+    return (
+      replacementBinaryPath ??
+      (!explicitBinary ? findBinarySync(PLUGIN_VERSION) : null) ??
+      (await findBinary(PLUGIN_VERSION, PLUGIN_PACKAGE_NAME))
+    );
+  };
   pool = new RevivableTransportPool(
     null,
     async () => {
       log("Initializing AFT transport on first session/tool demand");
-      let binaryPath: string | null = null;
-      if (!usesSubc) {
-        const explicitBinary = Boolean(process.env.AFT_BINARY_PATH?.trim());
-        binaryPath =
-          replacementBinaryPath ??
-          (!explicitBinary ? findBinarySync(PLUGIN_VERSION) : null) ??
-          (await findBinary(PLUGIN_VERSION, PLUGIN_PACKAGE_NAME));
-      }
+      const binaryPath = usesSubc ? null : await resolveStandaloneBinary();
       return createAftTransportPool({
         harness: "pi",
         binaryPath,
         poolOptions,
         configOverrides,
         subcConnectionFile: config.subc?.connection_file,
+        pluginRetirement: {
+          resolveBinary: resolveStandaloneBinary,
+          notify: () =>
+            notifyPluginRetirementOnce(piHarness, () => {
+              deliverStartupNotices([pluginRetirementNotice(piHarness === "pi")]);
+            }),
+        },
         // Reaping-disabled pools have no root generation, so their nudges cannot carry
         // BgNudgeRef provenance. Keep the root/session callback wired as the delivery
         // path for those pools; bg-notifications coalesces it with provenance callbacks.

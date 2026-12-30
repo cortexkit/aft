@@ -887,7 +887,7 @@ fn request_pins_its_config_while_a_reload_publishes() {
     let fixture = Fixture::new("{}", Some("{}"));
     assert_eq!(
         fixture.ctx.config().file_access.outside_project,
-        aft_base::config::OutsideProject::Ask
+        aft_base::config::OutsideProject::AskToChange
     );
     write(
         &fixture.user_path,
@@ -910,7 +910,7 @@ fn request_pins_its_config_while_a_reload_publishes() {
     // values for every check it still makes.
     assert_eq!(
         fixture.ctx.config().file_access.outside_project,
-        aft_base::config::OutsideProject::Ask
+        aft_base::config::OutsideProject::AskToChange
     );
     assert!(!crate::sandbox_spawn::native_sandbox_enforced(
         &fixture.ctx,

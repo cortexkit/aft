@@ -589,6 +589,16 @@ fn handle_projected(
                     }
                 }
             }
+            if ctx.app().database_unusable().is_some() {
+                return Response::error(
+                    &req.id,
+                    "database_unavailable",
+                    format!(
+                        "No finished record of {task_id} can be read. {}",
+                        crate::db::damage::REFUSAL
+                    ),
+                );
+            }
             if let Some(reason) = &store_unavailable {
                 return Response::error(&req.id, "database_unavailable", format!(
                     "Store unavailable: {reason}; no readable finished task bundle for {task_id}. Running tasks require the store to recover.",
@@ -632,6 +642,7 @@ pub(crate) fn append_ending_notices(
     crate::bash_background::sandbox_refusal::append_notices(
         &mut snapshot.output_preview,
         snapshot.app_launch_blocked,
+        snapshot.escape_advice,
         snapshot.missed_login.as_ref(),
         snapshot.saved_key_write_refused,
         snapshot.macos_exec_refusal,

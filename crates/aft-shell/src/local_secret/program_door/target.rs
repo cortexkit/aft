@@ -44,7 +44,7 @@ fn same_file(first: &Metadata, second: &Metadata) -> bool {
     first.dev() == second.dev() && first.ino() == second.ino()
 }
 
-fn file_identity(file: &Metadata) -> FileIdentity {
+pub(crate) fn file_identity(file: &Metadata) -> FileIdentity {
     FileIdentity {
         device: file.dev(),
         inode: file.ino(),

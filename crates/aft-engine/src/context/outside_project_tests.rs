@@ -1023,6 +1023,7 @@ fn a_call_without_a_route_is_refused_outside_the_project_only_in_the_daemon() {
     std::fs::write(&inside, "in the project").unwrap();
     let settings = [
         OutsideProject::Allow,
+        OutsideProject::AskToChange,
         OutsideProject::Ask,
         OutsideProject::Refuse,
     ];
@@ -1067,7 +1068,9 @@ fn a_call_without_a_route_is_refused_outside_the_project_only_in_the_daemon() {
         let _route = access_policy::ask_route_guard(Some(consent()));
         let expected = match setting {
             OutsideProject::Allow => None,
-            OutsideProject::Ask => Some(access_policy::ACCESS_ASK_REQUIRED),
+            OutsideProject::AskToChange | OutsideProject::Ask => {
+                Some(access_policy::ACCESS_ASK_REQUIRED)
+            }
             OutsideProject::Refuse => Some("path_outside_root"),
         };
         assert_eq!(code(f.read()).as_deref(), expected, "{setting:?}");

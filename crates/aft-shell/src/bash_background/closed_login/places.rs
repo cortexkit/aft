@@ -35,6 +35,13 @@ impl AtLaunch {
             ..Self::default()
         }
     }
+
+    pub(in crate::bash_background) fn diagnostic_fixture(home: PathBuf) -> Self {
+        Self {
+            home,
+            ..Self::default()
+        }
+    }
 }
 
 impl AtLaunch {
@@ -182,22 +189,51 @@ fn project(metadata: &PersistedTask) -> &Path {
 /// A path in the same diagnostic as the system's reason, not a path in an
 /// ordinary line next to an unrelated error.
 pub(super) fn diagnostic_path(line: &str) -> Option<&str> {
-    for reason in [
-        "No such file or directory",
-        "Permission denied",
-        "Operation not permitted",
+    for (reason, lower, errno, code) in [
+        (
+            "No such file or directory",
+            "no such file or directory",
+            "2",
+            "ENOENT",
+        ),
+        ("Permission denied", "permission denied", "13", "EACCES"),
+        (
+            "Operation not permitted",
+            "operation not permitted",
+            "1",
+            "EPERM",
+        ),
     ] {
-        if let Some(head) = line
-            .strip_suffix(reason)
-            .and_then(|head| head.strip_suffix(": "))
-        {
-            return Some(path_at_end(head));
+        let rust = line
+            .strip_suffix(')')
+            .and_then(|line| line.strip_suffix(errno))
+            .and_then(|line| line.strip_suffix(" (os error "));
+        for (text, ending) in [(Some(line), reason), (Some(line), lower), (rust, reason)] {
+            if let Some(head) = text
+                .and_then(|text| text.strip_suffix(ending))
+                .and_then(|head| head.strip_suffix(": "))
+            {
+                return Some(path_at_end(head));
+            }
         }
         if let Some(path) = line
             .split_once(reason)
             .and_then(|(_, tail)| tail.strip_prefix(": "))
         {
             return Some(path_at_end(path));
+        }
+        if let Some((op, path)) = line
+            .strip_prefix("Error: ")
+            .unwrap_or(line)
+            .strip_prefix(code)
+            .and_then(|line| line.strip_prefix(": "))
+            .and_then(|line| line.strip_prefix(lower))
+            .and_then(|line| line.strip_prefix(", "))
+            .and_then(|line| line.split_once(' '))
+        {
+            if matches!(op, "open" | "scandir" | "stat" | "mkdir") {
+                return path.strip_prefix('\'')?.strip_suffix('\'');
+            }
         }
     }
     let (_, path) = line.split_once("cannot access ")?;

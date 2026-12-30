@@ -417,15 +417,6 @@ impl ProgramBashApproval {
         Ok(())
     }
 
-    pub(super) fn stop_owns_terminal(&self) -> bool {
-        matches!(
-            *self.phase.lock().unwrap(),
-            ApprovalPhase::Stopped {
-                terminal_owned: true
-            }
-        )
-    }
-
     /// Reserve the original reply before enqueue can suspend the approval task.
     pub(super) fn claim_terminal(&self) -> bool {
         let mut phase = self.phase.lock().unwrap();

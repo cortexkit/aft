@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod choices;
+pub use choices::{file_folder_choices, recheck_folder_choice};
+
 /// Offer a file ask's immediate directory, for reads and writes alike, only
 /// when that directory passes `probe_directory_scope_with`: it is not the home
 /// folder, a home ancestor, a root-level or volume-level folder, or a protected
@@ -31,11 +34,69 @@ pub fn directory_scope(grant: &AccessGrant) -> AccessGrant {
 /// New worker read cards may offer the nearest repository, but never bypass
 /// the directory eligibility checks or reinterpret a previously offered scope.
 pub fn worker_read_scope(grant: &AccessGrant) -> AccessGrant {
+    if grant.operation != AccessOperation::Read {
+        return directory_scope(grant);
+    }
+    repository_or_folder_scope(grant)
+}
+
+/// A main agent's read or write card can name the nearest eligible repository.
+/// Only main agents keep the temp guards under a whole shared temp grant.
+pub fn head_file_scope(grant: &AccessGrant) -> AccessGrant {
+    #[cfg(unix)]
+    if grant.kind == GrantKind::File && !aft_base::network_share::outside_allowance(&grant.path) {
+        if let Some(parent) = grant
+            .path
+            .parent()
+            .filter(|path| super::temp::is_shared_root(path))
+        {
+            let deadline = Instant::now() + directory_scope_probe_budget();
+            let Some(permit) = DIRECTORY_SCOPE_PROBE_LIMITER.acquire_until(deadline) else {
+                return grant.clone();
+            };
+            let eligible = crate::bounded_io::run(parent, Some(deadline), move |directory| {
+                let _permit = permit;
+                Ok(shared_temp_directory_is_eligible(&directory))
+            });
+            return if matches!(eligible, Ok(true)) {
+                AccessGrant {
+                    path: parent.to_path_buf(),
+                    kind: GrantKind::Subtree,
+                    operation: grant.operation,
+                }
+            } else {
+                grant.clone()
+            };
+        }
+    }
+    repository_or_folder_scope(grant)
+}
+
+#[cfg(unix)]
+fn shared_temp_directory_is_eligible(directory: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    // The usual root-level and system-tree exclusions would reject these
+    // exact paths, but a shared temp name must not point at home or above it.
+    let resolved = crate::policy_path::policy_path(directory);
+    let Some(home) = scope_home() else {
+        return false;
+    };
+    let Ok(candidate) = std::fs::metadata(&resolved) else {
+        return false;
+    };
+    super::temp::is_shared_root(&resolved)
+        && candidate.is_dir()
+        && !home.starts_with(&resolved)
+        && home.ancestors().all(|ancestor| {
+            std::fs::metadata(ancestor)
+                .is_ok_and(|entry| (entry.dev(), entry.ino()) != (candidate.dev(), candidate.ino()))
+        })
+}
+
+fn repository_or_folder_scope(grant: &AccessGrant) -> AccessGrant {
     let folder = directory_scope(grant);
-    if grant.operation != AccessOperation::Read
-        || grant.kind != GrantKind::File
-        || aft_base::network_share::outside_allowance(&grant.path)
-    {
+    if grant.kind != GrantKind::File || aft_base::network_share::outside_allowance(&grant.path) {
         return folder;
     }
     let Some(parent) = grant.path.parent() else {
@@ -55,7 +116,7 @@ pub fn worker_read_scope(grant: &AccessGrant) -> AccessGrant {
         Ok(Some(path)) => AccessGrant {
             path,
             kind: GrantKind::Subtree,
-            operation: AccessOperation::Read,
+            operation: grant.operation,
         },
         _ => folder,
     }
@@ -356,7 +417,12 @@ pub(crate) fn probe_directory_scope_with(
     parent: &Path,
     root_alias_check: impl Fn(&Path, &Path) -> Option<bool>,
 ) -> DirectoryScopeAnswer {
-    let home = crate::environment::non_empty_os_var("HOME")
+    let home = scope_home().ok_or("home identity unknown")?;
+    probe_directory_scope_at_home(parent, &home, root_alias_check)
+}
+
+fn scope_home() -> Option<PathBuf> {
+    crate::environment::non_empty_os_var("HOME")
         .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -365,8 +431,6 @@ pub(crate) fn probe_directory_scope_with(
             crate::bounded_io::stall_helper_if_requested(&path);
             crate::policy_path::policy_path(&path)
         })
-        .ok_or("home identity unknown")?;
-    probe_directory_scope_at_home(parent, &home, root_alias_check)
 }
 
 test_support_visibility! {
@@ -547,6 +611,51 @@ pub(crate) fn scan_root_alias(directory: &Path, root: &Path) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_temp_scope_offers_only_exact_shared_roots_to_heads() {
+        for root in ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"] {
+            let root = Path::new(root);
+            assert!(super::super::temp::is_shared_root(root));
+            assert!(!super::super::temp::is_shared_root(root.parent().unwrap()));
+            assert!(!super::super::temp::is_shared_root(&root.join("other")));
+            for operation in [AccessOperation::Read, AccessOperation::Write] {
+                let file = AccessGrant {
+                    path: root.join("aft-uncreated-scope-test.txt"),
+                    kind: GrantKind::File,
+                    operation,
+                };
+                let head = head_file_scope(&file);
+                if root.is_dir() {
+                    assert_eq!(
+                        head,
+                        AccessGrant {
+                            path: root.to_path_buf(),
+                            kind: GrantKind::Subtree,
+                            operation
+                        }
+                    );
+                } else {
+                    assert_eq!(head, file);
+                }
+                assert_eq!(worker_read_scope(&file), file);
+            }
+        }
+        for parent in [
+            scope_home().unwrap(),
+            crate::policy_path::policy_path(Path::new("/etc")),
+        ] {
+            for operation in [AccessOperation::Read, AccessOperation::Write] {
+                let file = AccessGrant {
+                    path: parent.join("aft-uncreated-scope-test.txt"),
+                    kind: GrantKind::File,
+                    operation,
+                };
+                assert_eq!(head_file_scope(&file), file);
+            }
+        }
+    }
 
     #[test]
     fn root_level_file_read_approval_keeps_exact_file_scope() {

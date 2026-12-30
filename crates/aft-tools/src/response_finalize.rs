@@ -316,6 +316,28 @@ fn inline_terminal_bash_task_id<'a>(response: &'a Response, command: &str) -> Op
     terminal_bash_task_id(response)
 }
 
+/// Keep the hint on the reply that delivers the result, not in the saved
+/// command output or the status snapshots of the same task.
+pub fn append_bash_conflict_hint(
+    text: &mut String,
+    response: &Response,
+    registry: &crate::bash_background::registry::BgTaskRegistry,
+    session_id: &str,
+    command: &str,
+    tool: Option<&str>,
+) {
+    let Some(tool) = tool else { return };
+    if matches!(command, "bash" | "bash_watch")
+        && response.data["exit_code"]
+            .as_i64()
+            .is_some_and(|code| code != 0)
+        && inline_terminal_bash_task_id(response, command)
+            .is_some_and(|id| registry.take_git_conflict_hint(id, session_id))
+    {
+        crate::bash_background::conflict_hint::append(text, tool);
+    }
+}
+
 /// Whether this error reply is itself the refusal of a `runon` task. A task
 /// refused after its launch reply was sent does not match: that reply carries
 /// no refusal, so the caller still has to be told.
@@ -1001,7 +1023,8 @@ mod tests {
         pending.drain_on_shutdown_delivering(&ctx, |resolved| {
             assert!(cancellation.cancel_requested_before_commit());
             assert!(
-                ctx.config().file_access.outside_project == aft_base::config::OutsideProject::Ask,
+                ctx.config().file_access.outside_project
+                    == aft_base::config::OutsideProject::AskToChange,
                 "shutdown finalization must retain admission config"
             );
             delivered.push(resolved);

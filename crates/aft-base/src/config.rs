@@ -1155,6 +1155,7 @@ pub struct LocalSecretsConfig {
 pub enum OutsideProject {
     Allow,
     #[default]
+    AskToChange,
     Ask,
     Refuse,
 }

@@ -21,6 +21,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const SUPERVISOR_ARG: &str = "__program-door-supervisor";
+/// The supervisor's answer once it holds its own copies of the descriptors.
+/// The later outcome bytes on the same socket are 1 and 2.
+const DESCRIPTORS_RECEIVED: u8 = 3;
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
 
@@ -179,6 +182,14 @@ impl PreparedStart {
                 working_directory.as_fd(),
             ],
         )?;
+        // macOS can break a socket that is closed here before the other process
+        // has received it. Keep these copies until the supervisor has its own.
+        let mut received = [0];
+        staged.control.read_exact(&mut received)?;
+        if received != [DESCRIPTORS_RECEIVED] {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        drop((client, stdin, stdout, stderr, working_directory));
         if let Some(owners) = &mut self.call.gh_owners {
             owners.check_daemon_view();
         }
@@ -312,6 +323,7 @@ fn supervise_from_stdin() -> io::Result<()> {
         .descriptors
         .try_into()
         .map_err(|_| io::ErrorKind::InvalidData)?;
+    control.write_all(&[DESCRIPTORS_RECEIVED])?;
     let mut size = [0; 4];
     control.read_exact(&mut size)?;
     let length = u32::from_be_bytes(size);

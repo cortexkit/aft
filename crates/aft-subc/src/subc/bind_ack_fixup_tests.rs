@@ -144,7 +144,7 @@ async fn retracted_bind(tool: bool, trigger: &str, expected_code: &str) {
         release: released,
         passed: false,
     };
-    let module = std::thread::spawn(move || {
+    let module = crate::subc::task_scope_runtime::spawn_module_loop(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

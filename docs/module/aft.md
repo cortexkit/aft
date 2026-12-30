@@ -70,12 +70,14 @@ When an agent needs your approval, a card appears in the Alfonso apps on your de
 
 | Question | What your answer covers |
 | --- | --- |
-| Read or change files outside the project | This one call, or the shown file or folder until that agent's session ends. |
+| Read or change files outside the project | This one call, or the file or folder you allow until that agent's session ends. |
 | Run a command outside the sandbox | This one command, with the folders outside the project that the card shows. On macOS and Linux, the card can also offer **Always allow these programs for this project**. |
 | [Start a listed program outside the sandbox](#when-a-program-starts) | This one start, or future starts of the same program in this project if the card offers **Always allow in this project**. |
 | [Run `sudo`](#when-a-command-starts-sudo) | This one start. The card never offers **Always allow**. |
 | Use a saved secret | The use that the card describes. |
 | Let a Fonso on another of your computers work in a folder here | What the card shows. |
+
+When a Fonso asks to read or change a file, **Always allow** can let you choose the file's folder or an eligible folder above it. The Git repository around the file is suggested if it is eligible; otherwise the suggestion is the file's folder. With older versions of Approvals or the app, you see only the suggested folder. Files directly in your home folder or in `/etc` still get a file-only card. A card for a file directly in a shared temporary folder can offer the folder, but that does not open files AFT normally refuses there, such as other sessions' scratch files.
 
 A worker's question about a folder goes to its Fonso first. The Fonso can answer it, or pass it on to you. A worker's request to leave the sandbox comes to you; with `/sandbox/worker_escape_route`, you can let its Fonso see it first. The Fonso can never approve such a request.
 
@@ -176,6 +178,12 @@ If AFT can confirm that `sudo` needs no password, it still shows an approval car
 
 For eligible commands at Open, AFT refuses a literal call to `sudo` by absolute path in the command text. There is no sandbox to enforce this for every `sudo` call. A script file that names `/usr/bin/sudo`, or a command that puts `/usr/bin` first on `PATH`, starts it without an AFT card.
 
+### Give a saved password to a program
+
+In **Sign-ins & keys**, add the program as an allowed place for the saved password. A Fonso can then write one command like `/opt/homebrew/bin/restic -r /Volumes/Backup snapshots <<< '{{ck-secret:backup}}'`. The card shows the program, its arguments, the working folder, and the command's description. If you say yes, AFT starts that program in the usual sandbox and gives it the password through standard input. The Fonso doesn't see the password.
+
+The program itself gets the password. AFT can't tell what it does with it, so allow only a program you trust. Programs that read passwords only from a terminal, an environment variable, or a file don't work this way. This isn't available on Windows yet.
+
 ### Run commands on a build server
 
 If you use Remote Builds, set `/remote_exec/enabled` to `true`. An agent can then send a build or test to a Linux, Windows or macOS build computer. Nothing runs there unless an agent asks for it. The build computer works on a copy of the project. Only the output, the result and the files that the agent names come back.
@@ -258,12 +266,12 @@ On the phone, you answer cards and remove permissions. AFT itself runs on your c
 
 AFT runs in your user account, so AFT itself can open every file that you can open. It limits what it does for an agent:
 
-- **File tools** work in the project and in the temporary folder. For any other place, AFT asks you, unless you chose `allow` or `refuse` for `/file_access/outside_project`. With `ask`, a worker needs your permission for the temporary folder, too.
+- **File tools** work in the project. With the default `ask_to_change`, a Fonso reads outside the project without a card and asks before changing files there. With `ask`, even reading asks, but a Fonso can still use its account's ordinary files in temporary folders without a card, including `/tmp` and `/var/tmp` on Linux and macOS. Workers still need your permission for temporary folders outside their project.
 - **Some places are open for reading without a question.** Fonsos and workers can read the downloaded source code of Rust libraries. A Fonso can also read the other checkouts (working copies) of its own Git project, and the folders that you approved for its project. Workers can't. With `refuse`, these places are closed to a Fonso.
 - **Saved logins are closed to sandboxed commands.** They can't open the usual places for passwords and keys. Examples are SSH and GPG keys, and the logins of the GitHub, cloud, Docker, npm, Python, Kubernetes and Cargo tools. For the additional places covered by the program list, see [Service sockets and other login files](#service-sockets-and-other-login-files).
 - **File tools always refuse your saved logins, too:** those of SSH, GPG, AWS, Google Cloud, Azure, GitHub's `gh`, Git, npm, Docker, Kubernetes, Cargo and Python, and `.netrc`. This also counts if you chose `allow` for `/file_access/outside_project` or saved a permission. Searches leave these files out. Edit such a file yourself. Files with the same names inside a project, such as its own `.npmrc`, are not closed.
-- **The most sensitive CortexKit data is closed to file tools:** databases, keys, connection files, saved state and AFT's own storage. They can't change the Message Bus's files. For other files of a module, AFT asks you, as for any place outside the project. To close almost all of the CortexKit data folder, turn on `/sandbox/close_cortexkit_data`.
-- **The CortexKit settings folder.** File tools follow `/file_access/outside_project` and ask by default. Shell commands don't ask for file permission, even in the sandbox. On Linux, even `strict` lets commands write to the settings folder. If you turn on **Settings protection** in Alfonso's Settings, a change to a module's settings takes effect only after you approve it. Keys and other secrets never belong there; use Credential Vault.
+- **The most sensitive CortexKit data is closed to file tools:** databases, keys, connection files, saved state and AFT's own storage. They can't change the Message Bus's files. For other files of a module, file tools follow `/file_access/outside_project`. To close almost all of the CortexKit data folder, turn on `/sandbox/close_cortexkit_data`.
+- **The CortexKit settings folder.** By default, a Fonso's file tools read it without asking and ask before a change. Shell commands don't ask for file permission, even in the sandbox. On Linux, even `strict` lets commands write to the settings folder. If you turn on **Settings protection** in Alfonso's Settings, a change to a module's settings takes effect only after you approve it. Keys and other secrets never belong there; use Credential Vault.
 - **Secrets inside a project are not protected.** An agent can read a file such as `.env` in its own project. To close such a file, add it to `/sandbox/read_deny`. File tools then always refuse it. Commands can't read it either, except at the level Off.
 - **Apps that you connect with MCP Gateway get less.** Their file tools stay inside the project. They have no GitHub tools and no build server, and can never leave the sandbox. They can run a command only if the app itself can ask you and you agree. On macOS, such a command can still read most of your files, but not your saved logins.
 
@@ -442,7 +450,7 @@ A CortexKit safety level sets these AFT settings:
 
 | Setting | Open | Balanced | Careful | Locked |
 | --- | --- | --- | --- | --- |
-| `/file_access/outside_project` | `allow` | `ask` | `ask` | `refuse` |
+| `/file_access/outside_project` | `allow` | `ask_to_change` | `ask` | `refuse` |
 | `/sandbox/profile/worker` | `credentials` | `standard` | `standard` | `strict` |
 | `/sandbox/profile/head` | `off` | `credentials` | `credentials` | `strict` |
 | `/sandbox/escape` | `allow` | `ask` | `ask` | `ask` |
@@ -454,10 +462,10 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/file_access/outside_project`
 
-**Access outside the project.** Choose whether AFT's file tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.
+**Access outside the project.** Choose what AFT's file tools may do outside the project. With `ask_to_change`, a Fonso reads there without a question and asks you before it writes, moves or deletes something. With `ask`, it asks before reading, too. Workers always ask. Saved logins stay closed in every case. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.
 
-- **Values:** `allow`, `ask` (Ask me), `refuse`
-- **Default:** `ask`
+- **Values:** `allow`, `ask_to_change` (Ask before a change), `ask` (Ask before reading too), `refuse`
+- **Default:** `ask_to_change`
 - **Set in:** your user settings only
 - **Applies:** at once
 

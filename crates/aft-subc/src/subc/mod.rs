@@ -98,6 +98,8 @@ pub(crate) mod card_words;
 mod codemode;
 mod codemode_owners;
 mod consent;
+#[cfg(all(test, unix))]
+mod consent_withdraw_wire_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod program_door_cards;
 #[cfg(test)]
@@ -130,7 +132,7 @@ mod gh_shim_session;
 use gh_shim_session::speech_launch_seed;
 mod app_causes;
 mod health;
-pub use health::causes::{cause_list, index_from_newer_version, low_disk_space};
+pub use health::causes::{cause_list, database_damaged, index_from_newer_version, low_disk_space};
 mod installed_routes;
 mod memory_owners;
 #[cfg(test)]

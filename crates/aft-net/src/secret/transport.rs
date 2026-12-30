@@ -18,6 +18,7 @@ use super::port_targets::{METHOD, UNKNOWN_METHOD};
 use super::scope::SecretScope;
 use super::vault::SecretUseTransport;
 use super::wire::Coverage;
+use crate::local_secret::statement::program_input::{Cancel, CancelAnswer};
 
 #[path = "transport_diagnostics.rs"]
 pub(super) mod diagnostics;
@@ -59,6 +60,16 @@ pub fn for_current_command() -> Option<SubcSecretUseTransport> {
     Some(transport)
 }
 
+/// Restart cleanup has no live command session; the recorded stamp scopes the route.
+pub fn for_start_recovery() -> Option<SubcSecretUseTransport> {
+    let path = CONNECTION_FILE.read().ok()?.clone()?;
+    SubcSecretUseTransport::new(
+        path,
+        BindIdentity::new("aft-secret-use", "program-input-recovery"),
+        CANCEL_TIMEOUT,
+    )
+}
+
 /// A request-addressed vault transport. Construct it at call time: a standalone
 /// process has no attested AFT module identity. Never open its vault route under
 /// the daemon's unprivileged `direct` principal instead.
@@ -88,6 +99,25 @@ struct ConnectionConfig {
     connection_file: PathBuf,
     identity: BindIdentity,
     timeout: Duration,
+}
+
+const SECRET_CANCEL: &str = "secret.cancel";
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn require_program_input(consumer: &SubcConsumer) -> Result<(), Failure> {
+    use crate::local_secret::statement::program_input::CAPABILITY;
+    let listed = aft_base::protocol::module_list::listed_module(consumer, workers_choice::VAULT)
+        .await
+        .map_err(|error| Failure::call(Stage::RouteOpen, &error))?;
+    if listed.is_some_and(|module| {
+        module
+            .capabilities
+            .is_some_and(|caps| caps.provides.iter().any(|name| name == CAPABILITY))
+    }) {
+        Ok(())
+    } else {
+        Err(Failure::local(Stage::ProgramInputCapability))
+    }
 }
 
 // Both scoped secret use and daemon-owned manifest delivery use the attested
@@ -277,6 +307,9 @@ impl SubcSecretUseTransport {
         if method == SECRET_USE && !target_allowed(&params) {
             return Err(Failure::local(Stage::TargetRefused));
         }
+        if method == SECRET_CANCEL {
+            require_program_input(consumer).await?;
+        }
         Self::send_scoped(config, consumer, params, test_principal, method, deadline).await
     }
 
@@ -290,6 +323,9 @@ impl SubcSecretUseTransport {
         let params = request.to_params();
         let method = if request.is_ssh_sign() {
             "secret.ssh_sign"
+        } else if request.is_program_input() {
+            require_program_input(consumer).await?;
+            SECRET_USE
         } else if params["name"] == "sudo" && params["target"]["program"] == "sudo" {
             SECRET_USE
         } else {
@@ -353,7 +389,14 @@ impl SubcSecretUseTransport {
                     },
                 )
                 .await;
-            let result = match reply.map_err(aft_base::protocol::preserve_module_call_error) {
+            let reply = if method == SECRET_CANCEL {
+                // A dead route is not a refusal from the vault. Keep the row
+                // so recovery can retry if the route comes back.
+                reply
+            } else {
+                reply.map_err(aft_base::protocol::preserve_module_call_error)
+            };
+            let result = match reply {
                 Ok(bytes) => {
                     let bytes = Zeroizing::new(bytes);
                     Ok(bytes)
@@ -370,7 +413,14 @@ impl SubcSecretUseTransport {
                     let _message = Zeroizing::new(error.message);
                     // Retain only the classified sender error. Peer detail may
                     // contain a credential and must never enter a second buffer.
-                    if code.as_str() == "invalid_params" {
+                    if method == SECRET_CANCEL {
+                        if CancelAnswer::refusal(&code) == CancelAnswer::Refused {
+                            // Keep only that the vault answered, never the details of its reply.
+                            Ok(Zeroizing::new(br#"{"error":{"code":"refused"}}"#.to_vec()))
+                        } else {
+                            Err(failure)
+                        }
+                    } else if code.as_str() == "invalid_params" {
                         if asked_for_workers {
                             // The vault may have changed since its manifest was read.
                             // Only a grammar refusal allows one retry with scope.
@@ -565,6 +615,28 @@ fn aft_identity_available() -> bool {
 }
 
 impl SecretUseTransport for SubcSecretUseTransport {
+    fn secret_cancel(&self, request: &Cancel) -> CancelAnswer {
+        let Some(params) = request.checked_params() else {
+            return CancelAnswer::Unavailable;
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        let test_principal = self.test_principal.clone();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let test_principal = None;
+        if test_principal.is_none() && !aft_identity_available() {
+            return CancelAnswer::Unavailable;
+        }
+        // A cancel must be able to pass a secret.use that still awaits its reply.
+        let mut cancel = self.clone();
+        cancel.worker = Arc::default();
+        cancel.timeout = self.timeout.min(CANCEL_TIMEOUT);
+        cancel
+            .dispatch_work(SECRET_CANCEL, params, test_principal)
+            .map_or(CancelAnswer::Unavailable, |bytes| {
+                CancelAnswer::decode(&bytes)
+            })
+    }
+
     fn secret_local_use(
         &self,
         request: &crate::local_secret::statement::Request,

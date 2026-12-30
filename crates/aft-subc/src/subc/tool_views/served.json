@@ -314,7 +314,7 @@
                 "type": "string"
               },
               "newString": {
-                "description": "Replacement text for a batch find/replace edit",
+                "description": "Replacement text for a batch find/replace edit. Use an empty string to delete the text.",
                 "type": "string"
               },
               "replaceAll": {
@@ -537,7 +537,7 @@
           "type": "string"
         },
         "escape_sandbox": {
-          "description": "Ask to run this exact command outside the sandbox. It runs without asking when every program it starts is on this project's allowed list; otherwise the person approves it on their devices. Give a one-line reason (160 characters maximum). Not with runon.",
+          "description": "If the sandbox blocks this command, ask to run it outside. It runs without asking if every program is on the project's allowed list; otherwise the person approves it. Give a one-line reason (160 characters maximum). Not with runon.",
           "type": "string"
         },
         "wait": {
@@ -861,7 +861,7 @@
           "type": "string"
         },
         "escape_sandbox": {
-          "description": "Ask to run this exact command outside the sandbox. It runs without asking when every program it starts is on this project's allowed list; otherwise the person approves it on their devices. Give a one-line reason (160 characters maximum). Not with runon.",
+          "description": "If the sandbox blocks this command, ask to run it outside. It runs without asking if every program is on the project's allowed list; otherwise the person approves it. Give a one-line reason (160 characters maximum). Not with runon.",
           "type": "string"
         },
         "wait": {
@@ -1124,7 +1124,7 @@
           "type": "string"
         },
         "escape_sandbox": {
-          "description": "Ask to run this exact command outside the sandbox. It runs without asking when every program it starts is on this project's allowed list; otherwise the person approves it on their devices. Give a one-line reason (160 characters maximum). Not with runon.",
+          "description": "If the sandbox blocks this command, ask to run it outside. It runs without asking if every program is on the project's allowed list; otherwise the person approves it. Give a one-line reason (160 characters maximum). Not with runon.",
           "type": "string"
         },
         "wait": {
@@ -1317,7 +1317,7 @@
           "type": "string"
         },
         "escape_sandbox": {
-          "description": "Ask to run this exact command outside the sandbox. It runs without asking when every program it starts is on this project's allowed list; otherwise the person approves it on their devices. Give a one-line reason (160 characters maximum). Not with runon.",
+          "description": "If the sandbox blocks this command, ask to run it outside. It runs without asking if every program is on the project's allowed list; otherwise the person approves it. Give a one-line reason (160 characters maximum). Not with runon.",
           "type": "string"
         },
         "wait": {
@@ -2552,7 +2552,7 @@
       "schema": "7b8ec84f370bce0c5b6fedbfc8b737f43561815055ee1037dc9a6809f415d665",
       "family": "bash-tail",
       "record_schema": "aft/bash/1:2",
-      "template_revision": 15
+      "template_revision": 16
     },
     "tp1:bash:7c6ca0bcd67389b8d4a1166a00d731554e12504b56b7985331a5ea4699f75b75:3": {
       "tool": "bash",
@@ -2584,7 +2584,7 @@
       "schema": "a2adcc60cd0b585701c6033ed1702ca00f8455c669355227ec27425f44006902",
       "family": "bash-tail",
       "record_schema": "aft/bash/1:2",
-      "template_revision": 15
+      "template_revision": 16
     },
     "tp1:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:3": {
       "tool": "bash",
@@ -2608,7 +2608,7 @@
       "schema": "cde724f131e3b9cd45fdbc3c66cce969de3fc74d32f8df2b47891a975bcc7676",
       "family": "bash-tail",
       "record_schema": "aft/bash/1:2",
-      "template_revision": 16
+      "template_revision": 17
     },
     "tp1:bash:cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e:3": {
       "tool": "bash",
@@ -2624,7 +2624,7 @@
       "schema": "d7e5c193238883605444b70022bef45d1a9bd17eb0d3ca52dfd47856f0e3e586",
       "family": "bash-tail",
       "record_schema": "aft/bash/1:2",
-      "template_revision": 16
+      "template_revision": 17
     },
     "tp1:bash:da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a:2": {
       "tool": "bash",
@@ -2656,7 +2656,7 @@
       "schema": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
       "family": "edit",
       "record_schema": "aft/files/1:1",
-      "template_revision": 12
+      "template_revision": 13
     },
     "tp1:patch:fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548:1": {
       "tool": "patch",
@@ -2704,7 +2704,7 @@
       "schema": "7b8ec84f370bce0c5b6fedbfc8b737f43561815055ee1037dc9a6809f415d665",
       "family": "bash-tail",
       "record_schema": "aft/bash/1:2",
-      "template_revision": 15
+      "template_revision": 16
     },
     "tp2:bash:7c6ca0bcd67389b8d4a1166a00d731554e12504b56b7985331a5ea4699f75b75:3": {
       "tool": "bash",
@@ -2736,7 +2736,7 @@
       "schema": "a2adcc60cd0b585701c6033ed1702ca00f8455c669355227ec27425f44006902",
       "family": "bash-tail",
       "record_schema": "aft/bash/1:2",
-      "template_revision": 15
+      "template_revision": 16
     },
     "tp2:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:1": {
       "tool": "bash",
@@ -2776,7 +2776,7 @@
       "schema": "cde724f131e3b9cd45fdbc3c66cce969de3fc74d32f8df2b47891a975bcc7676",
       "family": "bash-tail",
       "record_schema": "aft/bash/1:2",
-      "template_revision": 16
+      "template_revision": 17
     },
     "tp2:bash:cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e:3": {
       "tool": "bash",
@@ -2792,7 +2792,7 @@
       "schema": "d7e5c193238883605444b70022bef45d1a9bd17eb0d3ca52dfd47856f0e3e586",
       "family": "bash-tail",
       "record_schema": "aft/bash/1:2",
-      "template_revision": 16
+      "template_revision": 17
     },
     "tp2:bash:da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a:1": {
       "tool": "bash",
@@ -2864,7 +2864,7 @@
       "schema": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
       "family": "edit",
       "record_schema": "aft/files/1:1",
-      "template_revision": 12
+      "template_revision": 13
     },
     "tp2:glob:f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659:1": {
       "tool": "glob",

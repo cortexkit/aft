@@ -28,12 +28,68 @@ pub const NOTICE: &str = "AFT's sandbox keeps the person's saved logins closed t
 /// Follows [`NOTICE`] in a session that can ask to leave the sandbox.
 pub const WAY_OUT: &str = "If you need that login, run the command again with escape_sandbox.";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscapeAdvice {
+    can_ask: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    escape_fallback: Option<EscapeFallback>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EscapeFallback {
+    NoArgument,
+    UnknownSchema,
+}
+
+impl EscapeAdvice {
+    pub const fn from_schema(eligible: bool, has_argument: Option<bool>) -> Self {
+        Self {
+            can_ask: eligible && matches!(has_argument, Some(true)),
+            escape_fallback: match (eligible, has_argument) {
+                (true, Some(false)) => Some(EscapeFallback::NoArgument),
+                (true, None) => Some(EscapeFallback::UnknownSchema),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn hint(self, with_argument: &'static str) -> Option<&'static str> {
+        if self.can_ask {
+            return Some(with_argument);
+        }
+        match self.escape_fallback? {
+            EscapeFallback::NoArgument => Some("If you need it, ask the person to run the command."),
+            EscapeFallback::UnknownSchema => Some("The person can allow it for one command; if your shell tool has no `escape_sandbox`, ask them to run it."),
+        }
+    }
+
+    pub(super) fn explain(self, mut line: String, with_argument: &'static str) -> String {
+        if let Some(hint) = self.hint(with_argument) {
+            line.push(' ');
+            line.push_str(hint);
+        }
+        line
+    }
+
+    pub(super) fn has_argument(self) -> bool {
+        self.can_ask
+    }
+
+    pub(super) fn for_task(metadata: &PersistedTask) -> Self {
+        metadata
+            .closed_logins
+            .as_ref()
+            .map_or_else(Self::default, |closed| closed.escape_advice)
+    }
+}
+
 /// What the launch of a command decided, for a command whose sandbox closes
 /// the saved logins. The command's end reads it, also after a restart of AFT.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClosedLogins {
-    /// The session's shell tool has the `escape_sandbox` argument.
-    pub can_ask: bool,
+    #[serde(flatten)]
+    pub escape_advice: EscapeAdvice,
     /// `gh` reads through AFT's own broker for workers, which says itself what
     /// it doesn't serve.
     pub gh_broker: bool,
@@ -52,46 +108,45 @@ pub enum MissedLogin {
         floor_program: String,
         socket: bool,
         by_name: bool,
-        can_ask: bool,
+        #[serde(flatten)]
+        escape_advice: EscapeAdvice,
     },
     Program {
         program: LoginProgram,
-        can_ask: bool,
+        #[serde(flatten)]
+        escape_advice: EscapeAdvice,
     },
     Place {
         place: String,
-        can_ask: bool,
+        #[serde(flatten)]
+        escape_advice: EscapeAdvice,
     },
 }
 
 impl MissedLogin {
     pub fn notice(&self) -> String {
-        let (mut line, can_ask, way_out) = match self {
-            Self::ProgramFloor { floor_program, socket, by_name, can_ask } => {
-                return program_hints::notice(floor_program, *socket, *by_name, *can_ask);
+        let (line, advice, way_out) = match self {
+            Self::ProgramFloor { floor_program, socket, by_name, escape_advice } => {
+                return program_hints::notice(floor_program, *socket, *by_name, *escape_advice);
             }
-            Self::Program { program, can_ask } => (NOTICE.replace("{program}", program.name()), can_ask, WAY_OUT),
-            Self::Place { place, can_ask } => (
+            Self::Program { program, escape_advice } => (NOTICE.replace("{program}", program.name()), escape_advice, WAY_OUT),
+            Self::Place { place, escape_advice } => (
                 format!("AFT's sandbox keeps {place} closed to this shell, so its files look as if they weren't there."),
-                can_ask,
+                escape_advice,
                 "A program that needs them can run with escape_sandbox. Only the person can read the files themselves.",
             ),
         };
-        if *can_ask {
-            line.push(' ');
-            line.push_str(way_out);
-        }
-        line
+        advice.explain(line, way_out)
     }
 }
 
 thread_local! {
-    static CAN_ASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CAN_ASK: std::cell::Cell<(bool, EscapeAdvice)> = std::cell::Cell::default();
 }
 
 /// Restores the earlier value when dropped.
 #[doc(hidden)]
-pub struct CanAskScope(bool);
+pub struct CanAskScope((bool, EscapeAdvice));
 
 impl Drop for CanAskScope {
     fn drop(&mut self) {
@@ -103,11 +158,20 @@ impl Drop for CanAskScope {
 /// `escape_sandbox`. Without this, it counts as not offered.
 #[doc(hidden)]
 pub fn can_ask_scope(offered: bool) -> CanAskScope {
-    CanAskScope(CAN_ASK.with(|slot| slot.replace(offered)))
+    escape_advice_scope(offered, Some(offered))
 }
 
+/// Keep the sandbox's restrictions on credential-bearing programs in force
+/// on eligible routes, even when the shell schema has no escape argument.
+#[doc(hidden)]
+pub fn escape_advice_scope(eligible: bool, has_argument: Option<bool>) -> CanAskScope {
+    let advice = EscapeAdvice::from_schema(eligible, has_argument);
+    CanAskScope(CAN_ASK.with(|slot| slot.replace((eligible, advice))))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn can_ask() -> bool {
-    CAN_ASK.with(std::cell::Cell::get)
+    CAN_ASK.with(|slot| slot.get().0)
 }
 
 /// Keep what [`find`] needs to know about the launch.
@@ -121,7 +185,7 @@ pub(super) fn note_launch(
     door: Option<&DoorHints>,
 ) {
     metadata.closed_logins = plan.enforced_level().map(|_| ClosedLogins {
-        can_ask: can_ask(),
+        escape_advice: CAN_ASK.with(|slot| slot.get().1),
         gh_broker: env.contains_key(crate::gh_shim_worker_broker::SOCKET_ENV),
         git_cards,
         places: Some(places::AtLaunch::scan(
@@ -153,7 +217,7 @@ pub(super) fn find_program_floor(
         .as_ref()?
         .programs
         .as_ref()?
-        .find(metadata, lines, enforced, closed.can_ask)
+        .find(metadata, lines, enforced, closed.escape_advice)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -200,7 +264,7 @@ pub(super) fn find_place(
         .find(metadata, lines, enforced, failed)?;
     Some(MissedLogin::Place {
         place,
-        can_ask: closed.can_ask,
+        escape_advice: closed.escape_advice,
     })
 }
 
@@ -219,7 +283,7 @@ fn find_with(
         };
         (!has_own_line && may_have_login(program)).then_some(MissedLogin::Program {
             program,
-            can_ask: closed.can_ask,
+            escape_advice: closed.escape_advice,
         })
     })
 }
@@ -352,11 +416,20 @@ fn is_word(text: &str) -> bool {
 
 /// Whether the command could read this login file after all.
 fn stayed_open(file: &Path, enforced: &Enforced) -> bool {
+    // On Windows either side can carry the `\\?\` prefix.
+    let plain = |path: &Path| {
+        if cfg!(windows) {
+            crate::windows_path::normalize_windows_path(path)
+        } else {
+            path.to_path_buf()
+        }
+    };
     let is_open = |file: &Path| {
+        let file = plain(file);
         enforced
             .open_reads
             .iter()
-            .any(|open| file.starts_with(open))
+            .any(|open| file.starts_with(plain(Path::new(open))))
     };
     // The launcher names a path with its links resolved.
     is_open(file) || std::fs::canonicalize(file).is_ok_and(|resolved| is_open(&resolved))

@@ -879,7 +879,7 @@
           {
             "kind": "field",
             "field": "detach_reason",
-            "pattern": "^(?<value>Detached because a user message arrived)\\.$"
+            "pattern": "^(?<value>Detached because a message arrived)\\.$"
           },
           {
             "kind": "kill_deadline",
@@ -888,7 +888,7 @@
         ],
         "expected": {
           "handoff": "background",
-          "detach_reason": "Detached because a user message arrived",
+          "detach_reason": "Detached because a message arrived",
           "kill_deadline": {
             "limit": "30 minutes",
             "source": "default",

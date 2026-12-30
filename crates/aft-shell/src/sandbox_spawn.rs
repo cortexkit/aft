@@ -5127,7 +5127,7 @@ pub(crate) fn pty_command_for_plan(
     Ok((command, report))
 }
 
-fn command_argv_for_plan(
+pub(crate) fn command_argv_for_plan(
     plan: &SpawnPlan,
     program: &OsStr,
     args: &[OsString],
