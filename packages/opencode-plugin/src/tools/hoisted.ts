@@ -922,7 +922,7 @@ Provide exactly one mode per call: appendContent, edits[], or symbol plus conten
    Example: \`{ "path": "notes.txt", "appendContent": "new line\\n" }\`
 
 2. **Batch edits** — pass \`path\` + \`edits\` array
-   Multiple edits in one file atomically. Each edit is either:
+   Multiple edits in one file atomically. Every edit is matched against the file as it was before the call, so one edit can't build on another, and edits must not overlap. Each edit is either:
    - \`{ "oldString": "old", "newString": "new" }\` — find/replace
    - \`{ "oldString": "old", "newString": "new", "replaceAll": true }\` — replace every match
    - \`{ "startLine": 5, "endLine": 7, "content": "new lines" }\` — replace line range (1-based, both inclusive)
@@ -933,8 +933,8 @@ Provide exactly one mode per call: appendContent, edits[], or symbol plus conten
    Includes decorators, attributes, and doc comments in the replacement range.
    Example: \`{ "path": "src/app.ts", "symbol": "handleRequest", "content": "function handleRequest() { ... }" }\`
 
-4. **Find and replace** — put \`oldString\` and optional \`newString\` in an item of \`edits[]\`
-   Finds the exact text in \`oldString\` and replaces it with \`newString\`.
+4. **Find and replace** — put \`oldString\` and \`newString\` in an item of \`edits[]\`
+   Finds the exact text in \`oldString\` and replaces it with \`newString\`; an empty \`newString\` deletes it.
    Supports fuzzy matching (handles whitespace differences automatically).
    If multiple matches exist, specify \`occurrence\` or set \`replaceAll: true\` in that item.
 
@@ -1102,7 +1102,9 @@ function createEditTool(ctx: PluginContext, writeToolName = "write"): ToolDefini
             newString: z
               .string()
               .optional()
-              .describe("Replacement text for a batch find/replace edit"),
+              .describe(
+                "Replacement text for a batch find/replace edit. Use an empty string to delete the text.",
+              ),
             replaceAll: z
               .boolean()
               .optional()
