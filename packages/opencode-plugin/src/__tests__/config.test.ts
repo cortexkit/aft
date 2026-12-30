@@ -1376,7 +1376,9 @@ describe("loadAftConfig", () => {
     for (const outside_project of ["allow", "ask_to_change", "ask", "refuse"]) {
       const file_access = { outside_project };
       expect(AftConfigSchema.parse({ file_access }).file_access).toEqual(file_access);
-      expect(AftConfigSchema.safeParse({ harnesses: { opencode: { file_access } } }).success).toBe(true);
+      expect(AftConfigSchema.safeParse({ harnesses: { opencode: { file_access } } }).success).toBe(
+        true,
+      );
     }
     expect(AftConfigSchema.safeParse({ restrict_to_project_root: true }).success).toBe(false);
     expect(
