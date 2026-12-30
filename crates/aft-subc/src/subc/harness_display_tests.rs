@@ -34,6 +34,18 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
     let _watcher_disabled = crate::test_env::without_project_watcher();
     let project = tempfile::tempdir().unwrap();
     let root = project.path().to_path_buf();
+    let user_config = root.join("protocol-user-config.json");
+    std::fs::write(
+        &user_config,
+        serde_json::to_vec(&json!({
+            "indexes": {"trigram": false, "semantic": false, "callgraph": false},
+            "lsp": {"auto_install": false},
+            "sandbox": {"profile": {"head": "off"}},
+            "bash": {"compress": false},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let module_root = root.clone();
     let executor = Arc::new(Executor::new());
     let _actors = FixtureActors(executor.clone());
@@ -63,7 +75,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
                     Response::success("same-id", data)
                 }
             },
-            Some(test_support::bind_config_without_indexes(&module_root)),
+            Some(user_config),
             false,
             usize::MAX,
             None,
@@ -133,7 +145,6 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
         (5, "claude-code", false, principal()),
         (6, "opencode", true, Some(Principal::Unverified)),
         (7, "pi", false, principal()),
-        (8, "omp", true, principal()),
     ] {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
             route_channel: channel,
@@ -146,7 +157,8 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
             consumer_capabilities: opted.then(|| vec![CAPABILITY.into()]),
             admission_facts: Default::default(),
             scope: None,
-            role_versions: None,
+            role_versions: (harness == "pi")
+                .then(|| [("tool-provider".into(), "v1".into())].into()),
             call_mode: None,
         })
         .unwrap();
@@ -164,14 +176,20 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
         assert_eq!(
             ack.header.ty,
             FrameType::Response,
-            "{}",
+            "{harness}: {}",
             String::from_utf8_lossy(&ack.body)
         );
-        send(&mut daemon, FrameType::Request, channel, 1, 21, json!({
-            "name": "read", "arguments": {"path":"note.txt"}, "consumer_capabilities": [CAPABILITY],
-        })).await;
+        let mut call = json!({
+            "name": "read", "arguments": {"path":"note.txt"},
+        });
+        if harness == "pi" {
+            call["op"] = json!("tool.call");
+        } else {
+            call["consumer_capabilities"] = json!([CAPABILITY]);
+        }
+        send(&mut daemon, FrameType::Request, channel, 1, 21, call).await;
         replies.push(receive(&mut daemon, channel, 21).await);
-        if [2, 3, 7, 8].contains(&channel) {
+        if [2, 3, 7].contains(&channel) {
             send(
                 &mut daemon,
                 FrameType::Request,
@@ -209,7 +227,6 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
     assert_eq!(replies[3].body, replies[4].body);
     assert!(values[5].get("_meta").is_none());
     assert!(values[6].get("_meta").is_none());
-    assert_eq!(values[7]["_meta"][KEY], values[2]["_meta"][KEY]);
     for (index, catalog) in catalogs.iter().enumerate() {
         let names: Vec<_> = catalog["tools"]
             .as_array()
@@ -246,7 +263,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
     #[cfg(unix)]
     {
         send(&mut daemon, FrameType::Request, 3, 1, 23, json!({
-            "name": "bash", "arguments": {"command":"printf 'first line\n%01100000d\n' 0", "description":"Print a long line"},
+            "op": "tool.call", "name": "bash", "arguments": {"command":"printf 'first line\n%01100000d\n' 0", "description":"Print a long line"},
         })).await;
         let frame = receive(&mut daemon, 3, 23).await;
         let value: Value = serde_json::from_slice(&frame.body).unwrap();

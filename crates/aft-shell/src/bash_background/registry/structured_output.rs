@@ -126,7 +126,7 @@ mod tests {
                 std::ffi::OsStr::new(secret),
             )]));
         let result = registry
-            .structured_output_for_service(task.task_id(), task.session_id())
+            .structured_output_for_service(&task.task_id, &task.session_id)
             .unwrap();
         assert_eq!(result.output, "chosen=<REDACTED_SECRET>\n");
         assert!(result.truncated);
@@ -159,7 +159,7 @@ mod tests {
                 std::ffi::OsStr::new(&secret),
             )]));
         let result = registry
-            .structured_output_for_service(task.task_id(), task.session_id())
+            .structured_output_for_service(&task.task_id, &task.session_id)
             .unwrap();
         assert!(result.truncated);
         assert!(result.output.starts_with("xxxx"));

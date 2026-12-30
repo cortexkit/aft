@@ -34,7 +34,7 @@ impl Harness {
         }
         match harness {
             "opencode" | "opencode2" => Some(Self::OpenCode),
-            "pi" | "omp" => Some(Self::Pi),
+            "pi" => Some(Self::Pi),
             _ => None,
         }
     }
