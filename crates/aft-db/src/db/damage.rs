@@ -302,10 +302,7 @@ mod tests {
         damage(&path, "idx_bash_tasks_terminal_retention");
         let before = std::fs::read(&path).unwrap();
         assert!(look().is_some());
-        assert!(
-            recorded(&path).is_none(),
-            "looking must not refuse the file"
-        );
+        assert!(known(&path).is_none(), "looking must not refuse the file");
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
