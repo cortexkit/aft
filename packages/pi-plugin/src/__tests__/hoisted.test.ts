@@ -80,6 +80,16 @@ describe("hoisted tool adapters", () => {
     expect(tools.get("edit")!.description).toContain(
       "`symbol` and `content` are only meaningful together; a call carrying one without the other is incomplete.",
     );
+    expect(tools.get("edit")!.description).toContain(
+      "Every edit is matched against the file as it was before the call, so one edit can't build on another, and edits must not overlap.",
+    );
+    expect(tools.get("edit")!.description).toContain(
+      "Put `oldString` and `newString` in an item of `edits[]`.",
+    );
+    expect(tools.get("edit")!.description).toContain("an empty `newString` deletes it");
+    expect(editSchema.properties?.edits?.items?.properties?.newString?.description).toBe(
+      "Replacement text for a batch find/replace edit. Use an empty string to delete the text.",
+    );
     expect(editSchema.properties?.symbol?.description).toContain(
       "only meaningful together with `content`",
     );

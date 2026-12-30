@@ -14,8 +14,13 @@ use crate::protocol::{RawRequest, Response};
 
 use super::content_target::{language_link, validate_content_path};
 
+#[cfg(test)]
+#[path = "batch_error_tests.rs"]
+mod batch_error_tests;
+
 /// A validated edit ready to apply, carrying byte offsets into the original content.
 struct ResolvedEdit {
+    index: usize,
     byte_start: usize,
     byte_end: usize,
     replacement: String,
@@ -100,6 +105,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
             i,
             &req.id,
             Some(language_path),
+            &edits[..i],
         ) {
             Ok(item_edits) => resolved.extend(item_edits),
             Err(resp) => return resp,
@@ -142,12 +148,23 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
         let lower = &resolved[i + 1];
         // Overlap: lower's range extends into higher's range
         if lower.byte_end > higher.byte_start {
+            let lines = edit::SourceLineIndex::new(&source);
+            let describe = |item: &ResolvedEdit| {
+                let start = lines.line_at(item.byte_start) + 1;
+                let end = lines.line_at(item.byte_end.saturating_sub(1).max(item.byte_start)) + 1;
+                format!("edits[{}] (lines {}-{})", item.index, start, end)
+            };
+            let (first, second) = if lower.index <= higher.index {
+                (lower, higher)
+            } else {
+                (higher, lower)
+            };
             return Response::error(
                 &req.id,
                 "overlapping_edits",
                 format!(
-                    "batch: edits overlap — edit at bytes [{}..{}) overlaps with edit at bytes [{}..{})",
-                    lower.byte_start, lower.byte_end, higher.byte_start, higher.byte_end
+                    "{} and {} overlap. Combine them into one edit; every edit is matched against the file as it was before the call.",
+                    describe(first), describe(second)
                 ),
             );
         }
@@ -487,6 +504,7 @@ fn resolve_edit(
         index,
         req_id,
         None,
+        &[],
     )
 }
 
@@ -499,6 +517,7 @@ fn resolve_edit_with_offsets(
     index: usize,
     req_id: &str,
     path: Option<&Path>,
+    earlier_edits: &[Value],
 ) -> Result<Vec<ResolvedEdit>, Response> {
     // Detect edit type: match-replace or line-range
     // Accept both "match"/"replacement" and "oldString"/"newString" (backward compat)
@@ -600,12 +619,31 @@ fn resolve_edit_with_offsets(
             if let Some(path) = path {
                 super::edit_match::report_edit_no_match(path, source, match_str, index);
             }
-            let message = format!(
+            let mut message = format!(
                 "batch: edit[{}] match {} not found in file{}",
                 index,
                 crate::fuzzy_match::describe_searched_text(match_str),
                 crate::fuzzy_match::render_edit_not_found_detail(source, match_str, replacement),
             );
+            if let Some(earlier) = earlier_edits.iter().position(|edit| {
+                if edit
+                    .get("match")
+                    .or_else(|| edit.get("oldString"))
+                    .and_then(Value::as_str)
+                    .is_none()
+                {
+                    return false;
+                }
+                edit.get("replacement")
+                    .or_else(|| edit.get("newString"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.contains(match_str))
+            }) {
+                message.push_str(&format!(
+                    " It appears in the new text of edits[{}]: put both changes into one edit.",
+                    earlier
+                ));
+            }
             return Err(Response::error(req_id, "batch_edit_failed", message));
         }
 
@@ -631,6 +669,7 @@ fn resolve_edit_with_offsets(
                 .enumerate()
                 .map(|(at, m)| {
                     Ok(ResolvedEdit {
+                        index,
                         byte_start: m.byte_start,
                         byte_end: m.byte_start + m.byte_len,
                         replacement: effective_replacement(&plan, at)?,
@@ -661,6 +700,7 @@ fn resolve_edit_with_offsets(
             }
             let m = &fuzzy_matches[occ];
             return Ok(vec![ResolvedEdit {
+                index,
                 byte_start: m.byte_start,
                 byte_end: m.byte_start + m.byte_len,
                 replacement: effective_replacement(
@@ -721,6 +761,7 @@ fn resolve_edit_with_offsets(
 
         let m = &fuzzy_matches[0];
         Ok(vec![ResolvedEdit {
+            index,
             byte_start: m.byte_start,
             byte_end: m.byte_start + m.byte_len,
             replacement: effective_replacement(
@@ -822,6 +863,7 @@ fn resolve_edit_with_offsets(
                 replacement_str.push_str(line_ending.as_str());
             }
             return Ok(vec![ResolvedEdit {
+                index,
                 byte_start: byte_pos,
                 byte_end: byte_pos,
                 replacement: replacement_str,
@@ -858,6 +900,7 @@ fn resolve_edit_with_offsets(
                 replacement_str.push_str(line_ending.as_str());
             }
             return Ok(vec![ResolvedEdit {
+                index,
                 byte_start: byte_pos,
                 byte_end: byte_pos,
                 replacement: replacement_str,
@@ -904,6 +947,7 @@ fn resolve_edit_with_offsets(
         }
 
         Ok(vec![ResolvedEdit {
+            index,
             byte_start,
             byte_end,
             replacement: replacement_str,
@@ -1148,6 +1192,7 @@ mod a03_tests {
             let resolved: Vec<_> = descending
                 .into_iter()
                 .map(|(byte_start, byte_end, replacement)| ResolvedEdit {
+                    index: 0,
                     byte_start,
                     byte_end,
                     replacement: replacement.into(),
@@ -1396,9 +1441,17 @@ mod audit11_regressions {
         let line_ending = edit::LineEnding::dominant(source);
         let edit = serde_json::json!({"line_start": 2, "line_end": 2, "content": "new"});
         for _ in 0..100 {
-            let resolved =
-                resolve_edit_with_offsets(source, &offsets, line_ending, &edit, 0, "test", None)
-                    .unwrap();
+            let resolved = resolve_edit_with_offsets(
+                source,
+                &offsets,
+                line_ending,
+                &edit,
+                0,
+                "test",
+                None,
+                &[],
+            )
+            .unwrap();
             assert_eq!((resolved[0].byte_start, resolved[0].byte_end), (10, 14));
             let content =
                 edit::replace_byte_range(source, 10, 14, &resolved[0].replacement).unwrap();
@@ -1449,6 +1502,7 @@ mod audit11_regressions {
             0,
             "t",
             Some(Path::new("t.py")),
+            &[],
         )
         .unwrap_or_else(|_| panic!("batch replace-all should resolve"));
         assert_eq!(resolved.len(), 1_000);
