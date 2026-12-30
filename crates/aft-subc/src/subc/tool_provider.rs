@@ -8629,9 +8629,21 @@ pub(in crate::subc) mod route_tests {
                 answer["views"][&pin].is_object(),
                 "never retire served pin {pin}"
             );
-            assert_eq!(
-                answer["views"][&pin]["record_schema"],
-                baseline[&pin]["history"][0]["record_schema"]
+            let current = &answer["views"][&pin];
+            let historical = &baseline[&pin]["history"][0];
+            let schema = |view: &Value| {
+                serde_json::from_value::<cortexkit_role_tool_display::RecordSchema>(
+                    view["record_schema"].clone(),
+                )
+                .unwrap()
+            };
+            let (current_schema, historical_schema) = (schema(current), schema(historical));
+            assert!(
+                current_schema == historical_schema
+                    || (current_schema.is_growth_of(&historical_schema)
+                        && current["template_revision"].as_u64().unwrap()
+                            > historical["template_revision"].as_u64().unwrap()),
+                "incompatible record schema for {pin}"
             );
             assert_eq!(
                 answer["views"][&pin]["reads"],

@@ -175,7 +175,10 @@ fn record_file_open_pages() {
         std::fs::write(flooded.join("alder.txt"), "waterline near the footpath\n").unwrap();
         std::fs::write(
             flooded.join("birch.txt"),
-            "waterline rising near the wooden footpath\n".repeat(30),
+            format!(
+                "waterline rising {}\n",
+                "beyond the wooden footpath ".repeat(36)
+            ),
         )
         .unwrap();
     });
