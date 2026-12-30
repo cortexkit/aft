@@ -274,7 +274,7 @@ async fn worker_escape(scan: bool) {
 
 #[cfg(any(unix, windows))]
 #[tokio::test]
-async fn sandbox_escape_catalog_uses_the_stamped_sessions_own_level() {
+async fn sandbox_escape_catalog_keeps_the_argument_at_every_level_for_stamped_sessions() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let head = head(&f);
@@ -294,7 +294,7 @@ async fn sandbox_escape_catalog_uses_the_stamped_sessions_own_level() {
         config.sandbox.profile.worker = SandboxMode::Strict;
     });
     let worker_schema = schema(&worker);
-    assert!(schema(&head).get("escape_sandbox").is_none());
+    assert_eq!(schema(&head)["escape_sandbox"]["type"], "string");
     assert_eq!(worker_schema["escape_sandbox"]["type"], "string");
     assert!(worker_schema.get("sandbox").is_none());
     f.ctx.update_config(|config| {
@@ -302,18 +302,15 @@ async fn sandbox_escape_catalog_uses_the_stamped_sessions_own_level() {
         config.sandbox.profile.worker = SandboxMode::Off;
     });
     assert_eq!(schema(&head)["escape_sandbox"]["type"], "string");
-    assert!(schema(&worker).get("escape_sandbox").is_none());
-    let refusal = escape::preflight_response(
+    assert_eq!(schema(&worker)["escape_sandbox"]["type"], "string");
+    assert!(schema(&f.worker).get("escape_sandbox").is_none());
+    assert!(escape::preflight_response(
         &f.executor,
         &worker,
         "stale-worker-escape",
         &json!({"command":"true","escape_sandbox":"Check the fixture."}),
     )
-    .unwrap();
-    assert_eq!(
-        refusal.data["message"],
-        aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE
-    );
+    .is_none());
 }
 
 /// A head on the `direct` session host. Its replies are not model-only, so its
@@ -692,6 +689,25 @@ async fn sandbox_escape_keyed_head_without_run_owner_files_card() {
 /// Submit a session's bash call through subc, returning the channel on which
 /// the deferred bash handler reports completion after dispatch finishes.
 #[cfg(unix)]
+fn shell_catalog_entry(f: &Fixture, identity: &RouteIdentity) -> Value {
+    let reply = remote_policy::catalog(json!({}), identity, &f.ctx).unwrap();
+    reply["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "bash")
+        .unwrap()
+        .clone()
+}
+
+#[cfg(unix)]
+fn shell_catalog_pin(entry: &Value) -> String {
+    let tool: cortexkit_role_tool_provider::catalog::CatalogTool =
+        serde_json::from_value(entry.clone()).unwrap();
+    tool.schema_pin().encode().unwrap()
+}
+
+#[cfg(unix)]
 fn submit_scoped_bash(
     f: &Fixture,
     identity: &RouteIdentity,
@@ -701,7 +717,7 @@ fn submit_scoped_bash(
     mpsc::Receiver<bash::BashDeferredCompletion>,
     mpsc::Receiver<ProjectRootId>,
 ) {
-    submit_head_dispatch(f, identity, request_id, arguments, |req, ctx| {
+    submit_head_dispatch(f, identity, request_id, arguments, None, |req, ctx| {
         crate::commands::bash::handle(&req, ctx)
     })
 }
@@ -712,6 +728,7 @@ fn submit_head_dispatch(
     identity: &RouteIdentity,
     request_id: &str,
     arguments: Value,
+    schema_pin: Option<String>,
     dispatch: DispatchFn,
 ) -> (
     mpsc::Receiver<bash::BashDeferredCompletion>,
@@ -757,7 +774,7 @@ fn submit_head_dispatch(
         identity.spawn_principal.clone(),
         None,
         None,
-        None,
+        schema_pin,
         None,
         None,
         worker,
@@ -892,6 +909,15 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     assert!(!config.bash_permissions);
 
     let identity = broca_head(&f);
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Off);
+    let shell = shell_catalog_entry(&f, &identity);
+    assert_eq!(
+        shell["input_schema"]["properties"]["escape_sandbox"]["type"],
+        "string"
+    );
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = SandboxMode::Credentials);
     install_sandbox_spawn_test_seam(root.clone());
 
     let call_key = "broca-first-card";
@@ -957,7 +983,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
             identity.spawn_principal.clone(),
             None,
             Some(call_key.into()),
-            None,
+            Some(shell_catalog_pin(&shell)),
             None,
             None,
             false,
@@ -2734,6 +2760,7 @@ async fn sandbox_escape_allow_audits_a_finished_background_task_and_consumes_the
             "command":"exit 7", "escape_sandbox":"Run a short background fixture.", "background":true,
             "permissions_granted":["exit 7"],
         }),
+        None,
         dispatch_short_escape,
     );
     let done = escape_reply(completed).await;
@@ -3481,44 +3508,39 @@ async fn wait_task(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sandbox_escape_off_level_refuses_without_running_or_filing() {
+async fn sandbox_escape_off_level_runs_normally_without_filing() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     f.ctx.update_config(|config| {
         config.sandbox.profile.head = SandboxMode::Off;
-        config.experimental_bash_background = true;
+        config.sandbox.profile_explicit.head = true;
     });
-    publish_escape_setting(&f, SandboxEscape::Allow);
     let identity = head(&f);
-    let marker = f.dir.path().join("off-marker");
-    let response = actual_bash(
-        bash_request(
-            &identity,
-            "off-escape",
-            json!({
-                "command": format!("printf off > {}", marker.display()),
-                "escape_sandbox": "No sandbox is active.",
-                "background": true,
-            }),
-        ),
+    let done = head_bash_reply(
+        &f,
         &identity,
-        &f.ctx,
-    );
-    assert!(!response.success, "{response:?}");
-    assert_eq!(response.data["code"], "sandbox_escape_unavailable");
-    assert_eq!(
-        response.data["message"],
-        "Sandbox escape is unavailable; the command did not run."
-    );
-    assert!(!marker.exists());
-    let response = escape::preflight_response(
+        "off-escape",
+        json!({"command": "printf off-fixture", "wait": true,
+               "escape_sandbox": "No sandbox is active."}),
+    )
+    .await;
+    let response = done.response_for_test();
+    assert!(response.success, "{response:?}");
+    assert_eq!(response.data["exit_code"], 0);
+    let text = done.text_for_test().unwrap();
+    assert!(text.contains("off-fixture"), "{text}");
+    assert!(!text.contains("escape_sandbox"), "{text}");
+    let remote = escape::preflight_response(
         &f.executor,
         &identity,
-        "off-escape-preflight",
-        &json!({"command":"true", "escape_sandbox":"No sandbox is active."}),
+        "off-runon",
+        &json!({"command":"true", "runon":"linux", "escape_sandbox":"Check the build server."}),
     )
-    .expect("Off heads cannot file a sandbox escape card");
-    assert_eq!(response.data["code"], "sandbox_escape_unavailable");
+    .expect("runon still cannot be combined with escape_sandbox");
+    assert_eq!(
+        remote.data["message"],
+        aft_engine::sandbox_spawn::sandbox_escape::LOCAL_ONLY
+    );
     assert!(f.fake.calls("consent.request").is_empty());
 }
 

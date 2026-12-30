@@ -2585,9 +2585,11 @@ fn submit_admitted_bash(
         );
     }
     let submit_cancel = spawn_cancel.clone();
-    let escape_cancel = super::consent::sandbox_escape::argument(&arguments)
-        .is_some()
-        .then(|| cancel.clone());
+    let escape_cancel = (super::consent::sandbox_escape::argument(&arguments).is_some()
+        && secret_identity
+            .as_ref()
+            .is_some_and(|identity| super::consent::sandbox_escape::active(&spawn_ctx, identity)))
+    .then(|| cancel.clone());
     let permissions_granted = permissions_granted.filter(|granted| {
         !granted.is_empty()
             || program_call
@@ -2706,7 +2708,7 @@ fn submit_admitted_bash(
                     // A worker's sandbox escape honors `bash_permissions`, and the
                     // consent layer asks the person its shell questions through
                     // Cingulate, so it never counts as a call without a responder.
-                    let worker_escape = worker_jail && translated.args.contains_key("escape_sandbox");
+                    let worker_escape = worker_jail && escape_cancel.is_some();
                     let no_shell_permission_responder = no_shell_permission_responder && !worker_escape;
                     if let Some(grants) = permissions_granted {
                         // Programs and worker escapes honor `bash_permissions`.
@@ -2797,7 +2799,7 @@ fn submit_admitted_bash(
                                 super::settings::record_settings_edits(ctx, identity, bind_trust)
                             });
                             let _awaited = awaited_for_spawn.as_ref().map(|item| item.prepare(ctx.bash_background()));
-                            let _can_ask = super::consent::sandbox_escape::offered_scope(ctx, secret_identity.as_ref());
+                            let _can_ask = super::consent::sandbox_escape::offered_scope(ctx, secret_identity.as_ref(), schema_pin.as_deref());
                             let _head_default = super::consent::sandbox_escape::head_launch_scope(ctx, secret_identity.as_ref(), worker_jail);
                             // Check restoration after both guards drop.
                             #[cfg(test)]
