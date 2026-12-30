@@ -461,7 +461,11 @@ impl BgTaskRegistry {
             ExitMarker::Code(code) => task
                 .lock_state()
                 .ok()
-                .filter(|state| code != 0 || state.metadata.closed_logins.is_some())
+                .filter(|state| {
+                    code != 0
+                        || state.metadata.closed_logins.is_some()
+                        || state.metadata.sandbox_saved_key_raised
+                })
                 .map(|state| {
                     let enforced = state.io_handles.as_ref().map(TaskIoHandles::enforced);
                     (state.metadata.clone(), state.buffer.clone(), enforced)
