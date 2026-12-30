@@ -217,11 +217,14 @@ impl Owner {
         {
             // In the sandbox, AFT gives a sign-in only to a Git that the user
             // can't replace. Homebrew's belongs to the user, and Xcode's lies
-            // below a folder that every administrator may write to.
+            // below a folder that every administrator may write to. Apple's
+            // `/usr/bin/git` only looks up one of them, which takes seconds
+            // while the sandbox keeps it from saving what it found.
+            const TOOLS: &str = "/Library/Developer/CommandLineTools/usr/bin";
+            assert!(Path::new(TOOLS).join("git").is_file(), "no Git in {TOOLS}");
             owner
                 .env("AFT_TEST_RAW_PATH", "1")
-                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-                .env("DEVELOPER_DIR", "/Library/Developer/CommandLineTools");
+                .env("PATH", format!("{TOOLS}:/usr/bin:/bin:/usr/sbin:/sbin"));
         }
         let process = owner
             .args(["--exact", OWNER_TEST, "--nocapture"])
