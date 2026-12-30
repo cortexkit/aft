@@ -410,3 +410,86 @@ async fn folder_choice_does_not_save_a_folder_replaced_with_a_link() {
         .iter()
         .any(|request| request["paths"][0] == json!(target.join("first.txt"))));
 }
+
+const RECORDED_ANSWERS: &str = include_str!("../../fixtures/folder-choice-v1-pretag/answers.json");
+const RECORDED_REFUSALS: &str =
+    include_str!("../../fixtures/folder-choice-v1-pretag/refusals.json");
+
+#[test]
+fn folder_choice_recordings_are_the_published_ones() {
+    use sha2::{Digest, Sha256};
+    let published = include_str!("../../fixtures/folder-choice-v1-pretag/SHA256SUMS");
+    for (name, text) in [
+        ("answers.json", RECORDED_ANSWERS),
+        ("refusals.json", RECORDED_REFUSALS),
+    ] {
+        let sum = format!("{:x}", Sha256::digest(text.as_bytes()));
+        assert!(
+            published
+                .lines()
+                .any(|line| line.starts_with(&sum) && line.ends_with(name)),
+            "{name}: {sum}"
+        );
+    }
+}
+
+/// What Approvals really sends after each choice, in every place where AFT
+/// reads the outcome.
+#[test]
+fn folder_choice_recorded_answers_name_a_folder_of_the_question() {
+    let recorded: Value = serde_json::from_str(RECORDED_ANSWERS).unwrap();
+    for (choice, place) in [("narrower", 0), ("suggested", 4), ("wider", 5)] {
+        let case = &recorded[choice];
+        let filed = &case["file"]["request"]["params"];
+        for method in ["await", "get", "withdraw"] {
+            let record = &case[method]["reply"]["result"];
+            assert!(
+                matches!(
+                    decode_record(record).unwrap(),
+                    Settlement::Allow {
+                        scope: true,
+                        by_user: true
+                    }
+                ),
+                "{choice} {method}: {record}"
+            );
+            assert_eq!(
+                record["granted_pattern"], filed["scopes"][place],
+                "{choice} {method}"
+            );
+        }
+    }
+}
+
+/// The stand-in takes and refuses the same questions as Approvals.
+#[cfg(unix)]
+#[test]
+fn folder_choice_stand_in_follows_the_recorded_refusals() {
+    let answers: Value = serde_json::from_str(RECORDED_ANSWERS).unwrap();
+    let refusals: Value = serde_json::from_str(RECORDED_REFUSALS).unwrap();
+    let fake = FakeCingulate::up();
+    let mut state = fake.state.lock().unwrap();
+    state.folder_choice = true;
+    for choice in ["narrower", "suggested", "wider"] {
+        let filed = &answers[choice]["file"]["request"]["params"];
+        assert!(check_request(&mut state, filed).is_ok(), "{choice}");
+    }
+    for case in [
+        "duplicate",
+        "empty-scopes",
+        "kind-of-suggestion",
+        "not-a-tree",
+        "not-list",
+        "not-string",
+        "one-scope",
+        "pattern-mismatch",
+        "relative-folder",
+        "suggestion-without-scopes",
+        "too-many",
+        "wrong-order",
+    ] {
+        let filed = &refusals[case]["request"]["params"];
+        assert!(!filed.is_null(), "{case}");
+        assert!(check_request(&mut state, filed).is_err(), "{case}");
+    }
+}

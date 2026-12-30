@@ -24,7 +24,11 @@ pub(super) async fn offered_scope(
             .identity
             .scope
             .as_ref()
-            .is_some_and(|stamp| stamp.kind == ScopeKind::Head)
+            // Approvals refuses the whole question of a chat without a Fonso
+            // if it lists folders.
+            .is_some_and(|stamp| {
+                stamp.kind == ScopeKind::Head && stamp.attributes.agent_id.is_some()
+            })
         && grant.kind == GrantKind::File
         && !matches!(call.tool.as_str(), "bash" | "powershell");
     let choices = match choices.then(transport).flatten() {
