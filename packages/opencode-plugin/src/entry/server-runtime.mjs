@@ -1,4 +1,4 @@
-import { acquireBridge, captureEditRegistration, getStandaloneBridgeOwner, notifyPluginRetirementOnce, pluginRetirementNotice, releaseBridge } from "@cortexkit/aft-bridge";
+import { acquireBridge, announceStepAside, captureEditRegistration, getStandaloneBridgeOwner, notifyPluginRetirementOnce, pluginRetirementNotice, releaseBridge } from "@cortexkit/aft-bridge";
 import { Cause, Effect } from "effect";
 
 import {
@@ -253,6 +253,10 @@ export function makeServerEffect(overrides = {}) {
       const ownership = yield* Effect.promise(readOpenCode2Ownership);
       if (ownership.kind === "step-aside") {
         warn(ownership.message);
+        if (ownership.state === "new_plugin") {
+          const withdraw = announceStepAside("@cortexkit/aft-opencode", location.directory);
+          yield* Effect.addFinalizer(() => Effect.sync(withdraw));
+        }
         return;
       }
       if (ownership.debug) debug(ownership.debug);

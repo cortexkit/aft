@@ -11,11 +11,13 @@ import { withEnv } from "./test-utils/env-guard.js";
 const now = 1798560000000;
 const moving = {
   kind: "step-aside",
+  state: "moving",
   message:
     "Setup is moving your data to the new CortexKit plugin. Close this window and open it again when Setup is done.",
 };
 const newPlugin = {
   kind: "step-aside",
+  state: "new_plugin",
   message: "The new CortexKit plugin does this now. You can remove this one from your settings.",
 };
 const vectors = fileURLToPath(new URL("../../../../test-vectors/own-app-v1/", import.meta.url));
