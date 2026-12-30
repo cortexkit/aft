@@ -83,9 +83,13 @@ impl Fixture {
     }
 
     fn family(&self) -> Family {
-        let id = FamilyId::from_digest(Digest128::of(b"cache clean-local-model demo"));
-        Family::open(&self.storage.join("data").join(id.digest().to_string()), id).unwrap()
+        family_at(&self.storage)
     }
+}
+
+fn family_at(root: &Path) -> Family {
+    let id = FamilyId::from_digest(Digest128::of(b"cache clean-local-model demo"));
+    Family::open(&root.join("data").join(id.digest().to_string()), id).unwrap()
 }
 
 fn vectors(family: &Family, name: &str, revision: &str) -> (SegmentId, PathBuf, u64) {
@@ -118,6 +122,91 @@ fn vectors(family: &Family, name: &str, revision: &str) -> (SegmentId, PathBuf, 
 }
 
 const LOCAL: &str = r#"{"backend":"fastembed"}"#;
+
+#[test]
+fn durable_and_configured_caches_report_one_vector_total() {
+    let f = Fixture::new();
+    let config = f.config.join("cortexkit");
+    let shared = f.root.path().join("shared-cache/aft");
+    let module = f.root.path().join("module-cache/aft");
+    let ignored = f.root.path().join("ignored-harness-cache/aft");
+    write(
+        &config.join("aft.jsonc"),
+        br#"{
+            "storage":{"cache_dir":{"kind":"dir","path":"~/shared-cache"}},
+            "harnesses":{"pi":{"storage":{"cache_dir":{"kind":"dir","path":"~/ignored-harness-cache"}}}}
+        }"#,
+    );
+    write(
+        &config.join("aft.module.jsonc"),
+        br#"{"storage":{"cache_dir":{"kind":"dir","path":"~/module-cache"}}}"#,
+    );
+
+    let (_, durable_vectors, durable_bytes) = vectors(&f.family(), "durable", LOCAL);
+    let (_, shared_vectors, shared_bytes) = vectors(&family_at(&shared), "shared", LOCAL);
+    let (_, module_vectors, module_bytes) = vectors(&family_at(&module), "module", LOCAL);
+    let (_, ignored_vectors, _) = vectors(&family_at(&ignored), "ignored harness", LOCAL);
+    let model = shared.join("semantic/models/test/data.onnx");
+    write(&model, b"model on separate disk");
+    let model_bytes = fs::metadata(&model).unwrap().len();
+    let vectors_bytes = durable_bytes + shared_bytes + module_bytes;
+    let expected = json!([
+        {"what":"vectors", "bytes": vectors_bytes},
+        {"what":"model", "bytes": model_bytes}
+    ]);
+    assert_eq!(
+        f.json(false, 0),
+        json!({
+            "would_remove": expected, "kept": [], "freed_bytes": vectors_bytes + model_bytes
+        })
+    );
+    let files = [durable_vectors, shared_vectors, module_vectors, model];
+    assert!(files.iter().all(|path| path.exists()));
+    assert_eq!(
+        f.json(true, 0),
+        json!({
+            "removed": expected, "kept": [], "freed_bytes": vectors_bytes + model_bytes
+        })
+    );
+    assert!(files.iter().all(|path| !path.exists()));
+    assert!(ignored_vectors.exists());
+}
+
+#[test]
+fn an_absent_or_unexpandable_cache_folder_is_kept_without_being_created() {
+    let f = Fixture::new();
+    let config = f.config.join("cortexkit");
+    write(
+        &config.join("aft.jsonc"),
+        br#"{"storage":{"cache_dir":{"kind":"dir","path":"~/not-mounted"}}}"#,
+    );
+    write(
+        &config.join("aft.module.jsonc"),
+        br#"{"storage":{"cache_dir":{"kind":"dir","path":"not-absolute"}}}"#,
+    );
+    let result = f.json(true, 0);
+    assert_eq!(result["removed"], json!([]));
+    assert_eq!(result["freed_bytes"], 0);
+    let kept = result["kept"].as_array().unwrap();
+    assert_eq!(kept.len(), 4, "{result}");
+    for what in ["vectors", "model"] {
+        assert!(kept.iter().any(|entry| {
+            let reason = entry["reason"].as_str().unwrap();
+            entry["what"] == what
+                && reason.contains("not-mounted")
+                && reason.contains("isn't there now")
+        }));
+        assert!(kept.iter().any(|entry| {
+            let reason = entry["reason"].as_str().unwrap();
+            entry["what"] == what
+                && reason.contains("not-absolute")
+                && reason.contains("path must be absolute")
+        }));
+    }
+    assert!(!f.storage.exists());
+    assert!(!f.root.path().join("not-mounted").exists());
+    assert!(!f.root.path().join("not-absolute").exists());
+}
 
 #[test]
 fn each_part_alone_and_all_together_can_be_previewed_and_removed_once() {

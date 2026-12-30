@@ -25,8 +25,10 @@ any command or subcommand to see its own options, for example
 `ck-aft cache clean-local-model` (or `aft cache clean-local-model`) to see what can be
 removed. Add `--yes` to remove it and `--json` for a report with `would_remove` (dry run)
 or `removed`, `kept`, and `freed_bytes`. The command leaves everything alone if settings
-still select FastEmbed or cannot be read. It removes only FastEmbed vectors, and leaves
-system-installed and unmarked runtimes alone.
+still select FastEmbed or cannot be read. It looks for the model and FastEmbed vectors in
+both the storage folder and any separate `storage.cache_dir` named in your settings.
+A disconnected cache folder is reported as kept. In the storage folder, the command only
+removes runtimes with AFT's installer marker. It leaves system-installed runtimes alone.
 It exits with `1` if any part could not be removed (for example, another writer held the
 index lock) and `2` for invalid arguments. Run it again to retry a busy index.
 
