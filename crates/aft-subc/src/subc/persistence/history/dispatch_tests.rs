@@ -7,8 +7,8 @@ use tree_sitter::Node;
 // it among its build inputs, which `include_str!` would add.
 static SOURCE: LazyLock<String> = LazyLock::new(|| {
     let facade =
-        std::path::Path::new(crate::test_support::manifest_dir()).join("../aft/src/main.rs");
-    std::fs::read_to_string(facade).expect("read the facade's main source")
+        std::path::Path::new(crate::test_support::manifest_dir()).join("../aft/src/dispatch.rs");
+    std::fs::read_to_string(facade).expect("read the facade's dispatcher")
 });
 
 // The runtime fences unknown commands. Test the dispatcher against an explicit
