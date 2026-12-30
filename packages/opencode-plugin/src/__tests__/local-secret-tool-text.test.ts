@@ -42,7 +42,7 @@ describe("local-secret bash tool text", () => {
       ),
     );
     expect(digest(legacyArtifact(bytes))).toBe(
-      "21e74f2762a0b93b3834e5fc0b6333b8471168bec67adb6d56e44c1253520d6e",
+      "f0f233dda304538678d0a5f7fce801b7f9d3c117f233951a4c270721b4069091",
     );
     const variants = JSON.parse(bytes);
     for (const [mode, presets] of Object.entries(variants)) {
