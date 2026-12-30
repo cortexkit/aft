@@ -302,15 +302,17 @@ impl Page {
 
     fn symbol(&mut self, entry: &OutlineEntry, output: &str, start: usize) {
         let Some(file) = &mut self.draft else { return };
-        if entry.kind == "test_summary" {
-            return;
-        }
-        self.symbol_count += 1;
+        let is_summary = entry.kind == "test_summary";
+        self.symbol_count += usize::from(!is_summary);
         if file.omitted || file.label.is_none() {
             return;
         }
         let row = output[start..].trim_end_matches('\n');
-        let label = row.rsplit_once(' ').map_or(row, |(label, _)| label);
+        let label = if is_summary {
+            row
+        } else {
+            row.rsplit_once(' ').map_or(row, |(label, _)| label)
+        };
         if entry
             .name
             .len()
@@ -321,8 +323,12 @@ impl Page {
             file.omitted = true;
             return;
         }
-        let value = json!({"kind":entry.kind,"name":entry.name,"label":label,"line":entry.range.start_line + 1,
-            "startLine":entry.range.start_line + 1, "endLine":entry.range.end_line + 1});
+        let value = if is_summary {
+            json!({"kind":entry.kind,"label":label})
+        } else {
+            json!({"kind":entry.kind,"name":entry.name,"label":label,"line":entry.range.start_line + 1,
+                "startLine":entry.range.start_line + 1, "endLine":entry.range.end_line + 1})
+        };
         let bytes = json_bytes(&value) + 1;
         if file.bytes + bytes > self.remaining {
             file.omitted = true;

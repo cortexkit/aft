@@ -946,7 +946,10 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
     use crate::protocol::RawRequest;
     let external = tempfile::tempdir().unwrap();
     let new_line = "password=synthetic-test-value";
+    #[cfg(not(windows))]
     let basename = "draft # %:copy.txt";
+    #[cfg(windows)]
+    let basename = "draft # % copy.txt";
     for (tool, outside) in ["write", "edit", "apply_patch"]
         .into_iter()
         .flat_map(|tool| [(tool, false), (tool, true)])

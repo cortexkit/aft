@@ -261,25 +261,33 @@ fn record_file_open_pages() {
         write_json(&directory.join(format!("{name}.json")), &sample);
     }
     let outside = tempfile::tempdir().unwrap();
-    let outside_path = outside.path().canonicalize().unwrap();
     let basename = "field note # %:copy.txt";
-    std::fs::write(outside_path.join(basename), "the red gate is open\n").unwrap();
-    project.ctx.update_config(|config| {
-        config.file_access.outside_project = aft_base::config::OutsideProject::Allow
-    });
+    let path = outside.path().join(basename);
+    std::fs::write(&path, "the red gate is open\n").unwrap();
+    let path = path.canonicalize().unwrap();
+    let _route =
+        crate::access_policy::ask_route_guard(Some(crate::access_policy::AskRoute::Consent {
+            once: vec![crate::access_policy::AccessGrant {
+                path: path.clone(),
+                kind: crate::access_policy::GrantKind::File,
+                operation: crate::access_policy::AccessOperation::Read,
+            }],
+            launch: None,
+        }));
     let mut sample = with_root_computer_for_test(Some(INVENTED_COMPUTER), || {
-        record(
-            &project,
-            "read",
-            json!({"path":outside_path.join(basename)}),
-        )
-        .sample()
+        record(&project, "read", json!({"path":path})).sample()
     });
     assert!(sample["detail"]["absolutePath"].is_string(), "{sample}");
     let invented = json!(format!("/sample/shared/{basename}"));
     sample["detail"]["absolutePath"] = invented.clone();
     sample["record"]["absolutePath"] = invented.clone();
     sample["input"]["path"] = invented;
+    if let Some(output) = sample["output"].as_str() {
+        sample["output"] = json!(output.replace(
+            path.to_str().unwrap(),
+            &format!("/sample/shared/{basename}")
+        ));
+    }
     write_json(
         &directory.join("read-outside-project.json"),
         &normalize_sample("read", &mut sample),
@@ -309,7 +317,8 @@ fn measure_file_open_pages() {
         config.indexes.trigram = true;
         config.indexes.semantic = false;
     });
-    aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
+    // The sample calls use the text index; building the entire call graph is unnecessary.
+    aft_engine::test_bridge::display_data::surfaces::serve_text_only_for_test(&ctx);
     let project = Project {
         dir,
         root: aft_engine::path_identity::ProjectRootId::from_path(&path).unwrap(),
@@ -378,9 +387,21 @@ fn measure_file_open_pages() {
             .unwrap()
             .len();
         assert!(bytes <= 32 * 1024, "{name}: {bytes} bytes");
+        let record = call.body(DisplayKind::Record);
+        let record = record.as_object().unwrap();
+        let mut previous = record.clone();
+        for field in ["root", "root_computer", "absolutePath", "absoluteFolder"] {
+            previous.remove(field);
+        }
+        let record_delta = cortexkit_role_tool_display::canonical_body(record)
+            .unwrap()
+            .len()
+            - cortexkit_role_tool_display::canonical_body(&previous)
+                .unwrap()
+                .len();
         println!(
-            "{name}: {bytes} detail body bytes; {} detail frame bytes",
-            frame.len()
+            "{name}: {bytes} detail body bytes + {record_delta} record bytes = {} added body bytes ({} detail frame bytes)",
+            bytes + record_delta, frame.len()
         );
     }
 }

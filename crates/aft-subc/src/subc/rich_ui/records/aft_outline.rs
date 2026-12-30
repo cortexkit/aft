@@ -371,7 +371,7 @@ mod tests {
                             let label = symbol.as_object_mut().unwrap().remove("label").unwrap();
                             let label = label.as_str().unwrap();
                             if name == "file" {
-                                assert_eq!(label, "fn alpha()");
+                                assert_eq!(label, "  fn alpha() {}");
                             } else {
                                 assert!(
                                     label.contains(symbol["name"].as_str().unwrap()),
@@ -421,7 +421,8 @@ mod tests {
             .map(|i| format!("fn entry_{i:03}() {{}}\n"))
             .collect();
         fs::write(fixture.root().join("src/many.rs"), source).unwrap();
-        let (_, writes) = display::with_detail_byte_limit_for_test(330, || {
+        let limit = 430;
+        let (_, writes) = display::with_detail_byte_limit_for_test(limit, || {
             fixture.call(
                 "outline",
                 "small-detail",
@@ -445,7 +446,7 @@ mod tests {
         assert!(!symbols.is_empty() && symbols.len() < 100);
         assert_eq!(symbols[0]["name"], "entry_000");
         assert_eq!(
-            super::super::cut_detail(detail.clone(), 330).as_ref(),
+            super::super::cut_detail(detail.clone(), limit as usize).as_ref(),
             Some(detail)
         );
     }

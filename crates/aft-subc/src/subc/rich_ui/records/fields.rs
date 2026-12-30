@@ -42,12 +42,8 @@ pub(super) fn project_relative(target: Target<'_>, root: &Path) -> Option<String
 pub(in crate::subc::rich_ui) fn set_file_path(body: &mut Body, fields: (&str, &str), path: String) {
     let absolute = Path::new(&path).is_absolute();
     let value = Value::String(path);
-    if absolute {
-        // Keep the whole path for detail even if the record cannot represent it.
-        body.insert(fields.1.into(), value);
-    } else if FieldKind::ProjectPath.validate_scalar(&value) {
-        body.insert(fields.0.into(), value);
-    }
+    // Keep the whole path for detail even if the record cannot represent it.
+    body.insert(if absolute { fields.1 } else { fields.0 }.into(), value);
 }
 
 pub(super) fn add_file_origin_schema(schema: &mut RecordSchema, absolute_field: Option<&str>) {
@@ -113,16 +109,19 @@ pub(in crate::subc::rich_ui) fn take_file_origin(body: &mut Value) -> Body {
         ("root_computer", FieldKind::Id),
         ("absolutePath", FieldKind::Label),
         ("absoluteFolder", FieldKind::Label),
+        ("path", FieldKind::ProjectPath),
+        ("folder", FieldKind::ProjectPath),
     ] {
         if let Some(value) = body.get(field) {
+            // Outline uses a boolean `folder` to distinguish a directory listing.
+            if field == "folder" && value.is_boolean() {
+                continue;
+            }
             origin.insert(field.into(), value.clone());
             if !kind.validate_scalar(value) {
                 body.as_object_mut().unwrap().remove(field);
             }
         }
-    }
-    if let Some(path) = body.get("path") {
-        origin.insert("path".into(), path.clone());
     }
     origin
 }
