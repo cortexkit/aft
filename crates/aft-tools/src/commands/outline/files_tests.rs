@@ -62,25 +62,19 @@ fn outline_files_deadline_keeps_counts_and_already_admitted_names() {
 #[test]
 fn outline_files_read_timeout_does_not_replace_the_finished_rows() {
     use crate::bounded_io;
-    use aft_base::call_places::test_hook::{self, Step};
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    for name in ["a.txt", "b.txt", "c.txt"] {
-        std::fs::write(root.join(name), "x\n").unwrap();
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        std::fs::write(root.join(name), "pub fn kept() {}\n").unwrap();
     }
-    let blocked = root.join("b.txt");
-    let path = blocked.clone();
-    test_hook::before(Step::Open, &blocked, move || {
-        let at = bounded_io::current().unwrap().deadline;
-        let error = bounded_io::check_request_deadline(&path, at).unwrap_err();
-        assert_eq!(bounded_io::timeout_code(&error), "read_deadline_exceeded");
-    });
+    let ctx = context(&root);
     let budget = bounded_io::Budget::after(Duration::from_secs(30));
+    let previous = files_read::TIMEOUT_DURING_READ_AFTER.replace(Some(1));
     let response = bounded_io::with_budget(Some(budget), || {
-        bounded_io::finish_response(handle_outline(&request(&root), &context(&root)))
+        bounded_io::finish_response(handle_outline(&request(&root), &ctx))
     });
-    assert!(!test_hook::is_waiting(Step::Open, &blocked));
+    files_read::TIMEOUT_DURING_READ_AFTER.set(previous);
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["deadline_reached"], true);
     assert_eq!(response.data["files_unread"], 2);

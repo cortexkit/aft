@@ -5,6 +5,12 @@ use std::io::Read as _;
 const RETURN_MARGIN: Duration = Duration::from_millis(100);
 const SOURCE_RETENTION_BYTES: usize = 40 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TIMEOUT_DURING_READ_AFTER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn deadline() -> Option<Instant> {
     crate::bounded_io::current().and_then(|budget| budget.deadline.checked_sub(RETURN_MARGIN))
 }
@@ -100,8 +106,15 @@ impl Reads {
             && detect_language(path).is_some()
             && downloaded_language(path).is_none();
         let leaf_request = leaf_request.map(str::to_owned);
+        #[cfg(test)]
+        let timeout_during_read = TIMEOUT_DURING_READ_AFTER.get() == Some(self.examined);
         let result = crate::bounded_io::with_optional_read(|| {
             crate::bounded_io::run(path, at, move |path| {
+                #[cfg(test)]
+                if timeout_during_read {
+                    let request_deadline = crate::bounded_io::current().unwrap().deadline;
+                    crate::bounded_io::check_request_deadline(&path, request_deadline)?;
+                }
                 let result = match inspect(&path, at, retain_source) {
                     Ok(content) => Ok(content),
                     Err(error) => {
