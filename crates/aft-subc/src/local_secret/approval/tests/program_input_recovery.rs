@@ -81,7 +81,7 @@ async fn program_input_restart_retries_the_old_route_before_accepting_a_new_star
             launch_nonce: NONCE.into(),
         },
     ));
-    install_transport(Arc::new(NoLocalCards));
+    crate::subc::install_secret_transport(Arc::new(NoLocalCards));
     let _runtime = runtime_guard();
     (f.broker.consent, f.broker.lost) = production_consent(&f.broker.context).unwrap();
     let use_transport = Arc::new(NewStart {
@@ -122,11 +122,12 @@ async fn program_input_restart_retries_the_old_route_before_accepting_a_new_star
         assert!(state.cancels.is_empty());
         state.open_error = None;
     };
-    let (recovered, approved, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(recover, f.broker.program_input(request), unblock)
     })
-    .await
-    .expect("broker retries recovery and becomes ready");
+    .await;
+    crate::secret::consent::install_transport(None);
+    let (recovered, approved, ()) = outcome.expect("broker retries recovery and becomes ready");
     recovered.unwrap();
     assert!(approved.is_ok(), "{:?}", approved.err());
     assert_eq!(use_transport.calls.load(Ordering::SeqCst), 1);
