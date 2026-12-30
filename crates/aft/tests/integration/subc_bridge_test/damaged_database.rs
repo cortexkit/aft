@@ -79,7 +79,7 @@ fn seed_database(path: &Path, damage: Damage) {
         return;
     }
     let conn = aft::db::open(path).unwrap();
-    let page_size: usize = conn
+    let page_size: i64 = conn
         .pragma_query_value(None, "page_size", |r| r.get(0))
         .unwrap();
     let table = if matches!(damage, Damage::LatePage) {
@@ -87,7 +87,7 @@ fn seed_database(path: &Path, damage: Damage) {
     } else {
         "bash_tasks"
     };
-    let page: usize = conn
+    let page: i64 = conn
         .query_row(
             "SELECT rootpage FROM sqlite_schema WHERE name = ?1",
             [table],
@@ -95,6 +95,7 @@ fn seed_database(path: &Path, damage: Damage) {
         )
         .unwrap();
     drop(conn);
+    let (page, page_size) = (page as usize, page_size as usize);
     let mut bytes = fs::read(path).unwrap();
     assert!(bytes.starts_with(b"SQLite format 3\0"));
     match damage {
