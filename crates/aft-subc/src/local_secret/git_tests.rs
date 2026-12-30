@@ -209,7 +209,7 @@ impl Fixture {
             db,
             cards.clone(),
             vault.clone(),
-            has_source.then(|| helper.clone() as Arc<dyn CredentialHelper>),
+            has_source.then(|| helper.clone() as Arc<dyn approval::CredentialHelper>),
             receiver,
         ));
         let local = LocalDelivery::new(

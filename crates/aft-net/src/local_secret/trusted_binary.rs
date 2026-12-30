@@ -215,6 +215,7 @@ impl GitCallerInstallations<'_> {
         for cellar in self.homebrew_cellars {
             if cellar
                 .parent()
+                .and_then(Path::parent)
                 .is_some_and(|prefix| original.starts_with(prefix))
             {
                 return canonical
