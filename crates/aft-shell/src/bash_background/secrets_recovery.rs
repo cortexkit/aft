@@ -13,10 +13,12 @@ use std::sync::{Arc, Mutex};
 impl Runtime {
     pub(in crate::bash_background) fn install_handover(
         &mut self,
+        storage: &std::path::Path,
         task: &ResolvedTask,
         reader: &ReaderProcess,
         pid: u32,
-    ) -> io::Result<()> {
+        generation: u64,
+    ) -> io::Result<secret_handover::Authority> {
         if !self.armed {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -55,14 +57,23 @@ impl Runtime {
         }
         let material = Material { bytes, descriptors };
         let agent_directory = self.ssh.as_ref().and_then(ssh::Runtime::agent_directory);
-        let (lease, continuity) =
-            secret_handover::install(task, reader, leader, policy, material, agent_directory)?;
+        let authority = policy.authority();
+        let (held, continuity) = secret_handover::install(
+            storage,
+            task,
+            reader,
+            leader,
+            policy,
+            material,
+            agent_directory,
+            generation,
+        )?;
+        self.continuation = Custody::Held(held);
         if self.proxy.set_continuity(continuity).is_err() {
-            lease.stop();
+            self.continuation.stop();
             return Err(invalid());
         }
-        self.continuation = Custody::Held(lease);
-        Ok(())
+        Ok(authority)
     }
 
     pub(in crate::bash_background) fn detach_for_restart(&mut self) {
@@ -80,14 +91,19 @@ impl Runtime {
     }
 
     pub(in crate::bash_background) fn recover(
+        storage: &std::path::Path,
         task: &ResolvedTask,
         leader: ProcessIdentity,
         database: Option<CardDb>,
         policy_allowed: impl FnOnce(&Policy) -> bool,
+        shutting_down: impl Fn() -> bool,
+        generation: u64,
     ) -> io::Result<SharedRuntime> {
-        let (policy, material, lease, continuity) = secret_handover::take(task, leader)?;
+        let (policy, material, lease, journal, alias, uses) =
+            secret_handover::take(storage, task, leader, &shutting_down, policy_allowed)?;
+        let continuity = aft_net::secret_proxy::Continuity::new(journal.clone(), uses);
         let result = (|| {
-            if !policy_allowed(&policy) || policy.local.is_some() != policy.labels.is_empty() {
+            if policy.local.is_some() != policy.labels.is_empty() {
                 return Err(invalid());
             }
             let mut descriptors = material.descriptors;
@@ -208,11 +224,23 @@ impl Runtime {
         let mut runtime = match result {
             Ok(runtime) => runtime,
             Err(error) => {
-                lease.stop();
+                if !shutting_down() {
+                    lease.stop();
+                }
                 return Err(error);
             }
         };
-        runtime.continuation = Custody::Held(lease);
+        if shutting_down() {
+            runtime.proxy.stop();
+            if let Some(ssh) = &runtime.ssh {
+                ssh.detach_for_reader();
+            }
+            runtime.continuation = Custody::Detached;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        runtime.continuation = Custody::Held(secret_handover::Held::new(
+            generation, lease, journal, alias,
+        )?);
         Ok(Arc::new(Mutex::new(runtime)))
     }
 }

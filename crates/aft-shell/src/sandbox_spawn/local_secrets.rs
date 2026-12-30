@@ -1,52 +1,38 @@
 use super::*;
 
 impl SpawnPlan {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn fence_sign_in_record(&mut self, control: &Path) -> bool {
-        #[cfg(target_os = "macos")]
-        use crate::bash_background::secret_handover::SOCKET;
-        let control = match control.canonicalize() {
-            Ok(control) => control,
-            Err(_) => return false,
-        };
+    #[cfg(unix)]
+    pub(crate) fn enable_secret_proxy(&mut self, port: u16) -> Result<(), ()> {
         match self {
-            Self::Prepared { plan, .. } => plan.fence_sign_in_record(&control),
-            Self::Launcher { profile, .. }
-                if matches!(profile.mode, SandboxMode::Standard | SandboxMode::Strict) =>
-            {
-                // Disallow a writable ancestor too: renaming it would change
-                // the path that Seatbelt checks and the record AFT later reads.
-                if profile
-                    .write_allow_roots()
-                    .into_iter()
-                    .chain(profile.writable_files.iter().map(PathBuf::as_path))
-                    .any(|grant| control.starts_with(grant) || grant.starts_with(&control))
-                {
-                    return false;
+            Self::Prepared { plan, .. } => plan.enable_secret_proxy(port),
+            Self::Launcher { profile, .. } => {
+                if cfg!(target_os = "macos") && profile.loopback_tcp_connect_deny.contains(&port) {
+                    return Err(());
                 }
-                #[cfg(target_os = "linux")]
-                {
-                    // A broad direct Landlock profile cannot subtract a
-                    // file from a read grant. Opt in only with an allow-list
-                    // that grants neither file nor an ancestor of either.
-                    if profile.mode != SandboxMode::Strict
-                        || profile
-                            .read_allow
-                            .iter()
-                            .chain(&profile.data_policy.read_allow)
-                            .any(|grant| control.starts_with(grant) || grant.starts_with(&control))
-                    {
-                        return false;
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                profile.socket_deny.push(control.join(SOCKET));
-                profile.read_deny.push(control.clone());
-                profile.write_deny.push(control);
-                true
+                profile.secret_proxy = true;
+                Ok(())
             }
-            _ => false,
+            _ => Err(()),
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn protects_sign_in_root(&self, storage: &Path) -> bool {
+        let Self::Launcher { profile, .. } = self.policy() else {
+            return false;
+        };
+        let Ok(root) = crate::bash_background::secret_handover::prepare_root(storage) else {
+            return false;
+        };
+        if profile.mode == SandboxMode::Off || !profile.read_deny.contains(&root) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        return profile.linux_mounts.as_ref().is_some_and(|mounts| {
+            mounts.require_bubblewrap && mounts.credential_masks.contains(&root)
+        });
+        #[cfg(target_os = "macos")]
+        return profile.write_deny.contains(&root);
     }
 }
 

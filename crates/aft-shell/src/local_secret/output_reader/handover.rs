@@ -31,11 +31,13 @@ pub(crate) use wire::Material;
 pub(super) const SETUP: u8 = b'H';
 const READY: &[u8] = b"+";
 const STOP: u8 = b'X';
-const STOP_UNCLAIMED: u8 = b'U';
+pub(crate) const RETRACT: &str = "retract";
+pub(crate) const RETIRE: &str = "retire";
 const LIMIT: Duration = Duration::from_secs(2);
 const TAKE_LIMIT: Duration = Duration::from_secs(10);
 const ATTEMPT_INTERVAL: Duration = Duration::from_millis(250);
 const LEADER_INTERVAL: Duration = Duration::from_secs(1);
+const UNCLAIMED_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) struct Bootstrap<'a> {
     /// Short address for the socket in the task's private control directory.
@@ -58,7 +60,6 @@ pub(super) fn install(control: &UnixDatagram, bootstrap: Bootstrap<'_>) -> io::R
     if ancillary::send(control.as_raw_fd(), &[SETUP], &[reader.as_fd()])? != 1 {
         return Err(io::ErrorKind::WriteZero.into());
     }
-    drop(reader);
     let exchange = Exchange::new(&own, LIMIT);
     exchange.write(&[VERSION, length, agent_length])?;
     exchange.write(path)?;
@@ -68,16 +69,30 @@ pub(super) fn install(control: &UnixDatagram, bootstrap: Bootstrap<'_>) -> io::R
     exchange.write(bootstrap.cookie)?;
     bootstrap.material.write(&exchange)?;
     receive_ready(&exchange)?;
+    drop(reader);
     Ok(Lease(own))
 }
 
+#[cfg(test)]
 pub(crate) fn take(
     socket: &Path,
     cookie: &Cookie,
     reader: ProcessIdentity,
 ) -> io::Result<(Material, Lease)> {
+    take_until_cancelled(socket, cookie, reader, &|| false)
+}
+
+pub(crate) fn take_until_cancelled(
+    socket: &Path,
+    cookie: &Cookie,
+    reader: ProcessIdentity,
+    shutting_down: &dyn Fn() -> bool,
+) -> io::Result<(Material, Lease)> {
     let deadline = Instant::now() + TAKE_LIMIT;
     loop {
+        if shutting_down() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         match take_once(socket, cookie, reader) {
             Err(error)
                 if matches!(
@@ -174,6 +189,10 @@ pub(crate) struct Lease(UnixStream);
 impl Lease {
     /// A closed connection alone is not revocation: AFT may have crashed.
     pub(crate) fn stop(self) {
+        self.revoke();
+    }
+
+    pub(crate) fn revoke(&self) {
         let _ = Exchange::new(&self.0, LIMIT).write(&[STOP]);
     }
 }
@@ -202,7 +221,7 @@ impl Offer {
         // never stall the reader's output masking or pipe draining.
         let worker = std::thread::Builder::new()
             .name("aft-sign-in-handover".into())
-            .spawn(move || offer.serve(&worker_wake))?;
+            .spawn(move || offer.serve(&worker_wake, UNCLAIMED_LIMIT))?;
         Ok(Self {
             wake,
             worker: Some(worker),
@@ -211,10 +230,6 @@ impl Offer {
 
     pub(super) fn stop(&self) {
         let _ = self.wake.send(&[STOP]);
-    }
-
-    pub(super) fn stop_unclaimed(&self) {
-        let _ = self.wake.send(&[STOP_UNCLAIMED]);
     }
 }
 
@@ -296,7 +311,7 @@ impl HeldOffer {
         Ok(offer)
     }
 
-    fn serve(mut self, wake: &UnixDatagram) {
+    fn serve(mut self, wake: &UnixDatagram, unclaimed_limit: Duration) {
         let Some(active) = &self.active else {
             return;
         };
@@ -306,6 +321,7 @@ impl HeldOffer {
             return;
         }
         let mut next_leader_check = Instant::now() + LEADER_INTERVAL;
+        let mut unclaimed_until = None;
         loop {
             let now = Instant::now();
             if now >= next_leader_check {
@@ -326,26 +342,42 @@ impl HeldOffer {
                     {
                         ()
                     }
-                    _ => self.active = None,
+                    _ => {
+                        self.active = None;
+                        unclaimed_until = Some(now + unclaimed_limit);
+                    }
                 }
             }
-            if self.stop_requested(wake) {
+            if self.stop_requested(wake) || unclaimed_until.is_some_and(|until| now >= until) {
                 return;
             }
-            let mut until = next_leader_check;
+            let mut until =
+                unclaimed_until.map_or(next_leader_check, |until| until.min(next_leader_check));
             let target = if let Some(active) = &self.active {
                 active.as_raw_fd()
             } else if now >= self.next_attempt {
-                if let Ok((peer, _)) = self.listener.accept() {
-                    self.next_attempt = now + ATTEMPT_INTERVAL;
-                    match self.send_to(&peer, wake) {
-                        Ok(true) => self.active = Some(peer),
-                        Ok(false) => return,
-                        Err(_) => (),
+                match self.listener.accept() {
+                    Ok((peer, _)) => {
+                        self.next_attempt = now + ATTEMPT_INTERVAL;
+                        match self.send_to(&peer, wake, unclaimed_until) {
+                            Ok(true) => {
+                                self.active = Some(peer);
+                                unclaimed_until = None;
+                            }
+                            Ok(false) => return,
+                            Err(_) => (),
+                        }
+                        continue;
                     }
-                    continue;
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        self.listener.as_raw_fd()
+                    }
+                    Err(_) => {
+                        self.next_attempt = now + ATTEMPT_INTERVAL;
+                        until = until.min(self.next_attempt);
+                        -1
+                    }
                 }
-                self.listener.as_raw_fd()
             } else {
                 until = until.min(self.next_attempt);
                 -1 // A queued caller must not wake poll until the attempt limit is up.
@@ -359,20 +391,36 @@ impl HeldOffer {
     fn stop_requested(&self, wake: &UnixDatagram) -> bool {
         let mut action = [0];
         while let Ok(1) = wake.recv(&mut action) {
-            if action == [STOP] || (action == [STOP_UNCLAIMED] && self.active.is_none()) {
+            if action == [STOP] {
                 return true;
             }
         }
-        false
+        let retire = self.path.with_file_name(RETIRE);
+        if std::fs::remove_file(retire).is_ok() {
+            return true;
+        }
+        let retract = self.path.with_file_name(RETRACT);
+        std::fs::remove_file(retract).is_ok() && self.active.is_none()
     }
 
-    fn send_to(&self, peer: &UnixStream, wake: &UnixDatagram) -> io::Result<bool> {
+    fn send_to(
+        &self,
+        peer: &UnixStream,
+        wake: &UnixDatagram,
+        unclaimed_until: Option<Instant>,
+    ) -> io::Result<bool> {
         // Some Unix kernels inherit O_NONBLOCK at accept; the exchange uses
         // one total deadline on a blocking stream instead.
         peer.set_nonblocking(false)?;
-        let exchange = Exchange::new(peer, LIMIT);
+        let limit = unclaimed_until.map_or(LIMIT, |until| {
+            LIMIT.min(until.saturating_duration_since(Instant::now()))
+        });
+        let exchange = Exchange::new(peer, limit);
         exchange.authenticate_client(&self.cookie)?;
-        if self.stop_requested(wake) || !leader_live(self.leader) {
+        if self.stop_requested(wake)
+            || unclaimed_until.is_some_and(|until| Instant::now() >= until)
+            || !leader_live(self.leader)
+        {
             return Ok(false);
         }
         self.material.write(&exchange)?;
@@ -417,12 +465,36 @@ impl Drop for HeldOffer {
         if let Some(alias) = &self.alias {
             let _ = std::fs::remove_file(alias);
         }
+        if self.active.as_ref().is_some_and(lease_open) {
+            return;
+        }
         if let Some(agent) = &self.agent_directory {
             let _ = std::fs::remove_file(agent.join("agent.sock"));
             let _ = std::fs::remove_file(agent.join("owner.json"));
             let _ = std::fs::remove_dir(agent);
         }
     }
+}
+
+fn lease_open(active: &UnixStream) -> bool {
+    let mut byte = 0u8;
+    // A nonblocking peek distinguishes EOF from an idle lease, including when
+    // the output pipe closes before the worker gets to poll the lease again.
+    // SAFETY: active is open and byte provides one byte of writable storage.
+    let count = unsafe {
+        libc::recv(
+            active.as_raw_fd(),
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    count > 0
+        || (count < 0
+            && matches!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ))
 }
 
 fn leader_live(leader: ProcessIdentity) -> bool {

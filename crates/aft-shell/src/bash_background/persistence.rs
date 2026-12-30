@@ -444,11 +444,17 @@ pub(super) fn sandbox_marker_present(paths: &TaskPaths) -> bool {
     // The launcher creates an empty file even for successful launches.
     #[cfg(test)]
     work_counts::record_stat();
-    fs::symlink_metadata(&paths.sandbox_unavailable).is_ok_and(|m| m.is_file() && m.len() != 0)
+    let refused = fs::symlink_metadata(&paths.sandbox_unavailable)
+        .is_ok_and(|m| m.is_file() && m.len() != 0)
         && open_task_artifact(paths, TaskArtifact::SandboxUnavailable)
             .ok()
             .and_then(read_start_failure_marker)
-            .is_some()
+            .is_some();
+    #[cfg(target_os = "linux")]
+    if refused {
+        crate::sandbox_spawn::sign_in_floor::note_sandbox_refusal();
+    }
+    refused
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -673,6 +679,9 @@ pub struct PersistedTask {
     pub(crate) ssh_disconnect_after_question: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) secret_helpers: Option<super::secret_restart::Helpers>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) secret_continuity: Option<super::secret_handover::Authority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) secret_helpers_lost_at: Option<u64>,
     /// What a local stop could verify about the command's processes, distinct
@@ -890,6 +899,8 @@ impl PersistedTask {
             timeout_waiting_on_local_approval: false,
             ssh_disconnect_after_question: false,
             secret_helpers: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            secret_continuity: None,
             secret_helpers_lost_at: None,
             group_member_identities: Vec::new(),
             group_member_identities_truncated: false,
@@ -1138,6 +1149,8 @@ impl From<BashTaskRow> for PersistedTask {
             timeout_waiting_on_local_approval: false,
             ssh_disconnect_after_question: false,
             secret_helpers: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            secret_continuity: None,
             secret_helpers_lost_at: None,
             group_member_identities: Vec::new(),
             group_member_identities_truncated: false,
@@ -2802,7 +2815,7 @@ fn rename_task_to_tombstone(task: &ResolvedTask) -> io::Result<OsString> {
 fn remove_control_contents(control: &PinnedDir) -> io::Result<()> {
     // The only folders here. They are still there if AFT stopped before the call ended.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    remove_optional_task_directory(control, super::secret_handover::DIR, remove_tree_contents)?;
+    remove_optional_task_directory(control, "sign-in", remove_tree_contents)?;
     for folder in crate::local_secret::ssh_starter::FOLDERS {
         remove_optional_task_directory(control, folder, remove_tree_contents)?;
     }

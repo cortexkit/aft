@@ -1533,7 +1533,14 @@ impl BgTaskRegistry {
         database_deadline: Instant,
     ) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if self.continue_secret_proxy(metadata, paths, database_deadline) {
+        if self.defer_secret_recovery(metadata) {
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.continue_secret_proxy(metadata, paths, database_deadline)
+            || self.inner.saved_task_recovery.load(Ordering::Acquire)
+            || self.inner.shutdown.load(Ordering::Acquire)
+        {
             return false;
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]

@@ -103,7 +103,15 @@ pub fn native_profile(
         deny_authorization_services: worker,
         deny_writes_to_read_denied: mode == SandboxMode::Credentials,
         die_with_parent: false,
-        landlock_fallback: native::LandlockFallback::Degrade,
+        landlock_fallback: if profile
+            .linux_mounts
+            .as_ref()
+            .is_some_and(|mounts| mounts.require_bubblewrap)
+        {
+            native::LandlockFallback::Refuse
+        } else {
+            native::LandlockFallback::Degrade
+        },
         list_directories: Vec::new(),
         keychain_deny: profile.keychain_deny.clone(),
         deny_prefixes: profile.deny_prefixes.clone(),

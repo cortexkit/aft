@@ -147,6 +147,7 @@ pub fn spawn(ctx: &dyn SpawnHost, request: Launch<'_>) -> Response {
         config.project_root.clone(),
         config.bash.linux_scope,
         None,
+        None,
     ) {
         Ok(task_id) => super::successful_spawn_response(request_id, session, &task_id, false, ctx),
         Err(super::registry::RegistryError::TaskLimit(message)) => {

@@ -434,6 +434,8 @@ impl BgTaskRegistry {
             linux_scope,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            None,
         )
     }
 
@@ -459,6 +461,7 @@ impl BgTaskRegistry {
         #[cfg(any(target_os = "linux", target_os = "macos"))] door: Option<
             crate::local_secret::program_door::DoorLaunch,
         >,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] sign_in_storage: Option<&Path>,
     ) -> Result<String, RegistryError> {
         let canonical_project_root =
             canonicalized_path(project_root.as_deref().unwrap_or(&workdir));
@@ -589,8 +592,21 @@ impl BgTaskRegistry {
         }
         metadata.secret_helpers = secret_launch.helpers();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let can_offer = metadata.secret_helpers.is_some()
-            && super::super::secret_handover::prepare(&task_layout, &mut spawn_plan);
+        let offer = sign_in_storage
+            .filter(|storage| {
+                metadata.secret_helpers.is_some()
+                    && spawn_plan.protects_sign_in_root(storage)
+                    && door_result_storage(&metadata, &task_layout.paths.session_dir)
+                        .is_some_and(|root| canonicalized_path(root) == canonicalized_path(storage))
+            })
+            .and_then(
+                |storage| match crate::sandbox_spawn::sign_in_floor::eligibility() {
+                    crate::sandbox_spawn::sign_in_floor::Eligibility::Allowed(generation) => {
+                        Some((storage, generation))
+                    }
+                    _ => None,
+                },
+            );
         metadata.default_hard_kill = hard_kill.renewable();
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
         // Pipeline-status capture is a Unix-only mechanism: the wrapper needs
@@ -718,10 +734,11 @@ impl BgTaskRegistry {
                 {
                     let masks = self.local_secret_pipe_masks();
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    let masks =
-                        masks.or_else(|| can_offer.then_some(&*self.inner.local_secret_masks));
+                    let masks = masks.or_else(|| offer.map(|_| &*self.inner.local_secret_masks));
                     masks
                 },
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                offer.is_some(),
                 &session_id,
                 capture_pipeline_status,
                 true,
@@ -810,8 +827,9 @@ impl BgTaskRegistry {
             return Err(error.into());
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(reader) = reader.as_ref().filter(|_| can_offer) {
-            self.offer_secret_proxy(&task_layout, child_pid, reader);
+        if let (Some((storage, generation)), Some(reader)) = (offer, reader.as_ref()) {
+            metadata.secret_continuity =
+                self.offer_secret_proxy(storage, &task_layout, child_pid, reader, generation);
         }
         if let Some(mut monitor) = memory_monitor.take() {
             if let Err(error) = monitor.attach(child_pid) {

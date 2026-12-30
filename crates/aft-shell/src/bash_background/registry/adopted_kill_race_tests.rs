@@ -89,6 +89,97 @@ impl Drop for SavedCommand {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn saved_sign_in_fixture(storage: &Path) -> (SavedCommand, std::fs::File, PathBuf) {
+    use crate::bash_background::secret_handover::{prepare_root, Authority};
+    use crate::bash_background::secret_restart::Helpers;
+    use std::os::fd::AsRawFd;
+    let command = SavedCommand::start(storage, "bash-00000000000000d2");
+    let mut metadata = read_task(&command.paths.json).unwrap();
+    metadata.secret_helpers = Some(Helpers::SignIns);
+    metadata.detached_output = true;
+    metadata.secret_continuity = Some(Authority {
+        authorization: serde_json::from_value(serde_json::json!({
+            "owner": {"kind": "reserved", "module_id": "aft"},
+            "ref": "fixture", "scope_epoch": 1, "kind": "head", "owner_authorized": true
+        }))
+        .unwrap(),
+        labels: Vec::new(),
+        forbidden_loopback_ports: Vec::new(),
+    });
+    write_task(&command.paths.json, &metadata).unwrap();
+    let (lock, _) = crate::bash_background::detached_output::create(&command.paths).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let record = prepare_root(storage).unwrap().join(&command.id);
+    std::fs::create_dir(&record).unwrap();
+    std::fs::write(record.join("owner"), b"not read by saved task stop").unwrap();
+    (command, lock, record)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn sign_in_recovery_stop_signals_the_reader_without_waiting_for_a_database() {
+    let storage = tempfile::tempdir().unwrap();
+    let (command, lock, record) = saved_sign_in_fixture(storage.path());
+    let start = Instant::now();
+    let (recovered, errors, uncertain, _) = without_named_task_scope(|| {
+        BgTaskRegistry::recover_saved_session_tasks(
+            storage.path(),
+            &owner(),
+            HARNESS,
+            u64::MAX,
+            &[],
+        )
+    });
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(errors.is_empty() && uncertain.is_empty());
+    assert!(record.join("retire").is_file());
+    let task = recovered
+        .iter()
+        .flat_map(|registry| registry.session_stop_tasks(&owner(), HARNESS, u64::MAX))
+        .next()
+        .unwrap();
+    let _ = without_named_task_scope(move || task.stop());
+    command.exited.recv_timeout(Duration::from_secs(3)).unwrap();
+    drop(lock);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn sign_in_recovery_shutdown_leaves_the_offer_and_saves_no_loss() {
+    let storage = tempfile::tempdir().unwrap();
+    let (command, _lock, record) = saved_sign_in_fixture(storage.path());
+    let registry = BgTaskRegistry::default();
+    let worker = {
+        let registry = registry.clone();
+        let id = command.id.clone();
+        let storage = storage.path().to_owned();
+        std::thread::spawn(move || {
+            crate::sandbox_spawn::sign_in_floor::with_eligible_host_for_test(|| {
+                let _ = without_named_task_scope(|| {
+                    registry.recover_watch_task(&storage, SESSION, &id, None, None)
+                });
+            })
+        })
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !worker.is_finished(),
+        "the recovery must wait on its unavailable database"
+    );
+    registry.detach();
+    worker.join().unwrap();
+    assert!(!record.join("retract").exists());
+    assert!(!record.join("retire").exists());
+    assert!(read_task(&command.paths.json)
+        .unwrap()
+        .secret_helpers_lost_at
+        .is_none());
+}
+
 /// Runs the session stop's saved-task path on its own thread: recover the
 /// command into a private registry and stop it. `live` is empty, as when the
 /// stop looked at the live registries before startup recovery adopted it.

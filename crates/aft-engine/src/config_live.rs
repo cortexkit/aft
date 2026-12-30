@@ -206,6 +206,15 @@ pub fn commit_daemon_history(
     pending: bool,
 ) -> std::io::Result<()> {
     let _reload = ctx.config_live().reload_lock.lock();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    aft_shell::sandbox_spawn::sign_in_floor::publish_user_roles(
+        (!pending)
+            .then(|| {
+                user.user_snapshot_with_provenance()
+                    .all_shell_roles_confined()
+            })
+            .flatten(),
+    );
     commit_history(ctx, Some(daemon_history_observation(user, pending)))
 }
 
@@ -217,7 +226,26 @@ pub fn replace_daemon_history(
     pending: bool,
 ) -> std::io::Result<()> {
     let _reload = ctx.config_live().reload_lock.lock();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let confinement = (!pending)
+        .then(|| {
+            crate::subc_config::ApprovedUserSnapshot {
+                tier: tier.clone(),
+                revision: 0,
+                provenance,
+            }
+            .all_shell_roles_confined()
+        })
+        .flatten();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if confinement != Some(true) {
+        aft_shell::sandbox_spawn::sign_in_floor::publish_user_roles(confinement);
+    }
     user.replace_with_provenance(tier, provenance);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if confinement == Some(true) {
+        aft_shell::sandbox_spawn::sign_in_floor::publish_user_roles(confinement);
+    }
     commit_history(ctx, Some(daemon_history_observation(user, pending)))
 }
 

@@ -145,6 +145,8 @@ use super::output::{
     RAW_PASSTHROUGH_HEAD_BYTES, RAW_PASSTHROUGH_TAIL_BYTES, RUNNING_OUTPUT_PREVIEW_BYTES,
     STRUCTURED_OUTPUT_CAP_BYTES,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::persistence::door_result_storage;
 use super::persistence::{
     allocate_task_layout, delete_resolved_task, delete_task_bundle,
     delete_task_bundle_with_legacy_harness_root, discover_task_ids, is_task_layout_not_found,
@@ -1360,6 +1362,8 @@ pub(crate) struct RegistryInner {
     secret_proxies: Mutex<HashMap<String, super::secrets::SharedRuntime>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     secret_recoveries: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    deferred_sign_ins: Mutex<Option<HashMap<String, Instant>>>,
     /// Proxies that left `secret_proxies` and whose last lines aren't saved yet.
     stopping_secret_proxies: Mutex<HashMap<String, super::secrets::SharedRuntime>>,
     revoked_secret_authorizations: Mutex<HashSet<(String, String, u64)>>,
@@ -2100,7 +2104,7 @@ fn saved_remote_task_claims() -> &'static Mutex<HashMap<String, SavedRemoteTaskC
     CLAIMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn canonicalized_path(path: &Path) -> PathBuf {
+pub(super) fn canonicalized_path(path: &Path) -> PathBuf {
     #[cfg(test)]
     ROOT_LOCK_PROBE.with(|hook| {
         if let Some(hook) = hook.borrow().as_ref() {
@@ -2361,6 +2365,8 @@ impl BgTaskRegistry {
                 secret_proxies: Mutex::new(HashMap::new()),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 secret_recoveries: Mutex::new(HashMap::new()),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                deferred_sign_ins: Mutex::new(None),
                 stopping_secret_proxies: Mutex::new(HashMap::new()),
                 revoked_secret_authorizations: Mutex::new(HashSet::new()),
                 #[cfg(unix)]

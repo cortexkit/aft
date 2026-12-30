@@ -50,6 +50,7 @@ pub(super) fn spawn_detached_child(
     env: &HashMap<String, String>,
     io_handles: &mut TaskIoHandles,
     masks: Option<&crate::local_secret::scrub::Sessions>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] wants_handover: bool,
     session_id: &str,
     capture_pipeline_status: bool,
     #[cfg(unix)] guard_empty_paths: bool,
@@ -113,11 +114,6 @@ pub(super) fn spawn_detached_child(
             );
         }
         let launch = |mut masks: Option<crate::local_secret::scrub::LaunchMasks<'_>>| {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let wants_handover = paths
-                .control_dir
-                .join(super::super::secret_handover::DIR)
-                .is_dir();
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let wants_handover = false;
             let [stdout, stderr] =

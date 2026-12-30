@@ -189,18 +189,6 @@ fn drain_stop_requested(file: &File) -> io::Result<bool> {
     Ok(request == [b'X'])
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn request_handover_stop(file: &File) -> io::Result<()> {
-    file.write_all_at(b"X", 2)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn handover_stop_requested(file: &File) -> io::Result<bool> {
-    let mut request = [0];
-    file.read_at(&mut request, 2)?;
-    Ok(request == [b'X'])
-}
-
 fn flock(file: &File, operation: libc::c_int) -> io::Result<()> {
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
@@ -273,8 +261,6 @@ fn run(inputs: [File; 2], outputs: [File; 2], lock: File, socket: UnixDatagram) 
     let mut next_file_poll = Instant::now() + FILE_POLL;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut offer: Option<handover::Offer> = None;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut offer_retracted = false;
 
     // One event loop serializes mask updates with both output writes. An
     // acknowledgment means no stream can still write with the older masks.
@@ -289,13 +275,6 @@ fn run(inputs: [File; 2], outputs: [File; 2], lock: File, socket: UnixDatagram) 
                     failed |= stream.finish().is_err();
                 }
                 break;
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Some(active) = &offer {
-                if !offer_retracted && handover_stop_requested(&lock)? {
-                    offer_retracted = true;
-                    active.stop_unclaimed();
-                }
             }
             next_file_poll = now + FILE_POLL;
         }

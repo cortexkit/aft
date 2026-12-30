@@ -1,1 +1,2 @@
-- A command that uses a saved key keeps working when AFT restarts or is updated. The same goes for Git and SSH sign-ins at the stricter sandbox levels. Mac and Linux.
+- Saved keys, Git over HTTPS and SSH can keep working when AFT restarts. On Mac and on Linux with bubblewrap, keep both the main-agent and worker sandboxes on.
+- Linux: where bubblewrap works, a command no longer starts with the weaker sandbox if bubblewrap fails once; it's refused, and the Fonso can try again.

@@ -157,14 +157,6 @@ pub mod bash_background {
 }
 
 pub mod sandbox_spawn {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn fence_sign_in_record_for_test(
-        plan: &mut crate::sandbox_spawn::SpawnPlan,
-        protected: &std::path::Path,
-    ) -> bool {
-        plan.fence_sign_in_record(protected)
-    }
-
     #[cfg(target_os = "linux")]
     pub use crate::sandbox_spawn::grant_fixture::linux_profile_for_scope_test;
     #[cfg(unix)]

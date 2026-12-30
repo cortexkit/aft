@@ -156,7 +156,9 @@ An agent can use a secret from Credential Vault in a web request without ever se
 
 If your company inspects encrypted traffic, it can read these keys, too.
 
-On macOS and Linux, a running command without a terminal can keep using saved keys when AFT restarts or is updated. Git over HTTPS and SSH sign-ins can also keep working at `standard` and `strict` on macOS, and at `strict` on Linux. At `credentials`, Git and SSH sign-ins still stop when AFT restarts. Without a sandbox, sign-ins stop working for a command that's running while AFT restarts. AFT doesn't resume a request that was in progress. It asks Credential Vault again on the next request, and the vault may return a card that's still open.
+On macOS and on Linux with bubblewrap, a running sandboxed command without a terminal can keep using saved keys, Git over HTTPS and SSH when AFT restarts or is updated. This works at `credentials`, `standard` and `strict` when neither the main-agent nor the worker sandbox is set to `off`. With only Landlock, or without a sandbox, a running command's sign-ins stop when AFT restarts. AFT doesn't resume a request that was in progress. It asks Credential Vault again on the next request, and the vault may return a card that's still open.
+
+A command still running from before this protection was added may be able to read or change the files AFT uses to restore sign-ins. A command running outside the sandbox can also reach those files, including when you turn the sandbox off for just one project.
 
 ### When a program starts
 

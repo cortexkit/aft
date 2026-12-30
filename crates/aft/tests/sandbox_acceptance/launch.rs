@@ -31,9 +31,8 @@ pub(super) struct Shell {
 
 impl Shell {
     pub(super) fn sign_in_record_dir(&self) -> PathBuf {
-        let task = create_task_layout(&self.storage, SESSION, "bash-ffffffffffffffff").unwrap();
-        let control = task.paths.control_dir.join("sign-in");
-        fs::create_dir(&control).unwrap();
+        let control = self.storage.join("sign-in/bash-ffffffffffffffff");
+        fs::create_dir_all(&control).unwrap();
         control
     }
 

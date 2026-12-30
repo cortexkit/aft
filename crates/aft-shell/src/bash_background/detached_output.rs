@@ -31,12 +31,6 @@ fn status(paths: &TaskPaths) -> io::Result<ReaderStatus> {
     output_reader::status(&open_control_file(&task, LOCK_FILE)?)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn stop_handover(task: &super::persistence::ResolvedTask) -> io::Result<()> {
-    let lock = task.dirs.control.open_file(OsStr::new(LOCK_FILE), true)?;
-    output_reader::request_handover_stop(&lock)
-}
-
 pub(super) fn replay_status(metadata: &mut PersistedTask, paths: &TaskPaths) -> bool {
     if !metadata.detached_output {
         return true;

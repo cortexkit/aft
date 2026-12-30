@@ -674,6 +674,11 @@ fn cleanup_dead_entries(parent: &Path) -> CleanupReport {
             continue;
         };
         let name = entry.file_name();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if crate::bash_background::secret_handover::stale_alias(&entry.path()) {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
         let Some(suffix) = name
             .to_str()
             .and_then(|name| name.strip_prefix("aft-secret-"))

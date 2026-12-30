@@ -4,18 +4,14 @@
 //! applied by `cortexkit-sandbox`'s public Landlock functions.
 
 use super::SandboxLaunchError;
-use aft::process_spawn::CommandExt as _;
 use aft::sandbox_profile::SandboxProfile;
 use aft::sandbox_spawn::native_profile::{native_profile, NativeBackend};
 use cortexkit_sandbox::landlock::{self as native_landlock, AppliedLandlock};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 mod remote_writes;
 
 pub(super) use aft::sandbox_spawn::checkout_controls::REMOTE_PROTECTED_GRANT;
-
-const BWRAP: &str = "/usr/bin/bwrap";
 
 pub(super) fn paths_overlap(left: &Path, right: &Path) -> bool {
     left == right || left.starts_with(right) || right.starts_with(left)
@@ -25,21 +21,7 @@ pub(super) fn paths_overlap(left: &Path, right: &Path) -> bool {
 /// analysis asks only this, independently of the Landlock version, exactly as
 /// the launcher's own probe does before it chooses bubblewrap.
 pub(super) fn bubblewrap_available() -> bool {
-    if std::fs::metadata(BWRAP).is_err() {
-        return false;
-    }
-    let mut command = Command::new(BWRAP);
-    command
-        .args(["--unshare-user", "--disable-userns", "--dev-bind", "/", "/"])
-        .current_dir("/")
-        .env("LC_ALL", "C")
-        .args(["--", "/usr/bin/true"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    command
-        .output_locked()
-        .is_ok_and(|output| output.status.success())
+    aft::sandbox_spawn::sign_in_floor::probe_bubblewrap()
 }
 
 /// Why the `--support` Landlock probe failed.

@@ -31,11 +31,13 @@ enum Restart {
     Exit,
     Kill,
     Open,
+    Card,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Setup {
     open: bool,
+    open_card: bool,
     command: String,
     ssh_agent: Option<PathBuf>,
     https: Option<std::net::SocketAddr>,
@@ -54,6 +56,11 @@ fn local_sign_in_restart_git_killed() {
 #[test]
 fn local_sign_in_restart_git_open_reports_loss() {
     git(Restart::Open);
+}
+
+#[test]
+fn local_sign_in_restart_git_releases_again_after_a_card_was_open() {
+    git(Restart::Card);
 }
 
 #[test]
@@ -89,6 +96,7 @@ fn git(restart: Restart) {
     fs::write(root.path().join("upstream-ca.pem"), server.root_pem()).unwrap();
     let config = Setup {
         open: matches!(restart, Restart::Open),
+        open_card: matches!(restart, Restart::Card),
         command: format!(
             "git -c protocol.version=0 ls-remote https://localhost:{}/org/repo.git | grep -q {REF}",
             server.address.port()
@@ -125,6 +133,7 @@ fn ssh(restart: Restart) {
     };
     let config = Setup {
         open,
+        open_card: false,
         command: format!(
             "ssh -v -o BatchMode=yes -o ConnectTimeout=4{trust} -p {} {}@127.0.0.1 true 2>ssh-last.log || grep -q '^Authenticated to .* using \"publickey\"' ssh-last.log",
             server.port,
@@ -275,7 +284,14 @@ fn run_matrix_case(root: &Path, restart: Restart, setup: Setup, logins: impl Fn(
     original.wait_for("the first two real logins", || {
         (root.join("project/ready-to-restart").is_file() && logins() == BEFORE).then_some(())
     });
-    if matches!(restart, Restart::Kill) {
+    if setup.open_card {
+        fs::write(root.join("project/arm-card"), b"go").unwrap();
+        original.wait_for("an unanswered card on the old connection", || {
+            root.join("card-open").is_file().then_some(())
+        });
+        assert_eq!(logins(), BEFORE);
+    }
+    if matches!(restart, Restart::Kill | Restart::Card) {
         original.process.kill().unwrap();
         original.finish(true);
     } else {
@@ -295,7 +311,10 @@ fn run_matrix_case(root: &Path, restart: Restart, setup: Setup, logins: impl Fn(
     let replayed = fs::read_to_string(root.join("replayed")).unwrap();
     let attempts = fs::read_to_string(root.join("project/attempts")).unwrap();
     let attempts = attempts.lines().collect::<Vec<_>>();
-    assert_eq!(attempts.len(), BEFORE + AFTER);
+    assert_eq!(
+        attempts.len(),
+        BEFORE + usize::from(setup.open_card) + AFTER
+    );
     assert_eq!(attempts[..BEFORE], ["ok"; BEFORE]);
     if expecting_continuity {
         assert_eq!(
@@ -313,6 +332,12 @@ fn run_matrix_case(root: &Path, restart: Restart, setup: Setup, logins: impl Fn(
             "{attempts:?}"
         );
         assert!(logins() >= BEFORE + AFTER - 1);
+        if setup.open_card {
+            assert_eq!(attempts[BEFORE], "failed");
+            let old = fs::read_to_string(root.join("card-open")).unwrap();
+            let new = fs::read_to_string(root.join("card-adopt")).unwrap();
+            assert!(old.starts_with("launch-") && new.starts_with("adopt-") && old != new);
+        }
     } else {
         assert_eq!(replayed, "lost");
         assert_eq!(attempts[BEFORE..], ["failed"; AFTER]);
@@ -321,7 +346,26 @@ fn run_matrix_case(root: &Path, restart: Restart, setup: Setup, logins: impl Fn(
 }
 
 fn ready(root: &Path, restart: Restart) -> bool {
-    (matches!(restart, Restart::Open) || births_visible(root)) && fixture_program(&launcher())
+    if !fixture_program(&launcher()) {
+        return false;
+    }
+    if matches!(restart, Restart::Open) {
+        return true;
+    }
+    if !births_visible(root) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if !aft_engine::sandbox_spawn::sign_in_floor::probe_bubblewrap() {
+        assert_ne!(
+            std::env::var_os("AFT_TEST_REQUIRE_PEER_BIRTH").as_deref(),
+            Some(std::ffi::OsStr::new("1")),
+            "the confined sign-in fixture needs bubblewrap"
+        );
+        eprintln!("skipped: the confined sign-in fixture needs bubblewrap");
+        return false;
+    }
+    true
 }
 
 fn launcher() -> PathBuf {
@@ -393,6 +437,7 @@ fn restart_owner_fixture() {
     let ctx = spawn_test_context(&project, &storage);
     let db = ctx.app().open_db(&storage.join("aft.db")).unwrap();
     ctx.bash_background().set_db_pool(db);
+    aft_engine::sandbox_spawn::sign_in_floor::publish_user_roles(Some(!setup.open));
     ctx.update_config(|config| {
         crate::local_secret::setting::enable_for_test(config);
         config.sandbox.profile.head = if setup.open {
@@ -416,6 +461,7 @@ fn restart_owner_fixture() {
     let consent = Arc::new(RestartCards {
         phase: phase.clone(),
         cards: Cards::default(),
+        card_root: setup.open_card.then(|| root.clone()),
     });
     let vault = Arc::new(crate::local_secret::statement::fake::StrictVault::default());
     let sources = test_sources::TestSources {
@@ -436,7 +482,7 @@ fn restart_owner_fixture() {
     test_sources::with_sources(sources, || {
         with_ssh_test_setup(ssh_setup, || {
             if phase == "launch" {
-                let command = loop_command(&setup.command);
+                let command = loop_command(&setup.command, setup.open_card);
                 let mut request = spawn_test_request(SESSION, &command, true);
                 request.session_id = Some(SESSION.into());
                 request.params["params"]["timeout"] = json!(60_000);
@@ -449,21 +495,10 @@ fn restart_owner_fixture() {
                     });
                 assert!(response.success, "{response:?}");
                 let task = response.data["task_id"].as_str().unwrap();
-                let snapshot = ctx
-                    .bash_background()
-                    .status(task, SESSION, Some(&project), Some(&storage), 8192)
-                    .unwrap();
                 if !setup.open {
-                    let task_dir = snapshot
-                        .stderr_path
-                        .as_deref()
-                        .map(Path::new)
-                        .and_then(Path::parent)
-                        .and_then(Path::parent)
-                        .unwrap();
                     assert!(
-                        task_dir.join("control/sign-in/owner").is_file(),
-                        "eligible command did not leave a hand-over owner record: {snapshot:?}"
+                        storage.join("sign-in").join(task).join("owner").is_file(),
+                        "eligible command did not leave a hand-over owner record: {response:?}"
                     );
                 }
                 fs::write(root.join("task"), task).unwrap();
@@ -564,6 +599,7 @@ impl CredentialHelper for GitHelper {
 struct RestartCards {
     phase: String,
     cards: Cards,
+    card_root: Option<PathBuf>,
 }
 
 impl Consent for RestartCards {
@@ -584,6 +620,15 @@ impl Consent for RestartCards {
                 .strip_prefix(&self.phase)
                 .and_then(|id| id.strip_prefix('-'))
                 .unwrap();
+            if let Some(root) = &self.card_root {
+                if self.phase == "launch" && root.join("project/arm-card").is_file() {
+                    fs::write(root.join("card-open"), id).unwrap();
+                    return std::future::pending().await;
+                }
+                if self.phase == "adopt" {
+                    fs::write(root.join("card-adopt"), id).unwrap();
+                }
+            }
             let mut answer = self.cards.read(original, wait).await?;
             answer["elicitation_id"] = json!(id);
             Ok(answer)
@@ -600,7 +645,12 @@ impl Consent for RestartCards {
     }
 }
 
-fn loop_command(client: &str) -> String {
+fn loop_command(client: &str, open_card: bool) -> String {
+    let extra_attempt = if open_card {
+        "wait_for_gate arm-card; attempt"
+    } else {
+        ""
+    };
     format!(
         r#"
         attempt() {{
@@ -621,6 +671,7 @@ fn loop_command(client: &str) -> String {
         }}
         for n in 1 2; do attempt; done
         : >ready-to-restart
+        {extra_attempt}
         wait_for_gate go
         failed=0
         for n in 1 2 3 4 5; do attempt; done
