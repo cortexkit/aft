@@ -876,3 +876,74 @@ fn rule_patterns_keep_equals_signs_in_arguments_unquoted() {
         );
     }
 }
+
+#[test]
+fn sed_reads_home_paths_as_files() {
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            "sed -n 1p ~/Taskfile.yaml",
+            "sed -n '1,5p' ~/.cache/npm/@scope/tool@latest/node_modules/tui.tsx",
+            "sed -n 1p ~/a ~/b | head -2",
+            "sed -n -e 1p ~/a",
+            "sed -i.bak 's/a/b/' ~/a",
+            "for f in one two; do sed -n 1p ~/a; done",
+            "sh -c 'sed -n 1p ~/a'",
+        ],
+        false,
+    );
+    assert_verdicts(
+        "/bin/bash",
+        &[
+            // The home path is the script here, or may be one.
+            "sed ~/script file",
+            "sed -e ~/script file",
+            "sed -f ~/script file",
+            "sed -i ~/script file",
+            // Not only a home path, or not known to be one.
+            "sed -n 1p ~/*.txt",
+            "sed -n 1p ~someone/a",
+            "sed -n 1p $FILE",
+            // The word could turn into an option.
+            "HOME='-e1e marker'; sed -n 1p ~/a",
+            "export HOME='-e1e marker'; sed -n 1p ~/a",
+            "read HOME < f; sed -n 1p ~/a",
+            "printf -v HOME %s \"$X\"; sed -n 1p ~/a",
+            "HOME='-e1e marker' sh -c 'sed -n 1p ~/a'",
+            "env HOME='-e1e marker' sh -c 'sed -n 1p ~/a'",
+            // The script still decides.
+            "sed -n '1e marker' ~/a",
+        ],
+        true,
+    );
+}
+
+#[test]
+fn sed_with_a_home_path_asks_like_the_full_path() {
+    let Some(home) = std::env::var("HOME")
+        .ok()
+        .filter(|home| home.starts_with('/'))
+    else {
+        return;
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let asked = |command: &str| {
+        let shell = shell_syntax(Path::new("/bin/bash"));
+        let asks = scan_with_syntax(command, folder.path(), folder.path(), None, shell);
+        let mut paths: Vec<_> = asks
+            .iter()
+            .flat_map(|ask| &ask.targets)
+            .map(|target| target.path.clone())
+            .collect();
+        paths.sort();
+        paths
+    };
+    for command in [
+        "sed -n 1p ~/aft-fixture/a",
+        "sed -i.bak 's/a/b/' ~/aft-fixture/a",
+    ] {
+        let full = command.replace("~/", &format!("{}/", home.trim_end_matches('/')));
+        assert_eq!(asked(command), asked(&full), "{command}");
+        assert!(!asked(command).is_empty(), "{command}");
+    }
+}
