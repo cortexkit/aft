@@ -8593,6 +8593,7 @@ mod tests {
 #[cfg(test)]
 pub(in crate::subc) mod route_tests {
     mod carrier_samples;
+    mod catalog_vocabulary;
     #[path = "../../rich_ui/admission/route_tests.rs"]
     mod operation_admission;
     mod presetless_catalog;

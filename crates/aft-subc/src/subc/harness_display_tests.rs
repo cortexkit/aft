@@ -261,6 +261,10 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
     }
     assert!(values[10].get("_meta").is_none());
     assert!(values[10].get("structuredContent").is_none());
+    let pi_output_schemas: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/harness-display-v1/pi/output-schemas.json"
+    ))
+    .unwrap();
     for (index, catalog) in catalogs.iter().enumerate() {
         let names: Vec<_> = catalog["tools"]
             .as_array()
@@ -279,6 +283,19 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
                 names.contains(&"search") || names.contains(&"aft_search"),
                 "{names:?}"
             );
+            for tool in catalog["tools"].as_array().unwrap() {
+                let name = tool["name"].as_str().unwrap();
+                let schema_name = match name {
+                    "powershell" => "bash",
+                    "aft_search" => "search",
+                    name => name,
+                };
+                assert_eq!(
+                    tool["_meta"][KEY].get("output_schema"),
+                    pi_output_schemas.get(schema_name),
+                    "Pi output schema for {name}"
+                );
+            }
         }
     }
     let mut pi_catalog = catalogs[1].clone();
