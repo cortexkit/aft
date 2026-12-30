@@ -258,7 +258,6 @@ pub(crate) fn new(entry: &Path, reason: TempReason) -> Self {
             TempReason::OtherSessionScratch => format!("temporary path '{folder}' is another session's scratch folder; AFT changes only this session's scratch folders"),
             TempReason::Unreadable => format!("temporary path '{folder}' could not be fully checked ('{entry}' could not be read)"),
             TempReason::SpecialFile => format!("temporary path '{folder}' contains a special file ('{entry}'); {SPECIAL_FILE_MESSAGE}"),
-            TempReason::ProtectedRoot if read => format!("temporary path '{folder}' is a temporary directory root; AFT opens individual files and folders below it, not the root itself"),
             TempReason::ProtectedRoot => format!("temporary path '{folder}' is a temporary directory root; {PROTECTED_ROOT_MESSAGE}"),
             TempReason::OtherAccount => format!("temporary path '{folder}' belongs to another account; AFT changes only this account's entries under a shared temporary folder permission"),
         }
@@ -492,7 +491,6 @@ mod tests {
                 (&linked, TempReason::HardLink),
                 (&socket, TempReason::SpecialFile),
                 (&scratch, TempReason::OtherSessionScratch),
-                (&root, TempReason::ProtectedRoot),
             ] {
                 assert_eq!(
                     policy.decide_resolved(operation, path, false),
@@ -500,6 +498,17 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            policy.decide_resolved(AccessOperation::Read, &root, false),
+            AccessDecision::Allow
+        );
+        assert_eq!(
+            policy.decide_resolved(AccessOperation::Write, &root, false),
+            AccessDecision::Deny(AccessDenial::UnsafeTemp(TempDenial::new(
+                &root,
+                TempReason::ProtectedRoot,
+            )))
+        );
         assert_eq!(
             policy.decide_tree_write(&tree),
             AccessDecision::Deny(AccessDenial::UnsafeTemp(TempDenial::new(

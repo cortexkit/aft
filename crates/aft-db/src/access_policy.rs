@@ -1331,7 +1331,10 @@ impl AccessPolicy {
                 .iter()
                 .any(|root| path.starts_with(root))
             {
-                if self.head_temp
+                // Listing or searching the root is fine: the tools leave out
+                // the files in it that these guards close.
+                if operation == AccessOperation::Write
+                    && self.head_temp
                     && self
                         .standalone_temp_guard_roots
                         .iter()
