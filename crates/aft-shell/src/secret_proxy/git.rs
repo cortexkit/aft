@@ -1,12 +1,12 @@
 //! Git approvals and operation tracking for each remote-helper process.
 
+use super::git_helper::{GitHelper, SourceGit};
 use crate::local_secret::approval::{
     self, ApprovalFuture, Broker, Credential, CredentialHelper, GitRequest, SshSigner,
 };
 use crate::local_secret::cards::CardDb;
 use crate::local_secret::refusal::Refusal;
 use crate::local_secret::statement::ProxyTarget;
-use crate::local_secret::trusted_binary::TrustedBinary;
 use crate::secret::vault::{Material, SecretUseTransport};
 use aft_net::local_secret::git_proxy::Endpoint;
 use aft_net::local_secret::operations::GitCredentialSource;
@@ -21,8 +21,7 @@ pub struct Sources {
     consent: Arc<dyn approval::Consent>,
     vault: Arc<dyn SecretUseTransport>,
     lost: tokio::sync::watch::Receiver<bool>,
-    git: TrustedBinary,
-    plan: crate::sandbox_spawn::SpawnPlan,
+    source_git: Option<SourceGit>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) helper: Option<Arc<dyn CredentialHelper>>,
 }
@@ -32,15 +31,13 @@ impl Sources {
         context: approval::Context,
         db: CardDb,
         lifetime: &subc_protocol::scope::ScopeStamp,
-        git: TrustedBinary,
-        plan: crate::sandbox_spawn::SpawnPlan,
+        source_git: Option<SourceGit>,
     ) -> Option<Self> {
         Self::with_transport(
             context,
             db,
             lifetime,
-            git,
-            plan,
+            source_git,
             Arc::new(crate::secret::transport::for_current_command()?),
         )
     }
@@ -49,8 +46,7 @@ impl Sources {
         context: approval::Context,
         db: CardDb,
         lifetime: &subc_protocol::scope::ScopeStamp,
-        git: TrustedBinary,
-        plan: crate::sandbox_spawn::SpawnPlan,
+        source_git: Option<SourceGit>,
         vault: Arc<dyn SecretUseTransport>,
     ) -> Option<Self> {
         let authorization = crate::local_secret::authorization::for_call(&context.stamp, lifetime)?;
@@ -62,8 +58,7 @@ impl Sources {
             consent,
             vault,
             lost,
-            git,
-            plan,
+            source_git,
             #[cfg(any(test, feature = "test-support"))]
             helper: None,
         })
@@ -76,8 +71,7 @@ impl Sources {
         context: approval::Context,
         db: CardDb,
         lifetime: &subc_protocol::scope::ScopeStamp,
-        git: TrustedBinary,
-        plan: crate::sandbox_spawn::SpawnPlan,
+        source_git: Option<SourceGit>,
         setup: &crate::bash_background::secrets::test_sources::TestSources,
     ) -> Option<Self> {
         Some(Self {
@@ -87,9 +81,8 @@ impl Sources {
             consent: setup.consent.clone(),
             vault: setup.vault.clone(),
             lost: setup.lost.clone(),
-            git,
-            plan,
-            helper: Some(setup.helper.clone()),
+            source_git,
+            helper: setup.helper.clone(),
         })
     }
 
@@ -112,11 +105,9 @@ impl Sources {
             .ok_or(Refusal::SecretNotDelivered)?
             .to_owned();
         context.purpose.clear();
-        let helper = if only_source == Some(GitCredentialSource::Vault) {
-            Arc::new(NoHelper) as Arc<dyn CredentialHelper>
-        } else {
-            self.helper(host, endpoint.credential_path()).await?
-        };
+        let (helper, source_unavailable) = self
+            .helper(host, endpoint.credential_path(), only_source)
+            .await?;
         let broker = Broker::new(
             context,
             self.db.clone(),
@@ -137,20 +128,35 @@ impl Sources {
                 credential_path: endpoint.credential_path().to_owned(),
                 operation: endpoint.operation(),
                 only_source,
+                source_unavailable,
             })
             .await
     }
 
-    async fn helper(&self, host: &str, path: &str) -> Result<Arc<dyn CredentialHelper>> {
+    async fn helper(
+        &self,
+        host: &str,
+        path: &str,
+        only_source: Option<GitCredentialSource>,
+    ) -> Result<(Arc<dyn CredentialHelper>, bool)> {
+        if only_source == Some(GitCredentialSource::Vault) {
+            return Ok((Arc::new(NoHelper), false));
+        }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(helper) = &self.helper {
-            return Ok(helper.clone());
+            return Ok((helper.clone(), false));
         }
-        Ok(Arc::new(
-            super::git_helper::GitHelper::new(self.git.clone(), self.plan.clone())
-                .ok_or(Refusal::SecretApprovalUnavailable)?
-                .discover(host, path)
-                .await,
+        let Some(source_git) = self.source_git.clone() else {
+            return Ok((Arc::new(NoHelper), true));
+        };
+        Ok((
+            Arc::new(
+                GitHelper::new(source_git)
+                    .ok_or(Refusal::SecretApprovalUnavailable)?
+                    .discover(host, path)
+                    .await,
+            ),
+            false,
         ))
     }
 
@@ -160,7 +166,7 @@ impl Sources {
         db: CardDb,
         consent: Arc<dyn approval::Consent>,
         vault: Arc<dyn SecretUseTransport>,
-        helper: Arc<dyn CredentialHelper>,
+        helper: Option<Arc<dyn CredentialHelper>>,
         lost: tokio::sync::watch::Receiver<bool>,
     ) -> Self {
         Self {
@@ -169,10 +175,9 @@ impl Sources {
             db,
             consent,
             vault,
-            helper: Some(helper),
+            helper,
             lost,
-            git: TrustedBinary::test_fixture_image(),
-            plan: crate::sandbox_spawn::SpawnPlan::Unsandboxed,
+            source_git: None,
         }
     }
 }

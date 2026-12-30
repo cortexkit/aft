@@ -16,6 +16,27 @@ impl fmt::Debug for TestTrustAnchor {
 }
 
 impl TestTrustAnchor {
+    #[doc(hidden)]
+    pub fn verify_git_caller_installation(
+        &self,
+        original: &Path,
+        uid: u32,
+        installations: &super::GitCallerInstallations<'_>,
+    ) -> Result<TrustedBinary, Refusal<'static>> {
+        verify_path_impl(
+            original,
+            uid,
+            &[],
+            Program::Git,
+            true,
+            None,
+            Some(installations),
+            Some(self),
+        )
+    }
+}
+
+impl TestTrustAnchor {
     pub fn new(directory: &Path) -> std::io::Result<Self> {
         directory.canonicalize().map(Self)
     }
@@ -58,6 +79,7 @@ pub fn verify_path_with_test_trust_anchor(
         program,
         allow_user_owned,
         user_owned_prefix,
+        None,
         Some(anchor),
     )
 }

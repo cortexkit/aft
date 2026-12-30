@@ -123,6 +123,8 @@ pub struct GitRequest {
     pub credential_path: String,
     /// A recovered dispatch must reacquire from the source that supplied it.
     pub only_source: Option<GitCredentialSource>,
+    /// There is no Git that AFT can start itself; the vault can still answer.
+    pub source_unavailable: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

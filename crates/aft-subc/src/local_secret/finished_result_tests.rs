@@ -467,7 +467,7 @@ impl GitCalls {
         let sources = TestSources {
             consent,
             vault: std::sync::Arc::new(super::statement::fake::StrictVault::default()),
-            helper,
+            helper: Some(helper),
             lost,
             https: Some(TestHttps {
                 host: "localhost".into(),

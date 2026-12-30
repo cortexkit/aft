@@ -7,13 +7,16 @@ use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
+pub use crate::local_secret::trusted_binary::with_git_caller_fixture;
+
 /// Replaces the approval route, vault, credential helper and remote HTTPS host.
 /// Executable trust, Job membership, listeners and sandbox policy stay real.
 #[derive(Clone)]
 pub struct TestSources {
     pub consent: Arc<dyn Consent>,
     pub vault: Arc<dyn SecretUseTransport>,
-    pub helper: Arc<dyn CredentialHelper>,
+    pub helper: Option<Arc<dyn CredentialHelper>>,
     pub lost: tokio::sync::watch::Receiver<bool>,
     pub https: Option<TestHttps>,
 }

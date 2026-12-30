@@ -2,15 +2,63 @@
 
 use crate::local_secret::approval::{ApprovalFuture, Credential, CredentialHelper};
 use crate::local_secret::statement::ProxyTarget;
-use crate::local_secret::trusted_binary::TrustedBinary;
+use crate::local_secret::trusted_binary::{verify_source_git, TrustedBinary};
+use crate::sandbox_spawn::SpawnPlan;
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
+#[derive(Clone)]
+pub(crate) struct SourceGit {
+    image: TrustedBinary,
+    plan: SpawnPlan,
+}
+
+impl SourceGit {
+    pub(crate) fn select(caller_git: &TrustedBinary, plan: SpawnPlan) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        let fallback = Some(Path::new("/Library/Developer/CommandLineTools/usr/bin/git"));
+        #[cfg(target_os = "linux")]
+        let fallback = Some(Path::new("/usr/bin/git"));
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let fallback = None;
+        Self::select_with_fallback(caller_git, plan, fallback)
+    }
+
+    fn select_with_fallback(
+        caller_git: &TrustedBinary,
+        plan: SpawnPlan,
+        fallback: Option<&Path>,
+    ) -> Option<Self> {
+        let image = Self::verify(caller_git.path(), &plan)
+            .filter(|image| image.identity() == caller_git.identity())
+            .or_else(|| {
+                if plan.local_secret_without_sandbox() {
+                    return None;
+                }
+                Self::verify(fallback?, &plan)
+            })?;
+        Some(Self { image, plan })
+    }
+
+    fn verify(path: &Path, plan: &SpawnPlan) -> Option<TrustedBinary> {
+        #[cfg(unix)]
+        let uid = unsafe { libc::geteuid() };
+        #[cfg(not(unix))]
+        let uid = 0;
+        verify_source_git(path, uid, plan).ok()
+    }
+
+    fn recheck(&self) -> bool {
+        Self::verify(self.image.path(), &self.plan)
+            .is_some_and(|image| image.identity() == self.image.identity())
+    }
+}
+
 pub(crate) struct GitHelper {
-    git: TrustedBinary,
-    plan: crate::sandbox_spawn::SpawnPlan,
+    source_git: SourceGit,
     directory: PrivateDir,
     environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     configured: bool,
@@ -62,7 +110,7 @@ impl Drop for ProbeGroup {
 }
 
 impl GitHelper {
-    pub(crate) fn new(git: TrustedBinary, plan: crate::sandbox_spawn::SpawnPlan) -> Option<Self> {
+    pub(crate) fn new(source_git: SourceGit) -> Option<Self> {
         #[cfg(unix)]
         let temp_root = crate::local_secret::helper::local_secret_temp_root().ok()?;
         #[cfg(not(unix))]
@@ -85,8 +133,7 @@ impl GitHelper {
         .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
         .collect();
         Some(Self {
-            git,
-            plan,
+            source_git,
             directory,
             environment,
             configured: false,
@@ -94,7 +141,7 @@ impl GitHelper {
     }
 
     fn command(&self) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(self.git.path());
+        let mut command = tokio::process::Command::new(self.source_git.image.path());
         command.env_clear().envs(self.environment.iter().cloned())
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never")
@@ -112,26 +159,15 @@ impl GitHelper {
     async fn run(&self, args: &[&str], input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         // Use raw bounded bytes, not a text-output helper: a token is not
         // necessarily UTF-8, and a hung or prompting helper is just no answer.
-        #[cfg(unix)]
-        let uid = unsafe { libc::geteuid() };
-        #[cfg(not(unix))]
-        let uid = 0;
-        let current = crate::local_secret::trusted_binary::verify_path_for_plan(
-            self.git.path(),
-            uid,
-            &self.plan,
-            crate::local_secret::refusal::Program::Git,
-        )
-        .ok()?;
-        if current.identity() != self.git.identity() {
-            return None;
-        }
         let mut command = self.command();
         command.args(args);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
             command.as_std_mut().process_group(0);
+        }
+        if !self.source_git.recheck() {
+            return None;
         }
         let mut child = crate::process_spawn::spawn_tokio(&mut command).ok()?;
         #[cfg(unix)]
@@ -299,7 +335,8 @@ mod tests {
                 .unwrap();
             assert!(warmed.status.success(), "{warmed:?}");
         }
-        let mut probe = GitHelper::new(git, SpawnPlan::Unsandboxed).unwrap();
+        let mut probe =
+            GitHelper::new(SourceGit::select(&git, SpawnPlan::Unsandboxed).unwrap()).unwrap();
         probe.environment = environment;
         (probe, root)
     }
