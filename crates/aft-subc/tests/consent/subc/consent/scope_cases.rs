@@ -378,6 +378,9 @@ async fn head_repository_scope_saves_read_and_write_access_across_folders() {
         ("write", AccessOperation::Write),
     ] {
         let f = fixture(FakeCingulate::up());
+        f.ctx.update_config(|config| {
+            config.file_access.outside_project = aft_base::config::OutsideProject::Ask
+        });
         let repo = aft_base::policy_path::policy_path(&f.dir.path().join("other-repo"));
         for folder in [".git", "src", "tests"] {
             std::fs::create_dir_all(repo.join(folder)).unwrap();
