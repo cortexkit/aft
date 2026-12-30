@@ -349,15 +349,25 @@ async fn folder_choice_leaves_a_sibling_outside_the_narrower_folder_open() {
         f.send_read(&f.head, &inside, 842).await,
         f.send_read(&f.head, &outside, 843).await,
     );
-    wait_for(|| {
-        f.fake.calls("consent.request").len() == 3
-            && head_asks(&f)
-                .iter()
+    let filed = || {
+        let rows = head_asks(&f);
+        (
+            f.fake.calls("consent.request").len(),
+            rows.len(),
+            rows.iter()
                 .filter(|row| row.elicitation_id.is_some())
-                .count()
-                == 3
-    })
-    .await;
+                .count(),
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while filed() != (3, 3, 3) {
+        assert!(
+            Instant::now() < deadline,
+            "requests, saved questions and filed cards: {:?}",
+            filed()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let requests = f.fake.calls("consent.request");
     let request_for = |path: &Path| {
         requests
