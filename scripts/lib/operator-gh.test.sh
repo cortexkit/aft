@@ -33,6 +33,22 @@ RESOLVED=$(
   exit 1
 }
 
+# AFT's own copies for one command or process are regular files, not links.
+for image in "runner/bash-tasks/0a/bash-1/io/startup-image" "aft-pinned-12-34"; do
+  image_shims="$TMP_DIR/fake/$image/shims"
+  mkdir -p "$image_shims"
+  cp "$SHIM_TARGET_DIR/ck-aft" "$image_shims/gh"
+  RESOLVED=$(
+    PATH="$image_shims:$UPSTREAM_DIR:/usr/bin:/bin" \
+      OPERATOR_GH_FALLBACK_PATHS="$TMP_DIR/no-fallback" \
+      "$BASH_BIN" -c 'source "$1"; printf "%s" "$OPERATOR_GH"' _ "$RESOLVER"
+  )
+  [[ "$RESOLVED" == "$UPSTREAM_DIR/gh" ]] || {
+    echo "expected upstream gh behind $image, got: $RESOLVED" >&2
+    exit 1
+  }
+done
+
 FAILURE_STDERR="$TMP_DIR/failure.stderr"
 if PATH="$SHIM_DIR:/usr/bin:/bin" \
   OPERATOR_GH_FALLBACK_PATHS="$TMP_DIR/no-fallback" \
