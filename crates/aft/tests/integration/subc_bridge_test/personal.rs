@@ -80,7 +80,9 @@ async fn bind_chat_configured(
     config: Value,
 ) {
     write_bind_project_config(root, &config);
-    let host = super::harness_host();
+    let host = Principal::Reserved {
+        module_id: "thalamus-harness".into(),
+    };
     let mut stamp = json!({
         "kind":kind, "ref":session, "scope_epoch":1,
         "owner":host, "owner_authorized":false, "project_id":"ignored-personal-project",

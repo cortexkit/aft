@@ -88,9 +88,10 @@ async fn bind(
 ) {
     let (harness, principal) = if matches!(target, RouteTarget::ToolProvider { .. }) {
         (
-            "broca",
+            "runner",
             Principal::Reserved {
-                module_id: "broca".into(),
+                // Keep structured tool results in the recorded responses.
+                module_id: "llm-runner".into(),
             },
         )
     } else {

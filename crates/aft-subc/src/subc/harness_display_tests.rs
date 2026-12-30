@@ -257,7 +257,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
     assert!(values[5].get("_meta").is_none());
     assert!(values[6].get("_meta").is_none());
     for value in &values[7..10] {
-        assert_eq!(value["structuredContent"]["content"], "note", "{value}");
+        assert_eq!(value["content"][0]["text"], "note", "{value}");
     }
     assert!(values[10].get("_meta").is_none());
     assert!(values[10].get("structuredContent").is_none());

@@ -1583,7 +1583,8 @@ pub(super) async fn send_route_bind(
             identity: BindIdentity::new(harness.to_string(), SESSION_ID.to_string()),
             principal: Some(if harness == "opencode" {
                 Principal::Reserved {
-                    module_id: "thalamus-harness".into(),
+                    // The restart tests inspect structured task and undo results.
+                    module_id: "llm-runner".into(),
                 }
             } else {
                 Principal::Direct

@@ -6244,7 +6244,7 @@ async fn drive_checkpoint_rebind_daemon(input: FakeDaemonInput) {
         &root1,
         "pi",
         session,
-        Some(readiness::harness_host()),
+        Some(readiness::runner_principal()),
         doc.clone(),
     )
     .await;
@@ -6327,7 +6327,7 @@ async fn drive_checkpoint_rebind_daemon(input: FakeDaemonInput) {
         &nested,
         "pi",
         session,
-        Some(readiness::harness_host()),
+        Some(readiness::runner_principal()),
         doc,
     )
     .await;

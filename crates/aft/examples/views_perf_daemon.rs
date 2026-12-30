@@ -28,10 +28,11 @@ fn runner_bind(channel: u16, root: &str) -> Value {
         target: RouteTarget::ToolProvider {
             module_id: "aft".into(),
         },
-        identity: BindIdentity::new("broca", format!("views-perf-{channel}")),
+        identity: BindIdentity::new("runner", format!("views-perf-{channel}")),
         consumer_capabilities: None,
         principal: Some(Principal::Reserved {
-            module_id: "broca".into(),
+            // The benchmark reads structured results, not just model text.
+            module_id: "llm-runner".into(),
         }),
         admission_facts: Default::default(),
         scope: None,

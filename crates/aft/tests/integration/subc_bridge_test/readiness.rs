@@ -22,9 +22,9 @@ use super::{
 #[path = "damaged_database.rs"]
 mod damaged_database;
 
-pub(super) fn harness_host() -> subc_protocol::Principal {
+pub(super) fn runner_principal() -> subc_protocol::Principal {
     subc_protocol::Principal::Reserved {
-        module_id: "thalamus-harness".into(),
+        module_id: "llm-runner".into(),
     }
 }
 
