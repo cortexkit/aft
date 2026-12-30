@@ -259,7 +259,7 @@ fn local_proxy_failed_launch_rolls_back_registered_listener_signer_and_bundle() 
     let (bundle, signer) = runtime.resources();
     assert!(!signer, "a retained owner still holds the signing key");
     assert!(!bundle.exists());
-    assert!(std::net::TcpStream::connect(runtime.address()).is_err());
+    assert!(!runtime.is_listening());
     assert!(
         !bundle.with_file_name("git-ca-key.pem").exists(),
         "signer must never be serialized"
@@ -435,7 +435,7 @@ fn local_proxy_failed_pty_setup_rolls_back_registered_resources() {
     let (bundle, signer) = runtime.resources();
     assert!(!bundle.exists());
     assert!(!signer);
-    assert!(std::net::TcpStream::connect(runtime.address()).is_err());
+    assert!(!runtime.is_listening());
 }
 
 #[cfg(windows)]
