@@ -502,13 +502,14 @@ fn unsupported_languages(value: &Value, category: &str, gaps: &mut Vec<Gap>) -> 
         .filter(|gap| gap["kind"] == "language_unsupported")
         .filter_map(|gap| Some((gap["language"].as_str()?, gap["files"].as_u64()? as usize)))
         .collect();
-    push_unsupported_languages(languages, category, gaps)
+    push_unsupported_languages(languages, category, gaps, false)
 }
 
 fn push_unsupported_languages(
     mut languages: Vec<(&str, usize)>,
     category: &str,
     gaps: &mut Vec<Gap>,
+    lower_bound: bool,
 ) -> bool {
     if languages.is_empty() {
         return false;
@@ -525,7 +526,8 @@ fn push_unsupported_languages(
             } else {
                 files.to_string()
             };
-            format!("{} ({count})", diagnostics::language(language))
+            let qualifier = if lower_bound { "at least " } else { "" };
+            format!("{} ({qualifier}{count})", diagnostics::language(language))
         })
         .collect::<Vec<_>>();
     if !omitted.is_empty() {

@@ -181,6 +181,12 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
     let mut unsupported = BTreeMap::<&str, BTreeSet<&str>>::new();
     for gap in rows(value, "gaps") {
         let kind = gap["kind"].as_str().unwrap_or_default();
+        if kind == "empty_scope" {
+            out.push(Gap::diagnostics(
+                "Diagnostics: no files in this scope.".into(),
+            ));
+            continue;
+        }
         let source = if kind == "uncovered_file" {
             gap.get("cause").unwrap_or(gap)
         } else {
@@ -218,8 +224,16 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
             .collect(),
         "Diagnostics",
         out,
+        rows(value, "gaps").any(|gap| {
+            gap["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("scope_walk_truncated:"))
+        }),
     );
-    if groups.is_empty() && !has_unsupported {
+    if groups.is_empty()
+        && !has_unsupported
+        && !rows(value, "gaps").any(|gap| gap["kind"] == "empty_scope")
+    {
         groups
             .entry(Cause::NoAnswer)
             .or_default()
