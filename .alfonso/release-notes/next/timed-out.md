@@ -1,0 +1,1 @@
+- Commands that reach their time limit now show “timed out” even if losing access to a saved key or sign-in makes them exit first.
