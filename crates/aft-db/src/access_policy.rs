@@ -1336,6 +1336,8 @@ impl AccessPolicy {
                 check,
                 PathCheck::DelegatedCapability | PathCheck::NetworkShare
             );
+        let head_read =
+            file_operation && operation == AccessOperation::Read && self.allow_outside_file_reads;
         let admitted = self.admitted_without_temp(
             operation,
             path,
@@ -1357,10 +1359,7 @@ impl AccessPolicy {
             }
             // Ordinary reads don't need the temporary-folder exception when
             // allowed outside the project. Other sessions' scratch stays closed.
-            if !(self.head_temp
-                && file_operation
-                && operation == AccessOperation::Read
-                && self.allow_outside_file_reads)
+            if !(self.head_temp && head_read)
                 && self
                     .standalone_temp_guard_roots
                     .iter()
@@ -1416,16 +1415,18 @@ impl AccessPolicy {
                 temp::TempReason::OtherAccount,
             )))
         } else {
-            // Allow skips the question that a grant would answer. It doesn't
-            // stand in for a capability to delegate. Callers denied saved
-            // grants or unable to ask also keep their existing Ask behavior.
+            // An outside allowance isn't a capability to pass to a worker.
+            // A program acting for a verified head can use its read allowance
+            // even if the program cannot ask the person for permission.
             let outside = if file_operation {
                 self.outside_for_file_operation(operation)
             } else {
                 self.outside.clone()
             };
             let outside = if outside == AccessDecision::Allow
-                && (delegated || scope_denial.is_some() || route_requires_ask_refusal())
+                && (delegated
+                    || scope_denial.is_some()
+                    || (!head_read && route_requires_ask_refusal()))
             {
                 AccessDecision::Ask
             } else {
@@ -2313,6 +2314,37 @@ impl crate::read_policy::StoragePathPolicy for StoragePaths {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn outside_project_read_allowance_does_not_open_network_shares_or_delegation() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::policy_path::policy_path(dir.path());
+        let root = home.join("project");
+        let config = Config {
+            project_root: Some(root.clone()),
+            ..Config::default()
+        };
+        let mut policy =
+            AccessPolicy::from_config(&config, &home.join("storage"), vec![root], &home);
+        policy.allow_head_file_reads();
+        let outside = home.join("outside");
+        assert_eq!(
+            policy.decide_resolved(AccessOperation::Read, &outside, false),
+            AccessDecision::Allow
+        );
+        assert_eq!(
+            policy.decide_by_text(AccessOperation::Read, &outside),
+            AccessDecision::Ask
+        );
+        assert_eq!(
+            policy.decide_capability(AccessOperation::Read, GrantKind::Subtree, &outside),
+            AccessDecision::Ask
+        );
+        assert_eq!(
+            policy.decide_resolved(AccessOperation::Write, &outside, false),
+            AccessDecision::Ask
+        );
+    }
+
     #[test]
     fn outside_project_allow_does_not_create_delegable_capabilities() {
         use super::*;

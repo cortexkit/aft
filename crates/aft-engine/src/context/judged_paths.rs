@@ -31,9 +31,11 @@ impl super::AppContext {
         let cannot_ask = self.cannot_ask();
         let worker = access_policy::called_by_attested_worker();
         let allow_head_reads = !restricted
-            && !cannot_ask
             && !worker
-            && !matches!(self.ask_route(), AskRoute::Plugin { .. })
+            && !matches!(
+                self.ask_route(),
+                AskRoute::Missing | AskRoute::Plugin { .. }
+            )
             && access_policy::linked_worktree::head_session().is_some()
             && config.file_access.outside_project == crate::config::OutsideProject::AskToChange;
         crate::context::confinement::judged_call_guard(move || {
@@ -148,8 +150,7 @@ impl super::AppContext {
         // Files are also opened on threads without this call's route, where
         // the policy can't see that nobody could be asked. The exemption for
         // the session's own scratch was for this path alone.
-        let cannot_ask = policy.outside_for_file_operation(operation) == AccessDecision::Allow
-            && self.cannot_ask();
+        let cannot_ask = policy.outside == AccessDecision::Allow && self.cannot_ask();
         let policy = if cannot_ask || policy.standalone_owned_scratch {
             let mut plain = AccessPolicy::clone(policy);
             plain.standalone_owned_scratch = false;
