@@ -1,1 +1,0 @@
-- Checking file access and starting commands spends less time on login files of programs that aren't installed.

@@ -1,1 +1,0 @@
-- Replies after several Cargo commands in one call are shorter: package progress lines are left out also with `;`, `set -e` or `|| rc=1` between them.
