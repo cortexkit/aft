@@ -69,7 +69,7 @@ pub enum NotReturned {
 /// Why a returned file didn't replace the one here.
 const NEWER_HERE: &str = "the local file changed after the job's copy was taken, so it was kept";
 const KEPT_AFTER_DISK_FULL: &str =
-    "kept your file, because the build server's disk was full and this one may be incomplete";
+    "kept your file, because the build server's disk was full and the returned one may be incomplete";
 const DISK_FULL_CAUTION: &str = ", but the build server's disk was full, so it may be incomplete";
 /// Why a stopped job's file didn't replace the one here.
 const STOPPED: &str = "the command was stopped before it finished, so the local file was kept";
@@ -155,7 +155,7 @@ pub(crate) fn render_report_with_cap(paths: &[ReturnedPath], cap: u64, disk_full
             let copy = beside.path.escape_default();
             if disk_full {
                 block.push_str(&format!(
-                    "\n  {path}: {KEPT_AFTER_DISK_FULL}. The returned copy is {copy}"
+                    "\n  {path}: {KEPT_AFTER_DISK_FULL}. It is saved as {copy}"
                 ));
             } else {
                 block.push_str(&format!(

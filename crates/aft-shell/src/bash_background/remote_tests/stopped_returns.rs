@@ -100,7 +100,7 @@ fn runon_disk_full_returns_keep_existing_and_warn_for_new_files() {
         assert_eq!(fs::read(root.join("test.log")).unwrap(), HALF);
         let report = remote_report(&saved).unwrap();
         assert!(report.contains(
-            "src/a.rs: kept your file, because the build server's disk was full and this one may be incomplete. The returned copy is src/a.rs.returned-00000001\n  test.log: returned (11 bytes), but the build server's disk was full, so it may be incomplete"
+            "src/a.rs: kept your file, because the build server's disk was full and the returned one may be incomplete. It is saved as src/a.rs.returned-00000001\n  test.log: returned (11 bytes), but the build server's disk was full, so it may be incomplete"
         ), "{report}");
     }
 }
@@ -135,7 +135,7 @@ fn runon_disk_full_returns_do_not_replace_an_earlier_copy() {
     );
     assert!(remote_report(&saved)
         .unwrap()
-        .contains("The returned copy is src/a.rs.returned-00000001-2"));
+        .contains("It is saved as src/a.rs.returned-00000001-2"));
 }
 
 #[tokio::test]
@@ -206,7 +206,7 @@ async fn runon_disk_full_returns_use_the_saved_terminal_after_restart() {
     let done = terminal(&restarted, &task_id).await;
     assert_eq!(done.exit_code, Some(0), "{}", done.output_preview);
     assert!(done.output_preview.contains(
-        "dist/app.bin: kept your file, because the build server's disk was full and this one may be incomplete. The returned copy is dist/app.bin.returned-00000001"
+        "dist/app.bin: kept your file, because the build server's disk was full and the returned one may be incomplete. It is saved as dist/app.bin.returned-00000001"
     ), "{}", done.output_preview);
     assert_eq!(
         fs::read(root.join("dist/app.bin")).unwrap(),

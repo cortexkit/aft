@@ -1,1 +1,1 @@
-- If a build server runs out of disk space, AFT keeps your existing files. It saves potentially incomplete returns beside them instead of replacing them.
+- When a build server's disk was full, a file that comes back may be incomplete. AFT now keeps your own file and saves the returned one beside it, instead of replacing it.
