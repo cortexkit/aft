@@ -14,17 +14,26 @@ const HALF: &[u8] = b"half a file";
 fn returned_by(record: TerminalRecord) -> (String, String, PersistedTask) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().real_path().unwrap();
+    let saved = deliver_returns(&root, record, || {});
+    let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+    (read("src/a.rs"), read("test.log"), saved)
+}
+
+fn deliver_returns(
+    root: &Path,
+    record: TerminalRecord,
+    before_delivery: impl FnOnce(),
+) -> PersistedTask {
     fs::create_dir(root.join("src")).unwrap();
     fs::write(root.join("src/a.rs"), "mine").unwrap();
     let (registry, task_id, paths) =
-        persist_accepted_with_snapshot(&root, root.join("unused"), "make");
+        persist_accepted_with_snapshot(root, root.join("unused"), "make");
     let task = registry.task(&task_id).unwrap();
     {
         let mut state = task.state.lock().unwrap();
         let remote = state.metadata.remote.as_mut().unwrap();
         remote.return_paths = vec!["src/a.rs".into(), "test.log".into()];
-        // Nobody changes the local file while the job runs.
-        remote.capture_notes = runon_capture::capture_notes(&root, &remote.return_paths);
+        remote.capture_notes = runon_capture::capture_notes(root, &remote.return_paths);
     }
     let mut sink = TaskSink::new(&registry, task.clone()).unwrap();
     let entries = ["src/a.rs", "test.log"].map(|path| {
@@ -58,14 +67,10 @@ fn returned_by(record: TerminalRecord) -> (String, String, PersistedTask) {
     )
     .unwrap();
     assert_eq!(fs::read(root.join("src/a.rs")).unwrap(), b"mine");
+    before_delivery();
     let verdict = exec::grade(&record);
     sink.terminal(&record, &verdict).unwrap();
-    let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
-    (
-        read("src/a.rs"),
-        read("test.log"),
-        read_task(&paths.json).unwrap(),
-    )
+    read_task(&paths.json).unwrap()
 }
 
 fn ended(outcome: Outcome, killed: Option<Killed>) -> TerminalRecord {
@@ -73,6 +78,159 @@ fn ended(outcome: Outcome, killed: Option<Killed>) -> TerminalRecord {
     record.ran = Some(Ran::Remote);
     record.killed = killed;
     record
+}
+
+#[test]
+fn runon_disk_full_returns_keep_existing_and_warn_for_new_files() {
+    for (code, detail) in [
+        (0, "rule=disk_full; output_incomplete=true; extra"),
+        (0, "rule=disk_full; extra"),
+        (7, "rule=disk_full; extra"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().real_path().unwrap();
+        let record = ended(Outcome::Exit { code }, None).with_refusal_detail(detail);
+        assert!(matches!(exec::grade(&record), Verdict::Exited { .. }));
+        let saved = deliver_returns(&root, record, || {});
+        assert_eq!(fs::read(root.join("src/a.rs")).unwrap(), b"mine");
+        assert_eq!(
+            fs::read(root.join("src/a.rs.returned-00000001")).unwrap(),
+            HALF
+        );
+        assert_eq!(fs::read(root.join("test.log")).unwrap(), HALF);
+        let report = remote_report(&saved).unwrap();
+        assert!(report.contains(
+            "src/a.rs: kept your file, because the build server's disk was full and this one may be incomplete. The returned copy is src/a.rs.returned-00000001\n  test.log: returned (11 bytes), but the build server's disk was full, so it may be incomplete"
+        ), "{report}");
+    }
+}
+
+#[test]
+fn runon_disk_full_returns_use_requested_path_if_local_file_was_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().real_path().unwrap();
+    let record = ended(Outcome::Exit { code: 0 }, None).with_refusal_detail("rule=disk_full;");
+    let saved = deliver_returns(&root, record, || {
+        fs::remove_file(root.join("src/a.rs")).unwrap()
+    });
+    assert_eq!(fs::read(root.join("src/a.rs")).unwrap(), HALF);
+    assert!(!root.join("src/a.rs.returned-00000001").exists());
+    assert!(remote_report(&saved).unwrap().contains(
+        "src/a.rs: returned (11 bytes), but the build server's disk was full, so it may be incomplete"
+    ));
+}
+
+#[test]
+fn runon_disk_full_returns_do_not_replace_an_earlier_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().real_path().unwrap();
+    let first = root.join("src/a.rs.returned-00000001");
+    let record = ended(Outcome::Exit { code: 0 }, None).with_refusal_detail("rule=disk_full;");
+    let saved = deliver_returns(&root, record, || fs::write(&first, "first copy").unwrap());
+    assert_eq!(fs::read(root.join("src/a.rs")).unwrap(), b"mine");
+    assert_eq!(fs::read(&first).unwrap(), b"first copy");
+    assert_eq!(
+        fs::read(root.join("src/a.rs.returned-00000001-2")).unwrap(),
+        HALF
+    );
+    assert!(remote_report(&saved)
+        .unwrap()
+        .contains("The returned copy is src/a.rs.returned-00000001-2"));
+}
+
+#[tokio::test]
+async fn runon_disk_full_returns_use_the_saved_terminal_after_restart() {
+    let daemon = return_daemon("three-chunks-short-last").await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().real_path().unwrap();
+    fs::create_dir(root.join("dist")).unwrap();
+    fs::write(root.join("dist/app.bin"), "good local file").unwrap();
+    let (original, task_id, paths) =
+        persist_accepted_with_snapshot(&root, daemon.connection.clone(), "make dist");
+    let task = original.task(&task_id).unwrap();
+    let point = {
+        let mut state = task.state.lock().unwrap();
+        let remote = state.metadata.remote.as_mut().unwrap();
+        remote.explicit_runon = true;
+        remote.return_paths = vec!["dist/app.bin".into()];
+        remote.capture_notes = runon_capture::capture_notes(&root, &remote.return_paths);
+        remote.point().unwrap()
+    };
+    let mut sink = TaskSink::new(&original, task.clone()).unwrap();
+    let mut consumer = exec::StreamConsumer::resume(point);
+    // The vector starts at the first return chunk, after the job's output.
+    consumer
+        .consume(
+            StreamRecord::Output(Output::new(
+                0,
+                OutputStream::Stdout,
+                BytePayload(Vec::new()),
+            )),
+            &mut sink,
+        )
+        .unwrap();
+    let detail = "rule=disk_full; output_incomplete=true; extra";
+    // The full-disk terminal arrived, but a missing chunk stopped settlement.
+    // The daemon's replay sends the normal terminal from the vector; only the
+    // saved terminal proves that the disk was full.
+    for record in
+        crate::exec_remote::return_vectors::return_vector_records("three-chunks-short-last")
+    {
+        match record {
+            StreamRecord::Accepted(_) => {}
+            StreamRecord::ReturnChunk(chunk) if chunk.seq == 3 => {}
+            StreamRecord::Terminal(record) => assert!(matches!(
+                consumer.consume(
+                    StreamRecord::Terminal(record.with_refusal_detail(detail)),
+                    &mut sink
+                ),
+                Err(exec::Error::RecoveryRequired { .. })
+            )),
+            record => consumer.consume(record, &mut sink).unwrap(),
+        }
+    }
+    let saved = read_task(&paths.json).unwrap().remote.unwrap();
+    assert!(saved.returned_files.is_none());
+    assert_eq!(saved.return_first_seq, Some(1));
+    let gap = saved.gap_recovery.unwrap();
+    assert_eq!(gap.from_seq, 3);
+    assert_eq!(gap.terminal.refusal_detail(), Some(detail));
+    std::mem::forget(sink.returns.take());
+    drop(sink);
+    drop(task);
+    original.inner.shutdown.store(true, Ordering::SeqCst);
+    drop(original);
+
+    let restarted = registry();
+    restarted.replay_session(&root, "session").unwrap();
+    let done = terminal(&restarted, &task_id).await;
+    assert_eq!(done.exit_code, Some(0), "{}", done.output_preview);
+    assert!(done.output_preview.contains(
+        "dist/app.bin: kept your file, because the build server's disk was full and this one may be incomplete. The returned copy is dist/app.bin.returned-00000001"
+    ), "{}", done.output_preview);
+    assert_eq!(
+        fs::read(root.join("dist/app.bin")).unwrap(),
+        b"good local file"
+    );
+    assert_eq!(
+        fs::read(root.join("dist/app.bin.returned-00000001")).unwrap(),
+        b"0123456789"
+    );
+}
+
+#[test]
+fn runon_disk_full_returns_still_skip_existing_files_if_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().real_path().unwrap();
+    let record = ended(Outcome::Exit { code: 137 }, Some(Killed::Deadline))
+        .with_refusal_detail("rule=disk_full;");
+    let saved = deliver_returns(&root, record, || {});
+    assert_eq!(fs::read(root.join("src/a.rs")).unwrap(), b"mine");
+    assert!(!root.join("src/a.rs.returned-00000001").exists());
+    let report = remote_report(&saved).unwrap();
+    assert!(report.contains(
+        "src/a.rs: not returned (the command was stopped before it finished, so the local file was kept)\n  test.log: returned (11 bytes), but the build server's disk was full, so it may be incomplete"
+    ), "{report}");
 }
 
 #[test]
@@ -111,6 +269,7 @@ fn runon_stopped_job_keeps_existing_files_and_returns_new_ones() {
     }
     // A command that ended by itself, also with an error, wrote its file.
     for outcome in [
+        Outcome::Exit { code: 0 },
         Outcome::Exit { code: 1 },
         Outcome::WindowsExit { code: 1 },
         // `exit(-1)` in a program.

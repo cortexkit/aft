@@ -133,6 +133,14 @@ pub(super) fn remote_oom_kill(metadata: &super::PersistedTask) -> Option<RemoteO
     })
 }
 
+const DISK_FULL: &str = "rule=disk_full;";
+
+fn disk_full(record: &TerminalRecord) -> bool {
+    record
+        .refusal_detail()
+        .is_some_and(|detail| detail.starts_with(DISK_FULL))
+}
+
 pub(crate) fn remote_result_warning(metadata: &super::PersistedTask) -> Option<String> {
     let terminal = metadata.remote.as_ref()?.terminal.as_ref()?;
     if matches!(
@@ -149,7 +157,7 @@ pub(crate) fn remote_result_warning(metadata: &super::PersistedTask) -> Option<S
     let detail = terminal.refusal_detail()?;
     let message = if detail.starts_with("rule=disk_full; output_incomplete=true;") {
         "This job reached its disk limit. Some output is missing. Files may be incomplete. Do not rely on the result."
-    } else if detail.starts_with("rule=disk_full;") {
+    } else if disk_full(terminal) {
         "This job reached its disk limit. Output and files may be incomplete. Do not rely on the result."
     } else if detail.starts_with("rule=output_incomplete;") {
         "Some job output is missing. Do not rely on the result."
@@ -1832,7 +1840,8 @@ impl TaskSink {
     /// Place the job's returned files, now that its end is known, and report
     /// each requested path. A command that was stopped, crashed or ran out of
     /// time can leave half a file, so that one never replaces a file that
-    /// exists here.
+    /// exists here. A full disk can do the same, even when the command exits
+    /// successfully. Live and replayed records both settle the files here.
     fn settle_returns(
         &mut self,
         record: &TerminalRecord,
@@ -1854,6 +1863,9 @@ impl TaskSink {
             && !crash::crashed(record, platform.as_ref());
         if !ended_by_itself {
             returns.keep_existing_files();
+        }
+        if disk_full(record) {
+            returns.return_after_disk_full();
         }
         Some(returns.manifest(&manifest, expired_replay, &mut |staging| {
             self.record_staging(staging)
