@@ -673,6 +673,12 @@ File-touching commands (`rm`, `cp`, `mv`, etc.) also fire
 `ctx.ask({ permission: "external_directory" })` for paths outside the project root. Pi has no
 permission system; bash runs without prompts.
 
+In a personal OpenCode chat connected through CortexKit, AFT search tools follow the agent's
+`read` rules. Files set to `deny` are left out. Files set to `ask` are left out of search results
+that show content; `glob` can still list their names, and you can read one by name after the
+person agrees. This does not cover commands such as `cat` or `rg` run in a shell; shell permissions
+and the sandbox still govern those commands.
+
 For a Git command with options before the subcommand, such as `git -C sub reset --hard`, AFT also
 sends the text as Git runs it (`git reset --hard`), so a rule for `git reset *` matches. "Always"
 saves `git reset *` and `git -C sub reset *`: this subcommand, in this folder.

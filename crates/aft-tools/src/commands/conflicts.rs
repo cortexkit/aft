@@ -195,16 +195,25 @@ fn discover_conflicted_files(
     let mut files: Vec<PathBuf> = Vec::new();
     let mut seen = HashSet::new();
     let mut unmerged_files = HashSet::new();
+    let rule_deny = crate::context::confinement::read_deny::current()
+        .filter(|deny| deny.rule_filter().is_some());
 
     let output =
         match crate::git_probe::probe_in_directory(&toplevel, &["ls-files", "--unmerged", "-z"]) {
             Ok(stdout) => stdout,
             Err(crate::git_probe::ProbeError::Spawn(error)) => {
-                return Err(git_run_error("git", &toplevel, error));
+                return Err(if rule_deny.is_some() {
+                    "git could not list unmerged files".into()
+                } else {
+                    git_run_error("git", &toplevel, error)
+                });
             }
             Err(crate::git_probe::ProbeError::Failed { kind, output }) => {
                 if kind == crate::git_probe::FailureKind::NotRepository {
                     return Err("not a git repository".to_string());
+                }
+                if rule_deny.is_some() {
+                    return Err("git could not list unmerged files".into());
                 }
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(format!("git ls-files failed: {}", stderr.trim()));
@@ -215,7 +224,11 @@ fn discover_conflicted_files(
         // Format: "<mode> <hash> <stage>\t<filename>\0"
         if let Some(tab_pos) = record.iter().position(|byte| *byte == b'\t') {
             let path = path_from_git_bytes(&record[tab_pos + 1..]);
-            if !path.starts_with(&scope) {
+            if !path.starts_with(&scope)
+                || rule_deny
+                    .as_ref()
+                    .is_some_and(|deny| deny.leaves_out_target(&toplevel.join(&path)))
+            {
                 continue;
             }
             unmerged_files.insert(path.clone());
@@ -223,6 +236,16 @@ fn discover_conflicted_files(
                 files.push(path);
             }
         }
+    }
+
+    if let Some(deny) = rule_deny {
+        // Git's marker sweep reads the working tree. Enumerate names first
+        // so the sweep never opens files this call's read rules exclude.
+        let sweep_error =
+            sweep_readable_tracked_files(&toplevel, &scope, &deny, &mut seen, &mut files)
+                .then(|| "git grep marker sweep failed".to_owned());
+        sort_conflicted_files(&mut files, &unmerged_files);
+        return Ok((toplevel, files, unmerged_files, sweep_error));
     }
 
     let mut grep = crate::git_probe::command();
@@ -263,13 +286,74 @@ fn discover_conflicted_files(
         }
     }
 
+    sort_conflicted_files(&mut files, &unmerged_files);
+    Ok((toplevel, files, unmerged_files, sweep_error))
+}
+
+fn sort_conflicted_files(files: &mut [PathBuf], unmerged_files: &HashSet<PathBuf>) {
     files.sort_by(|a, b| {
         unmerged_files
             .contains(b)
             .cmp(&unmerged_files.contains(a))
             .then_with(|| a.cmp(b))
     });
-    Ok((toplevel, files, unmerged_files, sweep_error))
+}
+
+fn sweep_readable_tracked_files(
+    root: &Path,
+    scope: &Path,
+    deny: &aft_base::read_deny::ReadDeny,
+    seen: &mut HashSet<PathBuf>,
+    files: &mut Vec<PathBuf>,
+) -> bool {
+    let Ok(tracked) = crate::git_probe::probe_in_directory(root, &["ls-files", "--cached", "-z"])
+    else {
+        return true;
+    };
+    let mut incomplete = false;
+    for raw in tracked
+        .split(|byte| *byte == b'\0')
+        .filter(|raw| !raw.is_empty())
+    {
+        let path = path_from_git_bytes(raw);
+        if !path.starts_with(scope) || seen.contains(&path) {
+            continue;
+        }
+        let file = root.join(&path);
+        if deny.leaves_out_target(&file) {
+            continue;
+        }
+        match crate::bounded_io::run(&file, None, has_possible_marker) {
+            Ok(true) => {
+                seen.insert(path.clone());
+                files.push(path);
+            }
+            Ok(false) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => incomplete = true,
+        }
+    }
+    incomplete
+}
+
+fn has_possible_marker(path: PathBuf) -> std::io::Result<bool> {
+    use std::io::BufRead;
+
+    if !std::fs::symlink_metadata(&path)?.is_file() {
+        return Ok(false);
+    }
+    let mut reader = std::io::BufReader::new(std::fs::File::open(&path)?);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        if let Some(marker @ (b'<' | b'>')) = line.first() {
+            let width = line.iter().take_while(|byte| *byte == marker).count();
+            if width >= 7 && line.get(width) == Some(&b' ') {
+                return Ok(true);
+            }
+        }
+        line.clear();
+    }
+    Ok(false)
 }
 
 /// Parse a file's content and find all conflict regions and their side boundaries.

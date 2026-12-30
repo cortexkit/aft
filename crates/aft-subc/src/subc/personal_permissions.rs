@@ -187,16 +187,11 @@ pub(super) fn outside_question(grant: &AccessGrant, harness: &str, rules_only: b
 }
 
 fn permission_path(root: &Path, path: &Path) -> String {
-    if root.parent().is_some() {
-        if let Ok(relative) = path.strip_prefix(root) {
-            return if relative.as_os_str().is_empty() {
-                ".".into()
-            } else {
-                relative.to_string_lossy().into_owned()
-            };
-        }
-    }
-    path.to_string_lossy().into_owned()
+    aft_base::read_rules::permission_path(root, path).into_owned()
+}
+
+pub(super) fn read_rule_paths(request: &RawRequest) -> Vec<&str> {
+    questions::read_rule_paths(request)
 }
 
 pub(super) fn file_question(root: &Path, path: &Path, diff: Option<&str>) -> Question {

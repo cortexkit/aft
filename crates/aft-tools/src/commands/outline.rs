@@ -72,6 +72,19 @@ fn handle_outline_with_snapshot(req: &RawRequest, ctx: &AppContext) -> Response 
     });
     super::url_output::redact_url_cache_paths(req, ctx, &mut response);
     super::read_manifest::normalize_response_content_files(ctx, &mut response.data);
+    if let Some(deny) = aft_base::read_deny::current().filter(|deny| deny.rule_filter().is_some()) {
+        if response.data["content_files"]
+            .as_array()
+            .is_some_and(|files| {
+                files
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .any(|file| deny.leaves_out(Path::new(file)))
+            })
+        {
+            response = Response::error(&req.id, "access_declined", "Permission denied.");
+        }
+    }
     capture.finish(&response);
     response
 }
@@ -95,6 +108,9 @@ fn handle_outline_inner(req: &RawRequest, ctx: &AppContext) -> Response {
 
     if let Some(directory) = req.params.get("directory").and_then(|v| v.as_str()) {
         capture::folder(req);
+        if personal_target_closed(ctx, Path::new(directory)) {
+            return Response::error(&req.id, "access_declined", "Permission denied.");
+        }
         let dir_path = match ctx.validate_read_path(&req.id, req.session(), Path::new(directory)) {
             Ok(path) => path,
             Err(resp) if resp.data["code"] == "path_not_found" => {
@@ -288,6 +304,9 @@ fn url_outline_deadline_response(id: &str) -> Response {
 }
 
 fn outline_resolved_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Response {
+    if !is_http_url(file) && personal_target_closed(ctx, Path::new(file)) {
+        return Response::error(&req.id, "access_declined", "Permission denied.");
+    }
     let (path, redirect_to) = match resolve_file_or_url(req, ctx, file) {
         Ok(resolved) => resolved,
         Err(resp) if resp.data["code"] == "path_not_found" => {
@@ -631,6 +650,16 @@ fn is_read_excluded(excluded: &HashSet<PathBuf>, path: &Path) -> bool {
         || std::fs::canonicalize(path).is_ok_and(|canonical| {
             excluded.contains(&crate::path_identity::normalize_path(&canonical))
         })
+}
+
+fn personal_target_closed(ctx: &AppContext, path: &Path) -> bool {
+    aft_base::read_deny::current().is_some_and(|deny| {
+        if deny.rule_filter().is_none() {
+            return false;
+        }
+        let path = ctx.resolve_relative_path(path);
+        !aft_base::network_share::outside_allowance(&path) && deny.leaves_out_target(&path)
+    })
 }
 
 fn outline_files_from_discovery(
@@ -1690,12 +1719,16 @@ impl OutlineIgnoreStack {
         ignored
     }
 
-    /// The confined read policy check for a walked entry; any other walk
-    /// leaves out only what `sandbox.read_deny` names.
+    /// File rules do not prune directories, because a rule can allow a file
+    /// inside a directory it would otherwise close.
     fn admits(&self, path: &Path) -> bool {
+        self.admits_kind(path, false)
+    }
+
+    fn admits_kind(&self, path: &Path, is_dir: bool) -> bool {
         match &self.confined {
-            Some(confined) => confined.admits(path),
-            None => !crate::context::confinement::read_deny::leaves_out(path),
+            Some(confined) => confined.admits_kind(path, is_dir),
+            None => !crate::context::confinement::read_deny::leaves_out_walk_entry(path, is_dir),
         }
     }
 }
@@ -1761,6 +1794,17 @@ fn handle_outline_files_mode(
                 "invalid_request",
                 "files mode requires directory targets; URLs aren't directories",
             );
+        }
+        if aft_base::read_deny::current().is_some_and(|deny| deny.rule_filter().is_some())
+            && (excluded.contains(&ctx.resolve_relative_path(Path::new(&target)))
+                || personal_target_closed(ctx, Path::new(&target)))
+        {
+            if !multiple_targets {
+                return Response::error(&req.id, "access_declined", "Permission denied.");
+            }
+            capture::files_problem(false);
+            names_folder = true;
+            continue;
         }
         let dir_path = match ctx.validate_read_path(&req.id, req.session(), Path::new(&target)) {
             Ok(path) => path,
@@ -1833,6 +1877,13 @@ fn handle_outline_files_mode(
             &dir_path
         };
         let mut discovery = discover_outline_files_for_files_mode(&dir_path);
+        if let Some(deny) =
+            aft_base::read_deny::current().filter(|deny| deny.rule_filter().is_some())
+        {
+            discovery
+                .directories
+                .retain(|dir| !deny.holds(Path::new(dir)));
+        }
         capture::files_group(&dir_path, &discovery);
         discovery
             .files
@@ -3189,6 +3240,15 @@ fn outline_many_files(
             admitted_files.push((index, file, None));
             continue;
         }
+        if !discovered
+            && aft_base::read_deny::current().is_some_and(|deny| deny.rule_filter().is_some())
+        {
+            let path = ctx.resolve_relative_path(Path::new(file));
+            if excluded.contains(&path) || personal_target_closed(ctx, &path) {
+                capture::batch_problem(index, None, false);
+                continue;
+            }
+        }
         match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
             Ok(path) => {
                 capture::batch_local(index, &path);
@@ -3904,12 +3964,14 @@ where
                 return false;
             }
             if confined.is_none()
-                && crate::context::confinement::read_deny::leaves_out(entry.path())
+                && crate::context::confinement::read_deny::leaves_out_walk_entry(entry.path(), true)
             {
                 return false;
             }
             if let Some(confined) = &confined {
-                if confined.is_ignored(entry.path(), true) || !confined.admits(entry.path()) {
+                if confined.is_ignored(entry.path(), true)
+                    || !confined.admits_kind(entry.path(), true)
+                {
                     return false;
                 }
             }
@@ -4074,7 +4136,9 @@ fn collect_outline_files_breadth_first_with_device_lookup(
             if outline_walk_denied_data(&entry.path()) {
                 continue;
             }
-            if crate::context::confinement::read_deny::holds(&entry.path()) {
+            if crate::context::confinement::read_deny::current()
+                .is_some_and(|deny| deny.holds_walk_entry(&entry.path(), file_type.is_dir()))
+            {
                 // Counted for the reply only when the walk would otherwise
                 // list it, and never among the entries examined.
                 let path = entry.path();
@@ -4082,7 +4146,7 @@ fn collect_outline_files_breadth_first_with_device_lookup(
                 if !(is_dir && should_skip_directory(&path)
                     || ignore_stack.is_ignored(&path, is_dir))
                 {
-                    ignore_stack.admits(&path);
+                    ignore_stack.admits_kind(&path, is_dir);
                 }
                 entries_examined -= 1;
                 continue;
@@ -4120,7 +4184,7 @@ fn collect_outline_files_breadth_first_with_device_lookup(
                 *ignored_entries += 1;
                 continue;
             }
-            if !ignore_stack.admits(&path) {
+            if !ignore_stack.admits_kind(&path, true) {
                 continue;
             }
             match boundary.should_descend(&path) {

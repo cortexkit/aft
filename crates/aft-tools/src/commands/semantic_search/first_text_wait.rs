@@ -253,6 +253,76 @@ mod tests {
     }
 
     #[test]
+    fn personal_read_rules_survive_the_deferred_search_thread() {
+        use aft_base::read_deny::{ReadDeny, RuleFilter};
+        use aft_base::read_rules::RuleList;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("open.rs"), "fn needle() {}\n").unwrap();
+        std::fs::write(root.join("closed.rs"), "fn needle() {}\n").unwrap();
+        let ctx = Arc::new(crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(base.join("storage")),
+                ..Default::default()
+            },
+        ));
+        let encoded = serde_json::value::RawValue::from_string(
+            r#"{"version":1,"rules":[{"resource":"closed.rs","effect":"deny"}]}"#.into(),
+        )
+        .unwrap();
+        let RuleList::Known(compiled) = RuleList::parse(&encoded).unwrap() else {
+            unreachable!()
+        };
+        let rules = RuleFilter::new(compiled, &root, &root, false);
+        let req: RawRequest = serde_json::from_value(serde_json::json!({
+            "id":"deferred-read-rules", "command":"semantic_search", "pattern":"needle",
+        }))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let outcome = {
+            let _rules = confinement::carry_read_deny(Some(ReadDeny::with_rule_filter(
+                &[],
+                &root,
+                rules.clone(),
+            )));
+            confinement::with_root(&ctx, &req.id, || {
+                Ok(handle_first_index_search_deferred(
+                    &req,
+                    Arc::clone(&ctx),
+                    false,
+                    deadline,
+                    None,
+                ))
+            })
+            .unwrap()
+        };
+        let DispatchOutcome::Deferred(response) = outcome else {
+            panic!("the search must be deferred")
+        };
+        let mut pending = PendingResponses::default();
+        pending.register(response).ok().unwrap();
+        let reply = loop {
+            if let Some(reply) = pending.poll_ready(&ctx).pop() {
+                break reply.response;
+            }
+            assert!(Instant::now() < deadline, "search did not complete");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(reply.success, "{reply:?}");
+        let body = reply.data.to_string();
+        assert!(
+            body.contains("open.rs") && !body.contains("closed.rs"),
+            "{body}"
+        );
+        assert_eq!(rules.counts(), (1, 0));
+    }
+
+    #[test]
     fn a_heads_first_search_asks_for_a_folder_before_it_is_deferred() {
         use crate::access_policy::{
             ask_route_guard, linked_worktree::head_scope_guard, temp, AskRoute, ACCESS_ASK_REQUIRED,

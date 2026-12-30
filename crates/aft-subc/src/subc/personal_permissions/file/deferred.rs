@@ -67,6 +67,9 @@ impl Run {
                 && matches!(run.identity.harness.as_str(), "opencode" | "opencode2");
             let mut format_context = run.format_context;
             let mut surface_downgraded = false;
+            // The deferred handler captures the same call-local read rules as
+            // a synchronous render, including its omission counter.
+            let _read_rules = run.read_rules.as_ref().and_then(|rules| rules.install(ctx));
             let outcome = call_policy::with_tool_call_policy(
                 ctx,
                 &run.identity,
@@ -88,6 +91,13 @@ impl Run {
                         Err(result) => return DispatchOutcome::Immediate(result.response),
                     };
                     let (request, downgraded, reply) = prepared.into_parts();
+                    if let Some(refusal) = run
+                        .read_rules
+                        .as_ref()
+                        .and_then(|rules| rules.check_dispatched_paths(&request))
+                    {
+                        return DispatchOutcome::Immediate(refusal);
+                    }
                     surface_downgraded = downgraded;
                     format_context = reply.format_context;
                     let force_restrict = matches!(run.bind_trust, BindTrust::Untrusted);
@@ -182,6 +192,9 @@ impl Run {
                 Some(&finalizer),
                 Some(&mut phase),
             );
+            if let Some(rules) = &run.read_rules {
+                rules.disclose(&mut result);
+            }
             tool_dispatch::harness_display::attach(
                 tool_dispatch::harness_display::enabled(&ctx, &run.identity),
                 &run.bare_name,
@@ -215,8 +228,8 @@ impl Run {
         })
     }
 
-    /// Keep the pending handler in the permission task. If the running tool
-    /// needs another outside-project grant, the task can still ask the host.
+    /// Keep the pending handler here so the running tool can ask the host for
+    /// another outside-project grant.
     async fn wait(&self, call: &Call, mut pending: PendingResponse) -> Response {
         loop {
             if let Some(response) = (pending.poll)(&self.ctx) {

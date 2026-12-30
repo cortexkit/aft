@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 mod live;
+mod rules;
 pub use live::{may_send, send_only_while, Live, SendGuard, Source, NOT_SENT};
+pub use rules::RuleFilter;
 
 /// The setting's paths for one call, and which of them the call met.
 #[derive(Clone, Debug)]
@@ -30,6 +32,7 @@ pub struct ReadDeny {
     /// One flag per configured path: whether the call left it out of an
     /// answer. `None` for work that may outlive the reply.
     met: Option<Arc<[AtomicBool]>>,
+    rules: Option<RuleFilter>,
 }
 
 #[derive(Debug)]
@@ -61,6 +64,7 @@ struct Denied {
 impl PartialEq for ReadDeny {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.paths, &other.paths)
+            && self.rules == other.rules
             && match (&self.met, &other.met) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
@@ -120,13 +124,27 @@ pub fn leaves_out_target(path: &Path) -> bool {
     })
 }
 
+/// A denied directory name cannot prune a walk: a later rule can allow a file
+/// inside it. Configured sandbox folders still prune the whole subtree.
+pub fn leaves_out_walk_entry(path: &Path, is_dir: bool) -> bool {
+    CURRENT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|deny| deny.leaves_out_walk_entry(path, is_dir))
+    })
+}
+
 impl ReadDeny {
     /// `None` when nothing is configured.
     pub fn new(configured: &[PathBuf], home: &Path) -> Option<Self> {
         if configured.is_empty() {
             return None;
         }
-        Some(Self {
+        Some(Self::from_paths(configured, home))
+    }
+
+    fn from_paths(configured: &[PathBuf], home: &Path) -> Self {
+        Self {
             paths: Arc::new(Paths {
                 configured: configured.to_vec(),
                 home: home.to_path_buf(),
@@ -134,6 +152,31 @@ impl ReadDeny {
                 roots: RwLock::default(),
             }),
             met: Some(configured.iter().map(|_| AtomicBool::new(false)).collect()),
+            rules: None,
+        }
+    }
+
+    pub fn with_rule_filter(configured: &[PathBuf], home: &Path, rules: RuleFilter) -> Self {
+        let mut deny = Self::from_paths(configured, home);
+        deny.rules = Some(rules);
+        deny
+    }
+
+    pub fn rule_filter(&self) -> Option<&RuleFilter> {
+        self.rules.as_ref()
+    }
+
+    /// What this call closes under `root`, including rules which cannot prune
+    /// the root but may close individual files in it.
+    pub fn applies_below(&self, root: &Path) -> bool {
+        !self.below(root).is_empty() || self.rules.is_some()
+    }
+
+    /// The rule half of the same check, for an index whose own read gate
+    /// already settles the configured sandbox folders.
+    pub fn leaves_out_rule_member(&self, root: &Path, path: &[u8]) -> bool {
+        self.rules.as_ref().is_some_and(|rules| {
+            member_path(path).is_none_or(|path| rules.leaves_out_member(root, path))
         })
     }
 
@@ -152,6 +195,7 @@ impl ReadDeny {
         Self {
             paths: Arc::clone(&self.paths),
             met: None,
+            rules: self.rules.as_ref().map(RuleFilter::uncounted),
         }
     }
 
@@ -163,26 +207,67 @@ impl ReadDeny {
     }
 
     pub fn holds(&self, path: &Path) -> bool {
+        self.entry_of(path).is_some() || self.rules.as_ref().is_some_and(|rules| rules.holds(path))
+    }
+
+    /// Some index lanes count configured folders separately from candidates.
+    /// Leave that accounting in place while counting the files rules omit.
+    pub fn holds_and_notes_rules(&self, path: &Path) -> bool {
         self.entry_of(path).is_some()
+            || self
+                .rules
+                .as_ref()
+                .is_some_and(|rules| rules.leaves_out(path))
+    }
+
+    pub fn holds_walk_entry(&self, path: &Path, is_dir: bool) -> bool {
+        self.entry_of(path).is_some()
+            || (!is_dir && self.rules.as_ref().is_some_and(|rules| rules.holds(path)))
     }
 
     pub fn holds_target(&self, path: &Path) -> bool {
-        self.entry_of(path)
-            .or_else(|| self.entry_of_target(path))
-            .is_some()
+        self.check_target(path, false)
     }
 
     pub fn leaves_out(&self, path: &Path) -> bool {
+        self.leaves_out_walk_entry(path, false)
+    }
+
+    pub fn leaves_out_walk_entry(&self, path: &Path, is_dir: bool) -> bool {
         self.entry_of(path)
             .inspect(|entry| self.note(*entry))
             .is_some()
+            || (!is_dir
+                && self
+                    .rules
+                    .as_ref()
+                    .is_some_and(|rules| rules.leaves_out(path)))
     }
 
     pub fn leaves_out_target(&self, path: &Path) -> bool {
-        self.entry_of(path)
-            .or_else(|| self.entry_of_target(path))
-            .inspect(|entry| self.note(*entry))
-            .is_some()
+        self.check_target(path, true)
+    }
+
+    pub fn holds_walk_root(&self, path: &Path) -> bool {
+        self.entry_of(path).is_some() || self.below(path).denies_root()
+    }
+
+    fn check_target(&self, path: &Path, count: bool) -> bool {
+        let sandbox = self.entry_of(path).or_else(|| self.entry_of_target(path));
+        if let Some(entry) = sandbox {
+            if count {
+                self.note(entry);
+            }
+            return true;
+        }
+        self.rules.as_ref().is_some_and(|rules| {
+            let target = crate::bounded_io::with_private_read_diagnostics(|| {
+                self.paths.resolve(path.to_path_buf(), |path| {
+                    crate::policy_path::policy_path(&path)
+                })
+            });
+            target.is_none_or(|target| rules.check_alias(path, &target, count))
+        })
     }
 
     /// Count the configured path numbered `entry` for the reply's note.
@@ -219,6 +304,9 @@ impl ReadDeny {
     }
 
     fn entry_of(&self, path: &Path) -> Option<usize> {
+        if self.configured().is_empty() {
+            return None;
+        }
         #[cfg(windows)]
         let path = &crate::windows_path::normalize_windows_path(path);
         if !path.is_absolute()
@@ -239,6 +327,9 @@ impl ReadDeny {
     }
 
     fn entry_of_target(&self, path: &Path) -> Option<usize> {
+        if self.configured().is_empty() {
+            return None;
+        }
         let target = self.paths.resolve(path.to_path_buf(), |path| {
             crate::policy_path::policy_path(&path)
         });
@@ -284,6 +375,9 @@ impl Paths {
     }
 
     fn resolve_below(&self, root: &Path) -> DeniedBelow {
+        if self.configured.is_empty() {
+            return DeniedBelow::default();
+        }
         let root = self.resolve(root.to_path_buf(), |root| {
             crate::policy_path::policy_path(&root)
         });

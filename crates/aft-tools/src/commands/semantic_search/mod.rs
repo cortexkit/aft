@@ -7490,7 +7490,7 @@ fn collect_degraded_grep_files(
             }
             if crate::project_content::is_excluded_with_file_type(entry.path(), file_type.as_ref())
                 || crate::project_walk::walk_leaves_out(entry, &worktrees)
-                || (entry.depth() > 0 && !fence.admits_walk_entry(entry.path()))
+                || (entry.depth() > 0 && !fence.admits_dirent(entry))
             {
                 return false;
             }

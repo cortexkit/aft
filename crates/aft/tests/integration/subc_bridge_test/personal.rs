@@ -9,6 +9,8 @@ mod vectors;
 
 #[path = "personal/approval.rs"]
 mod approval;
+#[path = "personal/read_rules.rs"]
+mod read_rules;
 
 async fn bind(stream: &mut tokio::net::TcpStream, root: &std::path::Path) {
     bind_at(stream, root, CH, 410).await;
@@ -51,7 +53,31 @@ async fn bind_chat(
     kind: &str,
     session: &str,
 ) {
-    write_bind_project_config(root, &minimal_bind_doc());
+    bind_chat_configured(
+        stream,
+        root,
+        channel,
+        corr,
+        harness,
+        kind,
+        session,
+        minimal_bind_doc(),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bind_chat_configured(
+    stream: &mut tokio::net::TcpStream,
+    root: &std::path::Path,
+    channel: u16,
+    corr: u64,
+    harness: &str,
+    kind: &str,
+    session: &str,
+    config: Value,
+) {
+    write_bind_project_config(root, &config);
     let host = Principal::Reserved {
         module_id: "thalamus-harness".into(),
     };

@@ -1966,7 +1966,7 @@ fn target_walk_builder(
     let floor_disclosure =
         crate::data_layer::read_fence::capture().for_floor_filter_root(filter_root, filters);
     let read_deny = crate::data_layer::read_fence::read_deny::current()
-        .filter(|deny| confined.is_none() && !deny.below(search_root).is_empty());
+        .filter(|deny| confined.is_none() && deny.applies_below(search_root));
     // A disappearing child mount can make ReadDir::drop panic on ENXIO and abort
     // the daemon, so never open directories outside this walk root's filesystem.
     builder
@@ -2071,7 +2071,7 @@ fn target_walk_builder(
                 && (match &ignore_root {
                     Some(root) => confined.is_ignored_below(entry.path(), is_dir, root),
                     None => confined.is_ignored(entry.path(), is_dir),
-                } || !confined.admits(entry.path()))
+                } || !confined.admits_kind(entry.path(), is_dir))
             {
                 return false;
             }
@@ -2079,7 +2079,7 @@ fn target_walk_builder(
         if entry.depth() > 0
             && read_deny
                 .as_ref()
-                .is_some_and(|deny| deny.leaves_out(entry.path()))
+                .is_some_and(|deny| deny.leaves_out_walk_entry(entry.path(), is_dir))
         {
             return false;
         }

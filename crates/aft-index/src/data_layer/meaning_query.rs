@@ -240,7 +240,7 @@ impl DataSemantic {
                 let close_data =
                     crate::project_content::intersects_closed_cortexkit_data(snapshot.root());
                 let denied =
-                    read_deny::current().filter(|deny| !deny.below(snapshot.root()).is_empty());
+                    read_deny::current().filter(|deny| deny.applies_below(snapshot.root()));
                 let admitted_coverage = (close_data || denied.is_some()).then(|| {
                     let past_cap = if close_data {
                         snapshot.past_cap_outside_closed_data()
@@ -250,7 +250,9 @@ impl DataSemantic {
                     admitted_coverage(snapshot.coverage(), past_cap, |path| {
                         !(close_data
                             && crate::project_content::is_cortexkit_data_outside_carveouts(path))
-                            && !denied.as_ref().is_some_and(|deny| deny.holds(path))
+                            && !denied
+                                .as_ref()
+                                .is_some_and(|deny| deny.holds_and_notes_rules(path))
                     })
                 });
                 let meaning = DataMeaning {

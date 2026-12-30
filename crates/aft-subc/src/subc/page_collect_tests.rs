@@ -778,6 +778,7 @@ async fn read_tool_allows_on(
     let request_id = format!("parity-read-{request}");
     let arguments = json!({ "path": path });
     let run = PlainToolRun {
+        read_rules: None,
         progress: None,
         speech_seed: None,
         bare_name: "read".into(),

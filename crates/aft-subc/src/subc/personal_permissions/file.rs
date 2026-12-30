@@ -199,6 +199,17 @@ fn prepare(
                     Err(error) => return error.response,
                 };
                 let (mut request, _, _) = prepared.into_parts();
+                let rule_filter = run
+                    .read_rules
+                    .as_ref()
+                    .and_then(personal_read_rules::CallRules::filter);
+                if let Some(refusal) = run
+                    .read_rules
+                    .as_ref()
+                    .and_then(|rules| rules.check_named(&request))
+                {
+                    return refusal;
+                }
                 let safety_preview = match request.command.as_str() {
                     "undo" => Some("undo_preview"),
                     "restore_checkpoint" => Some("checkpoint_paths"),
@@ -237,16 +248,40 @@ fn prepare(
                     let mut questions = Vec::new();
                     if matches!(run.identity.harness.as_str(), "opencode" | "opencode2") {
                         let mut seen = Vec::new();
-                        for path in questions::read_rule_paths(&request) {
+                        let mut named = questions::read_rule_paths(&request);
+                        if rule_filter.is_some() && request.command == "outline" {
+                            named.extend(request.params["directory"].as_str());
+                            if request.params["files"] == true {
+                                named.extend(request.params["file"].as_str());
+                                named.extend(
+                                    request.params["directories"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(Value::as_str),
+                                );
+                            }
+                        }
+                        for path in named {
                             let path = Path::new(path);
                             if seen.contains(&path) {
                                 continue;
                             }
                             seen.push(path);
+                            let closed_rule = rule_filter.is_some_and(|rules| {
+                                personal_read_rules::closes_named(rules, path)
+                            });
                             if let Err(error) =
                                 ctx.validate_read_path(&request.id, &run.identity.session, path)
                             {
-                                if rules_only || consent::requested_ask(&error).is_none() {
+                                // The host can deny a named path whether or not a file
+                                // under that name exists. Don't expose the difference.
+                                if !(closed_rule && error.data["code"] == "path_not_found")
+                                    && (rules_only || consent::requested_ask(&error).is_none())
+                                {
+                                    if closed_rule {
+                                        return personal_read_rules::declined(&run.request_id);
+                                    }
                                     return error;
                                 }
                             }
@@ -254,6 +289,7 @@ fn prepare(
                                 || !request.params["ref"].is_null()
                                 || aft_base::network_share::outside_allowance(path)
                                 || !path.is_dir()
+                                || closed_rule
                             {
                                 questions.push(file_question(
                                     &run.identity.project_root,
@@ -661,6 +697,10 @@ async fn run_file(
     let checks_sources = matches!(run.identity.harness.as_str(), "opencode" | "opencode2")
         && matches!(run.bare_name.as_str(), "outline" | "zoom");
     let mut read_patterns = std::collections::HashSet::new();
+    let has_filter = run
+        .read_rules
+        .as_ref()
+        .is_some_and(|rules| rules.filter().is_some());
     let mut excluded = Vec::new();
     if preview.questions.is_empty() && !arguments_asked && !call.live() {
         return unavailable(&run.request_id);
@@ -681,6 +721,21 @@ async fn run_file(
             .await;
         if checks_sources && is_read && result == Answer::DeniedByRule && last > 0 {
             let path = run.identity.project_root.join(&subject);
+            if let Some(rules) = run
+                .read_rules
+                .as_ref()
+                .and_then(personal_read_rules::CallRules::filter)
+            {
+                use aft_base::read_rules::Effect;
+                rules.note(
+                    &path,
+                    if rules.effect(&path) == Effect::Ask {
+                        Effect::Ask
+                    } else {
+                        Effect::Deny
+                    },
+                );
+            }
             excluded.push(path.to_string_lossy().into_owned());
             call.extend_deadline(started.elapsed());
             continue;
@@ -700,10 +755,19 @@ async fn run_file(
                     return Response::error(&run.request_id, "permission_denied", message);
                 }
             }
-            return declined(&run.request_id, operation, &subject);
+            return if has_filter && is_read {
+                personal_read_rules::declined(&run.request_id)
+            } else {
+                declined(&run.request_id, operation, &subject)
+            };
         }
         if checks_sources && is_read {
-            read_patterns.insert(subject);
+            read_patterns.insert(subject.clone());
+        }
+        if is_read {
+            if let Some(personal_read_rules::CallRules::Known(rules)) = &mut run.read_rules {
+                rules.allow(run.identity.project_root.join(subject));
+            }
         }
         call.extend_deadline(started.elapsed());
     }
@@ -718,6 +782,10 @@ async fn run_file(
             tool_dispatch::tool_call_io_budget(tool_dispatch::plain_run_io_budget(call.corr));
         let (done, details) = oneshot::channel();
         let mut render = run.clone();
+        if checks_sources && has_filter {
+            // Until the source questions are answered this render is private.
+            render.progress = None;
+        }
         if !excluded.is_empty() {
             render.arguments["_exclude_read_paths"] = json!(excluded);
         }
@@ -772,7 +840,7 @@ async fn run_file(
                 }
             }
             *completion = rendered;
-            if checks_sources && run.bare_name == "outline" && !excluded.is_empty() {
+            if checks_sources && !has_filter && run.bare_name == "outline" && !excluded.is_empty() {
                 if let Some(completion) = completion {
                     let note = format!("\n{} files left out by read rules.", excluded.len());
                     completion.text.push_str(&note);
@@ -817,6 +885,10 @@ async fn check_rendered_sources(
         )
     };
     let files = manifest.as_array().ok_or_else(missing)?;
+    let rule_filter = run
+        .read_rules
+        .as_ref()
+        .and_then(personal_read_rules::CallRules::filter);
     let mut distinct = std::collections::HashSet::new();
     let mut denied = 0;
     for file in files {
@@ -839,6 +911,14 @@ async fn check_rendered_sources(
         if allowed.contains(&pattern) {
             continue;
         }
+        if let Some(rules) = rule_filter {
+            use aft_base::read_rules::Effect;
+            match rules.effect(Path::new(file)) {
+                Effect::Allow => continue,
+                Effect::Ask => {}
+                Effect::Deny => return Err(personal_read_rules::declined(&run.request_id)),
+            }
+        }
         call.pending_again();
         let started = Instant::now();
         match call.answer(question, false).await {
@@ -848,8 +928,17 @@ async fn check_rendered_sources(
             Answer::DeniedByRule => {
                 denied += 1;
                 excluded.push(file.to_owned());
+                if let Some(rules) = rule_filter {
+                    rules.note(Path::new(file), aft_base::read_rules::Effect::Ask);
+                }
             }
-            Answer::Refused => return Err(declined(&run.request_id, "read", file)),
+            Answer::Refused => {
+                return Err(if rule_filter.is_some() {
+                    personal_read_rules::declined(&run.request_id)
+                } else {
+                    declined(&run.request_id, "read", file)
+                })
+            }
         }
         call.extend_deadline(started.elapsed());
     }

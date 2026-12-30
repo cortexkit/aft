@@ -27,10 +27,7 @@ pub(crate) use meaning::{DataMeaning, DataSemantic};
 
 use aft_store::text::{plan_pattern, PathText, Query, Scope};
 
-use crate::context::confinement::{
-    read_deny::{self, DeniedBelow},
-    ReadCheck,
-};
+use crate::context::confinement::{read_deny, ReadCheck};
 
 use crate::commands::semantic_search::exact_lane::{self, ExactEvidenceScope};
 use crate::commands::semantic_search::waits::{self, SearchWait};
@@ -46,7 +43,7 @@ pub(crate) struct DataText {
     close_cortexkit_data: bool,
     /// What `sandbox.read_deny` keeps out of this answer; `None` when it
     /// names nothing in the checkout.
-    denied: Option<Arc<DeniedBelow>>,
+    denied: Option<Arc<crate::data_layer::text_scope::DeniedMembers>>,
     /// The root confinement of the call this answers.
     fence: ReadCheck,
     /// The absolute folder the view's relative paths are joined to.
@@ -107,12 +104,7 @@ impl DataText {
         }
         if let Some(denied) = &self.denied {
             // Replies carry this key, so it must not name the paths.
-            let mut hasher = blake3::Hasher::new();
-            for (_, member) in denied.members() {
-                hasher.update(member.as_bytes());
-                hasher.update(b"\0");
-            }
-            generation.push_str(&format!("|denied:{}", hasher.finalize()));
+            generation.push_str(&format!("|denied:{}", denied.fingerprint()));
         }
         generation
     }
@@ -134,7 +126,7 @@ impl DataText {
     fn admits(&self, relative: &[u8]) -> bool {
         self.denied
             .as_ref()
-            .is_none_or(|denied| denied.entry_of_member(relative).is_none())
+            .is_none_or(|denied| !denied.holds(relative))
             && (!self.close_cortexkit_data
                 || !crate::project_content::is_cortexkit_data_outside_carveouts(
                     &self.absolute(relative),

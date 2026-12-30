@@ -89,7 +89,7 @@ pub struct ViewScope {
     close_cortexkit_data: bool,
     /// What `sandbox.read_deny` keeps out of this answer; `None` when it
     /// names nothing in the checkout.
-    denied: Option<Arc<DeniedBelow>>,
+    denied: Option<Arc<DeniedMembers>>,
     repair: Option<MissingSourceRepair>,
     /// The root as a checkout path, `/`-separated; empty for the whole
     /// checkout.
@@ -336,8 +336,37 @@ fn admits_data_path(close: bool, root: &Path, path: &[u8]) -> bool {
             .is_some_and(|path| !crate::project_content::is_cortexkit_data_outside_carveouts(&path))
 }
 
-fn admits_member(denied: Option<&DeniedBelow>, path: &[u8]) -> bool {
-    denied.is_none_or(|denied| denied.entry_of_member(path).is_none())
+fn admits_member(denied: Option<&DeniedMembers>, path: &[u8]) -> bool {
+    denied.is_none_or(|denied| !denied.holds(path))
+}
+
+/// A request's closed names, never a modification of the index's membership.
+#[doc(hidden)]
+pub struct DeniedMembers {
+    sandbox: Arc<DeniedBelow>,
+    rules: std::collections::BTreeSet<Vec<u8>>,
+}
+
+impl DeniedMembers {
+    pub fn holds(&self, path: &[u8]) -> bool {
+        self.sandbox.entry_of_member(path).is_some() || self.rules.contains(path)
+    }
+
+    pub fn fingerprint(&self) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        for (_, member) in self.sandbox.members() {
+            hasher.update(member.as_bytes());
+            hasher.update(b"\0");
+        }
+        if !self.rules.is_empty() {
+            hasher.update(b"|rules|");
+            for path in &self.rules {
+                hasher.update(path);
+                hasher.update(b"\0");
+            }
+        }
+        hasher.finalize()
+    }
 }
 
 /// What the call on this thread must leave out of `view`'s files under
@@ -349,10 +378,10 @@ fn admits_member(denied: Option<&DeniedBelow>, path: &[u8]) -> bool {
 pub fn denied_below(
     view: &CheckoutView,
     in_scope: impl Fn(&[u8]) -> bool,
-) -> Option<Arc<DeniedBelow>> {
+) -> Option<Arc<DeniedMembers>> {
     let deny = read_deny::current()?;
     let denied = deny.below(view.root());
-    if denied.is_empty() {
+    if denied.is_empty() && deny.rule_filter().is_none() {
         return None;
     }
     let state = view.current_state();
@@ -364,7 +393,26 @@ pub fn denied_below(
             deny.note(entry);
         }
     }
-    Some(denied)
+    // Count names independently of the query. A note that changed with the
+    // pattern would reveal that the hidden file might have contained a match.
+    let rules = if deny.rule_filter().is_some() {
+        state
+            .paths()
+            .iter()
+            .filter(|record| record.kind != PathKind::Symlink && in_scope(&record.path))
+            .filter(|record| denied.entry_of_member(&record.path).is_none())
+            .filter(|record| deny.leaves_out_rule_member(view.root(), &record.path))
+            .map(|record| record.path.as_slice().to_vec())
+            .collect::<std::collections::BTreeSet<_>>()
+    } else {
+        Default::default()
+    };
+    (!denied.is_empty() || !rules.is_empty()).then(|| {
+        Arc::new(DeniedMembers {
+            sandbox: denied,
+            rules,
+        })
+    })
 }
 
 /// Whether checkout path `path` is `scope` itself or inside it.

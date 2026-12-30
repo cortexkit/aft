@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 #[cfg(any(test, feature = "test-support"))]
 use crate::callgraph_store::join::Parser;
+use aft_base::read_deny;
 use streaming_iterator::StreamingIterator;
 #[cfg(not(any(test, feature = "test-support")))]
 use tree_sitter::Parser;
@@ -8023,10 +8024,7 @@ impl TreeSitterProvider {
 
     /// Return shared symbol cache entries for status reporting.
     pub fn symbol_cache_len(&self) -> usize {
-        self.symbol_cache
-            .read()
-            .map(|cache| cache.len())
-            .unwrap_or(0)
+        self.symbol_cache.read().map_or(0, |cache| cache.len())
     }
 
     /// Shared symbol cache backing this provider.
@@ -8042,7 +8040,9 @@ impl TreeSitterProvider {
         depth: usize,
         visited: &mut HashSet<(PathBuf, String)>,
     ) -> Result<Vec<SymbolMatch>, AftError> {
-        if depth > MAX_REEXPORT_DEPTH {
+        // Check re-export targets before opening them or consulting the cache.
+        // That cache holds raw declarations, not the filtered resolution.
+        if depth > MAX_REEXPORT_DEPTH || (depth > 0 && read_deny::leaves_out_target(file)) {
             return Ok(Vec::new());
         }
 

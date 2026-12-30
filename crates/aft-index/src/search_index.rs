@@ -3657,7 +3657,7 @@ fn project_walk_builder_pruned(
     // targeted walk inside a worktree still reads it.
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(search_root);
     let read_deny = crate::data_layer::read_fence::read_deny::current()
-        .filter(|deny| !deny.below(search_root).is_empty());
+        .filter(|deny| deny.applies_below(search_root));
     aft_base::project_walk::apply_project_ignore_rules(
         &mut builder,
         search_root,
@@ -3672,9 +3672,12 @@ fn project_walk_builder_pruned(
             && !crate::project_walk::walk_leaves_out(entry, &worktrees)
             && descend(entry)
             && !(entry.depth() > 0
-                && read_deny
-                    .as_ref()
-                    .is_some_and(|deny| deny.leaves_out(entry.path())))
+                && read_deny.as_ref().is_some_and(|deny| {
+                    deny.leaves_out_walk_entry(
+                        entry.path(),
+                        entry.file_type().is_some_and(|kind| kind.is_dir()),
+                    )
+                }))
     });
     builder
 }

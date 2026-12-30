@@ -231,10 +231,26 @@ impl Fence {
     /// path is remembered so the reply can say how many paths were left out.
     #[doc(hidden)]
     pub fn admits_walk_entry(&self, path: &Path) -> bool {
-        self.admits_entry(path, None)
+        self.admits_walk_entry_kind(path, false)
     }
 
-    fn admits_entry(&self, path: &Path, sidecars: Option<&WalkSidecarRefresh>) -> bool {
+    pub fn admits_walk_entry_kind(&self, path: &Path, is_dir: bool) -> bool {
+        self.admits_entry(path, is_dir, None)
+    }
+
+    pub fn admits_dirent(&self, entry: &ignore::DirEntry) -> bool {
+        self.admits_walk_entry_kind(
+            entry.path(),
+            entry.file_type().is_some_and(|kind| kind.is_dir()),
+        )
+    }
+
+    fn admits_entry(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        sidecars: Option<&WalkSidecarRefresh>,
+    ) -> bool {
         if crate::project_content::in_saved_outputs(path) {
             return false;
         }
@@ -252,7 +268,7 @@ impl Fence {
             return !self
                 .read_deny
                 .as_ref()
-                .is_some_and(|deny| deny.leaves_out(path));
+                .is_some_and(|deny| deny.leaves_out_walk_entry(path, is_dir));
         }
         // A confined thread without its read policy fails closed.
         let Some(gate) = &self.gate else {
@@ -262,7 +278,11 @@ impl Fence {
             || gate.admits(path),
             |sidecars| gate.decide(path, Some(sidecars)),
         ) {
-            return true;
+            return is_dir
+                || !self
+                    .read_deny
+                    .as_ref()
+                    .is_some_and(|deny| deny.rule_filter().is_some() && deny.leaves_out(path));
         }
         gate.denied.lock().insert(path.to_path_buf());
         false
@@ -732,7 +752,14 @@ pub fn read_deny_guard(configured: &[PathBuf], home: &Path) -> Option<ReadDenyGu
     match &current {
         None if configured.is_empty() => None,
         Some(deny) if deny.is_for(configured) => None,
-        _ => carry_read_deny(ReadDeny::new(configured, home)),
+        _ => carry_read_deny(
+            current
+                .and_then(|deny| {
+                    deny.rule_filter()
+                        .map(|rules| ReadDeny::with_rule_filter(configured, home, rules.clone()))
+                })
+                .or_else(|| ReadDeny::new(configured, home)),
+        ),
     }
 }
 
@@ -857,7 +884,7 @@ pub fn admits_walk_root(root: &Path) -> bool {
         if fence
             .read_deny
             .as_ref()
-            .is_some_and(|deny| deny.holds(root) || deny.below(root).denies_root())
+            .is_some_and(|deny| deny.holds_walk_root(root))
         {
             return false;
         }
@@ -1078,7 +1105,11 @@ impl ConfinedIgnoreRules {
     /// [`Fence::admits_walk_entry`].
     #[doc(hidden)]
     pub fn admits(&self, path: &Path) -> bool {
-        self.fence.admits_entry(path, Some(&self.sidecars))
+        self.admits_kind(path, false)
+    }
+
+    pub fn admits_kind(&self, path: &Path, is_dir: bool) -> bool {
+        self.fence.admits_entry(path, is_dir, Some(&self.sidecars))
     }
 
     #[doc(hidden)]

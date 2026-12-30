@@ -575,6 +575,20 @@ fn refuse_unreadable_target(
     label: &str,
 ) -> Result<(), Response> {
     use crate::context::confinement;
+    if let Some(deny) = aft_base::read_deny::current().filter(|deny| deny.rule_filter().is_some()) {
+        let path = ctx.resolve_relative_path(Path::new(file));
+        if !is_http_url(file)
+            && !aft_base::network_share::outside_allowance(&path)
+            && (excluded_read_paths(req).any(|excluded| excluded == path)
+                || deny.leaves_out_target(&path))
+        {
+            return Err(Response::error(
+                &req.id,
+                "access_declined",
+                "Permission denied.",
+            ));
+        }
+    }
     if !confinement::active() {
         return Ok(());
     }
@@ -978,11 +992,27 @@ fn finalize_zoom_read_data(
         }
     }
     let manifest_files = manifest_paths.map_set(files.iter());
+    if let Some(deny) = aft_base::read_deny::current().filter(|deny| deny.rule_filter().is_some()) {
+        if manifest_files.iter().any(|file| deny.leaves_out(file)) {
+            return Err(Response::error(
+                &req.id,
+                "access_declined",
+                "Permission denied.",
+            ));
+        }
+    }
     let excluded_manifest_files = manifest_paths.map_set(excluded.iter());
     if let Some(denied) = manifest_files
         .iter()
         .find(|file| excluded_manifest_files.contains(*file))
     {
+        if aft_base::read_deny::current().is_some_and(|deny| deny.rule_filter().is_some()) {
+            return Err(Response::error(
+                &req.id,
+                "access_declined",
+                "Permission denied.",
+            ));
+        }
         return Err(Response::error(&req.id, "permission_denied", format!(
             "permission_denied: read for {} is denied by this session's permission rules (not a user choice)",
             denied.display(),
@@ -1868,7 +1898,7 @@ fn zoom_one_symbol_inner(
     };
 
     // LSP-enhanced disambiguation (S03)
-    let matches = if let Some(hints) = lsp_hints::parse_lsp_hints(req) {
+    let mut matches = if let Some(hints) = lsp_hints::parse_lsp_hints(req) {
         lsp_hints::apply_lsp_disambiguation(
             matches,
             &hints,
@@ -1877,6 +1907,13 @@ fn zoom_one_symbol_inner(
     } else {
         matches
     };
+
+    if let Some(deny) = aft_base::read_deny::current().filter(|deny| deny.rule_filter().is_some()) {
+        matches.retain(|candidate| {
+            Path::new(&candidate.file) == path
+                || !deny.leaves_out_target(Path::new(&candidate.file))
+        });
+    }
 
     content_files.extend(
         matches

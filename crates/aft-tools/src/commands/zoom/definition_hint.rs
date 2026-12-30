@@ -100,7 +100,13 @@ fn hint_before(
             }
             let path = root.join(relative);
             let real = canonical_path(&path)?;
-            if real == target || !real.starts_with(&root) || excluded.contains(&real) || expired() {
+            if real == target
+                || !real.starts_with(&root)
+                || excluded.contains(&real)
+                || expired()
+                || crate::context::confinement::read_deny::leaves_out(&path)
+                || (path != real && crate::context::confinement::read_deny::leaves_out(&real))
+            {
                 return None;
             }
             ctx.validate_read_path_without_approval(&req.id, req.session(), &path)

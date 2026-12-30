@@ -48,6 +48,7 @@ struct ResultPolicy<'a> {
     live: RefCell<HashMap<String, Decision>>,
     unsettled_live_check: Cell<bool>,
     tally: OnceCell<Tally>,
+    rules: Option<aft_base::read_deny::ReadDeny>,
 }
 
 /// A live read check's outcome. An unsettled check (a timeout or another
@@ -65,6 +66,7 @@ pub(super) struct Decision {
 struct Tally {
     denied: usize,
     denied_graph: usize,
+    rules_denied_graph: usize,
     unsettled: bool,
 }
 
@@ -175,7 +177,16 @@ fn live_decision_for(
 }
 
 impl ResultPolicy<'_> {
+    fn closed_by_rules(&self, path: &[u8]) -> bool {
+        self.rules
+            .as_ref()
+            .is_some_and(|deny| deny.leaves_out_rule_member(&self.root, path))
+    }
+
     fn admits(&self, path: &str) -> bool {
+        if self.closed_by_rules(path.as_bytes()) {
+            return false;
+        }
         if !self.ready && self.tally().unsettled {
             return false;
         }
@@ -200,7 +211,16 @@ impl ResultPolicy<'_> {
         }
         let graph_has_file = self.folder_check.is_none() && self.view.callgraph_has_file(path);
         let graph_member = graph_has_file.then(|| self.graph_identity(path)).flatten();
-        let decision = if graph_has_file && graph_member.is_none() {
+        let closed_link = self
+            .rules
+            .as_ref()
+            .is_some_and(|deny| deny.leaves_out_target(&self.root.join(path)));
+        let decision = if closed_link {
+            Decision {
+                admitted: false,
+                settled: true,
+            }
+        } else if graph_has_file && graph_member.is_none() {
             Decision {
                 admitted: false,
                 settled: false,
@@ -332,8 +352,28 @@ impl ResultPolicy<'_> {
             let mut tally = Tally {
                 denied: admission.static_denied,
                 denied_graph: admission.static_denied_graph,
+                rules_denied_graph: 0,
                 unsettled: admission.uncheckable > 0,
             };
+            if self.rules.is_some() {
+                // Count by file name, not by whether the queried symbol has
+                // an edge in a closed file.
+                for record in self.view.current_state().paths() {
+                    if record.kind != PathKind::Symlink {
+                        self.closed_by_rules(&record.path);
+                    }
+                }
+                tally.rules_denied_graph = self
+                    .view
+                    .callgraph()
+                    .member_files()
+                    .iter()
+                    .filter(|file| {
+                        self.closed_by_rules(file.as_bytes())
+                            && self.static_verdict(&admission, file) != Some(false)
+                    })
+                    .count();
+            }
             let registered = self.registered().iter().map(String::as_bytes);
             let dynamic = admission.dynamic.iter().map(|path| path.as_slice());
             let mut checked = HashSet::new();
@@ -342,6 +382,9 @@ impl ResultPolicy<'_> {
                     continue;
                 };
                 if !checked.insert(path) {
+                    continue;
+                }
+                if self.closed_by_rules(path.as_bytes()) {
                     continue;
                 }
                 let decision = self.live(path);
@@ -391,6 +434,7 @@ pub(in crate::commands) fn folder_readable(
         live: RefCell::default(),
         unsettled_live_check: Cell::new(false),
         tally: OnceCell::new(),
+        rules: None,
     };
     let admission = policy.admission();
     admission.static_denied == 0
@@ -446,6 +490,7 @@ impl<'a> OpsGraph<'a> {
                 live: RefCell::default(),
                 unsettled_live_check: Cell::new(false),
                 tally: OnceCell::new(),
+                rules: aft_base::read_deny::current().filter(|deny| deny.rule_filter().is_some()),
             })
         });
         let check = policy
@@ -497,14 +542,19 @@ impl<'a> OpsGraph<'a> {
     /// Whether a message naming any member may be shown: the session's own
     /// checkout, every member readable and every check settled.
     pub(super) fn discloses_member_paths(&self) -> bool {
-        if self.side.is_some() {
+        if self.side.is_some()
+            || aft_base::read_deny::current().is_some_and(|deny| deny.rule_filter().is_some())
+        {
             return false;
         }
         self.policy.as_deref().is_none_or(|policy| {
             let tally = policy
                 .ctx
                 .with_read_policy_snapshot(&policy.req.id, || policy.tally());
-            tally.denied == 0 && !tally.unsettled && !policy.unsettled_live_check.get()
+            tally.denied == 0
+                && tally.rules_denied_graph == 0
+                && !tally.unsettled
+                && !policy.unsettled_live_check.get()
         })
     }
 
@@ -529,8 +579,9 @@ impl<'a> OpsGraph<'a> {
         let (mut response, tally) = policy.ctx.with_read_policy_snapshot(&policy.req.id, || {
             let tally = policy.tally();
             let unread = self.reader.unadmitted_file_count();
-            self.reader
-                .set_admitted_file_count(unread.saturating_sub(tally.denied_graph));
+            self.reader.set_admitted_file_count(
+                unread.saturating_sub(tally.denied_graph + tally.rules_denied_graph),
+            );
             (build(), tally)
         });
         if tally.denied > 0 {

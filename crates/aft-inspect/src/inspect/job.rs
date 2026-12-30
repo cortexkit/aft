@@ -76,18 +76,21 @@ impl JobScope {
     }
 
     /// This scope without the files that the call on this thread may not
-    /// read under `sandbox.read_deny`.
+    /// read under the sandbox or this call's read rules.
     pub fn without_denied(mut self) -> Self {
         self.denied = read_deny::current().filter(|deny| {
             std::iter::once(&self.project_root)
                 .chain(&self.roots)
-                .any(|root| !deny.below(root).is_empty())
+                .any(|root| deny.applies_below(root))
         });
         if let Some(deny) = &self.denied {
             // Requests with the same scope share a running scan by this key.
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             self.scope_hash.hash(&mut hasher);
             deny.configured().hash(&mut hasher);
+            if let Some(rules) = deny.rule_filter() {
+                rules.fingerprint().as_bytes().hash(&mut hasher);
+            }
             self.scope_hash = format!("{:016x}", hasher.finish());
         }
         self

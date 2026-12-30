@@ -81,6 +81,7 @@ pub(super) struct PlainToolRun {
     pub(super) speech_seed: Option<speech_startup::Launch>,
     pub(super) bare_name: String,
     pub(super) arguments: Value,
+    pub(super) read_rules: Option<personal_read_rules::CallRules>,
     pub(super) format_context: crate::subc_format::FormatContext,
     pub(super) tool_call_context: ToolCallContext,
     pub(super) dispatch: DispatchFn,
@@ -143,6 +144,7 @@ impl PlainToolRun {
                 speech_seed,
                 bare_name,
                 mut arguments,
+                read_rules,
                 format_context,
                 tool_call_context,
                 dispatch,
@@ -234,7 +236,11 @@ impl PlainToolRun {
                 }
             }
             let _result_body = result_body::enter(identity_for_run.tool_result_body);
-            let _display = rich_ui::display::enter(ledger_key.as_ref());
+            let private_render = read_rules
+                .as_ref()
+                .is_some_and(|rules| rules.filter().is_some())
+                && matches!(bare_name.as_str(), "outline" | "zoom");
+            let _display = rich_ui::display::enter(ledger_key.as_ref().filter(|_| !private_render));
             let _task_identity =
                 crate::bash_background::task_identity_scope(Some(identity_for_run.task_identity()));
             let observation_only = carrier_read_only::restricted(&identity_for_run);
@@ -246,7 +252,7 @@ impl PlainToolRun {
             log_ctx::with_context(Some(identity_for_run.log_session()), || {
                 // Both the tool's run and the reply's finishing use the trace.
                 let phase_trace = std::cell::RefCell::new(Some(phase_trace));
-                let display = (!tool_call_context.preview)
+                let display = (!tool_call_context.preview && !private_render)
                     .then(|| harness_display::enabled(ctx, &identity_for_run))
                     .flatten();
                 let capture = display
@@ -316,6 +322,13 @@ impl PlainToolRun {
                                 || {
                                     let mut trace = phase_trace.borrow_mut();
                                     let dispatch = |request: RawRequest, ctx: &AppContext| {
+                                        if let Some(refusal) =
+                                            read_rules.as_ref().and_then(|rules| {
+                                                rules.check_dispatched_paths(&request)
+                                            })
+                                        {
+                                            return refusal;
+                                        }
                                         // Keep ordinary status and the native disabled-shell
                                         // refusal on the usual command dispatch path.
                                         if bare_name == "bash_status"
@@ -366,6 +379,9 @@ impl PlainToolRun {
                     });
                     match outcome {
                         ToolCallOutcome::Unary(mut result) => {
+                            if let Some(rules) = &read_rules {
+                                rules.disclose(&mut result);
+                            }
                             let personal_outside_ask = identity_for_run.personal_permissions()
                                 && consent::requested_ask(&result.response).is_some();
                             if personal_outside_ask
@@ -436,7 +452,9 @@ impl PlainToolRun {
                                 );
                             }
                             let response = result.response;
-                            rich_ui::display::handler_ready(ledger_key.as_ref(), &response);
+                            if !private_render {
+                                rich_ui::display::handler_ready(ledger_key.as_ref(), &response);
+                            }
                             let _ = done.send(ToolCallCompletion {
                                 text: result.text,
                                 repeat_text: repeat_text.take(),
@@ -457,6 +475,8 @@ impl PlainToolRun {
                 crate::backup::with_request_harness(&harness, || {
                     crate::backup::with_request_run(run_id, || {
                         crate::backup::boundary::with_history_admission(admission, || {
+                            let _read_rules =
+                                read_rules.as_ref().and_then(|rules| rules.install(ctx));
                             call_policy::with_tool_call_policy(
                                 ctx,
                                 &identity_for_run,
@@ -810,6 +830,10 @@ pub(super) async fn handle_tool_call_with_capabilities(
         Ok(envelope) => envelope,
         Err(error) => return refuse_undecodable_route_request(tx, frame, &error, metrics).await,
     };
+    let read_rules = match personal_read_rules::CallRules::admit(frame, &envelope, &identity) {
+        Ok(rules) => rules,
+        Err(error) => return send_provider_error(tx, metrics, frame, error).await,
+    };
     let mut reply_budget =
         crate::blocking_wait::ReplyBudget::from_envelope(phase_trace.received_at(), &envelope);
     let request_meta = RequestFrameMeta {
@@ -952,6 +976,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
     let mut route_request = if identity.role == tool_provider::RouteRole::ToolProviderV1 {
         note_route_tool_call(&identity, metrics);
         let mut envelope = envelope;
+        if let Some(body) = envelope.as_object_mut() {
+            body.remove("read_rules");
+        }
         let handles_progress = envelope
             .as_object_mut()
             .and_then(|body| body.remove("handles_progress"))
@@ -1940,6 +1967,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 | crate::access_policy::AskRoute::Elicitation { .. }
         )
         .then(|| PlainToolRun {
+            read_rules: None,
             progress: progress.clone(),
             speech_seed: speech_launch_seed(&identity, route_id, daemon_control, routes),
             bare_name: bare_name.clone(),
@@ -2465,6 +2493,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
     let (tool_call_tx, tool_call_rx) = oneshot::channel::<ToolCallCompletion>();
     phase_trace.mark_executor_submitted();
     let plain_run = PlainToolRun {
+        read_rules,
         progress,
         speech_seed: speech_launch_seed(&identity, route_id, daemon_control, routes),
         bare_name,
