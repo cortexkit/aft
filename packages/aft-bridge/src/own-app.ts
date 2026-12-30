@@ -20,6 +20,25 @@ const MESSAGES = {
   new_plugin: "The new CortexKit plugin does this now. You can remove this one from your settings.",
 };
 
+const PACKAGES: Record<OwnApp, string> = {
+  opencode2: "@cortexkit/aft-opencode",
+  pi: "@cortexkit/aft-pi",
+};
+/** Agreed with CortexKit's new plugin. Every plugin that steps aside uses it. */
+const STEPS_ASIDE = Symbol.for("cortexkit.steps-aside/v1");
+
+/**
+ * Tell the new plugin in this process that this one does nothing. The new
+ * plugin leaves all work to an old one that the settings still list, unless
+ * the old one is named here. Without this, nobody would do the work.
+ */
+function announceStepAside(app: OwnApp): void {
+  const shared = globalThis as Record<symbol, unknown>;
+  const known = shared[STEPS_ASIDE];
+  if (known instanceof Set) known.add(PACKAGES[app]);
+  else shared[STEPS_ASIDE] = new Set([PACKAGES[app]]);
+}
+
 async function readMarker(path: string, signal: AbortSignal): Promise<unknown> {
   // Windows cannot open with O_NOFOLLOW. Only accept the regular file seen by lstat;
   // a racing link to that same file would still say exactly what Setup wrote.
@@ -135,7 +154,12 @@ export async function readOwnApp(
     });
     // Async filesystem calls can still be waiting on a mount after the deadline.
     // The signal prevents starting more work once the pending call returns.
-    return await Promise.race([decideOwnApp(app, settingsDir, now, controller.signal), deadline]);
+    const decision = await Promise.race([
+      decideOwnApp(app, settingsDir, now, controller.signal),
+      deadline,
+    ]);
+    if (decision.kind === "step-aside") announceStepAside(app);
+    return decision;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return CONTINUE;
     return { kind: "continue", debug: "Could not read Setup ownership file" };
