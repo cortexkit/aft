@@ -105,7 +105,11 @@ fn serve(mut socket: TcpStream, zip: &[u8], reply: Reply) -> io::Result<()> {
     let mut range = None;
     loop {
         line.clear();
-        if request.read_line(&mut line)? == 0 || line == "\r\n" {
+        if request.read_line(&mut line)? == 0 {
+            // A cancelled client can hang up before its request is complete.
+            return Ok(());
+        }
+        if line == "\r\n" {
             break;
         }
         if let Some(raw) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
