@@ -260,6 +260,7 @@ requires_openai_auth = false
 [mcp_servers.ck]
 command = {json.dumps(sys.argv[1])}
 args = ["subc-mcp", "shim", "--harness", "codex"]
+env_vars = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"]
 required = true
 omit_tools_from = ["deferred"]
 ''')
