@@ -442,7 +442,8 @@ mod tests {
 
         let command = "Write-Output 'hello'; exit 3";
         let text = shell_command_text(BashShell::Powershell, command);
-        assert!(text.contains("Invoke-Expression 'Write-Output ''hello''; exit 3'"));
+        assert!(text.contains("$aftCommand = 'Write-Output ''hello''; exit 3';"));
+        assert!(text.contains("Invoke-Expression $aftCommand |"));
         assert!(text.contains("finally { $aftOut.End() }"));
         let args = payload_wrapper_args([
             OsString::from("/usr/bin/pwsh"),
