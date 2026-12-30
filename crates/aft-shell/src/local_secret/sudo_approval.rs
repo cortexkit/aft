@@ -3,37 +3,28 @@
 //!
 //! The command handler checks a sudo command and answers with a [`SudoPlan`]
 //! instead of waiting for the person. The daemon shows the card outside the
-//! command's startup, keeps the approved password here under a random grant,
+//! command's startup, keeps the approved password under a random grant,
 //! and dispatches the command again with that grant. The handler then repeats
 //! every check and takes the approval once.
 //!
 //! Approvals live only in this process's memory: after a restart no grant is
 //! valid and no password is left.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use subc_protocol::scope::ScopeStamp;
 
-use super::approval::{Approved, Broker, Context, Result, SudoRequest};
+use super::approval::{Broker, Context, Result, SudoRequest};
 use super::cards::CardDb;
+pub use super::password_approval::{is_sudo_grant as is_grant, take_sudo as take};
 use super::refusal::{NothingGiven, Program, Refusal};
 use super::statement::Undoable;
 use super::sudo;
 use crate::protocol::Response;
-use crate::secret::vault::Material;
-
-/// Where the handler's answer carries the plan. Only the daemon reads it; the
-/// answer's own code and message are the ordinary refusal of a sudo command
-/// that nobody can be asked about.
-const PLAN_FIELD: &str = "sudo_approval";
-const GRANT_PREFIX: &str = "sudo_";
 
 /// Everything one approval is bound to.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SudoPlan {
     pub authorization: ScopeStamp,
     pub lifetime: ScopeStamp,
@@ -52,7 +43,7 @@ pub struct SudoPlan {
 
 /// The identity of a folder, so that a link or a new folder put in its place
 /// while the person decides isn't taken for the approved one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Folder {
     path: PathBuf,
     device: u64,
@@ -76,30 +67,7 @@ impl SudoPlan {
     /// The handler's answer to a command that passed its checks but has no
     /// approval yet.
     pub fn approval_required(&self, request_id: &str) -> Response {
-        let refusal = Refusal::SecretApprovalUnavailable;
-        let mut response = Response::error(
-            request_id,
-            refusal.code(),
-            refusal.render_for(Program::Sudo),
-        );
-        if let Ok(plan) = serde_json::to_value(self) {
-            response.data[PLAN_FIELD] = plan;
-        }
-        response
-    }
-
-    pub fn from_response(response: &Response) -> Option<Self> {
-        if response.success {
-            return None;
-        }
-        serde_json::from_value(response.data.get(PLAN_FIELD)?.clone()).ok()
-    }
-
-    /// Keep the plan from the caller when nobody can be asked after all.
-    pub fn remove_from(response: &mut Response) {
-        if let Some(data) = response.data.as_object_mut() {
-            data.remove(PLAN_FIELD);
-        }
+        super::password_approval::Plan::Sudo(self.clone()).approval_required(request_id)
     }
 
     /// The card's broker and request. Call it with the caller's identity
@@ -135,85 +103,6 @@ impl SudoPlan {
 
 fn nothing(reason: NothingGiven) -> Refusal<'static> {
     Refusal::nothing(Program::Sudo, reason)
-}
-
-struct Entry {
-    plan: SudoPlan,
-    approved: Approved<Material>,
-    may_start: Box<dyn Fn() -> bool + Send + Sync>,
-}
-
-static APPROVED: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
-
-fn approvals() -> MutexGuard<'static, Option<HashMap<String, Entry>>> {
-    APPROVED.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The waiting call's hold on an approval that has not started its command.
-/// Dropping it before the start withdraws the card and wipes the password.
-pub struct SudoGrant(String);
-
-impl SudoGrant {
-    /// `may_start` is asked once more when the command takes the approval, so a
-    /// call that ended after the person answered starts nothing.
-    pub fn new(
-        plan: SudoPlan,
-        approved: Approved<Material>,
-        may_start: impl Fn() -> bool + Send + Sync + 'static,
-    ) -> Result<Self> {
-        let mut random = [0u8; 16];
-        if getrandom::fill(&mut random).is_err() {
-            sudo::discard(approved);
-            return Err(nothing(NothingGiven::SudoNotStarted));
-        }
-        let id = format!("{GRANT_PREFIX}{:032x}", u128::from_le_bytes(random));
-        approvals().get_or_insert_default().insert(
-            id.clone(),
-            Entry {
-                plan,
-                approved,
-                may_start: Box::new(may_start),
-            },
-        );
-        Ok(Self(id))
-    }
-
-    pub fn id(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Drop for SudoGrant {
-    fn drop(&mut self) {
-        // Release the table before the entry: dropping it withdraws a card.
-        let unused = approvals()
-            .as_mut()
-            .and_then(|entries| entries.remove(&self.0));
-        sudo::discard(unused);
-    }
-}
-
-pub fn is_grant(permission: &str) -> bool {
-    permission.starts_with(GRANT_PREFIX)
-}
-
-/// Take an approval out of the table. Whoever takes it is its only owner; a
-/// second dispatch, or one for anything but the approved plan, gets nothing.
-pub fn take(id: &str, plan: &SudoPlan) -> Result<Approved<Material>> {
-    let entry = approvals()
-        .as_mut()
-        .and_then(|entries| entries.remove(id))
-        .ok_or(nothing(NothingGiven::SudoNotStarted))?;
-    let reason = if entry.plan != *plan {
-        NothingGiven::SudoCommandChanged
-    } else if (entry.may_start)() {
-        return Ok(entry.approved);
-    } else {
-        NothingGiven::SudoNotStarted
-    };
-    let refusal = entry.approved.card_log().refuse(nothing(reason));
-    sudo::discard(entry);
-    Err(refusal)
 }
 
 /// Whether the arguments of a bash call ask for sudo, before anything is checked.
@@ -346,11 +235,6 @@ pub mod test_support {
 
     /// How many approvals wait for their command to start.
     pub fn unused_approvals(session: &str) -> usize {
-        super::approvals().as_ref().map_or(0, |entries| {
-            entries
-                .values()
-                .filter(|entry| entry.plan.session == session)
-                .count()
-        })
+        super::super::password_approval::unused_sudo_approvals(session)
     }
 }

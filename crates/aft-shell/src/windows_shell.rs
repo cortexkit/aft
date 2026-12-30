@@ -101,8 +101,13 @@ impl WindowsShell {
                 // text keeps the launch subject to command, not script, policy.
                 "-Command".into(),
                 format!(
-                    "& ([scriptblock]::Create([System.IO.File]::ReadAllText({})))",
-                    powershell_single_quote(&wrapper_path.display().to_string())
+                    concat!(
+                        "$aftWrapperPath = {path}; ",
+                        "if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {{ ",
+                        "Invoke-Expression (Get-Content -LiteralPath $aftWrapperPath -Raw -Encoding UTF8 -ErrorAction Stop) ",
+                        "}} else {{ & ([scriptblock]::Create([System.IO.File]::ReadAllText($aftWrapperPath))) }}"
+                    ),
+                    path = powershell_single_quote(&wrapper_path.display().to_string())
                 ),
             ],
             WindowsShell::Posix(_) => vec![wrapper_path.display().to_string()],
@@ -1609,7 +1614,12 @@ mod tests {
                 "-NoProfile".to_string(),
                 "-NonInteractive".to_string(),
                 "-Command".to_string(),
-                r"& ([scriptblock]::Create([System.IO.File]::ReadAllText('C:\tmp\owner''s ! task.bat')))".to_string(),
+                concat!(
+                    r"$aftWrapperPath = 'C:\tmp\owner''s ! task.bat'; ",
+                    "if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { ",
+                    "Invoke-Expression (Get-Content -LiteralPath $aftWrapperPath -Raw -Encoding UTF8 -ErrorAction Stop) ",
+                    "} else { & ([scriptblock]::Create([System.IO.File]::ReadAllText($aftWrapperPath))) }"
+                ).to_string(),
             ]
         );
         assert_eq!(

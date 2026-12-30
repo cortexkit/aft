@@ -6,7 +6,7 @@ use super::*;
 use LoginProgram::{Cargo, Docker, Gh, Git, Npm};
 
 const CLOSED: ClosedLogins = ClosedLogins {
-    can_ask: true,
+    escape_advice: EscapeAdvice::from_schema(true, Some(true)),
     gh_broker: false,
     git_cards: false,
     places: None,
@@ -166,7 +166,7 @@ fn a_later_message_counts_when_the_first_does_not() {
         missed,
         MissedLogin::Program {
             program: Npm,
-            can_ask: true
+            escape_advice: CLOSED.escape_advice,
         }
     );
 }

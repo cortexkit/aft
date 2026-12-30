@@ -1,5 +1,6 @@
 import { warn } from "./active-logger.js";
 import { asCanonicalRootPath, type CanonicalRootPath } from "./lifecycle-registry.js";
+import { AftPluginRetiredError } from "./plugin-retirement.js";
 import { canonicalizeProjectRoot } from "./project-identity.js";
 import type { BgNudgeRef } from "./subc-transport.js";
 import type {
@@ -31,6 +32,8 @@ const MAX_PENDING_SESSION_STARTS = 256;
  */
 export class RevivableTransportPool implements AftTransportPool {
   private activePool: AftTransportPool | null;
+  private retiredPool: AftTransportPool | null = null;
+  private retirementCleanup: Promise<void> | undefined;
   private revival: Promise<AftTransportPool> | null = null;
   private revivalRetryDelayMs = REVIVAL_RETRY_FLOOR_MS;
   private revivalRetryNotBefore = 0;
@@ -264,6 +267,7 @@ export class RevivableTransportPool implements AftTransportPool {
     }
     this.shutdownReason = reason;
     await this.activePool?.shutdown(reason);
+    await this.retirementCleanup;
     for (const transport of this.statusTransports.values()) {
       transport.refreshStatusSubscription(null);
     }
@@ -271,6 +275,21 @@ export class RevivableTransportPool implements AftTransportPool {
 
   isShutdown(): boolean {
     return this.activePool?.isShutdown() ?? this.shutdownReason !== null;
+  }
+
+  /** Park the service pool before cleanup so new demand cannot enter it. */
+  retireActivePool(): void {
+    if (!this.activePool) return;
+    const retired = this.activePool;
+    this.retiredPool = retired;
+    this.activePool = null;
+    this.bindPoolLifecycle(null);
+    for (const transport of this.statusTransports.values()) {
+      transport.refreshStatusSubscription(null);
+    }
+    this.retirementCleanup = retired.shutdown("plugin_retired").catch((error: unknown) => {
+      warn(`Could not close the retired AFT service connection: ${String(error)}`);
+    });
   }
 
   async ensureActivePool(): Promise<AftTransportPool> {
@@ -406,11 +425,7 @@ export class RevivableTransportPool implements AftTransportPool {
     params?: Record<string, unknown>,
     options?: Parameters<AftProjectTransport["send"]>[2],
   ): Promise<Record<string, unknown>> {
-    this.getBridgeForCanonicalRoot(projectRoot);
-    const pool = await this.ensureActivePool();
-    const bridge = pool.getBridgeForCanonicalRoot?.(projectRoot) ?? pool.getBridge(projectRoot);
-    this.refreshRootStatus(projectRoot, bridge);
-    return bridge.send(command, params, options);
+    return this.dispatch(projectRoot, (bridge) => bridge.send(command, params, options));
   }
 
   async toolCallOnProject(
@@ -436,11 +451,30 @@ export class RevivableTransportPool implements AftTransportPool {
     rawArgs?: ToolCallArguments,
     options?: ToolCallOptions,
   ): Promise<ToolCallResult> {
+    return this.dispatch(projectRoot, (bridge) =>
+      bridge.toolCall(sessionId, name, rawArgs, options),
+    );
+  }
+
+  private async dispatch<T>(
+    projectRoot: CanonicalRootPath,
+    call: (bridge: AftProjectTransport) => Promise<T>,
+  ): Promise<T> {
+    const onPool = (pool: AftTransportPool) => {
+      const bridge = pool.getBridgeForCanonicalRoot?.(projectRoot) ?? pool.getBridge(projectRoot);
+      this.refreshRootStatus(projectRoot, bridge);
+      return call(bridge);
+    };
     this.getBridgeForCanonicalRoot(projectRoot);
     const pool = await this.ensureActivePool();
-    const bridge = pool.getBridgeForCanonicalRoot?.(projectRoot) ?? pool.getBridge(projectRoot);
-    this.refreshRootStatus(projectRoot, bridge);
-    return bridge.toolCall(sessionId, name, rawArgs, options);
+    if (pool !== this.retiredPool) {
+      try {
+        return await onPool(pool);
+      } catch (error) {
+        if (!(error instanceof AftPluginRetiredError) || pool !== this.retiredPool) throw error;
+      }
+    }
+    return onPool(await this.ensureActivePool());
   }
 }
 

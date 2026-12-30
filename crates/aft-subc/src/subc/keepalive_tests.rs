@@ -60,7 +60,7 @@ impl Harness {
         let storage = dir.path().join("storage");
         let (mut daemon, module) = tokio::io::duplex(128 * 1024);
         let (read, write) = tokio::io::split(module);
-        let module = std::thread::spawn(move || {
+        let module = crate::subc::task_scope_runtime::spawn_module_loop(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

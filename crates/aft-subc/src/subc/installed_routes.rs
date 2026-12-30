@@ -82,6 +82,7 @@ pub(super) struct RouteBindCompletion {
     pub(super) route: RouteChannel,
     pub(super) identity: RouteIdentity,
     pub(super) bind_root_id: ProjectRootId,
+    pub(super) bind_log: Option<bind_log::OpenedRoute>,
     pub(super) inserted_new_actor: bool,
     pub(super) configure_response: Response,
     pub(super) diagnostics_on_edit: bool,
@@ -924,10 +925,15 @@ pub(super) async fn process_route_bind_completion(
             _ => return Err(SubcError::WriterClosed),
         },
         ControlCompletion::ManagementAckWritten {
-            route, identity, ..
+            route,
+            mut identity,
+            ..
         } => {
             a0.retire(route);
             if installed_route_epochs.get(&route.channel) == Some(&route.epoch) {
+                if let Some(log) = identity.bind_log.take() {
+                    log.record(route, identity.folder.as_deref(), true);
+                }
                 on_management_install(&identity);
                 management_routes.insert(route, identity);
             }

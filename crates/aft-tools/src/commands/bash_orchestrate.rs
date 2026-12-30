@@ -488,7 +488,7 @@ pub fn format_wait_detach_message(
     hints: BashHintNames,
 ) -> String {
     format!(
-        "Foreground bash is running in background as {}\nDetached because a user message arrived.",
+        "Foreground bash is running in background as {}\nDetached because a message arrived.",
         format_background_handoff_tail(task_id, worker_session, bash_watch_available, hints)
     )
 }
@@ -1587,6 +1587,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
             sandbox_refusal::append_notices(
                 &mut output,
                 snapshot.app_launch_blocked,
+                snapshot.escape_advice,
                 snapshot.missed_login.as_ref(),
                 snapshot.saved_key_write_refused,
                 snapshot.macos_exec_refusal,
@@ -1609,6 +1610,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
             sandbox_refusal::append_notices(
                 &mut output,
                 snapshot.app_launch_blocked,
+                snapshot.escape_advice,
                 snapshot.missed_login.as_ref(),
                 snapshot.saved_key_write_refused,
                 snapshot.macos_exec_refusal,
@@ -2192,6 +2194,7 @@ mod tests {
             execution_mode: None,
             sudo_refusal: None,
             app_launch_blocked: false,
+            escape_advice: Default::default(),
             missed_login: None,
             saved_key_write_refused: false,
             secret_restart_notice_at: None,
@@ -2332,18 +2335,35 @@ mod tests {
 
     #[test]
     fn app_launch_notice_renders_once_in_foreground_and_status_below_the_output() {
-        use crate::bash_background::app_launch_block::NOTICE;
-        assert_eq!(NOTICE, "AFT's sandbox blocks opening apps, files and links from this shell. If you need it, run the command again with escape_sandbox.");
-        let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
-        let plain = foreground_result_response("plain", snapshot.clone());
-        assert!(!plain.data["output"].as_str().unwrap().contains(NOTICE));
-        snapshot.app_launch_blocked = true;
-        let foreground = foreground_result_response("blocked", snapshot.clone());
-        let output = foreground.data["output"].as_str().unwrap();
-        assert_eq!(output.matches(NOTICE).count(), 1);
-        assert!(output.contains(&format!("{NOTICE}\n[task bash-test]")));
-        crate::commands::bash_status::append_ending_notices(&mut snapshot);
-        assert_eq!(snapshot.output_preview, format!("command output\n{NOTICE}"));
+        use crate::bash_background::closed_login::EscapeAdvice;
+        const BASE: &str = "AFT's sandbox blocks opening apps, files and links from this shell.";
+        const NOTICE: &str = "AFT's sandbox blocks opening apps, files and links from this shell. If you need it, run the command again with escape_sandbox.";
+        for (offered, expected) in [
+            (true, NOTICE.to_owned()),
+            (
+                false,
+                format!("{BASE} If you need it, ask the person to run the command."),
+            ),
+        ] {
+            let mut snapshot =
+                snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
+            let plain = foreground_result_response("plain", snapshot.clone());
+            assert!(!plain.data["output"].as_str().unwrap().contains(BASE));
+            snapshot.app_launch_blocked = true;
+            snapshot.escape_advice = EscapeAdvice::from_schema(true, Some(offered));
+            let foreground = foreground_result_response("blocked", snapshot.clone());
+            let output = foreground.data["output"].as_str().unwrap();
+            assert_eq!(output.matches(BASE).count(), 1);
+            assert!(
+                output.contains(&format!("{expected}\n[task bash-test]")),
+                "{output}"
+            );
+            crate::commands::bash_status::append_ending_notices(&mut snapshot);
+            assert_eq!(
+                snapshot.output_preview,
+                format!("command output\n{expected}")
+            );
+        }
     }
 
     #[test]
@@ -2389,7 +2409,7 @@ mod tests {
 
     #[test]
     fn closed_login_notice_renders_once_in_foreground_and_status_below_the_output() {
-        use crate::bash_background::closed_login::{MissedLogin, NOTICE, WAY_OUT};
+        use crate::bash_background::closed_login::{EscapeAdvice, MissedLogin, NOTICE, WAY_OUT};
         assert_eq!(NOTICE, "AFT's sandbox keeps the person's saved logins closed to this shell, so `{program}` finds none, even if they are logged in.");
         assert_eq!(
             WAY_OUT,
@@ -2398,7 +2418,10 @@ mod tests {
         let program = aft_db::login_files::LoginProgram::Gh;
         let closed = "AFT's sandbox keeps the person's saved logins closed to this shell, so `gh` finds none, even if they are logged in.";
         for can_ask in [true, false] {
-            let missed = MissedLogin::Program { program, can_ask };
+            let missed = MissedLogin::Program {
+                program,
+                escape_advice: EscapeAdvice::from_schema(can_ask, Some(can_ask)),
+            };
             let line = if can_ask {
                 format!("{closed} {WAY_OUT}")
             } else {
@@ -2426,7 +2449,7 @@ mod tests {
         let mut snapshot = snapshot("listing", false, None, BgTaskStatus::Completed, Some(0));
         snapshot.missed_login = Some(MissedLogin::Place {
             place: "~/.ssh".into(),
-            can_ask: false,
+            escape_advice: Default::default(),
         });
         let foreground = foreground_result_response("closed", snapshot.clone());
         let output = foreground.data["output"].as_str().unwrap();
@@ -2441,14 +2464,14 @@ mod tests {
 
     #[test]
     fn program_floor_hint_replaces_the_old_line_in_foreground_and_status() {
-        use crate::bash_background::closed_login::MissedLogin;
+        use crate::bash_background::closed_login::{EscapeAdvice, MissedLogin};
         let line = "The login of `vercel` is closed to commands in the sandbox. Start `vercel` by its name, without a path: the person is asked, and only it runs outside.";
         let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
         snapshot.missed_login = Some(MissedLogin::ProgramFloor {
             floor_program: "vercel".into(),
             socket: false,
             by_name: true,
-            can_ask: true,
+            escape_advice: EscapeAdvice::from_schema(true, Some(true)),
         });
         let foreground = foreground_result_response("closed", snapshot.clone());
         assert_eq!(
@@ -3203,7 +3226,7 @@ mod tests {
     fn wait_detach_message_mentions_user_message() {
         assert_eq!(
             format_wait_detach_message("bash-123", false, false, CATALOG),
-            "Foreground bash is running in background as bash-123. A completion reminder will be delivered automatically; use bash_status({ taskId: \"bash-123\" }) to inspect output or bash_kill({ taskId: \"bash-123\" }) to terminate.\nDetached because a user message arrived."
+            "Foreground bash is running in background as bash-123. A completion reminder will be delivered automatically; use bash_status({ taskId: \"bash-123\" }) to inspect output or bash_kill({ taskId: \"bash-123\" }) to terminate.\nDetached because a message arrived."
         );
     }
 
@@ -3357,7 +3380,7 @@ mod tests {
             with_watch[2]
         );
         assert!(
-            with_watch[2].ends_with("Detached because a user message arrived."),
+            with_watch[2].ends_with("Detached because a message arrived."),
             "{}",
             with_watch[2]
         );

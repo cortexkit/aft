@@ -5,6 +5,9 @@ use super::{
 use serde_json::{json, Value};
 use std::process::Command;
 
+#[path = "nothing_to_check.rs"]
+mod nothing_to_check;
+
 fn assert_no_analysis(response: &Value, file: &str, language: &str, scope_files: u64) {
     assert_eq!(response["success"], true, "{response:#}");
     assert_eq!(response["scope_files"], scope_files, "{response:#}");

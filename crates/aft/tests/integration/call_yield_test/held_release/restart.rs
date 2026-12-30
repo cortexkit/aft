@@ -275,7 +275,7 @@ fn held_release_after_aft_restarts_is_the_live_handoff_reply() {
         let text = released["content"][0]["text"].as_str().unwrap();
         assert!(text.contains(&task), "{text}");
         assert!(
-            text.contains("Detached because a user message arrived.")
+            text.contains("Detached because a message arrived.")
                 && text.contains("(the `timeout` you passed)"),
             "the release must name the task's kill deadline: {text}"
         );

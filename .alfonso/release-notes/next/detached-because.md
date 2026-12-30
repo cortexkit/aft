@@ -1,0 +1,1 @@
+- A command that AFT hands to the background because of an urgent notice no longer says that you wrote a message.

@@ -1,0 +1,1 @@
+- **You choose what "Always allow" covers:** when a Fonso asks about a file, the card offers the folders above it, and you pick one with the mouse, the arrow keys or a tap. The project around the file is suggested. Needs the next version of Approvals and of your app.

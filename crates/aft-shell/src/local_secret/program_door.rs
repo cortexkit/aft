@@ -47,9 +47,11 @@ pub fn clone_transport_for_test(connection: &Connection) -> Result<std::os::unix
 }
 pub(crate) use launch::DoorLaunch;
 pub use shim_policy::should_ask;
+pub(crate) use shims::is_task_shims;
 pub use shims::{dispatch_managed_gh, dispatch_shim};
 pub(crate) use supervisor::Receipt;
 pub use supervisor::{run_supervisor, PreparedStart, SUPERVISOR_ARG};
+pub(crate) use target::file_identity;
 pub use target::{check_directory, FileIdentity, ProgramIdentity};
 pub use wire::{
     read_reply, write_request, End, Environment, EnvironmentNames, Reply, Request, Stop, WriteError,

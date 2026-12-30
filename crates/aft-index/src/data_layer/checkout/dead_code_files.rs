@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use aft_store::content::{CallSymbols, ContentRecord};
+use aft_store::content::{CallSymbols, ContentRecord, EncodedRecord};
 
 use super::{FileResolution, ParseBlob, PathKind, ViewGraphFiles};
 use crate::callgraph_store::join::dispatch::declared::DeclaredMethods;
@@ -12,9 +12,10 @@ use crate::callgraph_store::join::BlobRef;
 use crate::data_layer::dead_code_graph::CallGraphFiles;
 
 impl ViewGraphFiles<'_> {
-    /// A refreshed file without its own parse uses the publication's.
-    fn refreshed_parse(&self, path: &str) -> Option<&Arc<ParseBlob>> {
-        self.refreshed?.replaced.get(path)?.parse.as_ref()
+    /// Only changed files need their own record; other refreshed files
+    /// still use the publication's parse.
+    fn refreshed_parse(&self, path: &str) -> Option<&EncodedRecord> {
+        self.refreshed?.records.get(path).map(Arc::as_ref)
     }
 }
 
@@ -49,8 +50,9 @@ impl CallGraphFiles for ViewGraphFiles<'_> {
     }
 
     fn parse(&self, path: &str) -> Result<Arc<ParseBlob>, String> {
-        if let Some(parse) = self.refreshed_parse(path) {
-            return Ok(Arc::clone(parse));
+        if let Some(record) = self.refreshed_parse(path) {
+            return super::conversion::decode_parse(record)
+                .map_err(|error| format!("{path}: changed content record: {error}"));
         }
         self.published
             .parse_of(path)
@@ -59,23 +61,26 @@ impl CallGraphFiles for ViewGraphFiles<'_> {
     }
 
     fn call_symbols(&self, path: &str) -> Result<CallSymbols, String> {
-        if let Some(parse) = self.refreshed_parse(path) {
-            return Ok(CallSymbols {
-                language: parse.language.clone(),
-                symbols: parse
-                    .symbols
-                    .iter()
-                    .map(crate::data_layer::content::symbol)
-                    .collect(),
-                entry_point_symbols: parse.entry_point_symbols.clone(),
-            });
+        if let Some(record) = self.refreshed_parse(path) {
+            return ContentRecord::call_symbols_of(&record.surface)
+                .map_err(|error| format!("{path}: changed content record: {error}"))?
+                .ok_or_else(|| format!("{path}: its changed record is not a parse"));
         }
         self.published.call_symbols_of(path)
     }
 
     fn call_references(&self, path: &str) -> Result<Cow<'_, [BlobRef]>, String> {
-        if let Some(parse) = self.refreshed_parse(path) {
-            return Ok(Cow::Borrowed(&parse.refs));
+        if let Some(record) = self.refreshed_parse(path) {
+            let references = ContentRecord::call_references_of(&record.body)
+                .map_err(|error| format!("{path}: changed content record: {error}"))?;
+            return references
+                .into_iter()
+                .map(|reference| {
+                    crate::data_layer::content::blob_reference(reference)
+                        .map_err(|error| error.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Cow::Owned);
         }
         self.published.call_references_of(path).map(Cow::Owned)
     }

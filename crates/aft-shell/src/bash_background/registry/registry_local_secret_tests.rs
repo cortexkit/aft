@@ -137,6 +137,56 @@ pub(super) fn local_proxy_test_call() -> crate::local_secret::eligibility::Eligi
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn timeout_kill_keeps_its_outcome_when_helper_shutdown_makes_the_command_exit() {
+    use crate::local_secret::{helper::Listener, refusal::Program};
+
+    let registry = BgTaskRegistry::default();
+    registry.inner.shutdown.store(true, Ordering::SeqCst);
+    let root = tempfile::tempdir().unwrap();
+    let sockets = tempfile::tempdir_in(crate::local_secret::helper::socket_parent()).unwrap();
+    let listener = Listener::bind(
+        sockets.path(),
+        Program::Ssh,
+        Arc::new(|_, _| Ok(())),
+        Arc::new(|_| Box::pin(async { Ok(()) })),
+    )
+    .unwrap();
+    let endpoint = listener.endpoint().display().to_string();
+    let command = format!("while [ -S '{endpoint}' ]; do sleep 0.01; done; exit 1");
+    let task_id = spawn_unsandboxed_for_kill_test(&registry, root.path(), &command);
+    registry
+        .attach_local_secret_listener(&task_id, listener)
+        .unwrap();
+    let task = registry.task_for_test(&task_id).unwrap();
+    let (reached, release) = install_kill_signal_gate_for_test(&task_id);
+    let killer_registry = registry.clone();
+    let killer_task_id = task_id.clone();
+    let killer =
+        std::thread::spawn(move || killer_registry.kill_for_timeout(&killer_task_id, "session"));
+    reached.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    // Let the command report its exit after helper revocation, with the kill
+    // paused before it can send a signal.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(marker) = read_exit_marker(&task.paths).unwrap() {
+            assert_eq!(marker, ExitMarker::Code(1));
+            break;
+        }
+        assert!(Instant::now() < deadline, "command did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    release.send(()).unwrap();
+
+    killer.join().unwrap().unwrap();
+    let outcome = registry.status(&task_id, "session", None, None, 0).unwrap();
+    assert_eq!(outcome.info.status, BgTaskStatus::TimedOut);
+    assert_eq!(outcome.exit_code, Some(124));
+    assert!(!outcome.timeout_waiting_on_local_approval);
+}
+
 #[test]
 fn local_proxy_failed_launch_rolls_back_registered_listener_signer_and_bundle() {
     let directory = tempfile::tempdir().unwrap();
@@ -209,7 +259,7 @@ fn local_proxy_failed_launch_rolls_back_registered_listener_signer_and_bundle() 
     let (bundle, signer) = runtime.resources();
     assert!(!signer, "a retained owner still holds the signing key");
     assert!(!bundle.exists());
-    assert!(std::net::TcpStream::connect(runtime.address()).is_err());
+    assert!(!runtime.is_listening());
     assert!(
         !bundle.with_file_name("git-ca-key.pem").exists(),
         "signer must never be serialized"
@@ -385,7 +435,7 @@ fn local_proxy_failed_pty_setup_rolls_back_registered_resources() {
     let (bundle, signer) = runtime.resources();
     assert!(!bundle.exists());
     assert!(!signer);
-    assert!(std::net::TcpStream::connect(runtime.address()).is_err());
+    assert!(!runtime.is_listening());
 }
 
 #[cfg(windows)]

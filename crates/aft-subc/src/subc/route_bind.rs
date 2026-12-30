@@ -463,11 +463,9 @@ pub(super) async fn handle_route_bind_completion(
             replay_key.session
         );
     }
-    log::info!(
-        "subc attach: route {} bound to root {}",
-        completion.route,
-        completion.bind_root_id.as_path().display()
-    );
+    if let Some(log) = completion.bind_log {
+        log.record(route_id, Some(completion.bind_root_id.as_path()), false);
+    }
     Ok(())
 }
 
@@ -751,23 +749,9 @@ pub(super) async fn handle_control_request(
             } else {
                 harness_forces_untrusted(&identity.harness)
             };
-            bind_log::consumer_capabilities(
-                &principal,
-                &identity.harness,
-                consumer_capabilities.as_deref().unwrap_or_default(),
-            );
-            // Whether the daemon stamped this bind with a scope decides what a
-            // tool call without a preset gets (refused when scoped, the
-            // unscoped default otherwise), so every bind says which it was.
-            log::info!(
-                "subc route bind: channel={route_channel} epoch={epoch} harness={} session={} scope={} role_versions={}",
-                identity.harness,
-                identity.session,
-                scope.as_ref().map_or_else(
-                    || "none".to_string(),
-                    |stamp| format!("{:?}", stamp.kind).to_lowercase()
-                ),
-                if role_versions.is_some() { "declared" } else { "none" }
+            tracing::debug!(
+                route = %route_id, harness = %identity.harness, session = %identity.session,
+                "subc received a route bind"
             );
             if epoch == 0 {
                 return send_route_bind_error(
@@ -836,6 +820,14 @@ pub(super) async fn handle_control_request(
             }
 
             let bind_trust = trust_for_bind(&identity.harness, &principal);
+            let bind_log = bind_log::OpenedRoute::new(
+                &identity,
+                &principal,
+                bind_trust,
+                scope.as_ref(),
+                role_versions.is_some(),
+                consumer_capabilities.as_deref().unwrap_or_default(),
+            );
             if installed_route_epochs
                 .get(&route_channel)
                 .is_some_and(|installed| *installed >= epoch)
@@ -1084,6 +1076,7 @@ pub(super) async fn handle_control_request(
                                 scope,
                                 admission,
                                 lifetime: ManagementRouteLifetime::default(),
+                                bind_log: Some(bind_log),
                             },
                             corr: frame.header.corr,
                         },
@@ -1273,15 +1266,6 @@ pub(super) async fn handle_control_request(
             let held_release = cortexkit_role_tool_provider::consumer_reads_held_release_v1(
                 consumer_capabilities.as_deref(),
             );
-            log::info!(
-                "subc attach: route {} harness={} principal={} trust={} elicitation={}",
-                route_channel,
-                bind_harness,
-                principal_label(&principal),
-                bind_trust.label(),
-                consumer_elicitation_capable
-            );
-
             // Gated binds use only the daemon's effective view. Older daemons
             // keep observing local files; neither accepts config text from the caller.
             let (user_settings, project) =
@@ -1475,7 +1459,6 @@ pub(super) async fn handle_control_request(
                     let output_identity = route_identity.clone();
                     Arc::new(move |ctx| {
                         let configure = || {
-                            let bind_started = Instant::now();
                             job_snapshot.store(0, Ordering::Release);
                             let response = installed_routes::configure_for_bind(
                                 dispatch,
@@ -1511,11 +1494,7 @@ pub(super) async fn handle_control_request(
                             }
                             ctx.begin_configure_ack_phase("bind_response_ready");
                             let timings = ctx.configure_ack_phase_snapshot();
-                            if bind_started.elapsed() >= Duration::from_secs(1) {
-                                log::info!("subc attach: bind configure finished: {timings}");
-                            } else {
-                                log::debug!("subc attach: bind configure finished: {timings}");
-                            }
+                            tracing::debug!(%timings, "subc attach: bind configure finished");
                             response
                         };
                         log_ctx::with_issuer(
@@ -1571,6 +1550,7 @@ pub(super) async fn handle_control_request(
                     route: route_key(completion_route_channel, epoch),
                     identity: completion_identity,
                     bind_root_id: completion_root,
+                    bind_log: Some(bind_log),
                     inserted_new_actor,
                     configure_response,
                     gh_shim_enabled: applied_gh_shim.load(Ordering::Acquire),

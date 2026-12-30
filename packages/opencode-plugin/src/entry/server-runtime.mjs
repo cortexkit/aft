@@ -1,4 +1,4 @@
-import { acquireBridge, captureEditRegistration, getStandaloneBridgeOwner, releaseBridge } from "@cortexkit/aft-bridge";
+import { acquireBridge, captureEditRegistration, getStandaloneBridgeOwner, notifyPluginRetirementOnce, pluginRetirementNotice, releaseBridge } from "@cortexkit/aft-bridge";
 import { Cause, Effect } from "effect";
 
 import {
@@ -103,6 +103,8 @@ async function bootLocation(context, location, dependencies) {
   const subcWakes = config.subc?.connection_file?.trim()
     ? consumers.subcWakes?.(() => pool, directory)
     : undefined;
+  let markRetired;
+  const retirement = new Promise((resolve) => { markRetired = resolve; });
   let liveConfigReload;
   try {
   pool = await dependencies.acquireBridge(directory, {
@@ -119,10 +121,15 @@ async function bootLocation(context, location, dependencies) {
       }),
       ...consumers.bridgeOptions,
     },
-    configOverrides: config.subc?.connection_file?.trim()
-      ? environment.configOverrides
-      : { ...environment.configOverrides, retain_unrouted_completions: true },
+    configOverrides: { ...environment.configOverrides, retain_unrouted_completions: true },
     subcConnectionFile: config.subc?.connection_file,
+    pluginRetirement: {
+      resolveBinary: () => dependencies.resolveBinary(pluginVersion),
+      notify: () => {
+        markRetired();
+        notifyPluginRetirementOnce("opencode2", () => notify(pluginRetirementNotice(true)));
+      },
+    },
     ...consumers.transportOptions,
     ...subcWakes?.handlers,
   });
@@ -174,7 +181,7 @@ async function bootLocation(context, location, dependencies) {
     },
     notify,
   });
-  return { consumers, pool, tools, liveConfigReload, toolContext, directory, config, registeredTools, subcWakes };
+  return { consumers, pool, tools, liveConfigReload, toolContext, directory, config, registeredTools, subcWakes, retirement };
   } catch (error) {
     // Boot failures precede finalizer ownership, so unwind every acquired resource here.
     await Promise.allSettled([
@@ -330,18 +337,19 @@ export function makeServerEffect(overrides = {}) {
         runtime.registeredTools,
         runtime.toolContext.hashlineEffective,
       );
+      const usesSubc = Boolean(runtime.config.subc?.connection_file?.trim());
+      const retired = Effect.promise(() => runtime.retirement);
       if (runtime.subcWakes) {
-        yield* Effect.forkScoped(recoverV2SubcSessions(
-          context,
-          runtime.directory,
-          runtime.subcWakes.restoreSession,
+        yield* Effect.forkScoped(Effect.raceFirst(
+          recoverV2SubcSessions(context, runtime.directory, runtime.subcWakes.restoreSession),
+          retired,
         ));
-      } else if (!runtime.config.subc?.connection_file?.trim() && runtime.consumers.registerSession) {
-        yield* Effect.forkScoped(recoverV2StandaloneSessions(
-          context,
-          runtime.pool,
-          runtime.consumers.registerSession,
-        ));
+      }
+      if (runtime.consumers.registerSession) {
+        const recoverStandalone = recoverV2StandaloneSessions(
+          context, runtime.pool, runtime.consumers.registerSession,
+        );
+        yield* Effect.forkScoped(usesSubc ? Effect.andThen(retired, recoverStandalone) : recoverStandalone);
       }
     });
   };

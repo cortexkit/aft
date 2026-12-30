@@ -113,6 +113,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
         "budget.exhausted()",
         "references.len() < MAX_REFERENCES_PER_FILE",
         "copy_value(value, self.text_left, budget)",
+        "capabilities.len().min(8)",
         ".take(",
         "truncate(",
         "size >= BODY_LIMIT",

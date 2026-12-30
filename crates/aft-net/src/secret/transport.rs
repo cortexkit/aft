@@ -90,6 +90,25 @@ struct ConnectionConfig {
     timeout: Duration,
 }
 
+const SECRET_CANCEL: &str = "secret.cancel";
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn require_program_input(consumer: &SubcConsumer) -> Result<(), Failure> {
+    use crate::local_secret::statement::program_input::CAPABILITY;
+    let listed = aft_base::protocol::module_list::listed_module(consumer, workers_choice::VAULT)
+        .await
+        .map_err(|error| Failure::call(Stage::RouteOpen, &error))?;
+    if listed.is_some_and(|module| {
+        module
+            .capabilities
+            .is_some_and(|caps| caps.provides.iter().any(|name| name == CAPABILITY))
+    }) {
+        Ok(())
+    } else {
+        Err(Failure::local(Stage::ProgramInputCapability))
+    }
+}
+
 // Both scoped secret use and daemon-owned manifest delivery use the attested
 // claustrum management surface. A manifest watch deliberately has no agent scope.
 async fn open_vault_route(
@@ -277,6 +296,9 @@ impl SubcSecretUseTransport {
         if method == SECRET_USE && !target_allowed(&params) {
             return Err(Failure::local(Stage::TargetRefused));
         }
+        if method == SECRET_CANCEL {
+            require_program_input(consumer).await?;
+        }
         Self::send_scoped(config, consumer, params, test_principal, method, deadline).await
     }
 
@@ -290,6 +312,9 @@ impl SubcSecretUseTransport {
         let params = request.to_params();
         let method = if request.is_ssh_sign() {
             "secret.ssh_sign"
+        } else if request.is_program_input() {
+            require_program_input(consumer).await?;
+            SECRET_USE
         } else if params["name"] == "sudo" && params["target"]["program"] == "sudo" {
             SECRET_USE
         } else {
@@ -565,6 +590,29 @@ fn aft_identity_available() -> bool {
 }
 
 impl SecretUseTransport for SubcSecretUseTransport {
+    fn secret_cancel(
+        &self,
+        request: &crate::local_secret::statement::Request,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        let params = request
+            .program_input_cancel()
+            .ok_or("not a program-input start")?;
+        #[cfg(any(test, feature = "test-support"))]
+        let test_principal = self.test_principal.clone();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let test_principal = None;
+        if test_principal.is_none() && !aft_identity_available() {
+            return Err("vault route unavailable".into());
+        }
+        // A cancel must be able to pass a secret.use that still awaits its reply.
+        let mut cancel = self.clone();
+        cancel.worker = Arc::default();
+        cancel.timeout = self.timeout.min(CANCEL_TIMEOUT);
+        cancel
+            .dispatch_work(SECRET_CANCEL, params, test_principal)
+            .map_err(|_| "vault cancel did not answer".into())
+    }
+
     fn secret_local_use(
         &self,
         request: &crate::local_secret::statement::Request,

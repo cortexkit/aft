@@ -133,6 +133,7 @@ pub(super) fn append_ending_notices(
     sandbox_refusal::append_notices(
         output_preview,
         metadata.app_launch_blocked,
+        crate::bash_background::closed_login::EscapeAdvice::for_task(metadata),
         metadata.missed_login.as_ref(),
         metadata.sandbox_saved_key_raised && metadata.saved_key_write_refused,
         metadata.macos_exec_refusal,

@@ -21,7 +21,7 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("ast_replace", ToolVersion::new(1, 2, 0)),
     ("ast_search", ToolVersion::new(1, 2, 0)),
     // Bash briefly served major 2 and rolled it back. Do not revive its pins.
-    ("bash", ToolVersion::new(3, 1, 1)),
+    ("bash", ToolVersion::new(3, 2, 0)),
     ("bash_kill", INITIAL),
     ("bash_status", ToolVersion::new(1, 1, 0)),
     ("bash_watch", ToolVersion::new(1, 1, 0)),
@@ -120,6 +120,23 @@ pub(in crate::subc) fn current_pin_tools() -> impl Iterator<Item = &'static Cata
             ]
             .into_iter()
             .flatten()
+        })
+}
+
+/// A same-major call can carry an older or unknown digest. Only an exact
+/// match tells us which arguments the caller's shell schema advertised.
+pub(in crate::subc) fn shell_pin_has_escape(encoded: &str) -> Option<bool> {
+    let pin = VersionedSchemaPin::parse(encoded).ok()?;
+    let name = crate::tool_gate::canonical_tool_name(pin.tool()).unwrap_or(pin.tool());
+    if !matches!(name, "bash" | "powershell") {
+        return None;
+    }
+    current_pin_tools()
+        .find(|tool| tool.name == name && tool.schema_digest == digest(&pin))
+        .map(|tool| {
+            tool.input_schema["properties"]
+                .get("escape_sandbox")
+                .is_some()
         })
 }
 

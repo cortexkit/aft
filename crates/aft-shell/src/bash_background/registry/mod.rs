@@ -736,6 +736,7 @@ pub struct BgTaskSnapshot {
     pub sudo_refusal: Option<crate::local_secret::refusal::SudoRefusal>,
     #[serde(skip_serializing_if = "is_false")]
     pub app_launch_blocked: bool,
+    pub escape_advice: super::closed_login::EscapeAdvice,
     #[serde(skip)]
     pub missed_login: Option<super::closed_login::MissedLogin>,
     #[serde(skip)]
@@ -942,6 +943,7 @@ struct TerminalOutputCache {
     recovery: Option<RecoveryContext>,
     /// Computed once with the render, so status polls never rescan stderr.
     read_only_note: Option<String>,
+    git_conflict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

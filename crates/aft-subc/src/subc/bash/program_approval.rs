@@ -124,7 +124,7 @@ pub(super) fn may_ask_about_returned_files(
 /// questions from that: its command is treated like any other of the session.
 pub(super) fn waits_only_for_returned_files(arguments: &Value) -> bool {
     #[cfg(unix)]
-    return !consent::sudo::requested(arguments);
+    return !consent::password::requested(arguments);
     #[cfg(not(unix))]
     {
         let _ = arguments;
@@ -135,14 +135,14 @@ pub(super) fn waits_only_for_returned_files(arguments: &Value) -> bool {
 /// The refusal of a call that needs the person but can't be held for them.
 fn consent_refusal(response: Response) -> Response {
     #[cfg(unix)]
-    let response = consent::sudo::without_plan(response);
+    let response = consent::password::Plan::without_plan(response);
     response
 }
 
 /// Whether only the person's approval card may put this grant on a call.
 fn from_card(grant: &str) -> bool {
     #[cfg(unix)]
-    if consent::sudo::is_grant(grant) {
+    if consent::password::is_sudo_grant(grant) || consent::password::is_input_grant(grant) {
         return true;
     }
     grant.starts_with("esc_")
@@ -151,8 +151,8 @@ fn from_card(grant: &str) -> bool {
 /// The grants an approved rerun carries. A first-party head without a run
 /// owner answers the shell scanner's asks itself and retries with those
 /// grants in its own arguments; they are kept beside the approved grants so
-/// the rerun still passes the scanner. An escape or sudo grant comes only from
-/// the person's approval card, so the head's own entries of those are dropped.
+/// the rerun still passes the scanner. Password calls only carry grants from
+/// the daemon. The initial caller cannot grant itself an exit from the sandbox.
 /// Every other caller reruns with the approved grants alone.
 pub(super) fn rerun_grants(
     approved: Vec<String>,
@@ -160,6 +160,14 @@ pub(super) fn rerun_grants(
     head: bool,
 ) -> Vec<String> {
     let mut grants = approved;
+    #[cfg(unix)]
+    let head = head
+        && args.get("sudo").is_none_or(Value::is_null)
+        && !aft_engine::local_secret::password_approval::is_input_command(
+            args.get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
     if head {
         let own: Vec<String> = args
             .get("permissions_granted")
@@ -393,16 +401,17 @@ pub(super) fn submit(
             )
         );
         #[cfg(unix)]
-        let sudo_card = consent::sudo::plan(&first.0).is_some();
+        let password_card = consent::password::Plan::from_response(&first.0).is_some();
         #[cfg(not(unix))]
-        let sudo_card = false;
+        let password_card = false;
         // A program's question about a file has its own handling already.
         let file_card = identity.run_owner.is_none() && consent::requested_ask(&first.0).is_some();
-        let needs_permission = needs_permission || sudo_card || file_card;
+        let needs_permission = needs_permission || password_card || file_card;
         // The held reply tells the caller that the result comes later. A
         // caller that never announced support for it would take it for the
         // command's result, so its request stays open while the card waits.
-        let reply_held = call_key.is_some() && (!(sudo_card || file_card) || identity.held_reply);
+        let reply_held =
+            call_key.is_some() && (!(password_card || file_card) || identity.held_reply);
         if needs_permission {
             if let Err(terminal_owned) = approval.wait_for_permission() {
                 let result = (!terminal_owned).then(|| {

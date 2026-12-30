@@ -31,6 +31,8 @@ use super::super::wire::Target;
 const GOLDENS: &str = include_str!("../../tests/fixtures/secret/secret-use-v1.jsonl");
 pub const NONCE: &str = "fake-aft-launch-nonce";
 
+pub type ReplyBytes = zeroize::Zeroizing<Vec<u8>>;
+
 type PendingKey = (String, String, String, String, String);
 
 pub fn golden(index: usize) -> Value {
@@ -79,6 +81,8 @@ pub struct State {
     pub advertises_workers_choice: bool,
     pub rejects_workers_choice: bool,
     pub catalog_asks: usize,
+    pub advertises_program_input: bool,
+    pub cancels: Vec<(Value, Value)>,
     filed: HashSet<PendingKey>,
     approved: HashSet<PendingKey>,
     pub(super) pending: HashMap<PendingKey, Value>,
@@ -434,6 +438,7 @@ impl FakeClaustrum {
                                 if subc_transport::authenticate_server(&mut stream, &key, &daemon_id, "0.39.0", Duration::from_secs(2)).await.is_err() { return; }
                                 state.lock().unwrap().connections += 1;
                                 let mut principal = String::new();
+                                let mut scope = Value::Null;
                                 while let Ok(Some(request)) = aft_base::subc_fake::read_frame(&mut stream).await {
                                     if request.header.ty == FrameType::Ping {
                                         let pong = Frame::build(FrameType::Pong, flags(), 0, 0, request.header.corr, Vec::new()).unwrap();
@@ -447,11 +452,9 @@ impl FakeClaustrum {
                                         let mut state = state.lock().unwrap();
                                         state.catalog_asks += 1;
                                         if state.hold_catalog { continue; }
-                                        let provides = if state.advertises_workers_choice {
-                                            json!(["secret-workers-choice/v1"])
-                                        } else {
-                                            json!([])
-                                        };
+                                        let mut provides = Vec::new();
+                                        if state.advertises_workers_choice { provides.push("secret-workers-choice/v1"); }
+                                        if state.advertises_program_input { provides.push("program-input/v1"); }
                                         let listed = json!([{"module_id":"claustrum", "state":"running", "roles":[], "control_ops":[], "capabilities":{"provides":provides, "requires":[], "must_never_reach":[]}}]);
                                         (aft_base::subc_fake::catalog_reply(&value, 1, &listed), false)
                                     } else if value["op"] == "route.open" {
@@ -463,6 +466,7 @@ impl FakeClaustrum {
                                             (state.hold_open, state.open_error.clone())
                                         };
                                         if hold { continue; }
+                                        scope = value["scope"].clone();
                                         if value["consumer_identity"]["launch_nonce"] == NONCE {
                                             principal = value["consumer_identity"]["module_id"].as_str().unwrap().into();
                                         }
@@ -470,6 +474,15 @@ impl FakeClaustrum {
                                             Some(error) => (error, true),
                                             None => (json!({"op":"route.open","route_channel":7,"route_epoch":1}), false),
                                         }
+                                    } else if value["method"] == "secret.cancel" {
+                                        let params = value["params"].clone();
+                                        let mut state = state.lock().unwrap();
+                                        let stamp = &params["stamp"];
+                                        let matching_scope = !scope.is_null() && ["owner", "ref", "scope_epoch"].iter().all(|key| scope[*key] == stamp[*key]);
+                                        let first = !state.cancels.iter().any(|(previous_scope, previous)| *previous_scope == scope && previous == &params);
+                                        state.cancels.push((scope.clone(), params));
+                                        let status = if matching_scope && first { "cancelled" } else { "not_open" };
+                                        (json!({"result":{"status":status}}), false)
                                     } else if value["method"] == "secret.targets" {
                                         let mut state = state.lock().unwrap();
                                         state.port_asks += 1;

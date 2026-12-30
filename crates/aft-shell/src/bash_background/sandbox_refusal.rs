@@ -7,7 +7,7 @@
 
 use super::app_launch_block;
 use super::buffer::{BgBuffer, StreamKind};
-use super::closed_login::{self, MissedLogin};
+use super::closed_login::{self, EscapeAdvice, MissedLogin};
 use super::persistence::PersistedTask;
 use super::saved_key_write;
 
@@ -176,10 +176,7 @@ impl Found {
         {
             return Self::default();
         }
-        let can_ask = metadata
-            .closed_logins
-            .as_ref()
-            .is_some_and(|closed| closed.can_ask);
+        let can_ask = EscapeAdvice::for_task(metadata).has_argument();
         // The exact crash line is proof enough. A chain such as
         // `git commit; git log` ends well although the commit crashed.
         if windows_msys {
@@ -237,6 +234,7 @@ pub(super) fn record(metadata: &mut PersistedTask, buffer: &BgBuffer, enforced: 
 pub fn append_notices(
     output: &mut String,
     app_launch_blocked: bool,
+    escape_advice: EscapeAdvice,
     missed_login: Option<&MissedLogin>,
     saved_key_write_refused: bool,
     macos_exec_refusal: Option<MacosExecRefusal>,
@@ -246,7 +244,7 @@ pub fn append_notices(
 ) {
     use crate::local_secret::refusal::append_ending_line;
     if app_launch_blocked {
-        append_ending_line(output, app_launch_block::NOTICE, trailer);
+        append_ending_line(output, &app_launch_block::notice(escape_advice), trailer);
     }
     if let Some(missed) = missed_login {
         append_ending_line(output, &missed.notice(), trailer);

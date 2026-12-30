@@ -205,7 +205,7 @@ impl AtLaunchPrograms {
         metadata: &PersistedTask,
         lines: &[String],
         enforced: &Enforced,
-        can_ask: bool,
+        escape_advice: super::EscapeAdvice,
     ) -> Option<MissedLogin> {
         let project = metadata
             .project_root
@@ -296,7 +296,7 @@ impl AtLaunchPrograms {
             floor_program: program.into(),
             socket: kind,
             by_name,
-            can_ask,
+            escape_advice,
         })
     }
 }
@@ -333,7 +333,12 @@ fn absolute_paths(line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-pub(super) fn notice(program: &str, socket: bool, by_name: bool, can_ask: bool) -> String {
+pub(super) fn notice(
+    program: &str,
+    socket: bool,
+    by_name: bool,
+    advice: super::EscapeAdvice,
+) -> String {
     if socket {
         let service = match program {
             "docker" | "docker-compose" => "Docker",
@@ -347,19 +352,20 @@ pub(super) fn notice(program: &str, socket: bool, by_name: bool, can_ask: bool) 
             "virsh" => "libvirt",
             _ => program,
         };
+        let line = format!("{service} is closed to commands in the sandbox.");
         return if by_name {
-            format!("{service} is closed to commands in the sandbox. Start `{program}` by its name, without a path: the person is asked, and only it runs outside. If another program talks to {service} itself, ask for the whole command with `escape_sandbox`.")
+            let line = format!("{line} Start `{program}` by its name, without a path: the person is asked, and only it runs outside.");
+            if advice.has_argument() {
+                format!("{line} If another program talks to {service} itself, ask for the whole command with `escape_sandbox`.")
+            } else {
+                advice.explain(line, "")
+            }
         } else {
-            format!("{service} is closed to commands in the sandbox. Ask for the whole command with `escape_sandbox`.")
+            advice.explain(line, "Ask for the whole command with `escape_sandbox`.")
         };
     }
     if by_name {
         return format!("The login of `{program}` is closed to commands in the sandbox. Start `{program}` by its name, without a path: the person is asked, and only it runs outside.");
     }
-    let mut line = NOTICE.replace("{program}", program);
-    if can_ask {
-        line.push(' ');
-        line.push_str(WAY_OUT);
-    }
-    line
+    advice.explain(NOTICE.replace("{program}", program), WAY_OUT)
 }

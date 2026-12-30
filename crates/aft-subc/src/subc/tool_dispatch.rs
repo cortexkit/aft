@@ -1388,6 +1388,16 @@ pub(super) async fn handle_tool_call_with_capabilities(
     );
     format_context.bash_watch_available =
         Some(role.has_bash_watch() && reply_availability.offers("bash_watch"));
+    if matches!(bare_name.as_ref(), "bash" | "bash_watch")
+        && runner_notices::runner_route(&identity)
+        && !carrier_read_only::restricted(&identity)
+        && reply_availability.offers("conflicts")
+    {
+        // The native runner receives service-authored text. Legacy OpenCode
+        // and Pi plugin routes instead add the hint in their own shell hooks.
+        format_context.bash_conflicts_tool =
+            Some(format_context.reply_tool_names.name("aft_conflicts"));
+    }
     format_context.reply_availability = Some(reply_availability);
 
     let request_id = format!("subc-{}-{}", frame.header.channel, frame.header.corr);

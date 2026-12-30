@@ -674,16 +674,22 @@ async fn deferred_bash_watch_producer_notifies_completion() {
 
 #[tokio::test]
 async fn scoped_worker_watch_recovers_under_route_harness_before_replay() {
-    scoped_worker_watch_case(false).await;
+    scoped_worker_watch_case(false, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn queued_worker_watch_uses_envelope_client_deadline() {
-    scoped_worker_watch_case(true).await;
+    scoped_worker_watch_case(true, false).await;
 }
 
-async fn scoped_worker_watch_case(short_deadline: bool) {
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_conflict_hint_terminal_watch_only() {
+    scoped_worker_watch_case(false, true).await;
+}
+
+async fn scoped_worker_watch_case(short_deadline: bool, conflict: bool) {
     use crate::bash_background::persistence::{create_task_layout, write_task_at, PersistedTask};
     let (dir, root) = test_root("scoped-watch-restart");
     let storage = dir.path().join("storage");
@@ -703,8 +709,18 @@ async fn scoped_worker_watch_case(short_deadline: bool) {
     metadata.harness = Some("runner".into());
     metadata.mark_terminal(crate::protocol::BgTaskStatus::Failed, Some(1), None);
     write_task_at(&task, &metadata).unwrap();
-    std::fs::write(&task.paths.stdout, "scoped durable output\n").unwrap();
-    std::fs::write(&task.paths.stderr, "").unwrap();
+    let stdout = if conflict {
+        "Auto-merging story.txt\nCONFLICT (content): Merge conflict in story.txt\n"
+    } else {
+        "scoped durable output\n"
+    };
+    let stderr = if conflict {
+        "error: could not apply ecdfc5d... main edit\n"
+    } else {
+        ""
+    };
+    std::fs::write(&task.paths.stdout, stdout).unwrap();
+    std::fs::write(&task.paths.stderr, stderr).unwrap();
     std::fs::write(&task.paths.exit, "1\n").unwrap();
     let ctx = Arc::new(AppContext::from_app(
         crate::test_app(),
@@ -861,12 +877,13 @@ async fn scoped_worker_watch_case(short_deadline: bool) {
     )
     .await
     .unwrap();
-    let response = tokio::time::timeout(Duration::from_secs(30), async {
+    let (entry, response) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::select! {
             entry = deferred_rx.recv() => {
                 let mut entry = entry.expect("deferred watch setup");
                 deferred_tx.wake.notified().await;
-                (entry.pending.poll)(&ctx).expect("watch terminal queued before wake")
+                let response = (entry.pending.poll)(&ctx).expect("watch terminal queued before wake");
+                (entry, response)
             }
             reply = replies.recv() => panic!("watch should recover, not refuse: {}", String::from_utf8_lossy(&reply.unwrap().frame.body)),
         }
@@ -892,6 +909,39 @@ async fn scoped_worker_watch_case(short_deadline: bool) {
     assert_eq!(response.data["status"], "failed");
     assert_eq!(response.data["exit_code"], 1);
     assert_eq!(response.data["waited"]["reason"], "exited");
+    if conflict {
+        super::deferred_reply::deliver_resolved_subc_response(
+            &writer,
+            ResolvedSubcResponse { entry, response },
+            &routes,
+            &mut HashMap::new(),
+            &executor,
+            &Default::default(),
+            &Arc::new(Notify::new()),
+            &DispatchPathMetrics::new(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let frame = replies.recv().await.unwrap();
+        let body: Value = serde_json::from_slice(&frame.frame.body).unwrap();
+        let text = body["content"][0]["text"].as_str().expect("watch text");
+        assert!(
+            text.ends_with(
+                "[Hint] Use conflicts to see all conflict regions across files in a single call."
+            ),
+            "{text}"
+        );
+        let status = ctx
+            .bash_background()
+            .observed_status(task_id, session, 16_384)
+            .unwrap();
+        assert!(!status.output_preview.contains("[Hint]"));
+        assert!(!ctx
+            .bash_background()
+            .take_git_conflict_hint(task_id, session));
+        return;
+    }
     assert!(response.data["output"]
         .as_str()
         .unwrap()

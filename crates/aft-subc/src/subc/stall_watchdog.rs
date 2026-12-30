@@ -1324,7 +1324,7 @@ mod tests {
             let (mut daemon, module_stream) = tokio::io::duplex(64 * 1024);
             let executor = Arc::new(crate::context::Executor::new());
             let module_executor = Arc::clone(&executor);
-            let module = thread::spawn(move || {
+            let module = crate::subc::task_scope_runtime::spawn_module_loop(move || {
                 let runtime = hooks.metrics.frame_loop_runtime().unwrap();
                 let (read, write) = tokio::io::split(module_stream);
                 runtime.block_on(run_module_loop(

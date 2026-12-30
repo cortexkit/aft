@@ -38,40 +38,36 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
     let executor = Arc::new(Executor::new());
     let _actors = FixtureActors(executor.clone());
     let (mut daemon, module) = tokio::io::duplex(64 * 1024);
-    // The module loop needs more than a thread's usual stack, as in AFT itself.
-    let module_thread = std::thread::Builder::new().stack_size(MODULE_RUNTIME_STACK_BYTES);
-    let module_thread = module_thread
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let (read, write) = tokio::io::split(module);
-            runtime.block_on(run_module_loop(
-                read,
-                write,
-                &module_root.join("absent-connection.json"),
-                crate::test_app(),
-                executor,
-                |request, ctx| {
-                    if request.command == "configure" {
-                        crate::commands::configure::handle_configure(&request, ctx)
-                    } else {
-                        Response::success("same-id", json!({"content": "note", "raw_text": "note"}))
-                    }
-                },
-                Some(test_support::bind_config_without_indexes(&module_root)),
-                false,
-                usize::MAX,
-                None,
-                &module_root.join("storage"),
-                QuiescedLsp::ReapInBackground,
-                None,
-                None,
-                None,
-            ))
-        })
-        .unwrap();
+    let module_thread = crate::subc::task_scope_runtime::spawn_module_loop(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (read, write) = tokio::io::split(module);
+        runtime.block_on(run_module_loop(
+            read,
+            write,
+            &module_root.join("absent-connection.json"),
+            crate::test_app(),
+            executor,
+            |request, ctx| {
+                if request.command == "configure" {
+                    crate::commands::configure::handle_configure(&request, ctx)
+                } else {
+                    Response::success("same-id", json!({"content": "note", "raw_text": "note"}))
+                }
+            },
+            Some(test_support::bind_config_without_indexes(&module_root)),
+            false,
+            usize::MAX,
+            None,
+            &module_root.join("storage"),
+            QuiescedLsp::ReapInBackground,
+            None,
+            None,
+            None,
+        ))
+    });
     async fn receive(daemon: &mut tokio::io::DuplexStream, channel: u16, corr: u64) -> Frame {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {

@@ -178,7 +178,11 @@ enum Params {
     Sudo(SudoParams),
     Ssh(SshParams),
     Proxy(ProxyParams),
+    ProgramInput(program_input::Params),
 }
+
+#[path = "program_input_wire.rs"]
+pub mod program_input;
 
 macro_rules! wire_literal {
     ($name:ident, $value:literal) => {
@@ -322,6 +326,10 @@ impl Request {
                 .then_some(Self(params))
                 .ok_or_else(invalid);
             }
+            Params::ProgramInput(p) => {
+                p.check().map_err(|_| invalid())?;
+                return Ok(Self(params));
+            }
         };
         if command.len() > MAX_COMMAND_BYTES {
             return Err(Refusal::SecretCommandTooLong);
@@ -362,14 +370,14 @@ impl Request {
                     && signing_credential_id(&p.key)
                     && decode_material(&p.data).is_ok()
             }
-            Params::Proxy(_) => unreachable!(),
+            Params::Proxy(_) | Params::ProgramInput(_) => unreachable!(),
         };
         valid.then_some(Self(params)).ok_or_else(invalid)
     }
 
     pub fn to_params(&self) -> Value {
         let mut params = serde_json::to_value(&self.0).expect("validated request serializes");
-        if !matches!(self.0, Params::Proxy(_)) {
+        if !matches!(self.0, Params::Proxy(_) | Params::ProgramInput(_)) {
             // ScopeStamp normally omits empty attributes, but the local-use
             // contract pins an explicit empty object.
             params["stamp"]
@@ -388,11 +396,16 @@ impl Request {
             Params::Sudo(_) => super::refusal::Program::Sudo,
             Params::Ssh(_) => super::refusal::Program::Ssh,
             Params::Proxy(_) => super::refusal::Program::Git,
+            Params::ProgramInput(_) => super::refusal::Program::Door,
         }
     }
 
     pub fn is_ssh_sign(&self) -> bool {
         matches!(self.0, Params::Ssh(_))
+    }
+
+    pub fn is_program_input(&self) -> bool {
+        matches!(self.0, Params::ProgramInput(_))
     }
 }
 
@@ -460,6 +473,7 @@ pub fn authorization_basic_user(location: &str) -> Result<&str, Refusal<'static>
 #[derive(Debug)]
 pub enum Grant {
     SudoPassword(Material),
+    ProgramInput(Material),
     /// Bound to the key of the request by the request-addressed transport, not
     /// by a reply member. Before handing the signature to SSH, the SSH agent
     /// must verify it against the public key it advertised.
@@ -480,6 +494,7 @@ pub enum Answer {
     NotFound,
     Ambiguous,
     LocalProgramsDisabled,
+    ProgramInputRefused(super::refusal::program_input::Reason),
 }
 
 #[derive(Deserialize)]
@@ -538,6 +553,9 @@ fn decode_material(text: &str) -> Result<Material, Refusal<'static>> {
 /// Decode only the answer to this request, so a released token can never be
 /// mistaken for a sudo password. No reply-supplied detail enters a refusal.
 pub fn decode_answer(request: &Request, bytes: &[u8]) -> Result<Answer, Refusal<'static>> {
+    if request.is_program_input() {
+        return program_input::decode_answer(bytes);
+    }
     if let Some(card) = crate::secret::wire::filed_card(bytes)
         .or_else(|| crate::secret::wire::filed_card_result(bytes))
     {
@@ -822,7 +840,7 @@ pub mod fake {
             Params::Ssh(params) => Some(
                 json!({"program":"ssh","use":"ssh_sign","target":params.target,"key":params.key}),
             ),
-            Params::Proxy(_) => None,
+            Params::Proxy(_) | Params::ProgramInput(_) => None,
         }
     }
 

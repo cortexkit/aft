@@ -313,22 +313,27 @@ fn level(ctx: &AppContext, identity: &RouteIdentity, worker: bool) -> SandboxMod
     })
 }
 
-pub(in crate::subc) fn offered(ctx: &AppContext, identity: &RouteIdentity) -> bool {
+pub(in crate::subc) fn offered(identity: &RouteIdentity) -> bool {
     cfg!(any(target_os = "macos", target_os = "linux", windows))
         && !crate::sandbox_spawn::principal_requires_strict(&identity.spawn_principal)
         && consent_stamp(identity).is_some()
-        && level(ctx, identity, access_grants::alfonso_worker(identity)) != SandboxMode::Off
 }
 
-/// While this lives, AFT's lines about a command started on this thread name
-/// `escape_sandbox` only if the session's bash schema has that argument.
+pub(in crate::subc) fn active(ctx: &AppContext, identity: &RouteIdentity) -> bool {
+    level(ctx, identity, access_grants::alfonso_worker(identity)) != SandboxMode::Off
+}
+
+/// Guide the caller using the schema it carried, not the one a fresh catalog
+/// would serve at the current level.
 pub(in crate::subc) fn offered_scope(
     ctx: &AppContext,
     identity: Option<&RouteIdentity>,
+    schema_pin: Option<&str>,
 ) -> crate::bash_background::closed_login::CanAskScope {
-    crate::bash_background::closed_login::can_ask_scope(
-        identity.is_some_and(|identity| offered(ctx, identity)),
-    )
+    let eligible = identity.is_some_and(|identity| offered(identity) && active(ctx, identity));
+    let has_argument =
+        schema_pin.and_then(crate::subc::tool_provider::versions::shell_pin_has_escape);
+    crate::bash_background::closed_login::escape_advice_scope(eligible, has_argument)
 }
 
 fn remote_requested(arguments: &Value) -> bool {
@@ -400,13 +405,13 @@ mod head_default_tests {
             ctx.app()
                 .set_subc_connection_file(dir.path().join("connection.json"));
             assert_eq!(level(&ctx, &plugin, false), SandboxMode::Off);
-            assert!(!offered(&ctx, &plugin));
+            assert!(!offered(&plugin));
             assert_eq!(level(&ctx, &head, false), SandboxMode::Credentials);
-            assert!(offered(&ctx, &head));
+            assert!(offered(&head));
             let args = json!({"command":"git status", "escape_sandbox":"Check the host checkout"});
             let active = || level(&ctx, &head, false) != SandboxMode::Off;
-            assert!(preflight(&head, "escape", &args, active).is_none());
-            let refused = preflight(&plugin, "escape", &args, || true).unwrap();
+            assert!(preflight(&head, "escape", &args, active).unwrap());
+            let refused = preflight(&plugin, "escape", &args, || true).unwrap_err();
             assert_eq!(
                 refused.data["message"],
                 aft_engine::sandbox_spawn::sandbox_escape::NO_CARD
@@ -435,7 +440,11 @@ mod head_default_tests {
         });
         with_implicit_profile_availability_for_test(false, || {
             assert_eq!(level(&ctx, &head, false), SandboxMode::Off);
-            assert!(!offered(&ctx, &head));
+            let args = json!({"command":"git status", "escape_sandbox":"Check the host checkout"});
+            assert!(!preflight(&head, "escape", &args, || {
+                level(&ctx, &head, false) != SandboxMode::Off
+            })
+            .unwrap());
             ctx.update_config(|cfg| {
                 cfg.sandbox.profile.head = SandboxMode::Credentials;
                 cfg.sandbox.profile_explicit.head = true;
@@ -494,10 +503,21 @@ pub fn preflight_response(
     request_id: &str,
     arguments: &Value,
 ) -> Option<Response> {
+    preflight_for_call(executor, identity, request_id, arguments).err()
+}
+
+/// A valid escape argument needs no approval flow when the command is already
+/// going to run without an OS sandbox.
+pub(in crate::subc) fn preflight_for_call(
+    executor: &Executor,
+    identity: &RouteIdentity,
+    request_id: &str,
+    arguments: &Value,
+) -> Result<bool, Response> {
     preflight(identity, request_id, arguments, || {
-        executor.actor_context(&identity.root).is_some_and(|ctx| {
-            level(&ctx, identity, access_grants::alfonso_worker(identity)) != SandboxMode::Off
-        })
+        executor
+            .actor_context(&identity.root)
+            .is_none_or(|ctx| active(&ctx, identity))
     })
 }
 
@@ -506,11 +526,13 @@ fn preflight(
     request_id: &str,
     arguments: &Value,
     sandbox_active: impl FnOnce() -> bool,
-) -> Option<Response> {
-    let reason = argument(arguments)?;
-    let refuse = |message| Some(Response::error(request_id, REFUSED_CODE, message));
+) -> Result<bool, Response> {
+    let Some(reason) = argument(arguments) else {
+        return Ok(false);
+    };
+    let refuse = |message| Err(Response::error(request_id, REFUSED_CODE, message));
     if crate::sandbox_spawn::principal_requires_strict(&identity.spawn_principal) {
-        return Some(Response::error(
+        return Err(Response::error(
             request_id,
             "sandbox_escalation_denied",
             "sandbox host escalation is unavailable to untrusted principals",
@@ -522,8 +544,11 @@ fn preflight(
     if remote_requested(arguments) {
         return refuse(aft_engine::sandbox_spawn::sandbox_escape::LOCAL_ONLY);
     }
+    if !sandbox_active() {
+        return Ok(false);
+    }
     if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
-        return Some(unavailable(request_id));
+        return Err(unavailable(request_id));
     }
     let Some(reason) = reason.as_str() else {
         return refuse(aft_engine::sandbox_spawn::sandbox_escape::REASON_INVALID);
@@ -535,12 +560,9 @@ fn preflight(
     if let Some(refusal) =
         aft_engine::sandbox_spawn::sandbox_escape::validate_fields(command, reason)
     {
-        return Some(Response::error(request_id, refusal.code, refusal.message));
+        return Err(Response::error(request_id, refusal.code, refusal.message));
     }
-    (!sandbox_active()).then(|| {
-        tracing::info!("a command asked to leave the sandbox, but no sandbox level is in force");
-        unavailable(request_id)
-    })
+    Ok(true)
 }
 
 pub fn dispatch_with_setting(
@@ -585,7 +607,7 @@ pub fn dispatch_with_setting(
     }
     // The plan above exists only for a command that a sandbox would hold, so
     // the level needs no second look.
-    if let Some(refusal) = preflight(&identity, &request.id, &request.params, || true) {
+    if let Err(refusal) = preflight(&identity, &request.id, &request.params, || true) {
         return refusal;
     }
     let Ok(plan) = serde_json::from_value::<EscapePlan>(first.data["sandbox_escape"].clone())
@@ -970,14 +992,29 @@ pub(in crate::subc) async fn resume_live_escape(call: &HeldCall) -> Option<(Resp
         scope: access_grants::scope_key(&call.identity),
         args_hash: args_hash(&call.identity, &call.tool, &call.arguments),
     };
+    let _waiting = expiry::watch(key.clone()).await;
+    let ledger_key = call.ledger_key.clone();
     let grant = with_db(call, move |conn, _| {
-        Ok(asks::get(conn, &key)?.and_then(|row| {
+        use crate::db::call_ledger::approval_cards;
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        if approval_cards::ended_call(&tx, &key)?.is_some() {
+            // The old escape token belongs to a card that can no longer run
+            // its call. Prepare a fresh plan instead of using the saved token.
+            return Ok(None);
+        }
+        let grant = asks::get(&tx, &key)?.and_then(|row| {
             row.request
                 .as_ref()
                 .is_some_and(recovery_is_live_only)
                 .then_some(row.pending)
                 .flatten()
-        }))
+        });
+        if grant.is_some() {
+            approval_cards::attach(&tx, &key, ledger_key.as_ref())?;
+        }
+        tx.commit()?;
+        Ok(grant)
     })
     .await
     .ok()??;

@@ -257,7 +257,7 @@ fn parse_words(
     })
 }
 
-fn bash_tree(command: &str) -> Option<Tree> {
+pub(super) fn bash_tree(command: &str) -> Option<Tree> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
@@ -265,7 +265,7 @@ fn bash_tree(command: &str) -> Option<Tree> {
     parser.parse(command, None)
 }
 
-fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+pub(super) fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     &source[node.byte_range()]
 }
 
@@ -303,7 +303,7 @@ fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
-fn is_wrapper(word: &str) -> bool {
+pub(super) fn is_wrapper(word: &str) -> bool {
     matches!(basename(word), "timeout" | "watch" | "script")
 }
 
@@ -343,7 +343,7 @@ fn is_assignment(word: &str) -> bool {
 }
 
 /// Remove quotes only after proving the entire word has no shell expansion.
-fn literal(raw: &str) -> Option<String> {
+pub(super) fn literal(raw: &str) -> Option<String> {
     let mut quote = None;
     let mut result = String::new();
     for (index, ch) in raw.char_indices() {

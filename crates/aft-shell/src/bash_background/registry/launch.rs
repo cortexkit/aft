@@ -140,6 +140,26 @@ pub(super) enum LocalIdentityGate {
     CommittedFallback,
 }
 
+#[cfg(unix)]
+fn release_shell(
+    child: &mut Child,
+    task: &BgTask,
+    workdir: &Path,
+    command: &str,
+    shell: super::super::BashShell,
+) -> bool {
+    if let Some(mut release) = child.stdin.take() {
+        if !task.holds_background_slot.load(Ordering::Acquire) {
+            runon_capture::track_local(task, workdir, command, shell);
+        }
+        if let Err(error) = release.write_all(b"run\n") {
+            let task_id = &task.task_id;
+            crate::slog_warn!("background task {task_id} bootstrap release failed: {error}");
+        }
+    }
+    true
+}
+
 struct PtyBootstrapGateGuard<'a> {
     task: &'a BgTask,
     armed: bool,
@@ -164,12 +184,17 @@ impl Drop for PtyBootstrapGateGuard<'_> {
 struct BootstrapGateGuard<'a> {
     task: &'a BgTask,
     armed: bool,
+    kill_unreleased: bool,
 }
 
 #[cfg(unix)]
 impl BootstrapGateGuard<'_> {
     pub(super) fn new(task: &BgTask) -> BootstrapGateGuard<'_> {
-        BootstrapGateGuard { task, armed: true }
+        BootstrapGateGuard {
+            task,
+            armed: true,
+            kill_unreleased: false,
+        }
     }
 
     pub(super) fn disarm(&mut self) {
@@ -192,6 +217,11 @@ impl Drop for BootstrapGateGuard<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let TaskRuntime::Piped(Some(child)) = &mut state.runtime {
             drop(child.stdin.take());
+            if self.kill_unreleased {
+                super::super::process::terminate_pgid_with(child.id() as i32, || {
+                    matches!(child.try_wait(), Ok(Some(_)))
+                });
+            }
         }
     }
 }
@@ -446,6 +476,10 @@ impl BgTaskRegistry {
 
         let timeout_ms = Some(hard_kill.limit().as_millis() as u64);
         let host_sudo = crate::local_secret::sudo::pending();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let program_input = crate::local_secret::program_input::pending();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let program_input = false;
         let (mut spawn_plan, task_layout) = if host_sudo {
             let task = allocate_task_layout(&storage_dir, &session_id)
                 .map_err(|error| format!("failed to create sudo task layout: {error}"))?;
@@ -480,7 +514,7 @@ impl BgTaskRegistry {
             (spawn_plan.with_prepared_task(prepared), task)
         };
         let layout_cleanup = UncommittedLayout::new(&task_layout);
-        let local_proxy = if host_sudo {
+        let local_proxy = if host_sudo || program_input {
             None
         } else {
             super::super::secrets::prepare_local(
@@ -692,12 +726,13 @@ impl BgTaskRegistry {
         };
         let child_result = spawn_child(scope.as_ref(), &mut reader).and_then(|mut child| {
             if let (Some(launch), Some(marks)) = (scope.as_ref(), &capture_marks) {
-                if self.place_task_scope(
-                    &mut child,
-                    launch,
-                    marks,
-                    reader.as_ref().map(|reader| (&paths, reader)),
-                )? {
+                let detached = reader.as_ref().map(|reader| (&paths, reader));
+                let retry = if program_input {
+                    self.place_task_scope_once(&mut child, launch, marks, detached)?
+                } else {
+                    self.place_task_scope(&mut child, launch, marks, detached)?
+                };
+                if retry {
                     scope = None;
                     memory_monitor = Self::prepare_memory_limit(memory_limit_mib, &task_id)?;
                     return spawn_child(None, &mut reader);
@@ -814,7 +849,7 @@ impl BgTaskRegistry {
                 );
                 let _ = scope.stop();
             }
-            if host_sudo {
+            if host_sudo || program_input {
                 super::super::process::terminate_pgid(child_pid as i32, None);
             }
             let _ = child.wait();
@@ -929,6 +964,7 @@ impl BgTaskRegistry {
             }),
         });
         let mut bootstrap_gate = BootstrapGateGuard::new(&task);
+        bootstrap_gate.kill_unreleased = program_input;
 
         if !shell.is_powershell() {
             let job = Arc::new(crate::bash_db_hints::HintJob::new(
@@ -983,30 +1019,47 @@ impl BgTaskRegistry {
         if let Some(watch) = &task.settings_watch {
             watch.starts();
         }
-        let released = {
+        // A sandbox can take seconds to prepare. The proof deadline is a
+        // ceiling; an observed exec or early launcher exit ends the wait.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let proof_deadline =
+            (task.started + hard_kill.limit()).min(Instant::now() + Duration::from_secs(10));
+        let released = loop {
             let mut state = task
                 .lock_state()
                 .map_err(|_| "background task lock poisoned".to_string())?;
             if state.metadata.status.is_terminal() || state.kill_in_flight {
-                false
+                break false;
             } else if let TaskRuntime::Piped(Some(child)) = &mut state.runtime {
-                if let Some(mut release) = child.stdin.take() {
-                    if !task.holds_background_slot.load(Ordering::Acquire) {
-                        runon_capture::track_local(&task, &workdir, command, shell);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if program_input {
+                    if let Some(released) =
+                        crate::local_secret::program_input::release_step(child, proof_deadline)
+                    {
+                        break released;
                     }
-                    if let Err(error) = release.write_all(b"run\n") {
-                        crate::slog_warn!(
-                            "background task {task_id} bootstrap release failed: {error}"
-                        );
-                    }
+                    // Stop and the watchdog need the same task lock while
+                    // the program is not yet ready to receive input.
+                    drop(state);
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
                 }
-                true
+                break release_shell(child, &task, &workdir, command, shell);
             } else {
-                false
+                break false;
             }
         };
         if released {
             bootstrap_gate.disarm();
+        }
+        if program_input && !released {
+            let _ = self.kill_with_status_reason(
+                &task_id,
+                &task.session_id,
+                BgTaskStatus::Failed,
+                None,
+            );
+            return Err(RegistryError::Operation("program_input_unverified".into()));
         }
         #[cfg(feature = "test-timing-hooks")]
         if released {

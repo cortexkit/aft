@@ -150,7 +150,7 @@ impl Drop for LaunchReport {
         if self.file.metadata().is_ok_and(|file| file.nlink() > 0) {
             let _ = std::fs::remove_file(&self.path);
         }
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "test-support", feature = "test-hooks"))]
         for_tests::record(self);
         for line in self.text().lines() {
             let line = line.replace(char::is_control, " ");
@@ -167,7 +167,7 @@ impl Drop for LaunchReport {
 
 /// The log has each different line once, so a test that needs the report of one
 /// launch asks here.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "test-hooks"))]
 mod for_tests {
     use super::*;
 
@@ -221,7 +221,7 @@ mod for_tests {
         }
     }
 }
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "test-hooks"))]
 pub(crate) use for_tests::reported;
 
 /// The lines logged most recently, as hashes.

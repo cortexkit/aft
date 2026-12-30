@@ -386,9 +386,7 @@ fn person_message_yield_uses_the_bound_harness_and_ignores_managed_settings() {
                             "person-message handoff",
                         )
                         .await;
-                    assert!(
-                        result_text(&reply).contains("Detached because a user message arrived.")
-                    );
+                    assert!(result_text(&reply).contains("Detached because a message arrived."));
                     send_yield(stream, channel, base + 201, &key).await;
                     assert_eq!(
                         answer(

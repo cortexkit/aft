@@ -263,7 +263,7 @@ fn native_program_door_sudo_remembers_declines_and_refuses_bad_shape_before_a_ca
     assert!(!f.project.join("starts").exists());
 }
 
-fn password_provider() {
+pub(super) fn password_provider() {
     use aft::local_secret::approval::{Approved, Provider};
     use aft::local_secret::refusal::{Program, Refusal};
     use aft::secret::vault;
@@ -302,6 +302,9 @@ fn password_provider() {
                     now_ms,
                 ))
             })
+        },
+        program_input: |broker, request| {
+            Box::pin(aft_subc::testing::approve_program_input(broker, request))
         },
         ssh_sign: |_, _| unreachable!(),
         git: |_, _| unreachable!(),
