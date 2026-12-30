@@ -47,7 +47,7 @@ impl SudoOptions {
 }
 
 fn not_started(error: std::io::Error) -> Stop {
-    super::decision::log_not_started("sudo", &error);
+    crate::local_secret::program_door::decision::log_not_started("sudo", &error);
     Stop::Protocol
 }
 
