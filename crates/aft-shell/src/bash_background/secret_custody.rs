@@ -460,7 +460,7 @@ impl BgTaskRegistry {
         Some(SecretLines::of(&runtime))
     }
 
-    pub(super) fn has_open_local_secret_card(&self, task_id: &str) -> bool {
+    pub(super) fn local_secret_proxy_status(&self, task_id: &str) -> Option<bool> {
         let runtime = self
             .inner
             .secret_proxies
@@ -468,7 +468,7 @@ impl BgTaskRegistry {
             .unwrap_or_else(|error| error.into_inner())
             .get(task_id)
             .cloned();
-        runtime.is_some_and(|runtime| {
+        runtime.map(|runtime| {
             let runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
             runtime.has_open_approval_card()
         })

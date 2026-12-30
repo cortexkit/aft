@@ -123,6 +123,7 @@ impl Attach {
                 route,
                 identity: route_identity(root, &session(route)),
                 bind_root_id: root.clone(),
+                bind_log: None,
                 inserted_new_actor: false,
                 expected_snapshot_id: None,
                 gh_shim_enabled: false,
