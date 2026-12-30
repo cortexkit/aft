@@ -193,7 +193,8 @@ fn git_upstream(logins: Arc<AtomicUsize>) -> TestUpstream {
 }
 
 fn root() -> tempfile::TempDir {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/scratch");
+    let workspace =
+        Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../target/scratch");
     fs::create_dir_all(&workspace).unwrap();
     let root = tempfile::tempdir_in(workspace.canonicalize().unwrap()).unwrap();
     for folder in ["home/.ssh", "project", "storage"] {
