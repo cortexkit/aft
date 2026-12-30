@@ -427,8 +427,7 @@ async fn folder_choice_does_not_save_a_folder_replaced_with_a_link() {
 }
 
 const RECORDED_ANSWERS: &str = include_str!("../../fixtures/folder-choice-v1/answers.json");
-const RECORDED_REFUSALS: &str =
-    include_str!("../../fixtures/folder-choice-v1/refusals.json");
+const RECORDED_REFUSALS: &str = include_str!("../../fixtures/folder-choice-v1/refusals.json");
 
 #[test]
 fn folder_choice_recordings_are_the_published_ones() {
