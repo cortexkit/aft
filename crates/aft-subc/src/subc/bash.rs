@@ -8771,7 +8771,6 @@ mod grant_path_tests {
         scrub: bool,
     ) {
         use crate::bash_background::persistence::read_task;
-        use aft_engine::test_bridge::bash_remote::BgTaskTestExt as _;
         const SESSION: &str = "deadline-session";
 
         let (dir, root) = super::super::test_support::test_root("local-spawn-refusal");
