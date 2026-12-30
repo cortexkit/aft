@@ -92,34 +92,40 @@ impl WireRestore {
         let (daemon, module) = tokio::io::duplex(64 * 1024);
         let app = ctx.app().clone();
         let path = dir.path().to_path_buf();
-        let module = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let (read, write) = tokio::io::split(module);
-            runtime.block_on(run_module_loop(
-                read,
-                write,
-                &path.join("absent-connection.json"),
-                app,
-                executor,
-                |request, ctx| match request.command.as_str() {
-                    "configure" => aft_tools::commands::configure::handle_configure(&request, ctx),
-                    "read" => aft_tools::commands::read::handle_read(&request, ctx),
-                    "write" => aft_tools::commands::write::handle_write(&request, ctx),
-                    "bash" => aft_tools::commands::bash::handle(&request, ctx),
-                    _ => Response::success(request.id, json!({"executed":true})),
-                },
-                Some(path.join("absent-config.json")),
-                false,
-                usize::MAX,
-                None,
-                &path.join("store"),
-                QuiescedLsp::ReapInBackground,
-                None,
-            ))
-        });
+        // The program gives this loop the same stack; a thread's default is smaller.
+        let module = std::thread::Builder::new()
+            .stack_size(crate::subc::MODULE_RUNTIME_STACK_BYTES)
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (read, write) = tokio::io::split(module);
+                runtime.block_on(run_module_loop(
+                    read,
+                    write,
+                    &path.join("absent-connection.json"),
+                    app,
+                    executor,
+                    |request, ctx| match request.command.as_str() {
+                        "configure" => {
+                            aft_tools::commands::configure::handle_configure(&request, ctx)
+                        }
+                        "read" => aft_tools::commands::read::handle_read(&request, ctx),
+                        "write" => aft_tools::commands::write::handle_write(&request, ctx),
+                        "bash" => aft_tools::commands::bash::handle(&request, ctx),
+                        _ => Response::success(request.id, json!({"executed":true})),
+                    },
+                    Some(path.join("absent-config.json")),
+                    false,
+                    usize::MAX,
+                    None,
+                    &path.join("store"),
+                    QuiescedLsp::ReapInBackground,
+                    None,
+                ))
+            })
+            .unwrap();
         let mut fixture = Self {
             daemon,
             module: Some(module),
