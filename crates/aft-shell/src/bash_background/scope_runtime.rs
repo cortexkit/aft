@@ -292,7 +292,14 @@ impl BgTaskRegistry {
             .and_then(|handle| {
                 #[cfg(target_os = "linux")]
                 if let Some((_, reader)) = detached {
-                    scope.attach_output_reader(reader.id())?;
+                    if let Err(error) = scope.attach_output_reader(reader.id()) {
+                        // The command can run. Its output ends if AFT restarts,
+                        // because the reader then stops together with AFT.
+                        static LOGGED: std::sync::Once = std::sync::Once::new();
+                        LOGGED.call_once(|| {
+                            tracing::warn!(error = %error, "output reader could not join the task scope");
+                        });
+                    }
                 }
                 Ok(handle)
             }) {
