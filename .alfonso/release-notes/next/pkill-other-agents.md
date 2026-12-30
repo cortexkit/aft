@@ -1,0 +1,1 @@
+- AFT now stops local `pkill` and `killall` commands that match other agents’ running tasks or CortexKit services, even when the pattern looks safe.

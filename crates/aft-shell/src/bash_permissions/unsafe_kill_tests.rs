@@ -374,6 +374,6 @@ fn words_keep_their_fixed_beginning() {
             text: text.to_owned(),
             complete,
         };
-        assert_eq!(Word::read(raw), expected, "{raw}");
+        assert_eq!(Word::read(raw, false), expected, "{raw}");
     }
 }

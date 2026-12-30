@@ -1103,6 +1103,14 @@ mod linux {
         Some(id)
     }
 
+    pub(crate) fn task_scope_id_for_pid(pid: u32) -> Option<String> {
+        let path = current_cgroup(pid)?;
+        if path.parent()?.file_name()? != TASK_SLICE {
+            return None;
+        }
+        task_unit_id(path.file_name()?.to_str()?).map(str::to_owned)
+    }
+
     fn read_membership(pid: u32, task_id: &str) -> Result<String, String> {
         #[cfg(test)]
         if let Some(result) =
