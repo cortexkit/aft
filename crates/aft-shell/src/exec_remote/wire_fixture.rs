@@ -17,6 +17,21 @@ pub fn id() -> Uuid {
     "0192a64a-1234-7000-8000-000000000001".parse().unwrap()
 }
 
+fn offline_refusal() -> StreamRecord {
+    StreamRecord::Terminal(
+        TerminalRecord::new(
+            id(),
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::NetworkUnsupported,
+            },
+            0,
+            0,
+            0,
+        )
+        .with_ran(Ran::None),
+    )
+}
+
 pub fn cancel_exit_status_unknown_terminal() -> TerminalRecord {
     // The captured tree hash is redacted; its value supplies no process-liveness proof.
     serde_json::from_value(json!({
@@ -647,6 +662,11 @@ async fn daemon_with_options(
                          assert_eq!(header.epoch, route_epoch);
                      }
                      match body["method"].as_str().unwrap() {
+                        "exec.run" if body["params"]["network"] == "offline"
+                            && !claims.iter().any(|claim| claim == NETWORK_OFFLINE_CAPABILITY) => {
+                            replies.push(reply(FrameType::StreamData, serde_json::to_value(offline_refusal()).unwrap()));
+                            replies.push(reply(FrameType::StreamEnd, Value::Null));
+                        }
                         "exec.run" if matches!(script, Script::CaptureCheckout { .. } | Script::CaptureCheckoutThenGate) => {
                             if matches!(script, Script::CaptureCheckout { gated: true }) {
                                 server_acceptance_gate.notified().await;
@@ -1145,10 +1165,12 @@ async fn daemon_with_options(
                                 if matches!(script, Script::Windows { acknowledge: true, .. }) {
                                     accepted = accepted.with_platform(Platform::Windows);
                                 }
-                                if matches!(script, Script::NetworkGranted | Script::NetworkLost) {
-                                    accepted = accepted.with_network(Network::Outbound);
-                                } else if matches!(script, Script::NetworkUnknown) {
-                                    accepted = accepted.with_network(Network::Unknown("future_network".into()));
+                                if body["params"]["network"] != "offline" {
+                                    if matches!(script, Script::NetworkGranted | Script::NetworkLost) {
+                                        accepted = accepted.with_network(Network::Outbound);
+                                    } else if matches!(script, Script::NetworkUnknown) {
+                                        accepted = accepted.with_network(Network::Unknown("future_network".into()));
+                                    }
                                 }
                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(accepted)).unwrap()));
                                 if matches!(script, Script::PreparingHost) {
@@ -2029,6 +2051,10 @@ async fn outage_daemon_with(
                         FrameType::Request => {
                             log.lock().unwrap().push(body.clone());
                             match body["method"].as_str().unwrap() {
+                                "exec.run" if body["params"]["network"] == "offline" => {
+                                    replies.push(record(&offline_refusal()));
+                                    replies.push(frame_of(FrameType::StreamEnd, Vec::new()));
+                                }
                                 "exec.run" => {
                                     if let Some(answer) = submission_answer {
                                         let mut saved = submission.lock().unwrap();

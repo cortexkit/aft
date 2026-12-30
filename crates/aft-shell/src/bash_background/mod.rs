@@ -905,7 +905,7 @@ pub struct RemoteLaunch {
     pub session: String,
     pub requested_vcpus: Option<u32>,
     pub requested_memory_mib: Option<u64>,
-    pub requested_network: bool,
+    pub requested_network: Option<crate::exec_remote::types::Network>,
     /// Configured `bash.env` names carried in the launch environment, with the
     /// map they came from. The remote request drops those names from the shell
     /// environment before it is sent, so only `bash.runon_env` can send a user

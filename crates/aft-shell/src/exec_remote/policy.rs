@@ -3,6 +3,8 @@
 //! gates explicit runon only, never that legacy route.
 use serde::{Deserialize, Serialize};
 
+use super::types::Network;
+
 /// Runner platforms whose demands `runon` accepts; options are parsed separately.
 pub const KNOWN_DEMANDS: &[&str] = &["linux", "windows", "macos"];
 
@@ -86,14 +88,14 @@ pub struct ResolvedDemand {
     pub platform: Option<super::types::Platform>,
     pub weight_hint: Option<u32>,
     pub memory_mib: Option<u64>,
-    pub network: bool,
+    pub network: Option<Network>,
 }
 
 // Agent-visible text, approved by Ufuk; change it only with his approval.
 const MACOS_MEMORY_REFUSAL: &str =
     "only Linux jobs take a memory size; every Mac gets the same machine";
 // Agent-visible text, approved by Ufuk; change it only with his approval.
-const INVALID_SIZE_REFUSAL: &str = "options are net, a vCPU count like 4c and a whole number of GiB like 16gb, for example \"linux,2c,16gb\"";
+const INVALID_SIZE_REFUSAL: &str = "options are net or offline, a vCPU count like 4c and a whole number of GiB like 16gb, for example \"linux,2c,16gb\"";
 // Agent-visible text, approved by Ufuk; change it only with his approval.
 const WINDOWS_INVALID_OPTION_REFUSAL: &str = "Windows jobs take no options; use plain windows (every build gets the same machine, without network)";
 
@@ -128,19 +130,27 @@ pub fn parse_demand(demand: &str) -> Result<ResolvedDemand, String> {
         resolved.platform = Some(super::types::Platform::Macos);
     }
     for token in tokens {
-        if token == "net" {
+        if let Some(network) = match token {
+            "net" => Some(Network::Outbound),
+            "offline" => Some(Network::Offline),
+            _ => None,
+        } {
             if platform == "windows" {
-                return Err(format!("runon {demand:?} is not valid: Windows jobs have no network; windows,net is not supported"));
+                return Err(format!("runon {demand:?} is not valid: Windows jobs never have network; use plain windows"));
             }
             if platform == "macos" {
-                return Err(format!("runon {demand:?} is not valid: macOS jobs have no network; macos,net is not supported"));
-            }
-            if resolved.network {
                 return Err(format!(
-                    "runon {demand:?} is not valid: duplicate net option"
+                    "runon {demand:?} is not valid: macOS jobs never have network; use plain macos"
                 ));
             }
-            resolved.network = true;
+            if let Some(previous) = &resolved.network {
+                return Err(if previous == &network {
+                    format!("runon {demand:?} is not valid: duplicate {token} option")
+                } else {
+                    format!("runon {demand:?} is not valid: choose net or offline")
+                });
+            }
+            resolved.network = Some(network);
             continue;
         }
         if let Some(digits) = token.strip_suffix("gb") {
@@ -214,18 +224,20 @@ pub fn unknown_demand(demand: &str) -> String {
 mod tests {
     #[test]
     fn runon_memory_parses_whole_gib_in_any_token_order() {
-        for demand in [
-            "linux,2c,16gb,net",
-            "linux,2c,net,16gb",
-            "linux,16gb,2c,net",
-            "linux,16gb,net,2c",
-            "linux,net,2c,16gb",
-            "linux,net,16gb,2c",
-        ] {
-            let resolved = super::parse_demand(demand).unwrap();
-            assert_eq!(resolved.memory_mib, Some(16_384), "{demand}");
-            assert_eq!(resolved.weight_hint, Some(2), "{demand}");
-            assert!(resolved.network, "{demand}");
+        for (word, network) in [("net", Network::Outbound), ("offline", Network::Offline)] {
+            for demand in [
+                format!("linux,2c,16gb,{word}"),
+                format!("linux,2c,{word},16gb"),
+                format!("linux,16gb,2c,{word}"),
+                format!("linux,16gb,{word},2c"),
+                format!("linux,{word},2c,16gb"),
+                format!("linux,{word},16gb,2c"),
+            ] {
+                let resolved = super::parse_demand(&demand).unwrap();
+                assert_eq!(resolved.memory_mib, Some(16_384), "{demand}");
+                assert_eq!(resolved.weight_hint, Some(2), "{demand}");
+                assert_eq!(resolved.network.as_ref(), Some(&network), "{demand}");
+            }
         }
         assert_eq!(
             super::parse_demand("linux,1gb").unwrap().memory_mib,
@@ -290,7 +302,7 @@ mod tests {
         let resolved = resolve_demand("windows,16gb", None).unwrap();
         assert_eq!(resolved.memory_mib, Some(16_384));
         assert_eq!(resolved.weight_hint, None);
-        assert!(!resolved.network);
+        assert_eq!(resolved.network, None);
         assert_eq!(
             resolve_demand("windows,32gb", None).unwrap().memory_mib,
             Some(32_768)
@@ -313,12 +325,13 @@ mod tests {
             Some(super::super::types::Platform::Windows)
         );
         assert_eq!(resolved.weight_hint, None);
-        assert!(!resolved.network);
+        assert_eq!(resolved.network, None);
         assert_eq!(resolve_demand("", Some("windows")).unwrap(), resolved);
         for (demand, reason) in [
             ("windows,4c", "fixed at 4 vCPUs"),
             ("windows,4c,16gb", "fixed at 4 vCPUs"),
-            ("windows,net", "no network"),
+            ("windows,net", "Windows jobs never have network; use plain windows"),
+            ("windows,offline", "Windows jobs never have network; use plain windows"),
             (
                 "windows,wat",
                 "Windows jobs take no options; use plain windows (every build gets the same machine, without network)",
@@ -338,7 +351,7 @@ mod tests {
             Some(super::super::types::Platform::Macos)
         );
         assert_eq!(resolved.weight_hint, None);
-        assert!(!resolved.network);
+        assert_eq!(resolved.network, None);
         assert_eq!(resolve_demand("", Some("macos")).unwrap(), resolved);
         for (demand, reason) in [
             (
@@ -347,7 +360,11 @@ mod tests {
             ),
             (
                 "macos,net",
-                "macOS jobs have no network; macos,net is not supported",
+                "macOS jobs never have network; use plain macos",
+            ),
+            (
+                "macos,offline",
+                "macOS jobs never have network; use plain macos",
             ),
             (
                 "macos,4c,net",
@@ -368,20 +385,35 @@ mod tests {
     fn network_demand_options_parse_in_any_order_and_refuse_duplicates_by_name() {
         for demand in ["linux,net", "linux,4c,net", "linux,net,4c"] {
             let resolved = resolve_demand(demand, None).unwrap();
-            assert!(resolved.network, "{demand}");
+            assert_eq!(resolved.network, Some(Network::Outbound), "{demand}");
             assert_eq!(
                 resolved.weight_hint,
                 if demand.contains("4c") { Some(4) } else { None }
             );
         }
-        assert!(resolve_demand("", Some("linux,net,4c")).unwrap().network);
+        assert_eq!(
+            resolve_demand("", Some("linux,net,4c")).unwrap().network,
+            Some(Network::Outbound)
+        );
+        assert_eq!(
+            resolve_demand("", Some("linux,offline,4c"))
+                .unwrap()
+                .network,
+            Some(Network::Offline)
+        );
         for demand in ["linux", "linux,4c"] {
-            assert!(!resolve_demand(demand, None).unwrap().network);
+            assert_eq!(resolve_demand(demand, None).unwrap().network, None);
         }
-        for demand in ["linux,net,net", "linux,4c,8c", "linux,other"] {
+        for (demand, reason) in [
+            ("linux,net,net", "duplicate net option"),
+            ("linux,offline,offline", "duplicate offline option"),
+            ("linux,net,offline", "choose net or offline"),
+            ("linux,offline,net", "choose net or offline"),
+            ("linux,4c,8c", "duplicate vCPU count"),
+            ("linux,other", INVALID_SIZE_REFUSAL),
+        ] {
             let error = resolve_demand(demand, None).unwrap_err();
-            assert!(error.contains(demand), "{error}");
-            assert!(error.contains("not valid"), "{error}");
+            assert_eq!(error, format!("runon {demand:?} is not valid: {reason}"));
         }
         for demand in ["plan9", "plan9,4c", "plan9,net,4c"] {
             let error = resolve_demand(demand, None).unwrap_err();
