@@ -11,7 +11,11 @@ const EMPTY_DETAIL_BYTES: usize = br#"{"files":[]}"#.len();
 
 // Rendering groups by file, but the response keeps rank order. Key snippets
 // by rank so each response item keeps its own text after grouping.
-type Snippets = HashMap<usize, RenderedSnippet>;
+#[derive(Default)]
+struct Snippets {
+    by_rank: HashMap<usize, RenderedSnippet>,
+    whole_output: bool,
+}
 
 thread_local! {
     static SNIPPETS: RefCell<Option<Snippets>> = const { RefCell::new(None) };
@@ -24,7 +28,7 @@ pub(super) fn with_snippets<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
             SNIPPETS.replace(self.0.take());
         }
     }
-    let _restore = Restore(SNIPPETS.replace(enabled.then(Snippets::new)));
+    let _restore = Restore(SNIPPETS.replace(enabled.then(Snippets::default)));
     run()
 }
 
@@ -57,7 +61,7 @@ pub(in crate::commands::semantic_search) fn render_snippet(
         render(
             snippets
                 .as_mut()
-                .map(|snippets| snippets.entry(rank).or_default()),
+                .map(|snippets| snippets.by_rank.entry(rank).or_default()),
         )
     })
 }
@@ -66,7 +70,16 @@ pub(in crate::commands::semantic_search) fn render_snippet(
 pub(in crate::commands::semantic_search) fn discard_snippets() {
     SNIPPETS.with_borrow_mut(|snippets| {
         if let Some(snippets) = snippets {
-            snippets.clear();
+            snippets.by_rank.clear();
+            snippets.whole_output = false;
+        }
+    });
+}
+
+pub(in crate::commands::semantic_search) fn plain_ranked_reply(whole_output: bool) {
+    SNIPPETS.with_borrow_mut(|snippets| {
+        if let Some(snippets) = snippets {
+            snippets.whole_output = whole_output;
         }
     });
 }
@@ -79,6 +92,7 @@ pub struct SearchFacts {
     pub complete: bool,
     pub more_available: bool,
     pub engine_capped: bool,
+    whole_output: bool,
     files: Files,
 }
 
@@ -168,7 +182,10 @@ impl SearchFacts {
                 if index == shown_here {
                     break;
                 }
-                let result = result_entry(row, snippets.and_then(|snippets| snippets.get(&rank)));
+                let result = result_entry(
+                    row,
+                    snippets.and_then(|snippets| snippets.by_rank.get(&rank)),
+                );
                 file_bytes += bytes(&result) + usize::from(index != 0);
                 let omitted = shown_results - files.kept - index - 1;
                 if EMPTY_DETAIL_BYTES + files.bytes + file_bytes + cut_bytes(omitted) > limit {
@@ -192,6 +209,22 @@ impl SearchFacts {
             complete: data["complete"] == true,
             more_available: data["more_available"] == true,
             engine_capped: data["engine_capped"] == true,
+            whole_output: snippets.is_some_and(|snippets| snippets.whole_output)
+                && data["complete"] == true
+                && data["semantic_status"] == "ready"
+                && data["more_available"] != true
+                && data["engine_capped"] != true
+                && data["fully_degraded"] != true
+                && data["results_list_envelope"]["reason"].is_null()
+                && [
+                    "warnings",
+                    "cache_unavailable_reason",
+                    "semantic_notice",
+                    "index_read_gap",
+                ]
+                .into_iter()
+                .all(|key| data.get(key).is_none())
+                && !capture::has_read_disclosures(response),
             files,
         })
     }
@@ -209,6 +242,8 @@ impl SearchFacts {
                 if omitted != 0 {
                     body.insert("truncated".into(), json!(true));
                     body.insert("omittedItems".into(), json!(omitted));
+                } else if self.whole_output && !body.contains_key("recordOmitted") {
+                    capture::fit_whole_output(&mut body, base + files.bytes, limit);
                 }
                 return Some(Value::Object(body));
             }
@@ -305,6 +340,42 @@ mod tests {
         SearchResponseParts, TextualHits,
     };
     use crate::{protocol::RawRequest, symbols::SymbolKind};
+
+    #[test]
+    fn plain_ranked_count_fits_only_without_late_disclosures() {
+        let mut data =
+            json!({"results":[],"result_count":0,"complete":true,"semantic_status":"ready"});
+        let slot = capture::Slot::new(1024);
+        let root = Path::new(".");
+        let detail = |data: &Value, limit| {
+            with_snippets(true, || {
+                plain_ranked_reply(true);
+                finished(
+                    &Response::success("search", data.clone()),
+                    Some(root),
+                    &slot,
+                );
+            });
+            captured_facts(&slot).detail(Map::new(), limit).unwrap()
+        };
+        assert_eq!(detail(&data, 1024), json!({"files":[],"wholeOutput":true}));
+        assert_eq!(detail(&data, EMPTY_DETAIL_BYTES), json!({"files":[]}));
+        for (key, value) in [
+            ("closed_paths_left_out", json!({"count":1})),
+            (
+                "skipped_files",
+                json!([{"file":"a.rs","reason":"over byte budget"}]),
+            ),
+            ("semantic_status", json!("building")),
+            ("results_list_envelope", json!({"reason":"cap"})),
+        ] {
+            let mut with_note = data.clone();
+            with_note[key] = value;
+            assert_eq!(detail(&with_note, 1024), json!({"files":[]}));
+        }
+        data["semantic_status"] = json!("off");
+        assert_eq!(detail(&data, 1024), json!({"files":[]}));
+    }
 
     #[cfg(windows)]
     #[test]

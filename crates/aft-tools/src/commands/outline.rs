@@ -439,6 +439,9 @@ fn outline_single_file(
     }
 
     capture::single_done(complete);
+    if complete && !is_http_url(file) {
+        capture::plain_single_file();
+    }
     let mut body = serde_json::json!({ "text": text, "complete": complete, "content_files": if is_http_url(file) { vec![] } else { vec![&path] } });
     if let Some(recovery) = recovery {
         body["gaps"] = serde_json::json!([recovery.gap(if is_http_url(file) {

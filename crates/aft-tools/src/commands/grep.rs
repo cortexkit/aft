@@ -138,13 +138,17 @@ pub(crate) mod work_probe {
 pub fn handle_grep(req: &RawRequest, ctx: &AppContext) -> Response {
     let config = ctx.config();
     let _pin = false.then(|| ctx.pin_config_to(config));
-    ctx.with_read_policy_snapshot(&req.id, || {
+    let response = ctx.with_read_policy_snapshot(&req.id, || {
         crate::bounded_io::with_skip_disclosure(|| {
             crate::context::confinement::with_floor_disclosure(|| {
                 crate::bounded_io_command::command(req, ctx, handle_grep_inner)
             })
         })
-    })
+    });
+    if let Some(slot) = crate::capture::current() {
+        slot.finish_grep_output(&response);
+    }
+    response
 }
 
 #[cfg(test)]
@@ -630,6 +634,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             .collect::<Vec<_>>();
         crate::data_layer::surfaces::disclose_index_gaps(ctx, &roots, &mut response);
     }
+    disclose_pattern_repair(&mut response.data, repair.as_ref());
     if let (Some(slot), Some(page)) = (slot, captured) {
         let folder = (!scope.multi_root && file_roots.is_empty())
             .then(|| scope.roots.first())
@@ -642,10 +647,10 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
                 &result,
                 &output,
                 response.data["complete"].as_bool() == Some(true),
+                repair.is_none() && empty_counts.is_none(),
             )))
         });
     }
-    disclose_pattern_repair(&mut response.data, repair.as_ref());
     response
 }
 
@@ -1053,6 +1058,7 @@ pub(crate) struct GrepPageRequest<'a> {
 /// One rendered grep page and the counts its JSON reply and list envelope
 /// report.
 pub(crate) struct GrepPageOutput<'a> {
+    whole_output: bool,
     /// Reply text before the walk and index notes `handle_grep` appends.
     pub text: String,
     /// The page's rows in display order, before the byte budget applied.
@@ -1293,6 +1299,12 @@ fn render_grep_page<'a>(
         (rendered > 0 && next < display_total && next <= MAX_GREP_OFFSET).then_some(next);
 
     let mut sections = Vec::new();
+    let whole_output = only_counted_note.is_none()
+        && counted_text.is_none()
+        && request.ignored_scope_note.is_none()
+        && display_status == IndexStatus::Ready
+        && next_offset.is_none()
+        && (offset == 0 || rendered != 0);
     if first && next_offset.is_some() {
         sections.push(files_first_summary(&shown, &files, rendered));
     }
@@ -1347,6 +1359,7 @@ fn render_grep_page<'a>(
     }
 
     GrepPageOutput {
+        whole_output,
         text: sections.join("\n\n"),
         page,
         row_texts: texts,

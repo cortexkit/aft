@@ -7,6 +7,7 @@ pub struct GlobFacts {
     pub shown: usize,
     pub admitted: usize,
     pub complete: bool,
+    pub whole_output: bool,
     pub cut_reasons: Vec<&'static str>,
     /// Rendered file paths, with their escaped JSON string sizes.
     pub names: Vec<(String, usize)>,
@@ -32,6 +33,7 @@ impl Capture {
         rendered: &[PathBuf],
         grouped: bool,
         admitted: usize,
+        no_notes: bool,
         cut_reasons: [Option<&'static str>; 4],
     ) {
         let folder = match roots {
@@ -57,6 +59,8 @@ impl Capture {
             shown: rendered.len(),
             admitted,
             complete: false,
+            // Grouped text also gives a count for each folder.
+            whole_output: no_notes && !grouped && rendered.len() == admitted,
             cut_reasons: cut_reasons.into_iter().flatten().collect(),
             names,
         });
@@ -67,6 +71,10 @@ impl Capture {
             // A filesystem or index gap can make discovery incomplete even
             // when the presence check has examined every candidate it received.
             facts.complete = response.data["complete"].as_bool() == Some(true);
+            facts.whole_output &= facts.complete
+                && facts.cut_reasons.is_empty()
+                && response.data["files_list_envelope"]["reason"].is_null()
+                && !crate::capture::has_read_disclosures(response);
             self.slot.store(crate::capture::Facts::Glob(facts));
         }
     }

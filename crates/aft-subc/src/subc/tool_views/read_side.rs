@@ -64,12 +64,11 @@ fn template(tool: &str, icon: &str) -> Value {
         let (page_declarations, raw_output) = if list.is_empty() {
             (String::new(), "")
         } else {
-            let extra_cut = if page_cap == 0 {
-                String::new()
-            } else {
-                format!(" || Count(view.detail.{list} ?? []) > {page_cap}")
+            let extra_cut = match tool {
+                "outline" => " || Count(Filter(Each(view.detail.targets ?? [], \"target\", {cuts: Count(Filter(Each(target.files ?? [], \"file\", {count: Count(file.symbols ?? [])}), \"count\", \">\", 500))}), \"cuts\", \">\", 0)) > 0".to_owned(),
+                _ => format!(" || Count(view.detail.{list} ?? []) > {page_cap}"),
             };
-            (format!("export const structured = (view.detail.root ?? view.record.root) != null && view.detail.{list} != null\n\nexport const detailCut = view.detail.truncated == true{extra_cut}\n\n{page_declarations}\n\n"), " && (!structured || detailCut)")
+            (format!("export const structured = (view.detail.root ?? view.record.root) != null && view.detail.{list} != null\n\nexport const detailCut = view.detail.truncated == true{extra_cut}\n\n{page_declarations}\n\n"), " && (!structured || view.detail.wholeOutput != true || detailCut)")
         };
         include_str!("read_side/page.ui")
             .replace("$PAGE_DECLARATIONS\n\n", &page_declarations)
