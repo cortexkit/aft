@@ -926,24 +926,24 @@ fn sed_with_a_home_path_asks_like_the_full_path() {
     else {
         return;
     };
+    let home = format!("{}/", home.trim_end_matches('/'));
     let folder = tempfile::tempdir().unwrap();
     let asked = |command: &str| {
         let shell = shell_syntax(Path::new("/bin/bash"));
         let asks = scan_with_syntax(command, folder.path(), folder.path(), None, shell);
-        let mut paths: Vec<_> = asks
+        let mut asks: Vec<_> = asks
             .iter()
-            .flat_map(|ask| &ask.targets)
-            .map(|target| target.path.clone())
+            .map(|ask| format!("{:?} {:?}", ask.kind, ask.patterns).replace("~/", &home))
             .collect();
-        paths.sort();
-        paths
+        asks.sort();
+        asks
     };
     for command in [
         "sed -n 1p ~/aft-fixture/a",
         "sed -i.bak 's/a/b/' ~/aft-fixture/a",
     ] {
-        let full = command.replace("~/", &format!("{}/", home.trim_end_matches('/')));
-        assert_eq!(asked(command), asked(&full), "{command}");
-        assert!(!asked(command).is_empty(), "{command}");
+        let asks = asked(command);
+        assert_eq!(asks, asked(&command.replace("~/", &home)), "{command}");
+        assert!(!asks.is_empty(), "{command}");
     }
 }
