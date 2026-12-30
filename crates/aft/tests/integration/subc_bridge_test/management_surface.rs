@@ -378,9 +378,9 @@ async fn assert_gh_shim_session_context(
 ) {
     send_control_request(
         stream,
-        346,
+        370,
         ModuleControlRequest::RouteBind {
-            route_channel: 14,
+            route_channel: 16,
             epoch: 1,
             target: RouteTarget::ManagementSurface {
                 module_id: "aft".into(),
@@ -395,7 +395,7 @@ async fn assert_gh_shim_session_context(
         },
     )
     .await;
-    expect_route_bind_ack(stream, 346).await;
+    expect_route_bind_ack(stream, 370).await;
     let ticket = aft::gh_shim_ticket::ScopedTicket::issue(
         "census-scoped",
         "service-test",
@@ -403,12 +403,12 @@ async fn assert_gh_shim_session_context(
     );
     send_management_request(
         stream,
-        14,
-        347,
+        16,
+        371,
         json!({"op":"gh_shim.session_context","params":{"ticket":ticket.value().unwrap()}}),
     )
     .await;
-    let context = read_management_response(stream, 14, 347, "gh_shim.session_context").await;
+    let context = read_management_response(stream, 16, 371, "gh_shim.session_context").await;
     assert_eq!(context["status"], "ok", "{context}");
     assert_eq!(context["data"]["head"], true);
     assert_eq!(context["data"]["worker"], false);

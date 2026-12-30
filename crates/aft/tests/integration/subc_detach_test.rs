@@ -164,9 +164,9 @@ fn subc_foreground_drain_preserves_route_harness_across_restart() {
         let release = ReleaseOnDrop::new(stop.clone());
         let mut first = ModuleProcess::spawn(&conn_path, config_home.path(), data_home.path());
         let mut stream = accept_module(&listener).await;
-        bind_route(&mut stream, project.path()).await;
+        bind_route_as(&mut stream, project.path(), ROUTE_CHANNEL, "runner").await;
         // Another consumer can configure the same root without owning this route.
-        bind_route_as(&mut stream, project.path(), 2, "runner").await;
+        bind_route_as(&mut stream, project.path(), 2, "opencode").await;
         send_tool_call(&mut stream, ROUTE_CHANNEL, 20, "bash", json!({
             "command": sentinel_command(&ready, &stop), "wait": true,
             "timeout": 60_000, "compressed": false,
@@ -181,7 +181,7 @@ fn subc_foreground_drain_preserves_route_harness_across_restart() {
             "SELECT harness, stdout_path, stderr_path, pgid, json_extract(metadata, '$.notify_on_completion') FROM bash_tasks WHERE task_id = ?1",
             [&task_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         ).unwrap();
-        assert_eq!(harness, "opencode", "persisted owner must be the command route, not the last root configure");
+        assert_eq!(harness, "runner", "persisted owner must be the command route, not the last root configure");
         assert!(pgid > 0 && notify);
         assert!(Path::new(&stdout).is_file() && Path::new(&stderr).is_file());
         assert!(frame_body(&detached).contains(&stdout), "detach must name its output: {}", frame_body(&detached));
@@ -190,7 +190,7 @@ fn subc_foreground_drain_preserves_route_harness_across_restart() {
         drop(stream);
         let mut second = ModuleProcess::spawn(&conn_path, config_home.path(), data_home.path());
         let mut stream = accept_module(&listener).await;
-        bind_route(&mut stream, project.path()).await;
+        bind_route_as(&mut stream, project.path(), ROUTE_CHANNEL, "runner").await;
         let running = bash_status(&mut stream, 30, &task_id).await;
         assert_eq!(running["status"], "running", "{running}");
         assert_eq!(running["child_pid"].as_i64(), Some(pgid));
@@ -218,7 +218,7 @@ fn subc_foreground_drain_preserves_route_harness_across_restart() {
         drop(stream);
         let mut third = ModuleProcess::spawn(&conn_path, config_home.path(), data_home.path());
         let mut stream = accept_module(&listener).await;
-        bind_route(&mut stream, project.path()).await;
+        bind_route_as(&mut stream, project.path(), ROUTE_CHANNEL, "runner").await;
         assert_eq!(bash_status(&mut stream, 120, &task_id).await["status"], "completed");
         send_tool_call(&mut stream, ROUTE_CHANNEL, 121, "bash_drain_completions", json!({})).await;
         let collected = read_tool_response(&mut stream, 121, "collected completion after restart").await;
@@ -226,7 +226,7 @@ fn subc_foreground_drain_preserves_route_harness_across_restart() {
         send_connection_goodbye(&mut stream).await;
         assert!(third.wait_for_exit("collected module").success());
         let harnesses: String = db.query_row("SELECT group_concat(harness) FROM bash_tasks WHERE task_id = ?1", [&task_id], |row| row.get(0)).unwrap();
-        assert_eq!(harnesses, "opencode", "watchdog must not rewrite ownership");
+        assert_eq!(harnesses, "runner", "watchdog must not rewrite ownership");
     });
 }
 
