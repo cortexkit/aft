@@ -51,18 +51,18 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
                 ],
             )
         }
-        "file_access.outside_project" => {
-            let ask = "File tools ask before leaving the project";
-            (
-                Some(json!(["allow", "ask", "refuse"])),
-                [
-                    ("allow".into(), "File tools reach any folder without asking"),
-                    ("ask".into(), ask),
-                    ("ask".into(), ask),
-                    ("refuse".into(), "File tools stay inside the project"),
-                ],
-            )
-        }
+        "file_access.outside_project" => (
+            Some(json!(["allow", "ask_to_change", "ask", "refuse"])),
+            [
+                ("allow".into(), "File tools reach any folder without asking"),
+                (
+                    "ask_to_change".into(),
+                    "File tools read outside the project without asking, and ask before a change",
+                ),
+                ("ask".into(), "File tools ask before leaving the project"),
+                ("refuse".into(), "File tools stay inside the project"),
+            ],
+        ),
         "bash.project_filters" => {
             let trusted = "A project's output filters run after you trust it";
             (

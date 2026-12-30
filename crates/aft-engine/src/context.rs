@@ -8094,7 +8094,7 @@ impl AppContext {
         let checks_open_files =
             cfg!(target_os = "linux") && matches!(purpose, ReadPathPurpose::Delete);
         let implicit_ask = |policy: &crate::access_policy::AccessPolicy| {
-            !allow_approval && path_access::needs_grant_under_allow(policy, &purpose)
+            !allow_approval && path_access::needs_grant_under_allow(policy, operation, &purpose)
         };
         let mut policy =
             self.policy_for_saved_path(req_id, operation, &identity, preserve_final, |policy| {
@@ -8102,7 +8102,7 @@ impl AppContext {
                 let policy = if implicit_ask(policy) || checks_open_files {
                     restricted = policy.clone();
                     if implicit_ask(policy) {
-                        restricted.outside = AccessDecision::Ask;
+                        restricted.set_outside(AccessDecision::Ask);
                     }
                     restricted.delete_checks_open_files = checks_open_files;
                     &restricted
@@ -8114,7 +8114,7 @@ impl AppContext {
                         .is_ok()
             })?;
         if implicit_ask(&policy) {
-            Arc::make_mut(&mut policy).outside = AccessDecision::Ask;
+            Arc::make_mut(&mut policy).set_outside(AccessDecision::Ask);
         }
         if checks_open_files {
             Arc::make_mut(&mut policy).delete_checks_open_files = true;
@@ -8716,7 +8716,7 @@ mod core_regressions {
                 .config()
                 .file_access
                 .outside_project,
-            aft_base::config::OutsideProject::Ask,
+            aft_base::config::OutsideProject::AskToChange,
         );
         drop(pin);
     }

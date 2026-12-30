@@ -3034,7 +3034,8 @@ mod core_framing_tests {
         });
         finalize_ready_pending(&ctx, &mut pending, |_| {
             assert!(
-                ctx.config().file_access.outside_project == aft_base::config::OutsideProject::Ask,
+                ctx.config().file_access.outside_project
+                    == aft_base::config::OutsideProject::AskToChange,
                 "finalization must use admission config"
             );
             Ok(())
@@ -4191,7 +4192,7 @@ mod deferred_semantic_search_tests {
                     release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                     assert_eq!(
                         ctx.config().file_access.outside_project,
-                        aft_base::config::OutsideProject::Ask
+                        aft_base::config::OutsideProject::AskToChange
                     );
                 }));
             });
@@ -5443,7 +5444,7 @@ mod config_pin_tests {
         .with_test_checkpoint_store();
         assert_eq!(
             ctx.config().file_access.outside_project,
-            aft_base::config::OutsideProject::Ask
+            aft_base::config::OutsideProject::AskToChange
         );
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_in_probe = Arc::clone(&seen);

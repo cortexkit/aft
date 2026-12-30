@@ -14,7 +14,7 @@
   "experimental_bash_compress": false,
   "experimental_bash_rewrite": false,
   "file_access": {
-    "outside_project": "ask"
+    "outside_project": "ask_to_change"
   },
   "indexes": {
     "callgraph": true,

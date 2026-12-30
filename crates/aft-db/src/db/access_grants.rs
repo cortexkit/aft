@@ -184,13 +184,15 @@ pub fn mode(
 
 /// What `file_access.outside_project` gives a main agent without a mode of its
 /// own. `allow` is full access: the head can also hand folders outside its
-/// project to its workers. Under `ask` and `refuse` the policy's outside rule
-/// decides, which asks or refuses.
+/// project to its workers. The other settings never confer a capability that
+/// the main agent can hand to a worker.
 fn unstored_head_mode(outside: OutsideProject) -> crate::access_policy::ApprovalMode {
     use crate::access_policy::ApprovalMode;
     match outside {
         OutsideProject::Allow => ApprovalMode::FullAccess,
-        OutsideProject::Ask | OutsideProject::Refuse => ApprovalMode::Ask,
+        OutsideProject::AskToChange | OutsideProject::Ask | OutsideProject::Refuse => {
+            ApprovalMode::Ask
+        }
     }
 }
 

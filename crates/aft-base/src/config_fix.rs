@@ -225,7 +225,7 @@ pub fn outside_project_replacement(
         legacy.as_bool(),
     ) {
         (_, Some(Value::String(value)), _)
-            if matches!(value.as_str(), "allow" | "ask" | "refuse") =>
+            if matches!(value.as_str(), "allow" | "ask_to_change" | "ask" | "refuse") =>
         {
             Some(value.as_str())
         }
@@ -265,7 +265,7 @@ fn repair_outside_project(
     let new_key = new_path.join(".");
     let Some(value) = outside_project_replacement(raw, false) else {
         notes.push(format!(
-            "AFT did not change {old_key}. Set {new_key} to `allow`, `ask` or `refuse`, then remove {old_key}."
+            "AFT did not change {old_key}. Set {new_key} to `allow`, `ask_to_change`, `ask` or `refuse`, then remove {old_key}."
         ));
         return Ok(false);
     };

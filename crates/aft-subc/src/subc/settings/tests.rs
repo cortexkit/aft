@@ -218,6 +218,7 @@ fn settings_legacy_outside_project_overrides_defaults_but_not_explicit_values() 
         (None, true, OutsideProject::Refuse),
         (None, false, OutsideProject::Ask),
         (Some("ask"), true, OutsideProject::Ask),
+        (Some("ask_to_change"), true, OutsideProject::AskToChange),
         (Some("allow"), true, OutsideProject::Allow),
     ] {
         let mut block = json!({"restrict_to_project_root": legacy});
@@ -1315,7 +1316,7 @@ fn settings_standalone_observation_still_reads_file_and_project() {
     assert!(!snapshot.resolved().indexes.semantic);
     assert_eq!(
         snapshot.resolved().file_access.outside_project,
-        aft_base::config::OutsideProject::Ask
+        aft_base::config::OutsideProject::AskToChange
     );
     assert!(snapshot.sources(snapshot.resolved()).project.path.is_some());
 }

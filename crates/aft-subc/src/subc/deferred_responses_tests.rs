@@ -380,7 +380,7 @@ fn deferred_navigation_worker_keeps_the_admitted_config() {
     let (ctx, source) = cold_navigation_context(dir.path());
     assert_eq!(
         ctx.config().file_access.outside_project,
-        aft_base::config::OutsideProject::Ask
+        aft_base::config::OutsideProject::AskToChange
     );
     executor.register_actor(root.clone(), Arc::clone(&ctx));
     let (started_rx, release_tx) =

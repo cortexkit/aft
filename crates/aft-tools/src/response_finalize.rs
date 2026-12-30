@@ -1001,7 +1001,8 @@ mod tests {
         pending.drain_on_shutdown_delivering(&ctx, |resolved| {
             assert!(cancellation.cancel_requested_before_commit());
             assert!(
-                ctx.config().file_access.outside_project == aft_base::config::OutsideProject::Ask,
+                ctx.config().file_access.outside_project
+                    == aft_base::config::OutsideProject::AskToChange,
                 "shutdown finalization must retain admission config"
             );
             delivered.push(resolved);

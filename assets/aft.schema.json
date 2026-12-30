@@ -200,14 +200,15 @@
       "type": "object",
       "properties": {
         "outside_project": {
-          "description": "Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`.",
+          "description": "Choose what AFT's file tools may do outside the project. With `ask_to_change`, a Fonso reads there without a question and asks you before it writes, moves or deletes something. With `ask`, it asks before reading, too. Workers always ask. Saved logins stay closed in every case. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.",
           "type": "string",
           "enum": [
             "allow",
+            "ask_to_change",
             "ask",
             "refuse"
           ],
-          "default": "ask",
+          "default": "ask_to_change",
           "title": "Access outside the project"
         }
       },
@@ -1277,14 +1278,15 @@
             "type": "object",
             "properties": {
               "outside_project": {
-                "description": "Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`.",
+                "description": "Choose what AFT's file tools may do outside the project. With `ask_to_change`, a Fonso reads there without a question and asks you before it writes, moves or deletes something. With `ask`, it asks before reading, too. Workers always ask. Saved logins stay closed in every case. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.",
                 "type": "string",
                 "enum": [
                   "allow",
+                  "ask_to_change",
                   "ask",
                   "refuse"
                 ],
-                "default": "ask",
+                "default": "ask_to_change",
                 "title": "Access outside the project"
               }
             },

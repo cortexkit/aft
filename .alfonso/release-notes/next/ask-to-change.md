@@ -1,0 +1,1 @@
+- **Fewer questions about files outside a project:** a Fonso now reads there without asking, and asks you before it changes something. Your saved logins and keys stay closed. If you want to be asked before reading, too, choose "Ask before reading too" under Access outside the project; the level Careful does.

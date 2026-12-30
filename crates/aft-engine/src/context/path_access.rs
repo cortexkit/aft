@@ -797,6 +797,11 @@ impl super::AppContext {
         let scope_grants_denial = crate::access_policy::scope_grants_denial();
         let head_session = access_policy::linked_worktree::head_session();
         let in_head_scope = head_session.is_some();
+        let allow_head_reads = in_head_scope
+            && !standalone
+            && !route_missing
+            && !force_restrict
+            && config.file_access.outside_project == aft_base::config::OutsideProject::AskToChange;
         // Published per session for first-party heads with a project only.
         let project_folders = head_session
             .filter(|_| outside_exemptions)
@@ -833,6 +838,9 @@ impl super::AppContext {
             if attested_worker {
                 policy.limit_to_worker();
             }
+            if allow_head_reads {
+                policy.allow_head_file_reads();
+            }
             policy.set_project_control_mode(project_control_mode);
             policy.mode = mode;
             if route_missing {
@@ -842,7 +850,7 @@ impl super::AppContext {
                     policy.mode = access_policy::ApprovalMode::Ask;
                 }
                 if policy.outside == AccessDecision::Allow {
-                    policy.outside = AccessDecision::Ask;
+                    policy.set_outside(AccessDecision::Ask);
                 }
             }
             if standalone && outside_exemptions {
@@ -854,9 +862,9 @@ impl super::AppContext {
             }
             if force_restrict {
                 if !elicitation {
-                    policy.outside = AccessDecision::Deny(AccessDenial::OutsideRoots);
+                    policy.set_outside(AccessDecision::Deny(AccessDenial::OutsideRoots));
                 } else if policy.outside == AccessDecision::Allow {
-                    policy.outside = AccessDecision::Ask;
+                    policy.set_outside(AccessDecision::Ask);
                 }
             }
             (policy, person_could_cover)
@@ -971,9 +979,10 @@ impl super::AppContext {
 /// for it would.
 pub(super) fn needs_grant_under_allow(
     policy: &AccessPolicy,
+    operation: AccessOperation,
     purpose: &super::ReadPathPurpose,
 ) -> bool {
-    policy.outside == AccessDecision::Allow
+    policy.outside_for_file_operation(operation) == AccessDecision::Allow
         && !matches!(purpose, super::ReadPathPurpose::IndexMember(_))
 }
 
