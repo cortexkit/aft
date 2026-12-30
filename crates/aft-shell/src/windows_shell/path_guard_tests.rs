@@ -236,9 +236,10 @@ fn powershell_path_guard_keeps_invocation_text_and_line_numbers() {
     let command = "# first line\ntry {\n    cd $null\n} catch { $_.InvocationInfo.ScriptLineNumber; $_.InvocationInfo.Line }";
     let script = powershell_payload(command, None);
     assert!(script.contains(&format!(
-        "Invoke-Expression {} |",
+        "$aftCommand = {};",
         powershell_single_quote(command)
     )));
+    assert!(script.contains("Invoke-Expression $aftCommand |"));
     let (_temp, work, _) = fixture();
     for engine in engines() {
         let output = run(&engine, &work, &script);

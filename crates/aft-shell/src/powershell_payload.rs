@@ -21,8 +21,20 @@ pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) 
         "[IO.File]::Replace($tmpPath, $exitPath, [System.Management.Automation.Language.NullString]::Value) ",
         "}} else {{ [IO.File]::Move($tmpPath, $exitPath) }}; ",
     ), path=powershell_single_quote(&path.display().to_string()))).unwrap_or_default();
+    let restricted_marker = fallback_marker.map(restricted_marker).unwrap_or_default();
     format!(
         concat!(
+            "$aftCommand = {command}; ",
+            // Restricted sessions cannot set the host encoding, drive the
+            // formatter, or install the path guards. Let the host handle output.
+            "if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {{ ",
+            "$global:LASTEXITCODE = $null; ",
+            "try {{ Invoke-Expression $aftCommand; ",
+            "$success = $?; $nativeCode = $global:LASTEXITCODE; ",
+            "if ($null -ne $nativeCode) {{ $code = [int]$nativeCode }} ",
+            "elseif ($success) {{ $code = 0 }} else {{ $code = 1 }} ",
+            "}} catch {{ Write-Error -ErrorRecord $_ -ErrorAction Continue; $code = 1 }}; ",
+            "{restricted_marker}exit $code }}; ",
             "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); ",
             "$OutputEncoding = [Console]::OutputEncoding; ",
             // Piped output can be returned without ANSI stripping. The variable
@@ -30,7 +42,7 @@ pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) 
             "if (Test-Path variable:PSStyle) {{ $PSStyle.OutputRendering = 'PlainText' }}; ",
             "$global:LASTEXITCODE = $null; $aftError = $null; ",
             "$aftOut = {{ Out-Default }}.GetSteppablePipeline(); $aftOut.Begin($true); ",
-            "try {{ {guard}Invoke-Expression {command} | & {{ process {{ $aftOut.Process($_) }} }}; ",
+            "try {{ {guard}Invoke-Expression $aftCommand | & {{ process {{ $aftOut.Process($_) }} }}; ",
             "$success = $?; $nativeCode = $global:LASTEXITCODE; ",
             "if ($null -ne $nativeCode) {{ $code = [int]$nativeCode }} ",
             "elseif ($success) {{ $code = 0 }} else {{ $code = 1 }} ",
@@ -41,7 +53,22 @@ pub(crate) fn powershell_payload(command: &str, fallback_marker: Option<&Path>) 
         ),
         command = command,
         guard = guard,
-        marker = marker
+        marker = marker,
+        restricted_marker = restricted_marker
+    )
+}
+
+fn restricted_marker(path: &Path) -> String {
+    // The marker may already be open for reading. Write to a sibling first
+    // so readers never see a partial status. If the move fails, the process
+    // still returns its exit code without publishing a marker.
+    format!(
+        concat!(
+            "$exitPath = {}; $tmpPath = $exitPath + '.tmp.' + $PID; ",
+            "try {{ Set-Content -LiteralPath $tmpPath -Value $code -Encoding Ascii -NoNewline -ErrorAction Stop; ",
+            "Move-Item -LiteralPath $tmpPath -Destination $exitPath -Force -ErrorAction Stop }} catch {{ }}; "
+        ),
+        powershell_single_quote(&path.display().to_string())
     )
 }
 
@@ -82,6 +109,10 @@ fn path_guard(command: &str) -> String {
 #[cfg(test)]
 #[path = "windows_shell/path_guard_tests.rs"]
 mod path_guard_tests;
+
+#[cfg(test)]
+#[path = "windows_shell/powershell_restricted_tests.rs"]
+mod restricted_tests;
 
 #[cfg(test)]
 mod tests {
