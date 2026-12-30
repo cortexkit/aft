@@ -12640,7 +12640,7 @@ pub(in crate::subc) mod route_tests {
                 assert_eq!(ACTIONS.load(Ordering::SeqCst), 0);
             }
         }
-        let request = json!({"name":"write", "arguments":{"filePath":"action","content":"mutate","foreground_orchestrate":true}});
+        let request = json!({"name":"write", "arguments":{"filePath":"action","content":"mutate","unoffered_argument":true}});
         let reply = exchange(request.clone(), RouteRole::ToolProviderV1, "", vec![]).await;
         assert_eq!(
             serde_json::from_slice::<subc_protocol::ErrorBody>(&reply.body)
@@ -12661,13 +12661,13 @@ pub(in crate::subc) mod route_tests {
                 .unwrap()
                 .detail
                 .unwrap()["field"],
-            "foreground_orchestrate"
+            "unoffered_argument"
         );
         assert_eq!(ACTIONS.load(Ordering::SeqCst), 0);
         // A pure legacy tool is deliberately allowed to carry extra arguments and
         // a missing session, without requiring a working database.
         let reply = exchange(
-            json!({"name":"status","arguments":{"foreground_orchestrate":true}}),
+            json!({"name":"status","arguments":{"unoffered_argument":true}}),
             RouteRole::Legacy,
             "",
             vec![],
