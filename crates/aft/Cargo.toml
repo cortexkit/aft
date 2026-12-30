@@ -209,7 +209,7 @@ rustls.workspace = true
 # tokenizers. The pure-Rust fancy-regex backend satisfies tokenizers
 # compile-time regex selection without pulling in onig's C library.
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
-cortexkit-role-tool-provider = "=0.15.46"
+cortexkit-role-tool-provider = "=0.15.49"
 cortexkit-role-llm-runner = "=0.10.102"
 cortexkit-role-tool-display = "=0.1.19"
 cortexkit-doctor = "=0.7.9"
@@ -218,13 +218,13 @@ cortexkit-store = "=0.5.15"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 jsonschema = { version = "0.33", default-features = false }
-subc-protocol = "=0.40.23"
-subc-transport = "=0.20.4"
-subc-client-rs = "=0.52.40"
+subc-protocol = "=0.40.30"
+subc-transport = "=0.20.7"
+subc-client-rs = "=0.52.47"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
-subc-os = { version = "=0.1.98", features = ["tokio"] }
+subc-os = { version = "=0.1.103", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -265,8 +265,8 @@ aft-parse = { path = "../aft-parse", version = "0.82.0", features = ["test-suppo
 cortexkit-test-support = "=0.1.20"
 graphql-parser = "0.4.1"
 hf-hub = { version = "0.4", default-features = false, features = ["tokio"] }
-cortexkit-role-tool-provider-conformance = "=0.15.51"
-cortexkit-role-tool-provider = { version = "=0.15.46", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.54"
+cortexkit-role-tool-provider = { version = "=0.15.49", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.5.5", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.1"
 cortexkit-doctor-conformance = "=0.7.9"

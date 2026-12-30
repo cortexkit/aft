@@ -48,7 +48,7 @@ cortexkit-sandbox = "=0.3.14"
 cortexkit-role-agent-orchestrator = "=0.3.0"
 cortexkit-role-llm-runner = "=0.10.102"
 cortexkit-role-tool-display = "=0.1.19"
-cortexkit-role-tool-provider = "=0.15.46"
+cortexkit-role-tool-provider = "=0.15.49"
 crossbeam-channel = "0.5"
 filetime = { version = "0.2.29", optional = true }
 getrandom = "0.3"
@@ -74,10 +74,10 @@ ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "p384", "rsa", "en
 ssh-signature = { package = "signature", version = "2" }
 rsa = "0.9"
 similar = "2"
-subc-client-rs = "=0.52.40"
-subc-os = { version = "=0.1.98", features = ["tokio"] }
-subc-protocol = "=0.40.23"
-subc-transport = "=0.20.4"
+subc-client-rs = "=0.52.47"
+subc-os = { version = "=0.1.103", features = ["tokio"] }
+subc-protocol = "=0.40.30"
+subc-transport = "=0.20.7"
 tempfile = { version = "3.27.0", optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
@@ -116,7 +116,7 @@ aft-github = { path = "../aft-github", version = "0.82.0", features = ["test-sup
 aft-index = { path = "../aft-index", version = "0.82.0", features = ["test-support"] }
 aft-inspect = { path = "../aft-inspect", version = "0.82.0", features = ["test-support"] }
 cortexkit-role-llm-runner = { version = "=0.10.102", features = ["test-vectors"] }
-cortexkit-role-tool-provider = { version = "=0.15.46", features = ["test-vectors"] }
+cortexkit-role-tool-provider = { version = "=0.15.49", features = ["test-vectors"] }
 cortexkit-sandbox = { version = "=0.3.14", features = ["test-support"] }
 cortexkit-test-support = "=0.1.20"
 filetime = "0.2"
