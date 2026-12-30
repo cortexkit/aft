@@ -1258,13 +1258,6 @@ impl BackupStore {
         self.clear_db_mirror_sync();
     }
 
-    pub fn clear_db_pool(&self) {
-        if let Ok(mut slot) = self.db_pool.write() {
-            *slot = None;
-        }
-        self.clear_db_mirror_sync();
-    }
-
     pub fn set_db_harness(&self, harness: crate::harness::Harness) {
         if let Ok(mut slot) = self.db_harness.write() {
             *slot = Some(harness.storage_segment());
@@ -2718,6 +2711,8 @@ impl BackupStore {
         if !self.append_allowed(admitted) {
             return Ok(false);
         }
+        self.try_row_if_damaged(session, key, &entry)?;
+        let damage_met = crate::db::damage::met_here();
         entry.history_generation = admitted.generation();
         let session_order = self.session_order_lock(session);
         let mut highest = session_order.as_ref().map(|order| {
@@ -2857,7 +2852,7 @@ impl BackupStore {
         if std::mem::take(&mut self.release_after_next_snapshot) {
             self.release_session_memory(session);
         }
-        self.refuse_damaged_database()?;
+        self.refuse_met_damage(damage_met)?;
         Ok(true)
     }
 

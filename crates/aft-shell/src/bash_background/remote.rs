@@ -2345,12 +2345,7 @@ impl BgTaskRegistry {
             return Err(RegistryError::StartupDeadline(error));
         }
         layout_cleanup.disarm();
-        self.dual_write_task(&layout.paths, &metadata);
-        if let Some(error) =
-            self.refuse_unrecorded_start(&mut metadata, &layout.paths, &canonical_project_root)
-        {
-            return Err(error);
-        }
+        self.record_start(&mut metadata, &layout.paths, &canonical_project_root)?;
         self.insert_registered_task(
             metadata,
             layout.paths,

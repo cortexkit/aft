@@ -21,6 +21,8 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 const SUMMARY: &str = "Agent Foundational Toolkit's database is damaged, so it can't edit files or run commands. Run `ck doctor`.";
 const REFUSAL: &str = "Agent Foundational Toolkit's database is damaged, so it can't edit files or run commands. Reading and searching still work. Run `ck doctor`.";
+const PART_SUMMARY: &str = "Part of Agent Foundational Toolkit's database is damaged. Most things work, but some edits or commands may be refused. Run `ck doctor`.";
+const PART_REFUSAL: &str = "Agent Foundational Toolkit's database is damaged in a part that this call needs, so the call was refused. Run `ck doctor`.";
 
 #[derive(Clone, Copy, Debug)]
 enum Damage {
@@ -38,6 +40,7 @@ struct Fixture {
     root: PathBuf,
     storage: PathBuf,
     db: PathBuf,
+    fast_housekeeping: bool,
 }
 
 impl Fixture {
@@ -56,6 +59,7 @@ impl Fixture {
             root,
             storage,
             db,
+            fast_housekeeping: false,
         }
     }
 
@@ -162,6 +166,14 @@ async fn spawn_module(
         .env("AFT_CACHE_DIR", fixture.home.path().join("cache"))
         .env("AFT_STORAGE_DIR", &fixture.storage)
         .env("AFT_TEST_DISABLE_FILE_WATCHER", "1")
+        .env(
+            "AFT_TEST_MAINTENANCE_INTERVAL_MS",
+            if fixture.fast_housekeeping {
+                "200"
+            } else {
+                "60000"
+            },
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(fs::File::create(fixture.home.path().join("module.log")).unwrap())
@@ -245,22 +257,26 @@ impl Session {
         health(&mut self.stream, self.corr, &mut self.ready).await
     }
 
-    /// Ask until the answer says `failing`. The database is opened beside the
-    /// connection, so the first answer can come before that.
-    async fn failing_health(&mut self, fixture: &Fixture) {
+    /// Ask until the answer has this summary. The database is opened and tended
+    /// beside the connection, so the first answers can come before that.
+    async fn damage_in_health(&mut self, fixture: &Fixture, status: &str, summary: &str) {
         let started = std::time::Instant::now();
         let health = loop {
             let health = self.health().await;
-            if health["status"] == "failing" {
+            if health["summary"] == summary {
                 break health;
             }
             assert!(started.elapsed() < DEADLINE, "{health}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        assert_eq!(health["summary"], SUMMARY);
-        assert_eq!(health["causes"][0]["code"], "database_damaged");
+        assert_eq!(health["status"], status);
         let detail = health["detail"].as_str().unwrap();
         assert!(detail.contains(fixture.db.to_str().unwrap()), "{detail}");
+    }
+
+    async fn works(&mut self, tool: &str, fixture: &Fixture) {
+        let answer = self.call(tool, fixture).await;
+        assert_eq!(answer["success"], true, "{tool}: {answer}");
     }
 
     async fn bind(&mut self, fixture: &Fixture) {
@@ -279,24 +295,19 @@ impl Session {
     }
 }
 
-fn assert_refused(answer: &Value) {
+fn assert_refused(answer: &Value, message: &str) {
     assert_eq!(answer["success"], false, "{answer}");
     assert_eq!(answer["code"], "database_unavailable", "{answer}");
-    assert_eq!(answer["message"], REFUSAL, "{answer}");
+    assert_eq!(answer["message"], message, "{answer}");
 }
 
-/// The damage is logged once, and nothing else repeats SQLite's words.
-fn assert_logged_once(fixture: &Fixture) {
-    let log = fs::read_to_string(fixture.home.path().join("module.log")).unwrap();
-    let lines: Vec<_> = log
+fn log_lines(fixture: &Fixture, words: &[&str]) -> Vec<String> {
+    fs::read_to_string(fixture.home.path().join("module.log"))
+        .unwrap()
         .lines()
-        .filter(|line| {
-            ["database is damaged", "malformed", "not a database"]
-                .iter()
-                .any(|words| line.contains(words))
-        })
-        .collect();
-    assert_eq!(lines.len(), 1, "{lines:#?}");
+        .filter(|line| words.iter().any(|words| line.contains(words)))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -306,31 +317,31 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-async fn damaged_at_the_start(damage: Damage) {
+async fn cannot_be_opened(damage: Damage) {
     let fixture = Fixture::new(damage);
     let before = fixture.checksum();
     let mut session = Session::start(&fixture).await;
-    session.failing_health(&fixture).await;
+    session.damage_in_health(&fixture, "failing", SUMMARY).await;
     session.bind(&fixture).await;
     assert_eq!(session.ready, Some(true), "reading needs routes");
     for tool in ["read", "grep"] {
-        let answer = session.call(tool, &fixture).await;
-        assert_eq!(answer["success"], true, "{tool}: {answer}");
+        session.works(tool, &fixture).await;
     }
     for tool in ["edit", "bash", "safety", "bash", "edit"] {
-        assert_refused(&session.call(tool, &fixture).await);
+        assert_refused(&session.call(tool, &fixture).await, REFUSAL);
     }
     let status = session.call("bash_status", &fixture).await;
     assert_eq!(status["code"], "database_unavailable", "{status}");
     assert!(status["message"].as_str().unwrap().ends_with(REFUSAL));
-    session.failing_health(&fixture).await;
+    session.damage_in_health(&fixture, "failing", SUMMARY).await;
 
     assert!(session.module.0.try_wait().unwrap().is_none());
-    assert_eq!(fixture.checksum(), before);
     let probe = fs::read_to_string(fixture.root.join("probe.txt")).unwrap();
     assert_eq!(probe, "alpha\nbeta\n");
     assert!(!fixture.root.join("ran.txt").exists());
-    assert_logged_once(&fixture);
+    // One line for the damage, and nothing else repeats SQLite's words.
+    let lines = log_lines(&fixture, &["is damaged", "malformed", "not a database"]);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
     drop(session);
     assert_eq!(fixture.checksum(), before);
     for name in fixture.files() {
@@ -343,17 +354,18 @@ async fn damaged_at_the_start(damage: Damage) {
 
 #[test]
 fn damaged_database_header_keeps_the_module_reading() {
-    runtime().block_on(damaged_at_the_start(Damage::Header));
+    runtime().block_on(cannot_be_opened(Damage::Header));
 }
 
 #[test]
-fn damaged_database_page_met_at_the_start_keeps_the_module_reading() {
-    runtime().block_on(damaged_at_the_start(Damage::Page("host_state")));
+fn damaged_database_page_that_opening_reads_keeps_the_module_reading() {
+    let page = Damage::Page("sqlite_autoindex_host_state_1");
+    runtime().block_on(cannot_be_opened(page));
 }
 
 #[test]
 fn damaged_database_cut_in_half_keeps_the_module_reading() {
-    runtime().block_on(damaged_at_the_start(Damage::Truncated));
+    runtime().block_on(cannot_be_opened(Damage::Truncated));
 }
 
 #[test]
@@ -363,37 +375,60 @@ fn damaged_database_check_takes_an_empty_file_as_a_new_database() {
         let mut session = Session::start(&fixture).await;
         session.bind(&fixture).await;
         for tool in ["edit", "bash"] {
-            let answer = session.call(tool, &fixture).await;
-            assert_eq!(answer["success"], true, "{tool}: {answer}");
+            session.works(tool, &fixture).await;
         }
-        assert_ne!(session.health().await["status"], "failing");
+        let health = session.health().await;
+        assert_ne!(health["summary"], SUMMARY);
+        assert_ne!(health["summary"], PART_SUMMARY);
     });
 }
 
-/// Nothing at the start reads this index, so the first command finds the damage
-/// while it writes its record, before its process exists.
+/// Nothing at the start reads this index. A command meets the damage while it
+/// writes its record, before its process exists. An edit doesn't need the index.
 #[test]
-fn damaged_database_page_met_late_refuses_the_command_that_met_it() {
+fn damaged_database_page_met_late_refuses_only_the_calls_that_need_it() {
     runtime().block_on(async {
         let fixture = Fixture::new(Damage::Page("idx_bash_tasks_status"));
-        let before = fixture.checksum();
         let mut session = Session::start(&fixture).await;
         session.bind(&fixture).await;
-        let read = session.call("read", &fixture).await;
-        assert_eq!(read["success"], true, "{read}");
-        assert_ne!(session.health().await["status"], "failing");
+        session.works("read", &fixture).await;
+        let health = session.health().await;
+        assert_ne!(health["summary"], PART_SUMMARY, "{health}");
 
         for _ in 0..3 {
-            assert_refused(&session.call("bash", &fixture).await);
+            assert_refused(&session.call("bash", &fixture).await, PART_REFUSAL);
         }
-        assert_refused(&session.call("edit", &fixture).await);
-        session.failing_health(&fixture).await;
-        let read = session.call("read", &fixture).await;
-        assert_eq!(read["success"], true, "{read}");
         assert!(!fixture.root.join("ran.txt").exists());
-        assert_logged_once(&fixture);
-        drop(session);
-        assert_eq!(fixture.checksum(), before);
+        session
+            .damage_in_health(&fixture, "degraded", PART_SUMMARY)
+            .await;
+        for tool in ["edit", "read", "grep"] {
+            session.works(tool, &fixture).await;
+        }
+        let lines = log_lines(&fixture, &["is damaged"]);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+    });
+}
+
+/// The write statistics are folded once in a while and nobody waits for them.
+#[test]
+fn damaged_database_page_that_only_housekeeping_reads_stops_no_edit_or_command() {
+    runtime().block_on(async {
+        let mut fixture = Fixture::new(Damage::Page("write_ledger_minutes"));
+        fixture.fast_housekeeping = true;
+        let mut session = Session::start(&fixture).await;
+        session.bind(&fixture).await;
+        session
+            .damage_in_health(&fixture, "degraded", PART_SUMMARY)
+            .await;
+        for tool in ["edit", "bash", "read", "grep"] {
+            session.works(tool, &fixture).await;
+        }
+        assert!(fixture.root.join("ran.txt").exists());
+        session
+            .damage_in_health(&fixture, "degraded", PART_SUMMARY)
+            .await;
+        assert!(session.module.0.try_wait().unwrap().is_none());
     });
 }
 
@@ -415,26 +450,22 @@ fn edit_request(fixture: &Fixture) -> String {
         .to_string()
 }
 
+const STANDALONE_BASH: &str =
+    r#"{"id":"bash","command":"bash","params":{"command":"echo ran > ran.txt"}}"#;
+
 #[test]
 fn damaged_database_is_refused_in_standalone_mode() {
-    for damage in [Damage::Header, Damage::Truncated, Damage::Page("backups")] {
+    for damage in [Damage::Header, Damage::Truncated] {
         let fixture = Fixture::new(damage);
         let before = fixture.checksum();
         let mut aft = standalone(&fixture);
         let probe = fixture.root.join("probe.txt");
         let read = json!({"id": "read", "command": "read", "file": probe}).to_string();
+        let undo = json!({"id": "undo", "command": "undo", "file": probe}).to_string();
         assert_eq!(aft.send(&read)["success"], true);
-        // With the damaged `backups` table the edit itself finds the damage,
-        // while it saves the copy for undo and before it writes the file.
-        assert_refused(&aft.send(&edit_request(&fixture)));
-        assert_refused(
-            &aft.send(
-                r#"{"id":"bash","command":"bash","params":{"command":"echo ran > ran.txt"}}"#,
-            ),
-        );
-        assert_refused(
-            &aft.send(&json!({"id": "undo", "command": "undo", "file": probe}).to_string()),
-        );
+        for request in [edit_request(&fixture).as_str(), STANDALONE_BASH, &undo] {
+            assert_refused(&aft.send(request), REFUSAL);
+        }
         assert_eq!(aft.send(&read)["success"], true);
         assert!(aft.shutdown().success());
         assert_eq!(
@@ -445,6 +476,27 @@ fn damaged_database_is_refused_in_standalone_mode() {
         assert!(!fixture.root.join("ran.txt").exists());
         assert_eq!(fixture.checksum(), before, "{damage:?}");
     }
+}
+
+/// An edit saves its copy for undo, with a row in this table, before it writes
+/// the file.
+#[test]
+fn damaged_database_table_of_undo_copies_refuses_edits_but_not_commands() {
+    let fixture = Fixture::new(Damage::Page("backups"));
+    let mut aft = standalone(&fixture);
+    for _ in 0..3 {
+        assert_refused(&aft.send(&edit_request(&fixture)), PART_REFUSAL);
+    }
+    let history =
+        json!({"id": "history", "command": "edit_history", "file": fixture.root.join("probe.txt")});
+    let history = aft.send(&history.to_string());
+    let copies = history["entries"].as_array().unwrap().len();
+    assert!(copies <= 1, "each refused edit left a copy: {history}");
+    let probe = fs::read_to_string(fixture.root.join("probe.txt")).unwrap();
+    assert_eq!(probe, "alpha\nbeta\n");
+    let bash = aft.send(STANDALONE_BASH);
+    assert_eq!(bash["success"], true, "{bash}");
+    assert!(aft.shutdown().success());
 }
 
 /// What the doctor promises for this step: the copies for undo and the finished

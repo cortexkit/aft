@@ -186,6 +186,7 @@ fn health_summary_checks_every_reason_against_the_catalog_and_prioritizes_the_wi
     use Reason::*;
     let all = [
         DatabaseDamaged,
+        DatabasePartDamaged,
         DiskFull,
         WatchGap,
         WatchGapUnconfirmed,

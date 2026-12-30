@@ -163,13 +163,9 @@ pub(super) fn run(
         create_state,
         include_body,
         ledger::now_ms(),
-    );
-    // Damage that this call met is known once the connection is released.
+    )
+    .map_err(|error| AppContext::explain_damage(unavailable(error.to_string())))?;
     drop(conn);
-    let write = write.map_err(|error| {
-        ctx.database_damage_refusal(request_id)
-            .unwrap_or_else(|| unavailable(error.to_string()))
-    })?;
     Ok(write.finish().map(|(admission, event_id)| {
         (
             admission,

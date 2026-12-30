@@ -1,11 +1,15 @@
 //! What this process knows about a damaged `aft.db`.
 //!
-//! SQLite reports a damaged file at the moment it reads the damaged part, which
-//! can be the first page at the start or a page that nobody needed for weeks.
-//! From then on this process leaves the file alone: it doesn't open it again,
-//! doesn't write to it, and never puts a new database in its place. The person
-//! still has the file, and can decide what to do with it. The next start looks
-//! at it again.
+//! SQLite reports damage at the moment it reads the damaged part of the file.
+//!
+//! If that is while the database is opened, there is nothing to work with. This
+//! process then leaves the file alone: it doesn't open it again, doesn't write
+//! to it, and never puts a new database in its place. The person still has the
+//! file, and can decide what to do with it. The next start looks at it again.
+//!
+//! A database that opened can have one bad page in a table that only
+//! housekeeping reads. Everything that doesn't need the page goes on; only a
+//! call that met it is refused.
 
 use std::collections::BTreeMap;
 use std::os::raw::c_int;
@@ -18,16 +22,26 @@ use rusqlite::ErrorCode;
 
 use super::{SqliteStore, TrackedConnection};
 
-/// For a person, in the module's health answer.
+/// Health's sentence for a person when the database can't be opened.
 pub const SUMMARY: &str = "Agent Foundational Toolkit's database is damaged, so it can't edit files or run commands. Run `ck doctor`.";
-/// For the caller of a tool that needs the database.
+/// The answer to every call that needs a database that can't be opened.
 pub const REFUSAL: &str = "Agent Foundational Toolkit's database is damaged, so it can't edit files or run commands. Reading and searching still work. Run `ck doctor`.";
+/// Health's sentence for a person when the database opened and a part is bad.
+pub const PART_SUMMARY: &str = "Part of Agent Foundational Toolkit's database is damaged. Most things work, but some edits or commands may be refused. Run `ck doctor`.";
+/// The answer to a call that met the bad part.
+pub const PART_REFUSAL: &str = "Agent Foundational Toolkit's database is damaged in a part that this call needs, so the call was refused. Run `ck doctor`.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Damage {
     pub path: PathBuf,
     /// SQLite's own words.
     pub error: String,
+    /// The database is open, and only a part of it is damaged.
+    pub opened: bool,
+}
+
+thread_local! {
+    static MET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 static ANY: AtomicBool = AtomicBool::new(false);
@@ -46,31 +60,63 @@ fn key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Remember that the file is damaged. Only the first call for a file logs.
+/// Remember that the file couldn't be opened because it is damaged.
 pub fn record(path: &Path, error: &str) -> Arc<Damage> {
+    let (damage, new) = remember(path, error, false);
+    if new {
+        tracing::error!(
+            path = %damage.path.display(), error = %damage.error,
+            "the database is damaged; edits and commands are refused until the next start, and the file is left as it is"
+        );
+    }
+    damage
+}
+
+/// Remember that a statement of this thread met a damaged part of the open
+/// database.
+pub(super) fn met(path: Option<&Path>, error: &str) {
+    let _ = MET.try_with(|met| met.set(met.get().wrapping_add(1)));
+    let Some(path) = path else {
+        return;
+    };
+    let (damage, new) = remember(path, error, true);
+    if new {
+        tracing::error!(
+            path = %damage.path.display(), error = %damage.error,
+            "a part of the database is damaged; calls that need it are refused, and everything else goes on"
+        );
+    }
+}
+
+/// How often this thread has met damage. A step that may ignore an error of the
+/// database compares the number before and after.
+pub fn met_here() -> u64 {
+    MET.try_with(std::cell::Cell::get).unwrap_or(0)
+}
+
+/// The first finding for a file stays, so that a second, failing open doesn't
+/// take away a connection that works. Returns whether this is the first one.
+fn remember(path: &Path, error: &str, opened: bool) -> (Arc<Damage>, bool) {
     let mut found = FOUND
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(damage) = found.get(&key(path)) {
-        return Arc::clone(damage);
+    let key = key(path);
+    if let Some(damage) = found.get(&key) {
+        return (Arc::clone(damage), false);
     }
     let damage = Arc::new(Damage {
         path: path.to_path_buf(),
         error: error.to_owned(),
+        opened,
     });
-    found.insert(key(path), Arc::clone(&damage));
+    found.insert(key, Arc::clone(&damage));
     ANY.store(true, Ordering::Release);
-    drop(found);
-    tracing::error!(
-        path = %damage.path.display(), error = %damage.error,
-        "the database is damaged; edits and commands are refused until the next start, and the file is left as it is"
-    );
-    damage
+    (damage, true)
 }
 
 /// The damage this process has found in the file at `path`. Touches the file
 /// system only after some database was found damaged.
-pub fn recorded(path: &Path) -> Option<Arc<Damage>> {
+pub fn known(path: &Path) -> Option<Arc<Damage>> {
     if !ANY.load(Ordering::Acquire) {
         return None;
     }
@@ -79,6 +125,22 @@ pub fn recorded(path: &Path) -> Option<Arc<Damage>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&key(path))
         .cloned()
+}
+
+/// [`known`] damage that keeps the database from being opened.
+pub fn unusable(path: &Path) -> Option<Arc<Damage>> {
+    known(path).filter(|damage| !damage.opened)
+}
+
+/// Whether an error text comes from damage in the database.
+pub fn told_in(message: &str) -> bool {
+    [
+        PART_REFUSAL,
+        "database disk image is malformed",
+        "file is not a database",
+    ]
+    .iter()
+    .any(|words| message.contains(words))
 }
 
 /// Have SQLite report damage it meets in any later statement.
@@ -175,13 +237,13 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_page_met_by_an_ignored_error_stops_the_connection_and_logs_once() {
+    fn a_damaged_page_behind_an_ignored_error_is_known_and_the_rest_goes_on() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("aft.db");
         damage(&path, "backups");
-        let before = std::fs::read(&path).unwrap();
         let db = DbMutex::new(open(&path).unwrap());
-        assert!(recorded(&path).is_none() && !db.is_damaged());
+        assert!(known(&path).is_none());
+        let before = met_here();
         let ((), lines) = crate::logging::capture_log_lines(|| {
             for _ in 0..3 {
                 let conn = db.lock().unwrap();
@@ -190,23 +252,31 @@ mod tests {
                 drop(tx);
             }
         });
-        assert!(db.is_damaged());
-        assert_eq!(
-            recorded(&path).unwrap().path,
-            std::fs::canonicalize(&path).unwrap()
-        );
+        assert_eq!(met_here(), before + 3);
+        assert!(known(&path).unwrap().opened && unusable(&path).is_none());
         let named = lines
             .iter()
-            .filter(|line| line.contains("the database is damaged"))
+            .filter(|line| line.contains("a part of the database is damaged"))
             .count();
         assert_eq!(named, 1, "{lines:?}");
-        let write = db
-            .lock()
+        db.lock()
             .unwrap()
-            .execute("INSERT INTO host_state VALUES ('later','1',0)", []);
-        assert!(write.is_err(), "a damaged database took a write");
-        assert!(matches!(open(&path), Err(OpenError::Damaged(_))));
-        drop(db);
+            .execute("INSERT INTO host_state VALUES ('later','1',0)", [])
+            .unwrap();
+        assert_eq!(met_here(), before + 3, "a sound table met no damage");
+        assert!(open(&path).is_ok(), "the start would survive this page");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_is_refused_from_then_on_and_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        damage(&path, "sqlite_autoindex_host_state_1");
+        let before = std::fs::read(&path).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(open(&path), Err(OpenError::Damaged(_))));
+        }
+        assert!(unusable(&path).is_some());
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 

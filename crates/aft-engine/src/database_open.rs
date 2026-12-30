@@ -286,7 +286,7 @@ pub fn run_staged_open(ctx: &AppContext, runner: DatabaseOpenRunner, wait_for_in
             };
             let finished_at = Instant::now();
             // Damage was logged when it was found, not once for each root.
-            if ctx.app().database_damage().is_none() {
+            if ctx.app().database_unusable().is_none() {
                 log_database_ready(&request, runner, started_at, finished_at, &report);
             }
             #[cfg(feature = "test-support")]

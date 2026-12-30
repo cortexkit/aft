@@ -1988,8 +1988,7 @@ fn run_with_history<R>(
 }
 
 fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
-    let damage_known = ctx.app().database_damage().is_some();
-    ctx.explain_new_damage(damage_known, dispatch_on_route_inner(req, ctx))
+    AppContext::explain_damage(dispatch_on_route_inner(req, ctx))
 }
 
 fn dispatch_on_route_inner(req: RawRequest, ctx: &AppContext) -> Response {

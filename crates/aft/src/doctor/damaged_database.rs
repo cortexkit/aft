@@ -32,7 +32,8 @@ pub(super) fn finding(storage: &Path, mode: Mode) -> Option<Finding> {
 }
 
 fn describe(database: &Path) -> Finding {
-    const PREFIX: &str = "AFT's database is damaged, so AFT can't edit files or run commands: ";
+    const PREFIX: &str =
+        "AFT's database is damaged, so AFT refuses edits and commands that need the damaged part: ";
     const SUFFIX: &str = ". Nothing was changed.";
     let shown = super::display_path(database, "aft.db in AFT's data folder");
     let moves = moves(database);

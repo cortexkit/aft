@@ -62,17 +62,17 @@ impl Drop for OpenSlotHold<'_> {
 }
 
 impl App {
-    /// The shared handle, unless its file turned out to be damaged. Then every
-    /// caller goes on as if no database could be opened.
     pub fn db(&self) -> Option<SharedConnection> {
-        usable(self.db.lock().as_ref())
+        self.db.lock().as_ref().map(|(_, conn)| Arc::clone(conn))
     }
 
     /// [`Self::db`] without waiting for the handle slot: the outer `None`
     /// means another thread holds it right now. The subc frame loop's
     /// maintenance sweep uses this and skips its database chores for the tick.
     pub fn try_db(&self) -> Option<Option<SharedConnection>> {
-        self.db.try_lock().map(|slot| usable(slot.as_ref()))
+        self.db
+            .try_lock()
+            .map(|slot| slot.as_ref().map(|(_, conn)| Arc::clone(conn)))
     }
 
     /// The resident handle only when it was opened for `path`. Callers that must
@@ -80,18 +80,22 @@ impl App {
     /// this to tell "holding it" from "holding some other database".
     pub fn db_for_path(&self, path: &Path) -> Option<SharedConnection> {
         let key = database_path_key(path);
-        usable(
-            self.db
-                .lock()
-                .as_ref()
-                .filter(|(existing_path, _)| existing_path == &key),
-        )
+        self.db
+            .lock()
+            .as_ref()
+            .filter(|(existing_path, _)| existing_path == &key)
+            .map(|(_, conn)| Arc::clone(conn))
     }
 
     /// Damage found so far in the database this process last asked for. It
     /// waits for no open and reads no database.
     pub fn database_damage(&self) -> Option<Arc<Damage>> {
-        damage::recorded(self.db_path.lock().as_deref()?)
+        damage::known(self.db_path.lock().as_deref()?)
+    }
+
+    /// [`Self::database_damage`] that keeps the database from being opened.
+    pub fn database_unusable(&self) -> Option<Arc<Damage>> {
+        self.database_damage().filter(|damage| !damage.opened)
     }
 
     pub fn database_schema_version(
@@ -173,7 +177,7 @@ impl App {
         expected_epoch: Option<(&parking_lot::Mutex<DatabaseOpenSlot>, u64)>,
     ) -> Result<Option<SharedConnection>, OpenError> {
         *self.db_path.lock() = Some(path.to_path_buf());
-        if let Some(damage) = damage::recorded(path) {
+        if let Some(damage) = damage::unusable(path) {
             return Err(OpenError::Damaged(damage));
         }
         let key = database_path_key(path);
@@ -240,21 +244,16 @@ impl App {
     }
 }
 
-fn usable(slot: Option<&(PathBuf, SharedConnection)>) -> Option<SharedConnection> {
-    slot.filter(|(_, conn)| !conn.is_damaged())
-        .map(|(_, conn)| Arc::clone(conn))
-}
-
 impl AppContext {
     pub fn database_runtime_failed(&self) -> bool {
         matches!(
             self.database_runtime_state.load(Ordering::Acquire),
             3 | 4 | 5
-        ) || self.app.database_damage().is_some()
+        ) || self.app.database_unusable().is_some()
     }
 
     pub fn database_runtime_unavailable_reason(&self) -> Option<String> {
-        if self.app.database_damage().is_some() {
+        if self.app.database_unusable().is_some() {
             return Some(damage::REFUSAL.into());
         }
         match self.database_runtime_state.load(Ordering::Acquire) {
@@ -271,10 +270,10 @@ impl AppContext {
     }
 
     /// The answer to a call that needs the database once its file is known to
-    /// be damaged. Nothing changes that before the next start, so it isn't
+    /// be unusable. Nothing changes that before the next start, so it isn't
     /// worth a retry.
-    pub fn database_damage_refusal(&self, request_id: &str) -> Option<Response> {
-        let damage = self.app.database_damage()?;
+    fn unusable_database_refusal(&self, request_id: &str) -> Option<Response> {
+        let damage = self.app.database_unusable()?;
         Some(Response::error_with_data(
             request_id,
             "database_unavailable",
@@ -283,16 +282,22 @@ impl AppContext {
         ))
     }
 
-    /// A call that failed because it was the first to meet the damage says so,
-    /// not what the failed step made of it. A call that did its work keeps its
-    /// answer. `known_before` is what [`App::database_damage`] said when the
-    /// call began.
-    pub fn explain_new_damage(&self, known_before: bool, response: Response) -> Response {
-        if response.success || known_before {
+    /// A call that failed because it met a damaged part of the open database
+    /// says so, not what the failed step made of it.
+    pub fn explain_damage(response: Response) -> Response {
+        let met = !response.success
+            && response.data["message"]
+                .as_str()
+                .is_some_and(damage::told_in);
+        if !met {
             return response;
         }
-        self.database_damage_refusal(&response.id)
-            .unwrap_or(response)
+        Response::error_with_data(
+            response.id,
+            "database_unavailable",
+            damage::PART_REFUSAL,
+            json!({ "retryable": false }),
+        )
     }
 
     pub fn finish_database_runtime_error(&self, error: String, busy: bool) {
@@ -332,12 +337,7 @@ impl AppContext {
         // They get the same bounded reopen as standalone and daemon calls,
         // never the bind's longer deferred initialization retry loop.
         self.retry_database_runtime_inline(command);
-        if let Some(refusal) = self.database_damage_refusal(request_id) {
-            // What still runs keeps its records in files, as before an open.
-            self.bash_background().clear_db_pool();
-            if let Some(backup) = self.backup().try_lock() {
-                backup.clear_db_pool();
-            }
+        if let Some(refusal) = self.unusable_database_refusal(request_id) {
             return Some(refusal);
         }
         let message = match self.database_runtime_state.load(Ordering::Acquire) {
@@ -407,7 +407,7 @@ impl AppContext {
     /// Outer `None` means a busy slot; `Some(None)` means no handle is installed.
     pub(crate) fn try_database_handle(&self) -> Option<Option<Arc<crate::db::DbMutex>>> {
         let slot = self.app.db.try_lock()?;
-        Some(usable(slot.as_ref()))
+        Some(slot.as_ref().map(|(_, db)| Arc::clone(db)))
     }
 
     /// Skip optional maintenance rather than queue on an in-progress stdin
@@ -422,7 +422,7 @@ impl AppContext {
 
     pub fn claim_database_runtime_retry(&self, command: &str) -> bool {
         if !crate::persistence_gate::requires_database(command)
-            || self.app.database_damage().is_some()
+            || self.app.database_unusable().is_some()
         {
             return false;
         }

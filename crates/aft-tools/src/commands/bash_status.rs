@@ -589,7 +589,7 @@ fn handle_projected(
                     }
                 }
             }
-            if ctx.app().database_damage().is_some() {
+            if ctx.app().database_unusable().is_some() {
                 return Response::error(
                     &req.id,
                     "database_unavailable",

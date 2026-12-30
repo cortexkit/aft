@@ -391,7 +391,7 @@ impl StandingActor {
     fn reconcile_startup_once(&self) {
         self.startup.call_once(|| {
             if let Err(error) = self.roots.reconcile(&self.startup_config) {
-                if self.app.database_damage().is_none() {
+                if self.app.database_unusable().is_none() {
                     log::warn!("standing roots startup reconciliation failed: {error}");
                 }
             }
@@ -806,7 +806,7 @@ impl StandingActor {
     }
 
     fn log_reconciliation_refusal(&self, error: &str) {
-        if self.app.database_damage().is_some() {
+        if self.app.database_unusable().is_some() {
             return;
         }
         match self.reconciliation_failures.lock().record_failure(error) {

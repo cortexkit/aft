@@ -752,7 +752,7 @@ pub fn binary_unit_test_fence_enabled() -> bool {
 }
 
 pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, OpenError> {
-    if let Some(damage) = damage::recorded(path) {
+    if let Some(damage) = damage::unusable(path) {
         return Err(OpenError::Damaged(damage));
     }
     open_unrecorded(path, mode).map_err(|error| error.recorded_at(path))
@@ -869,7 +869,7 @@ fn prepare_opened(conn: &mut TrackedConnection, busy_wait: Duration) -> Result<(
 /// Doctor uses this path for removal-time reporting, so checking state cannot
 /// itself create an AFT database or race a running bridge's write transaction.
 pub fn open_readonly(path: &Path) -> Result<TrackedConnection, OpenError> {
-    if let Some(damage) = damage::recorded(path) {
+    if let Some(damage) = damage::unusable(path) {
         return Err(OpenError::Damaged(damage));
     }
     let conn = TrackedConnection::open_path_with_flags(
