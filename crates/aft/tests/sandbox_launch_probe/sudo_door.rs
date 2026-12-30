@@ -3,8 +3,17 @@ use aft::config::SandboxEscape;
 use aft::local_secret::program_door::decision::{Card, CardAnswer, NegativeAnswer};
 use aft::local_secret::program_door::queue;
 use aft::local_secret::sudo_approval::test_support::{self, FakeSudo};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const RECORDED: &str = include_str!("../../../aft-shell/tests/fixtures/sudo-listings/macos-26.txt");
+const PASSWORD: &str = "invented-sudo-door-test-password";
+const INPUT_SESSION: &str = "sudo-password-head";
+static REQUESTED: AtomicUsize = AtomicUsize::new(0);
+type HeldAnswer = (
+    std::sync::mpsc::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+static HELD_ANSWER: Mutex<Option<HeldAnswer>> = Mutex::new(None);
 
 fn install_stand_in(
     f: &Fixture,
@@ -254,20 +263,10 @@ fn native_program_door_sudo_remembers_declines_and_refuses_bad_shape_before_a_ca
     assert!(!f.project.join("starts").exists());
 }
 
-#[test]
-fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects() {
-    skip_if_landlock_absent!();
+fn password_provider() {
     use aft::local_secret::approval::{Approved, Provider};
     use aft::local_secret::refusal::{Program, Refusal};
     use aft::secret::vault;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    const PASSWORD: &str = "invented-sudo-door-test-password";
-    static REQUESTED: AtomicUsize = AtomicUsize::new(0);
-    type HeldAnswer = (
-        std::sync::mpsc::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    );
-    static HELD_ANSWER: Mutex<Option<HeldAnswer>> = Mutex::new(None);
     fn now_ms() -> i64 {
         vault::now_ms().min(i64::MAX as u64) as i64
     }
@@ -284,7 +283,9 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
                     broker.context.argv[..4],
                     ["/usr/bin/sudo", "-S", "-k", "--"]
                 );
-                REQUESTED.fetch_add(1, Ordering::Relaxed);
+                if broker.context.session == INPUT_SESSION {
+                    REQUESTED.fetch_add(1, Ordering::Relaxed);
+                }
                 if display.command.ends_with("vanished") {
                     let (filed, yes) = HELD_ANSWER.lock().unwrap().take().unwrap();
                     filed.send(()).unwrap();
@@ -305,25 +306,19 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
         ssh_sign: |_, _| unreachable!(),
         git: |_, _| unreachable!(),
     });
-    let f = Fixture::new();
-    let session = "sudo-password-head";
+}
+
+fn password_door(
+    f: &Fixture,
+    session: &str,
+) -> (
+    Decision,
+    test_support::Installed,
+    tokio::sync::watch::Sender<bool>,
+) {
+    password_provider();
     fs::create_dir(f.path.join("pam.d")).unwrap();
     fs::write(f.path.join("pam.d/sudo"), "auth required pam_permit.so\n").unwrap();
-    f.executable("read-under-bash", "exit 98");
-    fs::write(
-        f.path.join("read-under-bash"),
-        "#!/bin/bash\nIFS= read -r line && printf '%s\\n' \"$line\" > \"$1\"\n",
-    )
-    .unwrap();
-    f.executable(
-        "read-one",
-        "IFS= read -r line && printf 'read-one:%s\\n' \"$line\"",
-    );
-    f.executable(
-        "close-input",
-        "exec 0<&-; /bin/sleep .4; printf 'survived closed stdin\\n'",
-    );
-    f.executable("signal-input", "exec 0<&-; /bin/sleep .3; kill -TERM $$");
     f.executable(
         "sudo-password",
         &format!(
@@ -394,18 +389,42 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
             shell_path(&f.project.join("starts"))
         ),
     );
-    let (fake, _keep) = FakeSudo::without_approval_sources(f.path.join("sudo-password"));
-    let _installed = test_support::install(session, fake);
+    let (fake, keep) = FakeSudo::without_approval_sources(f.path.join("sudo-password"));
+    let installed = test_support::install(session, fake);
     let db = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&f.storage.join("password-card.db")).unwrap(),
     ));
     let options = queue::SudoOptions::for_call(true, Some(f.project.clone()), Some(db));
     let handler = decision_with_options(
-        &f,
+        f,
         SandboxMode::Strict,
         Arc::new(|_, _| panic!("a password request must not file ordinary consent")),
         options,
     );
+    (handler, installed, keep)
+}
+
+#[test]
+fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects() {
+    skip_if_landlock_absent!();
+    let f = Fixture::new();
+    let session = INPUT_SESSION;
+    f.executable("read-under-bash", "exit 98");
+    fs::write(
+        f.path.join("read-under-bash"),
+        "#!/bin/bash\nIFS= read -r line && printf '%s\\n' \"$line\" > \"$1\"\n",
+    )
+    .unwrap();
+    f.executable(
+        "read-one",
+        "IFS= read -r line && printf 'read-one:%s\\n' \"$line\"",
+    );
+    f.executable(
+        "close-input",
+        "exec 0<&-; /bin/sleep .4; printf 'survived closed stdin\\n'",
+    );
+    f.executable("signal-input", "exec 0<&-; /bin/sleep .3; kill -TERM $$");
+    let (handler, _installed, _keep) = password_door(&f, session);
     let output = launch(
         &f,
         session,
@@ -469,14 +488,18 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
 
     check_input_relay(&f, session, handler.clone());
     check_unread_input(&f, session, handler.clone());
-    check_sudo_disconnect(&f, session, handler.clone(), &HELD_ANSWER);
+    check_sudo_disconnect(&f, session, handler, &HELD_ANSWER);
+}
 
+#[test]
+fn native_program_door_sudo_password_masks_output_and_preserves_pipe_lifetime() {
+    skip_if_landlock_absent!();
     // The first task of this chat starts without any existing output mask.
-    let output_session = "sudo-forwarding-head";
-    let (fake, _keep) = FakeSudo::without_approval_sources(f.path.join("sudo-password"));
-    let _installed = test_support::install(output_session, fake);
-    check_sudo_output(&f, output_session, handler.clone(), PASSWORD);
-    check_sudo_output_pipes(&f, output_session, handler);
+    let f = Fixture::new();
+    let session = "sudo-forwarding-head";
+    let (handler, _installed, _keep) = password_door(&f, session);
+    check_sudo_output(&f, session, handler.clone(), PASSWORD);
+    check_sudo_output_pipes(&f, session, handler);
 }
 
 fn assert_masked_file(f: &Fixture, name: &str, password: &str, expected: &[u8]) {
