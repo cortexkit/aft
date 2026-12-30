@@ -176,7 +176,11 @@ fn pin_directories(storage: &Path) -> Vec<PathBuf> {
 }
 
 fn copy_and_warm_aft(destination: &Path) {
-    std::fs::copy(crate::test_helpers::aft_binary::aft_binary(), destination).unwrap();
+    copy_and_warm_aft_image(crate::test_helpers::aft_binary::aft_binary(), destination);
+}
+
+fn copy_and_warm_aft_image(source: PathBuf, destination: &Path) {
+    std::fs::copy(source, destination).unwrap();
     // On Linux, a sibling test forking while `fs::copy` still had the new file
     // open for writing hands that descriptor to its child until the child
     // execs, and executing the copy meanwhile fails with ETXTBSY. The window is
@@ -210,7 +214,7 @@ fn pinned_executable_standalone_creates_no_pin() {
     let storage = home.join("storage");
     std::fs::create_dir_all(&storage).unwrap();
     let deploy = root.join("aft-deploy");
-    copy_and_warm_aft(&deploy);
+    copy_and_warm_aft_image(crate::test_helpers::aft_binary::aft_pipe_binary(), &deploy);
     let envs = [
         ("HOME", home.as_os_str()),
         ("AFT_STORAGE_DIR", storage.as_os_str()),

@@ -1,6 +1,6 @@
-use super::commands::handle_echo;
 use super::request::{complete_deferred_dispatch, dispatch_with_offloaded_validation};
 use super::*;
+use crate::dispatch::commands::handle_echo;
 use crate::dispatch::{dispatch, DISPATCH_CONFIG_PROBE};
 use aft::response_finalize::PendingResponse;
 use std::io::BufRead;

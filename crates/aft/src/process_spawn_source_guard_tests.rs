@@ -330,10 +330,15 @@ fn scan_sources(root: &Path) -> (usize, Vec<String>) {
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .unwrap();
-    let mut pending: Vec<_> = [root.join("lib.rs"), root.join("main.rs")]
-        .into_iter()
-        .filter(|path| path.is_file())
-        .collect();
+    let mut pending: Vec<_> = [
+        root.join("lib.rs"),
+        root.join("main.rs"),
+        root.join("aft_pipe.rs"),
+        root.join("start_modules.rs"),
+    ]
+    .into_iter()
+    .filter(|path| path.is_file())
+    .collect();
     let mut visited = BTreeSet::new();
     let mut checked = 0;
     let mut violations = Vec::new();
@@ -372,7 +377,10 @@ fn scan_sources(root: &Path) -> (usize, Vec<String>) {
         }
         checked += 1;
         let parent = path.parent().unwrap();
-        let module_dir = if matches!(name.as_ref(), "lib.rs" | "main.rs" | "mod.rs") {
+        let module_dir = if matches!(
+            name.as_ref(),
+            "lib.rs" | "main.rs" | "aft_pipe.rs" | "start_modules.rs" | "mod.rs"
+        ) {
             parent.to_path_buf()
         } else {
             parent.join(path.file_stem().unwrap())

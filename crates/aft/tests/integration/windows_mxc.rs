@@ -79,7 +79,7 @@ impl Fixture {
         if deny_egress {
             env.push(("AFT_TEST_MXC_EGRESS_DENY", OsStr::new("1")));
         }
-        let mut aft = AftProcess::spawn_binary_with_env(&self.binary, &env);
+        let mut aft = AftProcess::spawn_with_env(&env);
         let mut bash = json!({"background": true, "rewrite": false});
         if memory > 0 {
             bash["memory_limit_mib"] = json!(memory);

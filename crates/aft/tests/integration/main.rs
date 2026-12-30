@@ -16,6 +16,7 @@ mod helpers;
 #[cfg(feature = "wasm-grammars")]
 mod systemverilog_outline_test;
 
+mod aft_pipe_release_test;
 mod aft_search_contract_test;
 mod apply_patch_leaf_test;
 mod ast_commands_test;

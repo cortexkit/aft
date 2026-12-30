@@ -1,5 +1,6 @@
-pub(crate) mod commands;
 mod request;
+#[cfg(unix)]
+mod signals;
 mod standalone_database_retry;
 mod standalone_input;
 
@@ -16,7 +17,8 @@ mod signal_handler_tests;
 #[cfg(test)]
 mod watcher_filter_tests;
 
-use crate::dispatch::{attach_command_for_request, tool_call_name, Dispatch};
+use crate::dispatch::{tool_call_name, Dispatch};
+#[cfg(not(unix))]
 use crate::signals::install_signal_handler;
 use crate::startup::DURABLE_LOG_EXIT_FLUSH;
 use aft::bash_background::BgTaskRegistry;
@@ -32,6 +34,8 @@ use request::{
     cancel_request_target, dispatch_with_pending_admission, duplicate_pending_response,
     duplicate_request_response, is_served_during_pending_validation,
 };
+#[cfg(unix)]
+use signals::install_signal_handler;
 use standalone_database_retry::ParkedDatabaseRetry;
 use standalone_input::{
     HeldInput, InputBudget, InputFrame, OversizedLine, MAX_HELD_BYTES, MAX_HELD_ITEMS,
@@ -801,6 +805,18 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
         message.clone()
     } else {
         "unknown panic payload".to_string()
+    }
+}
+
+fn attach_command_for_request(req: &RawRequest) -> String {
+    if req.command == "tool_call" {
+        req.params
+            .get("name")
+            .and_then(|value| value.as_str())
+            .unwrap_or("tool_call")
+            .to_string()
+    } else {
+        req.command.clone()
     }
 }
 

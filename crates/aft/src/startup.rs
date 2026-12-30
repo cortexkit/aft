@@ -1,6 +1,7 @@
 use crate::signals::install_subc_signal_handler;
 use crate::{
-    dispatch::dispatch, doctor, offline_manifest, pipe, BUILD_GIT_SHA, BUILD_GIT_SHA_ABSENCE_REASON,
+    dispatch::{dispatch, Dispatch},
+    doctor, offline_manifest,
 };
 use aft::config::Config;
 use aft::context::{App, AppContext};
@@ -301,7 +302,11 @@ mod local_secret_helper_dispatch_tests {
 /// with a stack overflow. Executor workers use the same 8 MiB.
 const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-pub(super) fn run_process() -> std::process::ExitCode {
+pub(super) fn run_process(
+    stdin_loop: Option<fn(Dispatch)>,
+    build_git_sha: Option<&'static str>,
+    build_git_sha_absence_reason: Option<&'static str>,
+) -> std::process::ExitCode {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(code) = aft::local_secret::program_door::dispatch_shim(std::env::args_os()) {
         std::process::exit(code);
@@ -342,8 +347,6 @@ pub(super) fn run_process() -> std::process::ExitCode {
         }
     }
     aft_base::awake_time::mark_process_start();
-    #[cfg(windows)]
-    clear_stdio_inheritance();
     // Run everything on a thread with an explicit stack size, so every platform
     // gives a request the same stack instead of the operating system's
     // main-thread default. The name stays "main" so panic messages and logs
@@ -351,7 +354,7 @@ pub(super) fn run_process() -> std::process::ExitCode {
     let entry = thread::Builder::new()
         .name("main".to_string())
         .stack_size(ENTRY_THREAD_STACK_BYTES)
-        .spawn(run_entry)
+        .spawn(move || run_entry(stdin_loop, build_git_sha, build_git_sha_absence_reason))
         .expect("spawn AFT entry thread");
     match entry.join() {
         Ok(code) => code,
@@ -391,7 +394,11 @@ fn clear_stdio_inheritance() {
     }
 }
 
-fn run_entry() -> std::process::ExitCode {
+fn run_entry(
+    stdin_loop: Option<fn(Dispatch)>,
+    build_git_sha: Option<&'static str>,
+    build_git_sha_absence_reason: Option<&'static str>,
+) -> std::process::ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
@@ -407,7 +414,16 @@ fn run_entry() -> std::process::ExitCode {
     }
     // Both GitHub CLI entry points give the shim the entire argument list,
     // including help and flags that look like AFT options.
-    let invocation = if aft::gh_shim::is_shim_invocation(&executable, &args) {
+    let gh_shim = aft::gh_shim::is_shim_invocation(&executable, &args);
+    if !gh_shim && args.is_empty() && stdin_loop.is_none() {
+        cortexkit_cli_output::errln!(
+            "aft: this version runs as part of CortexKit. Set it up with \"ck setup --with aft\"."
+        );
+        return std::process::ExitCode::from(2);
+    }
+    #[cfg(windows)]
+    clear_stdio_inheritance();
+    let invocation = if gh_shim {
         None
     } else {
         let invocation = cli::help::Invocation::parse(&args);
@@ -423,7 +439,7 @@ fn run_entry() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--manifest" {
-            let manifest = offline_manifest::build(BUILD_GIT_SHA, BUILD_GIT_SHA_ABSENCE_REASON);
+            let manifest = offline_manifest::build(build_git_sha, build_git_sha_absence_reason);
             let manifest = serde_json::to_string(&manifest).expect("serialize AFT manifest");
             print_document(&format!("{manifest}\n"));
             return std::process::ExitCode::SUCCESS;
@@ -433,7 +449,7 @@ fn run_entry() -> std::process::ExitCode {
         }
         Some(invocation)
     };
-    run(invocation);
+    run(invocation, stdin_loop, build_git_sha);
     std::process::ExitCode::SUCCESS
 }
 
@@ -465,7 +481,11 @@ fn print_document(document: &str) {
     }
 }
 
-fn run(invocation: Option<cli::help::Invocation<'_>>) {
+fn run(
+    invocation: Option<cli::help::Invocation<'_>>,
+    stdin_loop: Option<fn(Dispatch)>,
+    build_git_sha: Option<&'static str>,
+) {
     // Both providers can be linked; select AWS-LC before any client is built.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     aft::memory::profile::publish(None);
@@ -524,7 +544,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // Only the binary embeds the per-commit revision. Declare it before CLI
     // dispatch or the subc HELLO can request the library's build provenance.
     assert!(
-        aft::launch_nonce::initialize_binary_build_revision(BUILD_GIT_SHA),
+        aft::launch_nonce::initialize_binary_build_revision(build_git_sha),
         "build provenance was already declared before binary startup"
     );
 
@@ -919,9 +939,11 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         }
     }
 
-    tracing::info!(pid = std::process::id(), "standalone bridge started");
-    register_runtime_hooks();
-    pipe::run(dispatch);
+    if let Some(serve_stdin) = stdin_loop {
+        tracing::info!(pid = std::process::id(), "standalone bridge started");
+        register_runtime_hooks();
+        serve_stdin(dispatch);
+    }
 }
 
 pub(crate) fn register_runtime_hooks() {
@@ -951,9 +973,7 @@ mod policy_environment_startup_tests {
         let source = include_str!("startup.rs").replace("\r\n", "\n");
         // Early CLI replies precede `run`, which registers policy before any
         // runtime is constructed, including the one entered through pipe::run.
-        let (_, startup) = source
-            .split_once("\nfn run(invocation: Option<cli::help::Invocation<'_>>) {\n")
-            .unwrap();
+        let (_, startup) = source.split_once("\nfn run(\n").unwrap();
         let (startup, _) = startup.split_once("\n}\n").unwrap();
         let registration = startup
             .find("aft::commands::policy_environment::register();")
@@ -964,7 +984,7 @@ mod policy_environment_startup_tests {
             ("aft::subc_config::startup_module_user_config_path(", 1),
             ("AppContext::from_app(", 1),
             ("Config::default(", 1),
-            ("pipe::run(dispatch)", 1),
+            ("serve_stdin(dispatch)", 1),
         ] {
             let sites: Vec<_> = startup.match_indices(call).collect();
             assert_eq!(sites.len(), expected_count, "startup sites for {call}");
@@ -973,17 +993,21 @@ mod policy_environment_startup_tests {
                 "worker policy must be registered before {call}"
             );
         }
-        let pipe = include_str!("pipe/mod.rs");
-        for call in [
-            "aft::subc_config::startup_cortexkit_user_config_path(",
-            "AppContext::from_app(",
-            "Config::default(",
-        ] {
-            assert_eq!(
-                pipe.matches(call).count(),
-                1,
-                "pipe startup site for {call}"
-            );
+        #[cfg(feature = "stdin-loop")]
+        {
+            assert!(include_str!("aft_pipe.rs").contains("Some(pipe::run)"));
+            let pipe = include_str!("pipe/mod.rs");
+            for call in [
+                "aft::subc_config::startup_cortexkit_user_config_path(",
+                "AppContext::from_app(",
+                "Config::default(",
+            ] {
+                assert_eq!(
+                    pipe.matches(call).count(),
+                    1,
+                    "pipe startup site for {call}"
+                );
+            }
         }
     }
 }

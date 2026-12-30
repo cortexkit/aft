@@ -24,16 +24,35 @@ pub fn source_binary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_aft")))
 }
 
+#[allow(dead_code)] // Some test targets only launch the shipped program.
+pub fn source_pipe_binary() -> PathBuf {
+    std::env::var_os("AFT_TEST_AFT_PIPE_BINARY")
+        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_aft-pipe"))
+        .or_else(|| std::env::var_os("CARGO_BIN_EXE_aft-pipe"))
+        .map(PathBuf::from)
+        .or_else(|| option_env!("CARGO_BIN_EXE_aft-pipe").map(PathBuf::from))
+        .expect("aft-pipe is not available; build the tests with --features stdin-loop")
+}
+
+#[allow(dead_code)] // Some test targets only launch the shipped program.
+pub fn aft_pipe_binary() -> PathBuf {
+    fixture_image(source_pipe_binary())
+}
+
 /// Reuse an immutable executable image for the source binary on the fixture temp filesystem.
 /// This keeps normal pin creation on the same filesystem rather than copying
 /// a large debug image from the build server's target mount for every child.
-#[cfg(unix)]
 pub fn aft_binary() -> PathBuf {
+    fixture_image(source_binary())
+}
+
+#[cfg(unix)]
+fn fixture_image(source: PathBuf) -> PathBuf {
     #[cfg(target_os = "macos")]
     let warm = warm_fixture_image;
     #[cfg(not(target_os = "macos"))]
     let warm = |_: &Path| Ok(());
-    deploy_with_warmup(&source_binary(), &std::env::temp_dir(), |_| {}, warm)
+    deploy_with_warmup(&source, &std::env::temp_dir(), |_| {}, warm)
         .unwrap_or_else(|error| panic!("cannot deploy real AFT fixture image: {error}"))
 }
 
@@ -78,8 +97,8 @@ pub fn warm_fixture_image(image: &Path) -> io::Result<()> {
 
 // Windows holds the running .exe open and does not copy or link it into storage.
 #[cfg(not(unix))]
-pub fn aft_binary() -> PathBuf {
-    source_binary()
+fn fixture_image(source: PathBuf) -> PathBuf {
+    source
 }
 
 #[cfg(unix)]

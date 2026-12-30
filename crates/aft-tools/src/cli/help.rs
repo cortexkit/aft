@@ -154,8 +154,8 @@ impl Command {
 pub const COMMANDS: &[Command] = &[
     command!(
         "",
-        "[<command>] [--help|-h]",
-        "Start AFT from a harness plugin or attach it to the CortexKit daemon."
+        "<command> [--help|-h]",
+        "Run AFT commands for CortexKit."
     ),
     command!("--version", "[--help|-h]", "Print the version."),
     command!(

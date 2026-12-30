@@ -1,49 +1,10 @@
 #[cfg(unix)]
 use crate::startup::exit_after_log_flush;
+#[cfg(not(unix))]
 use aft::bash_background::BgTaskRegistry;
 use aft::context::AppContext;
 use aft::lsp::child_registry::LspChildRegistry;
 use std::sync::Arc;
-
-#[cfg(unix)]
-pub(crate) fn install_signal_handler(
-    bg_registries: Vec<BgTaskRegistry>,
-    lsp_children: LspChildRegistry,
-) {
-    let signals = signal_hook::iterator::Signals::new([
-        signal_hook::consts::SIGINT,
-        signal_hook::consts::SIGTERM,
-    ]);
-    let Ok(mut signals) = signals else {
-        if let Err(error) = signals {
-            tracing::error!(code = ?error.kind(), error = %error, "failed to install signal handlers");
-        }
-        return;
-    };
-
-    std::thread::spawn(move || {
-        if let Some(signal) = signals.forever().next() {
-            // Plugin restarts can SIGTERM the bridge while background bash jobs
-            // are still running. Detach first so child handles are not killed by
-            // Rust drop glue and can be rehydrated from disk.
-            for registry in &bg_registries {
-                registry.detach();
-            }
-            // Kill LSP children synchronously before exit. Without this, LSP
-            // child processes (typescript-language-server, biome lsp-proxy,
-            // etc.) get orphaned to PID 1 because process::exit bypasses the
-            // graceful shutdown path that LspManager::shutdown_all uses on
-            // the natural stdin-closed exit. Graceful shutdown takes up to
-            // 5s per server (shutdown request + exit notification + poll),
-            // which is too slow for a signal handler — we SIGKILL instead.
-            let killed = lsp_children.kill_all();
-            if killed > 0 {
-                aft::slog_info!("signal {}: killed {} LSP child process(es)", signal, killed);
-            }
-            aft::ort_lifecycle::exit_process(exit_after_log_flush(128 + signal));
-        }
-    });
-}
 
 #[cfg(unix)]
 pub(crate) fn install_subc_signal_handler(

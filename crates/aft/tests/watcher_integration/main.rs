@@ -1,7 +1,7 @@
 // Isolated integration binary for tests that depend on the real OS file
 // watcher (FSEvents on macOS, inotify on Linux).
 //
-// These tests spawn `aft` with a live recursive watcher and assert that a
+// These tests exercise a live recursive watcher and assert that a
 // file change is delivered and triggers an index/cache refresh. When they ran
 // inside the main `integration` binary (1150+ tests, ~600 concurrent `aft`
 // process spawns), the watcher attach itself probabilistically hung under the

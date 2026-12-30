@@ -5,9 +5,9 @@ use std::sync::Arc;
 use aft::context::AppContext;
 use aft::protocol::{RawRequest, Response};
 
-use super::request::cancelled_deferred_response;
 use super::standalone_input::InputFrame;
 use super::wake_standalone_loop_for_deferred_response;
+use crate::dispatch::cancelled_deferred_response;
 
 /// Keep the request and its input-budget reservation on the stdin loop. The
 /// worker only opens the database; the original dispatch still owns the tool.

@@ -6,7 +6,7 @@ use std::time::Duration;
 #[test]
 fn spawned_aft_writes_durable_log_under_aft_cache_dir() {
     let temp = tempfile::TempDir::new().unwrap();
-    let binary = crate::test_helpers::aft_binary::source_binary();
+    let binary = crate::test_helpers::aft_binary::source_pipe_binary();
     let mut child = Command::new(binary)
         .env("AFT_CACHE_DIR", temp.path())
         .stdin(Stdio::piped())
@@ -64,7 +64,7 @@ fn spawned_aft_writes_durable_log_under_aft_cache_dir() {
 #[test]
 fn malformed_request_body_leaves_no_trace_in_the_log() {
     let temp = tempfile::TempDir::new().unwrap();
-    let binary = crate::test_helpers::aft_binary::source_binary();
+    let binary = crate::test_helpers::aft_binary::source_pipe_binary();
     let mut child = Command::new(binary)
         .env("AFT_CACHE_DIR", temp.path())
         // Slow the log writer so the lines logged just before exit are still

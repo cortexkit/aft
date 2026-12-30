@@ -1,10 +1,18 @@
-use crate::pipe::commands;
+pub(crate) mod commands;
 #[cfg(feature = "test-hooks")]
 use crate::{conformance_custody_gate, conformance_read_gate};
 use aft::context::AppContext;
 use aft::protocol::{RawRequest, Response};
 
 pub(crate) type Dispatch = fn(RawRequest, &AppContext) -> Response;
+
+pub(crate) fn cancelled_deferred_response(request_id: &str, command: &str) -> Response {
+    Response::error(
+        request_id,
+        "request_cancelled",
+        format!("{command} request cancelled because its route closed."),
+    )
+}
 
 #[cfg(test)]
 thread_local! {
@@ -257,11 +265,7 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
             aft::commands::lsp_prepare_rename::handle_lsp_prepare_rename(&req, ctx)
         }
         "lsp_rename" => aft::commands::lsp_rename::handle_lsp_rename(&req, ctx),
-        // NOTE: "snapshot" must remain in the production binary because integration tests in
-        // crates/aft/tests/integration/ spawn the compiled binary as a subprocess and send
-        // "snapshot" commands through the stdin/stdout protocol. A #[cfg(test)] gate would
-        // only affect unit-test compilation and would not exclude this arm from the binary
-        // that integration tests execute. See: crates/aft/tests/integration/safety_test.rs
+        // The integration tests send snapshot to aft-pipe, which is not a unit-test harness.
         "snapshot" => commands::handle_snapshot(&req, ctx),
         "release_edit_registration" => commands::handle_release_edit_registration(&req, ctx),
         _ => {
@@ -272,18 +276,6 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
                 format!("unknown command: {}", req.command),
             )
         }
-    }
-}
-
-pub(crate) fn attach_command_for_request(req: &RawRequest) -> String {
-    if req.command == "tool_call" {
-        req.params
-            .get("name")
-            .and_then(|value| value.as_str())
-            .unwrap_or("tool_call")
-            .to_string()
-    } else {
-        req.command.clone()
     }
 }
 

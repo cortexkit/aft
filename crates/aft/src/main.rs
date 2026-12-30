@@ -1,20 +1,14 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
-#[cfg(test)]
-mod cause_catalog_tests;
-#[cfg(feature = "test-hooks")]
-mod conformance_custody_gate;
-#[cfg(feature = "test-hooks")]
-mod conformance_read_gate;
-mod dispatch;
-mod doctor;
-mod offline_manifest;
+include!("start_modules.rs");
+
+#[cfg(all(test, feature = "stdin-loop"))]
 mod pipe;
-mod signals;
-mod startup;
 
 #[cfg(test)]
 mod backup_bookkeeping_dispatch_tests;
+#[cfg(test)]
+mod cause_catalog_tests;
 #[cfg(all(test, unix))]
 mod judged_request_tests;
 #[cfg(all(test, target_os = "linux"))]
@@ -39,11 +33,11 @@ mod alloc_trace_process_tests;
 #[path = "../tests/helpers/context_storage.rs"]
 mod context_storage;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "stdin-loop"))]
 #[path = "../tests/helpers/executable_cache.rs"]
 mod executable_cache;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "stdin-loop"))]
 mod test_env {
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -57,9 +51,10 @@ mod test_env {
     }
 }
 
-const BUILD_GIT_SHA: Option<&str> = option_env!("AFT_BUILD_GIT_SHA");
-const BUILD_GIT_SHA_ABSENCE_REASON: Option<&str> = option_env!("AFT_BUILD_GIT_SHA_ABSENCE_REASON");
-
 fn main() -> std::process::ExitCode {
-    startup::run_process()
+    startup::run_process(
+        None,
+        option_env!("AFT_BUILD_GIT_SHA"),
+        option_env!("AFT_BUILD_GIT_SHA_ABSENCE_REASON"),
+    )
 }
