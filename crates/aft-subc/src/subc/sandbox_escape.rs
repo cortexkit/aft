@@ -370,7 +370,7 @@ mod head_default_tests {
                 assert_eq!(jailed, !personal);
                 assert_eq!(level(&ctx, &route, jailed), expected);
                 if personal {
-                    assert!(!offered(&ctx, &route));
+                    assert!(!offered(&route));
                 }
             }
         });
