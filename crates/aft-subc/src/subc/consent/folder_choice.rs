@@ -254,7 +254,11 @@ fn unchanged_advertised_path(path: PathBuf, shared_temp: bool) -> Option<PathBuf
 }
 
 fn warn_unverified_path(prep: &Prepared) {
-    tracing::warn!(code = "consent_saved_path_unverified", call_key = %prep.call_key);
+    tracing::warn!(
+        code = "consent_saved_path_unverified",
+        call_key = %prep.call_key,
+        "the path on the card no longer names the same place, so nothing was saved"
+    );
 }
 
 pub(super) fn append_saved_folders(text: &mut String, folders: &[PathBuf]) {
