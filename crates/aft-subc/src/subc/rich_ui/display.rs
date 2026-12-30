@@ -1058,6 +1058,17 @@ fn publish_reply(capture: &mut Capture, held: bool, error: bool, reason: Option<
         detail
     };
     let detail = if capture.is_file_tool() {
+        let detail = if capture
+            .read_side
+            .as_ref()
+            .is_some_and(capture::ReadSideRecord::is_revision)
+        {
+            let mut detail = detail.unwrap_or_else(|| json!({}));
+            detail["isRevision"] = json!(true);
+            Some(detail)
+        } else {
+            detail
+        };
         let limit = if matches!(
             capture.tool.as_str(),
             "grep"

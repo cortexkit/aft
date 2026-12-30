@@ -140,6 +140,12 @@ impl ReadSideRecord {
         (self.entry.schema)()
     }
 
+    pub(super) fn is_revision(&self) -> bool {
+        self.arguments["ref"]
+            .as_str()
+            .is_some_and(|reference| !reference.trim().is_empty())
+    }
+
     /// Builds the record into `body` and returns the detail. A producer that
     /// panics returns `Err`: the caller drops the record and the tool reply is
     /// unaffected.

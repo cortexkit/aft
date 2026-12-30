@@ -30,6 +30,118 @@ fn record(project: &Project, tool: &'static str, input: Value) -> Recorded {
     recorded
 }
 
+fn opens(page: &Value) -> Vec<&str> {
+    page["page"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|node| {
+            node["props"]["rows"]
+                .as_array()
+                .or_else(|| node["props"]["groups"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["open"].as_str())
+        })
+        .collect()
+}
+
+#[test]
+fn file_open_pages_keep_raw_paths_and_old_pages_keep_their_output() {
+    let root = "/example/project";
+    let text = "Sample result";
+    for path in [
+        "src/a reed # %:copy.rs",
+        "/else/a reed # %:copy.rs",
+        r"C:\Else\a reed # %.rs",
+    ] {
+        let open = format!("file:{path}");
+        for (tool, input, mut detail) in [
+            ("read", json!({"path":path}), json!({"path":path})),
+            (
+                "grep",
+                json!({"pattern":"reed"}),
+                json!({"files":[{"path":path,"hits":[{"line":7,"text":"reed","spans":[[0,4]]}]}]}),
+            ),
+            (
+                "search",
+                json!({"query":"reed"}),
+                json!({"files":[{"path":path,"results":[{"startLine":7,"snippet":"reed","match":"words"}]}]}),
+            ),
+            ("glob", json!({"pattern":"*.rs"}), json!({"names":[path]})),
+            (
+                "outline",
+                json!({"target":path}),
+                json!({"targets":[{"files":[{"path":path,"status":"shown","symbols":[{"name":"reed","startLine":7,"line":7}]}]}]}),
+            ),
+            (
+                "zoom",
+                json!({"batch":[{"target":path,"symbols":"reed"}]}),
+                json!({"targets":[{"requested":["reed"],"files":[{"path":path,"status":"shown","symbols":[{"name":"reed","startLine":7}]}]}]}),
+            ),
+        ] {
+            let record = json!({"outcome":"success","readKind":"text"});
+            let sample = json!({"input":input,"record":record,"detail":detail,"output":text});
+            let old = evaluated(tool, sample.clone());
+            assert!(opens(&old).is_empty(), "{tool}: {old}");
+            assert_eq!(
+                old["page"],
+                evaluated(tool, json!({"input":input,"record":record,"output":text}))["page"],
+                "{tool}"
+            );
+            detail["root"] = json!(root);
+            let new = evaluated(
+                tool,
+                json!({"input":input,"record":record,"detail":detail,"output":text}),
+            );
+            assert_eq!(
+                opens(&new),
+                vec![
+                    open.as_str();
+                    if matches!(tool, "outline" | "zoom") {
+                        2
+                    } else {
+                        1
+                    }
+                ],
+                "{tool}: {new}"
+            );
+            assert_eq!(
+                new["page"].as_array().unwrap().last().unwrap()["props"]["codeString"],
+                text
+            );
+        }
+    }
+}
+
+#[test]
+fn file_open_pages_do_not_link_remote_or_revision_results() {
+    for tool in ["outline", "zoom"] {
+        for (path, revision) in [
+            ("https://example.test/a.rs", false),
+            ("issue://demo/marsh/7", false),
+            ("pr://demo/marsh/7", false),
+            ("a.rs", true),
+        ] {
+            let input = if tool == "outline" {
+                json!({"target":path})
+            } else {
+                json!({"batch":[{"target":path,"symbols":"reed"}]})
+            };
+            let page = evaluated(
+                tool,
+                json!({"input":input,"record":{"outcome":"success"},"detail":{"root":"/example/project","isRevision":revision,"targets":[{"files":[{"path":path,"status":"shown","symbols":[{"name":"reed","startLine":7}]}]}]}}),
+            );
+            assert!(opens(&page).is_empty(), "{tool}: {page}");
+            assert!(page["page"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["props"]["rows"][0]["line"] == 7));
+        }
+    }
+}
+
 #[test]
 #[ignore = "writes evaluated file-page samples for app review"]
 fn record_file_open_pages() {
@@ -57,10 +169,9 @@ fn record_file_open_pages() {
         sample["record"]["root"] = json!("/sample/marsh-survey");
         sample["detail"]["root"] = json!("/sample/marsh-survey");
         sample["record"]["durationMs"] = json!(0);
-        write_json(
-            &directory.join(format!("{tool}.json")),
-            &evaluated(tool, sample),
-        );
+        let sample = evaluated(tool, sample);
+        assert!(!opens(&sample).is_empty(), "{tool}: {sample}");
+        write_json(&directory.join(format!("{tool}.json")), &sample);
     }
     for (tool, input) in [
         (

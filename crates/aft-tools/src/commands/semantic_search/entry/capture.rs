@@ -308,15 +308,19 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn project_path_accepts_verbatim_files_under_a_dos_root_only() {
+    fn file_path_projects_verbatim_files_and_keeps_native_outside_paths() {
         let root = Path::new(r"C:\work\project");
         assert_eq!(
-            project_path(r"\\?\C:\work\project\src\lib.rs", root).as_deref(),
+            capture::display_file_path(Path::new(r"\\?\C:\work\project\src\lib.rs"), root)
+                .as_deref(),
             Some("src/lib.rs")
         );
-        assert_eq!(project_path(r"\\?\C:\work\other\src\lib.rs", root), None);
         assert_eq!(
-            project_path(r"\\?\C:\work\project\..\secret.rs", root),
+            capture::display_file_path(Path::new(r"\\?\C:\work\other\src\lib.rs"), root).as_deref(),
+            Some(r"C:\work\other\src\lib.rs")
+        );
+        assert_eq!(
+            capture::display_file_path(Path::new(r"\\?\C:\work\project\..\secret.rs"), root),
             None
         );
     }

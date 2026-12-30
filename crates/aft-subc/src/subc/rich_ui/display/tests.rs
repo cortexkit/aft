@@ -1471,7 +1471,8 @@ fn direct_runner_calls_require_their_own_key_and_pin() {
     }
     reply(&f.key, false, false, None);
     let writes = publications();
-    assert_eq!(writes.len(), 1);
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[1].kind, DisplayKind::Detail);
     assert_eq!(writes[0].identity.call_key, "display-direct-identity");
     assert_eq!(writes[0].identity.schema_pin, pin);
 }
@@ -1502,7 +1503,8 @@ fn relays_write_only_the_origin_identity_not_the_forwarders_key_or_pin() {
     register(&ledger, &route, &call);
     reply(&ledger, false, false, None);
     let writes = publications();
-    assert_eq!(writes.len(), 1);
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[1].kind, DisplayKind::Detail);
     assert_eq!(
         writes[0].identity.runner,
         Principal::Reserved {

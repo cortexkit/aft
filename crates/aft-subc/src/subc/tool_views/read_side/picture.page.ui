@@ -6,7 +6,7 @@ export const openPath = view.detail.path ?? view.detail.absolutePath ?? view.com
  : ended != null ? <ToolText text={ended} tone={warn ? "danger" : "muted"} />
  : null}
 
-{(view.detail.root ?? view.record.root) != null && openPath != null && input.ref == null && (kind == "text" || kind == "picture" || kind == "binary")
+{(view.detail.root ?? view.record.root) != null && openPath != null && view.detail.isRevision != true && (view.completion.revision ?? view.record.revision) == null && (kind == "text" || kind == "picture" || kind == "binary")
   ? <Rows rows={[{label: openPath, open: "file:" + openPath}]} /> : null}
 
 {kind == "picture" && Count(view.media ?? []) > 0

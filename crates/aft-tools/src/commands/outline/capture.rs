@@ -793,7 +793,7 @@ mod tests {
             json!({"targets":[
                 {"target":"beta.rs","status":"skipped","requested":{"mode":"structure"},"files":[]},
                 {"target":"alpha.rs","status":"shown","requested":{"mode":"structure"},"files":[
-                    {"path":"alpha.rs","status":"shown","symbols":[{"kind":"function","name":"alpha","startLine":1,"endLine":1}]}
+                    {"path":"alpha.rs","status":"shown","symbols":[{"kind":"function","name":"alpha","line":1,"startLine":1,"endLine":1}]}
                 ]}
             ]})
         );
@@ -801,9 +801,8 @@ mod tests {
 
     #[test]
     fn outline_files_mode_counts_listed_files_without_detail_room() {
-        // A call under a served view pin publishes no detail, so its detail
-        // limit is zero. The row's file count must still be every file the
-        // reply listed, the same as when the detail has room.
+        // The row's file count must describe the reply even when the detail
+        // has no room for any files.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("src")).unwrap();

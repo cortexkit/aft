@@ -56,7 +56,7 @@ fn template(tool: &str, icon: &str) -> Value {
             "search" => include_str!("read_side/search.links.ui").to_owned(),
             "glob" => include_str!("read_side/glob.links.ui").to_owned(),
             "outline" | "zoom" => include_str!("read_side/symbol.links.ui").replace("$LOCAL",
-                "(input.ref == null && target.requested.ref == null && !Contains(file.path, \"://\") && file.status != \"error\" && file.status != \"skipped\")"),
+                "(view.detail.isRevision != true && !Contains(file.path, \"://\") && file.status != \"error\" && file.status != \"skipped\")"),
             _ => String::new(),
         };
         // Keep the original page source for tools with no file rows.
