@@ -500,7 +500,7 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
             !crate::context::confinement::read_deny::leaves_out_target(&git_toplevel.join(file))
         });
         unmerged_files.retain(|file| files.contains(file));
-        if sweep_error.is_some() && !deny.below(&git_toplevel).is_empty() {
+        if sweep_error.is_some() && deny.applies_below(&git_toplevel) {
             // Git's own message can name the file it could not read.
             sweep_error = Some("git grep marker sweep failed".to_string());
         }

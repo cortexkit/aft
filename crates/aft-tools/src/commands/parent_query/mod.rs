@@ -192,7 +192,7 @@ fn data_layer_callgraph(
     // Files under `sandbox.read_deny` stay out of the graph's answer the way
     // they do for a single checkout.
     let denied = crate::context::confinement::read_deny::current()
-        .is_some_and(|deny| !deny.below(view.root()).is_empty());
+        .is_some_and(|deny| deny.applies_below(view.root()));
     let graph = crate::commands::data_callgraph::OpsGraph::new(
         view.callgraph(),
         CheckoutView::clone(&view),
