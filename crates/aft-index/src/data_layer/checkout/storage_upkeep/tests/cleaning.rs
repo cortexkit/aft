@@ -28,6 +28,12 @@ impl Fixture {
     /// `code_files` of the files that no checkout has any more are code, so
     /// they left extracted records behind.
     fn with_unused_code(code_files: u32) -> Self {
+        Self::from_projects(code_files, ["original", "original"])
+    }
+
+    /// The left and the right checkout keep a few files of these projects,
+    /// which are gone. Each project left one large segment behind.
+    fn from_projects(code_files: u32, projects: [&str; 2]) -> Self {
         let mut store = Store::new();
         store.upkeep.limits = clean::Limits {
             min_segment: 16 << 10,
@@ -35,28 +41,36 @@ impl Fixture {
             max_written: 128 << 10,
             grace: Duration::ZERO,
         };
-        let original = store.project("original");
-        for side in ["left", "right"] {
-            write(
-                &original,
-                &format!("src/{side}.rs"),
-                &format!("pub fn {side}() {{ crate::util::callee(); }}\n"),
-            );
-        }
-        for n in 0..180u32 {
-            write(&original, &format!("unused/{n}.txt"), &distinct_text(n));
-            if n < code_files {
+        let mut gone: Vec<PathBuf> = Vec::new();
+        let sources = [0, 1].map(|which| {
+            if which == 1 && projects[0] == projects[1] {
+                return gone[0].clone();
+            }
+            let project = store.project(projects[which]);
+            for side in ["left", "right"] {
                 write(
-                    &original,
-                    &format!("unused/stale_{n}.rs"),
-                    &format!("pub fn stale_{n}() -> u32 {{ {n} }}\n"),
+                    &project,
+                    &format!("src/{side}.rs"),
+                    &format!("pub fn {side}() {{ crate::util::callee(); }}\n"),
                 );
             }
-        }
-        let checkout = store.bind(&original);
-        checkout.build().unwrap();
-        assert!(matches!(checkout.fold().unwrap(), fold::Folded::Done(_)));
-        drop(checkout);
+            let first = 1_000 * which as u32;
+            for n in first..first + 180 {
+                write(&project, &format!("unused/{n}.txt"), &distinct_text(n));
+                if n < first + code_files {
+                    write(
+                        &project,
+                        &format!("unused/stale_{n}.rs"),
+                        &format!("pub fn stale_{n}() -> u32 {{ {n} }}\n"),
+                    );
+                }
+            }
+            let checkout = store.bind(&project);
+            checkout.build().unwrap();
+            assert!(matches!(checkout.fold().unwrap(), fold::Folded::Done(_)));
+            gone.push(project.clone());
+            project
+        });
         let family = store.family();
         let snapshot = family.snapshot().unwrap();
         let largest = snapshot
@@ -67,10 +81,6 @@ impl Fixture {
             .unwrap();
         let victim = snapshot.segment_path(largest.id).unwrap();
         let bytes = largest.len;
-        let state = snapshot
-            .checkout_state(checkout_id(&original))
-            .unwrap()
-            .unwrap();
         let mut writer = family.try_write().unwrap().unwrap();
         let roots = ["left", "right"].map(|side| {
             let root = store.project(side);
@@ -85,7 +95,12 @@ impl Fixture {
         let states = roots
             .iter()
             .zip(["left", "right"])
-            .map(|(root, side)| {
+            .zip(&sources)
+            .map(|((root, side), source)| {
+                let state = snapshot
+                    .checkout_state(checkout_id(source))
+                    .unwrap()
+                    .unwrap();
                 let other = if side == "left" {
                     b"src/right.rs".as_slice()
                 } else {
@@ -113,7 +128,7 @@ impl Fixture {
         let publication = writer
             .publish(&Publication {
                 states,
-                retire_checkouts: vec![checkout_id(&original)],
+                retire_checkouts: gone.iter().map(|project| checkout_id(project)).collect(),
                 ..Publication::default()
             })
             .unwrap();
@@ -436,21 +451,7 @@ fn cleaning_skips_small_young_and_vector_bearing_segments() {
 
 #[test]
 fn cleaning_takes_fewer_segments_when_the_replacement_gets_too_large() {
-    // A second segment of which only one file is still in the project.
-    let two_victims = || {
-        let fixture = Fixture::new();
-        let root = &fixture.roots[0];
-        for n in 0..120 {
-            let code = format!("pub fn bulk_{n}() -> u32 {{ {n} }}\n");
-            write(root, &format!("bulk/bulk_{n}.rs"), &code);
-        }
-        fixture.store.bind(root).build().unwrap();
-        for n in 1..120 {
-            std::fs::remove_file(root.join(format!("bulk/bulk_{n}.rs"))).unwrap();
-        }
-        fixture.store.bind(root).build().unwrap();
-        fixture
-    };
+    let two_victims = || Fixture::from_projects(180, ["one", "two"]);
     let clean = |fixture: &Fixture, max_written: Option<u64>| {
         let family = fixture.store.family();
         let snapshot = family.snapshot().unwrap();
