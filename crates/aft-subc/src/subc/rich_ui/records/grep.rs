@@ -455,16 +455,15 @@ mod tests {
     }
 
     #[test]
-    fn grep_detail_budget_keeps_whole_files_and_counts_omitted_hits() {
+    fn grep_detail_budget_omits_a_whole_file_when_its_hits_do_not_all_fit() {
         let (_dir, root) = test_support::test_root("grep-record-budget");
-        // Grep ranks files by hit count before projecting rows; avoid a tie.
-        std::fs::write(root.as_path().join("a.txt"), "prefix needle\n".repeat(3)).unwrap();
+        // A prefix of these hits fits, but the file's full set does not.
         std::fs::write(
-            root.as_path().join("z.txt"),
-            format!("prefix needle {}\n", "é".repeat(250)).repeat(2),
+            root.as_path().join("one.txt"),
+            "prefix needle \"é\"\n".repeat(10),
         )
         .unwrap();
-        let limit = 400;
+        let limit = 260;
         let (_, writes) = with_detail_byte_limit_for_test(limit, || {
             run(exchange(
                 &root,
@@ -473,14 +472,12 @@ mod tests {
                 true,
             ))
         });
-        assert_eq!(writes[0].1["shownHits"], 5);
+        assert_eq!(writes[0].1["shownHits"], 10);
         assert!(writes[0].1.get("cutReasons").is_none());
         let value = &writes[1].1;
-        assert_eq!(value["files"].as_array().unwrap().len(), 1, "{value}");
-        assert_eq!(value["files"][0]["path"], "a.txt");
-        assert_eq!(value["files"][0]["hits"].as_array().unwrap().len(), 3);
+        assert_eq!(value["files"], json!([]), "{value}");
         assert_eq!(value["truncated"], true);
-        assert_eq!(value["omittedItems"], 2);
+        assert_eq!(value["omittedItems"], 10);
         assert!(value.get("omittedBytes").is_none());
         assert!(canonical_body(value.as_object().unwrap()).unwrap().len() <= limit as usize);
         assert_eq!(
