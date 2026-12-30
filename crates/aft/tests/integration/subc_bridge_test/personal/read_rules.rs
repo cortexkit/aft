@@ -140,6 +140,16 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
                 Some(list.clone()),
             )
             .await;
+            // Let the first build publish only after the search has begun
+            // waiting for it, so the ordinary ready-index path can't answer.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !checkout.checkout().index_build_demanded_for_test() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the deferred search must wait for the first index build");
+            drop(hold);
             let (replies, _) = answers(&mut stream, &[480]).await;
             let text = tool_result_text(&replies[0]);
             assert!(!tool_result_is_error(&replies[0]), "{text}");
@@ -148,7 +158,6 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
                 "{text}"
             );
             assert!(text.contains("1 file left out by read rules."), "{text}");
-            drop(hold);
 
             submit(
                 &mut stream,
