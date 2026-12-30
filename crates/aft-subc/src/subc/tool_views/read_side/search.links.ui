@@ -1,7 +1,7 @@
 {structured && Count(view.detail.files ?? []) > 0 ? <Matches groups={Each(Slice(view.detail.files, 0, 200), "file", {
   title: file.path,
   open: "file:" + file.path,
-  lines: Each(file.results ?? [], "result", {n: result.startLine, text: result.snippet ?? result.name ?? "", how: result.match})
+  lines: Each(file.results ?? [], "result", {n: result.startLine, text: result.snippet ?? result.name ?? "", cut: result.clipped, how: result.match})
 })} /> : null}
 
 {structured && more > 0 ? <ToolText text={FormatNumber(more, 0, true) + (exact == null ? "+" : "") + " more"} tone="muted" /> : null}

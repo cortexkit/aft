@@ -156,9 +156,11 @@ impl Page {
 
 fn hit(row: &GrepMatch, texts: &RowTexts) -> Value {
     let text = texts.text(row);
-    let (origin, content) = texts.window(row).map_or_else(
+    let window = texts.window(row);
+    let cut = window.is_some() || line_text_was_cut(text);
+    let (origin, content) = window.map_or_else(
         || {
-            let end = if line_text_was_cut(text) {
+            let end = if cut {
                 text.len() - super::GREP_LINE_TRUNCATED_MARKER.len()
             } else {
                 text.len()
@@ -169,6 +171,10 @@ fn hit(row: &GrepMatch, texts: &RowTexts) -> Value {
     );
     let span = span(row, text, origin, content);
     let mut hit = json!({"line": row.line, "text": text});
+    if cut {
+        // The apps compare a whole line with the file to notice a change.
+        hit["cut"] = json!(true);
+    }
     if let Some([start, end]) = span {
         hit["spans"] = json!([[start, end]]);
     } else {

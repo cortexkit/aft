@@ -3469,6 +3469,7 @@ mod tests {
         assert_eq!(hit["text"], row["line_text"]);
         assert!(hit.get("spans").is_none());
         assert_eq!(hit["spansIncomplete"], true);
+        assert_eq!(hit["cut"], true);
     }
 
     #[test]
@@ -3531,6 +3532,7 @@ mod tests {
         assert_eq!(hit["spans"], serde_json::json!([[163, 169]]));
         assert_eq!(&text[163..169], "needle");
         assert!(hit.get("spansIncomplete").is_none());
+        assert_eq!(hit["cut"], true);
     }
 
     #[test]
