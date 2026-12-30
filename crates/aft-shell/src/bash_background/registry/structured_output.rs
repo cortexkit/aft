@@ -69,6 +69,17 @@ impl BgTaskRegistry {
             Err(error) => return Some(omitted(error.reason.into())),
         };
         let ticket = metadata.completion_ticket_digest.as_deref();
+        let mask_joined = |output: String| {
+            // The inserted separator can join a multiline value that did not
+            // exist in either stream by itself.
+            if secrets.has_multiline_value() {
+                mask_text_bounded_ticket(&output, &secrets, ticket)
+                    .map(std::borrow::Cow::into_owned)
+                    .unwrap_or_else(|error| error.reason.into())
+            } else {
+                output
+            }
+        };
         let mut result = buffer
             .structured_output_for_reply(
                 if service {
@@ -83,15 +94,14 @@ impl BgTaskRegistry {
                 Some(&|file, len, range, cut| {
                     project_capture_piece(file, len, range, cut, true, &secrets, ticket).0
                 }),
-                service,
+                service.then_some((
+                    secrets.longest_value_len(),
+                    &mask_joined as &dyn Fn(String) -> String,
+                )),
             )
             .ok()?;
-        // The inserted separator can join a multiline value that did not
-        // exist in either stream by itself.
-        if secrets.has_multiline_value() {
-            result.output = mask_text_bounded_ticket(&result.output, &secrets, ticket)
-                .map(std::borrow::Cow::into_owned)
-                .unwrap_or_else(|error| error.reason.into());
+        if !service && secrets.has_multiline_value() {
+            result.output = mask_joined(result.output);
         }
         Some(result)
     }
@@ -132,5 +142,38 @@ mod tests {
                 .len()
                 > 1024 * 1024
         );
+    }
+
+    #[test]
+    fn structured_service_masks_a_credential_across_streams_before_cutting() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::default();
+        let first = "fixture-private-first-half";
+        let second = "fixture-private-second-half";
+        let secret = format!("{first}\n{second}");
+        let stdout = format!(
+            "{}{first}",
+            "x".repeat(SERVICE_OUTPUT_JSON_BYTES - first.len() - 3)
+        );
+        let stderr = format!("{second}\n{}", "y".repeat(9000));
+        let (_, task) = super::super::super::test_support::insert_terminal_piped_task(
+            &registry,
+            &dir,
+            "printf result",
+            &stdout,
+            &stderr,
+            false,
+        );
+        *task.completion_secrets.lock().unwrap() =
+            Some(crate::log_redact::SecretValues::from_environment([(
+                std::ffi::OsStr::new("API_TOKEN"),
+                std::ffi::OsStr::new(&secret),
+            )]));
+        let result = registry
+            .structured_output_for_service(task.task_id(), task.session_id())
+            .unwrap();
+        assert!(result.truncated);
+        assert!(result.output.starts_with("xxxx"));
+        assert!(!result.output.contains("fixture-private"));
     }
 }

@@ -108,7 +108,7 @@ impl BgBuffer {
             },
             combined,
             None,
-            false,
+            None,
         )
     }
 
@@ -121,31 +121,36 @@ impl BgBuffer {
             &mut dyn FnMut(&mut File) -> io::Result<()>,
         ) -> io::Result<Option<PathBuf>>,
         project: Option<ProjectCapture<'_>>,
-        json_prefix: bool,
+        json_prefix: Option<(usize, &dyn Fn(String) -> String)>,
     ) -> io::Result<StructuredOutput> {
         let dropped_prefix_bytes = disk_truncation.total_prefix_bytes();
         let mut segments = self.output_segments(disk_truncation)?;
         let total: u64 = segments.iter().map(Segment::len).sum();
         let max = max_bytes as u64;
-        if json_prefix {
+        if let Some((mask_lookahead, mask_joined)) = json_prefix {
             // Look past the budget by one maximum-width UTF-8 character so
             // the decoder does not replace a character cut at the byte cap.
-            let end = total.min(max + 4);
-            let output = project_logical(
+            // Look farther for a secret split across the stdout/stderr join.
+            let lookahead = mask_lookahead + 4;
+            let end = total.min(max + lookahead as u64);
+            let output = mask_joined(project_logical(
                 &mut segments,
                 0..end,
                 project.expect("service projection is masked"),
-            );
-            let prefix = StructuredOutput::json_prefix(&output, max_bytes);
-            if let Some(prefix) = prefix.or_else(|| {
-                // Masking may shorten the selected capture enough that it
-                // fits although some of the source was not read.
-                (end < total).then(|| {
-                    output
-                        .rsplit_once('\n')
-                        .map_or(output.as_str(), |(lines, _)| &output[..lines.len() + 1])
-                })
-            }) {
+            ));
+            let prefix = StructuredOutput::json_prefix(&output, max_bytes).unwrap_or(&output);
+            if end < total || prefix.len() < output.len() {
+                // Masking can shrink the capture. Leave the lookahead out of
+                // the reply; it may end inside the next line or credential.
+                let keep = if end < total {
+                    prefix.len().min(output.len().saturating_sub(lookahead))
+                } else {
+                    prefix.len()
+                };
+                let prefix = &output[..output.floor_char_boundary(keep)];
+                let prefix = prefix
+                    .rsplit_once('\n')
+                    .map_or(prefix, |(lines, _)| &prefix[..lines.len() + 1]);
                 return finish_cut(segments, dropped_prefix_bytes, combined, prefix.to_owned());
             }
             return Ok(StructuredOutput {

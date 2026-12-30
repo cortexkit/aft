@@ -18,7 +18,7 @@ pub(in crate::subc) fn decorate_catalog(form: Option<Harness>, answer: &mut Valu
     if form != Some(Harness::Pi) {
         return;
     }
-    if let Some(tools) = answer["tools"].as_array_mut() {
+    if let Some(tools) = answer.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools {
             let schema = tool["name"]
                 .as_str()
@@ -149,7 +149,7 @@ pub(in crate::subc) fn attach(
     // Bash's native output fields have already crossed the same shell
     // projection as the reply text. Never look up or reopen its raw capture.
     let mut value = display::project(harness, tool, args, &reply, &root.to_string_lossy());
-    if harness == Harness::Pi && consent::requested_ask(&result.response).is_none() {
+    if harness == Harness::Pi {
         let name = schema_name(tool);
         if let Some(structured) = PI_OUTPUT_SCHEMAS
             .get(name)
