@@ -1710,7 +1710,7 @@ async fn shells_v1_real_routes_cover_stop_refusals_unknown_agent_watch_cancel_an
     let module_executor = executor.clone();
     let (mut daemon, module) = tokio::io::duplex(64 * 1024);
     let module_storage = storage.clone();
-    let thread = std::thread::spawn(move || {
+    let thread = crate::subc::task_scope_runtime::spawn_module_loop(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

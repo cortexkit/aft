@@ -1413,7 +1413,7 @@ async fn permission_daemon() -> PermissionDaemon {
     let module_executor = executor.clone();
     let (mut daemon, module) = tokio::io::duplex(64 * 1024);
     let module_storage = storage.clone();
-    let module_thread = std::thread::spawn(move || {
+    let module_thread = crate::subc::task_scope_runtime::spawn_module_loop(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
