@@ -250,7 +250,7 @@ mod tests {
         let (key, call) = call(&route, "read", "read-resolver", test_record_pin("read"));
         let file = dir.path().join("input.txt");
         std::fs::write(&file, "public read result\n").unwrap();
-        let context = crate::subc::test_support::inspect_context(dir.path());
+        let context = crate::subc::test_support::inspect_context(route.project_root.as_path());
         let request = RawRequest {
             id: "read-resolver".into(),
             command: "read".into(),
@@ -536,7 +536,7 @@ mod tests {
         assert!(counters::value_for_test(Registered) > before);
         let file = route.project_root.as_path().join("input.txt");
         std::fs::write(&file, "first\nsecond\n").unwrap();
-        let context = crate::subc::test_support::inspect_context(dir.path());
+        let context = crate::subc::test_support::inspect_context(route.project_root.as_path());
         let request = RawRequest {
             id: "served-read".into(),
             command: "read".into(),
