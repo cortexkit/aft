@@ -1441,9 +1441,17 @@ mod audit11_regressions {
         let line_ending = edit::LineEnding::dominant(source);
         let edit = serde_json::json!({"line_start": 2, "line_end": 2, "content": "new"});
         for _ in 0..100 {
-            let resolved =
-                resolve_edit_with_offsets(source, &offsets, line_ending, &edit, 0, "test", None)
-                    .unwrap();
+            let resolved = resolve_edit_with_offsets(
+                source,
+                &offsets,
+                line_ending,
+                &edit,
+                0,
+                "test",
+                None,
+                &[],
+            )
+            .unwrap();
             assert_eq!((resolved[0].byte_start, resolved[0].byte_end), (10, 14));
             let content =
                 edit::replace_byte_range(source, 10, 14, &resolved[0].replacement).unwrap();
@@ -1494,6 +1502,7 @@ mod audit11_regressions {
             0,
             "t",
             Some(Path::new("t.py")),
+            &[],
         )
         .unwrap_or_else(|_| panic!("batch replace-all should resolve"));
         assert_eq!(resolved.len(), 1_000);
