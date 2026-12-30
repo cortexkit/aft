@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 
 INDEX = "https://cortexkit.io/releases/v1/index.json"
+MIN_CORE = (0, 25, 66)
 
 
 def download(url):
@@ -26,6 +27,9 @@ def verify(data, expected, label):
 
 def install(directory):
     components = json.loads(download(INDEX))["components"]
+    core_version = components["core"]["version"]
+    if tuple(map(int, core_version.split("-", 1)[0].split("."))) < MIN_CORE:
+        raise SystemExit(f"CortexKit core {core_version} is too old: tool tag filtering needs 0.25.66 or newer")
     directory.mkdir()
     for component, names in {"core": ("ck", "ck-subc", "ck-subc-mcp"),
                              "entorhinal": ("ck-entorhinal",)}.items():

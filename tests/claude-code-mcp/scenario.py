@@ -7,12 +7,11 @@ from pathlib import Path
 
 
 PREFIX = "mcp__ck__aft_"
-TOOLS = {"search", "outline", "zoom", "callgraph", "inspect", "ast_search", "ast_replace"}
+TOOLS = {"search", "outline", "zoom", "callgraph", "inspect", "ast_search"}
+CATALOG_CHECK = "exactly six AFT tools beside Claude's built-in tools"
 PROMPT = "CortexKit MCP smoke test: "
 DONE = "CortexKit MCP smoke test complete: "
 OUTSIDE_SYMBOL = "privateViridianCompass"
-BEFORE = 'export const statusMessage = "relay-is-amber";'
-AFTER = 'export const statusMessage = "relay-is-indigo";'
 
 
 def require(condition, error):
@@ -45,14 +44,12 @@ class Scenario:
                  "cerulean-quartz-beacon", "zoom returned the fixture body"),
                 ("callgraph", {"op": "callers", "path": "src/beacon.ts", "symbol": "emitQuartzBeacon"},
                  "triggerSaffronRelay", "callgraph returned the fixture caller"),
-                ("ast_replace", {"lang": "typescript", "pattern": BEFORE, "rewrite": AFTER,
-                                 "paths": ["src/message.ts"]}, "message.ts", "ast_replace changed the project file"),
                 ("outline", {"target": str(root / "outside.ts")}, None,
                  "outline refused the sibling file without leaking its symbol"),
             ],
             "restarted": [
                 ("zoom", {"batch": [{"target": "src/message.ts", "symbols": "statusMessage"}]},
-                 "relay-is-indigo", "zoom returned the edited text after the AFT restart"),
+                 "relay-is-amber", "zoom returned a fixture symbol after the AFT restart"),
             ],
         }
 
@@ -67,9 +64,9 @@ class Scenario:
         ck_names = sorted(name for name in names if name.startswith("mcp__ck__"))
         expected = sorted(PREFIX + name for name in TOOLS)
         require(ck_names == expected, f"Claude advertised {ck_names}; expected {expected}")
-        require({"Read", "Bash"}.issubset(names), "missing Claude's built-in Read or Bash")
+        require({"Read", "Bash", "Grep"}.issubset(names), "missing Claude's built-in Read, Bash, or Grep")
         if scenario == "initial":
-            self.record(scenario, "exactly seven AFT tools beside Claude's built-in tools", ", ".join(ck_names))
+            self.record(scenario, CATALOG_CHECK, ", ".join(ck_names))
 
     def check_result(self, scenario, index, step, result):
         tool, _, expected, label = step
@@ -85,9 +82,6 @@ class Scenario:
         else:
             require(not result.get("is_error") and expected in text,
                     f"{tool} result {index} did not contain {expected!r}: {text!r}")
-        if tool == "ast_replace":
-            require((self.root / "project/src/message.ts").read_text() == AFTER + "\n",
-                    "ast_replace did not write the exact replacement to disk")
         summary = " ".join(text.split())
         duplicate = ", repeated text block" if len(set(parts)) < len(parts) else ""
         self.record(scenario, label, f"{summary[:220]} ({len(parts)} text block(s){duplicate})")
@@ -124,7 +118,7 @@ def report(root, scenario):
             and result.get("result") == DONE + scenario, f"Claude Code did not finish: {result!r}")
     expected = [step[3] for step in Scenario(root).steps[scenario]]
     if scenario == "initial":
-        expected.insert(0, "exactly seven AFT tools beside Claude's built-in tools")
+        expected.insert(0, CATALOG_CHECK)
     checks = {}
     for line in (root / f"checks-{scenario}.jsonl").read_text().splitlines():
         record = json.loads(line)

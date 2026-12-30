@@ -16,6 +16,7 @@ if [[ ! -x $aft ]]; then
 fi
 
 claude_version=2.1.80
+codex_version=0.180.0
 started=$SECONDS
 mkdir -p "$repo/target"
 # Keep the sibling file outside both the project and temporary-file exemptions.
@@ -214,4 +215,64 @@ pass 'CortexKit stopped and started the AFT module'
 
 phase='Claude Code tool call after AFT restart'
 run_claude restarted
-printf 'All Claude Code MCP checks passed in %ss.\n' "$((SECONDS - started))"
+stop_pid "$model_pid"
+model_pid=
+
+phase='install Codex CLI'
+isolated timeout 150s npm install --prefix "$home/codex" --no-audit --no-fund --ignore-scripts \
+  --userconfig "$home/npm-user.conf" --globalconfig "$home/npm-global.conf" --cache "$home/cache/npm" \
+  --registry https://registry.npmjs.org/ "@openai/codex@$codex_version" > "$rig/codex-npm.log" 2>&1
+codex=$home/codex/node_modules/.bin/codex
+isolated "$codex" --version
+
+phase='start the loopback Codex model'
+"${isolated_env[@]}" python3 -Bu "$here/codex-model.py" "$rig" > "$rig/codex-model.log" 2>&1 &
+model_pid=$!
+deadline=$((SECONDS + 10))
+until [[ -s $rig/codex-model-url ]]; do
+  if ! kill -0 "$model_pid" 2>/dev/null || ((SECONDS >= deadline)); then
+    exit 1
+  fi
+  sleep 0.1
+done
+read -r codex_url < "$rig/codex-model-url"
+
+phase='Codex catalog and tool call'
+mkdir -p "$home/.codex"
+isolated python3 - "$bin/ck" "$codex_url" > "$home/.codex/config.toml" <<'PY'
+import json
+import sys
+
+print(f'''model_provider = "fixture"
+model = "gpt-5.2"
+approval_policy = "never"
+web_search = "disabled"
+check_for_update_on_startup = false
+
+[features]
+tool_search = false
+
+[model_providers.fixture]
+name = "Fixture"
+base_url = {json.dumps(sys.argv[2] + "/v1")}
+wire_api = "responses"
+env_key = "FIXTURE_API_KEY"
+requires_openai_auth = false
+
+[mcp_servers.ck]
+command = {json.dumps(sys.argv[1])}
+args = ["subc-mcp", "shim", "--harness", "codex"]
+required = true
+''')
+PY
+isolated env FIXTURE_API_KEY=not-a-real-api-key CODEX_HOME="$home/.codex" \
+  HTTP_PROXY="$codex_url" HTTPS_PROXY="$codex_url" ALL_PROXY="$codex_url" NO_PROXY=127.0.0.1 \
+  timeout -k 5s 120s "$codex" exec --sandbox read-only --ephemeral --json \
+  --output-last-message "$rig/codex-final.txt" 'CortexKit MCP smoke test: codex' \
+  </dev/null > "$rig/codex-events.log" 2> "$rig/codex.log"
+if [[ $(<"$rig/codex-final.txt") != 'CortexKit MCP smoke test complete: codex' ]]; then
+  echo 'Codex did not return the loopback model completion.' >&2
+  exit 1
+fi
+pass 'Codex advertised exactly the six AFT tools and returned the fixture source line'
+printf 'All Claude Code and Codex MCP checks passed in %ss.\n' "$((SECONDS - started))"
