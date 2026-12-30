@@ -4348,14 +4348,16 @@ fn render_entries(entries: &[OutlineEntry], indent: usize, output: &mut String, 
     let prefix = "  ".repeat(indent);
     let member_prefix = "  ".repeat(indent + 1);
     for entry in entries {
+        let start = output.len();
         if with_sig {
             output.push_str(&format!("{}{}\n", prefix, format_entry_with_sig(entry)));
         } else {
             output.push_str(&format!("{}{}\n", prefix, format_entry_compact(entry)));
         }
-        capture::symbol(entry, output);
+        capture::symbol(entry, output, start);
         if !entry.members.is_empty() {
             for member in &entry.members {
+                let start = output.len();
                 if member.kind == "test_summary" {
                     output.push_str(&format!(
                         "{}{}\n",
@@ -4375,7 +4377,7 @@ fn render_entries(entries: &[OutlineEntry], indent: usize, output: &mut String, 
                         format_entry_compact(member)
                     ));
                 }
-                capture::symbol(member, output);
+                capture::symbol(member, output, start);
                 // Recurse for deeply nested members
                 if !member.members.is_empty() {
                     render_entries(&member.members, indent + 2, output, with_sig);
@@ -4399,12 +4401,13 @@ fn render_top_level_entries(
     }
     let prefix = "  ".repeat(indent);
     for entry in entries {
+        let start = output.len();
         if with_sig {
             output.push_str(&format!("{}{}\n", prefix, format_entry_with_sig(entry)));
         } else {
             output.push_str(&format!("{}{}\n", prefix, format_entry_compact(entry)));
         }
-        capture::symbol(entry, output);
+        capture::symbol(entry, output, start);
         if entry.kind == "module" {
             render_top_level_entries(&entry.members, indent + 1, output, with_sig, language);
         } else if matches!(
@@ -4424,12 +4427,14 @@ fn render_top_level_entries(
                 )
             });
             for member in members.iter().take(TYPE_MEMBER_PREVIEW_CAP) {
+                let start = output.len();
                 output.push_str(&format!("{}  .{}\n", prefix, format_entry_with_sig(member)));
-                capture::symbol(member, output);
+                capture::symbol(member, output, start);
             }
             let remaining = members.len().saturating_sub(TYPE_MEMBER_PREVIEW_CAP);
             if remaining > 0 {
                 output.push_str(&format!("{}  ({} more)\n", prefix, remaining));
+                capture::more_members(remaining);
             }
         }
     }
@@ -4445,6 +4450,7 @@ fn render_hdl_entries(
     use std::fmt::Write as _;
     let prefix = "  ".repeat(indent);
     for entry in entries {
+        let start = output.len();
         let name = format!("{scope}{}", entry.name);
         let rendered = if with_sig {
             format_entry_with_sig(entry)
@@ -4456,7 +4462,7 @@ fn render_hdl_entries(
         } else {
             let _ = writeln!(output, "{prefix}{name} — {rendered}");
         }
-        capture::symbol(entry, output);
+        capture::symbol(entry, output, start);
         if !entry.members.is_empty() {
             render_hdl_entries(
                 &entry.members,
@@ -4643,6 +4649,7 @@ struct RenderedOutline {
     /// Analysis of at least one input was incomplete independently of the batch budget.
     content_incomplete: bool,
     shown: usize,
+    more_files: usize,
     footer: String,
     /// The files whose outlines were rendered, as a sorted set like every
     /// other read manifest.
@@ -4941,6 +4948,7 @@ impl MultiFileTreeWriter {
             deadline_reached: self.deadline_reached,
             content_incomplete: self.content_incomplete,
             shown: self.files_shown,
+            more_files: self.total_requested.saturating_sub(self.files_shown),
             footer,
             content_files: self.content_files,
         }

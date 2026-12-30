@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
 pub(super) fn schema() -> RecordSchema {
-    RecordSchema::new(
+    let mut schema = RecordSchema::new(
         "aft/glob/1",
         1,
         BTreeMap::from([
@@ -17,7 +17,9 @@ pub(super) fn schema() -> RecordSchema {
             ("coverage".into(), FieldKind::Code),
             ("cutReasons".into(), FieldKind::Code),
         ]),
-    )
+    );
+    fields::add_file_origin_schema(&mut schema, Some("absoluteFolder"));
+    schema
 }
 
 pub(super) fn build(input: Build<'_>) -> Option<Value> {
@@ -50,7 +52,7 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
         .as_deref()
         .and_then(|path| fields::project_relative(fields::Target::Local(path), root))
     {
-        record.insert("folder".into(), json!(folder));
+        fields::set_file_path(record, ("folder", "absoluteFolder"), folder);
     }
     record.insert("shownNames".into(), json!(facts.shown));
     let (coverage, total_key) = if facts.complete {
