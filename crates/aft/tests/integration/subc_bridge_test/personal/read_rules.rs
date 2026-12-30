@@ -119,9 +119,15 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
             let actor = executor
                 .actor_context(&ProjectRootId::from_path(&root1).unwrap())
                 .unwrap();
+            // A personal route can keep its first build idle until a caller
+            // needs it. Put that build in flight while publication is held.
+            let checkout = actor.data_checkout().expect("bound text checkout");
+            checkout.request_refresh();
             assert!(
                 aft::commands::semantic_search::first_text_index_wait_needed(&actor),
-                "the initial text index must be cold"
+                "the initial text index must be cold (building: {}, text enabled: {})",
+                checkout.first_text_building(),
+                checkout.checkout().planes().text,
             );
 
             let list = rules(&[("closed.rs", "deny")]);
