@@ -68,6 +68,8 @@ fn powershell_path_guard_refuses_explicit_empty_locations_and_preserves_bare_cd(
             ("$dir = ''; cd $dir", false),
             ("$dir = $null; Set-Location $dir", false),
             ("sl -Path $null", false),
+            ("'' | cd", false),
+            ("'leaf' | cd", true),
             ("$dir = ''; chdir $dir", false),
             ("cd .\\leaf", true),
             ("cd .", true),
@@ -136,8 +138,11 @@ fn removal_payload(command: &str, preamble: &str) -> String {
     let stubs = r#"
         function __AftRemovalStandIn {
             [CmdletBinding(SupportsShouldProcess=$true)]
-            param([string[]]$Path, [string[]]$LiteralPath, [switch]$Recurse, [switch]$Force)
-            'stand-in:' + ((($Path + $LiteralPath) -ne $null) -join '|')
+            param(
+                [Parameter(ValueFromPipeline=$true, ValueFromPipelineByPropertyName=$true)][string[]]$Path,
+                [Parameter(ValueFromPipelineByPropertyName=$true)][Alias('PSPath')][string[]]$LiteralPath,
+                [switch]$Recurse, [switch]$Force)
+            process { 'stand-in:' + ((($Path + $LiteralPath) -ne $null) -join '|') }
         }
         function Remove-Item { __AftRemovalStandIn @args }
         foreach ($alias in 'rm', 'del', 'rd', 'ri', 'erase', 'rmdir') {
@@ -208,12 +213,38 @@ fn powershell_path_guard_refuses_removal_before_any_operand_reaches_the_stand_in
                 "{label}"
             );
         }
+        let system = if cfg!(windows) { r"X:\Windows" } else { "/usr" };
+        for (input, earlier) in [
+            (format!("'{system}'"), ""),
+            (format!("'leaf','{system}','later'"), "stand-in:leaf"),
+            (format!("[pscustomobject]@{{ PSPath = '{system}' }}"), ""),
+            (
+                format!("[pscustomobject]@{{ PSPath = 'Microsoft.PowerShell.Core\\FileSystem::{system}' }}"),
+                "",
+            ),
+        ] {
+            let command = format!("{input} | Remove-Item -Recurse -Force");
+            let output = run(&engine, &work, &removal_payload(&command, &preamble));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let label = format!("{engine:?} {command}: {output:?}");
+            assert_eq!(output.status.code(), Some(1), "{label}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                earlier,
+                "{label}"
+            );
+            assert!(
+                stderr.contains("a system folder of this computer, so it was not deleted"),
+                "{label}"
+            );
+        }
         for (command, expected) in [
             (
                 "Remove-Item -Path '/workspace/build','/tmp/x' -Force",
                 "stand-in:/workspace/build|/tmp/x",
             ),
             ("rm -LiteralPath '/*'", "stand-in:/*"),
+            ("'leaf' | rm", "stand-in:leaf"),
             (
                 "function Remove-Item { 'custom function' }; Remove-Item /",
                 "custom function",

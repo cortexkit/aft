@@ -81,7 +81,9 @@ $__aftRemovalCheck = @'
             $__aftReason = __AftRemovalReason $__aftCandidate ($__aftName -eq 'Path')
             if ($__aftReason) {
                 $label = $__aftCandidate -replace '[\p{Cc}]', '?'
-                $message = 'Remove-Item: "{0}" is {1}, so nothing was deleted.' -f $label, $__aftReason
+                # Items that came through the pipe earlier are gone already.
+                $what = if ($PSCmdlet.MyInvocation.ExpectingInput) { 'it was not' } else { 'nothing was' }
+                $message = 'Remove-Item: "{0}" is {1}, so {2} deleted.' -f $label, $__aftReason, $what
                 $PSCmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
                     [System.ArgumentException]::new($message), 'AftProtectedRemoval', 'InvalidArgument', $null))
             }
@@ -94,10 +96,11 @@ function __AftInstallPathProxy([string]$name, [string]$check) {
         "Microsoft.PowerShell.Management\$name", [System.Management.Automation.CommandTypes]::Cmdlet)
     $metadata = [System.Management.Automation.CommandMetadata]::new($native)
     $proxy = [System.Management.Automation.ProxyCommand]::Create($metadata)
-    # Run after normal parameter binding but before the real cmdlet sees any path.
-    $begin = [regex]::Match($proxy, '(?m)^begin\s*\{')
-    if (!$begin.Success) { throw "Could not install the AFT path check for $name." }
-    $proxy = $proxy.Insert($begin.Index + $begin.Length, "`n$check`n")
+    # Paths from a pipe are bound for each item in `process`, not yet in `begin`.
+    # Named paths are bound there too, and the real cmdlet hasn't acted on any.
+    $process = [regex]::Match($proxy, '(?m)^process\s*\{')
+    if (!$process.Success) { throw "Could not install the AFT path check for $name." }
+    $proxy = $proxy.Insert($process.Index + $process.Length, "`n$check`n")
     Set-Item -LiteralPath "Function:script:$name" -Value ([scriptblock]::Create($proxy)) -ErrorAction Stop
 }
 
