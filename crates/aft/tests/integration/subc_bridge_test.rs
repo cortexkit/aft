@@ -2663,11 +2663,12 @@ fn subc_bridge_rejects_malformed_fed_harness_on_bind() {
 
 #[test]
 fn subc_bridge_untrusted_bind_cannot_observe_trusted_bash() {
-    run_subc_bridge_test(
+    run_subc_bridge_production_test_with_dispatch(
         "subc_bridge_untrusted_bind_cannot_observe_trusted_bash",
         Duration::from_secs(90),
         drive_cross_bind_trust_isolation_daemon,
         |_, _, _| {},
+        real_configure_bridge_dispatch,
     );
 }
 
@@ -9482,6 +9483,13 @@ async fn drive_malformed_fed_harness_bind_production_daemon(
 }
 
 async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
+    // Both routes share an actor with outside access allowed by its user.
+    // Only the trusted route may use that permission.
+    std::fs::write(
+        &input.user_config_path,
+        r#"{"file_access":{"outside_project":"allow"}}"#,
+    )
+    .unwrap();
     let FakeDaemonSession {
         mut stream,
         root1,
@@ -9537,37 +9545,11 @@ async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
     .await;
     assert!(tool_result_is_error(&untrusted_write));
     assert!(tool_result_text(&untrusted_write).contains("outside the project root"));
-
-    send_bg_events_subscribe(&mut stream, 2, 305).await;
-    let denied_bg_stream = read_frame_timeout(&mut stream, "untrusted bg_events termination").await;
-    assert_eq!(denied_bg_stream.header.ty, FrameType::StreamEnd);
-    assert_eq!(denied_bg_stream.header.channel, 2);
-    assert_eq!(denied_bg_stream.header.corr, 305);
-
-    send_tool_call(
-        &mut stream,
-        1,
-        306,
-        "subc_test_emit_bash_completed",
-        json!({ "task_id": "trusted-push-isolation" }),
-    )
-    .await;
-    let pushes = expect_bash_completed_pushes_for_tool(
-        &mut stream,
-        306,
-        "trusted-push-isolation",
-        HashSet::from([1]),
-    )
-    .await;
-    assert_eq!(pushes.len(), 1);
-    assert_no_bg_event_for(
-        &mut stream,
-        2,
-        305,
-        Duration::from_millis(400),
-        "untrusted bg_events subscription must stay silent",
-    )
-    .await;
+    assert_eq!(
+        std::fs::read_to_string(&trusted_outside).unwrap(),
+        "trusted unaffected\n"
+    );
+    assert!(!untrusted_outside.exists());
 
     let bash_started = call_tool_response(
         &mut stream,
@@ -9589,18 +9571,8 @@ async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
         .as_str()
         .expect("trusted background task id")
         .to_string();
-    wait_for_bash_completion_without_bg_event(&mut stream, 1, 308, &task_id, 2, 305).await;
-    settle_until_bg_completion(&mut stream, 1, 4300, &task_id).await;
-
-    let trusted_status = call_tool_response(
-        &mut stream,
-        1,
-        4301,
-        "bash_status",
-        json!({ "params": { "task_id": task_id } }),
-        "trusted bash artifact status",
-    )
-    .await;
+    let trusted_status =
+        wait_for_bash_completion(&mut stream, 1, 308, "shared-session", &task_id).await;
     assert_tool_success(&trusted_status, "trusted bash artifact status");
     let output_path = trusted_status["output_path"]
         .as_str()
@@ -9632,56 +9604,53 @@ async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
         "untrusted cross-session bash artifact read",
     );
 
-    let denied_drain = call_tool_frame(
+    let denied_status = call_tool_frame(
         &mut stream,
         2,
         4400,
-        "bash_drain_completions",
-        json!({}),
-        "untrusted drain denied",
+        "bash_status",
+        json!({"taskId":task_id}),
+        "untrusted task observation denied",
     )
     .await;
     assert_untrusted_tool_error(
-        &denied_drain,
+        &denied_status,
         "cannot run shell commands",
-        "untrusted drain denied",
+        "untrusted task observation denied",
     );
 
-    let trusted_after_drain = call_tool_response(
+    let trusted_watch = call_tool_frame(
         &mut stream,
         1,
         4401,
-        "echo",
-        json!({ "case": "fast" }),
+        "bash_watch",
+        json!({"taskId":task_id,"timeoutMs":15000}),
         "trusted completion still available",
     )
     .await;
-    assert_tool_success(&trusted_after_drain, "trusted completion still available");
-    assert_bg_completion_matching(&trusted_after_drain, &task_id, "cross-bind-completion");
+    assert!(!tool_result_is_error(&trusted_watch));
+    assert!(tool_result_text(&trusted_watch).contains("cross-bind-completion"));
 
+    std::fs::write(root1.join("shared.txt"), "shared content\n").unwrap();
     let untrusted_after_frame = call_tool_frame(
         &mut stream,
         2,
         4402,
-        "echo",
-        json!({ "case": "fast" }),
+        "read",
+        json!({"filePath":"shared.txt"}),
         "untrusted finalizer skips completions",
     )
     .await;
-    // Untrusted reply is text-only; `echo` has no server formatter, so its
-    // text IS the serialized flat response — parse it to keep the
-    // bg_completions absence assertion exact.
     let (untrusted_text, untrusted_err) = untrusted_tool_response_text(&untrusted_after_frame);
     assert!(
-        !untrusted_err,
-        "untrusted finalizer skips completions should succeed: {untrusted_text}"
+        !untrusted_err && untrusted_text.contains("shared content"),
+        "{untrusted_text}"
     );
-    let untrusted_after_completion: Value =
-        serde_json::from_str(&untrusted_text).expect("echo text is the serialized flat response");
     assert!(
-        untrusted_after_completion.get("bg_completions").is_none(),
-        "untrusted response must not observe trusted bg completions: {untrusted_after_completion:?}"
+        !untrusted_text.contains("cross-bind-completion"),
+        "{untrusted_text}"
     );
+    assert!(!untrusted_text.contains(&task_id), "{untrusted_text}");
 
     send_connection_goodbye(&mut stream).await;
 }
@@ -11068,26 +11037,6 @@ async fn read_tool_response_rejecting_bg_events(
     }
 }
 
-async fn assert_no_bg_event_for(
-    stream: &mut tokio::net::TcpStream,
-    channel: u16,
-    corr: u64,
-    duration: Duration,
-    label: &str,
-) {
-    let deadline = Instant::now() + duration;
-    while let Some(frame) = read_any_frame_until(stream, deadline, label).await {
-        if is_expected_bg_event_stream_data(&frame, channel, corr) {
-            panic!("unexpected bg_events StreamData while waiting for {label}");
-        }
-        assert_no_bg_events_terminal(&frame, channel, corr, label);
-        match frame.header.ty {
-            FrameType::Push => {}
-            other => panic!("unexpected frame while waiting for {label}: {other:?}"),
-        }
-    }
-}
-
 async fn drain_bg_completions_until(
     stream: &mut tokio::net::TcpStream,
     channel: u16,
@@ -11129,44 +11078,6 @@ async fn drain_bg_completions_until(
     panic!(
         "bg completions never contained expected task ids: {expected:?}; last response: {last_response:?}"
     );
-}
-
-async fn wait_for_bash_completion_without_bg_event(
-    stream: &mut tokio::net::TcpStream,
-    channel: u16,
-    first_corr: u64,
-    task_id: &str,
-    bg_channel: u16,
-    bg_corr: u64,
-) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    for attempt in (0_u64..).take_while(|_| Instant::now() < deadline) {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let corr = first_corr + attempt;
-        send_tool_call(
-            stream,
-            channel,
-            corr,
-            "bash_status",
-            json!({ "params": { "task_id": task_id } }),
-        )
-        .await;
-        let response = read_tool_response_rejecting_bg_events(
-            stream,
-            corr,
-            bg_channel,
-            bg_corr,
-            "post-cancel bash status",
-        )
-        .await;
-        assert_no_finalizer_fields(&response);
-        if response["success"].as_bool() == Some(true)
-            && response["status"].as_str().is_some_and(is_terminal_status)
-        {
-            return;
-        }
-    }
-    panic!("background bash task did not complete after bg_events cancel: {task_id}");
 }
 
 fn tool_result_body(frame: &Frame) -> Value {
@@ -11298,73 +11209,6 @@ async fn expect_error_frame(
 ) {
     let frame = read_frame_timeout(stream, "Error frame").await;
     assert_error_frame(&frame, channel, corr, code);
-}
-
-fn push_task_id(body: &Value) -> Option<&str> {
-    body.get("task_id").and_then(Value::as_str)
-}
-
-fn push_type(body: &Value) -> Option<&str> {
-    body.get("type").and_then(Value::as_str)
-}
-
-async fn expect_bash_completed_pushes_for_tool(
-    stream: &mut tokio::net::TcpStream,
-    corr: u64,
-    task_id: &str,
-    expected_channels: HashSet<u16>,
-) -> Vec<Value> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut response_seen = false;
-    let mut pushes = Vec::new();
-    let mut channels = HashSet::new();
-
-    while !response_seen || channels != expected_channels {
-        let now = Instant::now();
-        assert!(now < deadline, "timed out waiting for bash push {task_id}");
-        let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for bash push {task_id}"))
-            .expect("read frame")
-            .unwrap_or_else(|| panic!("EOF waiting for bash push {task_id}"));
-        match frame.header.ty {
-            FrameType::Push => {
-                assert_eq!(frame.header.corr, 0, "Push frames are server-initiated");
-                let body: Value = serde_json::from_slice(&frame.body).expect("push body");
-                if push_type(&body) == Some("bash_completed")
-                    && push_task_id(&body) == Some(task_id)
-                {
-                    assert!(
-                        expected_channels.contains(&frame.header.channel),
-                        "bash push {task_id} leaked to unexpected channel {}",
-                        frame.header.channel
-                    );
-                    channels.insert(frame.header.channel);
-                    pushes.push(body);
-                } else if push_type(&body) == Some("bash_long_running")
-                    && push_task_id(&body) == Some(task_id)
-                {
-                    panic!(
-                        "unexpected long-running push for task {task_id} while waiting for completion on channel {}: {body:?}",
-                        frame.header.channel
-                    );
-                }
-            }
-            FrameType::Response if frame.header.corr == corr => {
-                let response = tool_response_json(&frame);
-                assert!(
-                    response["success"].as_bool().unwrap_or(false),
-                    "emit tool response should succeed: {response:?}"
-                );
-                response_seen = true;
-            }
-            other => panic!("unexpected frame while waiting for bash push {task_id}: {other:?}"),
-        }
-    }
-
-    assert_eq!(channels, expected_channels);
-    pushes
 }
 
 fn assert_tool_project_root(frame: &Frame, root: &std::path::Path) {

@@ -10,9 +10,9 @@ use crate::test_helpers::{hold_bash_until_release_command, ReleaseOnDrop};
 use super::super::repeat_breaker_test as fixture;
 use super::personal::{approved_tool, bind_chat_configured, CH};
 use super::{
-    assert_tool_success, bridge_executor_config, open_fake_daemon_session, remove_test_env,
-    run_subc_bridge_test_inner, send_connection_goodbye, tool_response_json, tool_result_text,
-    wait_for_path_event, FakeDaemonInput, FakeDaemonSession,
+    bridge_executor_config, open_fake_daemon_session, remove_test_env, run_subc_bridge_test_inner,
+    send_connection_goodbye, tool_result_is_error, tool_result_text, wait_for_path_event,
+    FakeDaemonInput, FakeDaemonSession,
 };
 
 const PROMOTED_DONE: &str = "repeat-native-promoted";
@@ -55,6 +55,13 @@ fn bash_repeat_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
 /// foreground wait when the command finishes, or by promoting a command that
 /// outlives the wait.
 async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
+    // A native sandbox owns execution when enabled, so bash cannot take the
+    // in-process rewrite path. This fixture uses a temporary user's settings.
+    std::fs::write(
+        &input.user_config_path,
+        r#"{"sandbox":{"profile":{"head":"off"}}}"#,
+    )
+    .unwrap();
     let FakeDaemonSession {
         mut stream,
         root1,
@@ -116,9 +123,8 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
         ] {
             let corr = 900 + offset + index as u64;
             let frame = approved_tool(&mut stream, corr, "bash", arguments).await;
-            let response = tool_response_json(&frame);
-            assert_tool_success(&response, kind);
             let text = tool_result_text(&frame);
+            assert!(!tool_result_is_error(&frame), "{kind}: {text}");
             let task_id = match kind {
                 "rewritten" => {
                     fixture::assert_answered_by_rewrite(&text);
@@ -132,11 +138,18 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
                 }
                 _ => {
                     fixture::assert_promoted(&text);
+                    let (_, suffix) = text.split_once("promoted to background: ").unwrap();
+                    let task = suffix
+                        .split(|c: char| c == '.' || c.is_whitespace())
+                        .next()
+                        .unwrap()
+                        .to_owned();
+                    assert!(task.starts_with("bash-"), "{text}");
                     promoted.push(text);
                     // The shell cannot complete before the promotion reply.
                     wait_for_path_event(&started, "promoted repeat command start").await;
                     std::fs::write(&release, b"release").expect("release promoted repeat command");
-                    Some(response["task_id"].as_str().expect("promoted task id"))
+                    Some(task)
                 }
             };
             if let Some(task_id) = task_id {
@@ -147,13 +160,9 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
                     json!({"taskId":task_id,"timeoutMs":30000}),
                 )
                 .await;
-                let completion = tool_response_json(&completion);
-                assert_tool_success(&completion, "promoted repeat command completion");
-                assert_eq!(completion["task_id"], task_id, "{completion}");
-                assert!(
-                    completion["text"].as_str().unwrap().contains(PROMOTED_DONE),
-                    "{completion}"
-                );
+                let text = tool_result_text(&completion);
+                assert!(!tool_result_is_error(&completion), "{task_id}: {text}");
+                assert!(text.contains(PROMOTED_DONE), "{task_id}: {text}");
                 // Reuse the same shell command in every round, with a fresh gate.
                 std::fs::remove_file(&started).expect("reset promotion start marker");
                 std::fs::remove_file(&release).expect("reset promotion release file");
