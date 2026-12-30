@@ -257,7 +257,7 @@
         "add": {
           "runon": {
             "type": "string",
-            "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`."
+            "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" when the command needs the internet, or \",offline\" when it surely doesn't: an offline job can start on more servers. `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`."
           },
           "return_paths": {
             "type": "array",

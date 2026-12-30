@@ -70,7 +70,7 @@
   "definitions": {
     "ast_replace": {"schema_digest": "b1ce52fc2bdf5e29a6a9e97af35386c22c978c3807b79ae232706b353619ef67", "text_hash": "e456d237d9efd18327cd363fdd307a275491be2cb86ede8df1e2e974732a5dbb", "version": [1, 2, 0]},
     "ast_search": {"schema_digest": "2fdb795f021f8ca59f0a5a7ecff19cec7ea67de2ce13513a384a6087d5d6c13c", "text_hash": "02fa2d7606f8aeeaadcf0ee08ef7c162808d8cc0e45933cfab9c444dbeefd1c3", "version": [1, 2, 0]},
-    "bash": {"schema_digest": "868c8c82911d237519cb60bc787a5da6d8192839184e980ebc1c87c92a7106c0", "text_hash": "0f84ddd99fa8c0461c3bad9de7905b48a3b19bfe255c342fe1a02147165e961d", "version": [3, 2, 0]},
+    "bash": {"schema_digest": "868c8c82911d237519cb60bc787a5da6d8192839184e980ebc1c87c92a7106c0", "text_hash": "d11c92dc256de7ab753cdf6c4521af86058a0feae82fd491dfafbc84c583d6ee", "version": [3, 3, 0]},
     "bash_kill": {"schema_digest": "4657352e933eabeb324f71cc9015f500f36b6f9e9cbf87b8602cdedfebcd63a7", "text_hash": "56ecc5b3f9bb71757cd7a50f7c29d33cd848dca347346da40a68b99a05962b74", "version": [1, 0, 0]},
     "bash_status": {"schema_digest": "47f04e683facdd0c49e5576e06926de3cfc940077e34e9a4b2bcfee8d7a7aa01", "text_hash": "7fbf4e2f9091ae9dcefa98d03eacb6532f4d34a49f2c15d6804815986d599211", "version": [1, 1, 0]},
     "bash_watch": {"schema_digest": "43a2b675c9622ccbd5c693024aede3bf89175a294c9ea4c53989a84b8e8b942d", "text_hash": "5eb2ef7b7cc8a95e8d658d95c35cef9bdc2764061cc5419da33331d3d6083550", "version": [1, 1, 0]},
