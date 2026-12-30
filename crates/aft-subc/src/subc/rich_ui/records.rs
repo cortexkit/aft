@@ -14,6 +14,7 @@ mod bash_kill;
 mod bash_status;
 mod bash_watch;
 pub(super) mod fields;
+pub(in crate::subc) use fields::refresh_root_computer;
 mod file_origin;
 pub(super) use file_origin::with_file_origin;
 mod glob;

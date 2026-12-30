@@ -749,6 +749,12 @@ fn samples() -> Vec<Value> {
             } else {
                 &page[1..]
             };
+            // The new file list sits alongside the existing diff and diagnostics.
+            // Keep checking those blocks independently of the link rows.
+            let body: Vec<_> = body
+                .iter()
+                .filter(|block| block["component"] != "Rows")
+                .collect();
             assert_eq!(
                 body.first().and_then(|block| block["component"].as_str()),
                 first_body,

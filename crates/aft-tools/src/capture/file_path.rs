@@ -1,6 +1,6 @@
 use std::path::{Component, Path};
 
-/// A path already resolved by a file tool, without the Windows extended prefix.
+/// A path already resolved by a file tool, with any Windows `\\?\` drive prefix removed.
 pub fn native_path(path: &Path) -> Option<&str> {
     let path = path.to_str()?;
     #[cfg(windows)]

@@ -42,6 +42,7 @@ struct PendingTarget {
 struct Capture {
     facts: ZoomFacts,
     root: Option<PathBuf>,
+    revision: bool,
     targets: Vec<PendingTarget>,
     target: Option<usize>,
     leaf: usize,
@@ -140,6 +141,7 @@ pub(super) fn followed_path(input: &Path, found: &Path) {
 
 pub(super) fn use_logical_paths(revision: &RevisionSession) {
     with_capture(|capture| {
+        capture.revision = true;
         for target in &mut capture.targets {
             target.resolved = target
                 .resolved
@@ -209,6 +211,7 @@ impl Capture {
                 .project_root
                 .as_deref()
                 .map(crate::path_identity::normalize_path),
+            revision: false,
             targets: Vec::new(),
             target: None,
             leaf: 0,
@@ -254,7 +257,7 @@ impl Capture {
             if remote {
                 file.map(str::to_owned)
             } else {
-                relative(path)
+                capture::display_file_path(path, Path::new(""))
             }
         });
         if !fits {
@@ -322,6 +325,7 @@ impl Capture {
         let project_path = |path: &Path| {
             let mapped = mapper.map(path);
             capture::display_file_path(&mapped, self.root.as_deref()?)
+                .filter(|path| !self.revision || !Path::new(path).is_absolute())
         };
         if self.facts.target_count == 1 {
             self.facts.project_path = self
@@ -361,7 +365,9 @@ impl Capture {
             let path = if let Some(resolved) = target.resolved {
                 project_path(&resolved)
             } else {
-                target.input
+                target
+                    .input
+                    .filter(|path| !self.revision || !Path::new(path).is_absolute())
             };
             let mut result = TargetResult::default();
             let mut add = |position, leaf: &Value| {

@@ -634,7 +634,6 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         let folder = (!scope.multi_root && file_roots.is_empty())
             .then(|| scope.roots.first())
             .flatten()
-            .filter(|root| !root.is_external)
             .map(|root| root.search_root.clone());
         slot.store_with("grep", || {
             Some(crate::capture::Facts::Grep(page.finish(

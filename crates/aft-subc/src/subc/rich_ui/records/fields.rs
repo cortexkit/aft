@@ -43,7 +43,7 @@ pub(in crate::subc::rich_ui) fn set_file_path(body: &mut Body, fields: (&str, &s
     let absolute = Path::new(&path).is_absolute();
     let value = Value::String(path);
     if absolute {
-        // The publication keeps the whole path in detail before validating the record.
+        // Keep the whole path for detail even if the record cannot represent it.
         body.insert(fields.1.into(), value);
     } else if FieldKind::ProjectPath.validate_scalar(&value) {
         body.insert(fields.0.into(), value);
@@ -64,14 +64,36 @@ pub(super) fn add_file_origin_schema(schema: &mut RecordSchema, absolute_field: 
 fn root_computer() -> Option<String> {
     #[cfg(test)]
     if let Some(id) = TEST_ROOT_COMPUTER.with(|id| id.borrow().clone()) {
-        return Some(id);
+        return id;
     }
-    None
+    ROOT_COMPUTER.read().as_ref().map(ToString::to_string)
+}
+
+static ROOT_COMPUTER: parking_lot::RwLock<Option<subc_protocol::MachineId>> =
+    parking_lot::RwLock::new(None);
+
+pub(in crate::subc) fn refresh_root_computer(id: Option<&str>) {
+    *ROOT_COMPUTER.write() = id.and_then(|id| subc_protocol::MachineId::parse(id).ok());
 }
 
 #[cfg(test)]
 thread_local! {
-    static TEST_ROOT_COMPUTER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static TEST_ROOT_COMPUTER: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(in crate::subc::rich_ui) fn with_root_computer_for_test<T>(
+    id: Option<&str>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Option<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_ROOT_COMPUTER.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(TEST_ROOT_COMPUTER.replace(Some(id.map(str::to_owned))));
+    f()
 }
 
 pub(in crate::subc::rich_ui) fn set_file_origin(body: &mut Value, root: &Path) {
@@ -214,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn project_paths_are_relative_and_omit_outside_targets() {
+    fn project_paths_are_relative_and_outside_targets_keep_native_spelling() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("project");
         for path in [root.join("src/lib.rs"), Path::new("src/lib.rs").to_owned()] {
@@ -223,13 +245,38 @@ mod tests {
                 Some("src/lib.rs")
             );
         }
-        for path in [
-            parent.path().join("project-other/lib.rs"),
-            root.join("../private"),
-            "../private".into(),
-            "".into(),
-        ] {
+        let outside = parent.path().join("project-other/lib.rs");
+        assert_eq!(
+            project_relative(Target::Local(&outside), &root).as_deref(),
+            native_path(&outside)
+        );
+        for path in [root.join("../private"), "../private".into(), "".into()] {
             assert_eq!(project_relative(Target::Local(&path), &root), None);
+        }
+    }
+
+    #[test]
+    fn file_origin_keeps_unrepresentable_paths_whole_and_uses_the_machine_id_when_known() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("work # %").join("x".repeat(200));
+        let outside = temp.path().join("outside # %").join("y".repeat(200));
+        for id in [None, Some("0123456789abcdef0123456789abcdef")] {
+            with_root_computer_for_test(id, || {
+                let mut record = json!({"outcome":"success"});
+                set_file_origin(&mut record, &root);
+                set_file_path(
+                    record.as_object_mut().unwrap(),
+                    ("path", "absolutePath"),
+                    native_path(&outside).unwrap().to_owned(),
+                );
+                let origin = take_file_origin(&mut record);
+                assert_eq!(origin["root"], native_path(&root).unwrap());
+                assert_eq!(origin["absolutePath"], native_path(&outside).unwrap());
+                assert!(record.get("root").is_none());
+                assert!(record.get("absolutePath").is_none());
+                assert_eq!(record.get("root_computer").and_then(Value::as_str), id);
+                assert_eq!(origin.get("root_computer").and_then(Value::as_str), id);
+            });
         }
     }
 

@@ -1,5 +1,8 @@
 use super::*;
 use crate::subc::rich_ui::display::tests::file_page_samples;
+use crate::subc::rich_ui::records::fields::with_root_computer_for_test;
+
+const INVENTED_COMPUTER: &str = "0123456789abcdef0123456789abcdef";
 
 fn evaluated(tool: &str, mut sample: Value) -> Value {
     let pin = read_side_pin(tool).unwrap();
@@ -46,7 +49,10 @@ fn record_file_open_pages() {
             json!({"batch":[{"target":"src/display.rs","symbols":"retire"}]}),
         ),
     ] {
-        let mut sample = record(&project, tool, input).sample();
+        let mut sample =
+            with_root_computer_for_test((tool != "read").then_some(INVENTED_COMPUTER), || {
+                record(&project, tool, input).sample()
+            });
         assert!(sample["record"]["root"].is_string(), "{tool}: {sample}");
         sample["record"]["root"] = json!("/sample/marsh-survey");
         sample["detail"]["root"] = json!("/sample/marsh-survey");
@@ -70,7 +76,9 @@ fn record_file_open_pages() {
             json!({"patchText":"*** Begin Patch\n*** Update File: src/sample.txt\n@@\n-an old example\n+a new example\n*** End Patch"}),
         ),
     ] {
-        let mut sample = file_page_samples::capture(tool, "file-page-example", input);
+        let mut sample = with_root_computer_for_test(Some(INVENTED_COMPUTER), || {
+            file_page_samples::capture(tool, "file-page-example", input)
+        });
         if sample.get("detail").is_none() {
             sample["detail"] = Value::Null;
         }
@@ -78,4 +86,94 @@ fn record_file_open_pages() {
         write_json(&directory.join(format!("{name}.json")), &sample);
     }
     println!("Wrote 9 evaluated file pages");
+}
+
+#[test]
+#[ignore = "measures the publication bytes on the repository checkout"]
+fn measure_file_open_pages() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = crate::subc::test_support::inspect_context(&path);
+    ctx.update_config(|config| {
+        config.storage_dir = Some(dir.path().into());
+        config.indexes.trigram = true;
+        config.indexes.semantic = false;
+    });
+    aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
+    let project = Project {
+        dir,
+        root: aft_engine::path_identity::ProjectRootId::from_path(&path).unwrap(),
+        ctx,
+    };
+    let folder = "crates/aft-subc/src/subc/rich_ui";
+    let record_path = "crates/aft-subc/src/subc/rich_ui/records.rs";
+    let fields_path = "crates/aft-subc/src/subc/rich_ui/records/fields.rs";
+    for (name, tool, input) in [
+        (
+            "grep-records",
+            "grep",
+            json!({"pattern":"fit_record","path":folder}),
+        ),
+        (
+            "grep-detail",
+            "grep",
+            json!({"pattern":"omittedItems","path":folder}),
+        ),
+        (
+            "search-canonical",
+            "search",
+            json!({"query":"canonical_body","path":folder}),
+        ),
+        (
+            "search-publication",
+            "search",
+            json!({"query":"with_file_origin","path":folder}),
+        ),
+        (
+            "glob-rust",
+            "glob",
+            json!({"pattern":"**/*.rs","path":folder}),
+        ),
+        (
+            "glob-views",
+            "glob",
+            json!({"pattern":"**/*.ui","path":"crates/aft-subc/src/subc/tool_views"}),
+        ),
+        ("outline-records", "outline", json!({"target":record_path})),
+        ("outline-fields", "outline", json!({"target":fields_path})),
+        (
+            "zoom-budget",
+            "zoom",
+            json!({"batch":[{"target":record_path,"symbols":"cut_detail"}]}),
+        ),
+        (
+            "zoom-record",
+            "zoom",
+            json!({"batch":[{"target":fields_path,"symbols":["set_file_origin","take_file_origin"]}]}),
+        ),
+    ] {
+        let call = with_root_computer_for_test(Some(INVENTED_COMPUTER), || {
+            project.call(name, tool, input, row("", None, ""))
+        });
+        assert!(!call.is_error, "{name}: {}", call.reply);
+        let (detail, frame) = call
+            .bodies
+            .iter()
+            .zip(&call.frames)
+            .find_map(|((kind, body), (_, frame))| {
+                (*kind == DisplayKind::Detail).then_some((body, frame))
+            })
+            .expect("file page publishes a detail");
+        let bytes = cortexkit_role_tool_display::canonical_body(detail.as_object().unwrap())
+            .unwrap()
+            .len();
+        assert!(bytes <= 32 * 1024, "{name}: {bytes} bytes");
+        println!(
+            "{name}: {bytes} detail body bytes; {} detail frame bytes",
+            frame.len()
+        );
+    }
 }

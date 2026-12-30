@@ -546,13 +546,19 @@ mod tests {
             handler_ready(Some(&key), &response);
         }
         reply(&key, false, false, None);
-        // A served pin publishes the record only: no file lines in a detail.
+        // The served read's detail carries the file origin, not file contents.
         let observed = writes();
-        assert_eq!(observed.len(), 1);
+        assert_eq!(observed.len(), 2);
         assert_eq!(observed[0].kind, DisplayKind::Record);
         assert_eq!(observed[0].identity.schema_pin, pin);
         assert_eq!(observed[0].body["readKind"], "text");
         assert_eq!(observed[0].body["totalLines"], 2);
+        let root = aft_tools::capture::native_path(&route.project_root).unwrap();
+        assert_eq!(observed[0].body["root"], root);
+        assert_eq!(observed[1].kind, DisplayKind::Detail);
+        assert_eq!(observed[1].body["root"], root);
+        assert_eq!(observed[1].body["path"], "input.txt");
+        assert!(observed[1].body.get("lines").is_none());
         let view = crate::subc::tool_views::view(&pin).unwrap();
         validate_record(observed[0].body.as_object().unwrap(), &view.record_schema).unwrap();
 

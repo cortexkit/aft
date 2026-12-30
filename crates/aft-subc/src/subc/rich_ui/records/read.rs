@@ -53,18 +53,17 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
     let revision = input.arguments["ref"]
         .as_str()
         .filter(|value| !value.trim().is_empty());
-    if revision.is_none()
-        && target.is_none_or(|value| {
-            matches!(
-                fields::classify_target(value, false),
-                fields::Target::Local(_)
-            )
-        })
-    {
+    if target.is_none_or(|value| {
+        matches!(
+            fields::classify_target(value, false),
+            fields::Target::Local(_)
+        )
+    }) {
         if let Some(path) = facts
             .path
             .as_deref()
             .and_then(|path| fields::project_relative(fields::Target::Local(path), input.root))
+            .filter(|path| revision.is_none() || !std::path::Path::new(path).is_absolute())
         {
             fields::set_file_path(input.body.as_object_mut()?, ("path", "absolutePath"), path);
         }

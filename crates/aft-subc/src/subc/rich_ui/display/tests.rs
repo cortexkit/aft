@@ -946,6 +946,7 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
     use crate::protocol::RawRequest;
     let external = tempfile::tempdir().unwrap();
     let new_line = "password=synthetic-test-value";
+    let basename = "draft # %:copy.txt";
     for (tool, outside) in ["write", "edit", "apply_patch"]
         .into_iter()
         .flat_map(|tool| [(tool, false), (tool, true)])
@@ -953,9 +954,15 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
         let input = if outside {
             // The native write target and the patch result path have been
             // normalized; the diff must keep the input's absolute spelling.
-            external.path().join("./a.txt").to_str().unwrap().to_owned()
+            external
+                .path()
+                .join(".")
+                .join(basename)
+                .to_str()
+                .unwrap()
+                .to_owned()
         } else {
-            "a.txt".to_owned()
+            basename.to_owned()
         };
         let patch = format!(
             "*** Begin Patch\n*** Update File: {input}\n@@\n-old\n+{new_line}\n*** End Patch"
@@ -982,7 +989,7 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
         } else {
             f._dir.path()
         };
-        let path = dir.join("a.txt");
+        let path = dir.join(basename);
         std::fs::write(&path, "old\n").unwrap();
         let mut request = match tool {
             "write" => json!({"file":path,"content":format!("{new_line}\n")}),
@@ -1015,14 +1022,24 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
         assert_eq!(record["fileCount"], 1, "{tool}: {record}");
         assert_eq!(record["modifiedCount"], 1);
         let detail = &writes[1].body;
+        assert_eq!(
+            detail["root"],
+            aft_tools::capture::native_path(&f.capture.lock().unwrap().root).unwrap()
+        );
         let mut file = if outside {
             assert_eq!(record["location"], "outside_project");
             assert_eq!(detail["location"], "outside_project");
             assert!(record.get("path").is_none());
-            json!({"change":"modified","location":"outside_project"})
+            let absolute = detail["absolutePath"].as_str().unwrap();
+            assert_eq!(
+                std::fs::canonicalize(absolute).unwrap(),
+                std::fs::canonicalize(&path).unwrap()
+            );
+            assert_eq!(record["absolutePath"], absolute);
+            json!({"change":"modified","location":"outside_project","path":absolute})
         } else {
-            assert_eq!(record["path"], "a.txt");
-            json!({"change":"modified","path":"a.txt"})
+            assert_eq!(record["path"], basename);
+            json!({"change":"modified","path":basename})
         };
         if tool == "edit" {
             assert_eq!(
@@ -1033,9 +1050,9 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
             );
         } else {
             let (old, new) = if outside {
-                (input.as_str(), input.as_str())
+                (input.clone(), input.clone())
             } else {
-                ("a/a.txt", "b/a.txt")
+                (format!("a/{basename}"), format!("b/{basename}"))
             };
             file["diff"] = json!(format!(
                 "--- {old}\n+++ {new}\n@@ -1 +1 @@\n-old\n+{new_line}\n"

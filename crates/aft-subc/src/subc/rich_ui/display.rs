@@ -1570,22 +1570,24 @@ fn bash_reply_persisted_in(registry: &Captures, display: &TaskDisplay) {
 
 impl Capture {
     fn is_file_tool(&self) -> bool {
-        matches!(
-            self.tool.as_str(),
-            "read"
-                | "grep"
-                | "search"
-                | "aft_search"
-                | "glob"
-                | "outline"
-                | "aft_outline"
-                | "zoom"
-                | "aft_zoom"
-                | "edit"
-                | "write"
-                | "patch"
-                | "apply_patch"
-        )
+        // Test pins exercise the individual producers without publication metadata.
+        !capture::is_test_pin(&self.tool, &self.identity.schema_pin)
+            && matches!(
+                self.tool.as_str(),
+                "read"
+                    | "grep"
+                    | "search"
+                    | "aft_search"
+                    | "glob"
+                    | "outline"
+                    | "aft_outline"
+                    | "zoom"
+                    | "aft_zoom"
+                    | "edit"
+                    | "write"
+                    | "patch"
+                    | "apply_patch"
+            )
     }
 
     fn set_file_origin(&self, body: &mut Value) {

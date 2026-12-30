@@ -1,10 +1,8 @@
 {(view.detail.root ?? view.record.root) != null ? Each(view.detail.targets ?? [], "target", Each(target.files ?? [], "file", [
-  <Rows rows={[{label: file.path, open: $LOCAL ? "file:" + file.path : null}]} />,
-  Count(file.symbols ?? []) > 0 ? <Rows rows={Each(Slice(file.symbols, 0, 500), "symbol", {
-    label: symbol.name,
-    detail: symbol.startLine != null ? "Line " + Text(symbol.startLine) : null,
-    open: $LOCAL ? "file:" + file.path : null
-  })} /> : null
+  <Rows rows={[$LOCAL ? {label: file.path, open: "file:" + file.path} : {label: file.path}]} />,
+  Count(file.symbols ?? []) > 0 ? <Rows rows={Each(Slice(file.symbols, 0, 500), "symbol", $LOCAL
+    ? {label: symbol.name, line: symbol.startLine, open: "file:" + file.path}
+    : {label: symbol.name, line: symbol.startLine})} /> : null
 ])) : null}
 
 {(view.detail.root ?? view.record.root) != null && view.detail.truncated == true
