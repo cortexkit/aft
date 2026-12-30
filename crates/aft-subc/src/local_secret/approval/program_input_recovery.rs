@@ -59,7 +59,7 @@ impl<'a> CancelProgramStart<'a> {
                 .map_err(|_| unavailable())
                 .and_then(|conn| program_inputs::settle(&conn, &start).map_err(|_| unavailable()));
             if result.is_err() {
-                log::warn!("could not settle a completed program-input start");
+                tracing::warn!("could not settle a completed program-input start");
                 self.start = Some(start);
             }
         }
@@ -107,7 +107,7 @@ impl Drop for CancelProgramStart<'_> {
                     })
                     .await;
                 }
-                _ => log::warn!("could not update a cancelled program-input start"),
+                _ => tracing::warn!("could not update a cancelled program-input start"),
             }
         });
     }

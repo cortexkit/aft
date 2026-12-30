@@ -1643,7 +1643,7 @@ async fn startup_with_vault(
                 Ok(false) => return,
                 Ok(true) => {}
                 Err(_) => {
-                    log::warn!("could not cancel the program-input starts of an earlier run");
+                    tracing::warn!("could not cancel the program-input starts of an earlier run");
                     return;
                 }
             }
