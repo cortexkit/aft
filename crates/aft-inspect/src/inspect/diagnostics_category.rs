@@ -1362,6 +1362,26 @@ pub fn scoped_coverage_candidates(
         config,
         ScopeWalkBudget::new(deadline),
         include_tests,
+        false,
+    )
+}
+
+/// Include documents and data files after the normal scope census is empty.
+#[doc(hidden)]
+pub fn scoped_coverage_all_files(
+    snapshot: &InspectSnapshot,
+    scope: &JobScope,
+    config: &Config,
+    deadline: Option<Instant>,
+    include_tests: bool,
+) -> ScopedCoverageCandidates {
+    scoped_coverage_candidates_with_budget(
+        snapshot,
+        scope,
+        config,
+        ScopeWalkBudget::new(deadline),
+        include_tests,
+        true,
     )
 }
 
@@ -1371,6 +1391,7 @@ fn scoped_coverage_candidates_with_budget(
     config: &Config,
     budget: ScopeWalkBudget,
     include_tests: bool,
+    include_unsupported: bool,
 ) -> ScopedCoverageCandidates {
     let roots = if scope.roots().is_empty() {
         vec![snapshot.project_root.clone()]
@@ -1413,10 +1434,10 @@ fn scoped_coverage_candidates_with_budget(
         );
         for path in walker {
             let servers = servers_for_file(&path, config);
-            if servers.is_empty() || scope.denies(&path) {
+            if (servers.is_empty() && !include_unsupported) || scope.denies(&path) {
                 continue;
             }
-            if servers.iter().any(|server| server.kind.is_typescript()) {
+            if !include_unsupported && servers.iter().any(|server| server.kind.is_typescript()) {
                 let mut keys = servers
                     .into_iter()
                     .filter_map(|def| {
@@ -4042,6 +4063,7 @@ mod ignore_rule_candidate_tests {
             &scope,
             &snapshot.config,
             super::ScopeWalkBudget::with_entry_limit(None, 4),
+            false,
             false,
         );
         assert!(files.files.is_empty());
