@@ -370,6 +370,196 @@ async fn worker_read_repository_scope_leaves_write_asks_at_the_folder() {
     );
 }
 
+#[tokio::test]
+async fn head_repository_scope_saves_read_and_write_access_across_folders() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    for (tool, operation) in [
+        ("read", AccessOperation::Read),
+        ("write", AccessOperation::Write),
+    ] {
+        let f = fixture(FakeCingulate::up());
+        let repo = aft_base::policy_path::policy_path(&f.dir.path().join("other-repo"));
+        for folder in [".git", "src", "tests"] {
+            std::fs::create_dir_all(repo.join(folder)).unwrap();
+        }
+        let first = repo.join("src/first.txt");
+        let second = repo.join("tests/second.txt");
+        let outside = f.dir.path().join("elsewhere.txt");
+        for path in [&first, &second] {
+            std::fs::write(path, "original contents").unwrap();
+        }
+        let args = |path: &Path| {
+            if tool == "read" {
+                json!({"path": path})
+            } else {
+                json!({"path": path, "content": "new contents"})
+            }
+        };
+        let send = |path, corr| f.send_tool(&f.head, tool, args(path), corr, scope_dispatch);
+        set_hold_budget_for_test(Some(Duration::from_millis(100)));
+        let pending = receive_tool_reply(send(&first, 901).await).await;
+        assert_eq!(code(&pending), "access_pending", "{pending}");
+        let requests = f.fake.calls("consent.request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["pattern"], folder_pattern(&repo));
+        f.fake.answer(
+            requests[0]["call_key"].as_str().unwrap(),
+            json!({"state":"settled", "outcome":"allow_scope", "answered_by":"user"}),
+        );
+        let allowed = f.settled_reply(send(&first, 902)).await;
+        let request_count = f.fake.calls("consent.request").len();
+        let next = receive_tool_reply(send(&second, 903).await).await;
+        assert_eq!(f.fake.calls("consent.request").len(), request_count);
+        for (path, reply) in [(&first, allowed), (&second, next)] {
+            if tool == "read" {
+                assert!(text(&reply).contains("original contents"), "{reply}");
+            } else {
+                assert_eq!(
+                    std::fs::read_to_string(path).unwrap(),
+                    "new contents",
+                    "{reply}"
+                );
+            }
+        }
+        let db = f.ctx.db().unwrap();
+        let grants = aft_engine::db::access_grants::list(
+            &db.lock().unwrap(),
+            &access_grants::scope_key(&f.head),
+        )
+        .unwrap();
+        assert_eq!(grants, vec![AccessGrant { path: repo, kind: GrantKind::Subtree, operation }]);
+        let unrelated = receive_tool_reply(send(&outside, 904).await).await;
+        assert_eq!(code(&unrelated), "access_pending", "{unrelated}");
+        assert_eq!(f.fake.calls("consent.request").len(), request_count + 1);
+    }
+}
+
+#[tokio::test]
+async fn head_repository_scope_keeps_the_directory_on_an_existing_write_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let repo = aft_base::policy_path::policy_path(&f.dir.path().join("second-checkout"));
+    let parent = repo.join("src");
+    std::fs::create_dir_all(&parent).unwrap();
+    let path = parent.join("lib.rs");
+    let send = |corr| {
+        f.send_tool(
+            &f.head,
+            "write",
+            json!({"path": path, "content": "saved"}),
+            corr,
+            scope_dispatch,
+        )
+    };
+    set_hold_budget_for_test(Some(Duration::from_millis(100)));
+    let pending = receive_tool_reply(send(901).await).await;
+    assert_eq!(code(&pending), "access_pending", "{pending}");
+    let request = &f.fake.calls("consent.request")[0];
+    assert_eq!(request["pattern"], folder_pattern(&parent));
+    std::fs::create_dir(repo.join(".git")).unwrap();
+    f.fake.answer(
+        request["call_key"].as_str().unwrap(),
+        json!({"state":"settled", "outcome":"allow_scope", "answered_by":"user"}),
+    );
+    let reply = f.settled_reply(send(902)).await;
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "saved", "{reply}");
+    let db = f.ctx.db().unwrap();
+    let grants = aft_engine::db::access_grants::list(
+        &db.lock().unwrap(),
+        &access_grants::scope_key(&f.head),
+    )
+    .unwrap();
+    assert_eq!(grants, vec![AccessGrant {
+        path: parent,
+        kind: GrantKind::Subtree,
+        operation: AccessOperation::Write,
+    }]);
+}
+
+#[test]
+fn head_repository_scope_keeps_the_same_protections_as_a_folder_grant() {
+    use aft_base::config::{Config, SandboxMode};
+    use aft_engine::access_policy::directory_scope::head_file_scope;
+    use aft_engine::access_policy::{AccessDecision, AccessDenial};
+
+    let _lock = CONSENT_TEST_LOCK.blocking_lock();
+    let _budget = DirectoryScopeProbeBudgetOverride::generous();
+    let dir = fixture_dir();
+    let root = aft_base::policy_path::policy_path(dir.path());
+    let repo = root.join("repo");
+    let home = root.join("home");
+    for folder in [".git/hooks", ".cortexkit", "src"] {
+        std::fs::create_dir_all(repo.join(folder)).unwrap();
+    }
+    let mut protected_reads = vec!["private/saved"];
+    #[cfg(unix)]
+    {
+        // The repository grant must not open the target of a saved login's symlink.
+        let key = repo.join("login-key");
+        std::fs::write(&key, "credential fixture").unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::os::unix::fs::symlink(&key, home.join(".netrc")).unwrap();
+    }
+    if cfg!(unix) {
+        protected_reads.push("login-key");
+    }
+    let old = directory_scope(&AccessGrant {
+        path: repo.join("README.md"),
+        kind: GrantKind::File,
+        operation: AccessOperation::Write,
+    });
+    let new = head_file_scope(&AccessGrant {
+        path: repo.join("src/lib.rs"),
+        kind: GrantKind::File,
+        operation: AccessOperation::Write,
+    });
+    assert_eq!(old.path, repo);
+    assert_eq!(old.kind, GrantKind::Subtree);
+    let mut config = Config::default();
+    config.sandbox.read_deny = vec![repo.join("private")];
+    for controls in [None, Some(SandboxMode::Strict)] {
+        for grant in [&old, &new] {
+            let mut policy = AccessPolicy::from_config(
+                &config,
+                &root.join("store"),
+                vec![root.join("main")],
+                &home,
+            );
+            policy.install_scope_grants(vec![grant.clone()], store::ScopeRole::Head);
+            policy.set_project_control_mode(controls);
+            let allowed = repo.join("src/lib.rs");
+            assert_eq!(
+                policy.decide_file_write(&allowed, &allowed, false),
+                AccessDecision::Allow
+            );
+            for protected in [
+                ".git/hooks/pre-commit",
+                ".git/config",
+                ".cortexkit/aft.jsonc",
+                ".zshrc",
+            ] {
+                let path = repo.join(protected);
+                let expected = if controls.is_some() {
+                    AccessDecision::Deny(AccessDenial::ProjectControl)
+                } else {
+                    AccessDecision::Allow
+                };
+                assert_eq!(policy.decide_file_write(&path, &path, false), expected, "{path:?}");
+            }
+            for protected in &protected_reads {
+                let path = repo.join(protected);
+                for operation in [AccessOperation::Read, AccessOperation::Write] {
+                    assert_eq!(
+                        policy.decide_resolved(operation, &path, false),
+                        AccessDecision::Deny(AccessDenial::Floor),
+                        "{path:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn worker_read_repository_scope_home_repository_falls_back_to_folder() {
@@ -950,7 +1140,7 @@ async fn consent_stalled_home_scope_probe_is_single_flight_and_file_only() {
         kind: GrantKind::File,
         operation: AccessOperation::Read,
     };
-    assert_eq!(scope_before_db(&next, true).await.kind, GrantKind::Subtree);
+    assert_eq!(scope_before_db(&next, Some(subc_protocol::scope::ScopeKind::Worker)).await.kind, GrantKind::Subtree);
 }
 
 #[cfg(unix)]

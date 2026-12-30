@@ -81,9 +81,10 @@ pub fn still_allowed(
     for folder in folders {
         let covered_by = |grants: &[AccessGrant]| {
             (mode != ApprovalMode::ReadOnly || folder.operation == AccessOperation::Read)
-                && grants
-                    .iter()
-                    .any(|grant| grant.covers_kind(folder.operation, &folder.path, folder.kind))
+                && grants.iter().any(|grant| {
+                    !crate::access_policy::temp::is_shared_subtree(grant)
+                        && grant.covers_kind(folder.operation, &folder.path, folder.kind)
+                })
         };
         if covered_by(&saved) {
             result.allowed.push(folder);

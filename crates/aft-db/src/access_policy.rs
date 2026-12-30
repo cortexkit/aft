@@ -799,8 +799,8 @@ pub struct AccessPolicy {
     pub standalone_managed_temp_roots: Vec<PathBuf>,
     pub standalone_owned_scratch: bool,
     /// The temp fields above hold a main agent's allowance. Its guards then
-    /// judge only what no other rule opens: the agent's project, or a file it
-    /// has a permission for, can be in the temporary folder too.
+    /// leave project access and narrow permissions alone. A permission for a
+    /// whole shared temp folder still keeps the guards.
     head_temp: bool,
     /// Admit SQLite files in the temp guards. Only `delete_file` sets this: it
     /// must then find that no process uses the files before it deletes one.
@@ -1109,15 +1109,13 @@ impl AccessPolicy {
     /// no hard link or special file, and no scratch folder of another session.
     pub fn allow_head_temp(&mut self, overridden: Option<&[PathBuf]>) {
         self.head_temp = true;
-        self.standalone_temp_roots = temp::allowed_roots(overridden);
-        // On macOS the shared folders beside the account's own one stay
-        // ordinary outside paths, which ask.
+        self.standalone_temp_roots = temp::head_roots(overridden);
         self.standalone_temp_guard_roots = self.standalone_temp_roots.clone();
         self.standalone_managed_temp_roots = temp::managed_roots();
     }
 
-    /// Whether only the temp allowance opens a read of `path` to this main
-    /// agent, so that the reader must open the very file the guards checked.
+    /// Whether a main agent must open the very file the temp guards checked.
+    /// A permission to read the whole shared folder still requires that check.
     pub fn reads_through_head_temp(&self, path: &Path) -> bool {
         self.head_temp
             && self
@@ -1333,6 +1331,17 @@ impl AccessPolicy {
                 .iter()
                 .any(|root| path.starts_with(root))
             {
+                if self.head_temp
+                    && self
+                        .standalone_temp_guard_roots
+                        .iter()
+                        .any(|root| path == root)
+                {
+                    return AccessDecision::Deny(AccessDenial::UnsafeTemp(temp::TempDenial::new(
+                        path,
+                        temp::TempReason::ProtectedRoot,
+                    )));
+                }
                 if PATH_ONLY.with(std::cell::Cell::get) != PathOnly::Off {
                     // Judging this file needs its type and link count.
                     PATH_ONLY.with(|state| state.set(PathOnly::NeedsFile));
@@ -1358,9 +1367,19 @@ impl AccessPolicy {
             || (self.outside_may_ask()
                 // A main agent can't hand the temporary folder to a worker.
                 && !(self.head_temp && delegated)
-                && self.temp_admits(path))
+                && self.temp_admits(operation, path, view))
         {
             AccessDecision::Allow
+        } else if matches!(view, FloorView::FileTools)
+            && operation == AccessOperation::Write
+            && self.head_shared_temp_grant_covers(operation, path)
+        {
+            // A whole-folder approval never opens writes to another account's
+            // entries, including a retry carrying a call-bound approval.
+            AccessDecision::Deny(AccessDenial::UnsafeTemp(temp::TempDenial::new(
+                path,
+                temp::TempReason::OtherAccount,
+            )))
         } else {
             // Allow skips the question that a grant would answer. It doesn't
             // stand in for a capability to delegate. Callers denied saved
@@ -1386,11 +1405,27 @@ impl AccessPolicy {
         matches!(self.outside, AccessDecision::Ask | AccessDecision::Allow)
     }
 
-    fn temp_admits(&self, path: &Path) -> bool {
+    fn temp_admits(&self, operation: AccessOperation, path: &Path, view: FloorView) -> bool {
         self.standalone_temp_roots
             .iter()
             .any(|root| path.starts_with(root))
-            && (!self.head_temp || temp::entry_is_own(path, &self.standalone_temp_roots))
+            && (!self.head_temp
+                || (operation == AccessOperation::Read
+                    && matches!(view, FloorView::FileTools)
+                    && self.head_shared_temp_grant_covers(operation, path))
+                || temp::entry_is_own(path, &self.standalone_temp_roots))
+    }
+
+    fn head_shared_temp_grant_covers(&self, operation: AccessOperation, path: &Path) -> bool {
+        self.head_temp
+            && self
+                .scope_grants_denial
+                .or_else(scope_grants_denial)
+                .is_none()
+            && self
+                .grants
+                .iter()
+                .any(|grant| temp::is_shared_subtree(grant) && grant.covers(operation, path))
     }
 
     /// Whether a rule other than the temporary folder's opens `path` without a
@@ -1427,7 +1462,9 @@ impl AccessPolicy {
                 && self
                     .grants
                     .iter()
-                    .any(|grant| grant.covers(operation, path)))
+                    .any(|grant| {
+                        !temp::is_shared_subtree(grant) && grant.covers(operation, path)
+                    }))
             // Neither a worker nor a shell command gets a folder by this rule.
             || (operation == AccessOperation::Read
                 && !delegated
@@ -2022,6 +2059,7 @@ impl AccessPolicy {
         self.grants
             .iter()
             .chain(libraries)
+            .filter(|grant| !temp::is_shared_subtree(grant))
             .filter(|grant| {
                 grant.covers(operation, &grant.path)
                     && match operation {

@@ -2605,7 +2605,8 @@ async fn folder_grant_settles_and_withdraws_covered_sibling(recover_unreceipted:
             kind: GrantKind::File,
             operation: AccessOperation::Read,
         };
-        let directory = scope_before_db(&grant, true).await;
+        let directory =
+            scope_before_db(&grant, Some(subc_protocol::scope::ScopeKind::Worker)).await;
         let identity = f.worker.clone();
         let arguments = json!({"path": a});
         let prepared = with_db_handle(&scope_probe_call(&f, &a), move |db, ctx| {

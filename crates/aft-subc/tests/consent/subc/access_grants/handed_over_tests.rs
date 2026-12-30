@@ -102,6 +102,37 @@ fn a_folder_handed_over_under_allow_follows_the_setting() {
     assert_eq!(saved, [write]);
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_temp_root_permission_does_not_keep_a_worker_handover_alive() {
+    let (_dir, ctx, head, worker) = allow_fixture();
+    let root = policy_path(Path::new("/tmp"));
+    let temp = tempfile::tempdir_in(&root).unwrap();
+    let (parent, file) = folder(temp.path(), "handed-over");
+    let write = |path: &Path| AccessGrant {
+        path: path.to_path_buf(),
+        kind: GrantKind::Subtree,
+        operation: AccessOperation::Write,
+    };
+    // A handover backed by the head's default policy rechecks the head after launch.
+    launch(&ctx, &worker, &parent);
+    set_outside(&ctx, OutsideProject::Ask);
+    save(&ctx, &head, &write(&parent), GrantSource::Person);
+    assert_eq!(check(&ctx, &worker, &file), [None, None]);
+    assert_eq!(shell_writes(&ctx, &worker), [parent.clone()]);
+
+    save(&ctx, &head, &write(&root), GrantSource::Person);
+    let db = ctx.db().unwrap();
+    assert_eq!(
+        store::revoke(&db.lock().unwrap(), &scope_key(&head), &parent).unwrap(),
+        1
+    );
+    assert_eq!(check(&ctx, &worker, &file), refused(ACCESS_ASK_REQUIRED));
+    assert!(shell_writes(&ctx, &worker).is_empty());
+    let request = json!([{"path":parent,"mode":"write"}]);
+    assert!(remote_policy::catalog(catalog_request(request), &worker, &ctx).is_err());
+}
+
 #[test]
 fn a_folder_in_the_heads_project_stays_with_the_worker() {
     let (_dir, ctx, head, worker) = allow_fixture();
