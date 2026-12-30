@@ -29,13 +29,15 @@ fn whole_output_fixtures_cover_every_reply_line_that_the_page_hides() {
             let props = &node["props"];
             lines.extend(props["title"].as_str().map(str::to_owned));
             for row in props["rows"].as_array().into_iter().flatten() {
-                lines.extend(
-                    row["label"]
-                        .as_str()
-                        .into_iter()
-                        .flat_map(str::lines)
-                        .map(str::to_owned),
-                );
+                let label = row["label"].as_str().unwrap();
+                if let Some(range) = row["detail"].as_str() {
+                    // The outline text puts both endpoints after the label;
+                    // the page displays the same range in a separate column.
+                    let (start, end) = range.split_once('–').unwrap_or((range, range));
+                    lines.extend(format!("{label} {start}:{end}").lines().map(str::to_owned));
+                } else {
+                    lines.extend(label.lines().map(str::to_owned));
+                }
             }
             for group in props["groups"].as_array().into_iter().flatten() {
                 lines.push(group["title"].as_str().unwrap().to_owned());
