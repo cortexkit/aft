@@ -14,7 +14,6 @@ exec bun run src/cli.ts \
   --driver "$DRIVER" \
   --corpus "$CORPUS" \
   --codebase "$CODEBASE" \
-  --binary /workspace/target/release/aft \
   --out-dir "$OUT_DIR" \
   --topK "$TOP_K" \
   --runs "$RUNS" \

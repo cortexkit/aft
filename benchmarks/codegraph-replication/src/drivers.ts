@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { BinaryBridge } from "../../../packages/aft-bridge/src/index.ts";
+import { NdjsonClient } from "./ndjson";
 import type {
   AftTool,
   DriverContext,
@@ -11,19 +11,19 @@ import type {
 } from "./types";
 import { escapeRegexLiteral, listProjectFiles, normalizePath, runCommand } from "./util";
 
-type BridgeResponse = Record<string, unknown>;
+type AftResponse = Record<string, unknown>;
 
 export function createDriver(name: string, context: DriverContext): EvalDriver {
-  if (name === "aft") return new AftBridgeDriver(context, "aft_search");
-  if (name === "aft-grep") return new AftBridgeDriver(context, "aft_grep");
+  if (name === "aft") return new AftDriver(context, "aft_search");
+  if (name === "aft-grep") return new AftDriver(context, "aft_grep");
   if (name === "ripgrep") return new RipgrepDriver(context);
   if (name === "list-files") return new ListFilesDriver(context);
   throw new Error(`Unknown driver: ${name}`);
 }
 
-class AftBridgeDriver implements EvalDriver {
+class AftDriver implements EvalDriver {
   name: string;
-  private bridge: BinaryBridge | null = null;
+  private client: NdjsonClient | null = null;
 
   constructor(
     private readonly context: DriverContext,
@@ -34,25 +34,20 @@ class AftBridgeDriver implements EvalDriver {
 
   async prepare(): Promise<void> {
     if (!existsSync(this.context.binaryPath)) {
-      throw new Error(`AFT binary not found: ${this.context.binaryPath}`);
+      throw new Error(`aft-pipe not found at ${this.context.binaryPath}; build it with cargo build --release -p agent-file-tools --bin aft-pipe --features wasm-grammars,stdin-loop`);
     }
-    this.bridge = new BinaryBridge(
-      this.context.binaryPath,
-      this.context.codebasePath,
-      { timeoutMs: this.context.readyTimeoutMs, errorPrefix: "[aft-codegraph-bench]" },
-      {
-        harness: "opencode",
-        indexes: { trigram: true, semantic: true },
-      },
-    );
-    const response = await this.bridge.send(
+    this.client = new NdjsonClient(resolve(this.context.binaryPath), this.context.codebasePath);
+    const response = await this.send(
       "configure",
       {
-        project_root: this.context.codebasePath,
+        project_root: resolve(this.context.codebasePath),
         harness: "opencode",
-        indexes: { trigram: true, semantic: true },
+        config: [{
+          tier: "user",
+          source: "<codegraph-replication>",
+          doc: JSON.stringify({ indexes: { trigram: true, semantic: true } }),
+        }],
       },
-      { timeoutMs: this.context.readyTimeoutMs },
     );
     assertSuccess("configure", response);
     await this.waitForReady(this.defaultTool === "aft_search");
@@ -65,12 +60,12 @@ class AftBridgeDriver implements EvalDriver {
     if (tool === "aft_outline") return this.runOutline(testCase);
     if (tool === "aft_zoom") return this.runZoom(testCase);
     if (tool === "aft_navigate") return this.runNavigate(testCase);
-    throw new Error(`AFT bridge driver cannot run tool ${tool}`);
+    throw new Error(`AFT driver cannot run tool ${tool}`);
   }
 
   async close(): Promise<void> {
-    await this.bridge?.shutdown();
-    this.bridge = null;
+    await this.client?.close();
+    this.client = null;
   }
 
   private async runSemanticSearch(testCase: EvalTestCase): Promise<DriverRunResult> {
@@ -167,7 +162,7 @@ class AftBridgeDriver implements EvalDriver {
 
   private async waitForReady(requireSemantic: boolean): Promise<void> {
     const deadline = performance.now() + this.context.readyTimeoutMs;
-    let lastStatus: BridgeResponse = {};
+    let lastStatus: AftResponse = {};
     while (performance.now() < deadline) {
       const response = await this.send("status", {});
       assertSuccess("status", response);
@@ -190,9 +185,9 @@ class AftBridgeDriver implements EvalDriver {
     throw new Error(`AFT indexes did not become ready: ${JSON.stringify(lastStatus)}`);
   }
 
-  private async send(command: string, params: Record<string, unknown>): Promise<BridgeResponse> {
-    if (!this.bridge) throw new Error("AFT bridge is not prepared");
-    return this.bridge.send(command, params, { timeoutMs: this.context.readyTimeoutMs });
+  private async send(command: string, params: Record<string, unknown>): Promise<AftResponse> {
+    if (!this.client) throw new Error("AFT client is not prepared");
+    return this.client.send(command, params, this.context.readyTimeoutMs);
   }
 }
 
@@ -281,7 +276,7 @@ function grepMatchToItem(match: unknown, rank: number, codebasePath: string): Ra
 }
 
 function zoomResponseToItem(
-  response: BridgeResponse,
+  response: AftResponse,
   file: string,
   codebasePath: string,
 ): RankedResult {
@@ -387,7 +382,7 @@ function requireStringOption(testCase: EvalTestCase, key: string): string {
   return value;
 }
 
-function assertSuccess(command: string, response: BridgeResponse): void {
+function assertSuccess(command: string, response: AftResponse): void {
   if (response.success === false) {
     throw new Error(
       `${command} failed: ${stringValue(response.message) ?? JSON.stringify(response)}`,
@@ -395,7 +390,7 @@ function assertSuccess(command: string, response: BridgeResponse): void {
   }
 }
 
-function compactRaw(response: BridgeResponse): BridgeResponse {
+function compactRaw(response: AftResponse): AftResponse {
   const copy = { ...response };
   delete copy.results;
   delete copy.matches;

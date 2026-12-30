@@ -1,0 +1,16 @@
+#!/usr/bin/env bun
+import { createInterface } from "node:readline";
+
+for await (const line of createInterface({ input: process.stdin })) {
+  const request = JSON.parse(line);
+  console.log(JSON.stringify({ event: "status_changed" }));
+  console.log(JSON.stringify({ id: "old", success: false }));
+  if (request.command !== "no_reply") {
+    console.log(JSON.stringify({
+      id: request.id,
+      success: true,
+      command: request.command,
+      root: request.project_root,
+    }));
+  }
+}

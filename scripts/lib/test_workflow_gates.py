@@ -1870,17 +1870,19 @@ class CISpeedWorkflowTests(unittest.TestCase):
         self.assertFalse(any(step.get("uses", "").startswith("actions/cache") for step in producer["steps"]))
         build = next(step for step in producer["steps"] if step.get("name") == "Build shared search-quality AFT")
         self.assertNotIn("if", build)
-        self.assertEqual(build["run"], "cargo build --features wasm-grammars --profile ci-storm --locked -p agent-file-tools --bin aft")
+        self.assertEqual(build["run"], "cargo build --features wasm-grammars,stdin-loop --profile ci-storm --locked -p agent-file-tools --bin aft-pipe")
+        upload = next(step for step in producer["steps"] if step.get("uses", "").endswith("upload-artifact-retry"))
+        self.assertEqual(upload["with"]["path"], "target/ci-storm/aft-pipe")
         # The gate must read the same profile's binary it downloads, and its
         # fallback build must produce it, or the benchmark would score a
         # binary of a different build than the producer measured.
         gate = workflow["jobs"]["search-quality-gate"]
         download = next(step for step in gate["steps"] if step.get("id") == "download-release-aft")
         self.assertEqual(download["with"]["path"], "target/ci-storm")
-        fallback = next(step for step in gate["steps"] if step.get("name") == "Build the product binary when the artifact is absent")
+        fallback = next(step for step in gate["steps"] if step.get("name") == "Build aft-pipe when the measurement artifact is absent")
         self.assertEqual(fallback["run"], build["run"])
         evaluate = next(step for step in gate["steps"] if step.get("name") == "Evaluate committed search-quality reference")
-        self.assertEqual(evaluate["env"]["AFT_BINARY_PATH"], "${{ github.workspace }}/target/ci-storm/aft")
+        self.assertEqual(evaluate["env"]["AFT_BINARY_PATH"], "${{ github.workspace }}/target/ci-storm/aft-pipe")
 
     def test_direct_ci_storm_nextest_run_keeps_all_failures(self) -> None:
         root = Path(__file__).resolve().parents[2]

@@ -1,3 +1,11 @@
+FROM rust:1.95-bookworm AS build
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends cmake pkg-config libssl-dev \
+  && rm -rf /var/lib/apt/lists/*
+WORKDIR /workspace
+COPY . .
+RUN cargo build --locked --release -p agent-file-tools --bin aft-pipe --features wasm-grammars,stdin-loop
+
 FROM debian:bookworm-slim
 
 RUN apt-get update \
@@ -5,6 +13,7 @@ RUN apt-get update \
     ca-certificates \
     curl \
     git \
+    libssl3 \
     procps \
     python3 \
     python3-venv \
@@ -32,9 +41,9 @@ ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib"
 ENV FASTEMBED_CACHE_DIR="/cache/fastembed"
 ENV AFT_STORAGE_DIR="/cache/aft-storage"
 
-COPY benchmarks/settle-time/.docker/aft-linux-x64 /usr/local/bin/aft
+COPY --from=build /workspace/target/release/aft-pipe /usr/local/bin/aft-pipe
 COPY benchmarks/settle-time/run-benchmark.py /bench/run-benchmark.py
-RUN chmod +x /usr/local/bin/aft /bench/run-benchmark.py
+RUN chmod +x /usr/local/bin/aft-pipe /bench/run-benchmark.py
 
 WORKDIR /bench
 ENTRYPOINT ["python3", "/bench/run-benchmark.py"]

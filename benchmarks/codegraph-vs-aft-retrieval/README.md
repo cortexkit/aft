@@ -1,5 +1,10 @@
 # AFT vs CodeGraph retrieval benchmark (Path A)
 
+**Archive.** The driver needs the old AFT bridge and stdin-capable AFT.
+Its last compatible source is AFT 0.82.0 before the stdin split
+(`abb867fb4fe5ae8fdce62255596b773e16675c0a`). The instructions below apply to
+that checkout. The recorded results are unchanged.
+
 No LLM is involved. The harness runs the same retrieval cases against two tool surfaces and scores ranked results against shared ground truth:
 
 - AFT image: builds `target/release/aft` from this checkout and queries `semantic_search` through `BinaryBridge`.

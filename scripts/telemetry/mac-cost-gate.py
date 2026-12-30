@@ -21,6 +21,9 @@ from pathlib import Path
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+import aft_pipe
+
 HOLD_DIR = Path("/Users/Shared/motor-macos-hold")
 GRANT_DIR = Path("/Users/Shared/motor-macos-grant")
 OWNER_PREFIX = "aft-nightly-"
@@ -329,7 +332,7 @@ def build_release(source, environment, hold_from, duration, end, request_hold):
     build time. A build that is still running at hold_from therefore gets the
     hold then, and may go on for as long as a measurement still fits after it.
     """
-    argv = ["cargo", "build", "--features", "wasm-grammars", "--release", "-p", "agent-file-tools"]
+    argv = aft_pipe.build_command()
     process = subprocess.Popen(argv, cwd=source, env=environment, start_new_session=True)
     try:
         while True:
@@ -399,7 +402,7 @@ def run(args):
         raise RuntimeError("Mac baseline capture requires repo=all")
     payload = gate.load_baseline(baseline)
     names = list(gate.REPO_ORDER) if args.repo == "all" else [args.repo]
-    binary = home / "target" / "release" / "aft"
+    binary = aft_pipe.binary_path(source, target=home / "target")
     environment = os.environ.copy()
     environment["CARGO_TARGET_DIR"] = str(home / "target")
     hold = Hold(args.hold_dir, end, args.grant_dir)
@@ -416,8 +419,7 @@ def run(args):
         if not build_release(source, environment, hold_from, duration, end, request_hold):
             status("not run: too late in the window")
             return 0
-        if not binary.is_file() or not os.access(binary, os.X_OK):
-            raise RuntimeError(f"prepared binary missing: {binary}")
+        aft_pipe.require_binary(binary)
         print("preparing pinned corpus", flush=True)
         gate.prepare_repositories(payload, names, home / "corpus")
         sleep_until(hold_from)
@@ -441,7 +443,9 @@ def run(args):
         working = output / "working-baseline.json"
         shutil.copyfile(baseline, working)
         common = ["bash", str(SCRIPT_DIR / "cost-gate.sh"), "--baseline", str(working),
-                  "--aft-binary", str(binary), "--cache-dir", str(home / "corpus"), "--prepared-only"]
+                  "--aft-binary", str(binary), "--binary-profile", "release",
+                  "--binary-features", ",".join(aft_pipe.features()),
+                  "--cache-dir", str(home / "corpus"), "--prepared-only"]
         if args.repo != "all":
             common += ["--repo", args.repo]
         monitor = IsolationMonitor(hold)

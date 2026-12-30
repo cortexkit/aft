@@ -86,13 +86,16 @@ mkdir -m 700 .load-check-private
 python3 benchmarks/load-check/run.py \
   --repo /path/to/populated-subject \
   --baseline /path/to/baseline/aft --binary /path/to/candidate/aft \
+  --baseline-pipe-binary /path/to/baseline/aft-pipe \
   --broker target/release/examples/views_perf_daemon \
   --rate 600 --duration 240 --out .load-check-private/results
 ```
 
-`--baseline` selects the complete paired matrix: standalone/subc, views off/on,
-baseline/candidate, and all three lifecycle cases (24 phase records, 16 steady
-windows). Independent state prevents one binary from warming the other's stores.
+`--baseline` selects both transports and all three lifecycle cases for the
+baseline and candidate. The service arms use the two `aft` executables. The
+standalone candidate uses release `aft-pipe` by default; `--pipe-binary` selects
+another build. Omit `--baseline-pipe-binary` only if the older baseline `aft`
+still serves stdin. Independent state prevents one arm from warming another.
 Both see the same real subject, selected inputs, arrival spacing, session count,
 in-flight cap and affinity mask. Matrix checkpoints are written after each phase;
 per-phase failures do not stop the other cases. For a harness-only current-main
@@ -101,7 +104,8 @@ that fact and their hashes rather than claiming a product regression comparison.
 For a deployment comparison, supply the actual installed baseline binary.
 
 A single case omits `--baseline` and accepts `--transport standalone|subc`,
-`--views off|on`, `--phase`, and `--state`. `--broker` is required for subc. The
+`--phase`, and `--state`. The standalone default is release `aft-pipe` built
+with `wasm-grammars,stdin-loop`. Subc requires `--binary` and `--broker`. The
 pipelined broker has one socket reader and one writer, accepts new requests while
 others are pending, and correlates out-of-order completions by ID. Each session
 has a successfully acknowledged RouteBind before probes/traffic. Child identity,

@@ -8,13 +8,15 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run as truth
+import aft_pipe
 
 p = argparse.ArgumentParser()
-p.add_argument('--aft-bin', type=Path, required=True)
+p.add_argument('--aft-bin', type=Path, help='release aft-pipe by default; pass an older aft explicitly')
 p.add_argument('--server', type=Path, required=True)
 p.add_argument('--out', type=Path, required=True)
 p.add_argument('--inject-startup-empty', action='store_true')
 a = p.parse_args()
+binary = aft_pipe.ensure_binary(truth.CHECKOUT_ROOT, a.aft_bin)
 out = a.out.resolve()
 root = out / 'project'
 root.mkdir(parents=True, exist_ok=True)
@@ -35,7 +37,9 @@ if a.inject_startup_empty:
     os.environ['AFT_INJECT_STARTUP_EMPTY_PUSH'] = '1'
 user = out / 'user.jsonc'
 truth.write_json(user, {})
-s = truth.AftSession(a.aft_bin.resolve(), root, out / 'storage')
+truth.write_json(out / 'measurement.json', aft_pipe.identity(binary, None if a.aft_bin else 'release',
+                                                             None if a.aft_bin else aft_pipe.features()))
+s = truth.AftSession(binary, root, out / 'storage')
 try:
     configured = s.configure(user)
     assert configured['success'], configured

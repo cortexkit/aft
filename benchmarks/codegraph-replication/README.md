@@ -30,13 +30,15 @@ The plan file at `.alfonso/plans/codegraph-benchmark-replication.md` documents t
 
 ## Run it
 
-From the repo root:
+Build the test executable from the repo root, then run the benchmark in its own folder:
 
 ```bash
-bun run bench:codegraph-replication --driver aft --corpus codegraph
-bun run bench:codegraph-replication --driver aft-grep --corpus codegraph
-bun run bench:codegraph-replication --driver ripgrep --corpus codegraph
-bun run bench:codegraph-replication --driver list-files --corpus codegraph
+cargo build --release -p agent-file-tools --bin aft-pipe --features wasm-grammars,stdin-loop
+cd benchmarks/codegraph-replication
+bun run bench --driver aft --corpus codegraph
+bun run bench --driver aft-grep --corpus codegraph
+bun run bench --driver ripgrep --corpus codegraph
+bun run bench --driver list-files --corpus codegraph
 ```
 
 Options:
@@ -45,14 +47,21 @@ Options:
 --driver aft|aft-grep|ripgrep|list-files
 --corpus codegraph|codegraph-original|aft|/path/to/custom.json
 --codebase /path/to/repo                 # default: this checkout
---binary /path/to/target/release/aft     # default: target/release/aft
+--binary /path/to/aft-pipe                # default: target/release/aft-pipe
+--profile release                        # label an explicitly supplied binary
+--features wasm-grammars,stdin-loop       # label an explicitly supplied binary
 --topK 10
 --runs 3
 --out-dir benchmarks/codegraph-replication/results
 --ready-timeout-ms 600000
 ```
 
-`aft` and `aft-grep` use `@cortexkit/aft-bridge`'s `BinaryBridge` against the local `target/release/aft`, configure real search indexes, then dispatch the real bridge commands (`semantic_search`, `grep`, and for supplemental cases `outline`/`zoom`/navigate commands).
+`aft` and `aft-grep` configure real search indexes and call `semantic_search`,
+`grep`, `outline`, `zoom`, or navigation over `aft-pipe`'s NDJSON stdin protocol.
+An explicit binary can point to an older revision's stdin-capable `aft`.
+Results describe a measurement build, not a published executable. The benchmark
+does not install JavaScript packages to run. To typecheck, use
+`bun install --frozen-lockfile` and `bun run typecheck` in this folder.
 
 ## Add cases
 
@@ -102,16 +111,15 @@ Saved reports from this run:
 
 ## Docker
 
-The local Bun command above is unchanged. To run in a reproducible container that builds AFT and installs Bun/Ripgrep inside Docker:
+The container builds `aft-pipe` and installs Bun and ripgrep. From the repo root:
 
 ```bash
-bun run bench:codegraph-replication:docker
-# or
-make run-codegraph-replication
+docker compose -f benchmarks/codegraph-replication/docker-compose.yml run --rm codegraph-replication
 ```
 
 Useful overrides:
 
 ```bash
-CODEGRAPH_REPLICATION_DRIVER=aft-grep CODEGRAPH_REPLICATION_CORPUS=aft bun run bench:codegraph-replication:docker
+CODEGRAPH_REPLICATION_DRIVER=aft-grep CODEGRAPH_REPLICATION_CORPUS=aft \
+  docker compose -f benchmarks/codegraph-replication/docker-compose.yml run --rm codegraph-replication
 ```

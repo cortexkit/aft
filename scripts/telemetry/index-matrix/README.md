@@ -23,19 +23,18 @@ sh rustup-init.sh -y --profile minimal
 . "$HOME/.cargo/env"
 # Run from the checkout containing this README and the census feature.
 git rev-parse HEAD
-cargo build --release -p agent-file-tools
-cp target/release/aft target/aft-default
-cargo build --release -p agent-file-tools --features callgraph-shape-census
-cp target/release/aft target/aft-shape
+cargo build --release -p agent-file-tools --bin aft-pipe --features wasm-grammars,stdin-loop
+CARGO_TARGET_DIR=target/shape cargo build --release -p agent-file-tools --bin aft-pipe \
+  --features wasm-grammars,stdin-loop,callgraph-shape-census
 ```
 
 The optional census feature is included in this checkout. Never add it
 to production/release workflows. If fat LTO is too slow, the repository's
 `--profile ci-storm` is also optimized (`opt-level=3`, no debug assertions).
-Use that profile **for both binaries**, copy from `target/ci-storm/`, and pass
-`--build-profile ci-storm` below. Record `rustc --version`, `cargo --version`, the
-source commit and binary hashes with the run. The harness records machine facts,
-provided source commits, profile and SHA-256 hashes in every repository result.
+Use that profile **for both binaries** and pass `--build-profile ci-storm`
+and `--shape-build-profile ci-storm`. The harness records each program, profile,
+feature list, source commit, and hash. These are measurements of the test program,
+not evidence about a published executable.
 
 The bare Rust executable needs ONNX Runtime installed; unlike the plugin, it does
 not download the runtime. Install the public pinned x86-64 runtime:
@@ -84,7 +83,7 @@ RSS overrun. Lower `--guard-gib` on a smaller host; it can never exceed 48.
 python3 scripts/telemetry/index-matrix/run.py \
   --repository neovim/neovim --phases callgraph --query-build none \
   --plan-revision meaning-nine-v2.1 \
-  --aft-binary target/aft-default --shape-binary target/aft-shape \
+  --shape-binary target/shape/release/aft-pipe \
   --aft-source-commit "$(git rev-parse HEAD)" \
   --shape-source-commit "$(git rev-parse HEAD)" \
   --cgroup-parent /sys/fs/cgroup
@@ -241,7 +240,10 @@ systemd-run --unit=aft-index-matrix --collect \
   --aft-binary /root/aft-default --shape-binary /root/aft-shape \
   --aft-source-commit 0672e983c119ab0e24cb4492c47c8c54f0e4127e \
   --shape-source-commit c1efafc8eb15b81e972ca80a895887e0fe45317c \
-  --build-profile ci-storm --cgroup-parent /sys/fs/cgroup --drop-caches \
+  --build-profile ci-storm --shape-build-profile ci-storm \
+  --binary-features wasm-grammars,stdin-loop \
+  --shape-features wasm-grammars,stdin-loop,callgraph-shape-census \
+  --cgroup-parent /sys/fs/cgroup --drop-caches \
   --timeout-s 86400
 ```
 

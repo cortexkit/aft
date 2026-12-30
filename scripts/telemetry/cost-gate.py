@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import aft_pipe
+
 SCHEMA_VERSION = 1
 MEASUREMENT_PROFILE = "index-store-no-inspect-post-edit-refresh-v5"
 SYNTHETIC_FILE_COUNT = 24_000
@@ -585,19 +587,7 @@ def prepare_repositories(payload: dict[str, Any], names: list[str], cache_dir: P
 
 
 def ensure_release_binary(repo_root: Path, requested: str | None) -> Path:
-    binary = Path(requested).expanduser() if requested else Path(os.environ.get("AFT_BINARY", repo_root / "target" / "release" / "aft")).expanduser()
-    if not binary.is_file() or not os.access(binary, os.X_OK):
-        completed = subprocess.run(
-            ["cargo", "build", "--features", "wasm-grammars", "--release", "-p", "agent-file-tools", "--quiet"],
-            cwd=str(repo_root),
-            text=True,
-            check=False,
-        )
-        if completed.returncode != 0:
-            raise RuntimeError("release build failed")
-    if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise RuntimeError(f"release AFT binary is not executable: {binary}")
-    return binary.resolve()
+    return aft_pipe.ensure_binary(repo_root, requested or os.environ.get("AFT_BINARY"))
 
 
 def run_matrix_once(
@@ -608,6 +598,7 @@ def run_matrix_once(
     output_root: Path,
     run_number: int,
     budget_min: float,
+    measurement: dict[str, Any],
 ) -> tuple[list[RunData], Path]:
     run_dir = output_root / f"run-{run_number}"
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -627,7 +618,10 @@ def run_matrix_once(
         str(run_dir / "scratch"),
         "--date",
         f"run-{run_number}",
+        "--binary-profile", measurement["profile"],
     ]
+    if measurement["features"] is not None:
+        command.extend(("--binary-features", ",".join(measurement["features"])))
     log_file = run_dir / "runner.log"
     started = time.monotonic()
     with log_file.open("w", encoding="utf-8") as output:
@@ -1267,7 +1261,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--baseline", type=Path, default=script_dir / "cost-baselines.json")
     parser.add_argument("--cache-dir", type=Path, default=Path(os.environ.get("AFT_COST_GATE_CACHE_DIR", Path.home() / ".cache" / "aft-cost-gate")))
     parser.add_argument("--results-dir", type=Path, default=Path(os.environ.get("AFT_COST_GATE_RESULTS_DIR", tempfile.gettempdir())) / "aft-cost-gate-results")
-    parser.add_argument("--aft-binary", help="Release binary (default: $AFT_BINARY or target/release/aft)")
+    parser.add_argument("--aft-binary", help="Measurement binary (default: $AFT_BINARY or target/release/aft-pipe)")
+    parser.add_argument("--binary-profile", help="Cargo profile of an explicit binary")
+    parser.add_argument("--binary-features", help="Comma-separated Cargo features of an explicit binary")
     parser.add_argument("--budget-min", type=float, default=float(os.environ.get("AFT_COST_GATE_BUDGET_MIN", "45")))
     parser.add_argument("--repo", choices=REPO_ORDER, help="Run and compare one fixed repository")
     parser.add_argument("--write-baseline", action="store_true", help="Bless the two-run minimum as the committed baseline")
@@ -1323,22 +1319,25 @@ def main() -> int:
     cache_dir.mkdir(parents=True, exist_ok=True)
     results_dir.mkdir(parents=True, exist_ok=True)
     prepared_only = getattr(args, "prepared_only", False)
+    override = args.aft_binary or os.environ.get("AFT_BINARY")
     if prepared_only:
-        binary = Path(args.aft_binary or os.environ.get("AFT_BINARY", ""))
-        if not binary.is_file() or not os.access(binary, os.X_OK):
-            raise RuntimeError("release binary was not prepared before measurement")
-        binary = binary.resolve()
+        binary = aft_pipe.require_binary(override or aft_pipe.binary_path(repo_root))
     else:
         binary = ensure_release_binary(repo_root, args.aft_binary)
+    measurement = aft_pipe.identity(
+        binary, args.binary_profile or (None if override else "release"),
+        args.binary_features.split(",") if args.binary_features else (None if override else aft_pipe.features()),
+    )
     print(runner_facts())
     print(f"release binary: {binary} sha256={sha256(binary)}")
     repo_paths = prepare_repositories(baseline, names, cache_dir, prepared_only=prepared_only)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output_root = results_dir / f"cost-gate-{stamp}"
     output_root.mkdir(parents=True, exist_ok=False)
+    (output_root / "measurement.json").write_text(json.dumps(measurement, indent=2) + "\n")
     started = time.monotonic()
-    first, _ = run_matrix_once(repo_root, binary, repo_paths, names, output_root, 1, args.budget_min)
-    second, _ = run_matrix_once(repo_root, binary, repo_paths, names, output_root, 2, args.budget_min)
+    first, _ = run_matrix_once(repo_root, binary, repo_paths, names, output_root, 1, args.budget_min, measurement)
+    second, _ = run_matrix_once(repo_root, binary, repo_paths, names, output_root, 2, args.budget_min, measurement)
     all_elapsed = time.monotonic() - started
     runs_by_repo = {name: [first[index], second[index]] for index, name in enumerate(names)}
     print(f"cost-gate wall time: {all_elapsed:.1f}s")

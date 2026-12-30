@@ -15,6 +15,8 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
+sys.path.insert(0, str(HERE.parent))
+import aft_pipe
 
 
 def load_module(name, path):
@@ -442,6 +444,8 @@ def fingerprint(entry, args):
             "drop_caches": args.drop_caches, "harness_sha256": sha256(Path(__file__)),
             "aft_source_commit": args.aft_source_commit, "shape_source_commit": args.shape_source_commit,
             "build_profile": args.build_profile, "cgroup_parent": str(args.cgroup_parent) if args.cgroup_parent else None,
+            "build": aft_pipe.identity(args.aft_binary, args.build_profile, args.binary_features),
+            "shape_build": aft_pipe.identity(args.shape_binary, args.shape_build_profile, args.shape_features) if args.shape_binary else None,
             "runtime_sha256": sha256(Path(os.environ["ORT_DYLIB_PATH"])) if os.environ.get("ORT_DYLIB_PATH") else None,
             "phases": args.phases, "query_build": args.query_build, "plan_revision": args.plan_revision}
 
@@ -566,11 +570,14 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=HERE / "manifest.json")
     parser.add_argument("--repository", action="append", help="owner/name; omit to run the entire manifest serially")
-    parser.add_argument("--aft-binary", type=Path, default=REPO / "target/release/aft")
-    parser.add_argument("--shape-binary", type=Path, help="release binary built with callgraph-shape-census")
+    parser.add_argument("--aft-binary", type=Path, help="aft-pipe for --build-profile, or an explicit older aft")
+    parser.add_argument("--shape-binary", type=Path, help="aft-pipe built with callgraph-shape-census in a separate target directory")
     parser.add_argument("--aft-source-commit", required=True, help="full source commit used to build --aft-binary")
     parser.add_argument("--shape-source-commit", help="full source commit used to build --shape-binary")
     parser.add_argument("--build-profile", choices=("release", "ci-storm"), default="release")
+    parser.add_argument("--binary-features", help="Comma-separated features of an explicit --aft-binary")
+    parser.add_argument("--shape-build-profile", choices=("release", "ci-storm"), default="release")
+    parser.add_argument("--shape-features", help="Comma-separated features of an explicit --shape-binary")
     parser.add_argument("--cgroup-parent", type=Path, help="writable delegated cgroup-v2 directory with memory controller (recommended)")
     parser.add_argument("--results", type=Path, default=REPO / "target/index-matrix/results")
     parser.add_argument("--guard-gib", type=int, default=48, choices=range(1, 49))
@@ -602,9 +609,19 @@ def parse_args():
         value = getattr(args, key)
         if value is not None:
             setattr(args, key, value.resolve())
-    for binary in (args.aft_binary, args.shape_binary):
-        if binary and (not binary.is_file() or "debug" in binary.parts):
-            parser.error(f"expected an existing RELEASE binary, not debug: {binary}")
+    override = args.aft_binary
+    try:
+        args.aft_binary = aft_pipe.ensure_binary(REPO, override, args.build_profile)
+        if args.shape_binary:
+            args.shape_binary = aft_pipe.require_binary(args.shape_binary, args.shape_build_profile,
+                                                       ("callgraph-shape-census",))
+    except (RuntimeError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    args.binary_features = (args.binary_features.split(",") if args.binary_features else
+                            (None if override else aft_pipe.features()))
+    args.shape_features = (args.shape_features.split(",") if args.shape_features else
+                           (aft_pipe.features("callgraph-shape-census") if args.shape_binary and
+                            args.shape_binary.stem == "aft-pipe" else None))
     return args
 
 

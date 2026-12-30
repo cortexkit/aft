@@ -9,7 +9,8 @@ compiles Rust/Go, or downloads oracle dependencies.
 
 ```sh
 BASE_BIN=/srv/binaries/aft-13dd9cb71 \
-CAND_BIN=/srv/binaries/aft-candidate \
+CAND_BIN=/srv/binaries/aft-pipe \
+CAND_FEATURES=wasm-grammars,stdin-loop \
 CORPUS_DIR=/srv/callgraph-corpus \
 OUT_DIR=/srv/reports/callgraph-new-run \
 bash benchmarks/inspect-truth/rerun-callgraph-corpus.sh
@@ -31,9 +32,9 @@ directory under `$CORPUS_DIR/_reruns/`. It may not be inside a source repository
 or the imported `_results/` tree. Existing captures and judgments are never
 replaced. `PYTHON` optionally selects the interpreter. `--help` prints usage.
 
-## Seven-repository diagnostics and footer comparison
+## Seven-repository diagnostics comparison
 
-This separate pass needs only the **candidate release binary**, not the historical
+This separate pass needs only `aft-pipe`, not the historical
 liveness baseline. It reuses `run.py`'s seeded sampling (60 paths per configured
 language domain),
 NDJSON sessions, reference invocations, parsers and diagnostic matcher. It does
@@ -41,9 +42,7 @@ not change liveness scoring or judgments and leaves the four invalid TypeORM
 codemod-fixture exclusions listed in `corpus.json` untouched.
 
 ```sh
-bun run --cwd packages/aft-bridge build
 python3 benchmarks/inspect-truth/diagnostics.py \
-  --aft-bin target/release/aft \
   --corpus-root target/inspect-follow-up/corpus \
   --output-dir local-ignore/inspect-follow-up/diagnostics \
   --sample 60
@@ -59,7 +58,7 @@ Vulture in `<corpus-root>/.tools/py/bin/`; and staticcheck/deadcode in
 installed dependencies. Rust needs Cargo and a working rust-analyzer toolchain. The
 reference invocations also collect their usual liveness outputs, but this runner
 compares **diagnostics only**. Cargo checks are serialized and finish before AFT
-starts rust-analyzer. For AFT plugin references, the collector runs from each
+starts rust-analyzer. The collector runs from each
 configured Fallow working directory and converts reported paths back to
 repository-relative paths. The runner may install corpus dependencies with
 `run.py`'s configured install commands; provide external reference tools and
@@ -69,10 +68,9 @@ Output must be a new directory. Each repository retains the sampled paths, raw
 NDJSON replies, reference output/exit metadata, observed agreements/disagreements,
 which diagnostic tools were missing/incomplete and which reference working
 directories failed, and status snapshots before and after an unscoped diagnostic
-read. The footer goes through the production OpenCode `coerceAftStatus` parser
-and `formatAftStatusSegment` formatter via Bun, not a Python reconstruction.
+read.
 `results.json` combines all seven records. Exit 1 means at least one diagnostic
-comparison or footer capture is incomplete; unavailable/timed-out producers
+comparison is incomplete; unavailable/timed-out producers
 remain named and an observed empty list is **not** reported as an authoritative
 zero. Source review of disagreement examples belongs in the campaign report.
 
@@ -83,7 +81,7 @@ chmod. The skipped calls are recorded. The original config bytes are written
 back, and `run.py` verifies that Git status is unchanged.
 
 Regression checks: `python3 benchmarks/inspect-truth/test_diagnostics.py -v`
-(Python 3.9+, Bun, installed workspace dependencies).
+(Python 3.9+).
 
 ## Exactly what to copy
 

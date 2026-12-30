@@ -8,10 +8,15 @@ Key design decisions for fairness:
 - All tools search from project root with default settings
 """
 import subprocess, json, time, sys, os, select, re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/telemetry"))
+import aft_pipe
 
 # ─── Config ───
 CODEDB = os.path.expanduser("~/Work/OSS/codedb/zig-out/bin/codedb")
-AFT = os.path.expanduser("~/.cache/aft/bin/v0.8.1/aft")
+AFT = None
 REPOS = [
     ("opencode-aft", os.path.expanduser("~/Work/OSS/opencode-aft"), "~500 files"),
     ("codedb", os.path.expanduser("~/Work/OSS/codedb"), "~20 Zig files"),
@@ -201,10 +206,9 @@ def fmt(ms):
 # ─── Main ───
 def main():
     global AFT
-    if not os.path.exists(AFT):
-        alt = os.path.join(os.path.dirname(os.path.dirname(__file__)), "target", "release", "aft")
-        if os.path.exists(alt): AFT = alt
-        else: print(f"{R}AFT not found{N}"); sys.exit(1)
+    override = os.environ.get("AFT_BINARY")
+    AFT = aft_pipe.ensure_binary(ROOT, override)
+    print(json.dumps(aft_pipe.identity(AFT, None if override else "release", None if override else aft_pipe.features())))
 
     cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
     ram = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout.strip()) // (1024**3)

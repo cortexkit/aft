@@ -5,9 +5,11 @@
   "type": "module",
   "scripts": {
     "bench": "bun run src/cli.ts",
+    "test": "bun test",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "devDependencies": {
+    "@types/bun": "^1.3.0",
     "typescript": "^5.8.0"
   }
 }

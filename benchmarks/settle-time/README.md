@@ -1,13 +1,12 @@
 # AFT settle-time benchmark
 
-Docker-only benchmark for measuring how long the `aft` bridge takes to settle after
+Docker-only benchmark for measuring how long AFT takes to settle after
 `configure`: search index build, local fastembed semantic index build, watcher-driven
 Tier-2 inspect scans, process-tree CPU, and RSS.
 
-The wrapper reuses the existing Linux build path (`tests/docker/Dockerfile.build-linux`),
-extracts the release `aft` binary, builds a small runtime image with ONNX Runtime, clones
-the target GitHub repo inside the container, drives `aft` over NDJSON stdin/stdout, and
-samples `/proc` periodically (5s by default).
+The image builds `aft-pipe` in the release profile with `wasm-grammars,stdin-loop`.
+It clones the target GitHub repo, drives `aft-pipe` over NDJSON, and samples
+`/proc` every 5 seconds by default. These measurements do not test a published binary.
 
 ## Run
 

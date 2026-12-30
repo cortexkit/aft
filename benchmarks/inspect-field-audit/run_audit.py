@@ -21,6 +21,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/telemetry"))
+import aft_pipe
+
 TIER2_CATEGORIES = {"dead_code", "unused_exports", "duplicates", "cycles"}
 DEFAULT_WORKDIR = Path.home() / "Work" / "OSS" / "AFT_TESTS"
 PROJECT_CONFIG = {
@@ -332,6 +336,7 @@ def run_repo(spec: RepoSpec, args: argparse.Namespace) -> dict[str, Any]:
     storage_dir.mkdir(parents=True, exist_ok=True)
 
     metadata: dict[str, Any] = {
+        "build": args.build,
         "slug": spec.slug,
         "category": spec.category,
         "url": spec.url,
@@ -404,7 +409,7 @@ def select_repos(matrix: Iterable[RepoSpec], selected: list[str] | None) -> list
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--aft-bin", default="./target/release/aft", help="Path to release AFT binary")
+    parser.add_argument("--aft-bin", help="release aft-pipe by default; pass an older aft explicitly")
     parser.add_argument("--matrix", default=str(Path(__file__).with_name("repos.json")))
     parser.add_argument("--workdir", default=os.environ.get("AFT_AUDIT_ROOT", str(DEFAULT_WORKDIR)))
     parser.add_argument("--repo", action="append", help="Slug or category to run; may be repeated")
@@ -421,10 +426,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    aft_bin = Path(args.aft_bin).expanduser()
-    if not aft_bin.exists():
-        print(f"AFT binary not found: {aft_bin}", file=sys.stderr)
+    override = args.aft_bin
+    try:
+        args.aft_bin = aft_pipe.ensure_binary(ROOT, override)
+    except (RuntimeError, subprocess.CalledProcessError) as error:
+        print(error, file=sys.stderr)
         return 2
+    args.build = aft_pipe.identity(args.aft_bin, None if override else "release", None if override else aft_pipe.features())
     matrix = select_repos(load_matrix(Path(args.matrix)), args.repo)
     random.seed(0)
     for index, spec in enumerate(matrix, start=1):

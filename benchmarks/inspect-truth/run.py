@@ -42,9 +42,9 @@ HERE = Path(__file__).resolve().parent
 CHECKOUT_ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE.parent / "inspect-field-audit"))
 from run_audit import NdjsonClient, pending_tier2  # noqa: E402
+import aft_pipe  # noqa: E402
 
 RESULTS_DIR = HERE / "results"
-DEFAULT_AFT_BIN = CHECKOUT_ROOT / "target" / "release" / "aft"
 BASELINE_COMMIT = "13dd9cb71"
 DEFAULT_BASELINE_BIN = CHECKOUT_ROOT / "target" / "inspect-truth-baseline" / "target" / "release" / "aft"
 JUDGMENTS_DIR = HERE / "judgments"
@@ -472,7 +472,8 @@ def wait_until_ready(session: AftSession, deadline_s: float) -> Dict[str, Any]:
 
 
 def collect_aft(corpus_root: Path, spec: Dict[str, Any], aft_bin: Path,
-                 diagnostics_sample: int, aft_commit: str = BASELINE_COMMIT) -> None:
+                diagnostics_sample: int, aft_commit: str = BASELINE_COMMIT,
+                build: Optional[dict] = None) -> None:
     repo = repo_path(corpus_root, spec)
     out = raw_dir(corpus_root, spec, aft_commit)
     pin = corpus_pin(corpus_root, spec)
@@ -487,6 +488,7 @@ def collect_aft(corpus_root: Path, spec: Dict[str, Any], aft_bin: Path,
         record = collect_aft_record(repo, spec, aft_bin, out, diagnostics_sample, pin)
     record.update(hygiene)
     record["aft_commit"] = aft_commit
+    record["build"] = build or aft_pipe.identity(aft_bin, None, None)
     write_json(out / "aft.json", record)
 
 
@@ -741,13 +743,14 @@ def run_oracles(corpus_root: Path, spec: Dict[str, Any], diagnostics: bool,
 
 
 def collect(corpus_root: Path, spec: Dict[str, Any], aft_bin: Path, baseline_bin: Path,
-            aft_commit: str, diagnostics_sample: int) -> None:
+            aft_commit: str, diagnostics_sample: int, build: dict) -> None:
     with local_hygiene(corpus_root, spec) as hygiene:
         fetch(corpus_root, spec)
         install(corpus_root, spec)
         if spec.get("baseline", True):
-            collect_aft(corpus_root, spec, baseline_bin, diagnostics_sample, BASELINE_COMMIT)
-        collect_aft(corpus_root, spec, aft_bin, diagnostics_sample, aft_commit)
+            collect_aft(corpus_root, spec, baseline_bin, diagnostics_sample, BASELINE_COMMIT,
+                        aft_pipe.identity(baseline_bin, "release", None))
+        collect_aft(corpus_root, spec, aft_bin, diagnostics_sample, aft_commit, build)
         oracle = run_oracles(corpus_root, spec, diagnostics_sample > 0, aft_commit)
         for commit in dict.fromkeys(([BASELINE_COMMIT] if spec.get("baseline", True) else []) + [aft_commit]):
             target = raw_dir(corpus_root, spec, commit) / "oracle.json"
@@ -1608,7 +1611,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("phase", choices=["fetch", "collect", "score"])
     parser.add_argument("--repo", action="append", help="limit to these corpus names")
-    parser.add_argument("--aft-bin", type=Path, default=DEFAULT_AFT_BIN)
+    parser.add_argument("--aft-bin", type=Path, help="release aft-pipe by default; pass an older aft explicitly")
     parser.add_argument("--baseline-bin", type=Path, default=DEFAULT_BASELINE_BIN,
                         help="release binary built from 13dd9cb71 (0.58.2)")
     parser.add_argument("--aft-commit", help="identity of the after binary; defaults to checkout HEAD")
@@ -1628,9 +1631,13 @@ def main() -> int:
     selected = [spec for spec in corpus if not args.repo or spec["name"] in args.repo]
     if not selected or (args.repo and set(args.repo) - {s["name"] for s in corpus}):
         parser.error("unknown corpus repo")
-    if args.phase == "collect" and not args.aft_bin.exists():
-        parser.error(f"{args.aft_bin} not found; build it with "
-                     "`CARGO_BUILD_RUSTC_WRAPPER= RUSTC_WRAPPER= cargo build --release -p agent-file-tools`")
+    if args.phase == "collect":
+        override = args.aft_bin
+        try:
+            args.aft_bin = aft_pipe.ensure_binary(CHECKOUT_ROOT, override)
+        except (RuntimeError, subprocess.CalledProcessError) as error:
+            parser.error(str(error))
+        build = aft_pipe.identity(args.aft_bin, None if override else "release", None if override else aft_pipe.features())
     if args.phase == "collect" and any(s.get("baseline", True) and not (
             raw_dir(corpus_root, s) / "aft.json").exists() for s in selected):
         if not args.baseline_bin.exists():
@@ -1645,7 +1652,7 @@ def main() -> int:
             fetch(corpus_root, spec)
         if args.phase == "collect":
             collect(corpus_root, spec, args.aft_bin.resolve(), args.baseline_bin.resolve(),
-                    aft_commit, args.diagnostics_sample)
+                    aft_commit, args.diagnostics_sample, build)
     if args.phase == "score":
         args.output_dir.mkdir(parents=True, exist_ok=True)
         before, after = [], []

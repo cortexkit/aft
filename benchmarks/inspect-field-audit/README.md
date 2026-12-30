@@ -37,7 +37,7 @@ Then run the audit sequentially:
 
 ```bash
 python3 benchmarks/inspect-field-audit/run_audit.py \
-  --aft-bin ./target/release/aft \
+  --aft-bin ./target/release/aft-pipe \
   --matrix benchmarks/inspect-field-audit/repos.json \
   --workdir "$AFT_AUDIT_ROOT"
 ```

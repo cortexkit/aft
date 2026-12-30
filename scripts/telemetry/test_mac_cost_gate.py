@@ -390,7 +390,7 @@ class WrapperTests(unittest.TestCase):
         baseline = {"schema": 1, "measured_on": {"platform": "linux-x86_64"}, "repos": {}}
         (script_dir / "cost-baselines.json").write_text(json.dumps(baseline))
         home = root / "nightly"
-        binary = home / "target" / "release" / "aft"
+        binary = home / "target" / "release" / "aft-pipe"
         binary.parent.mkdir(parents=True)
         binary.write_text("fixture")
         binary.chmod(0o755)
@@ -419,6 +419,8 @@ class WrapperTests(unittest.TestCase):
 
             def __init__(self, argv, **kwargs):
                 test.assertEqual(argv[:2], ["cargo", "build"])
+                test.assertEqual(argv[argv.index("--bin") + 1], "aft-pipe")
+                test.assertEqual(argv[argv.index("--features") + 1], "wasm-grammars,stdin-loop")
                 test.assertEqual(kwargs["env"]["CARGO_TARGET_DIR"], str(home / "target"))
                 test.assertTrue(kwargs["start_new_session"], "stopping it must not reach the runner")
                 order.append("build")

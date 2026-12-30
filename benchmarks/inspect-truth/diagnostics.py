@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect seeded diagnostics and the real OpenCode footer, without a baseline run."""
+"""Collect seeded AFT diagnostics, without a baseline run."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 import run as truth
+import aft_pipe
 
 
 @contextmanager
@@ -35,20 +36,6 @@ def same_mode_restore(enabled: bool):
         yield skipped
     finally:
         Path.chmod = original
-
-
-def render_footer(response: dict) -> str:
-    # Use the production parser's handling of missing diagnostic tools before
-    # formatting; passing raw numeric counts would bypass that handling.
-    script = """
-import { coerceAftStatus } from './packages/opencode-plugin/src/shared/status.ts';
-import { formatAftStatusSegment } from './packages/opencode-plugin/src/tui/v2-status.ts';
-const status = JSON.parse(await Bun.stdin.text());
-console.log(formatAftStatusSegment(coerceAftStatus(status)));
-"""
-    result = subprocess.run(["bun", "--eval", script], cwd=truth.CHECKOUT_ROOT,
-                            input=json.dumps(response), text=True, capture_output=True, check=True)
-    return result.stdout.strip()
 
 
 def oracle_records(root: Path, lang: dict, out: Path) -> dict:
@@ -158,13 +145,8 @@ def collect(root: Path, spec: dict, binary: Path, out: Path, size: int) -> dict:
                         "diagnostics": diagnostics, "oracle": oracles[lang["language"]],
                         "comparison": compare(spec["name"], lang["language"], repo, diagnostics,
                                               oracles[lang["language"]])}
-                try:
-                    record["project_diagnostics"] = session.inspect(["diagnostics"], timeout_s=900)
-                    record["status_after"] = session.client.request("status", timeout_s=600)
-                    record["footer_after"] = render_footer(record["status_after"])
-                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-                    record["footer_failure"] = str(error)
-                record["footer_before"] = render_footer(record["status_before"])
+                record["project_diagnostics"] = session.inspect(["diagnostics"], timeout_s=900)
+                record["status_after"] = session.client.request("status", timeout_s=600)
             finally:
                 session.close()
         record["hygiene"] = hygiene
@@ -179,7 +161,7 @@ def collect(root: Path, spec: dict, binary: Path, out: Path, size: int) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--aft-bin", type=Path, required=True)
+    parser.add_argument("--aft-bin", type=Path, help="release aft-pipe by default; pass an older aft explicitly")
     parser.add_argument("--corpus-root", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--repo", action="append")
@@ -192,16 +174,21 @@ def main() -> int:
         parser.error("unknown corpus repo")
     if args.sample <= 0:
         parser.error("--sample must be positive")
+    try:
+        binary = aft_pipe.ensure_binary(truth.CHECKOUT_ROOT, args.aft_bin)
+    except (RuntimeError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
     out = args.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    binary = args.aft_bin.resolve()
     result = {"aft_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+               "build": aft_pipe.identity(binary, None if args.aft_bin else "release",
+                                          None if args.aft_bin else aft_pipe.features()),
               "aft_version": truth.run([str(binary), "--version"], truth.CHECKOUT_ROOT)[1].strip(),
               "source_commit": truth.git_output(truth.CHECKOUT_ROOT, "rev-parse", "HEAD").strip(),
               "sample_size": args.sample, "repositories": []}
     with same_mode_restore(args.same_mode_config_restore) as skipped:
         for spec in selected:
-            truth.log(f"{spec['name']}: diagnostics/footer collection")
+            truth.log(f"{spec['name']}: diagnostics collection")
             try:
                 record = collect(args.corpus_root.resolve(), spec, binary, out / spec["name"], args.sample)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -212,7 +199,7 @@ def main() -> int:
         result["same_mode_chmod_skips"] = skipped
     truth.write_json(out / "results.json", result)
     failed = sum(capture_incomplete(record) for record in result["repositories"])
-    print(f"Collected {len(selected)} repositories; {failed} with incomplete diagnostics/footer coverage")
+    print(f"Collected {len(selected)} repositories; {failed} with incomplete diagnostics coverage")
     return 1 if failed else 0
 
 
@@ -222,7 +209,7 @@ def capture_incomplete(record: dict) -> bool:
     A missing flag counts as incomplete: a timed-out project request can come
     back as success:false with no summary at all.
     """
-    if "collection_failure" in record or "footer_failure" in record:
+    if "collection_failure" in record:
         return True
     project = record.get("project_diagnostics")
     if not isinstance(project, dict) or project.get("success") is not True:

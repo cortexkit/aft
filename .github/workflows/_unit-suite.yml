@@ -453,6 +453,7 @@ jobs:
         run: |
           python3 scripts/telemetry/test_cpu_precision.py
           python3 scripts/telemetry/test_index_census_slow_lines.py
+          python3 scripts/telemetry/test_aft_pipe.py
           scripts/telemetry/cost-gate.sh --self-test
 
       - name: Cargo build (debug)
