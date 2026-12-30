@@ -90,7 +90,7 @@ pub(super) fn apply_database_damage(
     report.status = status;
     let found = format!(
         "{what} {} is damaged ({}).",
-        damage.path.display(),
+        crate::windows_path::display_path_text(&damage.path),
         damage.error
     );
     report.detail = Some(match report.detail.take() {

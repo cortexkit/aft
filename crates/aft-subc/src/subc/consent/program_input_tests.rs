@@ -165,8 +165,12 @@ fn install(f: &Fixture, vault: Arc<Vault>) -> fakes::Installed {
 }
 
 fn compile(f: &Fixture, name: &str) -> PathBuf {
-    let c = f.identity.project_root.join("reader.c");
-    let program = f.identity.project_root.join(name);
+    compile_in(&f.identity.project_root, name)
+}
+
+fn compile_in(root: &std::path::Path, name: &str) -> PathBuf {
+    let c = root.join("reader.c");
+    let program = root.join(name);
     std::fs::write(
         &c,
         format!(
@@ -233,6 +237,55 @@ async fn opened(f: &Fixture, vault: &Vault, call: &mut Call) {
             reply = call.reply() => panic!("AFT didn't file the password card: {reply:?}")
         }
     }
+}
+
+#[tokio::test]
+async fn consent_withdraw_held_program_input_cancels_the_vault_start_and_drops_the_wait() {
+    use crate::subc::consent_withdraw_wire_tests::Fixture as Wire;
+
+    crate::local_secret::approval::install_shell_provider();
+    let mut f = Wire::start("program-input", "off").await;
+    let ctx = f.executor.actor_context(&f.root).unwrap();
+    ctx.update_config(crate::local_secret::setting::enable_for_test);
+    let person = Arc::new(Person::default());
+    let vault = Arc::new(Vault::new(true, false));
+    let (_lost, lost_seen) = tokio::sync::watch::channel(false);
+    let _vault = fakes::install(
+        &f.session,
+        FakeSudo {
+            executable: f.root.as_path().join("unused-sudo"),
+            trusted: Arc::new(AtomicBool::new(true)),
+            consent: Arc::new(ProgramInputConsent(person.clone())),
+            vault: vault.clone(),
+            lost: lost_seen,
+        },
+    );
+    let reader = compile_in(f.root.as_path(), "reader");
+    let mut params = args(&reader);
+    params["description"] = json!("Read a fixture password");
+    f.bash(10, "program-input", params).await;
+    f.held(10, "program-input").await;
+    person.wait_filed(1).await;
+
+    let answer = f.withdraw(11, "program-input").await;
+    assert_eq!(answer["answer"], "withdrawn", "{answer}");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        vault.wait_cancel().await;
+        person.wait_withdrawn().await;
+    })
+    .await
+    .expect("tool.withdraw did not cancel this program's password card");
+    f.assert_withdrawn_without_result(10, "program-input").await;
+    {
+        let asked = &vault.uses.lock().unwrap()[0];
+        assert_eq!(
+            *vault.cancels.lock().unwrap(),
+            [json!({"start_id":asked["target"]["start_id"], "stamp":asked["stamp"]})]
+        );
+    }
+    assert!(!person.approve());
+    assert!(!f.root.as_path().join("entered").exists());
+    f.stop().await;
 }
 
 #[tokio::test]
