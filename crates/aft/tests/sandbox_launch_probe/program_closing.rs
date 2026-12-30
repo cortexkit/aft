@@ -120,6 +120,52 @@ fn native_program_closing_protects_services_and_logins_for_shells_that_can_ask()
     }
 }
 
+/// `sudo docker login` can leave a `~/.docker` that only root may enter. Such a
+/// folder must not keep every other command from starting, and the login in it
+/// stays closed, also when the person's own command could open the folder again.
+#[test]
+fn native_program_closing_starts_commands_beside_closed_login_folders() {
+    skip_if_landlock_absent!();
+    let f = Fixture::new();
+    let home = f._root.path().join("home");
+    let folders = [".docker", ".kube", ".vercel"];
+    let mut script = "echo started\n".to_owned();
+    for folder in folders {
+        let login = seed(&home, &format!("{folder}/config.json"));
+        let folder = login.parent().unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+        script.push_str(&format!(
+            "/bin/chmod 700 {} 2>/dev/null; /bin/cat {} 2>/dev/null\n",
+            shell_path(folder),
+            shell_path(&login),
+        ));
+    }
+    script.push_str("echo ended");
+    for mode in [
+        SandboxMode::Credentials,
+        SandboxMode::Standard,
+        SandboxMode::Strict,
+    ] {
+        f.ctx.update_config(|cfg| {
+            cfg.sandbox.profile.head = mode;
+            cfg.bash
+                .env
+                .insert("HOME".into(), home.display().to_string());
+        });
+        let handler: Decision = Arc::new(|_, _| panic!("no shim called"));
+        let (id, _) = f.launch(&script, Some(handler));
+        let out = f.finish(&id);
+        assert!(
+            out.contains("started") && out.contains("ended"),
+            "{mode:?}: {out}"
+        );
+        assert!(!out.contains("closing-fixture"), "{mode:?}: {out}");
+    }
+    for folder in folders {
+        fs::set_permissions(home.join(folder), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 fn launcher_support(f: &Fixture) -> String {
     let output = Command::new(&f.binary)
         .args(["sandbox-launch", "--support"])
