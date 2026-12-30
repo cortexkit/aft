@@ -30,8 +30,7 @@ jobs:
       - name: Install the sandbox probe tools
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y -o Acquire::Retries=5 bubblewrap openssh-client openssh-server python3
+          bash scripts/apt-install.sh bubblewrap openssh-client openssh-server python3
           test -x /usr/bin/python3
       - name: Probe bubblewrap on the stock hosted image
         id: stock-bwrap

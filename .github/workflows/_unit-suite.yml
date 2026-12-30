@@ -635,11 +635,7 @@ jobs:
           node-version: "24"
           package-manager-cache: ${{ inputs.cache_write }}
       - name: Install search parity dependency
-        # Retry package downloads and the index update: Ubuntu mirror outages
-        # and mid-sync mirrors have failed these jobs before any AFT code ran.
-        run: |
-          for attempt in 1 2 3 4; do sudo apt-get update -o Acquire::Retries=5 && break; [ "$attempt" = 4 ] && exit 1; sleep 30; done
-          sudo apt-get install -y -o Acquire::Retries=5 ripgrep
+        run: bash scripts/apt-install.sh ripgrep
       - name: Install workspace deps
         uses: ./.github/actions/bun-install-retry
       - name: Build aft-bridge dist
@@ -938,9 +934,7 @@ jobs:
           targets: x86_64-pc-windows-gnu
 
       - name: Install MinGW-w64
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix
+        run: bash scripts/apt-install.sh g++-mingw-w64-x86-64-posix
 
       - name: Check Windows GNU workspace test targets
         run: cargo check --locked --target x86_64-pc-windows-gnu --tests --workspace --features test-hooks
