@@ -1,1 +1,1 @@
-After AFT restarts, it now closes a command’s sandbox approval card as soon as it reports that the command never ran.
+- When AFT restarts while a card for a command outside the sandbox is open, the card goes away as soon as that command can't run any more. Before, a late yes started nothing and nobody was told.
