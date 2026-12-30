@@ -344,6 +344,18 @@ fn finish(
         Some(&mut entry.phase_trace),
     );
     if let Some(ctx) = &ctx {
+        if entry.format_context.bash_conflicts_tool.is_some() {
+            let _task_identity =
+                crate::bash_background::task_identity_scope(Some(identity.task_identity()));
+            crate::response_finalize::append_bash_conflict_hint(
+                &mut result.text,
+                &result.response,
+                ctx.bash_background(),
+                &entry.session_id,
+                &entry.bare_name,
+                entry.format_context.bash_conflicts_tool,
+            );
+        }
         tool_dispatch::harness_display::attach(
             tool_dispatch::harness_display::enabled(ctx, identity),
             &entry.bare_name,

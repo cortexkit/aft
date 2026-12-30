@@ -104,6 +104,25 @@ pub fn cap(ctx: &AppContext, session: &str, tool: &str, response: &Response, tex
 
 /// Cap rendered text using the caller's existing output-retention scope.
 pub fn cap_with_scope(scope: &OutputScope, tool: &str, response: &Response, text: &mut String) {
+    let footer = if response.data["task_id"].is_string() {
+        crate::bash_background::conflict_hint::footer(text)
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        String::new()
+    };
+    text.truncate(text.len() - footer.len());
+    cap_body_with_scope(scope, tool, response, text, &footer);
+    text.push_str(&footer);
+}
+
+fn cap_body_with_scope(
+    scope: &OutputScope,
+    tool: &str,
+    response: &Response,
+    text: &mut String,
+    footer: &str,
+) {
     // Byte pages can contain literal lines that look like recovery trailers.
     // Treat those as captured output, not as list or URL metadata.
     let byte_page = response.data["output_page_text"].is_string()
@@ -124,7 +143,9 @@ pub fn cap_with_scope(scope: &OutputScope, tool: &str, response: &Response, text
         }
         // Moving the envelope leaves an empty line where it was, so check
         // both limits on the moved text.
-        if text.len() <= TEXT_LIMIT && line_count(text) <= LINE_LIMIT {
+        if text.len() + footer.len() <= TEXT_LIMIT
+            && line_count(text) + newline_count(footer) <= LINE_LIMIT
+        {
             return;
         }
     }
@@ -212,21 +233,21 @@ pub fn cap_with_scope(scope: &OutputScope, tool: &str, response: &Response, text
     // Name the limit that cut first. Text within the byte limit was cut by
     // lines; text over both was cut by whichever limit keeps less of it.
     let byte_trailer = trailer_for(CutLimit::Bytes);
-    let limit = if total <= TEXT_LIMIT {
+    let limit = if total + footer.len() <= TEXT_LIMIT {
         CutLimit::Lines
     } else {
-        cut_end(text, &byte_trailer, &envelope).1
+        cut_end(text, &byte_trailer, &envelope, footer).1
     };
     let trailer = match limit {
         CutLimit::Bytes => byte_trailer,
         CutLimit::Lines => trailer_for(CutLimit::Lines),
     };
-    if trailer.len() + envelope_bytes + 1 > TEXT_LIMIT {
+    if trailer.len() + envelope_bytes + 1 + footer.len() > TEXT_LIMIT {
         // Pathological batches can contain more trailers than fit in a reply.
         // They remain intact in the saved result rather than hiding recovery.
-        render_cut_with_data(text, &trailer, "", &response.data);
+        render_cut_with_data(text, &trailer, "", footer, &response.data);
     } else {
-        render_cut_with_data(text, &trailer, &envelope, &response.data);
+        render_cut_with_data(text, &trailer, &envelope, footer, &response.data);
     }
 }
 
@@ -438,15 +459,15 @@ enum CutLimit {
     Lines,
 }
 
-/// Where the kept start of `text` ends so that it, the trailer and the
-/// envelope line fit both limits, and which limit set that end.
-fn cut_end(text: &str, trailer: &str, envelope: &str) -> (usize, CutLimit) {
+/// Where the kept start of `text` ends so that it and the ending lines fit
+/// both limits, and which limit set that end.
+fn cut_end(text: &str, trailer: &str, envelope: &str, footer: &str) -> (usize, CutLimit) {
     let envelope_bytes = if envelope.is_empty() {
         0
     } else {
         envelope.len() + 1
     };
-    let capacity = TEXT_LIMIT.saturating_sub(trailer.len() + envelope_bytes + 1);
+    let capacity = TEXT_LIMIT.saturating_sub(trailer.len() + envelope_bytes + 1 + footer.len());
     let mut end = capacity.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -456,8 +477,8 @@ fn cut_end(text: &str, trailer: &str, envelope: &str) -> (usize, CutLimit) {
             end = newline;
         }
     }
-    // The trailer and the envelope take one line each after the kept lines.
-    let kept_lines = LINE_LIMIT - 1 - usize::from(!envelope.is_empty());
+    // The trailer, optional envelope and footer all count toward the line limit.
+    let kept_lines = LINE_LIMIT - 1 - usize::from(!envelope.is_empty()) - newline_count(footer);
     match memchr::memchr_iter(b'\n', text.as_bytes()).nth(kept_lines - 1) {
         Some(newline) if newline < end => (newline, CutLimit::Lines),
         _ => (
@@ -475,7 +496,7 @@ fn token_boundaries_protect_the_final_reply_and_structured_fields() {
     let trailer = "[output cut]";
     let prefix = " ".repeat(TEXT_LIMIT - trailer.len() - 1 - 10);
     let text = format!("{prefix}{token} rest");
-    assert_eq!(cut_end(&text, trailer, "").0, prefix.len());
+    assert_eq!(cut_end(&text, trailer, "", "").0, prefix.len());
 
     let mut row = serde_json::json!({});
     bounded_record_field(
@@ -491,16 +512,17 @@ fn token_boundaries_protect_the_final_reply_and_structured_fields() {
 
 #[cfg(test)]
 fn render_cut(text: &mut String, trailer: &str, envelope: &str) {
-    render_cut_with_data(text, trailer, envelope, &serde_json::Value::Null);
+    render_cut_with_data(text, trailer, envelope, "", &serde_json::Value::Null);
 }
 
 fn render_cut_with_data(
     text: &mut String,
     trailer: &str,
     envelope: &str,
+    footer: &str,
     data: &serde_json::Value,
 ) {
-    let end = cut_end(text, trailer, envelope).0;
+    let end = cut_end(text, trailer, envelope, footer).0;
     let corrected = envelope_parts(envelope)
         .map(|(shown, tail)| {
             let start = text.rfind(envelope).expect("rendered envelope");
@@ -1053,6 +1075,22 @@ mod tests {
             "bash_watch",
             json!({"output":format!("Task bash-0123456789abcdef: completed\nWaited 1ms; task exited.\n{output}"), "output_preview":output}),
         );
+    }
+
+    #[test]
+    fn bash_conflict_hint_survives_reply_caps() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = context(temp.path(), &temp.path().join("store"));
+        let response = Response::success("id", json!({"task_id":"bash-0123456789abcdef"}));
+        for mut text in ["x".repeat(TEXT_LIMIT), "output\n".repeat(LINE_LIMIT)] {
+            crate::bash_background::conflict_hint::append(&mut text, "conflicts");
+            cap(&ctx, "owner", "bash", &response, &mut text);
+            assert!(!exceeds_limits(&text));
+            assert!(text.ends_with(
+                "[Hint] Use conflicts to see all conflict regions across files in a single call."
+            ));
+            assert_eq!(text.matches("[Hint]").count(), 1);
+        }
     }
 
     #[test]

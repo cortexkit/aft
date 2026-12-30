@@ -223,6 +223,7 @@ pub(super) struct TerminalNotification {
     /// A late watch owns terminal delivery even after its scan clears the
     /// in-memory watch. This is not a delivery acknowledgement.
     pub(super) watch_took_over: bool,
+    pub(super) conflict_hint_shown: bool,
 }
 
 pub struct BgTaskState {

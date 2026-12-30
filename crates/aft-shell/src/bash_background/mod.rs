@@ -11,6 +11,7 @@ pub mod buffer;
 pub mod capture_cut;
 #[doc(hidden)]
 pub mod closed_login;
+pub mod conflict_hint;
 #[cfg(target_os = "linux")]
 mod control_rollback;
 pub(crate) mod counted_mutex;

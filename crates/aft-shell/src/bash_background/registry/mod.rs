@@ -942,6 +942,7 @@ struct TerminalOutputCache {
     recovery: Option<RecoveryContext>,
     /// Computed once with the render, so status polls never rescan stderr.
     read_only_note: Option<String>,
+    git_conflict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

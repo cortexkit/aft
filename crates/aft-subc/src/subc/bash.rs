@@ -1533,6 +1533,14 @@ pub(super) fn finalized_bash_result(
         session_id,
         allow_bg_completions,
     );
+    crate::response_finalize::append_bash_conflict_hint(
+        &mut text,
+        &response,
+        ctx.bash_background(),
+        session_id,
+        "bash",
+        format_context.bash_conflicts_tool,
+    );
     ctx.bash_background().capture_display_reply(&response.data);
     ToolCallResult { text, response }
 }
