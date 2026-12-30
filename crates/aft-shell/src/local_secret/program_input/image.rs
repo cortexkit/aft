@@ -96,7 +96,7 @@ fn exec(
     let mut error = unsafe { libc::posix_spawnattr_setflags(&mut attr, 0x0040 | 0x0080) }; // SETEXEC | START_SUSPENDED
     if error == 0 {
         error = unsafe {
-            libc::posix_spawn(
+            crate::process_spawn::posix_spawn(
                 std::ptr::null_mut(),
                 path.as_ptr(),
                 std::ptr::null(),
