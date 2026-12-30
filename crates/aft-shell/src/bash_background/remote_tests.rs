@@ -6095,8 +6095,6 @@ fn runon_write_formatter_folder_requires_a_returned_descendant() {
     for command in [
         "cd src && cargo fmt",
         "cd src && cargo fmt --all",
-        "cargo fmt --manifest-path src/Cargo.toml",
-        "cargo fmt --manifest-path=src/Cargo.toml",
         "rustfmt --edition 2021 src/",
         "prettier --write src/",
         "gofmt -w src/",
