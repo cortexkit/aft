@@ -62,6 +62,8 @@ mod saved_key_write;
 pub(crate) mod scope_start;
 #[doc(hidden)]
 pub mod scoped_tasks;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod secret_handover;
 mod secret_restart;
 #[doc(hidden)]
 pub mod shell_metadata;

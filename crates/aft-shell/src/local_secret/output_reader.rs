@@ -10,6 +10,8 @@ use std::os::unix::net::UnixDatagram;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod handover;
 mod spawn;
 
 pub(crate) use spawn::spawn;
@@ -63,6 +65,15 @@ impl Control {
         receive(&socket, INSTALLED, deadline)?;
         self.socket = Some(socket);
         Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn install_handover(
+        &self,
+        bootstrap: handover::Bootstrap<'_>,
+    ) -> io::Result<handover::Lease> {
+        let control = self.socket.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        handover::install(control, bootstrap)
     }
 }
 
@@ -138,6 +149,18 @@ fn drain_stop_requested(file: &File) -> io::Result<bool> {
     Ok(request == [b'X'])
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn request_handover_stop(file: &File) -> io::Result<()> {
+    file.write_all_at(b"X", 2)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn handover_stop_requested(file: &File) -> io::Result<bool> {
+    let mut request = [0];
+    file.read_at(&mut request, 2)?;
+    Ok(request == [b'X'])
+}
+
 fn flock(file: &File, operation: libc::c_int) -> io::Result<()> {
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
@@ -208,6 +231,8 @@ fn run(inputs: [File; 2], outputs: [File; 2], lock: File, socket: UnixDatagram) 
     let mut expired = false;
     const FILE_POLL: Duration = Duration::from_millis(100);
     let mut next_file_poll = Instant::now() + FILE_POLL;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut offer: Option<handover::Offer> = None;
 
     // One event loop serializes mask updates with both output writes. An
     // acknowledgment means no stream can still write with the older masks.
@@ -222,6 +247,12 @@ fn run(inputs: [File; 2], outputs: [File; 2], lock: File, socket: UnixDatagram) 
                     failed |= stream.finish().is_err();
                 }
                 break;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(active) = &offer {
+                if handover_stop_requested(&lock)? {
+                    active.stop();
+                }
             }
             next_file_poll = now + FILE_POLL;
         }
@@ -239,7 +270,14 @@ fn run(inputs: [File; 2], outputs: [File; 2], lock: File, socket: UnixDatagram) 
         }
         if let Some(channel) = socket.as_ref() {
             if fds[0].revents & libc::POLLIN != 0 {
-                update_masks(channel, &mut streams, &lock, &mut withheld)?;
+                update_masks(
+                    channel,
+                    &mut streams,
+                    &lock,
+                    &mut withheld,
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    &mut offer,
+                )?;
             }
             if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                 // AFT can go away while the pipes are still live. The masks
@@ -287,9 +325,31 @@ fn update_masks(
     streams: &mut [Option<Stream>; 2],
     lock: &File,
     withheld: &mut bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] offer: &mut Option<handover::Offer>,
 ) -> io::Result<()> {
     let mut frame = Zeroizing::new([0; ID_LEN + MAX_LOCAL_VALUE_LEN + 1]);
-    let n = match channel.recv(&mut frame[..]) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let received = super::ancillary::receive(channel.as_raw_fd(), &mut frame[..]).map(|received| {
+        if received.descriptors.is_empty() {
+            return received.bytes;
+        }
+        if !received.truncated
+            && received.bytes == 1
+            && frame[0] == handover::SETUP
+            && offer.is_none()
+        {
+            if let Ok([peer]) = <[_; 1]>::try_from(received.descriptors) {
+                *offer = handover::Offer::install(peer.into()).ok();
+            }
+        }
+        // The separate stream carries setup's acknowledgment. Never let a
+        // late setup acknowledgment look like a mask acknowledgment.
+        0
+    });
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let received = channel.recv(&mut frame[..]);
+    let n = match received {
+        Ok(0) => return Ok(()),
         Ok(n) => n,
         Err(error)
             if matches!(

@@ -1,5 +1,55 @@
 use super::*;
 
+impl SpawnPlan {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn fence_sign_in_record(&mut self, control: &Path) -> bool {
+        #[cfg(target_os = "macos")]
+        use crate::bash_background::secret_handover::SOCKET;
+        let control = match control.canonicalize() {
+            Ok(control) => control,
+            Err(_) => return false,
+        };
+        match self {
+            Self::Prepared { plan, .. } => plan.fence_sign_in_record(&control),
+            Self::Launcher { profile, .. }
+                if matches!(profile.mode, SandboxMode::Standard | SandboxMode::Strict) =>
+            {
+                // Disallow a writable ancestor too: renaming it would change
+                // the path that Seatbelt checks and the record AFT later reads.
+                if profile
+                    .write_allow_roots()
+                    .into_iter()
+                    .chain(profile.writable_files.iter().map(PathBuf::as_path))
+                    .any(|grant| control.starts_with(grant) || grant.starts_with(&control))
+                {
+                    return false;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    // A broad direct Landlock profile cannot subtract a
+                    // file from a read grant. Opt in only with an allow-list
+                    // that grants neither file nor an ancestor of either.
+                    if profile.mode != SandboxMode::Strict
+                        || profile
+                            .read_allow
+                            .iter()
+                            .chain(&profile.data_policy.read_allow)
+                            .any(|grant| control.starts_with(grant) || grant.starts_with(&control))
+                    {
+                        return false;
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                profile.socket_deny.push(control.join(SOCKET));
+                profile.read_deny.push(control.clone());
+                profile.write_deny.push(control);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(unix)]
 impl PreparedTask {
     pub(crate) fn set_key_raised_sandbox(&mut self, raised: bool) {
@@ -79,6 +129,11 @@ impl PreparedTask {
             return Err(());
         }
         let mut destinations = Vec::new();
+        let runtime = self.secret_runtime();
+        let runtime = runtime
+            .as_ref()
+            .map(|runtime| runtime.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut ssh_listener = None;
         // Keep the same order as SandboxProfile::helper_sockets. Do not assign
         // an index to a socket without the listener that owns it.
         if let Some(socket) = profile
@@ -86,16 +141,25 @@ impl PreparedTask {
             .as_ref()
             .and_then(|local| local.helper_socket.as_ref())
         {
-            let runtime = self.secret_runtime().ok_or(())?;
-            let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
-            let ssh = runtime.ssh_listener().ok_or(())?;
+            let ssh = runtime
+                .as_ref()
+                .and_then(|runtime| runtime.ssh_listener())
+                .ok_or(())?;
             if ssh.endpoint().canonicalize().as_ref().ok() != Some(socket) {
                 return Err(());
             }
             destinations.push(ssh.announced_inbox());
+            ssh_listener = Some(ssh);
         }
         destinations.push(listener.announced_inbox());
-        *channel = Some(crate::local_secret::announced::route(destinations).map_err(|_| ())?);
+        let (launcher, copy, stop) =
+            crate::local_secret::announced::route_with_copy(destinations).map_err(|_| ())?;
+        if let Some(ssh) = ssh_listener {
+            // SSH remains slot zero in the launcher's fixed index. The
+            // replacement never reinstates the separate program door.
+            ssh.retain_routed_channel(copy, stop);
+        }
+        *channel = Some(launcher);
         Ok(())
     }
 }

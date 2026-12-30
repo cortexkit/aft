@@ -2504,6 +2504,12 @@ impl BgTaskRegistry {
                     .unwrap_or_else(|p| p.into_inner()),
             );
             for runtime in proxies.into_values() {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                runtime
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .detach_for_restart();
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 runtime.lock().unwrap_or_else(|p| p.into_inner()).stop();
             }
         }

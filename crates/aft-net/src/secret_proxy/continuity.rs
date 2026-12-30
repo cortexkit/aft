@@ -4,6 +4,7 @@
 
 use super::diagnostics::{Reason, Refusal};
 use super::{SecretProxy, State};
+use crate::local_secret::operations::GitCredentialSource;
 use crate::secret::requests::UseError;
 use crate::secret::{ApiKeyTarget, UseAnswer};
 use secret_rules::target::ConnectAuthority;
@@ -20,16 +21,41 @@ pub struct DispatchUse {
     pub credential: CredentialSelector,
 }
 
+impl DispatchUse {
+    pub fn same_credential_at_server(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.credential.same_credential(&other.credential)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum CredentialSelector {
-    Saved { label: String, target: ApiKeyTarget },
-    Git { path: String, push: bool },
+    Saved {
+        label: String,
+        target: ApiKeyTarget,
+    },
+    Git {
+        path: String,
+        push: bool,
+        source: GitCredentialSource,
+    },
+}
+
+impl CredentialSelector {
+    fn same_credential(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Saved { label, .. }, Self::Saved { label: other, .. }) => label == other,
+            _ => self == other,
+        }
+    }
 }
 
 /// A successful record must be visible to a new AFT before the caller dispatches.
 pub trait DispatchJournal: Send + Sync {
     fn record(&self, dispatch: DispatchUse) -> io::Result<()>;
+    fn disable(&self) -> io::Result<()>;
 }
 
 pub struct Continuity {
@@ -42,7 +68,10 @@ impl Continuity {
         let mut pending = HashMap::<_, Vec<_>>::new();
         for dispatch in original {
             let entries = pending.entry((dispatch.host, dispatch.port)).or_default();
-            if !entries.contains(&dispatch.credential) {
+            if !entries
+                .iter()
+                .any(|entry: &CredentialSelector| entry.same_credential(&dispatch.credential))
+            {
                 entries.push(dispatch.credential);
             }
         }
@@ -78,6 +107,16 @@ impl SecretProxy {
 }
 
 impl State {
+    pub(super) fn disable_handover(&self) -> Result<(), Refusal> {
+        if let Some(continuity) = self.continuity.get() {
+            continuity
+                .journal
+                .disable()
+                .map_err(|_| Refusal::new(Reason::AuditFailed))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn note_dispatch(
         &self,
         authority: &ConnectAuthority,
@@ -188,7 +227,7 @@ impl State {
             .ok_or_else(unavailable)?;
         let sources = local.sources.as_ref().ok_or_else(unavailable)?;
         for selector in &*pending {
-            let CredentialSelector::Git { path, push } = selector else {
+            let CredentialSelector::Git { path, push, source } = selector else {
                 return Err(Refusal::new(Reason::GenerationInvalid));
             };
             let service = if *push {
@@ -203,8 +242,12 @@ impl State {
             };
             let uri = target.parse().map_err(|_| unavailable())?;
             let endpoint = classify(&method, &uri).ok_or_else(unavailable)?;
-            let approved = match sources.approve(peer, &authority.host, &endpoint).await {
-                Ok(Some(approved)) => approved,
+            let approved = match sources
+                .approve(peer, &authority.host, &endpoint, Some(*source))
+                .await
+            {
+                Ok(Some(approved)) if approved.git_source() == Some(*source) => approved,
+                Ok(Some(_)) => return Err(unavailable()),
                 Ok(None) => return Err(unavailable()),
                 Err(error) => {
                     local.refused(error);

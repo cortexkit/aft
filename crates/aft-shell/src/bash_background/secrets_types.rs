@@ -15,4 +15,8 @@ pub struct Runtime {
     pub(crate) authorization: crate::secret::SecretScope,
     pub(super) armed: bool,
     pub(super) local: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(in crate::bash_background) continuation: super::super::secret_handover::Custody,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) git_policy: Option<super::super::secret_handover::GitPolicy>,
 }

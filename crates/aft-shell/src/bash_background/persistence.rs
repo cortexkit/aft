@@ -2794,6 +2794,8 @@ fn rename_task_to_tombstone(task: &ResolvedTask) -> io::Result<OsString> {
 #[cfg(unix)]
 fn remove_control_contents(control: &PinnedDir) -> io::Result<()> {
     // The only folders here. They are still there if AFT stopped before the call ended.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    remove_optional_task_directory(control, super::secret_handover::DIR, remove_tree_contents)?;
     for folder in crate::local_secret::ssh_starter::FOLDERS {
         remove_optional_task_directory(control, folder, remove_tree_contents)?;
     }

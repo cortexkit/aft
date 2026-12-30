@@ -1381,7 +1381,7 @@ impl BgTaskRegistry {
                     memory_reason,
                 );
                 metadata.completion_delivered |= completion_was_delivered;
-                metadata.record_secret_helper_loss();
+                self.recover_secret_helpers(&mut metadata, &paths);
                 let _ = self.persist_task(&paths, &metadata);
                 self.enqueue_replay_completion_if_needed(&mut metadata, &paths, session_id)?;
                 self.insert_rehydrated_task(metadata, paths, true)?;
@@ -1453,7 +1453,7 @@ impl BgTaskRegistry {
                     self.enqueue_replay_completion_if_needed(&mut metadata, &paths, session_id)?;
                     self.insert_rehydrated_task(metadata, paths, true)?;
                 } else if process_alive {
-                    if metadata.record_secret_helper_loss() {
+                    if self.recover_secret_helpers(&mut metadata, &paths) {
                         // Keep the first adoption time even if AFT restarts
                         // again before the command writes its exit marker.
                         if let Err(error) = self.persist_task(&paths, &metadata) {
@@ -1499,6 +1499,16 @@ impl BgTaskRegistry {
             self.stop_if_folder_grant_revoked(&task_id, &session, self.grant_db());
         }
         Ok(())
+    }
+
+    fn recover_secret_helpers(&self, metadata: &mut PersistedTask, paths: &TaskPaths) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.continue_secret_proxy(metadata, paths) {
+            return false;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = paths;
+        metadata.record_secret_helper_loss()
     }
 
     /// Another registry in this process may be killing this saved command:

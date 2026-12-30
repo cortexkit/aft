@@ -554,6 +554,9 @@ impl BgTaskRegistry {
             metadata.execution_mode = Some("host_sudo".into());
         }
         metadata.secret_helpers = secret_launch.helpers();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let can_offer = metadata.secret_helpers.is_some()
+            && super::super::secret_handover::prepare(&task_layout, &mut spawn_plan);
         metadata.default_hard_kill = hard_kill.renewable();
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
         // Pipeline-status capture is a Unix-only mechanism: the wrapper needs
@@ -678,7 +681,13 @@ impl BgTaskRegistry {
                 &workdir,
                 &env,
                 &mut io_handles,
-                self.local_secret_pipe_masks(),
+                {
+                    let masks = self.local_secret_pipe_masks();
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let masks =
+                        masks.or_else(|| can_offer.then_some(&*self.inner.local_secret_masks));
+                    masks
+                },
                 &session_id,
                 capture_pipeline_status,
                 true,
@@ -764,6 +773,10 @@ impl BgTaskRegistry {
                 tracing::warn!(error = %kill_error, "could not clean up the task scope after a failed launch");
             }
             return Err(error.into());
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(reader) = reader.as_ref().filter(|_| can_offer) {
+            self.offer_secret_proxy(&task_layout, child_pid, reader);
         }
         if let Some(mut monitor) = memory_monitor.take() {
             if let Err(error) = monitor.attach(child_pid) {

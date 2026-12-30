@@ -1,0 +1,255 @@
+use super::{ssh, ProxyConfig, Runtime, SecretProxy, SharedRuntime, GIT_CONTEXT};
+use crate::bash_background::persistence::ResolvedTask;
+use crate::bash_background::secret_handover::{self, Custody, LocalPolicy, Policy};
+use crate::local_secret::caller::{CallSession, ProcessIdentity};
+use crate::local_secret::cards::CardDb;
+use crate::local_secret::output_reader::handover::Material;
+use crate::local_secret::refusal::Program;
+use crate::local_secret::scrub::ReaderProcess;
+use crate::secret::{SecretScope, SubcSecretVault};
+use std::io;
+use std::sync::{Arc, Mutex};
+
+impl Runtime {
+    pub(in crate::bash_background) fn install_handover(
+        &mut self,
+        task: &ResolvedTask,
+        reader: &ReaderProcess,
+        pid: u32,
+    ) -> io::Result<()> {
+        if !self.armed {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let leader = ProcessIdentity::of_pid(pid, Program::Ssh).map_err(|_| invalid())?;
+        let (labels, ports, consent) = self.proxy.dispatch_policy();
+        let policy = Policy {
+            authorization: self.authorization.stamp().clone(),
+            lifetime: self.lifetime.stamp().clone(),
+            labels: labels.to_vec(),
+            forbidden_loopback_ports: ports.to_vec(),
+            consent_context: consent.cloned(),
+            bundle: self.bundle.clone(),
+            local: if self.local {
+                Some(
+                    GIT_CONTEXT
+                        .with(|slot| {
+                            let slot = slot.borrow();
+                            let (context, _) = slot.as_ref()?;
+                            Some(LocalPolicy {
+                                project: context.project_root.clone(),
+                                session: context.session.clone(),
+                                git: self.git_policy.clone(),
+                                ssh: self.ssh.as_ref()?.recovery_policy()?,
+                            })
+                        })
+                        .ok_or_else(invalid)?,
+                )
+            } else {
+                None
+            },
+        };
+        let (listener, bytes) = self.proxy.export_setup().map_err(|_| invalid())?;
+        let mut descriptors = vec![listener.into()];
+        if let Some(ssh) = &self.ssh {
+            descriptors.extend(ssh.retain_for_reader(reader.id())?);
+        }
+        let material = Material { bytes, descriptors };
+        let agent_directory = self.ssh.as_ref().and_then(ssh::Runtime::agent_directory);
+        let (lease, continuity) =
+            secret_handover::install(task, reader, leader, policy, material, agent_directory)?;
+        if self.proxy.set_continuity(continuity).is_err() {
+            lease.stop();
+            return Err(invalid());
+        }
+        self.continuation = Custody::Held(lease);
+        Ok(())
+    }
+
+    pub(in crate::bash_background) fn detach_for_restart(&mut self) {
+        if !matches!(self.continuation, Custody::Held(_)) {
+            self.stop();
+            return;
+        }
+        // The listener's copy at the reader keeps accepting suspended. The
+        // current AFT's individual connections and approval waits end here.
+        self.proxy.stop();
+        if let Some(ssh) = &self.ssh {
+            ssh.detach_for_reader();
+        }
+        self.continuation.detach();
+    }
+
+    pub(in crate::bash_background) fn recover(
+        task: &ResolvedTask,
+        leader: ProcessIdentity,
+        database: impl FnOnce() -> Option<CardDb>,
+        policy_allowed: impl FnOnce(&Policy) -> bool,
+    ) -> io::Result<SharedRuntime> {
+        let (policy, material, lease, continuity) = secret_handover::take(task, leader)?;
+        let result = (|| {
+            if !policy_allowed(&policy) || policy.local.is_some() != policy.labels.is_empty() {
+                return Err(invalid());
+            }
+            let mut descriptors = material.descriptors;
+            if descriptors.is_empty() {
+                return Err(invalid());
+            }
+            let listener = descriptors.remove(0).into();
+            let session = policy
+                .local
+                .as_ref()
+                .map(|local| local.session.as_str())
+                .or_else(|| {
+                    policy
+                        .consent_context
+                        .as_ref()
+                        .map(|(_, session)| session.as_str())
+                })
+                .ok_or_else(invalid)?;
+            let transport = Arc::new(
+                crate::secret::transport::for_recovered_command(session)
+                    .ok_or(io::ErrorKind::NotConnected)?,
+            );
+            let authorization = SecretScope::from_stamp(&policy.authorization);
+            let lifetime = SecretScope::from_stamp(&policy.lifetime);
+            let ssh_disconnect =
+                Arc::new(crate::bash_background::ssh_disconnect::Observation::default());
+            let paths = task.paths.clone();
+            let observation = ssh_disconnect.clone();
+            let waits = aft_net::local_secret::approval_wait::ApprovalWaits::observing_ssh_filings(
+                move || observation.filed(&paths),
+            );
+            let local_parts = policy
+                .local
+                .map(|local| {
+                    restored_local(
+                        task,
+                        leader,
+                        local,
+                        descriptors,
+                        &authorization,
+                        &lifetime,
+                        &waits,
+                        database(),
+                        transport.clone(),
+                    )
+                })
+                .transpose()?;
+            let (ssh, delivery, git_policy) = match local_parts {
+                Some((ssh, delivery, git)) => (Some(ssh), Some(delivery), git),
+                None => (None, None, None),
+            };
+            let local = delivery.is_some();
+            let mut config = ProxyConfig::new(
+                Arc::new(SubcSecretVault::new(transport)),
+                authorization.clone(),
+                lifetime.clone(),
+                policy.labels,
+                policy.consent_context,
+                None,
+                task.paths.task_id.clone(),
+            );
+            config.forbidden_loopback_ports = policy.forbidden_loopback_ports;
+            let proxy = SecretProxy::restore_setup(
+                config,
+                delivery,
+                leader,
+                listener,
+                &material.bytes,
+                continuity,
+            )
+            .map_err(|_| invalid())?;
+            Ok(Self {
+                proxy,
+                bundle: policy.bundle,
+                lifetime,
+                authorization,
+                armed: true,
+                local,
+                schannel_git: false,
+                ssh,
+                ended_ssh_lines: Vec::new(),
+                approval_waits: local.then_some(waits),
+                ssh_disconnect,
+                continuation: Custody::Ordinary,
+                git_policy,
+            })
+        })();
+        let mut runtime = match result {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                lease.stop();
+                return Err(error);
+            }
+        };
+        runtime.continuation = Custody::Held(lease);
+        Ok(Arc::new(Mutex::new(runtime)))
+    }
+}
+
+fn restored_local(
+    task: &ResolvedTask,
+    leader: ProcessIdentity,
+    local: LocalPolicy,
+    descriptors: Vec<std::os::fd::OwnedFd>,
+    authorization: &SecretScope,
+    lifetime: &SecretScope,
+    waits: &aft_net::local_secret::approval_wait::ApprovalWaits,
+    db: Option<CardDb>,
+    transport: Arc<dyn crate::secret::vault::SecretUseTransport>,
+) -> io::Result<(
+    ssh::Runtime,
+    crate::secret_proxy::LocalDelivery,
+    Option<secret_handover::GitPolicy>,
+)> {
+    let db = db.ok_or_else(invalid)?;
+    let context = crate::local_secret::approval::Context {
+        stamp: authorization.stamp().clone(),
+        project_root: local.project,
+        session: local.session,
+        task_id: Some(task.paths.task_id.clone()),
+        approval_waits: Some(waits.clone()),
+        argv: Vec::new(),
+        workdir: String::new(),
+        purpose: String::new(),
+    };
+    let call = CallSession::new(leader, unsafe { libc::geteuid() }, Program::Ssh)
+        .map_err(|_| invalid())?;
+    let ssh = ssh::Runtime::restore(
+        task,
+        local.ssh,
+        descriptors,
+        call,
+        context.clone(),
+        lifetime.stamp(),
+        db.clone(),
+        transport.clone(),
+    )
+    .ok_or_else(invalid)?;
+    let (remote, sources) = if let Some(git) = &local.git {
+        let plan = ssh.recovered_plan();
+        let client = git.git.verify(plan, Program::Git).ok_or_else(invalid)?;
+        let https = git.https.verify(plan, Program::Git).ok_or_else(invalid)?;
+        let sources = crate::secret_proxy::GitSources::with_transport(
+            context,
+            db,
+            lifetime.stamp(),
+            client,
+            plan.clone(),
+            transport,
+        )
+        .ok_or_else(invalid)?;
+        (
+            Some(https),
+            Some(Arc::new(sources) as Arc<dyn crate::secret_proxy::GitApproval>),
+        )
+    } else {
+        (None, None)
+    };
+    let delivery = crate::secret_proxy::LocalDelivery::new(remote).with_sources(sources);
+    Ok((ssh, delivery, local.git))
+}
+
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}

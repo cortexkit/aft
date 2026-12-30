@@ -20,7 +20,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Longer than any valid message, so that a longer one is cut and refused.
 const LONGEST_MESSAGE: usize = 64;
@@ -28,7 +28,7 @@ const LONGEST_MESSAGE: usize = 64;
 /// One connection to a call's helper.
 #[derive(Debug)]
 pub(crate) struct Announced {
-    index: usize,
+    pub(super) index: usize,
     pub stream: UnixStream,
     /// The process that asked, while `process` says that it lives.
     pub pid: u32,
@@ -39,6 +39,21 @@ pub(crate) struct Announced {
 /// same order as the profile's sockets. The task holds the launcher end until
 /// spawn, and after that the receiver runs until the launcher closes its end.
 pub(crate) fn route(destinations: Vec<mpsc::Sender<Announced>>) -> io::Result<OwnedFd> {
+    start_router(destinations, None).map(|(launcher, _)| launcher)
+}
+
+pub(crate) fn route_with_copy(
+    destinations: Vec<mpsc::Sender<Announced>>,
+) -> io::Result<(OwnedFd, Option<OwnedFd>, watch::Sender<bool>)> {
+    let (stop, ending) = watch::channel(false);
+    let (launcher, copy) = start_router(destinations, Some(ending))?;
+    Ok((launcher, copy, stop))
+}
+
+fn start_router(
+    destinations: Vec<mpsc::Sender<Announced>>,
+    ending: Option<watch::Receiver<bool>>,
+) -> io::Result<(OwnedFd, Option<OwnedFd>)> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()?;
@@ -46,11 +61,28 @@ pub(crate) fn route(destinations: Vec<mpsc::Sender<Announced>>) -> io::Result<Ow
         let _entered = runtime.enter();
         channel()?
     };
+    let copy = ending.as_ref().and_then(|_| channel.duplicate());
     std::thread::Builder::new()
         .name("aft-helper-router".into())
         .spawn(move || {
             runtime.block_on(async move {
-                while let Some(message) = channel.read().await {
+                let stop = async {
+                    if let Some(mut ending) = ending {
+                        if ending.wait_for(|ended| *ended).await.is_ok() {
+                            return;
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                };
+                tokio::pin!(stop);
+                loop {
+                    let Some(message) = (tokio::select! {
+                        biased;
+                        _ = &mut stop => None,
+                        message = channel.read() => message,
+                    }) else {
+                        break;
+                    };
                     if let Message::Connection(connection) = message {
                         if let Some(destination) = destinations.get(connection.index) {
                             // A busy or closed listener must not block other sockets.
@@ -61,7 +93,7 @@ pub(crate) fn route(destinations: Vec<mpsc::Sender<Announced>>) -> io::Result<Ow
                 }
             });
         })?;
-    Ok(launchers_end)
+    Ok((launchers_end, copy))
 }
 
 /// What arrived on the channel.
@@ -92,6 +124,14 @@ pub(super) fn channel() -> io::Result<(Channel, OwnedFd)> {
 pub(super) struct Channel(Option<AsyncFd<OwnedFd>>);
 
 impl Channel {
+    pub(super) fn duplicate(&self) -> Option<OwnedFd> {
+        self.0.as_ref()?.get_ref().try_clone().ok()
+    }
+
+    pub(super) fn from_descriptor(descriptor: OwnedFd) -> io::Result<Self> {
+        Ok(Self(Some(AsyncFd::new(descriptor)?)))
+    }
+
     /// The next connection, or an error for a message that isn't one. After the
     /// channel's end this stays pending: the listener goes on without it.
     pub async fn next(&mut self, program: Program) -> Result<Announced, Refusal<'static>> {

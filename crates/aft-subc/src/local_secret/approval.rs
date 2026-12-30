@@ -507,6 +507,7 @@ impl Broker {
     /// None means that nothing was asked for: the original 401 must reach git
     /// with no AFT refusal line.
     pub async fn git(&self, request: GitRequest) -> Result<Option<Approved<Credential>>> {
+        use aft_net::local_secret::operations::GitCredentialSource;
         validate_card_text(&self.context, Card::Git(&request))?;
         let wire = Request::proxy(
             &self.context.stamp,
@@ -516,7 +517,7 @@ impl Broker {
             },
         )?;
         let mut without_vault = None;
-        if self.helper.configured() {
+        if request.only_source != Some(GitCredentialSource::Vault) && self.helper.configured() {
             let rule = RuleKey::Git {
                 host: request.target.host.clone(),
                 path: request.target.path.clone(),
@@ -543,6 +544,7 @@ impl Broker {
                 cleanup.card.take();
                 let mut approved = self.approved(value, Program::Git, card, log).await?;
                 approved.set_rule(rule);
+                approved.set_git_source(GitCredentialSource::Helper);
                 return Ok(Some(approved));
             }
             // The vault can still have the credential, but it asks with its own card.
@@ -553,6 +555,10 @@ impl Broker {
             cleanup.card.take();
             without_vault = Some(nothing(Program::Git, NothingGiven::HelperHasNoLogin));
         }
+        if request.only_source == Some(GitCredentialSource::Helper) {
+            return Err(without_vault
+                .unwrap_or_else(|| nothing(Program::Git, NothingGiven::HelperHasNoLogin)));
+        }
         match self
             .vault_operation(wire, Program::Git, without_vault)
             .await?
@@ -561,17 +567,19 @@ impl Broker {
                 let (location, password) = value.into_parts();
                 let user = statement::authorization_basic_user(&location)
                     .map_err(|_| log.refuse(nothing(Program::Git, NothingGiven::VaultRefused)))?;
-                self.approved(
-                    Credential {
-                        username: Zeroizing::new(user.as_bytes().to_vec()),
-                        password,
-                    },
-                    Program::Git,
-                    card,
-                    log,
-                )
-                .await
-                .map(Some)
+                let mut approved = self
+                    .approved(
+                        Credential {
+                            username: Zeroizing::new(user.as_bytes().to_vec()),
+                            password,
+                        },
+                        Program::Git,
+                        card,
+                        log,
+                    )
+                    .await?;
+                approved.set_git_source(GitCredentialSource::Vault);
+                Ok(Some(approved))
             }
             None => Ok(None),
             _ => Err(nothing(Program::Git, NothingGiven::VaultUnreadable)),
@@ -1882,6 +1890,7 @@ mod tests {
     }
     fn git() -> GitRequest {
         GitRequest {
+            only_source: None,
             target: ProxyTarget {
                 host: "example.test".into(),
                 path: "org/repo".into(),
@@ -2218,6 +2227,50 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].as_object().unwrap().len(), 2);
         assert_eq!(f.sources.helper.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn git_handover_reacquires_only_the_original_source() {
+        use aft_net::local_secret::operations::GitCredentialSource::{Helper, Vault};
+        let f = fixture();
+        f.vault
+            .deposit(Record::Proxy {
+                target: ProxyTarget {
+                    host: "example.test".into(),
+                    path: "/org/repo.git".into(),
+                },
+                location: "authorization_basic:alice".into(),
+                token: Material::new(b"vault-token".to_vec()),
+            })
+            .unwrap();
+        let mut request = git();
+        request.only_source = Some(Vault);
+        let approved = f.broker.git(request).await.unwrap().unwrap();
+        assert_eq!(approved.git_source(), Some(Vault));
+        approved
+            .deliver(|value| assert_eq!(value.password.expose(), b"vault-token"))
+            .await
+            .unwrap();
+        assert_eq!(f.sources.helper.load(Ordering::SeqCst), 0);
+        let mut request = git();
+        request.only_source = Some(Helper);
+        let approved = f.broker.git(request).await.unwrap().unwrap();
+        assert_eq!(approved.git_source(), Some(Helper));
+        approved
+            .deliver(|value| assert_eq!(value.password.expose(), b"fake-token"))
+            .await
+            .unwrap();
+        f.sources.empty.store(true, Ordering::SeqCst);
+        let mut request = git();
+        request.only_source = Some(Helper);
+        assert_eq!(
+            f.broker
+                .git(request)
+                .await
+                .err()
+                .map(|error| error.render()),
+            Some("Git's credential helper has no login for this site, so nothing was sent.".into())
+        );
     }
 
     #[tokio::test]

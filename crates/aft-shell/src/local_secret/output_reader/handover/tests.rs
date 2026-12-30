@@ -1,0 +1,354 @@
+use super::*;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::process::Child;
+use std::process::{Command, Stdio};
+use std::thread;
+
+const COOKIE: Cookie = [42; 32];
+const SETUP_BYTES: &[u8] = b"opaque proxy setup";
+const MASK: &[u8] = b"value already known to the scrubber";
+const RESTART_OWNER: &str = "AFT_RESTART_TEST_OWNER";
+
+#[test]
+fn handover_parent_process_fixture() {
+    let Some(address) = std::env::var_os(RESTART_OWNER) else {
+        return;
+    };
+    let address = PathBuf::from(address);
+    let lock = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(address.join("owner-lock"))
+        .unwrap();
+    let open = |name| File::create(address.join(name)).unwrap();
+    let started = super::super::spawn([open("owner-out"), open("owner-err")], lock).unwrap();
+    let leader = Command::new("/bin/sleep")
+        .arg("30")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let leader_id = ProcessIdentity::from_peer_pid(leader.id()).unwrap();
+    let reader = ProcessIdentity::from_peer_pid(started.child.id()).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let lease = started
+        .control
+        .install_handover(Bootstrap {
+            socket: &address.join("real.sock"),
+            cookie: &COOKIE,
+            leader: leader_id,
+            agent_directory: None,
+            material: Material {
+                bytes: Zeroizing::new(SETUP_BYTES.to_vec()),
+                descriptors: vec![listener.into()],
+            },
+        })
+        .unwrap();
+    writeln!(
+        std::io::stdout(),
+        "READY {} {} {} {port}",
+        reader.pid,
+        reader.start_time,
+        leader.id()
+    )
+    .unwrap();
+    let mut pipe = std::io::stdin().lock();
+    let mut byte = [0];
+    let _ = pipe.read(&mut byte);
+    drop((lease, started));
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires procfs to expose hardened reader start times"
+)]
+fn handover_reader_retains_queue_after_original_owner_is_killed() {
+    process_restart(true);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires procfs to expose hardened reader start times"
+)]
+fn handover_reader_retains_queue_after_original_owner_exits() {
+    process_restart(false);
+}
+
+fn process_restart(kill: bool) {
+    use std::io::BufRead as _;
+    let dir = tempfile::Builder::new()
+        .prefix("aft-ho-")
+        .tempdir_in(crate::local_secret::helper::socket_parent())
+        .unwrap();
+    let mut owner = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "local_secret::output_reader::handover::tests::handover_parent_process_fixture",
+            "--nocapture",
+        ])
+        .env(RESTART_OWNER, dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = std::io::BufReader::new(owner.stdout.take().unwrap());
+    let ready = stdout
+        .lines()
+        .map(Result::unwrap)
+        .find(|line| line.starts_with("READY "))
+        .unwrap();
+    let fields = ready
+        .split_ascii_whitespace()
+        .skip(1)
+        .map(|field| field.parse::<u64>().unwrap())
+        .collect::<Vec<_>>();
+    let [pid, start_time, leader, port] = <[_; 4]>::try_from(fields).unwrap();
+    struct KillLeader(i32);
+    impl Drop for KillLeader {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+            }
+        }
+    }
+    let _leader = KillLeader(i32::try_from(leader).unwrap());
+    if kill {
+        owner.kill().unwrap();
+    } else {
+        drop(owner.stdin.take());
+    }
+    assert_eq!(owner.wait().unwrap().success(), !kill);
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, u16::try_from(port).unwrap()));
+    let client = TcpStream::connect_timeout(&address, LIMIT).unwrap();
+    let (mut material, lease) = take(
+        &dir.path().join("real.sock"),
+        &COOKIE,
+        ProcessIdentity {
+            pid: u32::try_from(pid).unwrap(),
+            start_time,
+        },
+    )
+    .unwrap();
+    assert_eq!(&material.bytes[..], SETUP_BYTES);
+    let listener = TcpListener::from(material.descriptors.pop().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let (_, accepted) = listener.accept().unwrap();
+    assert_eq!(accepted, client.local_addr().unwrap());
+    lease.stop();
+}
+
+struct Fixture {
+    reader: ProcessIdentity,
+    child: Child,
+    socket: PathBuf,
+    lease: Option<Lease>,
+    address: SocketAddr,
+    lock: File,
+    writers: [File; 2],
+    directory: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with_leader(std::process::id())
+    }
+
+    fn with_leader(pid: u32) -> Self {
+        let directory = tempfile::Builder::new()
+            .prefix("aft-ho-")
+            .tempdir_in(crate::local_secret::helper::socket_parent())
+            .unwrap();
+        let socket = directory.path().join("reader.sock");
+        let lock_path = directory.path().join("lock");
+        let lock = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let open = |name| File::create(directory.path().join(name)).unwrap();
+        let mut started = super::super::spawn([open("out"), open("err")], lock).unwrap();
+        started
+            .control
+            .install("aabbccddeeff00112233445566778899", MASK)
+            .unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let reader = ProcessIdentity::from_peer_pid(started.child.id()).unwrap();
+        let leader = ProcessIdentity::from_peer_pid(pid).unwrap();
+        let lease = started
+            .control
+            .install_handover(Bootstrap {
+                socket: &socket,
+                cookie: &COOKIE,
+                leader,
+                agent_directory: None,
+                material: Material {
+                    bytes: Zeroizing::new(SETUP_BYTES.to_vec()),
+                    descriptors: vec![listener.into()],
+                },
+            })
+            .unwrap();
+        let lock = OpenOptions::new().write(true).open(lock_path).unwrap();
+        Self {
+            reader,
+            socket,
+            lease: Some(lease),
+            address,
+            lock,
+            child: started.child,
+            writers: started.writers,
+            directory,
+        }
+    }
+
+    fn take(&self) -> (Material, Lease) {
+        take(&self.socket, &COOKIE, self.reader).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires procfs to expose hardened reader start times"
+)]
+fn handover_keeps_the_same_tcp_queue_across_two_restarts_without_exporting_masks() {
+    let mut fixture = Fixture::new();
+    for _ in 0..2 {
+        // The socket has no accepting daemon, but the client can join its queue.
+        drop(fixture.lease.take());
+        let client = TcpStream::connect_timeout(&fixture.address, LIMIT).unwrap();
+        let (mut material, lease) = fixture.take();
+        assert_eq!(&material.bytes[..], SETUP_BYTES);
+        let listener = TcpListener::from(material.descriptors.pop().unwrap());
+        assert!(material.descriptors.is_empty());
+        listener.set_nonblocking(true).unwrap();
+        let (_, accepted) = listener.accept().unwrap();
+        assert_eq!(accepted, client.local_addr().unwrap());
+        fixture.lease = Some(lease);
+    }
+    fixture.lease.take().unwrap().stop();
+    wait_for_closed(&fixture);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires procfs to expose hardened reader start times"
+)]
+fn handover_refuses_wrong_record_and_unknown_version_without_consuming_the_offer() {
+    let mut fixture = Fixture::new();
+    drop(fixture.lease.take());
+    let wrong = ProcessIdentity {
+        start_time: fixture.reader.start_time + 1,
+        ..fixture.reader
+    };
+    assert!(
+        matches!(take(&fixture.socket, &COOKIE, wrong), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+    );
+    assert!(
+        matches!(take(&fixture.socket, &[99; 32], fixture.reader), Err(error) if error.kind() == io::ErrorKind::UnexpectedEof)
+    );
+    let unknown = UnixStream::connect(&fixture.socket).unwrap();
+    let exchange = Exchange::new(&unknown, LIMIT);
+    let mut hello = [0; 33];
+    hello[0] = VERSION + 1;
+    exchange.write(&hello).unwrap();
+    assert_eq!(
+        exchange.read(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    let (material, lease) = fixture.take();
+    assert_eq!(&material.bytes[..], SETUP_BYTES);
+    drop((material, lease));
+    super::super::request_handover_stop(&fixture.lock).unwrap();
+    wait_for_closed(&fixture);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires procfs to expose hardened reader start times"
+)]
+fn handover_dead_reader_cannot_admit_a_takeover() {
+    let mut fixture = Fixture::new();
+    fixture.child.kill().unwrap();
+    fixture.child.wait().unwrap();
+    assert!(take(&fixture.socket, &COOKIE, fixture.reader).is_err());
+    assert!(TcpStream::connect_timeout(&fixture.address, LIMIT).is_err());
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires procfs to expose hardened reader start times"
+)]
+fn handover_silent_same_user_peer_does_not_stall_masked_output() {
+    let mut fixture = Fixture::new();
+    drop(fixture.lease.take());
+    let silent = UnixStream::connect(&fixture.socket).unwrap();
+    let exchange = Exchange::new(&silent, LIMIT);
+    let mut hello = [0; 33];
+    hello[0] = VERSION;
+    exchange.write(&hello).unwrap();
+    // Let the reader accept the peer, then hold it in the handshake.
+    exchange.read(&mut [0; 32]).unwrap();
+    fixture.writers[0].write_all(MASK).unwrap();
+    fixture.writers[0].write_all(&[b'.'; 256]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let visible = std::fs::read(fixture.directory.path().join("out")).unwrap();
+        if visible.ends_with(&[b'.'; 32]) {
+            assert!(!visible.windows(MASK.len()).any(|window| window == MASK));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "masking waited for an unauthenticated peer"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(silent);
+    let (material, lease) = fixture.take();
+    assert_eq!(&material.bytes[..], SETUP_BYTES);
+    drop(material);
+    lease.stop();
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires procfs to expose hardened reader start times"
+)]
+fn handover_command_exit_revokes_even_if_somebody_still_holds_output_pipes() {
+    let mut leader = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let fixture = Fixture::with_leader(leader.id());
+    leader.kill().unwrap();
+    leader.wait().unwrap();
+    wait_for_closed(&fixture);
+}
+
+fn wait_for_closed(fixture: &Fixture) {
+    let deadline = Instant::now() + LIMIT;
+    while fixture.socket.exists() {
+        assert!(Instant::now() < deadline, "reader still offers sign-ins");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(TcpStream::connect_timeout(&fixture.address, LIMIT).is_err());
+}

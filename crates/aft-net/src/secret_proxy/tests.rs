@@ -1438,6 +1438,10 @@ impl DispatchJournal for RecordedDispatches {
         self.0.lock().push(dispatch);
         Ok(())
     }
+
+    fn disable(&self) -> std::io::Result<()> {
+        unreachable!("saved keys always have a selector")
+    }
 }
 
 struct StopAfterNote(Arc<RecordedDispatches>);
@@ -1446,6 +1450,10 @@ impl DispatchJournal for StopAfterNote {
     fn record(&self, dispatch: DispatchUse) -> std::io::Result<()> {
         self.0.record(dispatch)?;
         Err(std::io::ErrorKind::Interrupted.into())
+    }
+
+    fn disable(&self) -> std::io::Result<()> {
+        self.0.disable()
     }
 }
 

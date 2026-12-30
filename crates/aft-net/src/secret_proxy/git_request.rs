@@ -160,12 +160,14 @@ pub(super) async fn forward(
             if first {
                 let _waiting = ApprovalWait::new(state);
                 let approval = match &local.sources {
-                    Some(sources) => sources.approve(peer, &authority.host, endpoint).await,
+                    Some(sources) => sources.approve(peer, &authority.host, endpoint, None).await,
                     None => Err(Refusal::SecretApprovalUnavailable),
                 };
                 match approval {
                     Ok(Some(approved)) => {
                         let log = approved.card_log();
+                        #[cfg(unix)]
+                        let source = approved.git_source();
                         let upstream = super::request::connect_upstream(authority, state, false)
                             .await
                             .inspect_err(|_| {
@@ -196,16 +198,21 @@ pub(super) async fn forward(
                                     .install_basic_payload("git", &header[6..])
                                     .map_err(|_| Refusal::SecretNotMaskable)?;
                                 #[cfg(unix)]
-                                {
+                                if let Some(source) = source {
                                     let selector = super::CredentialSelector::Git {
                                         path: endpoint.request_path().to_owned(),
                                         push: endpoint.operation()
                                             == crate::local_secret::GitOperation::Push,
+                                        source,
                                     };
                                     state
                                         .note_dispatch(authority, selector.clone())
                                         .map_err(|_| Refusal::SecretNotMaskable)?;
                                     operations.as_mut().unwrap()[index].selector = Some(selector);
+                                } else {
+                                    state
+                                        .disable_handover()
+                                        .map_err(|_| Refusal::SecretNotMaskable)?;
                                 }
                                 let reply = dispatch(
                                     upstream,

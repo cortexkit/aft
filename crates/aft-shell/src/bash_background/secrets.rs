@@ -19,6 +19,11 @@ use aft_net::secret_proxy::{ProxyConfig, SecretProxy};
 
 #[path = "secrets_ssh.rs"]
 mod ssh;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(in crate::bash_background) use ssh::RecoveryPolicy as SshPolicy;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "secrets_recovery.rs"]
+mod recovery;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 #[path = "secrets_windows_ssh.rs"]
@@ -123,6 +128,13 @@ pub(crate) fn prepare_local(
     let installation = resolve_remote_https(plan, env, workdir);
     let (git, remote_https) =
         installation.map_or((None, None), |(git, remote)| (Some(git), Some(remote)));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let git_policy = git.as_ref().zip(remote_https.as_ref()).map(|(git, https)| {
+        super::secret_handover::GitPolicy {
+            git: super::secret_handover::Image::capture(git),
+            https: super::secret_handover::Image::capture(https),
+        }
+    });
     #[cfg(any(test, feature = "test-support"))]
     let test_sources = test_sources::current();
     #[cfg(any(test, feature = "test-support"))]
@@ -208,6 +220,10 @@ pub(crate) fn prepare_local(
         authorization: call.scopes.authorization.clone(),
         armed: false,
         local: true,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        continuation: Default::default(),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        git_policy,
     }));
     plan.enable_local_secret_proxy(runtime.lock().unwrap().proxy.address().port(), &bundle)
         .map_err(|()| unavailable("sandbox plan", ""))?;
@@ -473,6 +489,9 @@ impl Runtime {
             authorization: scope,
             armed: false,
             local: true,
+            continuation: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            git_policy: None,
         }))
     }
 
@@ -613,6 +632,12 @@ impl Runtime {
     }
 
     pub(crate) fn stop(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.continuation.detached() {
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.continuation.stop();
         if let Some(ssh) = self.ssh.take() {
             ssh.stop();
             self.ended_ssh_lines = ssh.status();
@@ -787,6 +812,10 @@ pub fn authorize(
             authorization: scopes.authorization,
             armed: false,
             local: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            continuation: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            git_policy: None,
         })),
     })
 }
@@ -1003,6 +1032,10 @@ pub(crate) mod test_support {
             authorization,
             armed: false,
             local: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            continuation: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            git_policy: None,
             schannel_git: false,
             ssh: None,
             ended_ssh_lines: Vec::new(),
@@ -1250,6 +1283,10 @@ mod local_launch_tests {
             authorization: scope,
             armed: false,
             local: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            continuation: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            git_policy: None,
             schannel_git: false,
             ssh: None,
             ended_ssh_lines: Vec::new(),

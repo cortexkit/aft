@@ -57,6 +57,119 @@ thread_local! {
 }
 
 impl BgTaskRegistry {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn continue_secret_proxy(
+        &self,
+        metadata: &PersistedTask,
+        paths: &TaskPaths,
+    ) -> bool {
+        use crate::local_secret::caller::ProcessIdentity as ReaderIdentity;
+        use crate::local_secret::refusal::Program;
+        let Some(pid) = metadata.child_pid else {
+            return false;
+        };
+        if metadata.secret_helpers.is_none()
+            || metadata.secret_helpers_lost_at.is_some()
+            || !metadata.detached_output
+            || metadata.status != BgTaskStatus::Running
+        {
+            return false;
+        }
+        let Ok(task) = resolve_task_layout(&paths.session_dir, &paths.task_id) else {
+            return false;
+        };
+        let Ok(leader) = ReaderIdentity::of_pid(pid, Program::Ssh) else {
+            return false;
+        };
+        let mut proxies = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if proxies.contains_key(&paths.task_id) {
+            return true;
+        }
+        let allowed = |policy: &super::super::secret_handover::Policy| {
+            !self.inner.shutdown.load(Ordering::Acquire)
+                && metadata.scope.as_ref() == Some(&policy.lifetime)
+                && match &policy.local {
+                    Some(local) => {
+                        metadata.secret_helpers == Some(Helpers::SignIns)
+                            && local.session == metadata.session_id
+                    }
+                    None => {
+                        metadata.secret_helpers == Some(Helpers::SavedKeys)
+                            && policy
+                                .consent_context
+                                .as_ref()
+                                .is_some_and(|(_, session)| session == &metadata.session_id)
+                    }
+                }
+                && !self.scope_revoked(&policy.lifetime)
+                && !self.scope_revoked(&policy.authorization)
+                && !self
+                    .inner
+                    .revoked_secret_authorizations
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&(
+                        serde_json::to_string(&policy.authorization.owner)
+                            .expect("principal is JSON"),
+                        policy.authorization.scope_ref.clone(),
+                        policy.authorization.scope_epoch,
+                    ))
+        };
+        let database = || {
+            // The consent transport is installed before replay, but attaching
+            // its already-opened card database runs in a separate startup job.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(db) = self.inner.db_pool.read().ok()?.clone() {
+                    return Some(db);
+                }
+                if self.inner.shutdown.load(Ordering::Acquire) || std::time::Instant::now() >= until
+                {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        };
+        match super::super::secrets::Runtime::recover(&task, leader, database, allowed) {
+            Ok(runtime) => {
+                proxies.insert(paths.task_id.clone(), runtime);
+                drop(proxies);
+                aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
+                true
+            }
+            Err(_) => {
+                let _ = super::super::detached_output::stop_handover(&task);
+                false
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn offer_secret_proxy(
+        &self,
+        task: &super::super::persistence::ResolvedTask,
+        pid: u32,
+        reader: &crate::local_secret::scrub::ReaderProcess,
+    ) {
+        let runtime = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&task.paths.task_id)
+            .cloned();
+        if let Some(runtime) = runtime {
+            let _ = runtime
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .install_handover(task, reader, pid);
+        }
+    }
+
     pub fn set_local_secret_scrubbing(&self, enabled: bool) {
         self.inner
             .local_secret_scrubbing
