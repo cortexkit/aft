@@ -1,0 +1,75 @@
+{
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "pattern": {
+        "description": "AST pattern with meta-variables ($VAR, $$$). Must be complete AST node.",
+        "type": "string"
+      },
+      "lang": {
+        "description": "Target language",
+        "type": "string",
+        "enum": [
+          "typescript",
+          "tsx",
+          "javascript",
+          "python",
+          "rust",
+          "go",
+          "c",
+          "cpp",
+          "cuda",
+          "metal",
+          "zig",
+          "csharp",
+          "solidity",
+          "scss",
+          "vue",
+          "json",
+          "java",
+          "ruby",
+          "kotlin",
+          "swift",
+          "php",
+          "lua",
+          "perl",
+          "pascal",
+          "r",
+          "groovy",
+          "objc",
+          "nix",
+          "systemverilog"
+        ]
+      },
+      "paths": {
+        "description": "Paths to search (default: ['.'])",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "globs": {
+        "description": "Include/exclude globs (prefix ! to exclude)",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "contextLines": {
+        "description": "Number of context lines to show around each match",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      }
+    },
+    "required": [
+      "pattern",
+      "lang"
+    ]
+  },
+  "parts": [
+    "Search code patterns across filesystem using AST-aware matching. Supports 29 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix', pattern='assign $LHS = $RHS;' lang='systemverilog'.\nSystemVerilog uses a downloadable grammar and accepts one design unit, module member, or procedural statement per pattern. Lowercase system tasks such as $display are literal."
+  ],
+  "overlays": []
+}

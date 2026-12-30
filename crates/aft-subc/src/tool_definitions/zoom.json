@@ -1,0 +1,79 @@
+{
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "batch": {
+        "description": "One or more lookups; entries may mix file paths and URLs",
+        "minItems": 1,
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "description": "File path (absolute or project-relative) or HTTP/HTTPS URL, auto-detected; issue://N or pr://N when GitHub reads are enabled",
+              "type": "string"
+            },
+            "symbols": {
+              "description": "Symbol name for code or heading text for Markdown/HTML; a string or array of strings",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            }
+          },
+          "required": [
+            "target",
+            "symbols"
+          ]
+        }
+      },
+      "contextLines": {
+        "description": "Lines of context before/after each symbol (default: 3)",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "callgraph": {
+        "description": "Include call-graph annotations for every entry (default: false)",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "batch"
+    ]
+  },
+  "parts": [
+    "Inspect code symbols or documentation sections. Pass lookups in `batch: [{ target, symbols }]`; a single lookup is a one-entry batch. Mix files and URLs in one batch, for example `batch: [{ target: \"src/app.ts\", symbols: \"run\" }, { target: \"https://example.com/docs\", symbols: \"Overview\" }]`. Each target is auto-detected as a file path or an HTTP/HTTPS URL. `symbols` is a string or string array. Markdown and HTML lookups return the section under the heading. Top-level `contextLines` and `callgraph` apply to every entry; callgraph adds calls-out and called-by annotations. Each failed lookup reports its own error line."
+  ],
+  "overlays": [
+    {
+      "condition": "revisions",
+      "arguments": {
+        "add": {
+          "ref": {
+            "description": "Git revision to read the file at instead of the working tree: a branch, tag, full or short commit SHA, or a form like HEAD~2. Content comes from git's object store; the working tree, index and HEAD are not touched.",
+            "type": "string"
+          }
+        }
+      },
+      "parts": [
+        {
+          "op": "splice",
+          "at": 0,
+          "remove": 1,
+          "insert": [
+            "Inspect code symbols or documentation sections. Pass lookups in `batch: [{ target, symbols }]`; a single lookup is a one-entry batch. Mix files and URLs in one batch, for example `batch: [{ target: \"src/app.ts\", symbols: \"run\" }, { target: \"https://example.com/docs\", symbols: \"Overview\" }]`. Each target is auto-detected as a file path or an HTTP/HTTPS URL. `symbols` is a string or string array. Markdown and HTML lookups return the section under the heading. Top-level `contextLines` and `callgraph` apply to every entry; callgraph adds calls-out and called-by annotations. Each failed lookup reports its own error line.\n\nPass `ref` to read the file as it is at a git revision (branch, tag, SHA, HEAD~2); the reply's first line names the commit it resolved to. Every file of the call is read at that revision; URLs do not have revisions."
+          ]
+        }
+      ]
+    }
+  ]
+}

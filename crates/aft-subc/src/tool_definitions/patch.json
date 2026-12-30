@@ -1,0 +1,50 @@
+{
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "patchText": {
+        "description": "The full patch text including Begin/End markers",
+        "type": "string"
+      }
+    },
+    "required": [
+      "patchText"
+    ]
+  },
+  "parts": [
+    "Use the `",
+    {
+      "tool": "patch"
+    },
+    "` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n",
+    "- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept.",
+    {
+      "needs": [
+        "safety"
+      ],
+      "parts": [
+        " Use `",
+        {
+          "tool": "safety"
+        },
+        "` undo if you need to revert the applied changes."
+      ]
+    },
+    "\n- Files are backed up before modification, unless local history is off",
+    "\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file",
+    {
+      "needs": [
+        "inspect"
+      ],
+      "parts": [
+        "\n\nCall `",
+        {
+          "tool": "inspect"
+        },
+        "` after a batch of edits to check diagnostics; don't assume an edit result includes them."
+      ]
+    }
+  ],
+  "overlays": []
+}

@@ -1,0 +1,52 @@
+{
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "path": {
+        "description": "Path to the file to write (absolute or relative to project root)",
+        "type": "string"
+      },
+      "content": {
+        "description": "The full content to write to the file; for issue://N / pr://N, the comment body to post",
+        "type": "string"
+      }
+    },
+    "required": [
+      "path",
+      "content"
+    ]
+  },
+  "parts": [
+    "Write content to a file, creating it and parent directories automatically. Use `path` for the file location. ",
+    "Existing files are backed up before overwriting",
+    {
+      "needs": [
+        "safety"
+      ],
+      "parts": [
+        " (undo via ",
+        {
+          "tool": "safety"
+        },
+        ")"
+      ]
+    },
+    ", unless local history is off.",
+    " Auto-formats when the project has a formatter configured. Use it to create files or replace whole contents",
+    {
+      "needs": [
+        "edit"
+      ],
+      "parts": [
+        "; for partial edits, use the `",
+        {
+          "tool": "edit"
+        },
+        "` tool"
+      ]
+    },
+    ". Write very large new files in parts: a single call can exceed the model's output limit and is then aborted with empty arguments."
+  ],
+  "overlays": []
+}

@@ -1,0 +1,32 @@
+{
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "taskId": {
+        "description": "Background task ID returned by bash({ background: true }), e.g. bash-6b454047a1c39ded, or its remote job ID.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "taskId"
+    ]
+  },
+  "parts": [
+    "Terminate a running background bash task",
+    {
+      "needs": [
+        "bash"
+      ],
+      "parts": [
+        " spawned with ",
+        {
+          "tool": "bash"
+        },
+        "({ background: true })"
+      ]
+    },
+    "; a remote job ID works too. Returns confirmation of kill or an error if the task already finished."
+  ],
+  "overlays": []
+}

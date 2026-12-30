@@ -1,0 +1,91 @@
+{
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "pattern": {
+        "description": "AST pattern with meta-variables ($VAR, $$$). Must be complete AST node.",
+        "type": "string"
+      },
+      "rewrite": {
+        "description": "Replacement pattern (can use $VAR from pattern)",
+        "type": "string"
+      },
+      "lang": {
+        "description": "Target language",
+        "type": "string",
+        "enum": [
+          "typescript",
+          "tsx",
+          "javascript",
+          "python",
+          "rust",
+          "go",
+          "c",
+          "cpp",
+          "cuda",
+          "metal",
+          "zig",
+          "csharp",
+          "solidity",
+          "scss",
+          "vue",
+          "json",
+          "java",
+          "ruby",
+          "kotlin",
+          "swift",
+          "php",
+          "lua",
+          "perl",
+          "pascal",
+          "r",
+          "groovy",
+          "objc",
+          "nix",
+          "systemverilog"
+        ]
+      },
+      "paths": {
+        "description": "Paths to search (default: ['.'])",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "globs": {
+        "description": "Include/exclude globs (prefix ! to exclude)",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "dryRun": {
+        "description": "Preview changes without applying (default: false)",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "pattern",
+      "rewrite",
+      "lang"
+    ]
+  },
+  "parts": [
+    "Replace code patterns across filesystem with AST-aware rewriting. Applies changes by default — set dryRun=true to preview.\n\nUse meta-variables in the rewrite pattern to preserve matched content from the pattern.\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n\nExample: pattern='console.log($MSG)' rewrite='logger.info($MSG)' lang='typescript' — replaces all console.log calls with logger.info across TypeScript files.\n\nSystemVerilog previews and applies only rewrites that pass syntax checking. A skipped file or unavailable syntax check prevents the whole rewrite.\n\n**Warning: This tool modifies files directly.** Use dryRun=true to preview (shows per-file unified diff, capped at 8KB).",
+    {
+      "needs": [
+        "safety"
+      ],
+      "parts": [
+        " Consider creating ",
+        {
+          "tool": "safety",
+          "article": true
+        },
+        " checkpoint before bulk replacements."
+      ]
+    }
+  ],
+  "overlays": []
+}

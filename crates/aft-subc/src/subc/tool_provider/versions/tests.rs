@@ -409,13 +409,75 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
     for digest in [BASH_V2_LOCAL, BASH_V2_REMOTE] {
         assert_eq!(shipped_major(&format!("tp1:bash:{digest}:3")), Some(2));
     }
-    for key in SHIPPED.keys() {
+    for key in SHIPPED.schema_pins.keys() {
         let tool = SchemaPin::parse(key).unwrap().tool;
         assert!(
             names.contains(tool.as_str()) || matches!(tool.as_str(), "status" | "apply_patch"),
             "{key}"
         );
     }
+}
+
+#[derive(serde::Deserialize, serde::Serialize, PartialEq)]
+pub(super) struct DefinitionPin {
+    schema_digest: String,
+    text_hash: String,
+    version: [u64; 3],
+}
+
+#[test]
+fn tool_definition_changes_require_a_version_bump() {
+    use super::super::super::tool_definitions::{base_names, definition_fingerprints};
+
+    let names: std::collections::BTreeSet<_> =
+        base_names().chain(std::iter::once("bash_watch")).collect();
+    assert_eq!(names, VERSIONS.iter().map(|(name, _)| *name).collect());
+    let mut failures = Vec::new();
+    for &(name, version) in VERSIONS {
+        let (schema_digest, text_hash) = definition_fingerprints(name);
+        let current = DefinitionPin {
+            schema_digest,
+            text_hash,
+            version: [version.major, version.minor, version.patch],
+        };
+        if let Some(previous) = SHIPPED.definitions.get(name) {
+            if previous == &current {
+                continue;
+            }
+            let change = match (
+                previous.schema_digest != current.schema_digest,
+                previous.text_hash != current.text_hash,
+            ) {
+                (true, true) => Some("schema and text changed"),
+                (true, false) => Some("schema changed"),
+                (false, true) => Some("text changed"),
+                (false, false) => None,
+            };
+            if current.version < previous.version {
+                failures.push(format!(
+                    "`{name}` in versions.rs is below its recorded version {:?}",
+                    previous.version
+                ));
+                continue;
+            }
+            if let Some(change) = change.filter(|_| current.version == previous.version) {
+                failures.push(format!(
+                    "raise the version of `{name}` in versions.rs: its {change}"
+                ));
+                continue;
+            }
+        }
+        failures.push(format!(
+            "record `{name}` in shipped_pins.json under `definitions`: {}",
+            serde_json::to_string(&current).unwrap()
+        ));
+    }
+    for name in SHIPPED.definitions.keys() {
+        if !names.contains(name.as_str()) {
+            failures.push(format!("remove the stale definition pin for `{name}` from shipped_pins.json (leave historical schema pins intact)"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// `output.read/v1` tells a runner which tools open a saved tool output. A

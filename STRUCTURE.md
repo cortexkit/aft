@@ -133,7 +133,7 @@ tests use the `.test.ts` suffix.
 - **Agent tool, rendered text:** `crates/aft-tools/src/subc_format.rs`.
 - **Agent tool, OpenCode adapter:** add it under `packages/opencode-plugin/src/tools/` and register it in `packages/opencode-plugin/src/tool-registration.ts`. Hoisted host-slot tools go in `packages/opencode-plugin/src/tools/hoisted.ts`.
 - **Agent tool, Pi adapter:** add it under `packages/pi-plugin/src/tools/` and register it in `packages/pi-plugin/src/tool-registration.ts`.
-- **Agent tool argument added, removed or renamed:** regenerate `crates/aft-subc/src/subc_tool_schemas.json` with `bun run --cwd packages/opencode-plugin build:tool-schemas`.
+- **Agent tool arguments or descriptions:** edit `crates/aft-subc/src/tool_definitions/<tool>.json` and raise the tool's version in `crates/aft-subc/src/subc/tool_provider/versions.rs`. Run `cargo test -p aft-subc --lib --features test-hooks` and follow the version guard's instructions for `shipped_pins.json`. See the [tool definition README](crates/aft-subc/src/tool_definitions/README.md) for overlays and plugin parity.
 - **Runner catalog (presets, per-tool tags, capabilities):** `crates/aft-subc/src/subc/tool_provider.rs`; the catalog goldens regenerate with `cargo test -p aft-subc --lib regenerate_tool_provider_catalog -- --ignored`.
 - **Rust command handler:** add it under `crates/aft-tools/src/commands/`, export it from `crates/aft-tools/src/commands/mod.rs`, and add it to the dispatch in `crates/aft/src/main.rs`.
 - **Management operation (no agent tool):** follow the example in `crates/aft-tools/src/commands/health_digest.rs`.
