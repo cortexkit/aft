@@ -40,7 +40,7 @@ It checks fixture-specific tool results, a scope refusal for a sibling
 file with no leaked contents, and a fresh result after stopping and starting
 AFT through the service. Codex uses a custom loopback Responses provider with
 a dummy API key and no account. Its actual model requests must include the same
-six AFT tools beside its native patch tool, and its `search` call must return
+six AFT tools beside its native command tool, and its `search` call must return
 the fixture line through the Codex shim. Only the fixture project and MCP
 tools are involved; the built-ins are not called. The throwaway home, Git
 project, model exchange and daemon state are removed on exit. This is not

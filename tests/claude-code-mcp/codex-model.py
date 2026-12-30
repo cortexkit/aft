@@ -29,7 +29,7 @@ def catalog(request):
     expected = {f"aft_{tool}" for tool in TOOLS}
     require(offered.keys() == expected,
             f"Codex advertised {sorted(offered)}; expected {sorted(expected)}")
-    require("apply_patch" in native, "missing Codex's built-in apply_patch")
+    require("exec_command" in native, f"missing Codex's built-in exec_command: {sorted(native)}")
     return offered["aft_search"]
 
 

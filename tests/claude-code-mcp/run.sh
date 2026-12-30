@@ -245,7 +245,7 @@ import json
 import sys
 
 print(f'''model_provider = "fixture"
-model = "gpt-5.2"
+model = "cortexkit-fixture"
 approval_policy = "never"
 web_search = "disabled"
 check_for_update_on_startup = false
