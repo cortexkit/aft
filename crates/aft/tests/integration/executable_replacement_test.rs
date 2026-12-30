@@ -175,7 +175,11 @@ fn pin_directories(storage: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn copy_and_warm_aft(source: std::path::PathBuf, destination: &Path) {
+fn copy_and_warm_aft(destination: &Path) {
+    copy_and_warm_aft_image(crate::test_helpers::aft_binary::aft_binary(), destination);
+}
+
+fn copy_and_warm_aft_image(source: PathBuf, destination: &Path) {
     std::fs::copy(source, destination).unwrap();
     // On Linux, a sibling test forking while `fs::copy` still had the new file
     // open for writing hands that descriptor to its child until the child
@@ -210,7 +214,7 @@ fn pinned_executable_standalone_creates_no_pin() {
     let storage = home.join("storage");
     std::fs::create_dir_all(&storage).unwrap();
     let deploy = root.join("aft-deploy");
-    copy_and_warm_aft(crate::test_helpers::aft_binary::aft_pipe_binary(), &deploy);
+    copy_and_warm_aft_image(crate::test_helpers::aft_binary::aft_pipe_binary(), &deploy);
     let envs = [
         ("HOME", home.as_os_str()),
         ("AFT_STORAGE_DIR", storage.as_os_str()),
@@ -240,7 +244,7 @@ async fn pinned_executable_daemon_creates_pin_and_removes_it_on_clean_exit() {
     let storage = home.join("storage");
     std::fs::create_dir_all(&project).unwrap();
     let deploy = root.join("aft-deploy");
-    copy_and_warm_aft(crate::test_helpers::aft_binary::aft_binary(), &deploy);
+    copy_and_warm_aft(&deploy);
     let mut aft = Daemon::spawn(&deploy, &root, &home, &storage).await;
     configure(&mut aft, &home, &project, &storage, "off").await;
     let pins = pin_directories(&storage);
@@ -266,7 +270,7 @@ async fn pinned_executable_real_server_survives_binary_replacement_and_cleans_de
     let secret = ssh.join("identity");
     std::fs::write(&secret, "PRIVATE_IMAGE_PIN_SENTINEL").unwrap();
     let deploy = root.join("aft-deploy");
-    copy_and_warm_aft(crate::test_helpers::aft_binary::aft_binary(), &deploy);
+    copy_and_warm_aft(&deploy);
     #[cfg(target_os = "linux")]
     {
         let support = Command::new(&deploy)
@@ -391,7 +395,7 @@ async fn pinned_executable_real_server_survives_binary_replacement_and_cleans_de
 
     // Starting another real server must not retarget the first server's PATH.
     let other_deploy = root.join("aft-other");
-    copy_and_warm_aft(crate::test_helpers::aft_binary::aft_binary(), &other_deploy);
+    copy_and_warm_aft(&other_deploy);
     let mut other = Daemon::spawn(&other_deploy, &root, &home, &storage).await;
     configure(&mut other, &home, &project, &storage, "off").await;
     assert_eq!(pin_directories(&storage).len(), 2);
