@@ -502,9 +502,10 @@ impl Wiring {
         );
         let command = if via_git {
             let script = result.with_extension("ssh");
-            // Git reads stdout as its wire protocol. Keep the fixture's test
-            // harness output on stderr until the login fails.
-            std::fs::write(&script, format!("#!/bin/sh\nexec {client} >&2\n")).unwrap();
+            // Git reads stdout as its wire protocol, so the fixture's test
+            // harness writes to stderr. The script itself keeps stdout open
+            // until the login fails: Git gives up as soon as it's closed.
+            std::fs::write(&script, format!("#!/bin/sh\n{client} >&2\nexit $?\n")).unwrap();
             format!(
                 "GIT_SSH_COMMAND='sh ./{}.ssh' GIT_SSH_VARIANT=ssh git ls-remote ssh://alice@example.com/repo{rest}",
                 name

@@ -8,6 +8,18 @@ struct Fixture {
     bytes: u64,
 }
 
+/// Distinct, ordinary text leaves enough real posting bytes for the ratio
+/// check without allocating production-sized files.
+fn distinct_text(n: u32) -> String {
+    let mut word = n + 1;
+    (0..640)
+        .map(|_| {
+            word = word.wrapping_mul(1664525).wrapping_add(1013904223);
+            char::from(b'a' + (word >> 20) as u8 % 26)
+        })
+        .collect()
+}
+
 impl Fixture {
     fn new() -> Self {
         Self::with_unused_code(180)
@@ -20,7 +32,7 @@ impl Fixture {
         store.upkeep.limits = clean::Limits {
             min_segment: 16 << 10,
             min_freed: 24 << 10,
-            max_written: 64 << 10,
+            max_written: 128 << 10,
             grace: Duration::ZERO,
         };
         let original = store.project("original");
@@ -32,16 +44,7 @@ impl Fixture {
             );
         }
         for n in 0..180u32 {
-            // Distinct, ordinary text leaves enough real posting bytes for
-            // the ratio check without allocating production-sized files.
-            let mut word = n + 1;
-            let text: String = (0..640)
-                .map(|_| {
-                    word = word.wrapping_mul(1664525).wrapping_add(1013904223);
-                    char::from(b'a' + (word >> 20) as u8 % 26)
-                })
-                .collect();
-            write(&original, &format!("unused/{n}.txt"), &text);
+            write(&original, &format!("unused/{n}.txt"), &distinct_text(n));
             if n < code_files {
                 write(
                     &original,
@@ -437,9 +440,8 @@ fn cleaning_takes_fewer_segments_when_the_replacement_gets_too_large() {
     let two_victims = || {
         let fixture = Fixture::new();
         let root = &fixture.roots[0];
-        let text = |n: usize| ContentKey::of(&n.to_le_bytes()).to_string().repeat(20);
         for n in 0..120 {
-            write(root, &format!("bulk/{n}.txt"), &text(n));
+            write(root, &format!("bulk/{n}.txt"), &distinct_text(1_000 + n));
         }
         fixture.store.bind(root).build().unwrap();
         for n in 1..120 {
@@ -489,7 +491,7 @@ fn cleaning_recovers_after_writer_exits_with_a_complete_staged_segment() {
         let limits = clean::Limits {
             min_segment: 16 << 10,
             min_freed: 24 << 10,
-            max_written: 64 << 10,
+            max_written: 128 << 10,
             grace: Duration::ZERO,
         };
         let clean::Survey::Ready(plan) =
@@ -598,7 +600,7 @@ fn cleaning_leaves_a_damaged_victim_and_logs_once() {
     store.upkeep.limits = clean::Limits {
         min_segment: 16 << 10,
         min_freed: 24 << 10,
-        max_written: 64 << 10,
+        max_written: 128 << 10,
         grace: Duration::ZERO,
     };
     let count = Arc::new(AtomicUsize::new(0));
