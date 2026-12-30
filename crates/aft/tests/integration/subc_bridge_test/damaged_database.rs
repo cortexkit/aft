@@ -565,7 +565,10 @@ fn damaged_database_is_named_by_the_module_doctor() {
         .unwrap_or_else(|| panic!("{answer:#}"));
     assert_eq!(found["severity"], "error");
     let detail = found["detail"].as_str().unwrap();
-    assert!(detail.contains(database.to_str().unwrap()), "{detail}");
+    // The doctor masks a Mac's temporary folder, whose name looks like a key.
+    let file = Path::new("cortexkit").join("aft").join("aft.db");
+    let named = format!("{} is damaged", file.display());
+    assert!(detail.contains(&named), "{detail}");
     assert!(detail.contains("Nothing was changed."), "{detail}");
     assert_eq!(fs::read(&database).unwrap(), before);
 }
