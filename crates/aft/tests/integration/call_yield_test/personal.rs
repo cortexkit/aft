@@ -335,7 +335,9 @@ fn person_message_yield_uses_the_bound_harness_and_ignores_managed_settings() {
                 &root,
                 4,
                 BindIdentity::new("pi", "managed"),
-                Principal::Direct,
+                Principal::Reserved {
+                    module_id: "thalamus-harness".into(),
+                },
                 &YIELD_CONSUMER,
                 head_stamp(),
             )

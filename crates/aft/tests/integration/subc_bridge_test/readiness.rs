@@ -22,6 +22,12 @@ use super::{
 #[path = "damaged_database.rs"]
 mod damaged_database;
 
+pub(super) fn runner_principal() -> subc_protocol::Principal {
+    subc_protocol::Principal::Reserved {
+        module_id: "llm-runner".into(),
+    }
+}
+
 pub(super) async fn open_healthy_fake_daemon_session(input: FakeDaemonInput) -> FakeDaemonSession {
     open_fake_daemon_with_user_view(
         input,

@@ -572,7 +572,7 @@ async fn bind_mode(
         target: RouteTarget::ToolProvider {
             module_id: "aft".into(),
         },
-        identity: BindIdentity::new("opencode", NOTICE_SESSION),
+        identity: BindIdentity::new("runner", NOTICE_SESSION),
         principal: Some(broca()),
         consumer_capabilities: Some(consumer.iter().map(|cap| cap.to_string()).collect()),
         admission_facts: Default::default(),

@@ -172,7 +172,7 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
     );
     let route = &ownership["roots"][0]["routes"][0];
     assert_eq!(route["channel"], 1);
-    assert_eq!(route["harness"], "opencode");
+    assert_eq!(route["harness"], "runner");
     assert_eq!(route["session_id"], "session-1");
     assert_eq!(route["principal"], "direct");
     assert_eq!(route["scope"], "none");
@@ -199,9 +199,19 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
     );
     assert!(called["data"]["route_ownership"]["roots"][0]["last_tool_call_age_ms"].is_u64());
 
+    send_management_route_bind_with_harness(
+        &mut stream,
+        13,
+        334,
+        &root2,
+        "opencode",
+        Some(Principal::Direct),
+    )
+    .await;
+    expect_route_bind_ack(&mut stream, 334).await;
     send_management_request(
         &mut stream,
-        2,
+        13,
         31,
         json!({
             "op": "health.digest",
@@ -209,7 +219,7 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
         }),
     )
     .await;
-    let digest = read_management_response(&mut stream, 2, 31, "health.digest").await;
+    let digest = read_management_response(&mut stream, 13, 31, "health.digest").await;
     assert_eq!(digest.get("status").and_then(Value::as_str), Some("ok"));
     assert!(
         digest.get("data").is_some_and(Value::is_object),
@@ -289,7 +299,8 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
         "census-scope",
         7,
         subc_protocol::scope::ScopeKind::Head,
-    );
+    )
+    .with_owner_authorized(true);
     send_control_request(&mut stream, 340, {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
             route_channel: 6,
@@ -333,6 +344,7 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
         ownership["roots"][0]["routes"][1]["principal"],
         "reserved:prefrontal"
     );
+    assert_gh_shim_session_context(&mut stream, &root1).await;
     send_route_goodbye(&mut stream, 6, 342).await;
     send_management_request(&mut stream, 2, 343, json!({"op":"memory.census"})).await;
     let detached = read_management_response(&mut stream, 2, 343, "memory.census").await;
@@ -358,6 +370,48 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
 
     assert_copy_session_admission_and_broca_namespace(&mut stream, &root1, &executor).await;
     send_connection_goodbye(&mut stream).await;
+}
+
+async fn assert_gh_shim_session_context(
+    stream: &mut tokio::net::TcpStream,
+    root: &std::path::Path,
+) {
+    send_control_request(
+        stream,
+        370,
+        ModuleControlRequest::RouteBind {
+            route_channel: 16,
+            epoch: 1,
+            target: RouteTarget::ManagementSurface {
+                module_id: "aft".into(),
+            },
+            identity: BindIdentity::new("aft-gh-shim", "gh-shim:service-test"),
+            principal: Some(Principal::Direct),
+            consumer_capabilities: None,
+            admission_facts: Default::default(),
+            scope: None,
+            role_versions: None,
+            call_mode: None,
+        },
+    )
+    .await;
+    expect_route_bind_ack(stream, 370).await;
+    let ticket = aft::gh_shim_ticket::ScopedTicket::issue(
+        "census-scoped",
+        "service-test",
+        root.to_str().unwrap(),
+    );
+    send_management_request(
+        stream,
+        16,
+        371,
+        json!({"op":"gh_shim.session_context","params":{"ticket":ticket.value().unwrap()}}),
+    )
+    .await;
+    let context = read_management_response(stream, 16, 371, "gh_shim.session_context").await;
+    assert_eq!(context["status"], "ok", "{context}");
+    assert_eq!(context["data"]["head"], true);
+    assert_eq!(context["data"]["worker"], false);
 }
 
 async fn assert_copy_session_admission_and_broca_namespace(

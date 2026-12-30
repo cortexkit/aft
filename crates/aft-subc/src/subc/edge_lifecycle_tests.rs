@@ -176,7 +176,7 @@ impl Daemon {
             target: RouteTarget::ToolProvider {
                 module_id: "aft".into(),
             },
-            identity: subc_protocol::BindIdentity::new("opencode", session),
+            identity: subc_protocol::BindIdentity::new("runner", session),
             principal: Some(Principal::Direct),
             consumer_capabilities: self.consumer_capabilities.clone(),
             admission_facts: Default::default(),

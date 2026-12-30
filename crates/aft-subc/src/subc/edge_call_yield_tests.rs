@@ -125,7 +125,7 @@ impl Watching {
             target: RouteTarget::ToolProvider {
                 module_id: "aft".into(),
             },
-            identity: subc_protocol::BindIdentity::new("opencode", SESSION),
+            identity: subc_protocol::BindIdentity::new("runner", SESSION),
             principal: Some(Principal::Direct),
             consumer_capabilities: None,
             admission_facts: Default::default(),
@@ -173,7 +173,7 @@ impl Watching {
             route_channel: 1,
             route_epoch: 1,
             project_root: self.root.as_path().into(),
-            harness: "opencode".into(),
+            harness: "runner".into(),
             session_id: SESSION.into(),
             principal_id: Some("direct".into()),
         };

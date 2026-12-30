@@ -340,6 +340,8 @@ mod route_bind;
 mod route_bind_error_code_tests;
 #[cfg(test)]
 mod route_bind_tests;
+#[cfg(test)]
+mod route_retirement_tests;
 mod route_state;
 #[cfg(test)]
 mod route_state_tests;

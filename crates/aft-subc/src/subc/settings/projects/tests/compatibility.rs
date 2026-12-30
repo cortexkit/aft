@@ -130,7 +130,9 @@ impl Fixture {
                 module_id: "aft".into(),
             },
             identity: subc_protocol::BindIdentity::new("pi", "settings-compatibility"),
-            principal: Some(subc_protocol::Principal::Direct),
+            principal: Some(subc_protocol::Principal::Reserved {
+                module_id: "thalamus-harness".into(),
+            }),
             consumer_capabilities: None,
             admission_facts: Default::default(),
             scope: Some(scope),

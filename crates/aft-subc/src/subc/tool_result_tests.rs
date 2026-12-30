@@ -783,7 +783,7 @@ async fn tool_result_ast_search_t6_complete_and_budget_cut_on_negotiated_route()
             target: RouteTarget::ToolProvider {
                 module_id: "aft".into(),
             },
-            identity: subc_protocol::BindIdentity::new("opencode", "ast-t6"),
+            identity: subc_protocol::BindIdentity::new("runner", "ast-t6"),
             principal: Some(Principal::Direct),
             consumer_capabilities: Some(vec![result_body::RESULT_FORMAT.to_owned()]),
             admission_facts: Default::default(),
@@ -971,7 +971,7 @@ async fn tool_result_oversized_first_search_result_is_visible_saved_and_counted_
         target: RouteTarget::ToolProvider {
             module_id: "aft".into(),
         },
-        identity: subc_protocol::BindIdentity::new("opencode", "oversized-first-search"),
+        identity: subc_protocol::BindIdentity::new("runner", "oversized-first-search"),
         principal: Some(Principal::Direct),
         consumer_capabilities: Some(vec![result_body::RESULT_FORMAT.to_owned()]),
         admission_facts: Default::default(),
@@ -1320,7 +1320,7 @@ async fn tool_result_capability_is_selected_per_bind_not_per_call() {
                 target: RouteTarget::ToolProvider {
                     module_id: "aft".into(),
                 },
-                identity: subc_protocol::BindIdentity::new("opencode", "result-bodies"),
+                identity: subc_protocol::BindIdentity::new("runner", "result-bodies"),
                 principal: Some(Principal::Direct),
                 consumer_capabilities: capabilities,
                 admission_facts: Default::default(),
@@ -1491,7 +1491,7 @@ async fn tool_result_non_negotiating_routes_keep_legacy_success_and_error_bytes(
                 target: RouteTarget::ToolProvider {
                     module_id: "aft".into(),
                 },
-                identity: subc_protocol::BindIdentity::new("opencode", "legacy-result-bytes"),
+                identity: subc_protocol::BindIdentity::new("runner", "legacy-result-bytes"),
                 principal: Some(Principal::Direct),
                 consumer_capabilities: capabilities,
                 admission_facts: Default::default(),

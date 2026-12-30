@@ -702,6 +702,7 @@ fn flow_read_head_stamp_bind_preserves_scope_state() {
         Some(serde_json::from_value(head_stamp()).unwrap()),
         &root,
         Some(ScopeSetup {
+            harness: "runner",
             principal: Principal::Reserved {
                 module_id: "basal".into(),
             },

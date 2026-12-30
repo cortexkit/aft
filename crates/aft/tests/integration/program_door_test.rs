@@ -322,7 +322,7 @@ impl Module {
         self.send(0, 0, u64::from(channel), json!({
             "op":"route.bind", "route_channel":channel, "epoch":1,
             "target":{"kind":"tool_provider","module_id":"aft"},
-            "identity":{"harness":"opencode", "session":session, "project_root":self.fixture.path().join("project")},
+            "identity":{"harness":"runner", "session":session, "project_root":self.fixture.path().join("project")},
             "principal":{"kind":"direct"}, "scope":stamp, "call_mode":mode,
         })).await;
         let frame = self.result(0, u64::from(channel)).await;

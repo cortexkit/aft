@@ -7,7 +7,7 @@ async fn bind_held_head(module: &mut Module) {
     module.send(0, 0, u64::from(HELD_HEAD), json!({
         "op":"route.bind", "route_channel":HELD_HEAD, "epoch":1,
         "target":{"kind":"tool_provider","module_id":"aft"},
-        "identity":{"harness":"opencode", "session":"door-held-head", "project_root":module.fixture.path().join("project")},
+        "identity":{"harness":"runner", "session":"door-held-head", "project_root":module.fixture.path().join("project")},
         "principal":{"kind":"reserved", "module_id":"broca"},
         "scope":scope("head", "door-held-head"), "call_mode":"classic",
         "role_versions":{"tool-provider":"v1"},

@@ -1101,7 +1101,7 @@ async fn open_legacy_root(
         let mut request = json!({
             "op":"route.open",
             "target":{"kind":"tool_provider", "module_id":"aft"},
-            "identity":{"harness":"opencode", "session":"unscoped-legacy-e2e", "project_root":root},
+            "identity":{"harness":"runner", "session":"unscoped-legacy-e2e", "project_root":root},
         });
         if let Some(scope) = &scope {
             request["scope"] = scope.clone();

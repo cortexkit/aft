@@ -33,7 +33,7 @@ fn leave_pending_completion(root: &Path, ctx: &AppContext, session: &str) {
         true,
         false,
     );
-    metadata.harness = Some("opencode".into());
+    metadata.harness = Some("runner".into());
     metadata.mark_terminal(crate::protocol::BgTaskStatus::Completed, Some(0), None);
     write_task_at(&task, &metadata).unwrap();
     std::fs::write(&task.paths.stdout, "queued-output\n").unwrap();

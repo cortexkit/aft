@@ -117,7 +117,7 @@ async fn standing_tick_skips_busy_lifecycle_and_acks_another_root_bind() {
                     module_id: "aft".into(),
                 },
                 identity: subc_protocol::BindIdentity::new(
-                    "opencode",
+                    "runner",
                     "standing-busy-root-isolation",
                 ),
                 principal: Some(subc_protocol::Principal::Direct),
@@ -291,7 +291,7 @@ async fn standing_actor_lock_contention_does_not_block_route_binds_or_health() {
                 target: RouteTarget::ToolProvider {
                     module_id: "aft".into(),
                 },
-                identity: subc_protocol::BindIdentity::new("opencode", "standing-isolation"),
+                identity: subc_protocol::BindIdentity::new("runner", "standing-isolation"),
                 principal: Some(subc_protocol::Principal::Direct),
                 consumer_capabilities: None,
                 admission_facts: Default::default(),
@@ -364,7 +364,7 @@ async fn standing_actor_lock_contention_does_not_block_route_binds_or_health() {
                     target: RouteTarget::ToolProvider {
                         module_id: "aft".into(),
                     },
-                    identity: subc_protocol::BindIdentity::new("opencode", "standing-recovery"),
+                    identity: subc_protocol::BindIdentity::new("runner", "standing-recovery"),
                     principal: Some(subc_protocol::Principal::Direct),
                     consumer_capabilities: None,
                     admission_facts: Default::default(),

@@ -107,7 +107,7 @@ impl Harness {
             target: RouteTarget::ToolProvider {
                 module_id: "aft".into(),
             },
-            identity: subc_protocol::BindIdentity::new("opencode", "call-keepalive"),
+            identity: subc_protocol::BindIdentity::new("runner", "call-keepalive"),
             principal: Some(Principal::Direct),
             consumer_capabilities: support
                 .then(|| vec![cortexkit_role_tool_provider::CALL_KEEPALIVE_CAPABILITY.to_owned()]),
