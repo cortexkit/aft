@@ -147,6 +147,45 @@ fn document_process_keeps_work_after_deadline_and_reuses_one_child() {
     assert_eq!(child_pid(&first), child_pid(&cached));
 }
 
+/// Callers that gave up leave their documents in the queue. It takes only so
+/// many bytes of them; who comes later waits for room, or gets no answer yet.
+#[test]
+fn document_process_queue_holds_a_limited_number_of_bytes() {
+    let directory =
+        aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-doc-reader")
+            .unwrap();
+    let root = directory.path();
+    let mut reader = DocumentReader::new(IDLE_TIMEOUT, Duration::from_secs(4));
+    reader.queued_bytes = 40;
+    submit(&reader, root, b"made-up:warm", deadline())
+        .unwrap()
+        .unwrap();
+    let soon = || Instant::now() + Duration::from_millis(15);
+    // The reader is busy with this one for four seconds; it isn't queued.
+    assert!(submit(&reader, root, b"made-up:hang", soon())
+        .unwrap()
+        .is_none());
+    let queued = || {
+        let worker = reader.worker.lock().unwrap();
+        let queue = worker.as_ref().unwrap().pending.queue.lock().unwrap();
+        (queue.bytes, queue.flights.len())
+    };
+    while queued() != (0, 1) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(submit(&reader, root, &[b'a'; 30], soon())
+        .unwrap()
+        .is_none());
+    assert_eq!(queued(), (30, 2));
+    let refused = [b'b'; 30];
+    assert!(submit(&reader, root, &refused, soon()).unwrap().is_none());
+    assert_eq!(queued(), (30, 2), "no room for a second one");
+    // When the reader goes on, a caller that still waits gets its turn.
+    let late = submit(&reader, root, b"made-up:late", deadline()).unwrap();
+    assert!(late.is_some());
+    assert_eq!(queued(), (0, 0));
+}
+
 #[test]
 fn document_process_crash_and_hang_end_reader_and_are_cached() {
     let directory =

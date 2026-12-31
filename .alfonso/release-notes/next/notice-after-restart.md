@@ -1,1 +1,0 @@
-- A background command that ends after AFT has restarted, before its chat is used again, tells that chat it's done. The notice was lost when no other chat was open in the project.

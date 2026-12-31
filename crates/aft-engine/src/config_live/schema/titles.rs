@@ -157,7 +157,7 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "lsp.servers.*.extensions" => Some("File extensions"),
         "lsp.servers.*.binary" => Some("Command"),
         "lsp.servers.*.args" => Some("Arguments"),
-        "lsp.servers.*.root_markers" => Some("Project root markers"),
+        "lsp.servers.*.root_markers" => Some("Files that mark the project folder"),
         "lsp.servers.*.disabled" => Some("Disabled"),
         "lsp.servers.*.env" => Some("Environment variables"),
         "lsp.servers.*.initialization_options" => Some("Startup options"),

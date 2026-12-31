@@ -10,6 +10,7 @@ import {
   loadV1HostProviderConfigContract,
 } from "./contracts.js";
 import { fail } from "./errors.js";
+import { DOCUMENT_ERRORS_SURFACE_ID, expectedDocumentErrorsEnd } from "./document-errors-t6.js";
 import { expectedIgnoredEntriesDisclosure, IGNORED_ENTRIES_SURFACE_ID } from "./ignored-entries-t6.js";
 import { readPermissionAskInventory, validatePermissionInventory } from "./inventory.js";
 import { readPinnedV1HostVersion } from "./pin.js";
@@ -887,6 +888,18 @@ export function validateT6(
       }
       const fixtureKind = fixture.t6?.fixture;
       const expectedTrailer = fixture.t6?.expected_trailer;
+      if (surface.id === DOCUMENT_ERRORS_SURFACE_ID) {
+        const expected = expectedDocumentErrorsEnd(fixtureKind);
+        if (
+          expected === undefined ||
+          fixture.t6?.expected_disclosure !== expected ||
+          expectedTrailer !== undefined ||
+          reason !== (fixtureKind === "incomplete" ? "cap" : undefined)
+        ) {
+          fail("matrix_invalid", `${fixture.scenario.id} must pin the end of the document_errors preview without a generic trailer`);
+        }
+        continue;
+      }
       if (surface.id === IGNORED_ENTRIES_SURFACE_ID) {
         const expected = expectedIgnoredEntriesDisclosure(fixtureKind);
         if (

@@ -1,1 +1,0 @@
-- On a computer without a usable graphics card, search by meaning in code keeps AFT's own small model, even when the Local AI Engine brings one for ordinary text.

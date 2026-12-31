@@ -1340,7 +1340,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/lsp/servers/root_markers`
 
-**Project root markers.** Files or folders that mark the top of a project. AFT looks for them from the opened file upward.
+**Files that mark the project folder.** Files or folders that mark the top of a project. AFT looks for them from the opened file upward.
 
 - **Values:** a list of file or folder names
 - **Default:** `.git`

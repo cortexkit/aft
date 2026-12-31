@@ -102,6 +102,28 @@ pub enum GapKind {
     TextCut,
 }
 
+impl GapKind {
+    /// Whether words that a person sees in the document are missing here, so
+    /// that a search can't find them. A picture or a deleted word isn't that.
+    pub fn leaves_out_words(self) -> bool {
+        match self {
+            Self::PageWithoutText | Self::RowsLeftOut | Self::UnreadPart | Self::TextCut => true,
+            Self::Picture
+            | Self::Chart
+            | Self::Animation
+            | Self::EmbeddedObject
+            | Self::DeletedText
+            | Self::Attachment => false,
+        }
+    }
+}
+
+impl DocumentText {
+    pub fn leaves_out_words(&self) -> bool {
+        self.gaps.iter().any(|gap| gap.kind.leaves_out_words())
+    }
+}
+
 /// Collects a document's text line by line and keeps the count of its lines.
 pub struct TextBuilder {
     text: String,

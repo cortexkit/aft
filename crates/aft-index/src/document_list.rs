@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use aft_base::native_stat::NativeStat;
-use aft_documents::{DocumentError, Format};
+use aft_documents::{DocumentError, DocumentText, Format};
 use aft_store::{ContentKey, Digest128};
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +38,10 @@ pub enum DocumentIdentity {
         failure: Option<DocumentError>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trigrams: Option<String>,
+        /// Words of the document are missing in its text. A search that the
+        /// trigrams answer alone has to say so, too.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        leaves_out_words: bool,
     },
 }
 
@@ -53,6 +57,7 @@ impl DocumentIdentity {
             content: Some(*content.digest().as_bytes()),
             failure,
             trigrams: None,
+            leaves_out_words: false,
         }
     }
 
@@ -63,6 +68,7 @@ impl DocumentIdentity {
             content: None,
             failure: Some(reason),
             trigrams: None,
+            leaves_out_words: false,
         }
     }
 
@@ -70,11 +76,27 @@ impl DocumentIdentity {
         ContentKey::from_digest(Digest128::from_bytes(bytes))
     }
 
-    fn with_trigrams(mut self, text: &str) -> Self {
-        if let Self::Document { trigrams, .. } = &mut self {
-            *trigrams = Some(trigrams::of_text(text));
+    fn with_text(mut self, text: &DocumentText) -> Self {
+        if let Self::Document {
+            trigrams,
+            leaves_out_words,
+            ..
+        } = &mut self
+        {
+            *trigrams = Some(trigrams::of_text(&text.text));
+            *leaves_out_words = text.leaves_out_words();
         }
         self
+    }
+
+    pub(crate) fn leaves_out_words(&self) -> bool {
+        matches!(
+            self,
+            Self::Document {
+                leaves_out_words: true,
+                ..
+            }
+        )
     }
 
     pub(crate) fn lacks_trigrams(&self) -> bool {

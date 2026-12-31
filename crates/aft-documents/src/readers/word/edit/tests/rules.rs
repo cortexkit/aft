@@ -257,3 +257,38 @@ fn edit_mirrors_the_words_of_matching_alternate_text_boxes_using_each_branches_r
         EditRefusal::AlternateContent
     );
 }
+
+#[test]
+fn edit_refuses_a_table_typed_as_text() {
+    let body = "<w:p><w:r><w:t>first</w:t></w:r></w:p><w:p><w:r><w:t>last</w:t></w:r></w:p>";
+    assert_eq!(
+        attempt(body, "", &[], |t| t.replace(
+            "first\n",
+            "first\n| Item | Price |\n| --- | --- |\n| Paper | nine |\n"
+        ))
+        .unwrap_err(),
+        EditRefusal::NewTable
+    );
+}
+
+#[test]
+fn edit_keeps_the_last_paragraph_of_a_header() {
+    let body = "<w:p><w:r><w:t>message</w:t></w:r></w:p><w:sectPr><w:headerReference r:id='head'/></w:sectPr>";
+    let related = format!("<Relationship Id='head' Type='{ID}/header' Target='header1.xml'/>");
+    let paragraph = |words| format!("<w:p><w:r><w:t>{words}</w:t></w:r></w:p>");
+    let header = |body: String| format!("<w:hdr xmlns:w='{WORD}'>{body}</w:hdr>");
+    let one = header(paragraph("Above"));
+    let refused = attempt(body, &related, &[("word/header1.xml", &one)], |t| {
+        t.replace("Above\n", "")
+    });
+    assert_eq!(refused.unwrap_err(), EditRefusal::LastParagraph);
+    let two = header(paragraph("Above") + &paragraph("Below"));
+    let edited = attempt(body, &related, &[("word/header1.xml", &two)], |t| {
+        t.replace("Above\n", "")
+    })
+    .unwrap();
+    assert_eq!(
+        part(&edited.bytes, "word/header1.xml"),
+        header(paragraph("Below"))
+    );
+}

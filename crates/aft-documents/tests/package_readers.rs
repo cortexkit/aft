@@ -245,7 +245,7 @@ fn word_google_docs_runs_in_strict_namespaces() {
         ],
     );
     let text = read(Format::Word, &bytes, &Limits::default()).unwrap();
-    assert!(text.text.starts_with("# لقاء שלום\n[map](https://example.invalid/map)\tone\u{a0}two\u{ad}<br>•42new [comment, Ink: check][^1][^2][picture: crater]"), "{}", text.text);
+    assert!(text.text.starts_with("# لقاء שלום\n[map](https://example.invalid/map)\tone\u{a0}two<br>•42new [comment, Ink: check][^1][^2][picture: crater]"), "{}", text.text);
     assert!(!text.text.contains("hidden code"));
     assert!(!text.text.contains("erased"));
     assert_eq!(text.text.matches("Moon header").count(), 1);
@@ -442,6 +442,20 @@ fn epub_spine_nav_ncx_fallback_and_xhtml() {
         .gaps
         .iter()
         .any(|gap| gap.kind == GapKind::Picture && gap.count == 1));
+}
+
+#[test]
+fn epub_blocks_never_run_their_words_together() {
+    let page = xhtml(
+        r#"<dl><dt>Apple</dt><dd>A fruit</dd><dt>Beam</dt><dd>A ray</dd></dl>
+        <table><tr><th>Word</th><th>Meaning</th></tr><tr><td><p>Moon</p><p>round</p></td><td><dl><dt>Sun</dt><dd>warm</dd></dl></td></tr></table>
+        <figure><img src="gone.svg" alt="orbit"/><figcaption>An orbit</figcaption></figure>"#,
+    );
+    let bytes = book(CHAPTER, SPINE, &[("txt/pages/moon rise.xhtml", &page)]);
+    let text = read(Format::Epub, &bytes, &Limits::default()).unwrap().text;
+    assert!(text.contains("Apple\nA fruit\nBeam\nA ray\n"), "{text}");
+    assert!(text.contains("| Moon round | Sun warm |"), "{text}");
+    assert!(text.contains("[picture: orbit]\nAn orbit"), "{text}");
 }
 
 #[test]

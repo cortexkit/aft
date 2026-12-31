@@ -343,6 +343,79 @@
     },
     {
       "schema_version": 1,
+      "id": "grep/T6/grep-payload-document-errors/complete",
+      "tool": "grep",
+      "trajectory": "T6",
+      "execution": "standalone",
+      "auto": true,
+      "prompt": "Run the complete grep..payload.document_errors fixture.",
+      "fixture": "./fixture",
+      "turns": [
+        {
+          "label": "call-tool",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [{
+              "id": "grep-t6-grep-payload-document-errors-complete",
+              "name": "grep",
+              "arguments": { "pattern": "documentErrors ScenarioMarker", "path": "document-errors", "include": "*.docx" },
+              "non_mutating_evidence": { "reason": "the grep only observes the generated broken documents" }
+            }]
+          }
+        },
+        { "label": "finish", "response": { "kind": "text", "content": "done" } }
+      ],
+      "expected_turns": ["call-tool", "finish"],
+      "compare_call_id": "grep-t6-grep-payload-document-errors-complete",
+      "metadata": {
+        "t6": {
+          "surface_id": "grep..payload.document_errors",
+          "owner": "grep",
+          "call_id": "grep-t6-grep-payload-document-errors-complete",
+          "fixture": "complete",
+          "expected_disclosure": "Couldn't search these documents:"
+        }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "grep/T6/grep-payload-document-errors/incomplete",
+      "tool": "grep",
+      "trajectory": "T6",
+      "execution": "standalone",
+      "auto": true,
+      "prompt": "Run the incomplete grep..payload.document_errors fixture.",
+      "fixture": "./fixture",
+      "turns": [
+        {
+          "label": "call-tool",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [{
+              "id": "grep-t6-grep-payload-document-errors-incomplete",
+              "name": "grep",
+              "arguments": { "pattern": "documentErrors ScenarioMarker", "path": "document-errors", "include": "*.docx" },
+              "non_mutating_evidence": { "reason": "the grep only observes the generated broken documents" }
+            }]
+          }
+        },
+        { "label": "finish", "response": { "kind": "text", "content": "done" } }
+      ],
+      "expected_turns": ["call-tool", "finish"],
+      "compare_call_id": "grep-t6-grep-payload-document-errors-incomplete",
+      "metadata": {
+        "t6": {
+          "surface_id": "grep..payload.document_errors",
+          "owner": "grep",
+          "call_id": "grep-t6-grep-payload-document-errors-incomplete",
+          "fixture": "incomplete",
+          "triggered_reason": "cap",
+          "expected_disclosure": "and 1 more"
+        }
+      }
+    },
+    {
+      "schema_version": 1,
       "id": "grep/T6/grep-payload-ignored-entries/complete",
       "tool": "grep",
       "trajectory": "T6",

@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Search skips files whose content is only in a cloud folder and says how many. Code search keeps its own small model beside an engine that brings one for text. Every row for files on the disk stays the same. The changed tool schemas are those of read, outline, zoom and grep."
+}

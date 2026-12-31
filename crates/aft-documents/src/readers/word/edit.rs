@@ -398,6 +398,7 @@ impl<'a> Plan<'a> {
                     .chain(part.blocks.iter().map(|edit| edit.span))
                     .collect();
                 let locations = structure::locations(&tree, positions, &wanted);
+                structure::keeps_a_paragraph(&tree, &part.blocks)?;
                 let mut patches = Patches::default();
                 let mut mirrors: BTreeMap<_, HashMap<_, _>> = BTreeMap::new();
                 let mut area_ids = None;
@@ -492,6 +493,9 @@ fn anchor<'a>(
                 return Ok(location);
             }
         }
+        // As a paragraph it would read back as asked, but in Word it would be a
+        // line of text with bars.
+        return Err(EditRefusal::NewTable);
     }
     previous
         .filter(|(_, line, _)| line.block == Block::Paragraph)
