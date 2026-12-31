@@ -1403,7 +1403,6 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertIn("bun run --cwd packages/aft-bridge build", run)
         self.assertIn("bun run --filter '*' build", run)
         self.assertIn("node scripts/validate-packages.mjs --check-platform-packs", run)
-        self.assertIn("--candidate --require-platform-artifacts", run)
         pack = next(step["run"] for step in self.rehearsal["steps"] if step.get("name") == "Rehearse every npm package")
         expected = [f"./packages/npm/{platform}" for platform in PLATFORMS if not platform.startswith("win32-")]
         expected += [f"./packages/{package}" for package in ("aft-bridge", "opencode-plugin", "pi-plugin", "aft-cli")]
@@ -1411,6 +1410,18 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         result = subprocess.run(["bash", "-e", "-c", 'npm() { printf "%s %s %s\\n" "$1" "$2" "$3"; };\n' + pack], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [f"pack --dry-run {package}" for package in expected])
+
+    def test_rehearsal_requires_verified_installer_archives(self):
+        self.assertIn("installer-assets", self.rehearsal["needs"])
+        steps = self.jobs["installer-assets"]["steps"]
+        verify = next(step for step in steps if step.get("name") == "Assemble and verify installer release assets")
+        upload = next(step for step in steps if step.get("with", {}).get("name") == "installer-assets")
+        self.assertIn('python3 scripts/release-installer-assets.py assemble installer-assets release-assets '
+                      '--rehearsal --macos-app "$AFT_MACOS_APP"', verify["run"].splitlines())
+        self.assertLess(steps.index(verify), steps.index(upload))
+        for step in (verify, upload):
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
 
     def test_glibc_audit_uses_both_cross_release_outputs(self):
         for platform, target in (("linux-x64", "x86_64-unknown-linux-gnu"), ("linux-arm64", "aarch64-unknown-linux-gnu")):

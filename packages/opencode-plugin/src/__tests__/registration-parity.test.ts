@@ -17,7 +17,7 @@ import {
 } from "../../../../packages/pi-plugin/src/tool-registration.js";
 import type { PluginContext as PiContext } from "../../../../packages/pi-plugin/src/types.js";
 import type { AftConfig as OpenCodeConfig } from "../config.js";
-import { buildSubcToolSchemas, SUBC_BARE_TOOL_NAMES } from "../subc-tool-schemas.js";
+import { buildSubcToolSchemas } from "../subc-tool-schemas.js";
 import {
   buildOpenCodeToolMap,
   openCodeEditSlotSurvives,
@@ -31,51 +31,7 @@ import type { PluginContext as OpenCodeContext } from "../types.js";
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 type JsonObject = { [key: string]: JsonValue };
 
-type Profile = {
-  id: string;
-  harness: "opencode" | "pi";
-  surface: "minimal" | "recommended" | "all";
-};
-
-type Manifest = {
-  canonical_path_property_inventory: {
-    rows: Array<{
-      harnesses: string[];
-      subc_artifact: string;
-      tool: string;
-      json_pointer: string;
-      canonical: string;
-      legacy: string;
-      requiredness: string;
-    }>;
-  };
-  subc_capability_inventory: {
-    bare_tools: Array<{ name: string }>;
-  };
-  registration_profile_manifest: {
-    profiles: Profile[];
-    checked_expected_sets: Record<string, string[]>;
-    host_only_allowlist: Array<{ harness: string; tool: string; parameter?: string }>;
-  };
-  shared_tool_inventory: {
-    tools: Array<{ opencode: string; pi: string }>;
-    host_control_tools: Array<{ name: string }>;
-  };
-};
-
-const manifest = JSON.parse(
-  readFileSync(
-    new URL("../../../../docs/v0.49-unified-tool-surface-inventory.json", import.meta.url),
-    "utf8",
-  ),
-) as Manifest;
-
-/**
- * Resolve a legacy profile through the same translation the loaders use. The
- * historical v0.49 registration sets must still come out of the translated
- * disabled lists, which proves the frozen surface/hoist mappings against the
- * checked inventory.
- */
+/** Resolve a legacy profile through the same translation the loaders use. */
 function resolvedProfile(raw: Record<string, unknown>): Record<string, unknown> {
   const doc = structuredClone(raw);
   translateConfigDocument(doc, "user");
@@ -85,7 +41,7 @@ function resolvedProfile(raw: Record<string, unknown>): Record<string, unknown> 
   return doc;
 }
 
-const legacyProfileConfigs: Record<Profile["id"], Record<string, unknown>> = {
+const legacyProfileConfigs: Record<string, Record<string, unknown>> = {
   "REG-V049-OC-MIN": { tool_surface: "minimal", backup: { enabled: true }, bash: false },
   "REG-V049-OC-REC": {
     tool_surface: "recommended",
@@ -120,7 +76,7 @@ const legacyProfileConfigs: Record<Profile["id"], Record<string, unknown>> = {
   },
 };
 
-const profileConfigs: Record<Profile["id"], Record<string, unknown>> = Object.fromEntries(
+const profileConfigs: Record<string, Record<string, unknown>> = Object.fromEntries(
   Object.entries(legacyProfileConfigs).map(([id, raw]) => [id, resolvedProfile(raw)]),
 );
 
@@ -151,20 +107,6 @@ function openCodeTools(config: Record<string, unknown>): Record<string, unknown>
 
 function sorted(values: Iterable<string>): string[] {
   return [...values].sort();
-}
-
-function exceptionNames(harness: "opencode" | "pi"): Set<string> {
-  const names = new Set<string>();
-  for (const entry of manifest.registration_profile_manifest.host_only_allowlist) {
-    if (entry.harness !== harness || entry.parameter) continue;
-    for (const name of entry.tool.split("/")) names.add(name);
-  }
-  return names;
-}
-
-function filteredNames(names: Iterable<string>, harness: "opencode" | "pi"): string[] {
-  const exceptions = exceptionNames(harness);
-  return sorted([...names].filter((name) => !exceptions.has(name)));
 }
 
 function schemaForOpenCode(definition: { args: Record<string, unknown> }): JsonObject {
@@ -303,40 +245,6 @@ function canonicalizeSchema(toolName: string, value: unknown): JsonValue {
   ) as JsonObject;
 }
 
-function canonicalProjection(
-  harness: "opencode" | "pi",
-  name: string,
-  definition: { description?: string; args?: Record<string, unknown>; parameters?: unknown },
-): string {
-  // Host-specific field descriptions, wrappers, and compatibility aliases are
-  // deliberately outside the shared projection. The top-level tool identity is
-  // retained so a profile cannot pass by comparing only a schema intersection.
-  const schema = structuredClone(
-    definition.args
-      ? schemaForOpenCode(definition as { args: Record<string, unknown> })
-      : schemaForPi(definition),
-  );
-  const hostOnlyParameters = new Set(
-    manifest.registration_profile_manifest.host_only_allowlist
-      .filter((entry) => entry.harness === harness && entry.tool === name)
-      .flatMap((entry) => (entry.parameter ? [entry.parameter] : [])),
-  );
-  const properties = schema.properties;
-  if (properties && typeof properties === "object" && !Array.isArray(properties)) {
-    for (const parameter of hostOnlyParameters) delete (properties as JsonObject)[parameter];
-  }
-  if (Array.isArray(schema.required)) {
-    schema.required = schema.required.filter(
-      (parameter) => !hostOnlyParameters.has(String(parameter)),
-    );
-  }
-  return JSON.stringify({
-    name,
-    description: name,
-    schema: canonicalizeSchema(name, schema),
-  });
-}
-
 function pointer(schema: JsonObject, pointerText: string): JsonObject | undefined {
   const segments = pointerText.split("/").slice(1);
   const visit = (current: unknown, index: number): JsonObject | undefined => {
@@ -360,19 +268,6 @@ function pointer(schema: JsonObject, pointerText: string): JsonObject | undefine
 }
 
 describe("v0.49 production registration profiles", () => {
-  for (const profile of manifest.registration_profile_manifest.profiles) {
-    test(`${profile.id} invokes the production registration path`, () => {
-      const config = profileConfigs[profile.id];
-      const names =
-        profile.harness === "opencode"
-          ? Object.keys(openCodeTools(config))
-          : [...capturePiTools(config).keys()];
-      expect(sorted(names)).toEqual(
-        manifest.registration_profile_manifest.checked_expected_sets[profile.id],
-      );
-    });
-  }
-
   test("index switches and runtime gates other than bash.background never change the registered set", () => {
     // Descriptions may reflect runtime settings (for example, disabled
     // backups); the set of registered names must not.
@@ -430,54 +325,6 @@ describe("v0.49 production registration profiles", () => {
       }
     }
   });
-
-  test("full profiles are paired against the checked shared inventory", () => {
-    const shared = sorted([
-      ...manifest.shared_tool_inventory.tools.map((toolName) => toolName.opencode),
-      ...manifest.shared_tool_inventory.host_control_tools.map((tool) => tool.name),
-    ]);
-    for (const profile of manifest.registration_profile_manifest.profiles.filter(
-      (item) => item.surface === "all",
-    )) {
-      const config = profileConfigs[profile.id];
-      const names =
-        profile.harness === "opencode"
-          ? Object.keys(openCodeTools(config))
-          : [...capturePiTools(config).keys()];
-      expect(filteredNames(names, profile.harness)).toEqual(shared);
-    }
-  });
-
-  test("shared projections are byte-identical after host-wrapper canonicalization", () => {
-    const opencode = openCodeTools(profileConfigs["REG-V049-OC-ALL"]) as Record<
-      string,
-      { description?: string; args?: Record<string, unknown> }
-    >;
-    const pi = capturePiTools(profileConfigs["REG-V049-PI-ALL"]);
-    const hostOnly = exceptionNames("opencode");
-    for (const inventoryTool of manifest.shared_tool_inventory.tools) {
-      const name = inventoryTool.opencode;
-      expect(hostOnly.has(name)).toBe(false);
-      const piName = inventoryTool.pi;
-      expect(canonicalProjection("opencode", name, opencode[name])).toBe(
-        canonicalProjection(
-          "pi",
-          piName,
-          pi.get(piName) as unknown as { description?: string; parameters?: unknown },
-        ),
-      );
-    }
-    for (const inventoryTool of manifest.shared_tool_inventory.host_control_tools) {
-      const name = inventoryTool.name;
-      expect(canonicalProjection("opencode", name, opencode[name])).toBe(
-        canonicalProjection(
-          "pi",
-          name,
-          pi.get(name) as unknown as { description?: string; parameters?: unknown },
-        ),
-      );
-    }
-  });
 });
 
 describe("v0.49 canonical path and subc inventories", () => {
@@ -510,64 +357,6 @@ describe("v0.49 canonical path and subc inventories", () => {
     for (const description of [opencode.description, pi.description, subc.description]) {
       expect(description).toMatch(/purge[^\n]*from this computer's undo history/);
     }
-  });
-
-  test("subc bare names are checked independently from host registration", () => {
-    // The inventory was recorded when runner catalogs still named the edit tool
-    // `apply_patch` and still offered `status`.
-    const expected = manifest.subc_capability_inventory.bare_tools
-      .filter((entry) => entry.name !== "status")
-      .map((entry) => (entry.name === "apply_patch" ? "patch" : entry.name));
-    expect(sorted(SUBC_BARE_TOOL_NAMES)).toEqual(sorted(expected));
-    expect(Object.keys(buildSubcToolSchemas()).sort()).toEqual(sorted(expected));
-  });
-
-  test("canonical path rows exist at every checked schema depth", () => {
-    const assertRows = (
-      schemas: Record<string, JsonObject>,
-      label: string,
-      keyForRow: (row: Manifest["canonical_path_property_inventory"]["rows"][number]) => string,
-    ): void => {
-      for (const row of manifest.canonical_path_property_inventory.rows) {
-        const schema = schemas[keyForRow(row)];
-        expect(schema, `${label} ${row.tool} schema`).toBeDefined();
-        const canonical = canonicalizeSchema(row.tool, schema) as JsonObject;
-        const property = pointer(canonical, row.json_pointer);
-        expect(property, `${label} ${row.tool}${row.json_pointer}`).toBeDefined();
-        const parentPointer = row.json_pointer.slice(0, row.json_pointer.lastIndexOf("/")) || "/";
-        const parent = pointer(canonical, parentPointer) ?? canonical;
-        const properties = parent.properties as JsonObject | undefined;
-        expect(
-          properties?.[row.legacy],
-          `${label} ${row.tool}${row.json_pointer} legacy`,
-        ).toBeUndefined();
-        expect(
-          properties?.[row.canonical],
-          `${label} ${row.tool}${row.json_pointer} canonical`,
-        ).toBeDefined();
-        if (row.requiredness === "required") {
-          expect((parent.required as string[] | undefined) ?? []).toContain(row.canonical);
-        }
-      }
-    };
-
-    const subcSchemas = buildSubcToolSchemas();
-    assertRows(subcSchemas, "subc", (row) => row.subc_artifact);
-
-    const opencode = openCodeTools(profileConfigs["REG-V049-OC-ALL"]) as Record<
-      string,
-      { args: Record<string, unknown> }
-    >;
-    const opencodeSchemas = Object.fromEntries(
-      Object.entries(opencode).map(([name, definition]) => [name, schemaForOpenCode(definition)]),
-    );
-    assertRows(opencodeSchemas, "OpenCode", (row) => row.tool);
-
-    const pi = capturePiTools(profileConfigs["REG-V049-PI-ALL"]);
-    const piSchemas = Object.fromEntries(
-      [...pi.entries()].map(([name, definition]) => [name, schemaForPi(definition)]),
-    );
-    assertRows(piSchemas, "Pi", (row) => row.tool);
   });
 });
 

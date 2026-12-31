@@ -229,7 +229,7 @@ class TestedRunTests(unittest.TestCase):
     def test_a_rehearsal_of_publishing_is_no_candidate(self) -> None:
         self.add_run(1)
         self.add_run(2, self.merge)
-        self.state["artifacts"]["2"] = [{"id": 1, "name": f"governed-publication-{TAG}", "expired": False}]
+        self.state["artifacts"]["2"] = [{"id": 1, "name": "rehearsal-report", "expired": False}]
         self.assert_found(self.ask(), 1, self.tested)
         # The run that asks isn't reported as an unfinished build of the source.
         self.state["runs"].clear()

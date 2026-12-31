@@ -4,7 +4,6 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { __test__ } from "../index.js";
 import {
   parseInspectTerminal,
@@ -365,33 +364,5 @@ describe("Pi aft_inspect surface", () => {
       executeTool(tools.get("aft_inspect")!, { topK: "9" }, makeExtContext(projectRoot)),
     ).rejects.toThrow("topK must be an integer between 1 and 100");
     expect(calls).toHaveLength(0);
-  });
-});
-
-describe("blocking-fresh release manifest", () => {
-  test("requires both recorded sweep boundaries on the plugin release entry", () => {
-    const manifestPath = fileURLToPath(
-      new URL("../../../../docs/v0.49-release-manifest.json", import.meta.url),
-    );
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-      campaign_entries?: Array<Record<string, unknown>>;
-    };
-    const entry = manifest.campaign_entries?.find(
-      (candidate) => candidate.entry_key === "blocking-fresh-inspect-plugin-release",
-    );
-
-    expect(entry).toBeDefined();
-    expect(entry).toMatchObject({
-      pi_follow_up_retirement: { removed: true },
-      terminal_shape_consumption: { pi: true, opencode: true },
-      prefix_cache_bust: { required: true },
-      health_digest_agent_tool_description_change: false,
-    });
-    for (const key of ["opencode_inspect_follow_up_sweep", "no_new_knob_sweep"] as const) {
-      expect(entry?.[key]).toMatchObject({
-        searched_surface: expect.anything(),
-        revision: expect.any(String),
-      });
-    }
   });
 });

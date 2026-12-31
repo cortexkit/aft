@@ -26,9 +26,7 @@
     "bench:aft-search:local": "cd benchmarks/aft-search && python3 run.py",
     "bench:aft-search": "docker compose -f benchmarks/aft-search/docker-compose.yml run --rm aft-search",
     "bench:codegraph-replication:docker": "docker compose -f benchmarks/codegraph-replication/docker-compose.yml run --rm codegraph-replication",
-    "test:unit": "bun run --filter './packages/*' test:unit",
-    "audit:v049:surface": "bun scripts/audit-v049-agent-surface.ts",
-    "release:gate:v049": "node scripts/release-gate-v049.mjs"
+    "test:unit": "bun run --filter './packages/*' test:unit"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.7",

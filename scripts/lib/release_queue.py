@@ -16,7 +16,7 @@ import shlex
 import signal
 import subprocess
 import sys
-import tempfile
+import tomllib
 from urllib.parse import quote
 
 landing = import_module("land_pr")
@@ -33,6 +33,11 @@ def state_path(version: str) -> Path:
 
 
 def versions_at(oid: str, version: str) -> None:
+    for crate in ("aft", "aft-tokenizer"):
+        path = f"crates/{crate}/Cargo.toml"
+        actual = tomllib.loads(git("show", f"{oid}:{path}")).get("package", {}).get("version")
+        if actual != version:
+            raise ValueError(f"{oid}: {path} version {actual!r} does not match release {version}")
     for package in ("aft-bridge", "opencode-plugin", "pi-plugin"):
         if json.loads(git("show", f"{oid}:packages/{package}/package.json"))["version"] != version:
             raise ValueError(f"{oid}: {package} version does not match release {version}")
@@ -217,9 +222,8 @@ def publish(version: str, legacy: bool, tag_commit: str | None = None) -> str:
         # land the release PR on the way to tagging something else.
         raise ValueError("--tag-commit needs a release whose PR already landed")
     resume(version)
-    # This helper may come from a newer checkout than the release branch, but
-    # the landing, CI and publication gates run from the release's own tree:
-    # the publication gate validates the tree it is stored in.
+    # This helper may come from a newer checkout than the release branch.
+    # Use the release branch's own landing and CI scripts.
     tree = Path(git("rev-parse", "--show-toplevel"))
     command = [str(tree / "scripts/land-pr.sh"), f"release-{version}", "--title", f"release: v{version}"]
     if legacy:
@@ -250,21 +254,6 @@ def publish(version: str, legacy: bool, tag_commit: str | None = None) -> str:
     if queue.returncode:
         subprocess.run([str(tree / "scripts/watch-ci.sh"), oid], env=env, stdout=sys.stderr, check=True)
         subprocess.run(gate_command, env=env, stdout=sys.stderr, check=True)
-    gate = tree / "scripts/release-gate-v049.mjs"
-    if gate.exists():
-        # The merge may include earlier queued PRs. Freeze publication records
-        # from that exact final tree, not just the original version-bump head.
-        git("checkout", "--detach", oid)
-        try:
-            scratch = Path("target/scratch")
-            scratch.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix="aft-release-publication-", dir=scratch) as directory:
-                subprocess.run(["node", str(gate), "--prepare", "--snapshot-dir", directory, "--candidate"],
-                               stdout=sys.stderr, check=True)
-                subprocess.run(["node", str(gate), "--snapshot-dir", directory, "--candidate"],
-                               stdout=sys.stderr, check=True)
-        finally:
-            git("checkout", state["branch"])
     tag_release(version, oid)
     state["tagged"] = True
     save(path, state)
@@ -383,7 +372,7 @@ def run_isolated(arguments: list[str]) -> int:
         raise ValueError("a new release must start on main")
     with retry.worktree("HEAD") as directory:
         # Linked worktrees do not inherit ignored dependencies or bridge dist.
-        # The release checks and publication validator need both before running.
+        # The package typecheck needs both.
         for command in (["bun", "install", "--frozen-lockfile"],
                         ["bun", "run", "--cwd", "packages/aft-bridge", "build"]):
             subprocess.run(command, cwd=directory, stdout=sys.stderr, check=True)

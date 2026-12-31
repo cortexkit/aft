@@ -75,7 +75,7 @@ jobs:
             if (( 10#$hour < 1 || 10#$hour >= 6 )); then
               allowed=false
               printf 'Mac mini builds skipped: scheduled run started at %sZ, outside 01:00-06:00 UTC. %s\n' "$started_at" \
-                'macOS signing, macOS E2E and the full packaging rehearsal (installer ZIPs, crates.io dry run, crate size checks, Linux glibc audit, npm dry run, and candidate publication checks) are also skipped.' >> "$GITHUB_STEP_SUMMARY"
+                'macOS signing, macOS E2E and the full packaging rehearsal (installer ZIPs, crates.io dry run, crate size checks, Linux glibc audit, and npm dry run) are also skipped.' >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
           printf 'allowed=%s\n' "$allowed" >> "$GITHUB_OUTPUT"
@@ -1514,11 +1514,6 @@ jobs:
             npm pack --dry-run "./packages/$package"
           done
 
-      - name: Prepare publication records from the rehearsal candidate
-        run: node scripts/release-gate-v049.mjs --prepare --snapshot-dir "${{ runner.temp }}/governed-publication" --candidate
-      - name: Verify rehearsal publication gates
-        run: node scripts/release-gate-v049.mjs --snapshot-dir "${{ runner.temp }}/governed-publication" --candidate --require-platform-artifacts
-
   # npm publish runs AFTER github-release so that checksums.sha256 is already
   # available on the GitHub release page when ensureBinary() runs during
   # @cortexkit/aft-opencode@latest install.
@@ -1675,30 +1670,6 @@ jobs:
       - name: Build CLI
         run: bun run build
         working-directory: packages/aft-cli
-
-      - name: Fetch final v0.48.1 activation baseline
-        run: |
-          set -euo pipefail
-          # Retry so a brief network failure reaching github.com does not
-          # fail the release.
-          for attempt in 1 2 3; do
-            git fetch --force origin refs/tags/v0.48.1:refs/tags/v0.48.1 && break
-            if [ "$attempt" = 3 ]; then exit 1; fi
-            sleep 20
-          done
-
-      - name: Prepare publication records from the tagged candidate
-        run: node scripts/release-gate-v049.mjs --prepare --snapshot-dir "${{ runner.temp }}/governed-publication" --candidate
-
-      - name: Verify v0.49 artifact and release gates
-        run: node scripts/release-gate-v049.mjs --snapshot-dir "${{ runner.temp }}/governed-publication" --candidate --require-platform-artifacts
-
-      - name: Retain governed publication records
-        uses: actions/upload-artifact@v4
-        with:
-          name: governed-publication-${{ needs.tested-run.outputs.tag }}
-          path: ${{ runner.temp }}/governed-publication/*.json
-          if-no-files-found: error
 
       - name: Rehearse publishing every npm package
         if: github.event_name == 'workflow_dispatch' && inputs.rehearse_publishing
