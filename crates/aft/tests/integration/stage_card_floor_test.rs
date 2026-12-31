@@ -213,7 +213,7 @@ fn stage_card_executes_candidates_under_ckdev_names() {
     );
     assert!(
         signature.contains(r#"cp "$binary" "$work/ckdev-aft""#)
-            && signature.contains(r#""$work/ckdev-aft" warmup"#),
+            && signature.contains(r#""$helper" onnx "$work/ckdev-aft" "$work""#),
         "the ONNX smoke test must execute a ckdev copy"
     );
 }
