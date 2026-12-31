@@ -53,9 +53,6 @@ impl OpenDocument {
             let Some(format) = Format::detect(&path, &bytes) else {
                 return Ok(Prepared::NotDocument);
             };
-            if !format.has_reader() {
-                return Ok(Prepared::Refused(format, DocumentError::NotSupported));
-            }
             let limit = Limits::default().file_bytes;
             if self.size > limit {
                 return Ok(Prepared::Refused(
@@ -118,14 +115,17 @@ impl Prepared {
                         Ok(None) => return None,
                         // A reader launch failure says nothing about the document.
                         // Do not turn it into a refusal for all future calls.
-                        Err(_) => reader.known(cache, format, &content)?,
+                        Err(DocumentError::ReaderEnded { .. }) => {
+                            reader.known(cache, format, &content)?
+                        }
+                        Err(error) => Err(error),
                     },
                 };
-                Some(DocumentIdentity::from_content(
-                    format,
-                    content,
-                    answer.err(),
-                ))
+                // Reader exits expire with their saved text result, not with the file stamp.
+                let failure = answer
+                    .err()
+                    .filter(|error| !matches!(error, DocumentError::ReaderEnded { .. }));
+                Some(DocumentIdentity::from_content(format, content, failure))
             }
         }
     }

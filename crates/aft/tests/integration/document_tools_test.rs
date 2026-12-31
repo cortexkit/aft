@@ -127,7 +127,7 @@ fn document_grep_in_git_requires_a_named_extension_and_verifies_pdf_magic() {
     let word_path = root.path().join("notes.docx");
     std::fs::write(&word_path, word()).unwrap();
     std::fs::write(root.path().join("fake.pdf"), "not a document at all\n").unwrap();
-    let pdf = root.path().join("real.pdf");
+    let pdf = root.path().join("broken.pdf");
     std::fs::write(&pdf, b"%PDF-1.7\nsynthetic PDF marker only\n").unwrap();
     let mut aft = AftProcess::spawn();
     configure_grep(&mut aft, root.path(), false, &[]);
@@ -152,9 +152,52 @@ fn document_grep_in_git_requires_a_named_extension_and_verifies_pdf_magic() {
     assert!(response["matches"][0].get("place").is_none());
     assert_eq!(response["documents_unreadable"], 1, "{response}");
     assert!(
-        response["text"].as_str().unwrap().contains("real.pdf:"),
+        response["text"].as_str().unwrap().contains("broken.pdf:"),
         "{response}"
     );
+}
+
+#[test]
+fn document_tools_extract_pdf_text_and_identify_its_page() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("telescope.pdf");
+    std::fs::write(&path, include_bytes!("../fixtures/document-two-pages.pdf")).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root.path(), false, &[]);
+
+    let read = aft.send(&json!({"id":"pdf-read", "command":"read", "file":path}).to_string());
+    assert_eq!(read["kind"], "document", "{read}");
+    assert_eq!(read["format"], "pdf", "{read}");
+    assert!(read.get("attachments").is_none(), "{read}");
+    let text = read["content"].as_str().unwrap();
+    assert!(
+        text.contains("── page 2 ──") && text.contains("A copper telescope"),
+        "{read}"
+    );
+
+    let outline =
+        aft.send(&json!({"id":"pdf-outline", "command":"outline", "file":path}).to_string());
+    assert_eq!(outline["kind"], "document", "{outline}");
+    let structure = outline["text"].as_str().unwrap();
+    assert!(
+        structure.contains("page 1") && structure.contains("page 2"),
+        "{outline}"
+    );
+
+    let zoom = aft.send(
+        &json!({"id":"pdf-zoom", "command":"zoom", "file":path, "symbols":"page 2"}).to_string(),
+    );
+    assert_eq!(zoom["kind"], "document", "{zoom}");
+    let page = zoom["content"].as_str().unwrap();
+    assert!(
+        page.contains("A copper telescope") && !page.contains("the launch"),
+        "{zoom}"
+    );
+
+    let hit = grep(&mut aft, "copper telescope", json!({}));
+    assert_eq!(hit["total_matches"], 1, "{hit}");
+    assert_eq!(hit["matches"][0]["place"], "page 2", "{hit}");
+    assert!(hit["text"].as_str().unwrap().contains("[page 2]"), "{hit}");
 }
 
 #[test]

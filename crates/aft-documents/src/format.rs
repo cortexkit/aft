@@ -67,12 +67,10 @@ impl Format {
     /// The version of what a reader puts out. A higher one makes AFT read a file
     /// again whose text it has kept.
     pub fn version(self) -> u32 {
-        2
-    }
-
-    /// Whether this build has an extractor for this format.
-    pub fn has_reader(self) -> bool {
-        !matches!(self, Self::Pdf)
+        match self {
+            Self::Pdf => 3,
+            _ => 2,
+        }
     }
 
     /// "an Excel file", for a sentence.

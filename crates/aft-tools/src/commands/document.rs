@@ -83,12 +83,8 @@ impl Input {
 
     pub(crate) fn resolve(self, root: &Path, mode: Mode) -> Outcome {
         if self.oversized {
-            return Outcome::Error(if self.format.has_reader() {
-                DocumentError::FileTooLarge {
-                    limit: Limits::default().file_bytes,
-                }
-            } else {
-                DocumentError::NotSupported
+            return Outcome::Error(DocumentError::FileTooLarge {
+                limit: Limits::default().file_bytes,
             });
         }
         let reader = DocumentReader::global();

@@ -75,9 +75,6 @@ impl DocumentReader {
         bytes: Vec<u8>,
         deadline: Instant,
     ) -> Result<Option<Arc<DocumentText>>, DocumentError> {
-        if !format.has_reader() {
-            return Err(DocumentError::NotSupported);
-        }
         let limits = Limits::default();
         let request = wire::Request { format, limits };
         let key = Key::new(root, format, content);
