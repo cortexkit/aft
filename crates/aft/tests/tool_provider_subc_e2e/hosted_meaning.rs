@@ -30,6 +30,7 @@ pub(super) async fn check_route(harness: &str, worker: bool) {
     )
     .await
     .expect("bind daemon-owned project scope");
+    let mut last_status = Value::Null;
     let readiness = if worker {
         start_embedding.send(()).unwrap();
         None
@@ -55,10 +56,11 @@ pub(super) async fn check_route(harness: &str, worker: bool) {
             tokio::time::timeout(Duration::from_secs(25), async {
                 while let Some(push) = pushes.recv().await {
                     let event: Value = serde_json::from_slice(&push.body).unwrap();
-                    if event["type"] == "status_changed"
-                        && event["snapshot"]["semantic_index"]["status"] == "ready"
-                    {
-                        return true;
+                    if event["type"] == "status_changed" {
+                        last_status = event["snapshot"]["semantic_index"]["status"].clone();
+                        if last_status == "ready" {
+                            return true;
+                        }
                     }
                 }
                 false
@@ -106,7 +108,7 @@ pub(super) async fn check_route(harness: &str, worker: bool) {
         );
         assert!(
             matches!(readiness, Some(Ok(true))),
-            "{harness} readiness push"
+            "{harness} readiness push (last semantic status: {last_status})"
         );
         assert!(mock.calls.queries.load(Ordering::Relaxed) > 0, "{search}");
     }

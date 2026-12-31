@@ -346,7 +346,6 @@ fn prepare_hermetic_home(home: &Path) -> PathBuf {
                 "program": image,
                 "args": [],
                 "enabled": true,
-                "registration_channel": true,
                 "env": module_env,
             }, "aft-test-scope-owner": {
                 "program": option_env!("CARGO_BIN_EXE_aft-test-scope-owner")
