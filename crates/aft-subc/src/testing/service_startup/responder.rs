@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use subc_client_rs::config::{ConfigGetReply, ConfigGetRequest, ConfigStatus, ConfigView};
 use subc_control::{ScopeWatchRequest, ScopeWatchResponse, ScopeWatchState, ScopeWatchStatus};
 use subc_protocol::config::{
-    ConfigAppliedReply, ConfigAppliedRequest, ConfigChanged, ConfigLayer, ConfigLayerSnapshot,
+    left_out_codes, ConfigAppliedReply, ConfigAppliedRequest, ConfigChanged, ConfigLayer,
+    ConfigLayerSnapshot, ConfigLeftOut,
 };
 use subc_protocol::scope::{ScopeStamp, ScopeStatus};
 use subc_protocol::session::{ModuleControlRequestFromModule, ModuleControlResponseToModule};
@@ -65,7 +66,8 @@ impl ServiceResponder {
         .expect("settings changed frame")
     }
 
-    pub fn settings_pending(&self) -> bool {
+    #[cfg(test)]
+    fn settings_pending(&self) -> bool {
         !self.pending_settings.is_empty()
     }
 
@@ -211,8 +213,15 @@ impl ServiceResponder {
         let mut effective = json!({});
         let mut sources = BTreeMap::new();
         let mut layers = Vec::new();
+        let mut left_out = Vec::new();
         for (path, layer) in files {
-            if let Some((bytes, doc)) = read_config(path) {
+            if let Some((mut bytes, mut doc)) = read_config(path) {
+                if layer == ConfigLayer::Project {
+                    omit_user_settings(&mut doc, &mut left_out);
+                    if !left_out.is_empty() {
+                        bytes = serde_json::to_vec(&doc).unwrap();
+                    }
+                }
                 overlay(
                     &mut effective,
                     doc,
@@ -249,6 +258,7 @@ impl ServiceResponder {
         );
         view.project_id = request.project_id;
         view.attempt = pending;
+        view.left_out = left_out;
         (
             FrameType::Response,
             if pending.is_some() {
@@ -328,6 +338,43 @@ fn read_config(path: &Path) -> Option<(Vec<u8>, Value)> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => panic!("reading fixture settings {}: {error}", path.display()),
+    }
+}
+
+// Match the service's project view for the user-only settings exercised by
+// these fixtures: leave them out of both the view and the delivered file.
+fn omit_user_settings(doc: &mut Value, left_out: &mut Vec<ConfigLeftOut>) {
+    fn omit(block: &mut Value, prefix: &str, left_out: &mut Vec<ConfigLeftOut>) {
+        let Some(block) = block.as_object_mut() else {
+            return;
+        };
+        let mut record = |path| {
+            left_out.push(ConfigLeftOut::new(
+                format!("{prefix}{path}"),
+                ConfigLayer::Project,
+                left_out_codes::NOT_ALLOWED,
+                "A project's file can't set this, so it isn't used.",
+            ))
+        };
+        if block.remove("disabled_tools").is_some() {
+            record("/disabled_tools");
+        }
+        if let Some(sandbox) = block.get_mut("sandbox").and_then(Value::as_object_mut) {
+            if sandbox.remove("read_deny").is_some() {
+                record("/sandbox/read_deny");
+            }
+        }
+    }
+
+    omit(doc, "", left_out);
+    if let Some(harnesses) = doc.get_mut("harnesses").and_then(Value::as_object_mut) {
+        for (harness, block) in harnesses {
+            let prefix = format!(
+                "/harnesses/{}",
+                harness.replace('~', "~0").replace('/', "~1")
+            );
+            omit(block, &prefix, left_out);
+        }
     }
 }
 
@@ -464,6 +511,96 @@ mod tests {
         assert!(!watch.header.flags.is_last());
         let body: Value = serde_json::from_slice(&watch.body).unwrap();
         assert_eq!(body["scopes"][0]["status"], "live");
+    }
+
+    #[test]
+    fn service_responder_names_project_settings_that_only_users_can_set() {
+        use subc_config::{Layer, LayerValue, MisfitKind, Schema, ValidationContext};
+
+        let project = tempfile::tempdir().unwrap();
+        let config = project_config_path(project.path());
+        std::fs::create_dir(config.parent().unwrap()).unwrap();
+        let user_file = project.path().join("user.jsonc");
+        let private = project.path().join("private");
+        let user_doc = json!({
+            "disabled_tools": ["read"], "sandbox": {"read_deny": [private]},
+        });
+        let project_doc = json!({
+            "disabled_tools": ["grep"], "sandbox": {"read_deny": [project.path()]},
+            "indexes": {"callgraph": false},
+        });
+        std::fs::write(&user_file, user_doc.to_string()).unwrap();
+        std::fs::write(&config, project_doc.to_string()).unwrap();
+        let mut service = ServiceResponder::default();
+        service
+            .response(
+                &request(json!({"op":"config.declare","user_file":user_file})),
+                &[],
+            )
+            .unwrap();
+        service.observe_bind(&json!({"op":"route.bind","scope":{
+            "owner":{"kind":"direct"},"ref":"chat","scope_epoch":1,"kind":"head",
+            "project_id":"project","workdir":project.path(),"owner_authorized":true,
+        }}));
+        let get = service
+            .response(
+                &request(json!({"op":"config.get","project_id":"project"})),
+                &[],
+            )
+            .unwrap();
+        let view = serde_json::from_slice::<ConfigGetReply>(&get.body)
+            .unwrap()
+            .active
+            .unwrap();
+        assert_eq!(
+            view.effective,
+            json!({
+                "disabled_tools": ["read"], "sandbox": {"read_deny": [private]},
+                "indexes": {"callgraph": false},
+            })
+        );
+        let snapshot: Value =
+            serde_json::from_slice(view.layers[1].bytes.as_deref().unwrap()).unwrap();
+        assert!(snapshot.get("disabled_tools").is_none());
+        assert!(snapshot.pointer("/sandbox/read_deny").is_none());
+        let mut unused: Vec<_> = view
+            .left_out
+            .iter()
+            .map(|row| {
+                assert_eq!(row.layer, ConfigLayer::Project);
+                (row.path.as_str(), row.code.as_str())
+            })
+            .collect();
+        unused.sort_unstable();
+        assert_eq!(
+            unused,
+            [
+                ("/disabled_tools", "not_allowed"),
+                ("/sandbox/read_deny", "not_allowed")
+            ]
+        );
+
+        // Check the fixture against the project's fit in the published schema,
+        // using the same operation as the service's project settings reader.
+        let fit = Schema::new(crate::config_live::schema::settings_declaration())
+            .unwrap()
+            .fit_project(
+                &[LayerValue::new(Layer::User, user_doc)],
+                &project_doc,
+                &ValidationContext::new("aft", Some("project".into())),
+                &|_| false,
+            )
+            .unwrap();
+        let mut fit_paths: Vec<_> = fit
+            .left_out
+            .iter()
+            .map(|row| {
+                assert_eq!(row.kind, MisfitKind::NotAllowed);
+                row.path.as_str()
+            })
+            .collect();
+        fit_paths.sort_unstable();
+        assert_eq!(fit_paths, ["/disabled_tools", "/sandbox/read_deny"]);
     }
 
     #[test]

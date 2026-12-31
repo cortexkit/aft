@@ -234,6 +234,24 @@ async fn bind_route_as(
     principal: Principal,
     v1: bool,
 ) {
+    bind_route_as_harness(
+        stream, root, channel, mode, scope, session, principal, v1, "runner",
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bind_route_as_harness(
+    stream: &mut tokio::net::TcpStream,
+    root: &Path,
+    channel: u16,
+    mode: Option<subc_protocol::call_mode::CallMode>,
+    scope: Option<subc_protocol::scope::ScopeStamp>,
+    session: &str,
+    principal: Principal,
+    v1: bool,
+    harness: &str,
+) {
     let config_path = root.join(".cortexkit/aft.jsonc");
     std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     if !config_path.exists() {
@@ -253,7 +271,7 @@ async fn bind_route_as(
             target: RouteTarget::ToolProvider {
                 module_id: "aft".into(),
             },
-            identity: BindIdentity::new("runner", session),
+            identity: BindIdentity::new(harness, session),
             principal: Some(principal),
             consumer_capabilities: None,
             admission_facts: Default::default(),
@@ -1497,20 +1515,36 @@ fn codemode_path_outside_head_root_or_denied_by_head_policy_is_refused() {
         "codemode-head-policy",
         Duration::from_secs(30),
         |input| async move {
-            // The head restricts itself to its root and denies one path in it.
+            // Only the head's harness denies the path. The run's own settings
+            // must not be enough to explain the refusal.
+            let secret = input.root1.join("secret.txt");
             std::fs::write(
                 &input.user_config_path,
-                serde_json::to_vec(&json!({"file_access": {"outside_project": "refuse"}})).unwrap(),
+                serde_json::to_vec(&json!({
+                    "file_access": {"outside_project": "refuse"},
+                    "harnesses": {"opencode": {"sandbox": {"read_deny": [&secret]}}},
+                }))
+                .unwrap(),
             )
             .unwrap();
             let mut daemon = open_scope_daemon_session(input).await;
-            let secret = daemon.root1.join("secret.txt");
-            write_project_config(&daemon.root1, json!({"sandbox": {"read_deny": [&secret]}}));
+            write_project_config(&daemon.root1, json!({}));
             write_project_config(&daemon.root2, json!({}));
             std::fs::write(daemon.root1.join("inside.txt"), "inside-head-root").unwrap();
             std::fs::write(&secret, "denied-by-head-policy").unwrap();
             std::fs::write(daemon.root2.join("program.txt"), "program-root-file").unwrap();
-            bind_head(&mut daemon.stream, &daemon.root1, 1, "head-session").await;
+            bind_route_as_harness(
+                &mut daemon.stream,
+                &daemon.root1,
+                1,
+                Some(subc_protocol::call_mode::CallMode::Classic),
+                Some(head_stamp("agent-a")),
+                "head-session",
+                Principal::Direct,
+                false,
+                "opencode",
+            )
+            .await;
             // The run's own bind names root2; that is configuration, not authority.
             bind_run(&mut daemon.stream, &daemon.root2, 2, stamp()).await;
             named_call(
