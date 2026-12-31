@@ -13,8 +13,8 @@ use zip::ZipArchive;
 
 use crate::{DocumentError, GapKind, Limits, TextBuilder};
 
-pub(crate) use render::Line;
-pub(crate) use xml::{Content, Node, Ns, Tree};
+pub(crate) use render::{Line, Origin, Piece, RunKind};
+pub(crate) use xml::{Content, Node, Ns, Positions, Span, Tree};
 
 pub(crate) type Result<T> = std::result::Result<T, DocumentError>;
 
@@ -98,6 +98,18 @@ impl<'a> Package<'a> {
     }
 
     pub(crate) fn xml(&mut self, name: &str) -> Result<Tree> {
+        self.xml_inner(name, false)
+    }
+
+    pub(crate) fn positioned_xml(&mut self, name: &str) -> Result<Tree> {
+        self.xml_inner(name, true)
+    }
+
+    pub(crate) fn position_part(&self, bytes: &[u8]) -> Result<Tree> {
+        xml::parse_positioned(bytes, &self.xml_remaining)
+    }
+
+    fn xml_inner(&mut self, name: &str, positioned: bool) -> Result<Tree> {
         let file = self.zip.by_name(name).map_err(zip_error)?;
         let declared = file.size();
         let mut input = Entry {
@@ -107,7 +119,12 @@ impl<'a> Package<'a> {
             read: 0,
             over: false,
         };
-        let xml = xml::parse(BufReader::new(&mut input), &self.xml_remaining);
+        let reader = BufReader::new(&mut input);
+        let xml = if positioned {
+            xml::parse_positioned(reader, &self.xml_remaining)
+        } else {
+            xml::parse(reader, &self.xml_remaining)
+        };
         if input.over {
             return Err(DocumentError::UnpacksTooLarge { limit: self.limit });
         }
@@ -118,7 +135,75 @@ impl<'a> Package<'a> {
         Ok(root)
     }
 
+    pub(crate) fn part_bytes(&mut self, name: &str) -> Result<Vec<u8>> {
+        let file = self.zip.by_name(name).map_err(zip_error)?;
+        let declared = file.size();
+        let mut input = Entry {
+            file,
+            unpacked: &mut self.unpacked,
+            limit: self.limit,
+            read: 0,
+            over: false,
+        };
+        let mut bytes = Vec::new();
+        let result = input.read_to_end(&mut bytes);
+        if input.over {
+            return Err(DocumentError::UnpacksTooLarge { limit: self.limit });
+        }
+        result.map_err(|_| damaged("invalid ZIP entry"))?;
+        if input.read != declared {
+            return Err(damaged("ZIP entry has the wrong length"));
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn ensure_unsigned(&mut self) -> std::result::Result<(), crate::EditRefusal> {
+        use crate::EditRefusal;
+        let mut rels = Vec::new();
+        let mut names = HashSet::new();
+        for index in 0..self.zip.len() {
+            let entry = self.zip.by_index_data(index).map_err(zip_error)?;
+            let name = entry.name().map_err(zip_error)?.into_owned();
+            if name
+                .split('/')
+                .any(|piece| piece.eq_ignore_ascii_case("_xmlsignatures"))
+            {
+                return Err(EditRefusal::Signed);
+            }
+            if !names.insert(name.clone()) {
+                return Err(EditRefusal::Damaged);
+            }
+            if name.to_ascii_lowercase().ends_with(".rels") {
+                rels.push(name);
+            }
+        }
+        for name in rels {
+            let root = self.xml(&name)?;
+            if !root.is(Ns::PackageRels, "Relationships") {
+                return Err(EditRefusal::Damaged);
+            }
+            if root.children(Ns::PackageRels, "Relationship").any(|rel| {
+                rel.attr(Ns::None, "Type").is_some_and(|kind| {
+                    kind.split('/')
+                        .any(|token| token.eq_ignore_ascii_case("digital-signature"))
+                })
+            }) {
+                return Err(EditRefusal::Signed);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn typed_xml(&mut self, name: &str, expected: &str) -> Result<Tree> {
+        self.typed_xml_with_places(name, expected, false)
+    }
+
+    pub(crate) fn typed_xml_with_places(
+        &mut self,
+        name: &str,
+        expected: &str,
+        positioned: bool,
+    ) -> Result<Tree> {
         // A producer can supply only a generic XML default; the caller checks
         // the root element as well. A conflicting specific type isn't usable.
         if self.types.get(name).is_some_and(|kind| {
@@ -126,7 +211,7 @@ impl<'a> Package<'a> {
         }) {
             return Err(damaged("wrong content type for optional part"));
         }
-        self.xml(name)
+        self.xml_inner(name, positioned)
     }
 
     pub(crate) fn relationships(&mut self, source: &str) -> Result<Relationships> {

@@ -11,14 +11,16 @@ mod tests;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use aft_store::ContentKey;
 
 use crate::cache::{Cached, Key, Writes};
-use crate::{DocumentError, DocumentText, Format, Limits};
+use crate::{
+    DocumentError, DocumentText, EditRefusal, EditRequest, EditedDocument, Format, Limits,
+};
 
 pub(crate) use child::recover_pdf;
 pub use child::{run_entry, ENTRY_ARG};
@@ -85,27 +87,11 @@ impl DocumentReader {
         let limits = Limits::default();
         let request = wire::Request { format, limits };
         let key = Key::new(root, format, content);
-        let worker = {
-            let mut worker = self.worker.lock().unwrap();
-            if worker.is_none() {
-                *worker = Some(
-                    Worker::start(self.idle_timeout, self.document_timeout)
-                        .map_err(|_| ended("could not start document reader supervisor"))?,
-                );
-            }
-            let worker = worker.as_ref().unwrap();
-            (Arc::clone(&worker.pending), worker.tx.clone())
-        };
+        let (pending, tx) = self.worker()?;
         let flight = {
-            let (pending, tx) = worker;
-            let wait = deadline.saturating_duration_since(Instant::now());
-            let (mut queue, _) = pending
-                .room
-                .wait_timeout_while(pending.queue.lock().unwrap(), wait, |queue| {
-                    !queue.flights.contains_key(&key)
-                        && !queue.has_room(bytes.len(), self.queued_bytes)
-                })
-                .unwrap();
+            let mut queue = pending.wait_for_room(bytes.len(), self.queued_bytes, deadline, |q| {
+                q.flights.contains_key(&key)
+            });
             if let Some(flight) = queue.flights.get(&key) {
                 Arc::clone(flight)
             } else if !queue.has_room(bytes.len(), self.queued_bytes) {
@@ -113,12 +99,12 @@ impl DocumentReader {
             } else {
                 let size = bytes.len();
                 let flight = Arc::new(Flight::default());
-                tx.send(Job {
+                tx.send(Job::Read(ReadJob {
                     key: key.clone(),
                     request,
                     bytes,
                     flight: Arc::clone(&flight),
-                })
+                }))
                 .map_err(|_| ended("document reader supervisor ended"))?;
                 queue.bytes += size;
                 queue.flights.insert(key, Arc::clone(&flight));
@@ -126,6 +112,62 @@ impl DocumentReader {
             }
         };
         flight.wait_until(deadline)
+    }
+
+    /// Prepare a replacement in the reader process. This never writes the file.
+    /// `None` means the caller stopped waiting without getting a replacement.
+    pub fn edit(
+        &self,
+        format: Format,
+        bytes: Vec<u8>,
+        request: EditRequest<'_>,
+        deadline: Instant,
+    ) -> Result<Option<EditedDocument>, EditRefusal> {
+        let limits = Limits::default();
+        crate::edit::check_request(format, bytes.len(), request, &limits)?;
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let size = bytes.len() + request.old.len() + request.new.len();
+        let (pending, jobs) = self.worker()?;
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut queue = pending.wait_for_room(size, self.queued_bytes, deadline, |_| false);
+            if !queue.has_room(size, self.queued_bytes) {
+                return Ok(None);
+            }
+            jobs.send(Job::Edit(EditJob {
+                request: wire::Request { format, limits },
+                bytes,
+                edit: wire::EditText {
+                    old: request.old.into(),
+                    new: request.new.into(),
+                },
+                deadline,
+                answer: tx,
+            }))
+            .map_err(|_| EditRefusal::ReaderEnded)?;
+            queue.bytes += size;
+        }
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(answer) => answer.map(Some),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) if Instant::now() >= deadline => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(EditRefusal::ReaderEnded),
+        }
+    }
+
+    /// The queue and its sender, with the supervisor started if needed.
+    fn worker(&self) -> Result<(Pending, mpsc::Sender<Job>), DocumentError> {
+        let mut worker = self.worker.lock().unwrap();
+        if worker.is_none() {
+            *worker = Some(
+                Worker::start(self.idle_timeout, self.document_timeout)
+                    .map_err(|_| ended("could not start document reader supervisor"))?,
+            );
+        }
+        let worker = worker.as_ref().unwrap();
+        Ok((Arc::clone(&worker.pending), worker.tx.clone()))
     }
 }
 
@@ -162,11 +204,34 @@ impl Flight {
     }
 }
 
-struct Job {
+enum Job {
+    Read(ReadJob),
+    Edit(EditJob),
+}
+
+impl Job {
+    /// What it holds in memory while it waits.
+    fn size(&self) -> usize {
+        match self {
+            Self::Read(job) => job.bytes.len(),
+            Self::Edit(job) => job.bytes.len() + job.edit.old.len() + job.edit.new.len(),
+        }
+    }
+}
+
+struct ReadJob {
     key: Key,
     request: wire::Request,
     bytes: Vec<u8>,
     flight: Arc<Flight>,
+}
+
+struct EditJob {
+    request: wire::Request,
+    bytes: Vec<u8>,
+    edit: wire::EditText,
+    deadline: Instant,
+    answer: mpsc::Sender<wire::EditAnswer>,
 }
 
 type Pending = Arc<Waiting>;
@@ -176,6 +241,27 @@ struct Waiting {
     queue: Mutex<Queue>,
     /// The reader took a document out of the queue.
     room: Condvar,
+}
+
+impl Waiting {
+    /// Wait until `bytes` more fit into the queue, `enough` is true, or the
+    /// deadline passes. The caller looks which of them it was.
+    fn wait_for_room(
+        &self,
+        bytes: usize,
+        limit: usize,
+        deadline: Instant,
+        enough: impl Fn(&Queue) -> bool,
+    ) -> MutexGuard<'_, Queue> {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let (queue, _) = self
+            .room
+            .wait_timeout_while(self.queue.lock().unwrap(), wait, |queue| {
+                !enough(queue) && !queue.has_room(bytes, limit)
+            })
+            .unwrap();
+        queue
+    }
 }
 
 #[derive(Default)]
@@ -226,14 +312,20 @@ fn run_queue(rx: mpsc::Receiver<Job>, pending: &Pending, idle: Duration, timeout
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        let Job {
+        pending.queue.lock().unwrap().bytes -= job.size();
+        pending.room.notify_all();
+        let ReadJob {
             key,
             request,
             bytes,
             flight,
-        } = job;
-        pending.queue.lock().unwrap().bytes -= bytes.len();
-        pending.room.notify_all();
+        } = match job {
+            Job::Read(read) => read,
+            Job::Edit(edit) => {
+                edit_in_child(edit, &mut child, timeout);
+                continue;
+            }
+        };
         let answer = key.get().unwrap_or_else(|| {
             read_and_keep(&key, request, bytes, &mut child, timeout, &mut writes)
         });
@@ -242,6 +334,45 @@ fn run_queue(rx: mpsc::Receiver<Job>, pending: &Pending, idle: Duration, timeout
         // A caller without room may have waited for this very document.
         pending.room.notify_all();
     }
+}
+
+fn edit_in_child(job: EditJob, child: &mut Option<transport::Reader>, timeout: Duration) {
+    if Instant::now() >= job.deadline {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    let answer = match ready_child(child, deadline)
+        .and_then(|reader| reader.edit(job.request, job.bytes, job.edit, deadline))
+    {
+        Ok(answer) => answer,
+        Err(_) => {
+            *child = None;
+            Err(EditRefusal::ReaderEnded)
+        }
+    };
+    if let Err(
+        kind @ (EditRefusal::ProofRead | EditRefusal::ProofText | EditRefusal::ProofStructure),
+    ) = &answer
+    {
+        aft_base::slog_warn!("document edit proof failed: {kind:?}");
+    }
+    let _ = job.answer.send(answer);
+}
+
+fn ready_child(
+    child: &mut Option<transport::Reader>,
+    deadline: Instant,
+) -> Result<&mut transport::Reader, DocumentError> {
+    if child.as_mut().is_some_and(transport::Reader::ended) {
+        *child = None;
+    }
+    if child.is_none() {
+        *child = Some(
+            transport::Reader::start(deadline)
+                .map_err(|_| ended("could not launch document reader"))?,
+        );
+    }
+    Ok(child.as_mut().unwrap())
 }
 
 fn read_and_keep(
@@ -257,18 +388,9 @@ fn read_and_keep(
         Err(DocumentError::FileTooLarge { limit: file_limit })
     } else {
         let deadline = Instant::now() + timeout;
-        if child.as_mut().is_some_and(transport::Reader::ended) {
-            *child = None;
-        }
-        if child.is_none() {
-            // A setup failure says nothing about these bytes. Unlike a reader
-            // lost during extraction, it must not poison the document cache.
-            *child = Some(
-                transport::Reader::start(deadline)
-                    .map_err(|_| ended("could not launch document reader"))?,
-            );
-        }
-        let result = child.as_mut().unwrap().read(request, bytes, deadline);
+        // A setup failure says nothing about these bytes. Unlike a reader
+        // lost during extraction, it must not poison the document cache.
+        let result = ready_child(child, deadline)?.read(request, bytes, deadline);
         if matches!(result, Err(DocumentError::ReaderEnded { .. })) {
             *child = None;
         }

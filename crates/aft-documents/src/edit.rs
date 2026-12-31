@@ -1,0 +1,228 @@
+//! Shared machinery for edits that never open or write a file.
+
+pub(crate) mod diff;
+pub(crate) mod xml;
+pub(crate) mod zip;
+
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{DocumentError, DocumentText, Format, GapKind, Limits};
+
+/// The complete text shown by the reader, and the complete text wanted in its place.
+#[derive(Clone, Copy)]
+pub struct EditRequest<'a> {
+    pub old: &'a str,
+    pub new: &'a str,
+}
+
+/// A replacement ready for the caller to save, and its actual reading.
+#[derive(Debug)]
+pub struct EditedDocument {
+    pub bytes: Vec<u8>,
+    pub text: DocumentText,
+    pub notes: Vec<EditNote>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditNote {
+    ListNumbersChanged { count: usize },
+    NoteNumbersChanged { count: usize },
+}
+
+impl fmt::Display for EditNote {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ListNumbersChanged { count: 1 } => {
+                out.write_str("The number of a later list item changed.")
+            }
+            Self::NoteNumbersChanged { count: 1 } => {
+                out.write_str("The number of a later note changed.")
+            }
+            Self::ListNumbersChanged { count } => {
+                write!(out, "The numbers of {count} later list items changed.")
+            }
+            Self::NoteNumbersChanged { count } => {
+                write!(out, "The numbers of {count} later notes changed.")
+            }
+        }
+    }
+}
+
+/// Why no replacement was produced. Variants carry no document text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditRefusal {
+    ReadOnlyFormat,
+    Signed,
+    Encrypted,
+    Protected,
+    TrackingOn,
+    StaleText,
+    Damaged,
+    Limit,
+    ReaderEnded,
+    HeadingMark,
+    ListMark,
+    NoteMark,
+    Comment,
+    Picture,
+    LinkAddress,
+    TableColumns,
+    MergedCell,
+    SectionBreak,
+    LastCellParagraph,
+    LastParagraph,
+    NewTable,
+    Computed,
+    RangeMarker,
+    AlternateContent,
+    GeneratedText,
+    UnsupportedStructure,
+    ProofRead,
+    ProofText,
+    ProofStructure,
+}
+
+impl fmt::Display for EditRefusal {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::ReadOnlyFormat => "AFT can read this file, but not change it yet.",
+            Self::Signed => "AFT can't change a file with a digital signature.",
+            Self::Encrypted => "AFT can't change a file that opens with a password.",
+            Self::Protected => "This file is protected against changes.",
+            Self::TrackingOn => "AFT can't change this file while Track Changes is on.",
+            Self::StaleText => "The file no longer shows the expected text. Read it again before editing.",
+            Self::Damaged => "AFT can't change a file that is damaged or incomplete.",
+            Self::Limit => "This file or edit is too large for AFT to change safely.",
+            Self::ReaderEnded => "AFT couldn't finish checking the change safely.",
+            Self::HeadingMark => "AFT can't change the marks in front of an existing heading.",
+            Self::ListMark => "AFT can't change the marks in front of an existing list item.",
+            Self::NoteMark => "AFT can't change a note number or remove a paragraph that points to a note.",
+            Self::Comment => "AFT can't change or remove someone else's comment.",
+            Self::Picture => "AFT can't change a picture label or remove a paragraph that contains a picture.",
+            Self::LinkAddress => "AFT can change the words of a link, but not its address.",
+            Self::TableColumns => "AFT can't add or remove table columns.",
+            Self::MergedCell => "AFT can only change the first cell in a group of merged cells.",
+            Self::SectionBreak => "AFT can't remove a paragraph that ends a section.",
+            Self::LastCellParagraph => "A table cell has to keep its last paragraph.",
+            Self::LastParagraph => "A header or footer has to keep its last paragraph.",
+            Self::NewTable => "AFT can add rows to a table, but not a new table yet.",
+            Self::Computed => "Word fills in this text and would overwrite the change.",
+            Self::RangeMarker => "AFT can't remove a paragraph that holds a bookmark, comment, or editing permission.",
+            Self::AlternateContent => "This text has more than one version in Word, so AFT can't change it safely.",
+            Self::GeneratedText => "AFT can't change text that only appears in its preview.",
+            Self::UnsupportedStructure => "AFT can't make this change to the way the file is laid out yet.",
+            Self::ProofRead | Self::ProofText | Self::ProofStructure => "AFT couldn't make the file read back as requested, so it wasn't changed.",
+        })
+    }
+}
+
+impl std::error::Error for EditRefusal {}
+
+impl From<DocumentError> for EditRefusal {
+    fn from(error: DocumentError) -> Self {
+        match error {
+            DocumentError::Protected => Self::Encrypted,
+            DocumentError::Damaged { .. } => Self::Damaged,
+            DocumentError::FileTooLarge { .. } | DocumentError::UnpacksTooLarge { .. } => {
+                Self::Limit
+            }
+            DocumentError::ReaderEnded { .. } => Self::ReaderEnded,
+            DocumentError::NotSupported => Self::ReadOnlyFormat,
+        }
+    }
+}
+
+/// Given a file's basename, return the names of its possible Office and LibreOffice locks.
+/// The caller checks for them beside the original file.
+pub fn lock_file_beside(name: impl AsRef<OsStr>) -> [OsString; 3] {
+    fn affix(prefix: &str, name: &OsStr, suffix: &str) -> OsString {
+        let mut result = OsString::from(prefix);
+        result.push(name);
+        result.push(suffix);
+        result
+    }
+    let name = name.as_ref();
+    // Word also replaces the first two characters of longer basenames with ~$.
+    let shortened = name
+        .to_str()
+        .and_then(|name| {
+            name.char_indices()
+                .nth(2)
+                .map(|(offset, _)| &name[offset..])
+        })
+        .map_or(name, OsStr::new);
+    [
+        affix("~$", name, ""),
+        affix("~$", shortened, ""),
+        affix(".~lock.", name, "#"),
+    ]
+}
+
+pub(crate) fn check_request(
+    format: Format,
+    file_size: usize,
+    request: EditRequest<'_>,
+    limits: &Limits,
+) -> Result<(), EditRefusal> {
+    if format != Format::Word {
+        return Err(EditRefusal::ReadOnlyFormat);
+    }
+    if file_size as u64 > limits.file_bytes
+        || request.old.len() > limits.text_bytes
+        || request.new.len() > limits.text_bytes
+    {
+        return Err(EditRefusal::Limit);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_text(text: &DocumentText) -> Result<(), EditRefusal> {
+    for gap in &text.gaps {
+        match gap.kind {
+            GapKind::UnreadPart => return Err(EditRefusal::Damaged),
+            GapKind::TextCut => return Err(EditRefusal::Limit),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn readback(
+    result: Result<DocumentText, DocumentError>,
+) -> Result<DocumentText, EditRefusal> {
+    let text = result.map_err(|_| EditRefusal::ProofRead)?;
+    check_text(&text).map_err(|_| EditRefusal::ProofRead)?;
+    Ok(text)
+}
+
+pub(crate) fn prove_exact(requested: &str, actual: &str) -> Result<(), EditRefusal> {
+    if requested == actual {
+        Ok(())
+    } else {
+        Err(EditRefusal::ProofText)
+    }
+}
+
+pub(crate) fn run(
+    format: Format,
+    bytes: Vec<u8>,
+    request: EditRequest<'_>,
+    limits: &Limits,
+) -> Result<EditedDocument, EditRefusal> {
+    check_request(format, bytes.len(), request, limits)?;
+    if bytes.starts_with(crate::format::COMPOUND_MAGIC) {
+        return Err(
+            if cfb::CompoundFile::open(std::io::Cursor::new(bytes))
+                .is_ok_and(|file| file.is_stream("/EncryptedPackage"))
+            {
+                EditRefusal::Encrypted
+            } else {
+                EditRefusal::Damaged
+            },
+        );
+    }
+    crate::readers::word::edit(bytes, request, limits)
+}

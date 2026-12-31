@@ -123,6 +123,14 @@ impl Styles {
             .unwrap_or_default();
         (Props::read(ppr).over(inherited), style)
     }
+
+    pub(super) fn heading_style(&self, level: u8) -> Option<&str> {
+        self.by_id
+            .iter()
+            .filter(|(_, props)| props.outline == Some(level))
+            .min_by_key(|(id, _)| (localized_level(id) != Some(level), id.as_str()))
+            .map(|(id, _)| id.as_str())
+    }
 }
 
 pub(super) fn val(node: &Node) -> Option<&str> {
