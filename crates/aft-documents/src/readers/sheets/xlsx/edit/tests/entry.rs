@@ -28,6 +28,15 @@ fn excel_edit_validates_the_whole_formula_grammar() {
         ),
         ("=SUM(A1", "closing parenthesis"),
         ("=1,5*B2", "a decimal uses a point"),
+        (
+            "=Budget!12",
+            "a sheet name must be followed by a cell reference or name",
+        ),
+        (
+            "=Budget!TRUE",
+            "a sheet name must be followed by a cell reference or name",
+        ),
+        ("=UNIQUE(A1:A3)+", "a value is missing"),
         ("=1.5E+*B2", "an exponent needs digits"),
         ("=SUM(A1,B1))", "extra closing mark"),
         ("=\"missing quote", "a quote is missing"),

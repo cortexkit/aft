@@ -96,10 +96,14 @@ impl<'a> Validator<'a> {
             index: 0,
             names: Vec::new(),
             binding: false,
+            unsupported_shape: false,
         };
         let value = parser.expression(0, true, false, depth)?;
         if parser.peek().is_some() {
             return Err(parser.trailing());
+        }
+        if parser.unsupported_shape {
+            return Err(Problem::Shape);
         }
         Ok((value, parser.names))
     }
@@ -140,6 +144,7 @@ struct Parser<'a, 'b> {
     index: usize,
     names: Rewrites,
     binding: bool,
+    unsupported_shape: bool,
 }
 
 impl<'b> Parser<'_, 'b> {
@@ -186,6 +191,14 @@ impl<'b> Parser<'_, 'b> {
         }
     }
 
+    fn checked_shape(&mut self, value: Result<Value, ()>) -> Value {
+        // Keep checking the grammar even if a subexpression would spill.
+        value.unwrap_or_else(|()| {
+            self.unsupported_shape = true;
+            Value::UNKNOWN
+        })
+    }
+
     fn expression(
         &mut self,
         minimum: u8,
@@ -200,9 +213,7 @@ impl<'b> Parser<'_, 'b> {
         while let Some(next) = self.peek() {
             if next.text == "%" && minimum <= 8 {
                 self.next();
-                left = left
-                    .operate(Value::number(100.0), "/", sumproduct)
-                    .map_err(|_| Problem::Shape)?;
+                left = self.checked_shape(left.operate(Value::number(100.0), "/", sumproduct));
                 continue;
             }
             let (operator, precedence) = match next.text {
@@ -233,8 +244,7 @@ impl<'b> Parser<'_, 'b> {
                 }
                 Value::UNKNOWN
             } else {
-                left.operate(right, operator, sumproduct)
-                    .map_err(|_| Problem::Shape)?
+                self.checked_shape(left.operate(right, operator, sumproduct))
             };
         }
         Ok(left)
@@ -251,9 +261,9 @@ impl<'b> Parser<'_, 'b> {
             "{" => return self.array(),
             "+" | "-" => {
                 let value = self.expression(9, union, sumproduct, depth + 1)?;
-                return Value::number(if token.text == "-" { -1.0 } else { 1.0 })
-                    .operate(value, "*", sumproduct)
-                    .map_err(|_| Problem::Shape);
+                let result = Value::number(if token.text == "-" { -1.0 } else { 1.0 })
+                    .operate(value, "*", sumproduct);
+                return Ok(self.checked_shape(result));
             }
             ";" => {
                 return Err(Problem::Syntax(
@@ -264,7 +274,7 @@ impl<'b> Parser<'_, 'b> {
                 let next = self
                     .next()
                     .ok_or(Problem::Syntax("a cell reference is missing"))?;
-                return self.reference_atom(next, self.at.0, false, depth);
+                return self.reference_atom(next, Some((self.at.0, false)), depth);
             }
             _ => {}
         }
@@ -280,9 +290,9 @@ impl<'b> Parser<'_, 'b> {
             let next = self
                 .next()
                 .ok_or(Problem::Syntax("a cell reference is missing"))?;
-            return self.reference_atom(next, tab, span, depth);
+            return self.reference_atom(next, Some((tab, span)), depth);
         }
-        self.reference_atom(token, self.at.0, false, depth)
+        self.reference_atom(token, None, depth)
     }
 
     fn call(&mut self, token: Token<'b>, depth: usize) -> Result<Value, Problem> {
@@ -324,7 +334,7 @@ impl<'b> Parser<'_, 'b> {
                 "the function has the wrong number of arguments",
             ));
         }
-        shape::call(name, builtin.is_some(), &arguments).map_err(|_| Problem::Shape)
+        Ok(self.checked_shape(shape::call(name, builtin.is_some(), &arguments)))
     }
 
     fn arguments(&mut self, name: &str, depth: usize) -> Result<Vec<Value>, Problem> {
@@ -430,10 +440,10 @@ impl<'b> Parser<'_, 'b> {
     fn reference_atom(
         &mut self,
         token: Token<'b>,
-        tab: usize,
-        across_sheets: bool,
+        qualified: Option<(usize, bool)>,
         depth: usize,
     ) -> Result<Value, Problem> {
+        let (tab, across_sheets) = qualified.unwrap_or((self.at.0, false));
         let start = endpoint(token.text);
         if self.peek().is_some_and(|tok| tok.text == ":") {
             if let Some((first, last)) = start.zip(self.ahead(1).and_then(|tok| endpoint(tok.text)))
@@ -457,8 +467,16 @@ impl<'b> Parser<'_, 'b> {
                 grid((point, point))
             });
         }
+        if token.text.eq_ignore_ascii_case("#REF!") {
+            return Ok(Value::reference(Shape::Scalar));
+        }
         if across_sheets {
             return Err(Problem::Syntax("a sheet range needs a cell reference"));
+        }
+        if qualified.is_some() && (token.kind != Kind::Word || truth(token.text)) {
+            return Err(Problem::Syntax(
+                "a sheet name must be followed by a cell reference or name",
+            ));
         }
         match token.kind {
             Kind::Number => Ok(Value::number(
