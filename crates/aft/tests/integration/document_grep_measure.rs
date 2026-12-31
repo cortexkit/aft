@@ -135,14 +135,19 @@ fn document_grep_measure_git_code_parity() {
         }
     }
     let mut times = [Vec::new(), Vec::new()];
-    for _ in 0..40 {
-        let mut replies = Vec::new();
-        for (index, aft) in [&mut control, &mut current].into_iter().enumerate() {
+    for pair in 0..40 {
+        let mut replies = [Vec::new(), Vec::new()];
+        for index in [pair % 2, 1 - (pair % 2)] {
+            let aft = if index == 0 {
+                &mut control
+            } else {
+                &mut current
+            };
             let started = Instant::now();
             let mut response = grep(aft, "code_test_probe", json!({}));
             times[index].push(started.elapsed());
             response.as_object_mut().unwrap().remove("search_ms");
-            replies.push(serde_json::to_vec(&response).unwrap());
+            replies[index] = serde_json::to_vec(&response).unwrap();
             assert_eq!(response["total_matches"], 1, "{response}");
             assert!(
                 !aft.cache_dir().join("aft/documents").exists(),

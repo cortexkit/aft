@@ -25,6 +25,11 @@ pub(super) struct Candidates {
 }
 
 fn is_plain(root: &Path) -> bool {
+    // At a checkout root, the marker answers the ordinary code-grep question
+    // without setting up a repository absence probe or visiting any parents.
+    if root.join(".git").symlink_metadata().is_ok() {
+        return false;
+    }
     // Repository discovery starts at a directory. An inconclusive probe must
     // not opt a repository into a document search.
     aft_base::git_probe::repository_absence_confirmed(root)
