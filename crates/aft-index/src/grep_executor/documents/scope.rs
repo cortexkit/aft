@@ -99,7 +99,10 @@ pub(super) fn candidates(
             }
             continue;
         }
-        if !root.ignored_target && !crate::data_layer::read_fence::active() {
+        if !root.ignored_target
+            && !crate::data_layer::read_fence::active()
+            && !aft_base::project_walk::WalkGuard::for_root(&root.search_root).is_active()
+        {
             let source = root
                 .held_source
                 .as_ref()
@@ -194,6 +197,7 @@ pub fn omitted(
                     && !params
                         .path_exclusion
                         .is_some_and(|exclude| exclude(&file, project))
+                    && !aft_base::read_deny::holds(&file)
                 {
                     formats.insert(format_name(format));
                     paths.insert(file);
