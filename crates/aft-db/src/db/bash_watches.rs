@@ -321,7 +321,8 @@ pub fn watch_gap_health() -> GapCensus {
         })
 }
 
-pub fn delivery_ack_version(
+#[cfg(test)]
+pub(super) fn delivery_ack_version(
     conn: &Connection,
     harness: &str,
     session: &str,
@@ -418,6 +419,7 @@ pub fn list_delivery_gaps(
     rows.collect()
 }
 
+#[cfg(feature = "test-support")]
 pub fn upsert_delivery_gap(conn: &Connection, row: &BashPatternWatchRow) -> rusqlite::Result<()> {
     conn.execute("INSERT INTO bash_watch_delivery_gaps(harness,session_id,task_id,watch_id,batch) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(harness,session_id,task_id,watch_id) DO UPDATE SET batch=excluded.batch", params![row.harness,row.session_id,row.task_id,row.watch_id,row.match_batch])?;
     refresh_watch_gap_health(conn);
