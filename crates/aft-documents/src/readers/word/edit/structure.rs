@@ -652,7 +652,14 @@ fn clean_properties(xml: &str, positions: &Positions, node: &Node, added: &str) 
             let prefix = prefix(xml, positions, node)?;
             patches.replace(end - 2..end, format!(">{added}</{prefix}{}>", node.name));
         } else {
-            patches.replace(end..end, added.to_owned());
+            // The standard wants a paragraph's mark before its other run
+            // properties, and a row's mark after its other row properties.
+            let at = if node.is(W, "rPr") {
+                (span.open - span.start) as usize
+            } else {
+                end
+            };
+            patches.replace(at..at, added.to_owned());
         }
     }
     String::from_utf8(patches.apply(text.as_bytes(), u64::MAX)?).map_err(|_| EditRefusal::Damaged)

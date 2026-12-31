@@ -152,6 +152,45 @@ fn tracked_paragraph_changes_mark_runs_and_the_right_breaks() {
 }
 
 #[test]
+fn tracked_paragraph_marks_come_before_the_marks_other_properties() {
+    let p = |properties, value| {
+        format!(
+            "<w:p><w:pPr><w:rPr>{properties}</w:rPr></w:pPr><w:r><w:t>{value}</w:t></w:r></w:p>"
+        )
+    };
+    let bold = "<w:b/><w:sz w:val='28'/>";
+    let another = "<w:ins w:id='7' w:author='Before'/><w:b/>";
+    let body = p(bold, "First") + &p(another, "Middle") + &p(bold, "Gone") + &p(bold, "Last");
+    for (new, first, count) in [
+        ("First\nAdded\nMiddle\nGone\nLast\n", "ins", 2),
+        ("First\nMiddle\nLast\n", "del", 1),
+    ] {
+        let output = tracked(&body, new).unwrap();
+        let mut package = crate::package::Package::open(&output.bytes, &Limits::default()).unwrap();
+        let tree = package.xml(MAIN).unwrap();
+        let properties: Vec<Vec<_>> = tree
+            .descendants()
+            .filter(|node| node.is(W, "pPr"))
+            .map(|node| {
+                let run = node.child(W, "rPr").unwrap();
+                run.elements().map(|child| child.name.as_str()).collect()
+            })
+            .collect();
+        assert_eq!(
+            properties.iter().filter(|names| names[0] == first).count(),
+            count,
+            "{properties:?}"
+        );
+        for names in properties {
+            assert!(
+                !names[1..].iter().any(|name| matches!(*name, "ins" | "del")),
+                "{names:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn tracked_can_append_heading_then_plain_text_but_cannot_replace_the_final_marks_look() {
     let body = "<w:p><w:r><w:t>Start</w:t></w:r></w:p>";
     let related = format!("<Relationship Id='styles' Type='{ID}/styles' Target='styles.xml'/>");

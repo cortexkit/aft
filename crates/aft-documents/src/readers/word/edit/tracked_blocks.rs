@@ -214,7 +214,8 @@ fn paragraph_mark(
     }
     if let Some(props) = node.child(W, "pPr") {
         if let Some(run_props) = props.child(W, "rPr") {
-            let before = run_props.child(W, "rPrChange");
+            // The standard wants the mark before every other property.
+            let before = run_props.elements().next();
             insert_child(xml, positions, run_props, before, mark, patches)?;
         } else {
             let prefix = structure::prefix(xml, positions, props)?;
