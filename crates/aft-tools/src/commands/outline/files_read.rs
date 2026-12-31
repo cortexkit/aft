@@ -245,8 +245,8 @@ pub(super) fn outline_file_entry(
     } else {
         outline_file_language(path, detected_language).to_owned()
     };
-    // Treat HDL candidates as potential code without claiming a language until
-    // the source of a rendered row has been checked.
+    // Treat hardware description language (HDL) candidates as potential code
+    // without claiming a language until the source of a rendered row has been checked.
     let hdl_candidate = ambiguous && !content.binary && downloaded_language(path).is_some();
     let data_doc = content.document.is_some()
         || (!hdl_candidate && is_data_doc_outline_file(path, detected_language));
