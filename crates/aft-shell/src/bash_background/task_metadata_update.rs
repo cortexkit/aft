@@ -72,6 +72,15 @@ where
 }
 
 impl PersistedTask {
+    pub(in crate::bash_background) fn program_door_blocks_restart_preview(&self) -> bool {
+        #[cfg(unix)]
+        return self
+            .program_door_may_have_password
+            .unwrap_or(self.program_door_results.is_some());
+        #[cfg(not(unix))]
+        false
+    }
+
     pub(crate) fn has_safe_completion_redaction_after_restart(&self) -> bool {
         if self.completion_has_secret_placeholders != Some(false) {
             return false;

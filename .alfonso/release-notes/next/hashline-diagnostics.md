@@ -1,1 +1,0 @@
-- With `edit_mode: "hashline"`, an edit also shows the errors that the language server finds afterwards, or says that it wasn't ready in time (#2376, thanks to Oyh).

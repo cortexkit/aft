@@ -41,9 +41,7 @@ fn owns_capture(metadata: &PersistedTask) -> bool {
         && metadata.mode == super::BgMode::Pipes
         && metadata.remote.is_none()
         && metadata.completion_has_non_ticket_env_secrets == Some(false)
-        // The program door can approve a sudo launch whose output has a
-        // separate in-process relay, so a reader's EOF is not enough there.
-        && metadata.program_door_results.is_none()
+        && !metadata.program_door_blocks_restart_preview()
 }
 
 pub(super) fn checkpoint_preview(metadata: &PersistedTask, paths: &TaskPaths) -> bool {

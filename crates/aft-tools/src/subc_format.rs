@@ -567,8 +567,8 @@ fn append_patch_diagnostics(output: &mut String, data: &Value) {
                 // matches and the row would show the full path.
                 let relative = path.as_deref().and_then(|path| {
                     files.iter().find_map(|file| {
-                        // Hashline's filePath is the destination; its movePath
-                        // is the source. Ordinary patch uses the reverse layout.
+                        // A line-tag edit puts a move's source into movePath,
+                        // `patch` puts the destination there.
                         let destination = if data["hashline"] == true {
                             file.get("filePath")
                         } else {

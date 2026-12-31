@@ -137,6 +137,15 @@ jobs:
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
             cargo test --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- \
             door_shims::program_input::native_program_input_uses_vault_and_verifies_before_writing --exact --nocapture
+      - name: Check Balanced command previews across restart
+        shell: bash
+        env:
+          AFT_REQUIRE_LANDLOCK: '1'
+          AFT_TEST_REQUIRE_PEER_BIRTH: '1'
+        run: |
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- \
+            native_restart_preview --test-threads=1 --nocapture
       - name: Keep signing in across a restart of AFT
         shell: bash
         env:
@@ -261,6 +270,12 @@ jobs:
           # A skipped case must not count.
           grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored;' "$log"
           ! grep -Eq '(^|[[:space:]])skipped: ' "$log"
+      - name: Check Balanced command previews across restart
+        shell: bash
+        run: |
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- \
+            native_restart_preview --test-threads=1 --nocapture
       - name: Ask before a listed program starts, with the program as it ships
         shell: bash
         env:

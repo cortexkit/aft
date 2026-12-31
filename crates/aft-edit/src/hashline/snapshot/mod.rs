@@ -746,6 +746,14 @@ impl SnapshotStore {
         self.invalidate_path(path)
     }
 
+    /// Do not relocate addresses from before a formatter changed the file.
+    /// Keep collision evidence so an old four-digit handle cannot be rebound
+    /// to different content with the same tag.
+    #[doc(hidden)]
+    pub fn retire_formatted_path(&mut self, path: &Path) {
+        self.remove_path_for_eviction(&canonical_key(path));
+    }
+
     pub fn eviction_history_contains(&self, path: impl AsRef<Path>, tag: &str) -> bool {
         self.history_contains(&canonical_key(path.as_ref()), &fold_tag(tag))
     }
