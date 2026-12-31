@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Edits with line tags show language-server errors and are formatted and checked like other edits; a finished command's last lines after a restart; the reference follows wording that shipped before. Search routing, candidates, scoring and rendering do not change."
+}

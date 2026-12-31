@@ -842,6 +842,126 @@ fn hashline_tool_call_activates_read_edit_undo_and_seamless_default_rebind() {
     assert!(aft.shutdown().success());
 }
 
+#[test]
+#[cfg(unix)]
+fn hashline_tool_call_chains_from_formatted_lines_and_undoes_one_edit_at_a_time() {
+    use super::helpers::{link_cached_executable, warm_executable};
+
+    let project = parity_project();
+    let root = fs::canonicalize(project.path()).unwrap();
+    let path = root.join("sample.ts");
+    let before = "let  before = 0;\nlet value = 1;\nlet after = 0;\n";
+    let formatted = "// formatter heading\nlet before = 0;\nlet value = 2;\nlet after = 0;\n// formatter ending\n";
+    fs::write(&path, before).unwrap();
+    fs::write(root.join("biome.json"), "{}").unwrap();
+    let bin = root.join("node_modules/.bin");
+    fs::create_dir_all(&bin).unwrap();
+    let formatter = bin.join("biome");
+    link_cached_executable(
+        &formatter,
+        br#"#!/bin/sh
+if [ "$1" = '--version' ]; then echo 'biome 2.0.0'; exit 0; fi
+input=$(cat)
+case "$input" in
+  '// formatter heading'*) printf '%s\n' "$input" ;;
+  *) printf '// formatter heading\n%s\n// formatter ending\n' "$input" | sed 's/let  /let /' ;;
+esac
+"#,
+    )
+    .unwrap();
+    warm_executable(&formatter, &["--version"]);
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path_env = std::env::join_paths(paths).unwrap();
+    let mut aft = AftProcess::spawn_with_env(&[("PATH", path_env.as_os_str())]);
+    let configured = send_json(
+        &mut aft,
+        json!({
+            "id": "hashline-format-configure",
+            "command": "configure",
+            "session_id": SESSION_ID,
+            "project_root": root,
+            "harness": "opencode",
+            "edit_slot_survives": true,
+            "config": [{
+                "tier": "project",
+                "source": root.join(".cortexkit/aft.jsonc"),
+                "doc": json!({
+                    "edit_mode": "hashline", "format_on_edit": true,
+                    "formatter": {"typescript": "biome"},
+                    "indexes": {"trigram": false, "semantic": false}
+                }).to_string()
+            }]
+        }),
+    );
+    assert_eq!(configured["success"], true, "{configured:#}");
+
+    let tool = |aft: &mut AftProcess, id: &str, name: &str, arguments: Value| {
+        send_json(
+            aft,
+            json!({"id":id,"command":"tool_call","session_id":SESSION_ID,"name":name,"arguments":arguments}),
+        )
+    };
+    let read = tool(
+        &mut aft,
+        "hashline-format-read",
+        "read",
+        json!({"filePath":path}),
+    );
+    let old = read["hashline_tag"].as_str().expect("tool-call read tag");
+    let edit = tool(
+        &mut aft,
+        "hashline-format-edit",
+        "edit",
+        json!({"patch":format!("[sample.ts#{old}]\nPUT 2:\n+let value = 2;")}),
+    );
+    assert_eq!(edit["success"], true, "{edit:#}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), formatted, "{edit:#}");
+    let text = edit["text"].as_str().unwrap();
+    for visible in [
+        "1:// formatter heading",
+        "3:let value = 2;",
+        "5:// formatter ending",
+        "Formatted sample.ts",
+    ] {
+        assert!(text.contains(visible), "{text}");
+    }
+    let new = edit["final_tags"][0]["tag"]
+        .as_str()
+        .expect("formatted tag");
+    assert_ne!(old, new);
+    let stale = tool(
+        &mut aft,
+        "hashline-format-stale",
+        "edit",
+        json!({"patch":format!("[sample.ts#{old}]\nPUT 1:\n+let wrong = 0;")}),
+    );
+    assert_eq!(stale["success"], false, "{stale:#}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), formatted);
+    let next = tool(
+        &mut aft,
+        "hashline-format-chained",
+        "edit",
+        json!({"patch":format!("[sample.ts#{new}]\nPUT 3:\n+let value = 3;")}),
+    );
+    assert_eq!(next["success"], true, "{next:#}");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        formatted.replace("value = 2", "value = 3")
+    );
+    for (id, expected) in [
+        ("hashline-format-undo-next", formatted),
+        ("hashline-format-undo-first", before),
+    ] {
+        let undo = tool(&mut aft, id, "safety", json!({"op":"undo"}));
+        assert_eq!(undo["success"], true, "{undo:#}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+    assert!(aft.shutdown().success());
+}
+
 fn configure_edit_mode(aft: &mut AftProcess, root: &Path, id: &str, edit_mode: &str) -> Value {
     send_json(
         aft,

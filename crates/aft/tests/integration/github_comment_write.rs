@@ -176,7 +176,10 @@ impl Fixture {
             configure["config"] = json!([{
                     "tier": "project",
                     "source": self.project.join(".cortexkit/aft.jsonc"),
-                    "doc": json!({ "edit_mode": "hashline" }).to_string(),
+                    "doc": json!({
+                        "edit_mode": "hashline",
+                        "lsp": { "diagnostics_on_edit": true },
+                    }).to_string(),
             }]);
         }
         let configured = aft.send(&configure.to_string());
@@ -624,6 +627,8 @@ fn hashline_comment_read_previews_and_edits_through_the_governed_shim() {
 
     let response = hashline_comment_call(&mut aft, "comment-apply", "edit", args, false);
     assert_eq!(response["success"], true, "{response:#}");
+    assert!(response.get("lsp_diagnostics").is_none(), "{response:#}");
+    assert!(response.get("lsp_complete").is_none(), "{response:#}");
     assert_eq!(
         response["diff"],
         json!({

@@ -120,6 +120,7 @@ mod multi_file;
 mod multi_file_tests;
 #[cfg(test)]
 mod mutation_scan_tests;
+mod patch_diagnostics;
 pub mod policy_environment;
 #[cfg(test)]
 mod read_deny_embedding_tests;

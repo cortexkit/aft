@@ -1419,6 +1419,10 @@ pub(crate) fn translate_normalized_arguments(
                 let Value::Object(mut args) = translation.to_native_args() else {
                     unreachable!("hashline native arguments are always an object");
                 };
+                args.insert(
+                    "diagnostics".to_string(),
+                    Value::Bool(ctx.diagnostics_on_edit),
+                );
                 if ctx.preview {
                     args.insert("preview".to_string(), Value::Bool(true));
                 }

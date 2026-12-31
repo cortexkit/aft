@@ -535,6 +535,11 @@ fn json_number_value(value: &Value) -> Option<String> {
 
 fn format_apply_patch(data: &Value) -> String {
     let mut output = format_apply_patch_summary(data);
+    append_patch_diagnostics(&mut output, data);
+    output
+}
+
+fn append_patch_diagnostics(output: &mut String, data: &Value) {
     if data
         .pointer("/metadata/lsp_file_count")
         .and_then(Value::as_u64)
@@ -562,9 +567,14 @@ fn format_apply_patch(data: &Value) -> String {
                 // matches and the row would show the full path.
                 let relative = path.as_deref().and_then(|path| {
                     files.iter().find_map(|file| {
-                        (file
-                            .get("movePath")
-                            .or_else(|| file.get("filePath"))
+                        // A line-tag edit puts a move's source into movePath,
+                        // `patch` puts the destination there.
+                        let destination = if data["hashline"] == true {
+                            file.get("filePath")
+                        } else {
+                            file.get("movePath").or_else(|| file.get("filePath"))
+                        };
+                        (destination
                             .and_then(Value::as_str)
                             .map(|candidate| candidate.replace('\\', "/"))
                             .as_deref()
@@ -584,10 +594,9 @@ fn format_apply_patch(data: &Value) -> String {
             }
         }
     } else {
-        append_lsp_error_lines(&mut output, data, false);
+        append_lsp_error_lines(output, data, false);
     }
-    append_lsp_server_notes(&mut output, data);
-    output
+    append_lsp_server_notes(output, data);
 }
 
 fn format_apply_patch_summary(data: &Value) -> String {
@@ -1499,11 +1508,13 @@ fn format_edit_response(data: &Value) -> String {
         return text;
     }
     if data.get("hashline").and_then(Value::as_bool) == Some(true) {
-        return data
+        let mut output = data
             .get("output")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        append_patch_diagnostics(&mut output, data);
+        return output;
     }
     if data.get("nothing_written").and_then(Value::as_bool) == Some(true) {
         return "No change: the new text equals the old one. Nothing was written.".to_string();

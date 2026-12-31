@@ -314,6 +314,11 @@ gate "$LANDED"
 expect 0 "skipped 2 of 3 required checks; they succeeded on the same files in https://github.com/example/repo/actions/runs/131" \
   "checks skipped on main count when the train passed them"
 
+write_runs "$(run_json 130 "$LANDED" gh-readonly-queue/main/pr-7 merge_group completed success 1)"
+gate "$LANDED" --queue-only
+expect 1 "'E2E / E2E (Linux Docker)' skipped" "a queue run cannot borrow passing checks from a train"
+write_runs "$(run_json 130 "$LANDED" main push completed success 1)"
+
 # The run on main is green, but the train's own job was red (continue-on-error).
 write_train 131 "E2E / E2E (Linux Docker)=success" "Unit / Bash permission e2e (Windows)=failure"
 gate "$LANDED"

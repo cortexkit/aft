@@ -22,9 +22,14 @@ struct LiveReader {
     probe: File,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     pub(crate) static LAST_READER_PID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-support")]
+pub fn last_reader_pid_for_test() -> u32 {
+    LAST_READER_PID.get()
 }
 
 impl LiveReader {
@@ -179,7 +184,7 @@ impl LaunchMasks<'_> {
         probe: File,
     ) -> io::Result<([File; 2], ReaderProcess)> {
         let mut reader = output_reader::spawn(outputs, lock)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         LAST_READER_PID.set(reader.child.id());
         for (id, value) in &self.0.detached.masks {
             if let Err(error) = reader.control.install(id, value) {

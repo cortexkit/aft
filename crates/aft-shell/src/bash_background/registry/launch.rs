@@ -586,6 +586,7 @@ impl BgTaskRegistry {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if door.is_some() {
             metadata.program_door_results = Some(Vec::new());
+            metadata.program_door_may_have_password = Some(false);
         }
         if host_sudo {
             metadata.execution_mode = Some("host_sudo".into());

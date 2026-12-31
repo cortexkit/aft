@@ -448,6 +448,18 @@ pub fn execute_transaction(
     plan: TransactionPlan,
     ctx: &mut ExecuteContext<'_>,
 ) -> TransactionEnvelope {
+    execute_with_deferred_tags(plan, ctx, &|_| false)
+}
+
+/// Leave writes selected by `defer_tag` untagged until the caller has finished
+/// post-write processing. Their `final_bytes` are the bytes AFT installed, not
+/// a read of what might now be someone else's save.
+#[doc(hidden)]
+pub fn execute_with_deferred_tags(
+    plan: TransactionPlan,
+    ctx: &mut ExecuteContext<'_>,
+    defer_tag: &dyn Fn(&Path) -> bool,
+) -> TransactionEnvelope {
     let TransactionPlan {
         steps,
         staged_registers,
@@ -465,7 +477,7 @@ pub fn execute_transaction(
             continue;
         }
 
-        match execute_step(step_index, step, &op_id, &mut journaled, ctx) {
+        match execute_step(step_index, step, &op_id, &mut journaled, ctx, defer_tag) {
             StepExec::Applied(mut outcomes) => files.append(&mut outcomes),
             StepExec::Stopped {
                 mut outcomes,
@@ -639,10 +651,17 @@ fn execute_step(
     op_id: &str,
     journaled: &mut bool,
     ctx: &mut ExecuteContext<'_>,
+    defer_tag: &dyn Fn(&Path) -> bool,
 ) -> StepExec {
     match step {
-        PlannedStep::Mutate(file) => execute_mutate(step_index, file, op_id, journaled, ctx),
-        PlannedStep::Mv(mv) => execute_mv(step_index, mv, op_id, journaled, ctx),
+        PlannedStep::Mutate(file) => {
+            let defer_tag = !file.remove_file && defer_tag(&file.canonical_path);
+            execute_mutate(step_index, file, op_id, journaled, ctx, defer_tag)
+        }
+        PlannedStep::Mv(mv) => {
+            let defer_tag = defer_tag(&mv.dest_canonical);
+            execute_mv(step_index, mv, op_id, journaled, ctx, defer_tag)
+        }
     }
 }
 
@@ -652,6 +671,7 @@ fn execute_mutate(
     op_id: &str,
     journaled: &mut bool,
     ctx: &mut ExecuteContext<'_>,
+    defer_tag: bool,
 ) -> StepExec {
     if fault_is(ctx, ExecuteFault::Backup { step: step_index }) {
         return StepExec::Stopped {
@@ -839,24 +859,28 @@ fn execute_mutate(
     }
 
     // Authoritative post-barrier bytes.
-    let on_disk = match call_places::read(&file.canonical_path) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return StepExec::Applied(vec![FileOutcome {
-                canonical_path: file.canonical_path,
-                requested_path: file.requested_path,
-                role: FileRole::Primary,
-                classification: FileClassification::AppliedTagUnavailable,
-                mutation_state: MutationState::Applied,
-                final_bytes: Some(file.final_bytes),
-                final_tag: None,
-                affected: file.affected,
-                warnings: file.warnings,
-                format_skipped_reason: None,
-                backup_id,
-                remove_file: false,
-                tag_notice: Some("final bytes could not be re-read for tagging".into()),
-            }]);
+    let on_disk = if defer_tag {
+        std::mem::take(&mut file.final_bytes)
+    } else {
+        match call_places::read(&file.canonical_path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return StepExec::Applied(vec![FileOutcome {
+                    canonical_path: file.canonical_path,
+                    requested_path: file.requested_path,
+                    role: FileRole::Primary,
+                    classification: FileClassification::AppliedTagUnavailable,
+                    mutation_state: MutationState::Applied,
+                    final_bytes: Some(file.final_bytes),
+                    final_tag: None,
+                    affected: file.affected,
+                    warnings: file.warnings,
+                    format_skipped_reason: None,
+                    backup_id,
+                    remove_file: false,
+                    tag_notice: Some("final bytes could not be re-read for tagging".into()),
+                }]);
+            }
         }
     };
 
@@ -872,6 +896,8 @@ fn execute_mutate(
                 Some("final tag unavailable; re-read before chaining".into()),
                 FileClassification::AppliedTagUnavailable,
             )
+        } else if defer_tag {
+            (None, None, classification)
         } else {
             let published = publish_edit_response_snapshot(
                 ctx.snapshots,
@@ -906,6 +932,7 @@ fn execute_mv(
     op_id: &str,
     journaled: &mut bool,
     ctx: &mut ExecuteContext<'_>,
+    defer_tag: bool,
 ) -> StepExec {
     if fault_is(ctx, ExecuteFault::Backup { step: step_index }) {
         return StepExec::Stopped {
@@ -1114,8 +1141,11 @@ fn execute_mv(
         };
     }
 
-    let dest_on_disk =
-        call_places::read(&mv.dest_canonical).unwrap_or_else(|_| mv.final_bytes.clone());
+    let dest_on_disk = if defer_tag {
+        std::mem::take(&mut mv.final_bytes)
+    } else {
+        call_places::read(&mv.dest_canonical).unwrap_or_else(|_| mv.final_bytes.clone())
+    };
 
     let source_removed = if case_only {
         Ok(())
@@ -1137,7 +1167,7 @@ fn execute_mv(
         };
         // Destination stands; source intact. Shared op_id remains for recovery.
         let (final_tag, tag_notice, dest_class) =
-            observe_dest_tag(ctx, &mv, &dest_on_disk, step_index);
+            observe_dest_tag(ctx, &mv, &dest_on_disk, step_index, defer_tag);
         return StepExec::Stopped {
             outcomes: vec![
                 FileOutcome {
@@ -1177,7 +1207,8 @@ fn execute_mv(
 
     invalidate_removed_source(ctx.snapshots, &mv.source_canonical);
 
-    let (final_tag, tag_notice, dest_class) = observe_dest_tag(ctx, &mv, &dest_on_disk, step_index);
+    let (final_tag, tag_notice, dest_class) =
+        observe_dest_tag(ctx, &mv, &dest_on_disk, step_index, defer_tag);
 
     StepExec::Applied(vec![
         FileOutcome {
@@ -1227,6 +1258,7 @@ fn observe_dest_tag(
     mv: &PlannedMv,
     dest_on_disk: &[u8],
     step_index: usize,
+    defer_tag: bool,
 ) -> (Option<String>, Option<String>, FileClassification) {
     if fault_is(ctx, ExecuteFault::FinalTagUnavailable { step: step_index }) {
         return (
@@ -1238,6 +1270,9 @@ fn observe_dest_tag(
     let mut classification = FileClassification::Applied;
     if fault_is(ctx, ExecuteFault::ValidationFailure { step: step_index }) {
         classification = FileClassification::AppliedWithValidationFailure;
+    }
+    if defer_tag {
+        return (None, None, classification);
     }
     let published = publish_edit_response_snapshot(
         ctx.snapshots,
@@ -1502,7 +1537,14 @@ mod tests {
                 })),
             );
             let mut journaled = false;
-            let outcome = execute_mutate(0, plan, "last-moment", &mut journaled, &mut execution);
+            let outcome = execute_mutate(
+                0,
+                plan,
+                "last-moment",
+                &mut journaled,
+                &mut execution,
+                false,
+            );
             set_before_last_look(&path, None);
             assert_eq!(fs::read_to_string(&path).unwrap(), "saved meanwhile\n");
             assert!(matches!(

@@ -1803,31 +1803,47 @@ pub fn auto_format_write_target(
     config: &Config,
     written: WrittenFile<'_>,
 ) -> FormatOutcome {
+    if let Some(target) = outside_format_target(path, config) {
+        return auto_format_with(
+            tool_policy,
+            &target,
+            written,
+            FormatInputs {
+                enabled: config.user_formatting.format_on_edit,
+                overrides: &config.user_formatting.formatter,
+                search: FormatterConfigSearch::OutsideAncestors,
+                working_dir: target.parent(),
+                // Use AFT's process PATH and known installs. Authorizing a
+                // write does not let a repository or agent shell add to it.
+                local_bin_root: None,
+                timeout_secs: config.formatter_timeout_secs,
+            },
+        );
+    }
+    auto_format(tool_policy, path, config, written)
+}
+
+/// Whether writes to this target should attempt formatting.
+#[doc(hidden)]
+pub fn format_on_write_target(path: &Path, config: &Config) -> bool {
+    if config.format_on_edit == config.user_formatting.format_on_edit {
+        return config.format_on_edit;
+    }
+    if outside_format_target(path, config).is_some() {
+        config.user_formatting.format_on_edit
+    } else {
+        config.format_on_edit
+    }
+}
+
+fn outside_format_target(path: &Path, config: &Config) -> Option<PathBuf> {
     use crate::path_identity::normalize_path;
     use crate::system_temp::resolve_with_existing_ancestors;
 
-    if let Some(root) = &config.project_root {
-        let target = normalize_path(&resolve_with_existing_ancestors(path));
-        let root = normalize_path(&resolve_with_existing_ancestors(root));
-        if !target.starts_with(root) {
-            return auto_format_with(
-                tool_policy,
-                &target,
-                written,
-                FormatInputs {
-                    enabled: config.user_formatting.format_on_edit,
-                    overrides: &config.user_formatting.formatter,
-                    search: FormatterConfigSearch::OutsideAncestors,
-                    working_dir: target.parent(),
-                    // Use AFT's process PATH and known installs. Authorizing a
-                    // write does not let a repository or agent shell add to it.
-                    local_bin_root: None,
-                    timeout_secs: config.formatter_timeout_secs,
-                },
-            );
-        }
-    }
-    auto_format(tool_policy, path, config, written)
+    let root = config.project_root.as_deref()?;
+    let target = normalize_path(&resolve_with_existing_ancestors(path));
+    let root = normalize_path(&resolve_with_existing_ancestors(root));
+    (!target.starts_with(root)).then_some(target)
 }
 
 struct FormatInputs<'a> {

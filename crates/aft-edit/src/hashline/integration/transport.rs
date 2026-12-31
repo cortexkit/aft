@@ -83,11 +83,21 @@ const HASHLINE_STRUCTURED_KEYS: &[&str] = &[
 
 /// Render a Phase-2 (or preview) envelope for one transport.
 pub fn render_mutation_response(input: MutationRenderInput<'_>) -> Value {
+    render_mutation_response_with(input, &|_| None, |_| {})
+}
+
+/// Add request-specific notices before transports mirror or filter the output.
+#[doc(hidden)]
+pub fn render_mutation_response_with<'a>(
+    input: MutationRenderInput<'_>,
+    tag_context: &dyn Fn(usize) -> Option<&'a str>,
+    add_notices: impl FnOnce(&mut Value),
+) -> Value {
     let envelope = input.envelope;
     let (diff, files_meta, budget) =
         build_display_metadata(input.display_files, input.project_root);
     let file_path = first_display_path(input.display_files, envelope);
-    let output = render_agent_output(envelope);
+    let output = render_agent_output_with(envelope, tag_context);
     let title = render_title(envelope);
     let complete = envelope.complete;
     let partial = envelope.success && !envelope.complete;
@@ -156,6 +166,7 @@ pub fn render_mutation_response(input: MutationRenderInput<'_>) -> Value {
             .collect(),
     );
 
+    add_notices(&mut payload);
     adapt_for_transport(payload, input.transport)
 }
 
@@ -230,13 +241,20 @@ pub fn shipped_envelope_is_renderable(stripped: &Value) -> bool {
 
 /// Agent-visible text: summary lead-in plus per-file tag carriers / notices.
 pub fn render_agent_output(envelope: &TransactionEnvelope) -> String {
+    render_agent_output_with(envelope, &|_| None)
+}
+
+fn render_agent_output_with<'a>(
+    envelope: &TransactionEnvelope,
+    tag_context: &dyn Fn(usize) -> Option<&'a str>,
+) -> String {
     let mut lines = Vec::new();
     lines.push(envelope.summary_text.clone());
     if envelope.preview {
         lines.push("preview: no files were modified".to_string());
     }
-    for file in &envelope.files {
-        lines.push(render_file_text(file));
+    for (index, file) in envelope.files.iter().enumerate() {
+        lines.push(render_file_text(file, tag_context(index)));
     }
     if let Some(stop) = envelope.stop_reason {
         lines.push(format!("stop_reason: {stop}"));
@@ -247,7 +265,7 @@ pub fn render_agent_output(envelope: &TransactionEnvelope) -> String {
     lines.join("\n")
 }
 
-fn render_file_text(file: &FileOutcome) -> String {
+fn render_file_text(file: &FileOutcome, tag_context: Option<&str>) -> String {
     let role = file.role.as_str();
     let class = file.classification.as_str();
     let mut line = format!(
@@ -256,11 +274,11 @@ fn render_file_text(file: &FileOutcome) -> String {
         state = file.mutation_state.as_str()
     );
     if let Some(tag) = &file.final_tag {
-        line.push_str(&format!("\n[{}#{}]", file.requested_path, tag));
-        if !file.affected.ranges.is_empty() {
-            // Affected gutters are carried when final bytes are available; the
-            // structured classifications already expose the region. Text keeps
-            // the tag header so chaining works on field-stripping hosts.
+        if let Some(context) = tag_context {
+            line.push('\n');
+            line.push_str(context);
+        } else {
+            line.push_str(&format!("\n[{}#{}]", file.requested_path, tag));
         }
     } else if let Some(notice) = &file.tag_notice {
         line.push_str(&format!("\n{notice}"));
@@ -452,6 +470,7 @@ pub fn display_files_from_envelope(
     let displays_change = |file: &FileOutcome| {
         file.classification.is_applied_star()
             && (envelope.preview || file.mutation_state == MutationState::Applied)
+            && (file.remove_file || file.final_bytes.is_some())
     };
     let mut outcomes = envelope.files.iter().peekable();
     while let Some(file) = outcomes.next() {

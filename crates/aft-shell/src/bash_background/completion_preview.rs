@@ -252,18 +252,18 @@ impl BgTaskRegistry {
         }
     }
 
-    /// A command that ended under its launcher needs no proof: the ordinary
-    /// rules after a restart hold for it.
+    /// If the launcher saw the command end, it need not leave a checkpoint on
+    /// detach. But the checkpoint cannot vouch for output from the sudo relay.
     fn requires_recovered_capture_proof(metadata: &PersistedTask) -> bool {
+        if metadata.program_door_blocks_restart_preview() {
+            return true;
+        }
         if metadata.launcher_saw_end {
             return false;
         }
-        let secret_launch = metadata.detached_output
+        metadata.detached_output
             || metadata.secret_helpers.is_some()
-            || metadata.execution_mode.as_deref() == Some("host_sudo");
-        #[cfg(unix)]
-        let secret_launch = secret_launch || metadata.program_door_results.is_some();
-        secret_launch
+            || metadata.execution_mode.as_deref() == Some("host_sudo")
     }
 
     pub(super) fn deduplicate_remote_refusal(
@@ -632,13 +632,22 @@ impl BgTaskRegistry {
         &self,
         metadata: &PersistedTask,
     ) -> Option<crate::bash_background::persistence::PersistedCompletionPreview> {
-        if !metadata.command_not_started && metadata.completion_has_non_ticket_env_secrets.is_none()
+        let task = self.task(&metadata.task_id);
+        if !Self::can_reuse_door_completion(metadata, task.as_deref())
+            || (!metadata.command_not_started
+                && metadata.completion_has_non_ticket_env_secrets.is_none())
         {
             return None;
         }
-        self.task(&metadata.task_id)
-            .and_then(|task| task.lock_state().ok()?.metadata.completion_preview.clone())
+        task.and_then(|task| task.lock_state().ok()?.metadata.completion_preview.clone())
             .or_else(|| metadata.completion_preview.clone())
+    }
+
+    fn can_reuse_door_completion(metadata: &PersistedTask, task: Option<&BgTask>) -> bool {
+        // A saved notice must not bypass the password gate when replayed.
+        metadata.command_not_started
+            || !metadata.program_door_blocks_restart_preview()
+            || task.is_some_and(|task| task.launched_here.load(Ordering::Acquire))
     }
 
     pub(super) fn save_completion_preview(
@@ -660,6 +669,9 @@ impl BgTaskRegistry {
         let Ok(mut state) = task.lock_state() else {
             return preview;
         };
+        if !Self::can_reuse_door_completion(&state.metadata, Some(&task)) {
+            return preview;
+        }
         if state
             .metadata
             .completion_has_non_ticket_env_secrets

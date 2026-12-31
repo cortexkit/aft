@@ -101,7 +101,7 @@ fi
 runs_jq='[.[] | select(.headSha == "'"$sha"'" and '"$eligible"')]'
 # An unfinished run has no conclusion; "none" keeps the tab-separated fields
 # from collapsing when bash splits the line.
-runs_jq+=' | sort_by(-.databaseId) | .[] | [.databaseId, .headBranch, .status, (if (.conclusion // "") == "" then "none" else .conclusion end), .attempt, .url] | @tsv'
+runs_jq+=' | sort_by(-.databaseId) | .[] | [.databaseId, .headBranch, .status, (if (.conclusion // "") == "" then "none" else .conclusion end), .attempt, .url, .event] | @tsv'
 if ! runs="$(gh run list -R "$repo" --workflow "$workflow" --commit "$sha" \
   --limit 100 --json databaseId,headSha,headBranch,event,status,conclusion,attempt,url \
   --jq "$runs_jq")"; then
@@ -110,13 +110,19 @@ fi
 # Parallel arrays rather than an associative one: macOS still ships bash 3.2.
 green_ids=()
 green_descs=()
+green_may_reuse_train=()
 seen=()
-while IFS=$'\t' read -r id branch status conclusion attempt url; do
+while IFS=$'\t' read -r id branch status conclusion attempt url event; do
   [ -n "$id" ] || continue
   seen+=("$url on $branch is $status/$conclusion")
   if [ "$status" = "completed" ] && [ "$conclusion" = "success" ]; then
     green_ids+=("$id")
     green_descs+=("$url (branch $branch, attempt $attempt)")
+    if [ "$on_main" -eq 1 ] && [ "$event" = push ] && [ "$branch" = "$main_branch" ]; then
+      green_may_reuse_train+=(1)
+    else
+      green_may_reuse_train+=(0)
+    fi
   fi
 done <<< "$runs"
 [ "${#seen[@]}" -gt 0 ] ||
@@ -174,7 +180,7 @@ for index in "${!green_ids[@]}"; do
     results="$(awk -F'\t' -v name="$check" '$1 == name { print $2 }' <<< "$jobs")"
     if [ -z "$results" ]; then
       bad+=("'$check' missing from the run")
-    elif [ "$results" = skipped ] && [ "$on_main" -eq 1 ]; then
+    elif [ "$results" = skipped ] && [ "${green_may_reuse_train[$index]}" -eq 1 ]; then
       skipped+=(--check "$check")
     elif grep -qvx success <<< "$results"; then
       bad+=("'$check' $(paste -sd, - <<< "$results")")

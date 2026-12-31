@@ -34,9 +34,9 @@ pub use schema::{
 pub use transport::{
     all_failed_payload_preserved, carrier_keys, display_files_from_envelope,
     rejection_for_contract, rejection_transport_registry, rejection_transport_status,
-    render_agent_output, render_mutation_response, render_rejection_response,
-    required_rejection_fields, shipped_envelope_is_renderable, strip_hashline_fields,
-    synthetic_applied_file, synthetic_envelope, synthetic_failed_file,
+    render_agent_output, render_mutation_response, render_mutation_response_with,
+    render_rejection_response, required_rejection_fields, shipped_envelope_is_renderable,
+    strip_hashline_fields, synthetic_applied_file, synthetic_envelope, synthetic_failed_file,
     transports_preserve_carriers, DisplayFileBytes, MutationRenderInput,
     RejectionTransportContract, TransportKind,
 };

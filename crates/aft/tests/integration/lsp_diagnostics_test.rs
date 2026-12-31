@@ -3866,6 +3866,9 @@ fn forwarded_changes(root: &std::path::Path, params: &serde_json::Value) -> Vec<
 
 mod patch_delivery;
 
+#[path = "lsp_diagnostics_test/hashline_delivery.rs"]
+mod hashline_delivery;
+
 mod mutation_events {
     use super::*;
 

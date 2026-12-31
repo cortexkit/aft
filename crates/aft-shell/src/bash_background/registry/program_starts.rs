@@ -515,6 +515,22 @@ impl BgTaskRegistry {
         }
     }
 
+    /// Record the risk before asking: an answer can arrive after this daemon
+    /// has detached, and the per-start result is not written until sudo ends.
+    pub(crate) fn mark_door_password_request(&self, task: &BgTask) -> io::Result<()> {
+        let mut db = super::DeferredDbWrites::new(self, task);
+        let mut state = task.lock_state().map_err(|_| io::ErrorKind::Other)?;
+        if !matches!(
+            state.metadata.status,
+            BgTaskStatus::Starting | BgTaskStatus::Running
+        ) || state.kill_in_flight
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        state.metadata.program_door_may_have_password = Some(true);
+        self.persist_task_locked(task, &state.metadata, &mut db)
+    }
+
     pub(crate) fn start_door_sudo(
         &self,
         task: &Arc<BgTask>,
@@ -541,6 +557,7 @@ impl BgTaskRegistry {
             state.metadata.status,
             BgTaskStatus::Starting | BgTaskStatus::Running
         ) || state.kill_in_flight
+            || state.metadata.program_door_may_have_password != Some(true)
             || read_exit_marker(&task.paths)?.is_some()
         {
             return Err(io::ErrorKind::Interrupted.into());

@@ -10110,7 +10110,7 @@ fn minimal_bind_doc() -> Value {
 /// reload, so the second case can happen here: retry it for a bounded time
 /// instead of failing the scenario. On Unix a rename over a file is never
 /// refused for this reason.
-fn write_bind_project_config(root: &std::path::Path, doc: &Value) {
+pub(super) fn write_bind_project_config(root: &std::path::Path, doc: &Value) {
     let path = root.join(".cortexkit").join("aft.jsonc");
     let parent = path.parent().expect("project config parent");
     std::fs::create_dir_all(parent).expect("create .cortexkit dir");
