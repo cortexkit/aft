@@ -168,6 +168,10 @@ impl DocumentStore {
         }
     }
 
+    pub(super) fn has_aliases(&self) -> bool {
+        !self.alias_uris.is_empty()
+    }
+
     pub(super) fn alias_uri(&self, canonical: &Path) -> Option<&lsp_types::Uri> {
         self.alias_uris.get(canonical)
     }

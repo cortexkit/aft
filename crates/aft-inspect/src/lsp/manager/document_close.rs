@@ -50,6 +50,18 @@ impl LspManager {
     /// Retire the document selected by a removed link, or under a link whose
     /// target was removed. Use the removed entry's name, not where it leads now.
     pub(crate) fn retire_removed_link_documents(&mut self, file: &Path) -> bool {
+        // A deleted folder brings thousands of these at once, and naming each
+        // one asks the disk. Files are seldom open under a link.
+        let named_by_link = self.documents.values().any(|store| store.has_aliases())
+            || self.starting.values().any(|reservation| {
+                reservation
+                    .pending_notifications
+                    .values()
+                    .any(Option::is_some)
+            });
+        if !named_by_link {
+            return false;
+        }
         let entry = super::document_path::document_entry_path(file)
             .unwrap_or_else(|| resolve_for_lsp_uri(file));
         let Ok(uri) = uri_for_path(&entry) else {
