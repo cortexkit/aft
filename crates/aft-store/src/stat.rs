@@ -56,23 +56,43 @@ pub fn now_ns() -> i64 {
 ///
 /// When the path cannot be described.
 pub fn observe(path: &Path) -> io::Result<Option<StatEvidence>> {
-    Ok(observe_with_metadata(path)?.map(|(evidence, _)| evidence))
+    Ok(observe_with_metadata(path)?.map(|(evidence, _, _)| evidence))
 }
 
 /// Keeps the metadata alongside the evidence for callers that also need the
 /// file's mode from the same observation.
 pub(crate) fn observe_with_metadata(
     path: &Path,
-) -> io::Result<Option<(StatEvidence, std::fs::Metadata)>> {
+) -> io::Result<Option<(StatEvidence, std::fs::Metadata, bool)>> {
     let metadata = symlink_metadata(path)?;
     if !metadata.file_type().is_file() {
         return Ok(None);
     }
     let observed_ns = now_ns();
-    let evidence = platform::evidence(path, &metadata, observed_ns)?;
-    Ok(Some((evidence, metadata)))
+    let local = crate::cloud_files::content_is_local(path, &metadata);
+    let evidence = if cfg!(windows) && !local {
+        cloud_evidence(&metadata)
+    } else {
+        platform::evidence(path, &metadata, observed_ns)?
+    };
+    Ok(Some((evidence, metadata, local)))
 }
 
+// Cloud files don't need a full reuse proof. On Windows, building one
+// would open a separate attributes/USN handle.
+pub(crate) fn cloud_evidence(metadata: &std::fs::Metadata) -> StatEvidence {
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |time| i64::try_from(time.as_nanos()).unwrap_or(i64::MAX));
+    StatEvidence {
+        size: metadata.len(),
+        mtime_ns,
+        observed_ns: now_ns(),
+        ..StatEvidence::default()
+    }
+}
 impl StatEvidence {
     /// Whether a file observed again with `now` still holds the content this
     /// evidence was recorded for.

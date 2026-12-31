@@ -67,7 +67,9 @@ pub fn handle_outline(req: &RawRequest, ctx: &AppContext) -> Response {
 fn handle_outline_with_snapshot(req: &RawRequest, ctx: &AppContext) -> Response {
     let capture = capture::Scope::enter(ctx);
     let mut response = crate::context::confinement::with_floor_disclosure(|| {
-        crate::bounded_io_command::command(req, ctx, handle_outline_inner)
+        crate::bounded_io::with_cloud_disclosure(|| {
+            crate::bounded_io_command::command(req, ctx, handle_outline_inner)
+        })
     });
     super::url_output::redact_url_cache_paths(req, ctx, &mut response);
     super::read_manifest::normalize_response_content_files(ctx, &mut response.data);
@@ -1493,6 +1495,8 @@ struct OutlineFileEntry {
     parse_failed: bool,
     #[serde(skip)]
     unread_at_deadline: bool,
+    #[serde(skip)]
+    cloud_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2291,11 +2295,9 @@ fn append_outline_directory_tree(
             continue;
         };
         let file_id = file_entries.len();
-        file_entries.push(outline_file_entry(
-            &path,
-            display_root,
-            reads.content(&path),
-        ));
+        let mut entry = outline_file_entry(&path, display_root, reads.content(&path));
+        entry.cloud_only = reads.cloud_only.contains(&path);
+        file_entries.push(entry);
         directory_nodes[parent_id].direct_files.push(file_id);
     }
 
@@ -2546,6 +2548,7 @@ fn outline_file_entry(
         recovery: None,
         parse_failed: false,
         unread_at_deadline,
+        cloud_only: false,
     }
 }
 
@@ -2581,7 +2584,8 @@ fn populate_downloaded_file_symbols(
         .with_dynamic_languages(cfg!(feature = "wasm-grammars"));
     for file_id in file_ids {
         let entry = &mut file_entries[file_id];
-        if entry.unread_at_deadline
+        if entry.cloud_only
+            || entry.unread_at_deadline
             || !downloaded_language(&entry.absolute_path).is_some_and(&include_language)
             || entry.symbols.is_some()
         {
@@ -2699,7 +2703,8 @@ fn populate_rendered_file_symbols(
         };
         let entry = &mut file_entries[file_id];
         let path = &entry.absolute_path;
-        if entry.unread_at_deadline
+        if entry.cloud_only
+            || entry.unread_at_deadline
             || entry.symbols.is_some()
             || entry.parse_failed
             || downloaded_language(path).is_some()
@@ -3103,6 +3108,7 @@ impl OutlineDirectoryDiscovery {
 /// and then by its position within an expanded directory. A new group starts
 /// at each requested entry in a mixed request, keeping directory roots apart.
 struct OutlineWorkItem {
+    discovered: bool,
     index: (usize, usize),
     file: String,
     path: Option<PathBuf>,
@@ -3311,6 +3317,7 @@ fn outline_many_files(
                             file: discovered,
                             path: Some(path),
                             group: index,
+                            discovered: true,
                         })
                         .collect::<Vec<_>>();
                     group.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -3327,6 +3334,7 @@ fn outline_many_files(
                         path: Some(path),
                         rel_path,
                         group: index,
+                        discovered: false,
                     });
                 }
                 None => {
@@ -3337,6 +3345,7 @@ fn outline_many_files(
                         path: None,
                         rel_path: file.to_string(),
                         group: index,
+                        discovered: false,
                     });
                 }
             }
@@ -3360,6 +3369,7 @@ fn outline_many_files(
                     path,
                     rel_path,
                     group: 0,
+                    discovered,
                 }
             })
             .collect();
@@ -3380,6 +3390,7 @@ fn outline_many_files(
             path,
             rel_path,
             group,
+            discovered,
         } = item;
         if current_group != Some(group) {
             writer.start_group();
@@ -3433,6 +3444,11 @@ fn outline_many_files(
                 continue;
             }
         };
+        if discovered && !aft_base::cloud_files::content_is_local(&path, &metadata) {
+            aft_base::cloud_files::note_omission(&path);
+            writer.content_incomplete = true;
+            continue;
+        }
         if metadata.is_file() {
             crate::run_tool_call::read_trace::note_file(metadata.len());
         }
@@ -5496,6 +5512,54 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
         (temp, files, ctx)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cloud_outline_lists_the_leaf_without_opening_it_or_counting_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cloud = root.join("cloud.rs");
+        std::fs::write(&cloud, "pub fn cloud_symbol() {}\n").unwrap();
+        let ctx = crate::test_context(
+            Box::new(TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let _cloud = aft_base::cloud_files::test_support::mark_cloud_only(&cloud);
+        let opens = crate::bounded_io::tests::watch_opens(&cloud);
+        let outline = |params| {
+            let request = RawRequest {
+                id: "cloud-outline".into(),
+                command: "outline".into(),
+                params,
+                session_id: None,
+                lsp_hints: None,
+            };
+            let result = handle_outline(&request, &ctx);
+            assert!(result.success, "{result:?}");
+            result
+        };
+        let tree = outline(serde_json::json!({"directory": root, "files": true}));
+        assert_eq!(tree.data["files"][0]["path"], "cloud.rs");
+        assert_eq!(tree.data["files"][0]["lines"], serde_json::Value::Null);
+        assert_eq!(tree.data["files"][0]["symbols"], serde_json::Value::Null);
+        assert_eq!(tree.data["cloud_only"]["count"], 1);
+        assert_eq!(tree.data["complete"], false);
+        assert_eq!(opens.opens.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let folder = outline(serde_json::json!({"directory": root}));
+        assert_eq!(folder.data["cloud_only"]["count"], 1);
+        assert!(!folder.data["text"]
+            .as_str()
+            .unwrap()
+            .contains("cloud_symbol"));
+        let named = outline(serde_json::json!({"file": cloud}));
+        assert!(named.data["text"]
+            .as_str()
+            .unwrap()
+            .contains("cloud_symbol"));
+    }
+
     #[test]
     fn outline_content_files_and_internal_exclusions_preserve_allowed_files() {
         let temp = tempfile::tempdir().unwrap();
@@ -6288,6 +6352,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
     fn planner_fixture() -> (Vec<OutlineDirectoryNode>, Vec<OutlineFileEntry>) {
         let files = (0..10_000)
             .map(|i| OutlineFileEntry {
+                cloud_only: false,
                 path: format!("root/d{:03}/f{i:05}.ts", i / 100),
                 language: "typescript".into(),
                 symbols: Some(i % 150),
@@ -6359,6 +6424,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
         let mut entries = paths
             .iter()
             .map(|path| OutlineFileEntry {
+                cloud_only: false,
                 path: path_to_slash(path),
                 language: "code".into(),
                 symbols: None,
@@ -9191,6 +9257,7 @@ impl<T> Boxed for GenericBox<T> { pub fn boxed(&self) {} }
         data_doc: bool,
     ) -> OutlineFileEntry {
         OutlineFileEntry {
+            cloud_only: false,
             path: path.to_string(),
             language: language.to_string(),
             symbols: Some(symbols),

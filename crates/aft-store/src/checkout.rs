@@ -164,6 +164,9 @@ pub enum PathKind {
     /// parses or meaning search embeds); `content` is the key of its bytes.
     /// Its text is not indexed, so text queries read it directly.
     Large,
+    /// The provider has not downloaded the bytes. A scan must try again
+    /// once they are local, even if the size and modification time match.
+    CloudOnly,
 }
 
 impl PathKind {
@@ -175,6 +178,7 @@ impl PathKind {
             Self::Unreadable => 3,
             Self::Symlink => 4,
             Self::Large => 5,
+            Self::CloudOnly => 6,
         }
     }
 
@@ -186,6 +190,7 @@ impl PathKind {
             3 => Some(Self::Unreadable),
             4 => Some(Self::Symlink),
             5 => Some(Self::Large),
+            6 => Some(Self::CloudOnly),
             _ => None,
         }
     }

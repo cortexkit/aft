@@ -379,6 +379,9 @@ pub struct Coverage {
     pub files_too_large: usize,
     /// Files that could not be read or cut into chunks, with why.
     pub files_failed: Vec<(PathBuf, String)>,
+    /// Members with no local source and no previously indexed content.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cloud_only: Vec<PathBuf>,
     /// Files within `semantic.max_files` still waiting for vectors.
     pub pending: Vec<PathBuf>,
     /// Files past `semantic.max_files` that no checkout has embedded.
@@ -402,6 +405,7 @@ impl Coverage {
         self.pending.is_empty()
             && self.past_cap == 0
             && self.skipped_parses.is_empty()
+            && self.cloud_only.is_empty()
             && self.grammar_outline_failures().next().is_none()
     }
 
@@ -495,8 +499,9 @@ fn survey(
             continue;
         }
         let gap = meaning_gap(state, view.planes().callgraph, record, downloaded);
-        let admitted = gap.is_none() && applicable < max_files;
-        if gap.is_none() {
+        let can_fill = gap.is_none() && record.kind != PathKind::CloudOnly;
+        let admitted = can_fill && applicable < max_files;
+        if can_fill {
             applicable += 1;
         }
         while earlier
@@ -799,6 +804,10 @@ impl Members {
         };
         for file in &surveyed {
             let coverage = &mut members.coverage;
+            if file.kind == PathKind::CloudOnly {
+                coverage.cloud_only.push(absolute(&file.path));
+                continue;
+            }
             if let Some(reason) = &file.gap {
                 coverage
                     .skipped_parses
@@ -3231,6 +3240,7 @@ aft_store::heap_bytes_of_fields!(Coverage {
     files_embedded,
     files_too_large,
     files_failed,
+    cloud_only,
     pending,
     past_cap,
     chunks,

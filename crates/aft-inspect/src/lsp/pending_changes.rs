@@ -301,7 +301,7 @@ impl PendingLspChanges {
             let captured_at = Instant::now();
             // A file deleted meanwhile has nothing to send; the watcher
             // reports the deletion.
-            let Ok(content) = std::fs::read_to_string(path) else {
+            let Ok(content) = crate::bounded_io::read_content_to_string(path) else {
                 continue;
             };
             #[cfg(any(test, feature = "test-support"))]

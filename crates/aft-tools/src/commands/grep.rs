@@ -2056,7 +2056,7 @@ fn read_line_windows(
         );
     }
     let wanted = wanted.into_iter().peekable();
-    let mut reader = crate::project_content::reader_bounded(file, None, false)?;
+    let mut reader = crate::project_content::reader_bounded_local(file, None)?;
     #[cfg(test)]
     work_probe::record(file, |work| work.line_scans += 1);
     let size = reader.size_at_open();
@@ -2318,6 +2318,49 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn cloud_grep_walk_skips_the_file_but_named_grep_opens_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::policy_path::policy_path(dir.path());
+        let cloud = root.join("cloud.txt");
+        let local = root.join("local.txt");
+        std::fs::write(&cloud, "needle_cloud\n").unwrap();
+        std::fs::write(&local, "needle_local\n").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let _cloud = aft_base::cloud_files::test_support::mark_cloud_only(&cloud);
+        let opens = crate::project_content::Probe::new(&root);
+        let grep = |path: &Path| {
+            let req = serde_json::from_value(serde_json::json!({
+                "id": "cloud-grep", "command": "grep", "path": path, "pattern": "needle_"
+            }))
+            .unwrap();
+            let result = handle_grep(&req, &ctx);
+            assert!(result.success, "{result:?}");
+            result
+        };
+        let broad = grep(&root);
+        assert!(!opens.paths().contains(&cloud), "{broad:?}");
+        assert_eq!(broad.data["complete"], false);
+        assert_eq!(broad.data["cloud_only"]["count"], 1);
+        assert!(broad.data["text"]
+            .as_str()
+            .unwrap()
+            .contains("needle_local"));
+        let named = grep(&cloud);
+        assert!(opens.paths().contains(&cloud), "{named:?}");
+        assert!(named.data["text"]
+            .as_str()
+            .unwrap()
+            .contains("needle_cloud"));
+        assert!(named.data.get("cloud_only").is_none());
+    }
 
     fn grep_facts(slot: &crate::capture::Slot) -> capture::GrepFacts {
         let Some(crate::capture::Facts::Grep(facts)) = slot.take() else {

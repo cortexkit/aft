@@ -74,6 +74,43 @@ fn compiled(pattern: &str, case_insensitive: bool) -> CompiledPattern {
     }
 }
 
+#[test]
+fn cloud_indexed_grep_keeps_postings_but_skips_verification_on_disk() {
+    let mut fixture = Fixture::new();
+    let file = fixture.write("evicted.txt", b"verified_marker\n");
+    let checkout = fixture.bind();
+    let view = checkout.view().unwrap();
+    let _cloud = aft_base::cloud_files::test_support::mark_cloud_only(&file);
+    let opens = crate::project_content::Probe::new(&fixture.root);
+    let grep = |needle| {
+        crate::bounded_io::with_skip_disclosure(|| {
+            let pattern = compiled(needle, false);
+            let candidates = ViewScope::of(view.clone(), &fixture.root)
+                .unwrap()
+                .candidates(&pattern)
+                .unwrap();
+            let result = candidates
+                .search_grep_profiled_with_filters_and_query_in_order(
+                    &pattern,
+                    &decompose_grep_pattern(&pattern),
+                    &PathFilters::default(),
+                    &fixture.root,
+                    200,
+                    None,
+                    GrepScanOrder::Path,
+                )
+                .unwrap()
+                .0;
+            assert!(result.matches.is_empty());
+            crate::protocol::Response::success("cloud", serde_json::json!({"text": "No results."}))
+        })
+    };
+    let hit = grep("verified_marker");
+    assert_eq!(hit.data["cloud_only"]["count"], 1, "{hit:?}");
+    assert!(grep("unrelated_xyz").data.get("cloud_only").is_none());
+    assert!(opens.paths().is_empty());
+}
+
 /// The same grep from today's index and from the view, as the grep tool
 /// prints them, with the view's candidate count.
 fn grep_both(

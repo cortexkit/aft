@@ -574,6 +574,7 @@ pub fn read_whole_file_at(
     site: crate::large_read::Site,
 ) -> io::Result<(Vec<u8>, Option<FileStat>)> {
     use std::io::Read as _;
+    aft_base::cloud_files::require_local_for_search(path)?;
     let mut file = aft_base::call_places::open(path)?;
     let stat = FileStat::of(&file.metadata()?);
     crate::large_read::allow_whole(site, path, stat.size)?;

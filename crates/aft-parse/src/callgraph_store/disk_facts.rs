@@ -40,6 +40,7 @@ impl ProjectFacts for DiskFacts {
     }
     fn config_bytes(&self, rel: &[u8]) -> Option<Arc<[u8]>> {
         let path = self.readable(rel)?;
+        aft_base::cloud_files::require_local(&path).ok()?;
         #[cfg(any(test, feature = "test-support"))]
         super::work_counts::note_config_read(&path);
         std::fs::read(path).ok().map(Into::into)

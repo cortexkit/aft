@@ -36,11 +36,13 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
 
 pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     check(path.as_ref())?;
+    crate::cloud_files::require_local(path.as_ref())?;
     std::fs::read(path)
 }
 
 pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
     check(path.as_ref())?;
+    crate::cloud_files::require_local(path.as_ref())?;
     std::fs::read_to_string(path)
 }
 

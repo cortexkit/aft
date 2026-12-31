@@ -41,6 +41,7 @@ mod reply_hints;
 pub(crate) mod rerank;
 pub mod scoring;
 pub(crate) mod snippet_bounds;
+use snippet_bounds::read_bounded_snippet_lines;
 pub mod split_query;
 pub mod telemetry;
 pub mod trailer;
@@ -3181,9 +3182,13 @@ fn presence_check_after_unstamped_stat(
             // is now read again by any later phase that wants it.
             let mut large = None;
             let fetched = request_files::read_through(files.as_deref(), path, |path| {
-                let stat = fs::metadata(path)
-                    .ok()
-                    .map(|metadata| request_files::FileStat::of(&metadata));
+                let stat = fs::metadata(path).ok();
+                if let Some(metadata) = &stat {
+                    aft_base::cloud_files::require_local_metadata(path, metadata).inspect_err(
+                        |error| aft_base::cloud_files::note_search_error(path, error),
+                    )?;
+                }
+                let stat = stat.map(|metadata| request_files::FileStat::of(&metadata));
                 if let Some(stat) = stat.filter(|stat| crate::large_read::is_large(stat.size)) {
                     large = Some(stat);
                     return Err(std::io::Error::other("read in steps"));
@@ -3245,6 +3250,9 @@ fn stream_presence_check(
     normalized: &str,
     deadline: Instant,
 ) -> PresenceCheck {
+    if aft_base::cloud_files::require_local_for_search(path).is_err() {
+        return PresenceCheck::Unknown;
+    }
     let Ok(mut reader) = crate::bounded_io::reader(path, None) else {
         return PresenceCheck::Unknown;
     };
@@ -6950,6 +6958,7 @@ fn read_degraded_grep_file(
     max_results: usize,
 ) -> Option<(Vec<GrepMatch>, usize)> {
     use crate::large_read::{LineMatcher, MatchVisit, ScanLines};
+    aft_base::cloud_files::require_local_for_search(file).ok()?;
     let mut reader = crate::bounded_io::reader(file, None).ok()?;
     let size = reader.size_at_open();
     let line_matcher = match compiled {
@@ -8570,44 +8579,6 @@ fn snippet_read_plans(
     (plans, rank0_targets)
 }
 
-fn read_bounded_snippet_lines(path: &Path, plan: SnippetReadPlan) -> Option<SnippetLines> {
-    // A file an earlier phase of this request read is cut into lines from
-    // those bytes; otherwise only the lines the plan needs are read.
-    if let Some(file) = request_files::current().and_then(|files| files.kept(path)) {
-        return bounded_snippet_lines_from(&mut file.bytes(), plan);
-    }
-    let _read = waits::time(waits::SearchWait::FileRead);
-    let file = aft_base::call_places::open(path).ok()?;
-    #[cfg(test)]
-    crate::search_hot_path_measurements::record_file_read_path(path);
-    #[cfg(test)]
-    test_bridge::record_request_file_read(path);
-    let size = file.metadata().map_or(0, |metadata| metadata.len());
-    let mut reader = std::io::BufReader::new(CountedRead { file, read: 0 });
-    let lines = bounded_snippet_lines_from(&mut reader, plan);
-    crate::large_read::record(
-        crate::large_read::Site::SnippetLines,
-        size,
-        reader.get_ref().read,
-    );
-    lines
-}
-
-/// A file read that counts the bytes it returned, for the large-read
-/// counters.
-struct CountedRead {
-    file: fs::File,
-    read: u64,
-}
-
-impl std::io::Read for CountedRead {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let count = std::io::Read::read(&mut self.file, buffer)?;
-        self.read += count as u64;
-        Ok(count)
-    }
-}
-
 fn bounded_snippet_lines_from(
     reader: &mut impl std::io::BufRead,
     plan: SnippetReadPlan,
@@ -8786,8 +8757,9 @@ fn audit01_snippet_long_line_has_bounded_allocation_work() {
         ranges: vec![0..1],
         ..Default::default()
     };
-    let (lines, bytes) =
-        crate::test_allocations::count_bytes(|| read_bounded_snippet_lines(&file, plan).unwrap());
+    let (lines, bytes) = crate::test_allocations::count_bytes(|| {
+        read_bounded_snippet_lines(&file, plan).unwrap().unwrap()
+    });
     assert!(bytes <= 64 * 1024, "line buffering allocated {bytes} bytes");
     assert!(lines[0].ends_with(snippet_bounds::SNIPPET_LINE_TRUNCATED_MARKER));
 }
@@ -8861,9 +8833,18 @@ fn enrich_snippets_from_source_with_context(
             continue;
         }
 
-        let lines = file_lines
-            .get(&result.file)
-            .and_then(|lines| lines.as_ref());
+        let source = file_lines.get(&result.file);
+        // An eviction prevents adding more lines, but does not invalidate stored text.
+        if source.is_some_and(|source| {
+            source
+                .as_ref()
+                .is_err_and(aft_base::cloud_files::is_cloud_only_error)
+        }) {
+            continue;
+        }
+        let lines = source
+            .and_then(|source| source.as_ref().ok())
+            .and_then(Option::as_ref);
 
         if matches!(result.kind, SymbolKind::FileSummary) {
             if result.textual_evidence && !result.snippet.is_empty() {
@@ -15246,7 +15227,9 @@ mod tests {
             ..Default::default()
         };
 
-        let lines = read_bounded_snippet_lines(&path, plan).expect("bounded read");
+        let lines = read_bounded_snippet_lines(&path, plan)
+            .unwrap()
+            .expect("bounded read");
 
         assert_eq!(
             lines.iter().map(String::as_str).collect::<Vec<_>>(),
