@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use super::{configure_grep, office, word, AftProcess, W};
+use super::{configure_grep, office, word, AftProcess, R, RELS, W};
 
 const NAME: &str = "notes.docx";
 
@@ -35,7 +35,14 @@ fn document_edit_batch_append_and_checkpoint_round_trip() {
     let original = word();
     fs::write(&path, &original).unwrap();
     let mut aft = AftProcess::spawn();
-    configure_grep(&mut aft, root.path(), false, &[]);
+    let cache = tempfile::tempdir().unwrap();
+    let cache_root = fs::canonicalize(cache.path()).unwrap();
+    ok(
+        &mut aft,
+        json!({"id":"document-cache", "command":"configure", "harness":"opencode", "project_root":root.path(),
+        "config":crate::test_helpers::user_config(json!({"storage":{"cache_dir":{"kind":"dir", "path":cache_root}},
+            "indexes":{"trigram":false,"semantic":false,"callgraph":false}}))}),
+    );
     ok(
         &mut aft,
         json!({"id":"checkpoint-document", "command":"checkpoint", "name":"document", "files":[path]}),
@@ -43,9 +50,20 @@ fn document_edit_batch_append_and_checkpoint_round_trip() {
 
     let edit = ok(
         &mut aft,
-        batch(json!([{"match":"violet", "replacement":"silver"}])),
+        json!({"id":"edit-document", "command":"tool_call", "name":"edit",
+        "arguments":{"path":NAME, "edits":[{"oldString":"violet", "newString":"silver"}]}}),
     );
-    assert_ne!(fs::read(&path).unwrap(), original);
+    let saved = fs::read(&path).unwrap();
+    assert_ne!(saved, original);
+    let cached = aft_documents::DocumentReader::global()
+        .known(
+            &cache_root.join("aft"),
+            aft_documents::Format::Word,
+            &aft_store::ContentKey::of(&saved),
+        )
+        .expect("the edit must publish the reading before any other tool opens the new version")
+        .unwrap();
+    assert!(cached.text.contains("A silver compass."));
     assert!(
         edit["metadata"]["diff"]
             .as_str()
@@ -54,6 +72,12 @@ fn document_edit_batch_append_and_checkpoint_round_trip() {
         "{edit}"
     );
     assert!(edit.get("syntax_valid").is_none(), "{edit}");
+    assert_eq!(edit["document_places"][0]["place"], "Field notes", "{edit}");
+    let text = edit["text"].as_str().unwrap_or_else(|| panic!("{edit}"));
+    assert!(
+        text.contains("+A silver compass.") && text.contains("Field notes"),
+        "{text}"
+    );
     assert!(read(&mut aft)["content"]
         .as_str()
         .unwrap()
@@ -133,6 +157,21 @@ fn document_edit_mixed_patch_and_undo_preserve_original_bytes() {
     assert_eq!(fs::read_to_string(&text).unwrap(), "after\n");
     #[cfg(target_os = "macos")]
     assert_eq!(fs::metadata(&path).unwrap().created().unwrap(), created);
+    let added = fs::read(&path).unwrap();
+    ok(
+        &mut aft,
+        json!({"id":"patch-remove-paragraph", "command":"apply_patch",
+        "patch":"*** Begin Patch\n*** Update File: notes.docx\n@@\n-A new paragraph.\n*** End Patch"}),
+    );
+    assert!(!read(&mut aft)["content"]
+        .as_str()
+        .unwrap()
+        .contains("A new paragraph."));
+    ok(
+        &mut aft,
+        json!({"id":"undo-remove-paragraph", "command":"undo"}),
+    );
+    assert_eq!(fs::read(&path).unwrap(), added);
     ok(&mut aft, json!({"id":"undo-document", "command":"undo"}));
     assert_eq!(fs::read(&path).unwrap(), original);
     assert_eq!(fs::read_to_string(&text).unwrap(), "before\n");
@@ -176,6 +215,87 @@ fn document_edit_refuses_open_word_and_generated_heading_marks() {
     assert_eq!(fs::read(path).unwrap(), original);
 }
 
+#[test]
+fn document_edit_proved_renumbering_appears_in_text_and_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let item = |value| {
+        format!("<w:p><w:pPr><w:numPr><w:ilvl w:val='0'/><w:numId w:val='2'/></w:numPr></w:pPr><w:r><w:t>{value}</w:t></w:r></w:p>")
+    };
+    let body = [item("first"), item("second"), item("third")].concat();
+    let related = format!("<Relationships xmlns='{RELS}'><Relationship Id='list' Type='{R}/numbering' Target='numbering.xml'/></Relationships>");
+    let numbering = format!("<w:numbering xmlns:w='{W}'><w:abstractNum w:abstractNumId='1'><w:lvl w:ilvl='0'><w:start w:val='1'/><w:numFmt w:val='decimal'/><w:lvlText w:val='%1.'/></w:lvl></w:abstractNum><w:num w:numId='2'><w:abstractNumId w:val='1'/></w:num></w:numbering>");
+    let original = office(
+        "wordprocessingml.document",
+        &format!("<w:document xmlns:w='{W}'><w:body>{body}</w:body></w:document>"),
+        &[
+            ("content/_rels/main.xml.rels", &related),
+            ("content/numbering.xml", &numbering),
+        ],
+    );
+    fs::write(root.path().join(NAME), original).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root.path(), false, &[]);
+    let edited = ok(
+        &mut aft,
+        json!({"id":"renumber-document", "command":"tool_call", "name":"edit",
+        "arguments":{"path":NAME, "edits":[{"oldString":"2. second", "newString":"9. inserted\n2. second"}]}}),
+    );
+    let patch = edited["metadata"]["diff"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{edited}"));
+    assert!(
+        patch.contains("+2. inserted") && patch.contains("+3. second"),
+        "{patch}"
+    );
+    assert!(!patch.contains("9. inserted"), "{patch}");
+    assert_eq!(
+        edited["document_edit_notes"][0]["ListNumbersChanged"]["count"], 2,
+        "{edited}"
+    );
+    let note = edited["document_notes"][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("{edited}"));
+    let text = edited["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{edited}"));
+    assert!(
+        text.contains(note) && text.contains(patch.trim_end()),
+        "{text}"
+    );
+}
+
+#[test]
+fn document_edit_worker_keeps_successful_patch_hunks_after_document_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(NAME);
+    fs::write(&path, word()).unwrap();
+    fs::write(root.path().join("side.txt"), "before\n").unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root.path(), false, &[]);
+    let patch = "*** Begin Patch\n*** Update File: side.txt\n@@\n-before\n+after\n*** Update File: notes.docx\n@@\n-# Field notes\n+Field notes\n*** End Patch";
+    let applied = ok(
+        &mut aft,
+        json!({"id":"worker-patch-document", "command":"apply_patch", "patch":patch, "worker_session":true}),
+    );
+    assert_eq!(applied["partial"], true, "{applied}");
+    assert!(applied
+        .to_string()
+        .contains("in front of an existing heading"));
+    assert_eq!(
+        fs::read_to_string(root.path().join("side.txt")).unwrap(),
+        "after\n"
+    );
+    assert_eq!(fs::read(&path).unwrap(), word());
+
+    let mut request = batch(json!([{"match":"violet", "replacement":"gold"}]));
+    request["worker_session"] = json!(true);
+    ok(&mut aft, request);
+    assert!(read(&mut aft)["content"]
+        .as_str()
+        .unwrap()
+        .contains("A gold compass."));
+}
+
 fn configure_hashline(aft: &mut AftProcess, root: &Path) {
     ok(
         aft,
@@ -186,7 +306,7 @@ fn configure_hashline(aft: &mut AftProcess, root: &Path) {
     );
 }
 
-fn tags(aft: &mut AftProcess) -> (String, usize) {
+fn tags(aft: &mut AftProcess, text: &str) -> (String, usize) {
     let response = read(aft);
     let tag = response["hashline_tag"]
         .as_str()
@@ -196,7 +316,7 @@ fn tags(aft: &mut AftProcess) -> (String, usize) {
         .as_str()
         .unwrap()
         .lines()
-        .find(|line| line.ends_with("A violet compass."))
+        .find(|line| line.ends_with(text))
         .unwrap();
     let number: String = row
         .trim_start()
@@ -213,7 +333,7 @@ fn document_edit_hashline_rejects_stale_container_even_with_same_text() {
     fs::write(&path, word()).unwrap();
     let mut aft = AftProcess::spawn();
     configure_hashline(&mut aft, root.path());
-    let (old_tag, line) = tags(&mut aft);
+    let (old_tag, line) = tags(&mut aft, "A violet compass.");
     // The title and body project to the same lines; only the package changed.
     let saved = office(
         "wordprocessingml.document",
@@ -237,13 +357,38 @@ fn document_edit_hashline_rejects_stale_container_even_with_same_text() {
     );
     assert_eq!(fs::read(&path).unwrap(), saved);
 
-    let (tag, _) = tags(&mut aft);
+    let (tag, _) = tags(&mut aft, "A violet compass.");
     let edited = ok(&mut aft, edit(&tag));
     assert!(edited.to_string().contains("A gold compass."), "{edited}");
     assert!(read(&mut aft)["content"]
         .as_str()
         .unwrap()
         .contains("A gold compass."));
+    let replaced = fs::read(&path).unwrap();
+    let (tag, line) = tags(&mut aft, "A gold compass.");
+    ok(
+        &mut aft,
+        json!({"id":"tagged-document-insert", "command":"hashline_edit",
+        "patch":format!("[{NAME}#{tag}]\nPUT >{line}:\n+A new paragraph.")}),
+    );
+    let added = fs::read(&path).unwrap();
+    let (tag, line) = tags(&mut aft, "A new paragraph.");
+    ok(
+        &mut aft,
+        json!({"id":"tagged-document-cut", "command":"hashline_edit",
+        "patch":format!("[{NAME}#{tag}]\nCUT {line}")}),
+    );
+    assert!(!read(&mut aft)["content"]
+        .as_str()
+        .unwrap()
+        .contains("A new paragraph."));
+    ok(&mut aft, json!({"id":"undo-tagged-cut", "command":"undo"}));
+    assert_eq!(fs::read(&path).unwrap(), added);
+    ok(
+        &mut aft,
+        json!({"id":"undo-tagged-insert", "command":"undo"}),
+    );
+    assert_eq!(fs::read(&path).unwrap(), replaced);
     ok(
         &mut aft,
         json!({"id":"undo-tagged-document", "command":"undo"}),

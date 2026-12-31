@@ -102,7 +102,12 @@ fn mutation(reply: &Value) -> Map<String, Value> {
             details.insert(to.into(), json!(true));
         }
     }
-    if source["truncated"] == true {
+    if reply["document_edit"] == true {
+        super::select_document_details(reply, &mut details);
+        if let Some(patch) = reply.pointer("/metadata/diff").and_then(Value::as_str) {
+            details.insert("diff".into(), json!(patch));
+        }
+    } else if source["truncated"] == true {
         details.insert("truncated".into(), json!(true));
     } else if let (Some(before), Some(after)) =
         (source["before"].as_str(), source["after"].as_str())
@@ -196,6 +201,7 @@ fn hashline_edit(reply: &Value) -> Value {
     details.insert("additions".into(), json!(adds));
     details.insert("deletions".into(), json!(dels));
     details.insert("files".into(), json!(files));
+    select(reply, &[("document_files", "document_files")], &mut details);
     details.insert(
         "classifications".into(),
         json!(records(&reply["classifications"]).collect::<Vec<_>>()),

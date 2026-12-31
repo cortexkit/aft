@@ -113,6 +113,59 @@ pub(super) fn is_header(line: &str) -> bool {
     columns(line).is_some()
 }
 
+/// Point a changed row at the cells that changed, using the same displayed
+/// column labels as the cell selector.
+pub(in crate::commands) fn edit_place(
+    doc: &DocumentText,
+    other: &DocumentText,
+    line: u32,
+) -> Option<String> {
+    let part = doc.part_at(line)?;
+    let aft_documents::Locator::Sheet { name, .. } = &part.locator else {
+        return None;
+    };
+    let new_fields = fields(doc.text.lines().nth(line.checked_sub(1)? as usize)?)?;
+    let row = row_number(new_fields[0])?;
+    let shown_columns = doc
+        .text
+        .lines()
+        .skip(part.first_line as usize)
+        .find_map(columns)?;
+    if new_fields.len() != shown_columns.len() + 1 {
+        return None;
+    }
+    let other_row = other.parts.iter().find(|part| {
+        matches!(&part.locator, aft_documents::Locator::Sheet { name: sheet, .. } if sheet == name)
+    }).and_then(|part| {
+        let mut lines = other.text.lines().skip(part.first_line as usize);
+        let other_columns = lines.find_map(columns)?;
+        if other_columns != shown_columns {
+            return None;
+        }
+        lines.next(); // The table rule is not a data row.
+        lines.map_while(fields)
+            .find(|fields| row_number(fields[0]) == Some(row))
+    });
+    let mut changed = shown_columns
+        .iter()
+        .zip(&new_fields[1..])
+        .enumerate()
+        .filter_map(|(index, (col, value))| {
+            let previous = other_row
+                .as_ref()
+                .and_then(|fields| fields.get(index + 1))
+                .copied()
+                .unwrap_or_default();
+            (*value != previous).then_some(*col)
+        });
+    let first = changed.next()?;
+    let place = format!("{name}!{}{row}", letters(first));
+    Some(match changed.last() {
+        Some(last) => format!("{place}:{}{row}", letters(last)),
+        None => place,
+    })
+}
+
 struct Table<'a> {
     columns: Vec<u32>,
     header_line: usize,

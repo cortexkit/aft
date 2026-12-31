@@ -730,7 +730,7 @@ fn execute_mutate(
         debug_assert!(!file.remove_file && !defer_tag);
         let readiness = replacement
             .observed
-            .check(path)
+            .check_exact_bytes(path)
             .and_then(|()| (replacement.check_ready)(path));
         if let Err(error) = readiness {
             file.warnings.push(error.to_string());

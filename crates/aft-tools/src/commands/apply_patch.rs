@@ -1177,14 +1177,7 @@ fn apply_update(
                 .map_err(|err| UpdateFailure::not_text(&err))?;
             let mut snapshot_taken = false;
             let written = edit_target::write_admitted(ctx, path, &observation, &edited, || {
-                if backed_paths.contains(path) {
-                    ctx.backup().lock().expect_content_in_step(
-                        req.session(),
-                        op_id,
-                        path,
-                        &edited.bytes,
-                    );
-                } else {
+                if !backed_paths.contains(path) {
                     let label = format!("{}: pre-update backup", req.host_tool_names().patch());
                     edit::snapshot_observed_admitted(
                         ctx,
@@ -1200,7 +1193,14 @@ fn apply_update(
             });
             match written {
                 Ok(warnings) => {
-                    backed_paths.insert(path.clone());
+                    if !backed_paths.insert(path.clone()) {
+                        ctx.backup().lock().expect_content_in_step(
+                            req.session(),
+                            op_id,
+                            path,
+                            &edited.bytes,
+                        );
+                    }
                     write_warnings.extend(warnings);
                 }
                 Err(error) => {

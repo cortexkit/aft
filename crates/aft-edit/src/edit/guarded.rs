@@ -79,7 +79,7 @@ pub fn replace_bytes_seen(
     check_ready: impl Fn() -> Result<(), AftError>,
 ) -> Result<SourceWriteOutcome, ReplaceError> {
     write_if(path, content, None, None, || {
-        check_seen_with_content(path, seen)?;
+        last_look(path, || seen.check_exact_bytes(path))?;
         check_ready()
     })
 }

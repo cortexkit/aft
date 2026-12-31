@@ -1188,9 +1188,6 @@ function createEditTool(ctx: PluginContext, writeToolName = "write"): ToolDefini
       const denial = await askEditPermission(context, [permissionPattern], {
         filepath: filePath,
         diff: typeof preview.preview_diff === "string" ? preview.preview_diff : "",
-        ...(preview.document_edit === true
-          ? { document_notes: preview.document_notes, document_places: preview.document_places }
-          : {}),
       });
       if (denial) return permissionDeniedResponse(denial, context);
 
@@ -1230,10 +1227,10 @@ function createEditTool(ctx: PluginContext, writeToolName = "write"): ToolDefini
       const patch = data.document_edit === true
         ? (documentPatch ?? "")
         : truncated
-        ? typeof preview.preview_diff === "string"
-          ? preview.preview_diff
-          : ""
-        : buildUnifiedDiff(filePath, beforeContent, afterContent);
+          ? typeof preview.preview_diff === "string"
+            ? preview.preview_diff
+            : ""
+          : buildUnifiedDiff(filePath, beforeContent, afterContent);
       const uiMeta = {
         diff: patch,
         ...(data.document_edit === true

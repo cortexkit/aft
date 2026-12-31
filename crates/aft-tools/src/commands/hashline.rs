@@ -143,15 +143,15 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                         .map_err(|error| EditFailure::Access(error.response(req, requested)))?;
                     baselines.insert(path.clone(), Baseline::from_bytes(source.text.into_bytes()));
                     if let Some(document) = source.document {
-                        if _usual.is_some() {
-                            let error = edit_target::refused("Use line tags to edit this document in place. Move or remove the file separately.");
-                            return Err(EditFailure::Access(Response::from_error(&req.id, &error)));
-                        }
                         documents.insert(path.clone(), (document, source.observation));
                     }
                 } else if let Ok(bytes) = crate::edit::mutation::read_regular(&path) {
                     baselines.insert(path.clone(), Baseline::from_bytes(bytes));
                 }
+            }
+            if _usual.is_some() && documents.contains_key(&path) {
+                let error = edit_target::refused("Use line tags to edit this document in place. Move or remove the file separately.");
+                return Err(EditFailure::Access(Response::from_error(&req.id, &error)));
             }
             let writes_text = patch.sections.iter().any(|section| {
                 section.header.requested_path == requested && removal_action(section).is_none()

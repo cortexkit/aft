@@ -226,7 +226,7 @@ pub(super) fn write_admitted(
     snapshot: impl FnOnce() -> Result<(), AftError>,
 ) -> Result<Vec<String>, AftError> {
     let format = edited.text.format;
-    observation.check(path)?;
+    observation.seen().check_exact_bytes(path)?;
     check_office_lock(format, path)?;
     crate::backup::with_expected_content(&edited.bytes, snapshot)?;
 
@@ -267,9 +267,19 @@ pub(super) fn attach_report(result: &mut Value, original: &Document, edited: &Ed
     let diff = edit::construct_diff(&original.reading.text, &edited.text.text);
     let mut places = Vec::new();
     for row in diff.iter_all_changes() {
-        let (doc, old, line) = match row.tag() {
-            similar::ChangeTag::Delete => (original.reading.as_ref(), true, row.old_index()),
-            similar::ChangeTag::Insert => (&edited.text, false, row.new_index()),
+        let (doc, other, old, line) = match row.tag() {
+            similar::ChangeTag::Delete => (
+                original.reading.as_ref(),
+                &edited.text,
+                true,
+                row.old_index(),
+            ),
+            similar::ChangeTag::Insert => (
+                &edited.text,
+                original.reading.as_ref(),
+                false,
+                row.new_index(),
+            ),
             similar::ChangeTag::Equal => continue,
         };
         let Some(line) = line.and_then(|index| u32::try_from(index + 1).ok()) else {
@@ -282,7 +292,9 @@ pub(super) fn attach_report(result: &mut Value, original: &Document, edited: &Ed
             result["document_places_truncated"] = json!(true);
             break;
         }
-        places.push(json!({"line":line,"side":if old {"old"} else {"new"},"place":document::bounded_label(&part.label, 128)}));
+        let cell = document::cells::edit_place(doc, other, line);
+        let place = document::bounded_label(cell.as_deref().unwrap_or(&part.label), 128);
+        places.push(json!({"line":line,"side":if old {"old"} else {"new"},"place":place}));
     }
     if !places.is_empty() {
         result["document_places"] = json!(places);
