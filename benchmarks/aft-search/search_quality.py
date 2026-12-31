@@ -10,7 +10,7 @@ from search_quality_lib import (
     EVIDENCE_SHA, PAGE_SIZE, SCHEMA_DESCRIPTION_CHANGE, GateResult, InputFault, STRATA, atomic_write_pair, blake3,
     aggregate_real_query, canonical_json, choose_stop, derive_slice_class, estimator, identity_delta,
     included_manifest_ids, invariance_requests, profile_requests, project_semantic_building_rows_not_applicable,
-    check_schema_description_change, real_query_behavior_diff, read_search_params_blobs, read_tool_schema_blobs,
+    check_schema_description_change, real_query_behavior_diff, read_search_params_blobs,
     resolve_descriptor, row_metrics, sample_plan, semantic_building_rows_not_applicable, sha256_bytes, sha256_file, split_rows_not_applicable, total_gate,
     validate_manifest_maintenance_scores, validate_manifest_relabels, validate_profile_score, validate_scored_population,
 )
@@ -43,6 +43,9 @@ def descriptor_labels(branch: str) -> list[str]:
         label = f"train-{train}"
         if label not in labels:
             labels.append(label)
+    batch = re.fullmatch(r"train/(?:early|post)(\d+[a-z]?)", branch)
+    if batch:
+        labels.append(f"batch-{batch[1]}")
     return labels
 
 
@@ -231,19 +234,15 @@ def run(args:argparse.Namespace)->int:
             print(f"missing branch-keyed descriptor for {args.branch}; the merge queue requires one for every PR", file=sys.stderr)
             return 1
         descriptor = read_json(path)
-        notes: list[str] = []
-        try:
-            manifest = read_json(Path(args.manifest)) if "order_changes" in descriptor else None
-            resolved, missing_ranking = resolve_descriptor(descriptor, paths, schema_blobs=read_tool_schema_blobs(args.base_ref, args.head, paths, root=ROOT), notes=notes, manifest=manifest)
-            if SCHEMA_DESCRIPTION_CHANGE in resolved:
-                transition = check_schema_description_change(
-                    resolved, read_json(Path(args.reference)),
-                    read_search_params_blobs(args.base_ref, args.head, resolved, root=ROOT),
-                )
-                assert transition is not None
-                notes.append(f"schema_description_change:{transition['reason']}")
-        finally:
-            for note in notes: print(note)
+        manifest = read_json(Path(args.manifest)) if "order_changes" in descriptor else None
+        resolved, missing_ranking = resolve_descriptor(descriptor, paths, manifest=manifest)
+        if SCHEMA_DESCRIPTION_CHANGE in resolved:
+            transition = check_schema_description_change(
+                resolved, read_json(Path(args.reference)),
+                read_search_params_blobs(args.base_ref, args.head, resolved, root=ROOT),
+            )
+            assert transition is not None
+            print(f"schema_description_change:{transition['reason']}")
         if missing_ranking:
             print("missing ranking descriptor", file=sys.stderr)
             return 1
@@ -277,7 +276,7 @@ def run(args:argparse.Namespace)->int:
             validate_manifest_maintenance_scores(old_manifest, manifest, old_score, score)
             old_descriptor_path=descriptor_path(None,args.branch); descriptor=read_json(old_descriptor_path) if old_descriptor_path else None
             paths=diff_paths(args.base_ref,args.head)
-            old_result=total_gate(old_reference,old_score,old_manifest,descriptor,paths,schema_blobs=read_tool_schema_blobs(args.base_ref,args.head,paths,root=ROOT),search_params_blobs=read_search_params_blobs(args.base_ref,args.head,descriptor,root=ROOT))
+            old_result=total_gate(old_reference,old_score,old_manifest,descriptor,paths,search_params_blobs=read_search_params_blobs(args.base_ref,args.head,descriptor,root=ROOT))
             for note in old_result.notes: print(note)
             if old_result.exit_code: raise InputFault("old_manifest_evaluation:"+";".join(old_result.reasons))
             delta=identity_delta(old_manifest,manifest)
@@ -323,7 +322,7 @@ def run(args:argparse.Namespace)->int:
     )
     if (descriptor is None or descriptor.get("slice_class") != "engine_unwired") and comparison_score.get("model_id")!=comparison_reference.get("model_id"):
         raise InputFault("corpus_vector_model_mismatch")
-    result=total_gate(comparison_reference,evaluation_score,comparison_manifest,descriptor,paths,schema_blobs=read_tool_schema_blobs(args.base_ref,args.head,paths,root=ROOT),search_params_blobs=read_search_params_blobs(args.base_ref,args.head,descriptor,root=ROOT))
+    result=total_gate(comparison_reference,evaluation_score,comparison_manifest,descriptor,paths,search_params_blobs=read_search_params_blobs(args.base_ref,args.head,descriptor,root=ROOT))
     for note in result.notes: print(note)
     for reason in result.reasons: print(reason,file=sys.stderr)
     if result.exit_code or not args.rebaseline: return result.exit_code

@@ -11,16 +11,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
 from unittest import mock
 
 import measurement_binary
 from run_real_query import DEFAULT_SCHEMA, load_capability, parser as real_query_parser
 from run_search_quality import parser as quality_runner_parser, run as quality_runner_run, selected_profile
 from search_quality import (
+    descriptor_path,
     diff_paths,
-    run as quality_run,
-    parser as quality_parser,
     descriptor_labels,
     page_zero_evaluation_projection,
     synthetic_documents,
@@ -41,7 +39,7 @@ from search_quality_lib import (
     derive_slice_class,
     included_manifest_ids,
     real_query_behavior_diff,
-    read_tool_schema_blobs,
+    read_search_params_blobs,
     resolve_descriptor,
     split_paired_failures,
     split_rows_not_applicable,
@@ -64,7 +62,7 @@ class SchemaDescriptionChangeTests(unittest.TestCase):
     "path": {"type": "string", "description": "old folder description"},
     "size": {"type": "integer", "default": 10, "enum": [5, 10]},
     "data": {"type": "object", "default": {"description": "default value"}}
-}}, "parts": ["System text"]}'''
+}}, "parts": ["System text"], "overlays": []}'''
     after = before.replace(b"old folder description", b"new folder description: } default: true")
 
     @staticmethod
@@ -95,6 +93,31 @@ class SchemaDescriptionChangeTests(unittest.TestCase):
         result = self.evaluate()
         self.assertEqual(result.exit_code, 0, result.reasons)
         self.assertEqual(self.score["capability"]["schema_sha256"], self.transition["after"])
+
+    def test_description_transition_from_the_legacy_merge_base_catalog(self) -> None:
+        legacy_path = "crates/aft-subc/src/subc_tool_schemas.json"
+        legacy_schema = dict(json.loads(self.before)["schema"],
+                             description="System text", description_parts=["System text"])
+        legacy = json.dumps({"search": legacy_schema, "zoom": {"type": "object"}}).encode()
+        with mock.patch("search_quality_lib.subprocess.run") as git:
+            git.side_effect = [
+                mock.Mock(returncode=0, stdout=b"merge-base-sha\n"),
+                mock.Mock(returncode=1),
+                mock.Mock(returncode=0, stdout=legacy),
+                mock.Mock(returncode=0, stdout=self.after),
+            ]
+            blobs = read_search_params_blobs("base-ref", "head-ref", self.descriptor, root=Path("/repo"))
+        self.assertEqual([call.args[0] for call in git.call_args_list], [
+            ["git", "merge-base", "base-ref", "head-ref"],
+            ["git", "show", f"merge-base-sha:{SEARCH_PARAMS_PATH}"],
+            ["git", "show", f"merge-base-sha:{legacy_path}"],
+            ["git", "show", f"head-ref:{SEARCH_PARAMS_PATH}"],
+        ])
+        result = total_gate(
+            self.reference, self.score, self.manifest, self.descriptor, [legacy_path, SEARCH_PARAMS_PATH],
+            search_params_blobs=blobs,
+        )
+        self.assertEqual(result.exit_code, 0, result.reasons)
 
     def test_rejects_digest_not_in_frozen_reference(self) -> None:
         self.transition["before"] = "0" * 64
@@ -863,218 +886,6 @@ class PageZeroProjectionTests(unittest.TestCase):
             page_zero_evaluation_projection(reference, score, manifest, descriptor)
 
 
-class ToolSchemaFenceTests(unittest.TestCase):
-    path = "crates/aft/src/subc_tool_schemas.json"
-    moved_path = "crates/aft-subc/src/subc_tool_schemas.json"
-
-    def setUp(self) -> None:
-        self.base: dict[str, Any] = {
-            "search": {"type": "object", "properties": {"query": {"type": "string"}}},
-            "zoom": {"type": "object", "properties": {"path": {"type": "string"}}},
-        }
-
-    def classify(self, head: dict) -> str:
-        return derive_slice_class([self.path], schema_blobs=(json.dumps(self.base).encode(), json.dumps(head).encode()))
-
-    def test_zoom_only_schema_change_is_non_ranking(self) -> None:
-        head = copy.deepcopy(self.base)
-        head["zoom"]["properties"] = {"batch": {"type": "array"}}
-        self.assertEqual(self.classify(head), "non_ranking")
-
-    def test_patch_rename_and_status_removal_are_non_ranking(self) -> None:
-        self.base["apply_patch"] = {"type": "object", "properties": {"patchText": {"type": "string"}}}
-        self.base["status"] = {"type": "object", "properties": {}}
-        head = copy.deepcopy(self.base)
-        head["patch"] = head.pop("apply_patch")
-        del head["status"]
-        self.assertEqual(self.classify(head), "non_ranking")
-
-    def test_search_schema_change_stays_fenced(self) -> None:
-        head = copy.deepcopy(self.base)
-        head["search"]["properties"]["query"]["description"] = "New search guidance"
-        self.assertEqual(self.classify(head), "ranking")
-
-    def test_referenced_shared_definition_change_stays_fenced(self) -> None:
-        self.base["$defs"] = {"Query": {"type": "string"}}
-        self.base["search"]["properties"]["query"] = {"$ref": "#/$defs/Query"}
-        head = copy.deepcopy(self.base)
-        head["$defs"]["Query"]["minLength"] = 1
-        self.assertEqual(self.classify(head), "ranking")
-
-    def test_malformed_head_fails_closed_with_gate_diagnostic(self) -> None:
-        manifest, reference, score = synthetic_documents()
-        result = total_gate(reference, score, manifest, None, [self.path], schema_blobs=(json.dumps(self.base).encode(), b'{"search":'))
-        self.assertEqual(result.exit_code, 1)
-        self.assertIn("missing ranking descriptor", result.reasons)
-        self.assertIn(f"ranking_fence:{self.path}:fail_closed:head:invalid_json", result.notes)
-
-    def test_non_search_schema_and_parity_changes_need_no_engine_unwired_descriptor(self) -> None:
-        head = copy.deepcopy(self.base)
-        head["zoom"]["description"] = "Batch-only zoom"
-        manifest, reference, score = synthetic_documents()
-        descriptor = {"slice_class": "non_ranking", "targeted_mechanism": "none", "kind": "harness", "fixtures": ["harness-goldens"]}
-        result = total_gate(reference, score, manifest, descriptor, [self.path, TOOL_CALL_PARITY_FIXTURE_SOURCE], schema_blobs=(json.dumps(self.base).encode(), json.dumps(head).encode()))
-        self.assertEqual(result.exit_code, 0, result.reasons)
-
-    def test_formatting_and_key_order_are_not_schema_changes(self) -> None:
-        blobs = (json.dumps(self.base, indent=2).encode(), json.dumps(dict(reversed(list(self.base.items())))).encode())
-        self.assertEqual(derive_slice_class([self.path], schema_blobs=blobs), "non_ranking")
-
-    def test_shared_version_change_stays_fenced(self) -> None:
-        self.base["version"] = 1
-        head = copy.deepcopy(self.base)
-        head["version"] = 2
-        self.assertEqual(self.classify(head), "ranking")
-
-    def test_json_comparison_distinguishes_booleans_from_numbers_not_numeric_formatting(self) -> None:
-        self.base["version"] = 1
-        head = copy.deepcopy(self.base)
-        head["version"] = 1.0
-        self.assertEqual(self.classify(head), "non_ranking")
-        head["version"] = True
-        self.assertEqual(self.classify(head), "ranking")
-
-    def test_json_numbers_do_not_lose_precision_during_comparison(self) -> None:
-        blob = json.dumps(self.base).encode()[:-1] + b', "version": 1e400}'
-        self.assertEqual(derive_slice_class([self.path], schema_blobs=(blob, blob.replace(b'1e400', b'2e400'))), "ranking")
-
-    def test_reference_to_another_tool_keeps_that_dependency_fenced(self) -> None:
-        self.base["search"]["properties"]["query"] = {"$ref": "#/zoom/properties/path"}
-        head = copy.deepcopy(self.base)
-        head["zoom"]["properties"]["path"]["minLength"] = 1
-        self.assertEqual(self.classify(head), "ranking")
-
-    def test_unknown_catalog_keys_are_not_silently_excluded(self) -> None:
-        head = copy.deepcopy(self.base)
-        head["new_tool_or_metadata"] = {"type": "object"}
-        self.assertEqual(self.classify(head), "ranking")
-
-    def test_other_ranking_files_still_fence_a_zoom_only_schema_change(self) -> None:
-        blobs = (json.dumps(self.base).encode(), json.dumps(self.base).encode())
-        self.assertEqual(derive_slice_class([self.path, "crates/aft/src/query_shape.rs"], schema_blobs=blobs), "ranking")
-        self.assertEqual(derive_slice_class([self.path, "crates/aft-base/src/query_shape.rs"], schema_blobs=blobs), "ranking")
-
-    def test_unknown_shapes_and_missing_blobs_fail_closed(self) -> None:
-        valid = json.dumps(self.base).encode()
-        for blob in (None, b'[]', b'{"tools":{"search":{}}}', b'{"search":{}}', b'{"search":true}', b'{"search":{},"search":{}}', b'NaN', b'\xff'):
-            for side in (0, 1):
-                with self.subTest(blob=blob, side=side):
-                    blobs = (blob, valid) if side == 0 else (valid, blob)
-                    notes = []
-                    self.assertEqual(derive_slice_class([self.path], schema_blobs=blobs, notes=notes), "ranking")
-                    self.assertIn("fail_closed:", notes[0])
-        notes = []
-        self.assertEqual(derive_slice_class([self.path], notes=notes), "ranking")
-        self.assertIn("comparison_unavailable", notes[0])
-
-    def test_unresolved_or_unsupported_references_fail_closed(self) -> None:
-        for ref in ("#/$defs/Missing", "https://example.test/query.json", "#anchor", "#/bad~2escape"):
-            with self.subTest(ref=ref):
-                self.base["search"]["properties"]["query"] = {"$ref": ref}
-                notes = []
-                blob = json.dumps(self.base).encode()
-                self.assertEqual(derive_slice_class([self.path], schema_blobs=(blob, blob), notes=notes), "ranking")
-                self.assertIn("schema_reference", notes[0])
-
-    def test_fail_closed_note_survives_descriptor_class_mismatch(self) -> None:
-        manifest, reference, score = synthetic_documents()
-        descriptor = {"slice_class": "non_ranking", "targeted_mechanism": "none", "kind": "harness", "fixtures": ["harness-goldens"]}
-        result = total_gate(reference, score, manifest, descriptor, [self.path], schema_blobs=(b'broken', b'broken'))
-        self.assertEqual(result.exit_code, 2)
-        self.assertIn("descriptor_class_mismatch", result.reasons[0])
-        self.assertIn("fail_closed:base:invalid_json", result.notes[0])
-
-    def test_blob_reader_uses_merge_base_and_explicit_head_not_worktree(self) -> None:
-        with mock.patch("search_quality_lib.subprocess.run") as git:
-            git.side_effect = [
-                mock.Mock(returncode=0, stdout=b"merge-base-sha\n"),
-                mock.Mock(returncode=0, stdout=b"base"), mock.Mock(returncode=1),
-                mock.Mock(returncode=0, stdout=b"head"), mock.Mock(returncode=1),
-            ]
-            root = Path("/repo")
-            self.assertEqual(read_tool_schema_blobs("base-ref", "head-ref", [self.path], root=root), (b"base", b"head"))
-            self.assertEqual([call.args[0] for call in git.call_args_list], [
-                ["git", "merge-base", "base-ref", "head-ref"],
-                ["git", "show", f"merge-base-sha:{self.path}"],
-                ["git", "show", f"merge-base-sha:{self.moved_path}"],
-                ["git", "show", f"head-ref:{self.path}"],
-                ["git", "show", f"head-ref:{self.moved_path}"],
-            ])
-            self.assertTrue(all(call.kwargs["cwd"] == root for call in git.call_args_list))
-
-    def test_blob_reader_leaves_missing_head_for_fail_closed_classification(self) -> None:
-        with mock.patch("search_quality_lib.subprocess.run") as git:
-            git.side_effect = [
-                mock.Mock(returncode=0, stdout=b"base-sha\n"),
-                mock.Mock(returncode=0, stdout=b"base"), mock.Mock(returncode=1),
-                mock.Mock(returncode=1), mock.Mock(returncode=1),
-            ]
-            self.assertEqual(read_tool_schema_blobs("base", "head", [self.path], root=Path("/repo")), (b"base", None))
-        with mock.patch("search_quality_lib.subprocess.run") as git:
-            self.assertIsNone(read_tool_schema_blobs("base", "head", ["README.md"], root=Path("/repo")))
-            git.assert_not_called()
-
-    def test_blob_reader_follows_schema_rename_across_revisions(self) -> None:
-        blob = json.dumps(self.base).encode()
-        with mock.patch("search_quality_lib.subprocess.run") as git:
-            git.side_effect = [
-                mock.Mock(returncode=0, stdout=b"base-sha\n"),
-                mock.Mock(returncode=0, stdout=blob), mock.Mock(returncode=1),
-                mock.Mock(returncode=1), mock.Mock(returncode=0, stdout=blob),
-            ]
-            paths = [self.path, self.moved_path]
-            blobs = read_tool_schema_blobs("base", "head", paths, root=Path("/repo"))
-        self.assertEqual(blobs, (blob, blob))
-        self.assertEqual(derive_slice_class(paths, schema_blobs=blobs), "non_ranking")
-
-    def test_moved_schema_search_only_diff_stays_fenced(self) -> None:
-        head = copy.deepcopy(self.base)
-        head["search"]["properties"]["query"]["description"] = "New search guidance"
-        before, after = json.dumps(self.base).encode(), json.dumps(head).encode()
-        with mock.patch("search_quality_lib.subprocess.run") as git:
-            git.side_effect = [
-                mock.Mock(returncode=0, stdout=b"base-sha\n"),
-                mock.Mock(returncode=1), mock.Mock(returncode=0, stdout=before),
-                mock.Mock(returncode=1), mock.Mock(returncode=0, stdout=after),
-            ]
-            paths = [self.moved_path]
-            blobs = read_tool_schema_blobs("base", "head", paths, root=Path("/repo"))
-        self.assertEqual(blobs, (before, after))
-        notes = []
-        self.assertEqual(derive_slice_class(paths, schema_blobs=blobs, notes=notes), "ranking")
-        self.assertEqual(notes, [f"ranking_fence:{self.moved_path}:search_or_shared_changed"])
-
-    def test_duplicate_schema_locations_fail_closed(self) -> None:
-        blob = json.dumps(self.base).encode()
-        with mock.patch("search_quality_lib.subprocess.run") as git:
-            git.side_effect = [
-                mock.Mock(returncode=0, stdout=b"base-sha\n"),
-                mock.Mock(returncode=0, stdout=blob), mock.Mock(returncode=1),
-                mock.Mock(returncode=0, stdout=blob), mock.Mock(returncode=0, stdout=blob),
-            ]
-            paths = [self.moved_path]
-            blobs = read_tool_schema_blobs("base", "head", paths, root=Path("/repo"))
-        self.assertEqual(blobs, (blob, None))
-        self.assertEqual(derive_slice_class(paths, schema_blobs=blobs), "ranking")
-
-    def test_diff_paths_keeps_deleted_schema_path_visible_even_for_a_rename(self) -> None:
-        with mock.patch("search_quality.subprocess.run", return_value=mock.Mock(returncode=0, stdout=self.path + "\n")) as git:
-            self.assertEqual(diff_paths("base", "head"), [self.path])
-        self.assertEqual(git.call_args.args[0], ["git", "diff", "--name-only", "--no-renames", "base...head"])
-
-    def test_evaluate_cli_supplies_committed_schema_blobs_to_gate(self) -> None:
-        manifest, reference, score = synthetic_documents()
-        head = copy.deepcopy(self.base)
-        head["zoom"]["description"] = "Batch-only zoom"
-        blobs = (json.dumps(self.base).encode(), json.dumps(head).encode())
-        with tempfile.TemporaryDirectory() as directory:
-            score_path = Path(directory) / "score.json"
-            args = quality_parser().parse_args(["--score", str(score_path), "--base-ref", "base-ref", "--head", "head-ref"])
-            with mock.patch("search_quality.read_json", side_effect=[manifest, score, reference]), mock.patch("search_quality.binding"), mock.patch("search_quality.descriptor_path", return_value=None), mock.patch("search_quality.diff_paths", return_value=[self.path]), mock.patch("search_quality.read_tool_schema_blobs", return_value=blobs) as reader:
-                self.assertEqual(quality_run(args), 0)
-            reader.assert_called_once_with("base-ref", "head-ref", [self.path], root=Path(__file__).resolve().parents[2])
-
-
 class EngineUnwiredGateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.manifest, self.reference, self.score = synthetic_documents()
@@ -1099,15 +910,18 @@ class EngineUnwiredGateTests(unittest.TestCase):
         self.assertEqual(self.gate(self.score).exit_code, 0)
 
     def test_search_definition_is_fenced_but_unrelated_tools_are_not(self) -> None:
-        from search_quality_lib import derive_slice_class
+        for path in ("crates/aft-tools/src/commands/bash_watch.rs", "crates/aft-subc/src/tool_definitions/zoom.json"):
+            with self.subTest(path=path):
+                self.assertEqual(derive_slice_class([path]), "non_ranking")
+        for path in (SEARCH_PARAMS_PATH, "crates/aft/src/subc_tool_schemas.json", "crates/aft-subc/src/subc_tool_schemas.json"):
+            with self.subTest(path=path):
+                self.assertEqual(derive_slice_class([path]), "ranking")
 
-        self.assertEqual(
-            derive_slice_class(["crates/aft-tools/src/commands/bash_watch.rs"]),
-            "non_ranking",
-        )
-        self.assertEqual(
-            derive_slice_class([SEARCH_PARAMS_PATH]), "ranking"
-        )
+    def test_diff_paths_keeps_deleted_schema_path_visible_even_for_a_rename(self) -> None:
+        path = "crates/aft-subc/src/subc_tool_schemas.json"
+        with mock.patch("search_quality.subprocess.run", return_value=mock.Mock(returncode=0, stdout=path + "\n")) as git:
+            self.assertEqual(diff_paths("base", "head"), [path])
+        self.assertEqual(git.call_args.args[0], ["git", "diff", "--name-only", "--no-renames", "base...head"])
 
     def test_search_router_paths_are_ranking(self) -> None:
         from search_quality_lib import derive_slice_class
@@ -1301,6 +1115,12 @@ class EngineUnwiredGateTests(unittest.TestCase):
 
 
 class PRDescriptorFixtureTests(unittest.TestCase):
+    def test_release_train_branches_find_the_batch_descriptor(self) -> None:
+        expected = Path(__file__).resolve().with_name("slice-descriptors") / "batch-100a.json"
+        for branch in ("train/early100a", "train/post100a", "batch/100a"):
+            with self.subTest(branch=branch):
+                self.assertEqual(descriptor_path(None, branch), expected)
+
     def check_descriptor(self, fixtures: list[str]) -> subprocess.CompletedProcess[str]:
         descriptor = {
             "slice_class": "non_ranking",

@@ -54,15 +54,6 @@ def first_parent_between(base: str, head: str) -> list[str]:
     raise InputFault("queue_base_not_on_first_parent_chain")
 
 
-def resolve_git_descriptor(descriptor: dict, changed: list[str], base: str, head: str) -> tuple[dict, bool]:
-    notes: list[str] = []
-    try:
-        return resolve_descriptor(descriptor, changed, schema_blobs=quality_lib.read_tool_schema_blobs(base, head, changed, root=Path.cwd()), notes=notes)
-    finally:
-        for note in notes:
-            print(note, file=sys.stderr)
-
-
 PR_LOOKUP_BACKOFF_SECONDS = (5, 10, 15, 30)
 # GitHub's commit-to-PR endpoint returns intermittent HTTP 5xx replies; one
 # measurement saw 2 failures in 8 calls. Six attempts with 67 seconds of total
@@ -289,7 +280,7 @@ def plan(base: str, head: str, head_ref: str, repository: str) -> dict:
     for member in members:
         path, descriptor = member_descriptor(member["head"], member["branch"], head)
         member_base = git("merge-base", base, member["head"])
-        resolved, missing = resolve_git_descriptor(descriptor, paths(member_base, member["head"]), member_base, member["head"])
+        resolved, missing = resolve_descriptor(descriptor, paths(member_base, member["head"]))
         if missing:
             raise InputFault(f"missing_queue_descriptor:{member['number']}")
         member.update(descriptor=path, slice_class=resolved["slice_class"])
@@ -306,7 +297,7 @@ def plan(base: str, head: str, head_ref: str, repository: str) -> dict:
     evaluations = list(dict.fromkeys(member["descriptor"] for member in selected))
     group_paths = paths(base, head)
     for path in evaluations:
-        resolve_git_descriptor(descriptors[path], group_paths, base, head)
+        resolve_descriptor(descriptors[path], group_paths)
     return {"base": base, "head": head, "members": members, "evaluations": evaluations}
 
 

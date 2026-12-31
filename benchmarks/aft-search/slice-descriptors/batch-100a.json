@@ -1,0 +1,7 @@
+{
+  "slice_class": "ranking",
+  "kind": "paging",
+  "targeted_mechanism": "none",
+  "fixtures": ["harness-goldens"],
+  "note": "The search tool's definition moved into its own file without changing its parameters or text; plugins, npm packages, and the stdin program were removed."
+}

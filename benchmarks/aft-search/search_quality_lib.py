@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from decimal import Decimal, DecimalException, ROUND_HALF_EVEN
+from decimal import Decimal, ROUND_HALF_EVEN
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
@@ -59,6 +59,7 @@ BINARY_FIXTURE_CHECKS: dict[str, Callable[[str, Mapping[str, Any]], bool]] = {
     "paging": lambda profile, capability: profile != "paged" or capability.get("probe_pages_differ") is True,
 }
 SEARCH_PARAMS_PATH = "crates/aft-subc/src/tool_definitions/search.json"
+LEGACY_SEARCH_CATALOG_PATH = "crates/aft-subc/src/subc_tool_schemas.json"
 RANKING_FENCE_PREFIXES = (
     "crates/aft/src/commands/semantic_search.rs",
     "crates/aft/src/commands/semantic_search/",
@@ -114,20 +115,11 @@ RANKING_FENCE_PREFIXES = (
     "crates/aft-parse/src/parser/file_language.rs",
     "crates/aft-base/src/lang_id.rs",
     SEARCH_PARAMS_PATH,
+    # A diff against an older revision still includes the catalog's deletion.
+    "crates/aft/src/subc_tool_schemas.json",
+    LEGACY_SEARCH_CATALOG_PATH,
     "benchmarks/aft-search/engine-fixtures/",
 )
-TOOL_SCHEMA_PATHS = (
-    "crates/aft/src/subc_tool_schemas.json",
-    "crates/aft-subc/src/subc_tool_schemas.json",
-)
-# Only these known tool entries can be excluded from the search surface. New
-# catalog keys remain shared until reviewed, rather than silently bypassing it.
-NON_SEARCH_SCHEMA_ENTRIES = frozenset({
-    "status", "bash", "powershell", "read", "write", "edit", "apply_patch", "patch",
-    "grep", "glob", "outline", "zoom", "inspect", "callgraph", "conflicts",
-    "ast_search", "ast_replace", "delete", "move", "import", "safety",
-    "bash_status", "bash_kill", "bash_write",
-})
 # The parity cases and fixture-project data currently live inline in
 # tool_call_parity_test.rs. Changes there or in future extracted fixture files
 # count as parity fixture differences.
@@ -714,42 +706,27 @@ def validate_scored_population(manifest: Mapping[str, Any], score: Mapping[str, 
 SCHEMA_DESCRIPTION_CHANGE = "schema_description_change"
 
 
-def _read_schema_blobs(base: str | None, head: str, schema_paths: Sequence[str], *, root: Path) -> tuple[bytes | None, bytes | None]:
+def read_search_params_blobs(base: str | None, head: str, descriptor: Mapping[str, Any] | None, *, root: Path) -> tuple[bytes | None, bytes | None] | None:
+    if descriptor is None or SCHEMA_DESCRIPTION_CHANGE not in descriptor:
+        return None
     if not base:
         return (None, None)
 
-    def read_revision(revision: str) -> bytes | None:
-        # Resolve the location on each side independently so a rename compares
-        # the two artifacts. If both locations exist, neither is authoritative.
-        blob = None
-        for path in schema_paths:
-            result = subprocess.run(["git", "show", f"{revision}:{path}"], cwd=root, capture_output=True, check=False)
-            if result.returncode == 0:
-                if blob is not None:
-                    return None
-                blob = result.stdout
-        return blob
+    def read_revision(revision: str, path: str) -> bytes | None:
+        result = subprocess.run(["git", "show", f"{revision}:{path}"], cwd=root, capture_output=True, check=False)
+        return result.stdout if result.returncode == 0 else None
 
     try:
         merge_base = subprocess.run(["git", "merge-base", base, head], cwd=root, capture_output=True, check=False)
         if merge_base.returncode:
             return (None, None)
-        return (read_revision(merge_base.stdout.decode().strip()), read_revision(head))
+        revision = merge_base.stdout.decode().strip()
+        before = read_revision(revision, SEARCH_PARAMS_PATH)
+        if before is None:
+            before = read_revision(revision, LEGACY_SEARCH_CATALOG_PATH)
+        return before, read_revision(head, SEARCH_PARAMS_PATH)
     except (OSError, UnicodeError):
         return (None, None)
-
-
-def read_tool_schema_blobs(base: str | None, head: str, paths: Sequence[str], *, root: Path) -> tuple[bytes | None, bytes | None] | None:
-    """Read committed blobs from the same merge-base diff used for path names."""
-    if not any(path in paths for path in TOOL_SCHEMA_PATHS):
-        return None
-    return _read_schema_blobs(base, head, TOOL_SCHEMA_PATHS, root=root)
-
-
-def read_search_params_blobs(base: str | None, head: str, descriptor: Mapping[str, Any] | None, *, root: Path) -> tuple[bytes | None, bytes | None] | None:
-    if descriptor is None or SCHEMA_DESCRIPTION_CHANGE not in descriptor:
-        return None
-    return _read_schema_blobs(base, head, (SEARCH_PARAMS_PATH,), root=root)
 
 
 def search_params_block(raw: bytes) -> str:
@@ -814,6 +791,14 @@ def check_schema_description_change(descriptor: Mapping[str, Any], reference: Ma
             json.loads(blob, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant)
             for blob in (base_blob, head_blob)
         )
+        if isinstance(before, dict) and isinstance(before.get("search"), dict) and "schema" not in before:
+            # The old catalog stored tool text alongside the parameter schema.
+            legacy_schema = before["search"]
+            description = legacy_schema.pop("description", None)
+            parts = legacy_schema.pop("description_parts", None)
+            if not isinstance(parts, list) or not all(isinstance(part, str) for part in parts) or description != "\n\n".join(parts):
+                raise InputFault("capability_schema_invalid")
+            before = {"schema": legacy_schema, "parts": parts, "overlays": []}
         before_schema, after_schema = search_params_schema(before), search_params_schema(after)
         before_bytes, after_bytes = canonical_json(before_schema), canonical_json(after_schema)
     except (InputFault, ValueError, UnicodeError, RecursionError) as error:
@@ -844,88 +829,10 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"non_json_constant:{value}")
 
 
-def _search_schema_surface(blob: bytes | None, side: str) -> dict[str, Any]:
-    if blob is None:
-        raise InputFault(f"{side}:blob_unavailable")
-    try:
-        document = json.loads(blob, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant, parse_float=Decimal)
-    except (ValueError, UnicodeError, RecursionError, DecimalException) as error:
-        raise InputFault(f"{side}:invalid_json") from error
-    if not isinstance(document, dict) or not isinstance(document.get("search"), dict):
-        raise InputFault(f"{side}:unrecognised_catalog")
-    search = document["search"]
-    if not ((search.get("type") == "object" and isinstance(search.get("properties"), dict)) or isinstance(search.get("$ref"), str)):
-        raise InputFault(f"{side}:unrecognised_search_schema")
-    if any(not isinstance(document[key], dict) for key in NON_SEARCH_SCHEMA_ENTRIES & document.keys()):
-        raise InputFault(f"{side}:unrecognised_tool_entry")
-    # Retain all shared metadata, including definitions and version fields. A
-    # reference into another tool makes that entry part of the search surface too.
-    surface = {key: value for key, value in document.items() if key not in NON_SEARCH_SCHEMA_ENTRIES}
-    pending = list(surface.values())
-    seen_refs: set[str] = set()
-    while pending:
-        value = pending.pop()
-        if isinstance(value, list):
-            pending.extend(value)
-        elif isinstance(value, dict):
-            pending.extend(value.values())
-            for keyword in ("$ref", "$dynamicRef", "$recursiveRef"):
-                if keyword not in value:
-                    continue
-                ref = value[keyword]
-                if not isinstance(ref, str) or not ref.startswith("#/") or keyword != "$ref" or re.search(r"~(?![01])", ref):
-                    raise InputFault(f"{side}:unsupported_schema_reference")
-                if ref in seen_refs:
-                    continue
-                seen_refs.add(ref)
-                parts = [part.replace("~1", "/").replace("~0", "~") for part in ref[2:].split("/")]
-                target: Any = document
-                try:
-                    for part in parts:
-                        if isinstance(target, list) and not re.fullmatch(r"0|[1-9][0-9]*", part):
-                            raise ValueError("invalid_array_pointer")
-                        target = target[int(part)] if isinstance(target, list) else target[part]
-                except (KeyError, IndexError, TypeError, ValueError) as error:
-                    raise InputFault(f"{side}:unresolved_schema_reference") from error
-                key = parts[0]
-                if key not in surface:
-                    surface[key] = document[key]
-                    pending.append(document[key])
-    return surface
-
-
-def _tool_schema_fenced(schema_blobs: tuple[bytes | None, bytes | None] | None, path: str, notes: list[str]) -> bool:
-    try:
-        if schema_blobs is None:
-            raise InputFault("comparison_unavailable")
-        base = _search_schema_surface(schema_blobs[0], "base")
-        head = _search_schema_surface(schema_blobs[1], "head")
-        fenced = not _same_json_value(base, head)
-        reason = "search_or_shared_changed" if fenced else "other_tools_only_or_formatting"
-    except (InputFault, RecursionError, UnicodeError) as error:
-        fenced = True
-        reason = f"fail_closed:{error}"
-    notes.append(f"ranking_fence:{path}:{reason}")
-    return fenced
-
-
-def _same_json_value(left: Any, right: Any) -> bool:
-    if isinstance(left, dict) and isinstance(right, dict):
-        return left.keys() == right.keys() and all(_same_json_value(left[key], right[key]) for key in left)
-    if isinstance(left, list) and isinstance(right, list):
-        return len(left) == len(right) and all(_same_json_value(a, b) for a, b in zip(left, right))
-    # JSON booleans are distinct from numbers, although Python's True equals 1.
-    if isinstance(left, bool) or isinstance(right, bool):
-        return type(left) is type(right) and left == right
-    return left == right
-
-
-def derive_slice_class(paths: Sequence[str], *, schema_blobs: tuple[bytes | None, bytes | None] | None = None, notes: list[str] | None = None) -> str:
+def derive_slice_class(paths: Sequence[str]) -> str:
     if not isinstance(paths, list) or any(not isinstance(path, str) or path.startswith("/") or ".." in Path(path).parts for path in paths):
         raise InputFault("unresolvable_diff")
-    schema_path = next((path for path in reversed(TOOL_SCHEMA_PATHS) if path in paths), None)
-    schema_fenced = schema_path is not None and _tool_schema_fenced(schema_blobs, schema_path, notes if notes is not None else [])
-    return "ranking" if schema_fenced or any(any(path == prefix or path.startswith(prefix) for prefix in RANKING_FENCE_PREFIXES) for path in paths) else "non_ranking"
+    return "ranking" if any(path.startswith(RANKING_FENCE_PREFIXES) for path in paths) else "non_ranking"
 
 
 def validate_presentation_rows(descriptor: Mapping[str, Any]) -> None:
@@ -1000,8 +907,8 @@ def validate_order_changes(descriptor: Mapping[str, Any], manifest: Mapping[str,
             raise InputFault(f"malformed_descriptor:order_changes.{episode_id}:reason_must_be_one_line")
 
 
-def resolve_descriptor(descriptor: Mapping[str, Any] | None, diff_paths: Sequence[str], *, schema_blobs: tuple[bytes | None, bytes | None] | None = None, notes: list[str] | None = None, manifest: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
-    derived = derive_slice_class(list(diff_paths), schema_blobs=schema_blobs, notes=notes)
+def resolve_descriptor(descriptor: Mapping[str, Any] | None, diff_paths: Sequence[str], *, manifest: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
+    derived = derive_slice_class(list(diff_paths))
     missing_ranking = descriptor is None and derived == "ranking"
     if descriptor is None:
         return {"slice_class": derived, "targeted_mechanism": "none", "kind": "harness", "fixtures": ["harness-goldens"]}, missing_ranking
@@ -1779,10 +1686,10 @@ def validate_candidate_page_invariance(
             raise InputFault(f"page_invariance_failed:{row.get('episode_id')}:reference_miss_not_reproduced")
 
 
-def total_gate(reference: Mapping[str, Any], score: Mapping[str, Any], manifest: Mapping[str, Any], descriptor: Mapping[str, Any] | None, diff_paths: Sequence[str], read_answer: Callable[[str], str | None] = read_pinned_answer, *, schema_blobs: tuple[bytes | None, bytes | None] | None = None, search_params_blobs: tuple[bytes | None, bytes | None] | None = None) -> GateResult:
+def total_gate(reference: Mapping[str, Any], score: Mapping[str, Any], manifest: Mapping[str, Any], descriptor: Mapping[str, Any] | None, diff_paths: Sequence[str], read_answer: Callable[[str], str | None] = read_pinned_answer, *, search_params_blobs: tuple[bytes | None, bytes | None] | None = None) -> GateResult:
     notes: list[str] = []
     try:
-        resolved, missing = resolve_descriptor(descriptor, diff_paths, schema_blobs=schema_blobs, notes=notes, manifest=manifest)
+        resolved, missing = resolve_descriptor(descriptor, diff_paths, manifest=manifest)
         transition = check_schema_description_change(resolved, reference, search_params_blobs)
         if transition is not None:
             capability = score.get("capability")
