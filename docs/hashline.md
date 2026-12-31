@@ -17,11 +17,13 @@ OPERATION
 `TAG` is exactly four hexadecimal digits. Obtain it from a current tagged `read`
 of that path. A tagged read retains only the rows it shows, so each line address
 must be within the read result. Gap addresses also require the adjacent rows,
-and `REM` and `MV` require a whole-file tagged read. Tags rotate after a mutation;
-use the new tag and the returned line numbers for a follow-up patch, or read the
-file again if you need rows the response did not show. Line-tag edits use the same
-formatter and full-checker settings as `patch`; when a file is formatted, the
-returned tag and line numbers describe the formatted file.
+and removing (`REM`) or moving (`MV`) requires a whole-file tagged read. Tags
+usually rotate after a mutation; use the new tag and the returned line numbers
+for a follow-up patch, or read again if you need rows the response did not show.
+Line-tag edits use the same formatter and full-checker settings as `patch`;
+when a file is formatted, the returned tag and line numbers describe the
+formatted file. A file can keep its tag if only trailing whitespace or CRLF
+line endings change and its line numbers stay the same.
 
 ## Addresses
 
