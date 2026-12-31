@@ -259,9 +259,8 @@ const PASS_TIME: Duration = Duration::from_secs(30);
 /// about.
 const PASS_CACHE: usize = 16 << 20;
 
-/// How old a folder with no generation is before a pass removes it: a
-/// checkout's first build makes the folder long before it publishes.
-const NEVER_PUBLISHED_AGE: Duration = Duration::from_secs(60 * 60);
+/// Give a first build time to publish and a leftover kept slot time to settle.
+const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// What a pass must know from the daemon.
 pub struct UpkeepRequest<'a> {
@@ -292,6 +291,8 @@ pub struct UpkeepReport {
     /// Checkouts retired because nobody used them.
     pub unused: usize,
     pub removed_families: usize,
+    /// Old kept graph slots no checkout in the newest generation owns.
+    pub orphaned_kept: usize,
     pub freed_bytes: u64,
     /// Families where at least one cleaning published.
     pub cleaned: usize,
@@ -307,7 +308,8 @@ impl UpkeepReport {
     /// Whether the pass gave anything back.
     #[must_use]
     pub fn changed(&self) -> bool {
-        self.gone + self.unused + self.removed_families + self.cleaned > 0 || self.freed_bytes > 0
+        self.gone + self.unused + self.removed_families + self.orphaned_kept + self.cleaned > 0
+            || self.freed_bytes > 0
     }
 }
 
@@ -456,6 +458,7 @@ impl StorageUpkeep {
                 gone = report.gone,
                 unused = report.unused,
                 removed_families = report.removed_families,
+                orphaned_kept = report.orphaned_kept,
                 families = report.families,
                 surveyed = report.surveyed,
                 busy = report.busy,
@@ -646,7 +649,7 @@ fn visit(
             request
                 .now
                 .duration_since(at)
-                .is_ok_and(|age| age >= NEVER_PUBLISHED_AGE)
+                .is_ok_and(|age| age >= LEFTOVER_AGE)
         });
         // With a manifest nobody can read, the family is damaged, not empty.
         if snapshot.skipped_manifests() != 0 || !settled {
@@ -662,7 +665,13 @@ fn visit(
     let older = family
         .holds_older_generations(newest)
         .map_err(DataError::store)?;
-    let snapshot = if publishes || empty || older {
+    let cutoff = request.now.checked_sub(LEFTOVER_AGE);
+    let orphaned_candidates = cutoff
+        .filter(|_| !empty && snapshot.skipped_manifests() == 0)
+        .map_or_else(HashSet::new, |cutoff| {
+            kept_graph::orphan_candidates(&family, newest, cutoff, stop)
+        });
+    let snapshot = if publishes || empty || older || !orphaned_candidates.is_empty() {
         if publishes
             && (clean::build_running(layer, dir)
                 || family.has_live_build().map_err(DataError::store)?)
@@ -723,29 +732,46 @@ fn visit(
                 Visit::Busy
             });
         }
-        // This pass's lease and those of idle checkouts bound here would keep
-        // everything the older generations name.
-        drop(snapshot);
-        crate::data_layer::runtime::release_older_generations(dir, generation);
-        let reclaimed = session.reclaim().map_err(DataError::store)?;
-        report.freed_bytes += reclaimed.freed_bytes;
-        if session.base().checkouts().is_empty() && layer.bound_in(dir).is_empty() {
-            if let Some(bytes) = session
-                .remove_family(&[GROWTH_FILE])
+        if let Some(cutoff) = cutoff.filter(|_| !orphaned_candidates.is_empty()) {
+            if !family
+                .has_manifest_above(generation)
                 .map_err(DataError::store)?
             {
-                report.freed_bytes += bytes;
-                report.removed_families += 1;
-                upkeep.no_cleaning.remove(dir);
+                report.orphaned_kept +=
+                    kept_graph::prune_orphans(&family, &session, orphaned_candidates, cutoff, stop);
             }
         }
-        if session.base().checkouts().is_empty() {
-            return Ok(Visit::Done);
+        if !publishes && !empty && !older {
+            snapshot
+        } else {
+            // This pass's lease and those of idle checkouts bound here would keep
+            // everything the older generations name.
+            drop(snapshot);
+            crate::data_layer::runtime::release_older_generations(dir, generation);
+            let reclaimed = session.reclaim().map_err(DataError::store)?;
+            report.freed_bytes += reclaimed.freed_bytes;
+            if reclaimed.outcome == aft_store::family::ReclaimOutcome::WaitingForSpace {
+                return Ok(Visit::DiskFull);
+            }
+            if session.base().checkouts().is_empty() && layer.bound_in(dir).is_empty() {
+                if let Some(bytes) = session
+                    .remove_family(&[GROWTH_FILE])
+                    .map_err(DataError::store)?
+                {
+                    report.freed_bytes += bytes;
+                    report.removed_families += 1;
+                    upkeep.no_cleaning.remove(dir);
+                }
+                return Ok(Visit::Done);
+            }
+            if session.base().checkouts().is_empty() {
+                return Ok(Visit::Done);
+            }
+            // Retirement does not need the cleaner to succeed. Let go of the
+            // writer before surveying the new generation so builds can proceed.
+            drop(session);
+            family.snapshot().map_err(DataError::store)?
         }
-        // Retirement does not need the cleaner to succeed. Let go of the
-        // writer before surveying the new generation so builds can proceed.
-        drop(session);
-        family.snapshot().map_err(DataError::store)?
     } else {
         snapshot
     };

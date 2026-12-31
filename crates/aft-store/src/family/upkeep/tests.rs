@@ -188,6 +188,26 @@ fn an_empty_family_someone_works_in_stays() {
 }
 
 #[test]
+fn dead_code_rollup_files_go_when_the_last_reader_of_the_empty_family_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    publish(&family, &["main"], &[]);
+    let dead_code = family.dir().join("dead-code");
+    std::fs::create_dir(&dead_code).unwrap();
+    let reader = open(dir.path());
+    let lease = reader.snapshot().unwrap();
+    publish(&family, &[], &["main"]);
+    // A rollup may still be producing files from its leased checkout view.
+    let graph = dead_code.join("base.dead-code");
+    std::fs::write(&graph, b"rollup").unwrap();
+    assert_eq!(remove(&family), None);
+    assert_eq!(std::fs::read(&graph).unwrap(), b"rollup");
+    drop((lease, reader));
+    assert!(remove(&family).unwrap() >= b"rollup".len() as u64);
+    assert!(!family.dir().exists());
+}
+
+#[test]
 fn a_lock_on_a_removed_writer_lock_file_is_not_the_familys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("writer.lock");
