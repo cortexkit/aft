@@ -163,6 +163,7 @@ fn read_inner(bytes: &[u8], book: &Book, decorations: bool) -> Result<Vec<Snapsh
                             .map_err(|_| DAMAGED)?
                     }
                     None => String::new(),
+                    Some(_) => return Err(EditRefusal::UnsupportedStructure),
                 };
                 if value.blank() && formula.is_empty() {
                     continue;

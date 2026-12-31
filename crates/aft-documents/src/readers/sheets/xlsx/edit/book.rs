@@ -226,7 +226,7 @@ fn styles(package: &mut Package<'_>, path: &str) -> Result<Vec<Style>> {
         for format in formats.children(Ns::Sheet, "numFmt") {
             let id = format
                 .required(Ns::None, "numFmtId")?
-                .parse()
+                .parse::<u32>()
                 .map_err(|_| DAMAGED)?;
             if codes
                 .insert(id, format.required(Ns::None, "formatCode")?)
