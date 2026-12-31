@@ -204,6 +204,8 @@ fn prepare(
                     Err(error) => return error.response,
                 };
                 let (mut request, _, _) = prepared.into_parts();
+                let root = &run.identity.project_root;
+                let canonical_root = run.identity.root.as_path();
                 let rule_filter = run
                     .read_rules
                     .as_ref()
@@ -225,29 +227,35 @@ fn prepare(
                     || (run.bare_name == "safety" && safety_preview.is_none())
                 {
                     let mut outside = None;
+                    let mut named_targets = Vec::new();
                     for target in questions::named_paths(&request) {
                         let authorized = match request.command.as_str() {
                             "delete_file" => ctx
                                 .authorize_delete_location(&request.id, target.as_ref())
-                                .map(|_| ()),
+                                .map(|(_, resolved)| resolved),
                             "move_file" => ctx
-                                .validate_write_location(&request.id, target.as_ref())
-                                .map(|_| ()),
-                            _ => ctx
-                                .validate_read_path(
-                                    &request.id,
-                                    &run.identity.session,
-                                    target.as_ref(),
-                                )
-                                .map(|_| ()),
+                                .authorize_write_location(&request.id, target.as_ref())
+                                .map(|(_, resolved)| resolved),
+                            _ => ctx.validate_read_path(
+                                &request.id,
+                                &run.identity.session,
+                                target.as_ref(),
+                            ),
                         };
-                        if let Err(error) = authorized {
-                            if consent::requested_ask(&error).is_none() {
-                                return error;
+                        let resolved = match authorized {
+                            Ok(resolved) => resolved,
+                            Err(error) => {
+                                let Some(grant) = consent::requested_ask(&error) else {
+                                    return error;
+                                };
+                                // A hard refusal on any named path wins over all
+                                // outside questions, even when it comes later.
+                                outside.get_or_insert(error);
+                                grant.path
                             }
-                            // A hard refusal on any named path wins over all
-                            // outside questions, even when it comes later.
-                            outside.get_or_insert(error);
+                        };
+                        if matches!(request.command.as_str(), "delete_file" | "move_file") {
+                            named_targets.push((Path::new(target), resolved));
                         }
                     }
                     let mut questions = Vec::new();
@@ -276,18 +284,18 @@ fn prepare(
                             let closed_rule = rule_filter.is_some_and(|rules| {
                                 personal_read_rules::closes_named(rules, path)
                             });
-                            if let Err(error) =
-                                ctx.validate_read_path(&request.id, &run.identity.session, path)
-                            {
+                            let verified =
+                                ctx.validate_read_path(&request.id, &run.identity.session, path);
+                            if let Err(error) = &verified {
                                 // The host can deny a named path whether or not a file
                                 // under that name exists. Don't expose the difference.
                                 if !(closed_rule && error.data["code"] == "path_not_found")
-                                    && (rules_only || consent::requested_ask(&error).is_none())
+                                    && (rules_only || consent::requested_ask(error).is_none())
                                 {
                                     if closed_rule {
                                         return personal_read_rules::declined(&run.request_id);
                                     }
-                                    return error;
+                                    return verified.unwrap_err();
                                 }
                             }
                             if !matches!(request.command.as_str(), "inspect" | "outline")
@@ -296,9 +304,16 @@ fn prepare(
                                 || !path.is_dir()
                                 || closed_rule
                             {
+                                let resolved = match verified {
+                                    Ok(checked) => checked_read_location(path, checked),
+                                    Err(error) => consent::requested_ask(&error)
+                                        .map_or_else(|| path.to_path_buf(), |grant| grant.path),
+                                };
                                 questions.push(file_question(
-                                    &run.identity.project_root,
+                                    root,
+                                    canonical_root,
                                     path,
+                                    &resolved,
                                     None,
                                 ));
                             }
@@ -308,7 +323,9 @@ fn prepare(
                         &run.bare_name,
                         &args,
                         &request,
-                        &run.identity.project_root,
+                        root,
+                        canonical_root,
+                        &named_targets,
                     ));
                     if run.bare_name == "bash_write" {
                         questions.extend(questions::terminal_text(
@@ -364,17 +381,17 @@ fn prepare(
                         });
                         return Response::success(&run.request_id, json!({}));
                     }
-                    if let Err(error) =
-                        ctx.validate_read_path(&request.id, &run.identity.session, &path)
-                    {
-                        return error;
-                    }
+                    let resolved =
+                        match ctx.validate_read_path(&request.id, &run.identity.session, &path) {
+                            Ok(checked) => checked_read_location(&path, checked),
+                            Err(error) => return error,
+                        };
                     let artifact = ctx
                         .bash_background()
                         .is_session_owned_artifact_path(&run.identity.session, &path);
                     let _ = sender.send(Preview {
                         questions: (!artifact)
-                            .then(|| file_question(&run.identity.project_root, &path, None))
+                            .then(|| file_question(root, canonical_root, &path, &resolved, None))
                             .into_iter()
                             .collect(),
                         baseline: None,
@@ -455,7 +472,8 @@ fn prepare(
                 if let Some(baseline) = baseline {
                     let question = remote.or_else(|| {
                         questions::mutation(
-                            &run.identity.project_root,
+                            root,
+                            canonical_root,
                             &command,
                             &params,
                             subject,
@@ -657,10 +675,17 @@ async fn run_file(
         && response.data[ASK_RULES_ONLY] != true
     {
         if let Some(grant) = consent::requested_ask(&response) {
+            let written = ask_as_written(&response, &grant);
             let started = Instant::now();
             if !call
                 .ask(
-                    file_question(&run.identity.project_root, &grant.path, None),
+                    file_question(
+                        &run.identity.project_root,
+                        run.identity.root.as_path(),
+                        written,
+                        &grant.path,
+                        None,
+                    ),
                     false,
                 )
                 .await
@@ -713,10 +738,15 @@ async fn run_file(
         .enumerate()
         .filter(|_| !arguments_asked)
     {
-        let subject = question.patterns.join(", ");
+        let is_read = question.permission == "read";
+        let subject = if is_read {
+            question.patterns[0].clone()
+        } else {
+            question.patterns.join(", ")
+        };
+        let patterns = is_read.then(|| question.patterns.clone());
         let title = question.title;
         let started = Instant::now();
-        let is_read = question.permission == "read";
         let result = call
             .answer(question, index == last && !checks_sources)
             .await;
@@ -767,7 +797,9 @@ async fn run_file(
         }
         if is_read {
             if let Some(personal_read_rules::CallRules::Known(rules)) = &mut run.read_rules {
-                rules.allow(run.identity.project_root.join(subject));
+                for pattern in patterns.into_iter().flatten() {
+                    rules.allow(run.identity.project_root.join(pattern));
+                }
             }
         }
         call.extend_deadline(started.elapsed());
@@ -907,7 +939,14 @@ async fn check_rendered_sources(
                 "The tool did not exclude a read-denied file.",
             ));
         }
-        let question = file_question(&run.identity.project_root, Path::new(file), None);
+        let path = Path::new(file);
+        let question = file_question(
+            &run.identity.project_root,
+            run.identity.root.as_path(),
+            path,
+            path,
+            None,
+        );
         let pattern = question.patterns[0].clone();
         if allowed.contains(&pattern) {
             continue;
@@ -975,6 +1014,7 @@ async fn accept_outside(
     if grants.len() >= 256 || grants.contains(&grant) || !call.live() {
         return Err(unavailable(&run.request_id));
     }
+    let written = ask_as_written(response, &grant).to_path_buf();
     let for_host = grant.clone();
     let harness = run.identity.harness.clone();
     let rules_only = response.data[ASK_RULES_ONLY] == true;
@@ -986,7 +1026,7 @@ async fn accept_outside(
             questions.push(questions::external_search(&for_host, rules_only));
         }
         if !external_search || !rules_only {
-            questions.push(outside_question(&for_host, &harness, rules_only));
+            questions.push(outside_question(&for_host, &written, &harness, rules_only));
         }
         questions
     })
@@ -1020,4 +1060,17 @@ async fn accept_outside(
     }
     grants.push(grant);
     Ok(())
+}
+
+fn ask_as_written<'a>(response: &'a Response, grant: &'a AccessGrant) -> &'a Path {
+    response.data["ask_as_written"]
+        .as_str()
+        .map(Path::new)
+        .unwrap_or(&grant.path)
+}
+
+fn checked_read_location(written: &Path, fallback: PathBuf) -> PathBuf {
+    aft_base::call_places::current()
+        .and_then(|places| places.checked_location(written))
+        .unwrap_or(fallback)
 }

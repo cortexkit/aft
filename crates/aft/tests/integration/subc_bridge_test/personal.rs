@@ -1,4 +1,5 @@
 use super::super::*;
+use std::path::Path;
 
 const META: &str = "cortexkit/harness-permission";
 pub(in crate::subc_bridge_test) const CH: u16 = 21;
@@ -402,7 +403,7 @@ fn personal_trial_opencode_allow_checks_host_rules_before_reading() {
             send(&mut stream, 411, "read", json!({"path":outside}), None).await;
             let (external, request) = question(&mut stream).await;
             assert_eq!(request["permission"], "external_directory");
-            assert_eq!(request["patterns"], json!([outside]));
+            assert_eq!(request["patterns"], outside_patterns(&outside));
             assert_eq!(request["rules_only"], true);
             send_bash_elicitation_reply(
                 &mut stream,
@@ -814,14 +815,14 @@ fn personal_trial_routes_read_outside_read_and_guarded_write() {
             let (second, ordinary) = question(&mut stream).await;
             assert_ne!(first, second);
             assert_eq!(ordinary["permission"], "read");
-            assert_eq!(ordinary["patterns"], json!([outside]));
+            assert_eq!(ordinary["patterns"], outside_patterns(&outside));
             allow(&mut stream, second).await;
             let (third, external) = question(&mut stream).await;
             assert_eq!(external["permission"], "external_directory");
             let patterns = &external["patterns"];
             assert!(
-                patterns == &json!([outside])
-                    || patterns == &json!([outside.parent().unwrap().join("*")]),
+                patterns == &outside_patterns(&outside)
+                    || patterns == &json!([host_path(&outside.parent().unwrap().join("*"))]),
                 "{external}"
             );
             assert_eq!(external["always"], external["patterns"]);
@@ -882,6 +883,38 @@ fn personal_trial_routes_read_outside_read_and_guarded_write() {
         },
         |_, _, _| {},
     );
+}
+
+fn host_path(path: &Path) -> String {
+    let path = path.to_str().unwrap();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    }
+}
+
+fn outside_patterns(path: &Path) -> Value {
+    // The pinned OpenCode file access helper uses slash-separated resources.
+    // Keep the supplied spelling first, then the path actually opened if it
+    // is a different spelling, not just a Windows namespace/case difference.
+    let resolved = path.canonicalize().unwrap();
+    let written = host_path(path);
+    let resolved = if cfg!(windows) {
+        resolved
+            .to_str()
+            .unwrap()
+            .strip_prefix(r"\\?\")
+            .unwrap()
+            .replace('\\', "/")
+    } else {
+        host_path(&resolved)
+    };
+    if written == resolved || (cfg!(windows) && written.eq_ignore_ascii_case(&resolved)) {
+        json!([written])
+    } else {
+        json!([written, resolved])
+    }
 }
 
 #[test]

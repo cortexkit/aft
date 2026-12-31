@@ -288,7 +288,20 @@ fn replay(app: &'static str, test_name: &'static str) {
                     // listed in the sandbox's read-deny configuration.
                     json!([])
                 } else {
-                    vector["questions"].clone()
+                    let mut expected = vector["questions"].clone();
+                    // The recorded fixture was in an ordinary workspace.
+                    // A replay workspace under a system folder (for example
+                    // /private/var on a macOS build host) can offer only the
+                    // file, not the wildcard for its containing directory.
+                    if !pi
+                        && matches!(name, "outside-ask" | "outside-no-second")
+                        && aft_base::path_identity::directory_is_system_tree(&outside)
+                    {
+                        let file = json!([format!("{FIXTURE_OUTSIDE}/note.txt")]);
+                        expected[1]["patterns"] = file.clone();
+                        expected[1]["always"] = file;
+                    }
+                    expected
                 };
                 if actual != expected {
                     differences.push(format!(

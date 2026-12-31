@@ -1,4 +1,6 @@
-use crate::read_rules::{permission_path, Compiled, Effect};
+use crate::read_rules::{
+    comparison_path, relative_to, resource, same_permission_path, Compiled, Effect,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -45,8 +47,8 @@ impl RuleFilter {
     ) -> Self {
         Self {
             compiled,
-            root: Arc::from(root),
-            canonical_root: Arc::from(canonical_root),
+            root: Arc::from(comparison_path(root).as_ref()),
+            canonical_root: Arc::from(comparison_path(canonical_root).as_ref()),
             show_ask,
             allowed: Arc::default(),
             omitted: Some(Arc::default()),
@@ -56,8 +58,7 @@ impl RuleFilter {
     /// Only the file the person was asked about may be added here, never a
     /// prefix that would grant the rest of a directory.
     pub fn allow(&mut self, path: PathBuf) {
-        #[cfg(windows)]
-        let path = crate::path_identity::normalize_path(&path);
+        let path = comparison_path(&path).into_owned();
         if let Some(omitted) = &self.omitted {
             omitted
                 .lock()
@@ -95,40 +96,43 @@ impl RuleFilter {
         } else {
             std::borrow::Cow::Owned(self.root.join(path))
         };
-        #[cfg(windows)]
-        let path = crate::path_identity::normalize_path(&path);
+        let path = comparison_path(&path);
         let path: &Path = path.as_ref();
+        let effect = self
+            .compiled
+            .effect(&resource(path, &self.root, &self.canonical_root));
+        // A host approval can settle an ask, not a denial on a spelling the
+        // search already knows is closed.
+        if effect != Effect::Ask {
+            return effect;
+        }
         if self.allowed.contains(path) {
             return Effect::Allow;
         }
-        let root = if path.starts_with(self.root.as_ref()) {
-            &self.root
-        } else {
-            // A canonical path can have a different spelling of the project
-            // root, without naming a different file under that root.
-            if !self.allowed.is_empty() && self.root != self.canonical_root {
-                if let Ok(relative) = path.strip_prefix(self.canonical_root.as_ref()) {
-                    if self.allowed.contains(&self.root.join(relative)) {
-                        return Effect::Allow;
-                    }
+        // A resolved spelling of the project root still names the same
+        // project-relative file the host approved.
+        if !self.allowed.is_empty() && self.root != self.canonical_root {
+            if let Some(relative) = relative_to(path, &self.canonical_root) {
+                if self.allowed.contains(&self.root.join(relative)) {
+                    return Effect::Allow;
                 }
             }
-            &self.canonical_root
-        };
-        self.compiled.effect(&permission_path(root, path))
+        }
+        effect
     }
 
     /// Explicit arguments are not name discovery, even for glob.
     pub fn closes_named(&self, path: &Path, target: &Path) -> bool {
         self.effect(path) != Effect::Allow
             || (path != target && self.effect(target) != Effect::Allow)
+            || self.requires_alias_approval(path, target)
     }
 
     /// Keep a link's target subject to the filter even after the host allowed
     /// the named path. Outline and zoom may read an `ask` file in a private
     /// draft, but must ask the host before returning that file's results.
     pub fn closes_followed(&self, path: &Path, target: &Path) -> bool {
-        path != target && self.holds(target)
+        path != target && (self.holds(target) || self.requires_alias_approval(path, target))
     }
 
     pub(super) fn holds(&self, path: &Path) -> bool {
@@ -141,6 +145,7 @@ impl RuleFilter {
 
     pub(super) fn leaves_out_member(&self, root: &Path, member: &Path) -> bool {
         if (self.root.as_ref() == root || self.canonical_root.as_ref() == root)
+            && !member.is_absolute()
             && self.allowed.is_empty()
             && root.parent().is_some()
         {
@@ -164,9 +169,41 @@ impl RuleFilter {
             || (target_effect == Effect::Ask && effect == Effect::Allow)
         {
             self.check(target, target_effect, count)
+        } else if effect == Effect::Allow
+            && target_effect == Effect::Allow
+            && self.requires_alias_approval(path, target)
+        {
+            // A discovery result cannot ask about both spellings later by
+            // returning the name of only one of them.
+            if count {
+                self.note(path, Effect::Ask);
+            }
+            true
         } else {
             self.check(path, effect, count)
         }
+    }
+
+    fn requires_alias_approval(&self, path: &Path, target: &Path) -> bool {
+        if path == target || !path.is_absolute() || !target.is_absolute() {
+            return false;
+        }
+        let named = comparison_path(path);
+        let resolved = comparison_path(target);
+        if self.allowed.contains(named.as_ref()) && self.allowed.contains(resolved.as_ref()) {
+            return false;
+        }
+        let named = resource(&named, &self.root, &self.canonical_root);
+        let resolved = resource(&resolved, &self.root, &self.canonical_root);
+        Path::new(resolved.as_ref()).is_absolute()
+            && !same_permission_path(&named, &resolved)
+            && matches!(
+                (
+                    self.compiled.matched_effect(&named),
+                    self.compiled.matched_effect(&resolved)
+                ),
+                (Some(Effect::Allow), None) | (None, Some(Effect::Allow))
+            )
     }
 
     fn check(&self, path: &Path, effect: Effect, count: bool) -> bool {

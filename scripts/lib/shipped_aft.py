@@ -78,7 +78,9 @@ def isolated_env(work):
 
 
 def private_connection_dir(path):
-    path.mkdir(mode=0o700)
+    # On Windows, Python's special 0700 mode installs explicit administrator
+    # access-control entries. Removing inherited entries would leave those in place.
+    path.mkdir(mode=0o777 if os.name == "nt" else 0o700)
     if os.name == "nt":
         # Set the directory ACL before a file containing the key can exist.
         system = Path(os.environ["SystemRoot"]) / "System32"

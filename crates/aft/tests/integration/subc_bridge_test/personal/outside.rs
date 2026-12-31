@@ -8,6 +8,90 @@ pub(super) fn set_outside(input: &FakeDaemonInput, setting: &str) {
     .unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn personal_outside_edits_check_each_written_and_resolved_target() {
+    run_subc_bridge_test(
+        "personal_outside_edits_check_each_written_and_resolved_target",
+        Duration::from_secs(60),
+        |input| async move {
+            std::fs::write(
+                &input.user_config_path,
+                r#"{"file_access":{"outside_project":"ask"},"disabled_tools":[]}"#,
+            )
+            .unwrap();
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            let temp = tempfile::tempdir().unwrap();
+            let actual = temp.path().canonicalize().unwrap().join("actual");
+            let alias = temp.path().join("alias");
+            std::fs::create_dir(&actual).unwrap();
+            std::os::unix::fs::symlink(&actual, &alias).unwrap();
+            let source = alias.join("original.txt");
+            let dest = alias.join("destination.txt");
+            std::fs::write(&source, "original\n").unwrap();
+            let one = json!([source, actual.join("original.txt")]);
+            let both = json!([
+                source,
+                actual.join("original.txt"),
+                dest,
+                actual.join("destination.txt")
+            ]);
+            let patch = format!("*** Begin Patch\n*** Update File: {}\n@@\n-original\n+edited\n*** Add File: {}\n+created\n*** End Patch", source.display(), dest.display());
+
+            bind(&mut stream, &root1).await;
+            for (index, (tool, args, expected)) in [
+                ("write", json!({"path":source,"content":"edited"}), &one),
+                (
+                    "edit",
+                    json!({"path":source,"edits":[{"oldString":"original","newString":"edited"}]}),
+                    &one,
+                ),
+                ("delete", json!({"files":[source]}), &one),
+                ("move", json!({"path":source,"destination":dest}), &both),
+                ("patch", json!({"patchText":patch}), &both),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = 420 + index as u64;
+                send(&mut stream, id, tool, args, None).await;
+                let edit_ask = loop {
+                    let (corr, ask) = question(&mut stream).await;
+                    if ask["permission"] == "edit" {
+                        break (corr, ask);
+                    }
+                    assert_eq!(ask["permission"], "external_directory", "{tool}: {ask}");
+                    allow(&mut stream, corr).await;
+                };
+                let (corr, ask) = edit_ask;
+                assert_eq!(&ask["patterns"], expected, "{tool}: {ask}");
+                assert_eq!(&ask["always"], expected, "{tool}: {ask}");
+                send_bash_elicitation_reply(
+                    &mut stream,
+                    CH,
+                    corr,
+                    answer("decline", "denied_by_rule", "deny"),
+                )
+                .await;
+                assert!(
+                    tool_result_is_error(&terminal(&mut stream, id).await),
+                    "{tool}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&source).unwrap(),
+                    "original\n",
+                    "{tool}"
+                );
+                assert!(!dest.exists(), "{tool}");
+            }
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
 #[test]
 fn personal_ask_to_change_opencode_defers_to_host_rules_for_outside_reads() {
     run_subc_bridge_test(
@@ -41,7 +125,7 @@ fn personal_ask_to_change_opencode_defers_to_host_rules_for_outside_reads() {
                 send(&mut stream, corr, "read", json!({"path":path}), None).await;
                 let (rule, request) = question(&mut stream).await;
                 assert_eq!(request["permission"], "external_directory", "{request}");
-                assert_eq!(request["patterns"], json!([path]));
+                assert_eq!(request["patterns"], outside_patterns(&path));
                 assert_eq!(request["rules_only"], true);
                 let allowed = outcome == "allowed";
                 let reply = if allowed {
@@ -53,6 +137,7 @@ fn personal_ask_to_change_opencode_defers_to_host_rules_for_outside_reads() {
                 if allowed {
                     let (read, request) = question(&mut stream).await;
                     assert_eq!(request["permission"], "read");
+                    assert_eq!(request["patterns"], outside_patterns(&path));
                     allow(&mut stream, read).await;
                 }
                 let response = terminal(&mut stream, corr).await;

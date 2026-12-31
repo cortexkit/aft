@@ -259,6 +259,7 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     if let Err(response) = super::edit_approval::observe(&req.id, &path, &observation) {
         return response;
     }
+    super::edit_approval::remember_targets([(Path::new(file), path.as_path())]);
 
     let symbol_end_byte =
         edit::line_col_to_byte(&source, target.range.end_line, target.range.end_col);

@@ -142,28 +142,49 @@ fn reply_is_rule_denial(body: &[u8]) -> bool {
     })
 }
 
-pub(super) fn outside_question(grant: &AccessGrant, harness: &str, rules_only: bool) -> Question {
+pub(super) fn outside_question(
+    grant: &AccessGrant,
+    written: &Path,
+    harness: &str,
+    rules_only: bool,
+) -> Question {
     let path = grant.path.as_path();
+    let resource = |path: &Path| permission_path(Path::new(""), Path::new(""), path);
     let parent = if grant.kind == GrantKind::Subtree {
         path
     } else {
         path.parent().unwrap_or(path)
     };
-    let offered = if rules_only {
+    let written_resource = resource(written);
+    let distinct = grant.kind == GrantKind::File
+        && !aft_base::read_rules::same_permission_path(&written_resource, &resource(path));
+    // Saving a pair of aliases should not authorize an entire directory on
+    // either side of a link. The grant itself still uses the resolved identity.
+    let offered = if rules_only || distinct {
         grant.clone()
     } else {
         crate::access_policy::directory_scope(grant)
     };
-    let pattern = match offered.kind {
+    let pattern = resource(&match offered.kind {
         GrantKind::File => offered.path,
         GrantKind::Subtree => offered.path.join("*"),
-    }
-    .to_string_lossy()
-    .into_owned();
-    let always = (!aft_base::path_resolution::resolved_differs_per_process(path))
-        .then(|| pattern.clone())
-        .into_iter()
-        .collect();
+    });
+    let patterns = if distinct {
+        vec![written_resource, pattern]
+    } else {
+        vec![pattern]
+    };
+    let always = if aft_base::path_resolution::resolved_differs_per_process(path) {
+        Vec::new()
+    } else {
+        patterns.clone()
+    };
+    let shown = if distinct { written } else { path };
+    let shown_parent = if distinct {
+        shown.parent().unwrap_or(shown)
+    } else {
+        parent
+    };
     let operation = match grant.operation {
         AccessOperation::Read => "Read",
         AccessOperation::Write => "Write",
@@ -171,13 +192,16 @@ pub(super) fn outside_question(grant: &AccessGrant, harness: &str, rules_only: b
     let pi = harness == "pi";
     Question {
         permission: "external_directory",
-        patterns: vec![pattern.clone()],
+        patterns,
         always,
-        metadata: json!({"filepath": path, "parentDir": parent}),
+        metadata: json!({"filepath": shown, "parentDir": shown_parent}),
         message: if pi {
-            format!("{}: {}", operation.to_ascii_lowercase(), path.display())
+            format!("{}: {}", operation.to_ascii_lowercase(), shown.display())
         } else {
-            format!("{operation} a file outside the project: {}", path.display())
+            format!(
+                "{operation} a file outside the project: {}",
+                shown.display()
+            )
         },
         exception: true,
         title: pi.then_some("Allow outside access?"),
@@ -186,20 +210,36 @@ pub(super) fn outside_question(grant: &AccessGrant, harness: &str, rules_only: b
     }
 }
 
-fn permission_path(root: &Path, path: &Path) -> String {
-    aft_base::read_rules::permission_path(root, path).into_owned()
-}
+use aft_base::read_rules::permission_path;
 
 pub(super) fn read_rule_paths(request: &RawRequest) -> Vec<&str> {
     questions::read_rule_paths(request)
 }
 
-pub(super) fn file_question(root: &Path, path: &Path, diff: Option<&str>) -> Question {
+pub(super) fn file_question(
+    root: &Path,
+    canonical_root: &Path,
+    path: &Path,
+    resolved: &Path,
+    diff: Option<&str>,
+) -> Question {
     let permission = if diff.is_some() { "edit" } else { "read" };
+    let named = permission_path(root, canonical_root, path);
+    let resolved = permission_path(root, canonical_root, resolved);
+    let mut patterns = vec![named];
+    if Path::new(&resolved).is_absolute()
+        && !aft_base::read_rules::same_permission_path(&patterns[0], &resolved)
+    {
+        patterns.push(resolved);
+    }
     Question {
         permission,
-        patterns: vec![permission_path(root, path)],
-        always: vec!["*".into()],
+        always: if patterns.len() == 1 {
+            vec!["*".into()]
+        } else {
+            patterns.clone()
+        },
+        patterns,
         metadata: diff.map_or_else(|| json!({}), |diff| json!({"filepath": path, "diff": diff})),
         message: format!("Allow {permission} of {}?", path.display()),
         exception: false,

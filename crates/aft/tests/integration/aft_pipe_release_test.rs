@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 fn enabled_features<'a>(features: &'a toml::Value, seeds: &[&'a str]) -> BTreeSet<&'a str> {
@@ -43,6 +44,7 @@ fn aft_pipe_is_not_selected_for_release_builds_or_cargo_install() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn aft_pipe_sources_are_not_in_the_crate_package() {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let target = tempfile::tempdir().expect("isolated cargo package target");
