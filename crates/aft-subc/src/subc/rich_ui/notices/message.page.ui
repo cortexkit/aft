@@ -2,4 +2,4 @@
 
 <ToolText text={input.text} />
 
-{input.output_cut ? <ToolText text="The rest of the notice isn't shown." tone="muted" /> : null}
+{input.output_cut ? <ToolText text="The rest of the notice isn’t shown." tone="muted" /> : null}

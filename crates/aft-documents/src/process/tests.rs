@@ -55,10 +55,24 @@ pub(super) fn fixture_answer(format: Format, bytes: &[u8]) -> Option<super::wire
             thread::sleep(Duration::from_millis(4));
         }
     }
+    let text = format!("{}:{}", std::process::id(), bytes.len());
+    #[cfg(target_os = "linux")]
+    let text = if bytes == b"made-up:peak-rss" {
+        // Ask the kernel in the reader, without relying on a procfs mount.
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // getrusage writes the structure on success. On Linux ru_maxrss is KiB.
+        assert_eq!(
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+            0
+        );
+        unsafe { usage.assume_init() }.ru_maxrss.to_string()
+    } else {
+        text
+    };
     Some(Ok(DocumentText {
         format,
         title: None,
-        text: format!("{}:{}", std::process::id(), bytes.len()),
+        text,
         parts: Vec::new(),
         gaps: Vec::new(),
     }))
@@ -185,6 +199,71 @@ fn document_process_stops_allocating_at_the_memory_limit() {
         result,
         Err(ended("document reader exceeded its time limit"))
     );
+}
+
+#[test]
+fn pdf_page_panic_is_an_unread_part_and_the_child_keeps_reading() {
+    let mut reader = Reader::start(deadline()).unwrap();
+    let request = Request {
+        format: Format::Pdf,
+        limits: Limits::default(),
+    };
+    let bytes = crate::readers::pdf::tests::page_panic_pdf();
+    let result = reader.read(request, bytes, deadline()).unwrap();
+    assert!(result.text.contains("A page before the panic"));
+    assert!(result.text.contains("A page after the panic"));
+    assert_eq!(result.gaps[0].kind, crate::GapKind::UnreadPart);
+    assert_eq!(result.gaps[0].place.as_deref(), Some("page 2"));
+}
+
+#[test]
+fn pdf_stream_bombs_fail_one_read_without_ending_the_process() {
+    use crate::readers::pdf::tests::{object_stream_pdf, page_stream_pdf, simple_pdf};
+
+    let request = || Request {
+        format: Format::Pdf,
+        limits: Limits::default(),
+    };
+    for (name, fixture) in [
+        ("page content", page_stream_pdf as fn(usize) -> Vec<u8>),
+        ("compressed catalog", object_stream_pdf),
+    ] {
+        let control = fixture(0);
+        let bomb = fixture(65);
+        let mut reader = Reader::start(deadline()).unwrap();
+        assert!(
+            reader
+                .read(request(), control, deadline())
+                .unwrap()
+                .text
+                .contains("A page of text"),
+            "{name}"
+        );
+        let error = reader.read(request(), bomb, deadline()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DocumentError::Damaged { .. } | DocumentError::UnpacksTooLarge { .. }
+            ),
+            "{name}: {error:?}"
+        );
+        assert!(reader
+            .read(request(), simple_pdf(), deadline())
+            .unwrap()
+            .text
+            .contains("A page of text"));
+        #[cfg(target_os = "linux")]
+        {
+            let peak_kib: usize = reader
+                .read(request(), b"made-up:peak-rss".to_vec(), deadline())
+                .unwrap()
+                .text
+                .parse()
+                .unwrap();
+            println!("{name} bomb: reader peak {peak_kib} KiB");
+            assert!((1..1024 * 1024).contains(&peak_kib));
+        }
+    }
 }
 
 #[test]

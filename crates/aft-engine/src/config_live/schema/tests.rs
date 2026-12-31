@@ -657,13 +657,13 @@ fn config_settings_served_group_titles_and_descriptions() {
     for (name, title, description) in [
         (
             "backup",
-            "Undo backups",
-            "Set how AFT keeps undo backups of the files that agents change.",
+            "Undo and local history",
+            "Set how AFT keeps earlier versions of the files that agents change.",
         ),
         (
             "idle",
             "Idle cleanup",
-            "Set how long AFT keeps index data for folders and checkouts that no session is using.",
+            "Set how long AFT keeps index data for folders and checkouts that no chat is using.",
         ),
         (
             "git",
@@ -687,8 +687,8 @@ fn config_settings_served_group_titles_and_descriptions() {
         ),
         (
             "semantic",
-            "Meaning search",
-            "Choose the service that powers meaning search, and how AFT connects to it.",
+            "Search by meaning",
+            "Choose the service that powers search by meaning, and how AFT connects to it.",
         ),
     ] {
         assert_eq!(
@@ -1114,7 +1114,7 @@ fn sandbox_escape_declaration_is_advanced_live_and_user_only() {
     let schema = validated();
     let fields = &schema.normalized()["properties"];
     let setting = &fields["sandbox"]["properties"]["escape"];
-    assert_eq!(setting["title"], "Sandbox escape");
+    assert_eq!(setting["title"], "Commands outside the sandbox");
     assert_eq!(setting["description"], "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need it, except for programs that you always allow in this project.");
     assert_eq!(
         setting["oneOf"],

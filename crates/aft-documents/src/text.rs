@@ -211,6 +211,19 @@ impl TextBuilder {
         }
     }
 
+    /// Locate a heading on a page's label line when the page has no text lines.
+    pub(crate) fn heading_on_previous_line(&mut self, label: String, level: u8, locator: Locator) {
+        if !self.full && self.lines != 0 {
+            self.parts.push(Part {
+                first_line: self.lines,
+                kind: PartKind::Heading,
+                label,
+                level,
+                locator,
+            });
+        }
+    }
+
     pub fn is_full(&self) -> bool {
         self.full
     }

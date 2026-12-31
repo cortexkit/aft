@@ -377,8 +377,8 @@ fn notice_samples(pin: &str) -> Vec<Value> {
 #[test]
 fn notice_message_views_render_the_summary_and_full_text() {
     for (pin, title) in [
-        ("nv1:aft:hint:1", "Hint from AFT"),
-        ("nv1:aft:warning:1", "Warning from AFT"),
+        ("nv1:aft:hint:1", "Hint about tools"),
+        ("nv1:aft:warning:1", "Warning about tools"),
     ] {
         let view = notices::view(pin).unwrap();
         let manifest = notice_manifest(&view);
@@ -412,7 +412,7 @@ fn notice_message_views_render_the_summary_and_full_text() {
                 assert!(has_text(expected), "{pin} {slot}: {tree:?}");
                 if slot == "page" {
                     assert_eq!(
-                        has_text("The rest of the notice isn't shown."),
+                        has_text("The rest of the notice isn’t shown."),
                         sample["input"]["output_cut"].as_bool().unwrap(),
                         "{pin} {slot}: {tree:?}"
                     );
