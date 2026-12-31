@@ -69,10 +69,14 @@ fn excel_edit_leaves_every_other_package_record_and_sheet_feature_unchanged() {
     .unwrap();
     assert!(part(&edited.bytes, SHEET).ends_with(&format!("{extras}</worksheet>")));
     let zip = ZipArchive::new(Cursor::new(&bytes)).unwrap();
-    for path in zip.file_names().filter(|path| *path != SHEET) {
+    for path in zip
+        .file_names()
+        .map(|name| name.unwrap())
+        .filter(|path| path.as_ref() != SHEET)
+    {
         assert_eq!(
-            local_record(&bytes, path),
-            local_record(&edited.bytes, path),
+            local_record(&bytes, &path),
+            local_record(&edited.bytes, &path),
             "{path}"
         );
     }
@@ -101,7 +105,8 @@ fn excel_edit_leaves_every_other_package_record_and_sheet_feature_unchanged() {
 fn local_record<'a>(bytes: &'a [u8], path: &str) -> &'a [u8] {
     let mut zip = ZipArchive::new(Cursor::new(bytes)).unwrap();
     let file = zip.by_name(path).unwrap();
-    &bytes[file.header_start() as usize..(file.data_start() + file.compressed_size()) as usize]
+    &bytes[file.header_start() as usize
+        ..(file.data_start().unwrap() + file.compressed_size()) as usize]
 }
 
 #[test]
