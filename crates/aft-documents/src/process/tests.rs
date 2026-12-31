@@ -188,6 +188,75 @@ fn document_process_stops_allocating_at_the_memory_limit() {
 }
 
 #[test]
+fn pdf_page_panic_is_an_unread_part_and_the_child_keeps_reading() {
+    let mut reader = Reader::start(deadline()).unwrap();
+    let request = Request {
+        format: Format::Pdf,
+        limits: Limits::default(),
+    };
+    let bytes = crate::readers::pdf::tests::page_panic_pdf();
+    let result = reader.read(request, bytes, deadline()).unwrap();
+    assert!(result.text.contains("A page before the panic"));
+    assert!(result.text.contains("A page after the panic"));
+    assert_eq!(result.gaps[0].kind, crate::GapKind::UnreadPart);
+    assert_eq!(result.gaps[0].place.as_deref(), Some("page 2"));
+}
+
+#[test]
+fn pdf_stream_bombs_fail_one_read_without_ending_the_process() {
+    use crate::readers::pdf::tests::{object_stream_pdf, page_stream_pdf, simple_pdf};
+
+    let request = || Request {
+        format: Format::Pdf,
+        limits: Limits::default(),
+    };
+    for (name, fixture) in [
+        ("page content", page_stream_pdf as fn(usize) -> Vec<u8>),
+        ("compressed catalog", object_stream_pdf),
+    ] {
+        let control = fixture(0);
+        let bomb = fixture(65);
+        let mut reader = Reader::start(deadline()).unwrap();
+        assert!(
+            reader
+                .read(request(), control, deadline())
+                .unwrap()
+                .text
+                .contains("A page of text"),
+            "{name}"
+        );
+        let error = reader.read(request(), bomb, deadline()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DocumentError::Damaged { .. } | DocumentError::UnpacksTooLarge { .. }
+            ),
+            "{name}: {error:?}"
+        );
+        assert!(reader
+            .read(request(), simple_pdf(), deadline())
+            .unwrap()
+            .text
+            .contains("A page of text"));
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::fs::read_to_string(format!("/proc/{}/status", reader.pid())).unwrap();
+            let peak_kib: usize = status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmHWM:"))
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            println!("{name} bomb: reader peak {peak_kib} KiB");
+            assert!(peak_kib < 1024 * 1024);
+        }
+    }
+}
+
+#[test]
 fn document_process_idle_timeout_releases_child() {
     let directory =
         aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-doc-reader")
