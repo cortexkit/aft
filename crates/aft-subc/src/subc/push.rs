@@ -228,6 +228,17 @@ impl CompletionDelivery {
         self.registries.lock().unwrap().get(root).cloned()
     }
 
+    pub(super) fn keep_registry(
+        &self,
+        root: ProjectRootId,
+        registry: &crate::bash_background::BgTaskRegistry,
+    ) {
+        self.registries
+            .lock()
+            .unwrap()
+            .insert(root, registry.clone());
+    }
+
     fn is_settled(&self, root: &ProjectRootId, task: &str) -> bool {
         let key = (root.clone(), task.into());
         let already = {
@@ -1881,6 +1892,12 @@ pub fn process_reliable_push_frame(
             {
                 super::runner_notices::enqueue(registry, frame);
             }
+        } else {
+            log::warn!(
+                "runner notice not sent: its project isn't known task={} root={}",
+                task.as_deref().unwrap_or("-"),
+                root.as_path().display()
+            );
         }
         return None;
     }
