@@ -4071,9 +4071,11 @@ fn resolve_semantic_config(
     daemon_connection: Option<&Path>,
 ) -> SemanticBackendConfig {
     let mut semantic = SemanticBackendConfig::default();
-    semantic.backend = raw.and_then(|raw| raw.backend).unwrap_or(default_backend);
+    let backend = raw.and_then(|raw| raw.backend);
+    semantic.backend = backend.unwrap_or(default_backend);
     if semantic.backend == SemanticBackend::Synapse {
-        // An omitted model is selected by Synapse, not by AFT's local default.
+        // An explicit choice of engine keeps discovery inside that engine.
+        semantic.synapse_builtin_fallback = backend.is_none();
         semantic.model.clear();
     }
     semantic.subc_connection_file = subc

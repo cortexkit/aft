@@ -40,6 +40,6 @@ export const comments = (view.completion.commentCount ?? view.record.commentCoun
 
 export const commentCount = comments != null ? FormatNumber(comments, 0, true) + " " + (comments == 1 ? $W{comment} : $W{comments}) : null
 
-export const ended = kind == "text" ? (part ? lineRange : lineCount) : kind == "picture" ? size : kind == "folder" ? entryCount : github ? commentCount : null
+export const ended = kind == "text" || kind == "document" ? (part ? lineRange : lineCount) : kind == "picture" ? size : kind == "folder" ? entryCount : github ? commentCount : null
 
 export const warn = false

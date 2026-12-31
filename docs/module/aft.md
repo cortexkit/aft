@@ -415,12 +415,12 @@ The Settings page in the Alfonso apps shows these settings in the same order:
 - **Sign-ins:** `/secrets`
 - **Shell commands:** `/bash`
 - **Edits:** `/edit_mode`, `/format_on_edit`, `/formatter`, `/formatter_timeout_secs`, `/validate_on_edit`, `/checker`, `/type_checker_timeout_secs`
-- **Undo backups:** `/backup`
+- **Undo and local history:** `/backup`
 - **GitHub:** `/github`
 - **Git:** `/git`
 - **Background indexes:** `/indexes`
 - **Search:** `/search`
-- **Meaning search:** `/semantic`
+- **Search by meaning:** `/semantic`
 - **Code health:** `/inspect`
 - **Language servers:** `/lsp`
 - **Tools:** `/revision_reads`, `/url_fetch_allow_private`
@@ -432,7 +432,7 @@ The Settings page in the Alfonso apps shows these settings in the same order:
 - **Disk write safety:** `/durability`
 - **Idle cleanup:** `/idle`
 - **Experimental features:** `/experimental`
-- **Memory profile:** `/memory`
+- **RAM use:** `/memory`
 
 A CortexKit safety level sets these AFT settings:
 
@@ -463,11 +463,11 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/profile`
 
-**Sandbox levels.** Choose the sandbox level for each kind of session.
+**Sandbox levels.** Choose one sandbox level for Fonsos and one for workers.
 
 ### `/sandbox/profile/worker`
 
-**Worker sandbox level.** Choose how strictly AFT limits shell commands in worker sessions. See "The command sandbox" under Security for what each level does on your system. On Windows without a working sandbox, the default is `off`.
+**Sandbox level for workers.** Choose how strictly AFT limits the shell commands of workers. See "The command sandbox" under Security for what each level does on your system. On Windows without a working sandbox, the default is `off`.
 
 - **Values:** `off`, `credentials` (Credentials only), `standard`, `strict`
 - **Default:** `standard`
@@ -476,7 +476,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/profile/head`
 
-**Main agent sandbox level.** Choose how strictly AFT limits a main agent's shell commands. This also sets the level for your personal OpenCode 2 or Pi chat. The old value `relaxed` means `standard`.
+**Sandbox level for Fonsos.** Choose how strictly AFT limits a Fonso's shell commands. This also sets the level for your personal OpenCode 2 or Pi chat. The old value `relaxed` means `standard`.
 
 - **Values:** `off`, `credentials` (Credentials only), `standard`, `strict`
 - **Default:** `credentials`
@@ -512,7 +512,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/close_cortexkit_data`
 
-**Keep file tools out of the CortexKit data folder.** When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder. A Fonso whose project has no folder can also still use its own working folder, `prefrontal/agents/<agent id>/workspace`. This doesn't change what shell commands can reach.
+**Keep file tools out of the CortexKit data folder.** When on, file tools refuse every path in the CortexKit data folder. An agent can still read its own command output, worker checkouts and the staging folder. A Fonso whose project has no folder can also still use its own working folder, `prefrontal/agents/<agent id>/workspace`. This doesn't change what shell commands can reach.
 
 - **Values:** `true` or `false`
 - **Default:** `false`
@@ -521,7 +521,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/escape`
 
-**Sandbox escape.** Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need it, except for programs that you always allow in this project. Even with `ask`, a Fonso's command also runs without a card when you allowed all of its programs for the project.
+**Commands outside the sandbox.** Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need it, except for programs that you always allow in this project. Even with `ask`, a Fonso's command also runs without a card when you allowed all of its programs for the project.
 
 - **Values:** `allow`, `ask` (Ask me)
 - **Default:** `ask`
@@ -619,7 +619,7 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** `true` or `false`
 - **Default:** `true`
 - **Set in:** user or project settings
-- **Applies:** to new sessions
+- **Applies:** to new chats
 
 ### `/bash/detach_on_user_message`
 
@@ -668,7 +668,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/bash/watch_sync_max_ms`
 
-**Maximum watch wait (milliseconds).** Set the longest time, in milliseconds, that one wait on a background command can block the agent. This limit applies to synchronous watches in personal chats. A Fonso is told when a command ends. Workers use `/bash/worker_wait_max_ms`.
+**Longest wait on a background command (milliseconds).** Set the longest time, in milliseconds, that one wait on a background command can block the agent. This limit applies to synchronous watches in personal chats. A Fonso is told when a command ends. Workers use `/bash/worker_wait_max_ms`.
 
 - **Values:** a whole number above 0; AFT uses at least 1000 and at most 1800000
 - **Default:** `120000`
@@ -677,7 +677,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/bash/worker_wait_max_ms`
 
-**Maximum subagent wait (milliseconds).** Set the longest time, in milliseconds, that a subagent waits on one command before it gets control back. The command keeps running after the wait ends. The limit also applies when a main agent waits for a command to finish.
+**Longest wait of a worker (milliseconds).** Set the longest time, in milliseconds, that a worker waits on one command before it gets control back. The command keeps running after the wait ends. The limit also applies when a Fonso waits for a command to finish.
 
 - **Values:** a whole number, 60000 or more
 - **Default:** `1800000`
@@ -715,7 +715,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/bash/memory_limit_mib`
 
-**Command memory limit (MiB).** Limit the memory, in MiB, that each local shell command can use. It doesn't count for remote builds.
+**RAM limit per command (MiB).** Limit the RAM, in MiB, that each local shell command can use. It doesn't count for remote builds.
 
 - **Values:** a whole number from 1 to 4294967295
 - **Default:** not set: no limit
@@ -902,7 +902,7 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** `default` (Find and replace), `hashline` (Tagged lines)
 - **Default:** `default`
 - **Set in:** user or project settings
-- **Applies:** to new sessions
+- **Applies:** to new chats
 
 ### `/format_on_edit`
 
@@ -960,7 +960,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/backup`
 
-**Undo backups.** Set how AFT keeps undo backups of the files that agents change.
+**Undo and local history.** Set how AFT keeps earlier versions of the files that agents change.
 
 ### `/backup/enabled`
 
@@ -1044,16 +1044,16 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** `true` or `false`
 - **Default:** `true`
 - **Set in:** user or project settings; a project can only turn it off
-- **Applies:** when a session next opens in the project
+- **Applies:** when a chat next opens in the project
 
 ### `/indexes/semantic`
 
-**Meaning search index.** Build an index that lets search find code by meaning; it can download a model and use CPU.
+**Index for search by meaning.** Build an index that lets search find code by meaning; it can download a model and use CPU.
 
 - **Values:** `true` or `false`
 - **Default:** `true`
 - **Set in:** user or project settings; a project can only turn it off
-- **Applies:** when a session next opens in the project
+- **Applies:** when a chat next opens in the project
 
 ### `/indexes/callgraph`
 
@@ -1062,7 +1062,7 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** `true` or `false`
 - **Default:** `true`
 - **Set in:** user or project settings; a project can only turn it off
-- **Applies:** when a session next opens in the project
+- **Applies:** when a chat next opens in the project
 
 ### `/search`
 
@@ -1083,7 +1083,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/search/rerank/model`
 
-**Model.** Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set.
+**Ranking model.** Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set.
 
 - **Values:** the name of a model; for `onnx`: `bge-reranker-base`, `bge-reranker-v2-m3`, `jina-reranker-v1-turbo` or `gte-reranker-modernbert-base`
 - **Default:** `bge-reranker-base` for `onnx`; with Local AI Engine, its own default; a remote server needs one
@@ -1128,11 +1128,11 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/semantic`
 
-**Meaning search.** Choose the service that powers meaning search, and how AFT connects to it.
+**Search by meaning.** Choose the service that powers search by meaning, and how AFT connects to it.
 
 ### `/semantic/backend`
 
-**Provider.** Choose the embedding provider for meaning search. With `fastembed`, the model runs on this computer. With `openai_compatible`, AFT sends pieces of your code to the server you choose.
+**Provider.** Choose the embedding provider for search by meaning. With `fastembed`, the model runs on this computer. With `openai_compatible`, AFT sends pieces of your code to the server you choose.
 
 - **Values:** `fastembed`, `openai_compatible` (OpenAI-compatible), `ollama`, `synapse` (Local AI Engine)
 - **Default:** `synapse`
@@ -1141,12 +1141,12 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/semantic/model`
 
-**Model.** Choose the embedding model; Local AI Engine uses its default model when none is set. For an OpenAI-compatible or Ollama server, name a model that the server has. A new model makes AFT build the index again.
+**Embedding model.** Choose the embedding model; Local AI Engine uses its default model when none is set. For an OpenAI-compatible or Ollama server, name a model that the server has. A new model makes AFT build the index again.
 
 - **Values:** the name of a model
 - **Default:** with Local AI Engine, its own default; otherwise `all-MiniLM-L6-v2`
 - **Set in:** user or project settings
-- **Applies:** to new sessions
+- **Applies:** to new chats
 
 ### `/semantic/base_url`
 
@@ -1173,7 +1173,7 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** a whole number above 0; AFT uses at most 120000
 - **Default:** `25000`
 - **Set in:** user or project settings
-- **Applies:** to new sessions
+- **Applies:** to new chats
 
 ### `/semantic/query_timeout_ms`
 
@@ -1200,7 +1200,7 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** a whole number above 0; AFT uses at most 1024
 - **Default:** `64`
 - **Set in:** user or project settings
-- **Applies:** to new sessions
+- **Applies:** to new chats
 
 ### `/semantic/max_input_tokens`
 
@@ -1209,16 +1209,16 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** a whole number above 0
 - **Default:** not set: AFT keeps each item short enough for small models
 - **Set in:** user or project settings
-- **Applies:** to new sessions
+- **Applies:** to new chats
 
 ### `/semantic/max_files`
 
-**Maximum files.** Set the most project files that meaning search indexes. Meaning search doesn't find files past this number; text search still does.
+**Maximum files.** Set the most project files that search by meaning indexes. Search by meaning doesn't find files past this number; text search still does.
 
 - **Values:** a whole number above 0
 - **Default:** `20000`
 - **Set in:** user or project settings
-- **Applies:** to new sessions
+- **Applies:** to new chats
 
 ### `/inspect`
 
@@ -1364,7 +1364,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/lsp/idle_shutdown`
 
-**Shut down idle servers.** Stop language servers that sit idle, to free memory.
+**Shut down idle servers.** Stop language servers that sit idle, to free RAM.
 
 - **Values:** `true` or `false`
 - **Default:** `true`
@@ -1382,7 +1382,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/lsp/worker_rust_analyzers`
 
-**Maximum worker rust-analyzers.** Set the most rust-analyzer processes that subagent sessions can run at once.
+**Most rust-analyzers for workers.** Set the most rust-analyzer processes that workers can run at once.
 
 - **Values:** a whole number, 0 or more; with 0, AFT starts none
 - **Default:** `2`
@@ -1427,7 +1427,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/lsp/servers/root_markers`
 
-**Project root markers.** Files or folders that mark the top of a project. AFT looks for them from the opened file upward.
+**Files that mark the project folder.** Files or folders that mark the top of a project. AFT looks for them from the opened file upward.
 
 - **Values:** a list of file or folder names
 - **Default:** `.git`
@@ -1548,7 +1548,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/remote_exec/default_demand`
 
-**Default runner.** Choose the runner that a remote run uses when the agent names none. For Linux, add ,net to request internet access or ,offline to rule it out; otherwise Remote Builds settings decide.
+**Default build server.** Choose the build server that a remote run uses when the agent names none. For Linux, add ,net to request internet access or ,offline to rule it out; otherwise Remote Builds settings decide.
 
 - **Values:** `linux`, `windows` or `macos`, with Linux options such as `linux,4c`, `linux,net` or `linux,offline`
 - **Default:** not set: `linux`
@@ -1601,7 +1601,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/index`
 
-**Always-indexed folders.** Keep search indexes for folders that you choose, even when no session is open in them.
+**Always-indexed folders.** Keep search indexes for folders that you choose, even when no chat is open in them.
 
 ### `/index/roots`
 
@@ -1610,7 +1610,7 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** a list, with the settings below
 - **Default:** empty
 - **Set in:** your user settings only
-- **Applies:** at once if no session is open in the folder, otherwise when a session next opens there
+- **Applies:** at once if no chat is open in the folder, otherwise when a chat next opens there
 
 ### `/index/roots/path`
 
@@ -1672,11 +1672,11 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/idle`
 
-**Idle cleanup.** Set how long AFT keeps index data for folders and checkouts that no session is using.
+**Idle cleanup.** Set how long AFT keeps index data for folders and checkouts that no chat is using.
 
 ### `/idle/root_ttl_minutes`
 
-**Idle folder cleanup (minutes).** Free a folder's search indexes from memory after this many minutes without tool use. AFT loads the indexes again when a tool next needs them.
+**Idle folder cleanup (minutes).** Free a folder's search indexes from RAM after this many minutes without tool use. AFT loads the indexes again when a tool next needs them.
 
 - **Values:** a whole number; AFT uses at least 5 and at most 30
 - **Default:** `30`
@@ -1685,7 +1685,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/idle/checkout_hours`
 
-**Idle checkout cleanup (hours).** Delete a checkout's index after it goes unused for this many hours; the next use builds it again. The default is one week. AFT keeps the index of a project with an open session, and of the folders in `/index/roots`.
+**Idle checkout cleanup (hours).** Delete a checkout's index after it goes unused for this many hours; the next use builds it again. The default is one week. AFT keeps the index of a project with an open chat, and of the folders in `/index/roots`.
 
 - **Values:** a whole number; AFT uses at least 1 and at most 8760
 - **Default:** `168`
@@ -1707,7 +1707,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/memory`
 
-**Memory profile.** Choose lean to use less memory with slower builds, or balanced; by default, AFT picks from this machine's RAM.
+**RAM use.** Choose Lean to use less RAM with slower builds, or Balanced. When nothing is chosen, AFT decides by how much RAM this computer has.
 
 - **Values:** `lean`, `balanced`
 - **Default:** `lean` below 8 GiB of memory, otherwise `balanced`; also `balanced` when AFT can't read the memory size
@@ -1754,7 +1754,7 @@ For AFT's own speed and quality tests. Leave it out.
 
 ### `/harnesses`
 
-**Per-agent overrides.** Give a session or tool setting its own value for one app. Use `opencode` for OpenCode 2, `pi` for Pi, or `runner` for Model Runner. MCP and federated connections use `mcp:<client>` and `fed:<fingerprint>`. For example, `{"harnesses": {"pi": {"format_on_edit": true}}}` turns on formatting for Pi.
+**Overrides per app.** Give a session or tool setting its own value for one app. Use `opencode` for OpenCode 2, `pi` for Pi, or `runner` for Model Runner. MCP and federated connections use `mcp:<client>` and `fed:<fingerprint>`. For example, `{"harnesses": {"pi": {"format_on_edit": true}}}` turns on formatting for Pi.
 
 ### Settings kept for AFT 0.x
 

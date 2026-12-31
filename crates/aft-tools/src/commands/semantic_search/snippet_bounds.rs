@@ -14,9 +14,11 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::{fs, io, path::Path};
 
 use aft_base::text_boundary::preserve_token_boundaries;
 
+use super::{bounded_snippet_lines_from, request_files, waits, SnippetLines, SnippetReadPlan};
 use crate::commands::grep::{
     truncate_grep_line, GREP_LINE_TRUNCATED_MARKER, GREP_MAX_LINE_CHARS, GREP_MAX_OUTPUT_BYTES,
 };
@@ -27,6 +29,45 @@ pub(crate) const SNIPPET_LINE_MAX_CHARS: usize = GREP_MAX_LINE_CHARS;
 /// Byte budget for the result text of one search reply (paths, symbol headers
 /// and snippets). Result text past the budget is not rendered.
 pub(crate) const SEARCH_MAX_OUTPUT_BYTES: usize = GREP_MAX_OUTPUT_BYTES;
+
+pub(super) fn read_bounded_snippet_lines(
+    path: &Path,
+    plan: SnippetReadPlan,
+) -> io::Result<Option<SnippetLines>> {
+    // Use existing request bytes instead of reopening the file.
+    if let Some(file) = request_files::current().and_then(|files| files.kept(path)) {
+        return Ok(bounded_snippet_lines_from(&mut file.bytes(), plan));
+    }
+    let _read = waits::time(waits::SearchWait::FileRead);
+    aft_base::cloud_files::require_local(path)?;
+    let file = aft_base::call_places::open(path)?;
+    #[cfg(test)]
+    crate::search_hot_path_measurements::record_file_read_path(path);
+    #[cfg(test)]
+    super::test_bridge::record_request_file_read(path);
+    let size = file.metadata().map_or(0, |metadata| metadata.len());
+    let mut reader = io::BufReader::new(CountedRead { file, read: 0 });
+    let lines = bounded_snippet_lines_from(&mut reader, plan);
+    crate::large_read::record(
+        crate::large_read::Site::SnippetLines,
+        size,
+        reader.get_ref().read,
+    );
+    Ok(lines)
+}
+
+struct CountedRead {
+    file: fs::File,
+    read: u64,
+}
+
+impl io::Read for CountedRead {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = io::Read::read(&mut self.file, buffer)?;
+        self.read += count as u64;
+        Ok(count)
+    }
+}
 
 pub(super) fn set_structured_snippet(row: &mut serde_json::Value, snippet: &str) {
     // A snippet can contain multiple display lines; leave room for their context.

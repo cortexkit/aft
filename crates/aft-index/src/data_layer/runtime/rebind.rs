@@ -661,6 +661,7 @@ pub fn root_bound(ctx: &dyn crate::data_layer::host::IndexHost) {
         note_root(&root, kind);
     }
     if let Some(checkout) = ctx.data_checkout() {
+        checkout.configure_documents(ctx);
         let configures = ctx.configures();
         // A configure cannot ask for its comparison while the checkout is
         // only being bound, or while another thread holds it.

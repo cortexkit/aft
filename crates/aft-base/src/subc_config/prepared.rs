@@ -390,9 +390,11 @@ mod tests {
         let bind = PreparedBindConfig::read(None, dir.path(), &Harness::Pi).unwrap();
         let standalone = crate::config_resolve::resolve_config(&[]).config;
         assert_eq!(standalone.semantic.backend, SemanticBackend::Fastembed);
+        assert!(!standalone.semantic.synapse_builtin_fallback);
         assert_eq!(standalone.semantic.model, "all-MiniLM-L6-v2");
         assert!(standalone.search.rerank.is_none());
         assert_eq!(bind.resolved().semantic.backend, SemanticBackend::Synapse);
+        assert!(bind.resolved().semantic.synapse_builtin_fallback);
         assert!(bind.resolved().semantic.model.is_empty());
         assert_eq!(
             bind.resolved().search.rerank.as_ref().unwrap().backend,
@@ -411,6 +413,7 @@ mod tests {
         );
         let bind = PreparedBindConfig::read(Some(&user), dir.path(), &Harness::Pi).unwrap();
         assert_eq!(bind.resolved().semantic.backend, SemanticBackend::Fastembed);
+        assert!(!bind.resolved().semantic.synapse_builtin_fallback);
         assert_eq!(
             bind.resolved().search.rerank.as_ref().unwrap().backend,
             Some(RerankBackendKind::Off)
@@ -433,6 +436,18 @@ mod tests {
             bind.resolved().search.rerank.as_ref().unwrap().backend,
             Some(RerankBackendKind::Off)
         );
+    }
+
+    #[test]
+    fn prepared_search_defaults_do_not_fall_back_from_explicit_synapse() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.jsonc");
+        put(&user, r#"{"semantic":{"backend":"synapse"}}"#);
+        let config = PreparedBindConfig::read(Some(&user), dir.path(), &Harness::Pi).unwrap();
+        let semantic = &config.resolved().semantic;
+        assert_eq!(semantic.backend, crate::config::SemanticBackend::Synapse);
+        assert!(semantic.model.is_empty());
+        assert!(!semantic.synapse_builtin_fallback);
     }
 
     #[test]

@@ -207,6 +207,33 @@ fn settings_head_default_from_the_daemon_is_not_an_explicit_profile() {
     }
 }
 
+/// The service lists AFT's default engine among the settings, too. Only an
+/// engine that the person chose keeps AFT's own small model out.
+#[test]
+fn settings_default_search_engine_from_the_daemon_is_not_an_explicit_choice() {
+    use ::subc_config::{Layer, LayerValue, Schema, ValidationContext};
+    use aft_base::config::SemanticBackend;
+
+    let schema = Schema::new(crate::config_live::schema::settings_declaration()).unwrap();
+    for (input, fallback) in [
+        (json!({}), true),
+        (json!({"semantic": {"max_files": 10}}), true),
+        (json!({"semantic": {"backend": "synapse"}}), false),
+    ] {
+        let tuple = schema
+            .review_tuple(
+                &[LayerValue::new(Layer::User, input)],
+                &ValidationContext::default(),
+            )
+            .unwrap();
+        assert_eq!(tuple.effective["semantic"]["backend"], "synapse");
+        let tier = validate_effective(&tuple.effective, &tuple.sources).unwrap();
+        let semantic = resolve_daemon_user_tier(&tier).config.semantic;
+        assert_eq!(semantic.backend, SemanticBackend::Synapse);
+        assert_eq!(semantic.synapse_builtin_fallback, fallback);
+    }
+}
+
 #[test]
 fn settings_legacy_outside_project_overrides_defaults_but_not_explicit_values() {
     use ::subc_config::{Layer, LayerValue, Schema, ValidationContext};

@@ -108,6 +108,9 @@ fn is_data_file_after_metadata(
     if metadata.len() >= DATA_FILE_MIN_BYTES {
         return true;
     }
+    if !aft_base::cloud_files::content_is_local(path, &metadata) {
+        return false;
+    }
     after_metadata();
     // This is a classification prefix, not complete source: a writer may
     // grow the file after metadata admission. Never publish it to RequestFiles.

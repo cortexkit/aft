@@ -124,6 +124,8 @@ mod patch_diagnostics;
 pub mod policy_environment;
 #[cfg(test)]
 mod read_deny_embedding_tests;
+#[cfg(test)]
+mod text_target_tests;
 pub use crate::grep_executor::multi_path;
 #[cfg(test)]
 mod os_metadata_tests;
@@ -254,6 +256,7 @@ pub mod parent_query;
 mod parent_query_tests;
 mod unscanned_task;
 
+pub(crate) mod document;
 #[doc(hidden)]
 pub mod edit_approval;
 #[cfg(all(test, target_os = "linux"))]

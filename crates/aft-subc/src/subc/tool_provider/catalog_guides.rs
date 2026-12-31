@@ -39,7 +39,7 @@ const DEFINED: &[(&str, &[Sentence])] = &[
         &[
             (&["read"], "`read` returns a file's lines with line numbers."),
             (&["read"], "Pass `startLine`/`endLine` or `offset`/`limit` to read a section."),
-            (&["read"], "It also lists folders and returns images and PDFs as attachments."),
+            (&["read"], "It also lists folders, reads text from documents and returns images as attachments."),
             (&["read"], "Read a file before you change it."),
             (&["read"], "Read it again only when it may have changed."),
         ],
@@ -237,7 +237,7 @@ mod tests {
     };
 
     const SEARCH: &str = "`search` is the main code search. One call routes concepts, identifiers, regex, error strings and literals, and ranks the results. Put a name or string that must appear in `pattern`, and the question in `query`.";
-    const READ: &str = "`read` returns a file's lines with line numbers. Pass `startLine`/`endLine` or `offset`/`limit` to read a section. It also lists folders and returns images and PDFs as attachments. Read a file before you change it. Read it again only when it may have changed.";
+    const READ: &str = "`read` returns a file's lines with line numbers. Pass `startLine`/`endLine` or `offset`/`limit` to read a section. It also lists folders, reads text from documents and returns images as attachments. Read a file before you change it. Read it again only when it may have changed.";
 
     #[test]
     fn full_selection_preserves_approved_guide_bytes_and_size_limit() {

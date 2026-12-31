@@ -319,14 +319,18 @@ fn tool_provider_pdf_omission_preserves_sidecars_and_appended_notices_on_replay(
 }
 
 #[test]
-fn tool_provider_delivered_pdf_reply_is_unchanged() {
+fn tool_provider_delivers_the_unreadable_pdf_attachment_and_its_notice() {
     let result = read_pdf_result(46);
     let body = project_pdf_reply(&result, false);
     assert_eq!(body["isError"], false, "{body}");
+    let notice = result.response.data["document_notice"].as_str().unwrap();
+    assert!(!notice.is_empty());
     assert_eq!(
         body["content"][0]["text"],
-        "Read PDF attachment (46 bytes)."
+        format!("Read PDF attachment (46 bytes).\n{notice}")
     );
+    assert_eq!(body["structuredContent"]["document_notice"], notice);
+    assert_eq!(body["structuredContent"]["attachments"][0]["kind"], "pdf");
     assert_eq!(
         body["structuredContent"]["attachments"],
         result.response.data["attachments"]

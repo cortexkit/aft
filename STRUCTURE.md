@@ -20,6 +20,7 @@ crates/aft-base/       Shared foundation: protocol, config, executor, locks and 
 crates/aft-compress/   Shell output compression, declarative filters and the bash output list envelope
 crates/aft-net/        URL fetching, secret consent, the secret proxy and local-secret policy
 crates/aft-db/         SQLite stores (`aft.db`), access policy, sandbox profile, write ledger
+crates/aft-documents/  Document text and source locations, reader subprocess and content-keyed cache
 crates/aft-parse/      Syntax parsing, grammars, imports, fuzzy/line matchers, call-graph resolution
 crates/aft-store/      Index store formats: segments, family lifecycle, text, content records, call graph, vectors
 crates/aft-tokenizer/  Standalone Claude token-counting library
@@ -137,6 +138,7 @@ Rust tests use the *_test.rs* or *_tests.rs* suffix or live in `crates/aft/tests
 - **Semantic embedding backend:** `crates/aft-index/src/semantic_index.rs`, `crates/aft-index/src/synapse_embed.rs`, and the backend config in `crates/aft-base/src/config.rs`.
 - **ONNX Runtime library pinning:** `crates/aft-index/src/ort_pin.rs`.
 - **Index store format (a section, record or lifecycle rule):** `crates/aft-store/src/`. How AFT builds, refreshes or reads it: `crates/aft-index/src/data_layer/` and `crates/aft-inspect/src/inspect/data_sources.rs`; command read adapters: `crates/aft-tools/src/commands/data_callgraph.rs` and `crates/aft-tools/src/commands/data_search.rs`.
+- **Document text format or reader:** `crates/aft-documents/src/` (`text.rs`, `readers/`). The pipe protocol and reader lifecycle are in `process/`; the shared document cache is in `cache.rs`.
 - **Call-graph resolution rule:** `crates/aft-parse/src/callgraph_store/` (dispatch, bindings, facts); bump `EXTRACTOR_VERSION` in `crates/aft-index/src/data_layer/content.rs` when stored records change.
 - **Downloaded grammar:** `crates/aft-parse/src/grammar/` (manifest, download, runtime); language selection in `crates/aft-parse/src/parser/grammar_selection.rs`, index integration in `crates/aft-index/src/data_layer/grammar.rs`. Grammar identity also participates in record keys in `crates/aft-index/src/data_layer/content.rs`.
 - **Standing root keys:** `crates/aft-db/src/scoped_key.rs` and `crates/aft-db/src/db/standing_roots.rs`.

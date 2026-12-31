@@ -206,10 +206,17 @@ thread_local! {
 /// `file` string, plus analyses shared by the selectors in one request.
 #[derive(Default)]
 struct ZoomTargetMemo<'a> {
-    files: HashMap<String, (PathBuf, ZoomSource<'static>)>,
+    files: HashMap<String, (PathBuf, ZoomInput)>,
     analysis: ZoomAnalysisMemo,
     /// The git revision every target is read at, when the call passed `ref`.
     revision: Option<&'a RevisionSession>,
+}
+
+mod document;
+
+enum ZoomInput {
+    Source(ZoomSource<'static>),
+    Document(super::document::Outcome),
 }
 
 #[derive(Default)]
@@ -395,7 +402,7 @@ fn resolve_zoom_file(
     ctx: &AppContext,
     file: &str,
     revision: Option<&RevisionSession>,
-) -> Result<(PathBuf, ZoomSource<'static>), Response> {
+) -> Result<(PathBuf, ZoomInput), Response> {
     let path = match revision {
         Some(revision) => {
             if is_http_url(file) {
@@ -425,6 +432,15 @@ fn resolve_zoom_file(
 
     #[cfg(test)]
     ZOOM_FILE_READS.with(|count| count.set(count.get() + 1));
+    if let Some(input) = super::document::probe(&path, true) {
+        crate::run_tool_call::read_trace::note_file(input.size);
+        let root = crate::root_cache::cache_root(&ctx.config());
+        let outcome = input.resolve(
+            &root,
+            super::document::Mode::Read(super::document::deadline()),
+        );
+        return Ok((path, ZoomInput::Document(outcome)));
+    }
     crate::parser::downloaded::check_file_size(&path).map_err(|error| {
         crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path)
     })?;
@@ -444,7 +460,7 @@ fn resolve_zoom_file(
         )
     })?;
     crate::run_tool_call::read_trace::note_file(source.len() as u64);
-    Ok((path, ZoomSource::new(source)))
+    Ok((path, ZoomInput::Source(ZoomSource::new(source))))
 }
 
 fn zoom_file_not_found(id: &str, file: &str) -> Response {
@@ -482,6 +498,10 @@ fn zoom_one_target_response(
         }
     }
     let (path, source) = &memo.files[file];
+    let source = match source {
+        ZoomInput::Source(source) => source,
+        ZoomInput::Document(outcome) => return document::one(req, file, path, outcome, symbol),
+    };
 
     zoom_one_symbol(
         req,
@@ -635,9 +655,13 @@ fn zoom_target_symbol_names(
     }
     // A fetched URL's cache path carries its actual document language. Parsing
     // before resolution would split comma-bearing headings at extensionless URLs.
-    let (path, _) = &memo.files[file];
+    let (path, input) = &memo.files[file];
     capture::resolved_target(path);
-    let names = parse_zoom_symbol_names(&target_req.params, detect_language(path))?;
+    let lang = match input {
+        ZoomInput::Source(_) => detect_language(path),
+        ZoomInput::Document(_) => Some(LangId::Markdown),
+    };
+    let names = parse_zoom_symbol_names(&target_req.params, lang)?;
     if names.is_empty() {
         return Err(Response::error(
             &req.id,
@@ -1135,6 +1159,12 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
         Err(resp) => return resp,
     };
     capture::resolved_target(&path);
+    let source = match source {
+        ZoomInput::Source(source) => source,
+        ZoomInput::Document(outcome) => {
+            return document::target(req, file, &path, outcome, start_line, end_line)
+        }
+    };
 
     if is_http_url(file)
         && detect_language(&path) == Some(LangId::Json)
@@ -2497,7 +2527,7 @@ pub(crate) fn levenshtein_distance(s1: &str, s2: &str) -> usize {
     previous[len2]
 }
 
-fn suggest_close_symbols(query: &str, available: &[String], k: usize) -> Vec<String> {
+pub(super) fn suggest_close_symbols(query: &str, available: &[String], k: usize) -> Vec<String> {
     let mut unique: Vec<&String> = available.iter().collect();
     unique.sort();
     unique.dedup();
@@ -7233,8 +7263,10 @@ def local():
         JSON_KEY_SCANS.with(|count| count.set(0));
         ZOOM_LINE_TABLES.with(|count| count.set(0));
         let mut memo = ZoomTargetMemo::default();
-        memo.files
-            .insert(url.to_string(), (path.clone(), ZoomSource::new(source)));
+        memo.files.insert(
+            url.to_string(),
+            (path.clone(), ZoomInput::Source(ZoomSource::new(source))),
+        );
         let targets: Vec<_> = names
             .iter()
             .map(|name| zoom_one_target_response(&req, &ctx, url, name, 3, false, &mut memo))

@@ -36,11 +36,11 @@ END = "[//]: # (settings:end)"
 # "legacy" groups settings that AFT accepts but doesn't use.
 NOTE_KEYS = {"applies", "default", "description", "legacy", "note", "only", "set_in", "title", "values"}
 # The schema marks settings that wait for a new session only with this sentence.
-NEXT_SESSION = " Applies to sessions that start after the change."
+NEXT_SESSION = " Applies to chats that start after the change."
 APPLIES = {
     "live": "at once",
-    "next_session": "to new sessions",
-    "new_sessions": "when a session next opens in the project",
+    "next_session": "to new chats",
+    "new_sessions": "when a chat next opens in the project",
     "module_restart": "after AFT restarts",
 }
 SAFETY_LEVELS = ("open", "balanced", "careful", "locked")

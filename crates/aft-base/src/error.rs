@@ -42,6 +42,11 @@ pub enum AftError {
     FileChangedSinceRead {
         path: String,
     },
+    NotATextFile {
+        path: String,
+        kind: &'static str,
+        encoding: bool,
+    },
     UndoConflict {
         path: String,
         rollback_succeeded: bool,
@@ -100,6 +105,7 @@ impl AftError {
             AftError::AmbiguousSymbol { .. } => "ambiguous_symbol",
             AftError::ParseError { .. } => "parse_error",
             AftError::FileNotFound { .. } => "file_not_found",
+            AftError::NotATextFile { .. } => "not_a_text_file",
             AftError::FileChangedSinceRead { .. } | AftError::UndoConflict { .. } => {
                 "file_changed_since_read"
             }
@@ -122,6 +128,9 @@ impl AftError {
     ///
     /// Shape: `{ "code": "...", "message": "..." }`
     pub fn to_error_json(&self) -> serde_json::Value {
+        if let Self::NotATextFile { path, kind, .. } = self {
+            return serde_json::json!({ "code": self.code(), "message": self.to_string(), "path": path, "kind": kind });
+        }
         if let Self::SourceTooLarge { path, limit_bytes } = self {
             return serde_json::json!({ "code": self.code(), "message": self.to_string(), "path": path, "limit_bytes": limit_bytes });
         }
@@ -184,6 +193,21 @@ impl fmt::Display for AftError {
             }
             AftError::FileNotFound { path } => {
                 write!(f, "file not found: {}", path)
+            }
+            AftError::NotATextFile { path, kind, encoding } => {
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(path);
+                if *encoding {
+                    write!(f, "{name} isn't UTF-8 text ({kind}), so it wasn't changed. AFT would destroy characters in it.")?;
+                } else if *kind == "binary" {
+                    write!(f, "{name} isn't a text file, so it wasn't changed. Text would destroy it.")?;
+                } else {
+                    let article = if matches!(*kind, "Excel" | "EPUB") { "an" } else { "a" };
+                    write!(f, "{name} is {article} {kind} file, so it wasn't changed. Text would destroy it.")?;
+                }
+                f.write_str(" To replace it on purpose, delete it first.")
             }
             AftError::FileChangedSinceRead { path } => {
                 f.write_str(&FILE_CHANGED_SINCE_READ_MESSAGE.replace("{path}", path))

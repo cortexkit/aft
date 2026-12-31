@@ -121,6 +121,11 @@ impl DataMeaning {
         self.snapshot.synapse_default_pin()
     }
 
+    #[doc(hidden)]
+    pub fn uses_fastembed(&self) -> bool {
+        self.snapshot.uses_fastembed()
+    }
+
     /// The summary today's index gives for chunks the embedder refused, in
     /// the same words, with how many there are and why; `None` when the
     /// embedder refused none.
@@ -323,6 +328,12 @@ fn admitted_coverage(
             .filter(|(path, _)| admits(path))
             .cloned()
             .collect(),
+        cloud_only: coverage
+            .cloud_only
+            .iter()
+            .filter(|path| admits(path))
+            .cloned()
+            .collect(),
         pending: coverage
             .pending
             .iter()
@@ -401,7 +412,10 @@ fn blocked(failure: &FillFailure, coverage: Option<&Coverage>) -> SemanticIndexS
 /// Files the plane has accounted for: filled, too large, or failed with a
 /// recorded reason.
 fn files_accounted(coverage: &Coverage) -> usize {
-    coverage.files_embedded + coverage.files_too_large + coverage.files_failed.len()
+    coverage.files_embedded
+        + coverage.files_too_large
+        + coverage.files_failed.len()
+        + coverage.cloud_only.len()
 }
 
 #[cfg(any(test, feature = "test-support"))]

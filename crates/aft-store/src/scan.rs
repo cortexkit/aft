@@ -26,7 +26,7 @@ use crate::ids::{ContentKey, Digest128};
 use crate::language::LanguageName;
 use crate::member_file;
 pub use crate::member_file::CheckOpened;
-use crate::stat::{observe, observe_with_metadata};
+use crate::stat::{cloud_evidence, observe, observe_with_metadata};
 
 /// What a scan admits and how much of a file it indexes.
 #[derive(Clone, Debug)]
@@ -150,7 +150,7 @@ impl ScanPolicy {
     /// whose limits changed since then may classify the same file anew.
     fn class_of(&self, record: &PathRecord) -> SizeClass {
         match record.kind {
-            PathKind::Oversize => SizeClass::Unread,
+            PathKind::Oversize | PathKind::CloudOnly => SizeClass::Unread,
             PathKind::Large => SizeClass::Large,
             // A binary read past the text-index limit was read as large.
             PathKind::Binary if record.stat.size > self.max_indexed_len => SizeClass::Large,
@@ -545,6 +545,16 @@ fn walk_records(
                 {
                     let member = entry.path().strip_prefix(root).unwrap_or(entry.path());
                     let real = real_root.join(member);
+                    // Windows caches the directory-listing metadata on the
+                    // entry. A flag that warns of recall on open may only
+                    // be present in a listing.
+                    let listed_cloud = if cfg!(windows) {
+                        entry.metadata().ok().filter(|metadata| {
+                            !crate::cloud_files::content_is_local(entry.path(), metadata)
+                        })
+                    } else {
+                        None
+                    };
                     record_file(
                         (entry.path(), &real),
                         relative,
@@ -552,6 +562,7 @@ fn walk_records(
                         policy,
                         sink,
                         &counters,
+                        listed_cloud,
                     )
                 }
             };
@@ -608,27 +619,58 @@ fn record_file(
     policy: &ScanPolicy,
     sink: &dyn ContentSink,
     counters: &Counters,
+    listed_cloud: Option<std::fs::Metadata>,
 ) -> Option<PathRecord> {
-    let (stat, metadata) = match observe_with_metadata(path) {
+    let observation = match listed_cloud {
+        Some(metadata) => Ok(Some((cloud_evidence(&metadata), metadata, false))),
+        None => observe_with_metadata(path),
+    };
+    let (stat, metadata, local) = match observation {
         Ok(Some(observation)) => observation,
         // Replaced by something that is not a file, or gone.
         Ok(None) => return None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(_) => return Some(unreadable(relative, StatEvidence::default(), counters)),
     };
+    let mode = file_mode(&metadata);
+    if !local {
+        // Eviction does not invalidate bytes we already indexed. Keep their
+        // original proof, not a new proof for content that was not read.
+        if let Some(previous) = previous
+            && previous.stat.size == stat.size
+            && previous.stat.mtime_ns == stat.mtime_ns
+            && previous.mode == mode
+            && matches!(
+                previous.kind,
+                PathKind::Text | PathKind::Binary | PathKind::Large | PathKind::CloudOnly
+            )
+        {
+            counters.reused.fetch_add(1, Ordering::Relaxed);
+            return Some(previous.clone());
+        }
+        return Some(PathRecord {
+            content: ContentKey::stand_in(&relative, &evidence_bytes(&stat)),
+            path: relative.into(),
+            mode,
+            kind: PathKind::CloudOnly,
+            link: LinkTarget::default(),
+            stat: stat.into(),
+            language: LanguageName::default(),
+        });
+    }
     // Unchanged bytes are reused, and so is the mode, whose change would show in
     // the file's change time. But whether a file is read and indexed is
     // this scan's policy: a limit raised or lowered since the earlier scan
     // reclassifies the file, and an unread file may now have to be read.
     let class = policy.class(&relative, stat.size);
     if let Some(previous) = previous
+        && previous.kind != PathKind::CloudOnly
         && previous.stat.proves_unchanged(&stat)
         && policy.class_of(previous) == class
     {
         counters.reused.fetch_add(1, Ordering::Relaxed);
         return Some(previous.clone());
     }
-    let mode = file_mode(&metadata);
     if class == SizeClass::Unread {
         counters.oversize.fetch_add(1, Ordering::Relaxed);
         let content = ContentKey::stand_in(&relative, &evidence_bytes(&stat));
@@ -870,7 +912,14 @@ fn git_common_dir(root: &Path) -> Option<PathBuf> {
     } else {
         gitdir_of_file(&dot_git)?
     };
-    let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+    let common_file = git_dir.join("commondir");
+    let common = match std::fs::symlink_metadata(&common_file).and_then(|metadata| {
+        if crate::cloud_files::content_is_local(&common_file, &metadata) {
+            std::fs::read_to_string(&common_file)
+        } else {
+            Err(io::Error::other("content is only in the cloud"))
+        }
+    }) {
         Ok(text) => resolve(&git_dir, text.trim()),
         Err(_) => git_dir,
     };
@@ -902,7 +951,10 @@ fn is_nested_worktree(dir: &Path, common: Option<&Path>) -> bool {
 /// The directory a `.git` file points at.
 fn gitdir_of_file(dot_git: &Path) -> Option<PathBuf> {
     let metadata = std::fs::symlink_metadata(dot_git).ok()?;
-    if !metadata.is_file() || metadata.len() > 4096 {
+    if !metadata.is_file()
+        || metadata.len() > 4096
+        || !crate::cloud_files::content_is_local(dot_git, &metadata)
+    {
         return None;
     }
     let text = std::fs::read_to_string(dot_git).ok()?;
@@ -952,6 +1004,52 @@ mod tests {
             .iter()
             .map(|record| String::from_utf8_lossy(&record.path).into_owned())
             .collect()
+    }
+
+    #[test]
+    fn cloud_member_is_never_opened_until_local_and_eviction_keeps_its_key() {
+        use crate::cloud_files::test_support::mark_cloud_only;
+
+        fn count_open(path: &Path, _: &std::fs::File) -> io::Result<()> {
+            assert!(crate::cloud_files::content_is_local(
+                path,
+                &path.symlink_metadata()?
+            ));
+            OPENS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        static OPENS: AtomicUsize = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("document.txt");
+        std::fs::write(&path, "needle").unwrap();
+        let policy = ScanPolicy {
+            check_opened: Some(count_open),
+            ..Default::default()
+        };
+        let sink = Collect::default();
+        let cloud = mark_cloud_only(&path);
+        let first = scan(&root, &policy, None, &sink).unwrap();
+        assert_eq!(OPENS.load(Ordering::Relaxed), 0);
+        assert_eq!(first.state.paths()[0].kind, PathKind::CloudOnly);
+        assert_eq!(first.counters.read, 0);
+        let persisted = CheckoutState::decode_payload(&first.state.encode()).unwrap();
+        assert_eq!(persisted.paths(), first.state.paths());
+
+        drop(cloud);
+        // A watcher refresh must pick it up even with the same size and mtime.
+        let paths = [b"document.txt".to_vec()];
+        let local = scan_paths(&root, &policy, &persisted, &paths, &sink).unwrap();
+        assert_eq!(local.changed, paths);
+        assert_eq!(local.state.paths()[0].content, ContentKey::of(b"needle"));
+        assert_eq!(OPENS.load(Ordering::Relaxed), 1);
+
+        let _cloud = mark_cloud_only(&path);
+        let evicted = scan_paths(&root, &policy, &local.state, &paths, &sink).unwrap();
+        assert!(evicted.changed.is_empty());
+        assert_eq!(evicted.state.paths(), local.state.paths());
+        assert_eq!(OPENS.load(Ordering::Relaxed), 1);
     }
 
     /// Ages every record past the racy window, as if the scan ran long ago.
@@ -1055,6 +1153,7 @@ mod tests {
                 &policy,
                 &sink,
                 &setup,
+                None,
             )
             .unwrap();
             let mut stat = record.stat.evidence();
@@ -1076,6 +1175,7 @@ mod tests {
                     policy,
                     &sink,
                     &counters,
+                    None,
                 )
                 .unwrap();
                 assert_eq!((record.kind, record.mode), (kind, 0o100_755));

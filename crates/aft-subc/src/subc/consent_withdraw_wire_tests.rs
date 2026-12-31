@@ -445,7 +445,7 @@ impl Person {
 
 fn recordings() -> Value {
     serde_json::from_str(include_str!(
-        "../../tests/consent/fixtures/consent-person-stopped-v1-pretag/cases.json"
+        "../../tests/consent/fixtures/consent-person-stopped-v1/cases.json"
     ))
     .unwrap()
 }

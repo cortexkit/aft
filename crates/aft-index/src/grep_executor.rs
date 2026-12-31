@@ -14,6 +14,7 @@ pub(crate) const NO_FILES_IN_SCOPE_NOTE: &str =
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 
+pub mod documents;
 #[doc(hidden)]
 pub mod git_exclude;
 pub(crate) mod merge;
@@ -1716,6 +1717,7 @@ fn grep_explicit_file_until(
         // place are closed to it. Laying out the answer then judges the file
         // by what the call may open there.
         (!authorized_task_artifact).then_some(&held_kinds),
+        true,
     );
     let engine_capped = engine_capped.load(Ordering::Relaxed);
     let files_searched = files_searched.load(Ordering::Relaxed);
@@ -2172,7 +2174,9 @@ impl TargetIgnoreRules {
     }
 
     fn load(matchers: &mut Vec<Arc<ignore::gitignore::Gitignore>>, root: &Path, file: &Path) {
-        if !aft_base::network_share::look::is_file(file) {
+        if !aft_base::network_share::look::metadata(file).is_ok_and(|metadata| {
+            metadata.is_file() && aft_base::cloud_files::content_is_local(file, &metadata)
+        }) {
             return;
         }
         let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
@@ -3421,6 +3425,7 @@ fn fallback_grep_with_limits_counted(
                             false,
                             order.kept_text(),
                             None,
+                            false,
                         );
                         if let Some(token) = &job_cancellation {
                             token.report_progress();
@@ -3516,6 +3521,7 @@ fn fallback_grep_with_limits_counted(
                 false,
                 order.kept_text(),
                 Some(&held_kinds),
+                false,
             );
             total_matches.fetch_add(file_matches.load(Ordering::Relaxed), Ordering::Relaxed);
             (rows, file_truncated.load(Ordering::Relaxed))
@@ -3572,6 +3578,7 @@ fn fallback_grep_with_limits_counted(
                 false,
                 order.kept_text(),
                 None,
+                false,
             );
             // The batch counted `allowance + 1` matches for it.
             total_matches.fetch_add(
@@ -3651,6 +3658,7 @@ fn fallback_search_file(
     authorized_task_artifact: bool,
     kept_text: crate::large_read::MatchTextKept,
     held_kinds: Option<&crate::file_kind::HeldKinds>,
+    named: bool,
 ) -> Vec<GrepMatch> {
     if deadline.passed()
         || should_stop_fallback_search(truncated, total_matches, stop_after, job_cancellation)
@@ -3659,7 +3667,12 @@ fn fallback_search_file(
         return Vec::new();
     }
 
-    let opened = match crate::search_index::open_grep_file(
+    let open = if named {
+        crate::search_index::open_named_grep_file
+    } else {
+        crate::search_index::open_grep_file
+    };
+    let opened = match open(
         file,
         deadline.read_at,
         authorized_task_artifact,
@@ -3672,7 +3685,9 @@ fn fallback_search_file(
                 deadline.mark_reached();
                 engine_capped.store(true, Ordering::Relaxed);
             }
-            if !crate::large_read::is_ceiling_error(&error)
+            if aft_base::cloud_files::is_cloud_only_error(&error) {
+                aft_base::cloud_files::note_omission(file);
+            } else if !crate::large_read::is_ceiling_error(&error)
                 && !crate::search_index::is_binary_grep_input(&error)
             {
                 crate::bounded_io::note_skipped_file(file, &error.to_string());
@@ -3836,6 +3851,7 @@ impl FallbackScan {
             line_text,
             match_text,
             match_full_bytes,
+            place: None,
         });
         MatchVisit::Recorded { next_line_start }
     }
@@ -4632,6 +4648,7 @@ mod tests {
             false,
             Default::default(),
             None,
+            false,
         )
     }
 
@@ -4797,6 +4814,7 @@ mod tests {
                 false,
                 Default::default(),
                 None,
+                false,
             );
             tx.send((
                 matches,
@@ -6110,6 +6128,7 @@ mod streamed_fallback_tests {
             false,
             Default::default(),
             None,
+            false,
         );
         (
             rows,

@@ -20,6 +20,7 @@ pub mod agent_pattern;
 pub mod callgraph_store;
 pub mod calls;
 pub mod data_layer;
+pub mod document_list;
 pub mod feature_status;
 pub mod git_index_reader;
 pub mod grammar;

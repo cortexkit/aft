@@ -1471,6 +1471,7 @@ macro_rules! restart_settings {
         $field!("lsp.disabled", disabled_lsp);
         $field!("experimental.lsp_ty", experimental_lsp_ty);
         $field!("semantic.backend", semantic.backend);
+        $field!("semantic.backend", semantic.synapse_builtin_fallback);
         $field!("semantic.model", semantic.model);
         $field!("semantic.base_url", semantic.base_url);
         $field!("semantic.timeout_ms", semantic.timeout_ms);
@@ -1813,6 +1814,7 @@ fn classification_is_exhaustive(config: &Config) {
     } = sandbox;
     let crate::config::SemanticBackendConfig {
         backend: _,
+        synapse_builtin_fallback: _,
         model: _,
         base_url: _,
         base_url_template: _,

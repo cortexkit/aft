@@ -29,7 +29,8 @@ fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     crate::bounded_io::open_observed_content_file(path)
 }
 
-pub(crate) fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
+#[doc(hidden)]
+pub fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
     open_regular(path)?.read_to_end(&mut bytes)?;
@@ -218,6 +219,23 @@ impl Version {
     #[doc(hidden)]
     pub fn check(&self, path: &Path) -> Result<(), AftError> {
         self.compare(path, true)
+    }
+
+    /// Check the bytes bound to this version. The writer must still compare
+    /// the version at the point of mutation, since another program can save it.
+    #[doc(hidden)]
+    pub fn require_text(&self, path: &Path) -> Result<(), AftError> {
+        if !self.exists {
+            return Ok(());
+        }
+        if let Some(bytes) = &self.bytes {
+            return super::text_target::require_text(path, bytes);
+        }
+        let bytes = read_regular(path).map_err(|error| AftError::IoError {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        })?;
+        super::text_target::require_text(path, &bytes)
     }
 
     /// Like [`Self::check`], but compares only the size, the times and the file's

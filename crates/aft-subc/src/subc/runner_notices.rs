@@ -7,6 +7,10 @@ pub(super) use bash_requests::notice_send_id;
 pub(super) mod live_epoch;
 pub(crate) mod notice_templates;
 
+use super::rich_ui::{
+    display::stage_notice,
+    notices::{for_message, MessageKind},
+};
 use super::*;
 use crate::bash_background::persistence::{RunnerCompletionDelivery, RunnerCompletionPhase};
 use crate::bash_background::runner_notice_scheduler::{
@@ -163,6 +167,7 @@ pub(super) fn warning(
     route: &RouteIdentity,
     root: &ProjectRootId,
     warning: &crate::protocol::ConfigureWarningsFrame,
+    registry: Option<&crate::bash_background::BgTaskRegistry>,
 ) {
     let owner = route.task_identity();
     let raw = match &route.spawn_principal {
@@ -187,13 +192,10 @@ pub(super) fn warning(
         }
         let warning_key = blake3::hash(&warning_bytes);
         let id = format!("aft:warning:{root_key}:{warning_key}");
-        let request = request(
-            id,
-            super::bash_notice_text::warning(warning),
-            false,
-            address.worker,
-        );
+        let text = super::bash_notice_text::warning(warning);
+        let request = request(id, text.clone(), false, address.worker);
         let address = address.clone();
+        let registry = registry.cloned();
         let path = path.clone();
         let mut attempt = 0;
         let mut retry_logged = false;
@@ -212,7 +214,17 @@ pub(super) fn warning(
                     &request.send_id,
                     attempt,
                     false,
-                    runtime.block_on(send(&path, &address, &request, false)),
+                    runtime.block_on(async {
+                        stage_message(
+                            MessageKind::Warning,
+                            registry.as_ref(),
+                            &address,
+                            &request,
+                            &text,
+                        )
+                        .await;
+                        send(&path, &address, &request, false).await
+                    }),
                     &mut retry_logged,
                 );
                 attempt += 1;
@@ -280,6 +292,7 @@ pub struct CodeSearchNotice {
     call_key: String,
     preset: String,
     remaining: Arc<std::sync::Mutex<Duration>>,
+    output_scope: Option<Arc<crate::output_store::OutputScope>>,
 }
 
 impl PartialEq for CodeSearchNotice {
@@ -316,6 +329,7 @@ pub(super) fn code_search_notice(
     route: &RouteIdentity,
     call_key: &str,
 ) -> Option<CodeSearchNotice> {
+    let output_scope = route.output_scope.get();
     let route = route
         .run_owner
         .as_ref()
@@ -332,11 +346,13 @@ pub(super) fn code_search_notice(
         call_key: call_key.to_owned(),
         preset: "head".into(),
         remaining: Arc::new(std::sync::Mutex::new(CODE_SEARCH_NOTICE_TIMEOUT)),
+        output_scope: route.output_scope.get().or(output_scope).cloned(),
     })
 }
 
 /// Builds a nudge's ordered send. Callers send it only to a runner that
 /// confirmed `delivery_order`; a plain send would start a turn of its own.
+#[cfg(test)]
 pub(super) fn nudge_request(
     call_key: &str,
     notice: &crate::subc::runner_notices::notice_templates::Notice,
@@ -345,6 +361,17 @@ pub(super) fn nudge_request(
     cleared: bool,
     fallback: bool,
 ) -> SendRequest {
+    nudge_offer(call_key, notice, preset, now_ms, cleared, fallback).0
+}
+
+fn nudge_offer(
+    call_key: &str,
+    notice: &notice_templates::Notice,
+    preset: &str,
+    now_ms: u64,
+    cleared: bool,
+    fallback: bool,
+) -> (SendRequest, String) {
     let kind = notice
         .template
         .as_ref()
@@ -386,14 +413,18 @@ pub(super) fn nudge_request(
                         },
                     );
                     order.template = Some(use_);
-                    return SendRequest::template(send_id, &order).with_notice(true);
+                    return (
+                        SendRequest::template(send_id, &order).with_notice(true),
+                        text,
+                    );
                 }
             }
         }
     }
-    SendRequest::new(text, send_id)
+    let request = SendRequest::new(text.clone(), send_id)
         .with_notice(true)
-        .with_delivery_order(&order)
+        .with_delivery_order(&order);
+    (request, text)
 }
 
 impl CodeSearchNotice {
@@ -438,11 +469,12 @@ impl CodeSearchNotice {
             scope
                 // Every kind records its send id and probe outcome so the
                 // outcome line can name them; only the log line differs.
-                .spawn(|| self.send_once(notice, budget, Some(&mut attempt)))
+                .spawn(|| self.send_once(notice, budget, &mut attempt))
                 .join()
         })
         .unwrap_or_else(|_| retry(FailureClass::Runtime, "code-search notice sender panicked"));
-        *remaining = remaining.saturating_sub(started.elapsed());
+        *remaining =
+            remaining.saturating_sub(started.elapsed().saturating_sub(attempt.display_delay));
         if attempt.remembered_template_refusal {
             let (session, harness) = self.log_target();
             crate::slog_info!(
@@ -549,7 +581,7 @@ impl CodeSearchNotice {
         &self,
         notice: &crate::subc::runner_notices::notice_templates::Notice,
         remaining: Duration,
-        mut attempt: Option<&mut NudgeAttempt>,
+        attempt: &mut NudgeAttempt,
     ) -> Outcome {
         if remaining.is_zero() {
             return Outcome::Final(Failure::new(
@@ -579,14 +611,13 @@ impl CodeSearchNotice {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64;
-            Ok::<_, Outcome>(runtime.block_on(async {
-                tokio::time::timeout(
-                    remaining,
+            runtime.block_on(async {
+                let mut deadline = tokio::time::Instant::now() + remaining;
+                let (template, offer) = tokio::time::timeout_at(
+                    deadline,
                     async {
                         let ordered = runner_delivery_order(&path, address).await;
-                        if let Some(attempt) = attempt.as_deref_mut() {
-                            attempt.ordered = Some(ordered);
-                        }
+                        attempt.ordered = Some(ordered);
                         let modern = ordered == Some(true);
                         if !modern {
                             // A send without a delivery order queues behind the
@@ -595,10 +626,10 @@ impl CodeSearchNotice {
                             // defeats its purpose, so unless the runner confirms
                             // ordered delivery the nudge is dropped. That covers
                             // an older runner and a capability probe that failed.
-                            return Outcome::Final(Failure::new(
+                            return Err(Outcome::Final(Failure::new(
                                 FailureClass::NoOrderedDelivery,
                                 "runner did not confirm delivery_order",
-                            ));
+                            )));
                         }
                         let template = notice.template.as_ref().map(|(id, _)| *id);
                         let cached_refusal = template.is_some_and(|id| {
@@ -607,29 +638,60 @@ impl CodeSearchNotice {
                             })
                         });
                         let cleared = !cached_refusal && runner_capability(&path, address, "delivery_order_modes:turn_system_cleared").await == Some(true);
-                        let request = nudge_request(&self.call_key, notice, &self.preset, now, cleared, cached_refusal);
-                        let outcome = send_nudge(&path, address, &request, attempt.as_deref_mut()).await;
-                        let refused = matches!(&outcome, Outcome::Final(failure) | Outcome::Retry(failure) if failure.code.as_deref() == Some("invalid_params") && failure.field.as_deref() == Some("template"));
-                        if let Some(id) = template.filter(|_| refused && request.runner_params.contains_key("template")) {
-                            let remembered = TEMPLATE_REFUSALS.get_or_init(Default::default)
-                                .lock().unwrap().remember(address, id, Instant::now());
-                            if let Some(attempt) = attempt.as_deref_mut() {
-                                attempt.remembered_template_refusal = remembered;
-                            }
-                            send_nudge(&path, address, &nudge_request(&self.call_key, notice, &self.preset, now, false, true), attempt).await
-                        } else { outcome }
+                        Ok((template, nudge_offer(&self.call_key, notice, &self.preset, now, cleared, cached_refusal)))
                     },
                 )
                 .await
-                .unwrap_or_else(|_| {
-                    Outcome::Final(Failure::new(
-                        FailureClass::Timeout,
-                        "code-search notice send exceeded 2s total deadline",
-                    ))
-                })
-            }))
+                .map_err(|_| nudge_timeout())??;
+                let templated = offer.0.runner_params.contains_key("template");
+                let outcome = self.send_nudge(&path, address, offer, &mut deadline, attempt).await?;
+                let refused = matches!(&outcome, Outcome::Final(failure) | Outcome::Retry(failure) if failure.code.as_deref() == Some("invalid_params") && failure.field.as_deref() == Some("template"));
+                if let Some(id) = template.filter(|_| refused && templated) {
+                    attempt.remembered_template_refusal = TEMPLATE_REFUSALS.get_or_init(Default::default)
+                        .lock().unwrap().remember(address, id, Instant::now());
+                    let fallback = nudge_offer(&self.call_key, notice, &self.preset, now, false, true);
+                    self.send_nudge(&path, address, fallback, &mut deadline, attempt).await
+                } else {
+                    Ok(outcome)
+                }
+            })
         })()
         .unwrap_or_else(|outcome| outcome)
+    }
+
+    async fn send_nudge(
+        &self,
+        path: &Path,
+        address: &Address,
+        (request, text): (SendRequest, String),
+        deadline: &mut tokio::time::Instant,
+        attempt: &mut NudgeAttempt,
+    ) -> Result<Outcome, Outcome> {
+        let started = tokio::time::Instant::now();
+        if started >= *deadline {
+            return Err(nudge_timeout());
+        }
+        let registry = self.output_scope.as_ref().map(|scope| &scope.bash);
+        stage_message(MessageKind::Hint, registry, address, &request, &text).await;
+        // A slow display must not use up the nudge's runner IO budget.
+        let delay = started.elapsed();
+        *deadline += delay;
+        attempt.display_delay += delay;
+        attempt.send_id = Some(request.send_id.clone());
+        Ok(
+            match tokio::time::timeout_at(*deadline, call(path, address, envelope(&request)))
+                .await
+                .map_err(|_| nudge_timeout())?
+            {
+                Ok(bytes) => {
+                    let (outcome, ack) =
+                        decode_send_reply_with_ack(&bytes, tracks_delivery_receipt(&request, true));
+                    attempt.ack = ack;
+                    outcome
+                }
+                Err(outcome) => outcome,
+            },
+        )
     }
 }
 
@@ -639,27 +701,72 @@ struct NudgeAttempt {
     send_id: Option<String>,
     ack: Option<SendAck>,
     remembered_template_refusal: bool,
+    display_delay: Duration,
 }
 
-async fn send_nudge(
-    path: &Path,
+fn nudge_timeout() -> Outcome {
+    Outcome::Final(Failure::new(
+        FailureClass::Timeout,
+        "code-search notice send exceeded 2s total deadline",
+    ))
+}
+
+async fn stage_message(
+    kind: MessageKind,
+    registry: Option<&crate::bash_background::BgTaskRegistry>,
     address: &Address,
     request: &SendRequest,
-    attempt: Option<&mut NudgeAttempt>,
-) -> Outcome {
-    let Some(attempt) = attempt else {
-        return send(path, address, request, true).await;
-    };
-    attempt.send_id = Some(request.send_id.clone());
-    match call(path, address, envelope(request)).await {
-        Ok(bytes) => {
-            let (outcome, ack) =
-                decode_send_reply_with_ack(&bytes, tracks_delivery_receipt(request, true));
-            attempt.ack = ack;
-            outcome
-        }
-        Err(outcome) => outcome,
+    text: &str,
+) {
+    if let Some(record) = for_message(
+        kind,
+        registry,
+        &address.module,
+        &address.identity.session,
+        &request.send_id,
+        text,
+    ) {
+        stage_notice(record).await;
     }
+}
+
+#[cfg(test)]
+pub(super) async fn send_hint_for_test(session: &str, text: &str) {
+    let address = Address {
+        module: "broca".into(),
+        identity: BindIdentity::new("broca", session),
+        scope: None,
+        worker: true,
+    };
+    let sender = CodeSearchNotice {
+        address: Some(address.clone()),
+        call_key: "order-test".into(),
+        preset: "worker".into(),
+        remaining: Arc::default(),
+        output_scope: None,
+    };
+    let offer = nudge_offer(
+        &sender.call_key,
+        &notice_templates::Notice::diagnostic(text.into()),
+        &sender.preset,
+        0,
+        false,
+        false,
+    );
+    let mut deadline = tokio::time::Instant::now() + CODE_SEARCH_NOTICE_TIMEOUT;
+    let mut attempt = NudgeAttempt::default();
+    assert!(matches!(
+        sender
+            .send_nudge(
+                Path::new("unused"),
+                &address,
+                offer,
+                &mut deadline,
+                &mut attempt
+            )
+            .await,
+        Ok(Outcome::Accepted | Outcome::Pending)
+    ));
 }
 
 fn concrete_route_harness(
@@ -2637,6 +2744,17 @@ fn offer_with_clock(
                         }
                     }
                     let send_request = |request: &SendRequest| {
+                        let stale_reminder = || reminder_elapsed_ms.is_some() && registry.notice_metadata(&task_id)
+                            .is_none_or(|latest| latest.is_terminal() || latest.completion_delivered);
+                        if stale_reminder() {
+                            return Outcome::Accepted;
+                        }
+                        // Do not wait for the display bus while holding the task's
+                        // delivery or reminder mutex. The send still takes those
+                        // locks and rechecks the reminder after the wait.
+                        if let Some(record) = super::rich_ui::notices::for_send(&registry, &frame, &metadata, &address.module, &address.identity.session, &request.send_id, timestamp) {
+                            runtime.block_on(stage_notice(record));
+                        }
                         let send = |reminders: Option<&mut bash_reminders::Candidates>| runtime.block_on(async {
                             let reminders = if completion {
                                 if let Some(reminders) = reminders {
@@ -2646,17 +2764,8 @@ fn offer_with_clock(
                             } else {
                                 reminders
                             };
-                            let stale_reminder = || reminder_elapsed_ms.is_some() && registry.notice_metadata(&task_id)
-                                .is_none_or(|latest| latest.is_terminal() || latest.completion_delivered);
-                            // Preparing the request and staging its display can both race with a kill.
                             if stale_reminder() {
                                 return Outcome::Accepted;
-                            }
-                            if let Some(record) = super::rich_ui::notices::for_send(&registry, &frame, &metadata, &address.module, &address.identity.session, &request.send_id, timestamp) {
-                                super::rich_ui::display::stage_notice(record).await;
-                                if stale_reminder() {
-                                    return Outcome::Accepted;
-                                }
                             }
                             send_if_current(&path, &address, request, delivery_order, completion, || !stale_reminder(), reminders).await
                         });

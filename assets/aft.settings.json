@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "memory": {
-      "description": "Choose lean to use less memory with slower builds, or balanced; by default, AFT picks from this machine's RAM.",
+      "description": "Choose Lean to use less RAM with slower builds, or Balanced. When nothing is chosen, AFT decides by how much RAM this computer has.",
       "type": "string",
       "oneOf": [
         {
@@ -17,7 +17,7 @@
           "title": "Balanced"
         }
       ],
-      "title": "Memory profile",
+      "title": "RAM use",
       "x-ck-layers": [
         "user"
       ],
@@ -152,7 +152,7 @@
       "x-ck-hidden": true
     },
     "edit_mode": {
-      "description": "Choose how agents read and edit files. Applies to sessions that start after the change.",
+      "description": "Choose how agents read and edit files. Applies to chats that start after the change.",
       "type": "string",
       "title": "Edit style",
       "x-ck-layers": [
@@ -492,7 +492,7 @@
         "semantic": {
           "description": "Build an index that lets search find code by meaning; it can download a model and use CPU.",
           "type": "boolean",
-          "title": "Meaning search index",
+          "title": "Index for search by meaning",
           "x-ck-layers": [
             "user",
             "workspace",
@@ -538,7 +538,7 @@
       "x-ck-order": 70
     },
     "index": {
-      "description": "Keep search indexes for folders that you choose, even when no session is open in them.",
+      "description": "Keep search indexes for folders that you choose, even when no chat is open in them.",
       "type": "object",
       "properties": {
         "roots": {
@@ -879,11 +879,11 @@
       "x-ck-order": 80
     },
     "idle": {
-      "description": "Set how long AFT keeps index data for folders and checkouts that no session is using.",
+      "description": "Set how long AFT keeps index data for folders and checkouts that no chat is using.",
       "type": "object",
       "properties": {
         "root_ttl_minutes": {
-          "description": "Free a folder's search indexes from memory after this many minutes without tool use.",
+          "description": "Free a folder's search indexes from RAM after this many minutes without tool use.",
           "type": "integer",
           "title": "Idle folder cleanup (minutes)",
           "x-ck-layers": [
@@ -923,7 +923,7 @@
       "x-ck-order": 112
     },
     "backup": {
-      "description": "Set how AFT keeps undo backups of the files that agents change.",
+      "description": "Set how AFT keeps earlier versions of the files that agents change.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -964,7 +964,7 @@
           "x-ck-level": "advanced"
         }
       },
-      "title": "Undo backups",
+      "title": "Undo and local history",
       "x-ck-layers": [
         "user",
         "workspace",
@@ -1133,14 +1133,14 @@
       "type": "object",
       "properties": {
         "profile": {
-          "description": "Choose the sandbox level for each kind of session.",
+          "description": "Choose one sandbox level for Fonsos and one for workers.",
           "type": "object",
           "properties": {
             "worker": {
-              "description": "Choose how strictly AFT limits shell commands in worker sessions.",
+              "description": "Choose how strictly AFT limits the shell commands of workers.",
               "type": "string",
               "default": "standard",
-              "title": "Worker sandbox level",
+              "title": "Sandbox level for workers",
               "x-ck-layers": [
                 "user",
                 "workspace",
@@ -1193,10 +1193,10 @@
               "x-ck-level": "advanced"
             },
             "head": {
-              "description": "Choose how strictly AFT limits a main agent's shell commands.",
+              "description": "Choose how strictly AFT limits a Fonso's shell commands.",
               "type": "string",
               "default": "credentials",
-              "title": "Main agent sandbox level",
+              "title": "Sandbox level for Fonsos",
               "x-ck-layers": [
                 "user",
                 "workspace",
@@ -1212,19 +1212,19 @@
               "x-ck-safety": {
                 "open": {
                   "value": "off",
-                  "line": "Main agents' commands run without a sandbox"
+                  "line": "Fonsos' commands run without a sandbox"
                 },
                 "balanced": {
                   "value": "credentials",
-                  "line": "Main agents' commands can't read passwords or keys"
+                  "line": "Fonsos' commands can't read passwords or keys"
                 },
                 "careful": {
                   "value": "credentials",
-                  "line": "Main agents' commands can't read passwords or keys"
+                  "line": "Fonsos' commands can't read passwords or keys"
                 },
                 "locked": {
                   "value": "strict",
-                  "line": "Main agents' commands write only in the project and other allowed locations"
+                  "line": "Fonsos' commands write only in the project and other allowed locations"
                 }
               },
               "x-ck-apply": "live",
@@ -1321,7 +1321,7 @@
           "x-ck-level": "advanced"
         },
         "close_cortexkit_data": {
-          "description": "When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder.",
+          "description": "When on, file tools refuse every path in the CortexKit data folder. An agent can still read its own command output, worker checkouts and the staging folder.",
           "type": "boolean",
           "title": "Keep file tools out of the CortexKit data folder",
           "x-ck-layers": [
@@ -1342,7 +1342,7 @@
           "description": "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need it, except for programs that you always allow in this project.",
           "type": "string",
           "default": "ask",
-          "title": "Sandbox escape",
+          "title": "Commands outside the sandbox",
           "x-ck-layers": [
             "user"
           ],
@@ -1606,7 +1606,7 @@
           "x-ck-level": "advanced"
         },
         "background": {
-          "description": "Let agents run long shell commands in the background. Applies to sessions that start after the change.",
+          "description": "Let agents run long shell commands in the background. Applies to chats that start after the change.",
           "type": "boolean",
           "title": "Allow background commands",
           "x-ck-layers": [
@@ -1632,9 +1632,9 @@
           "x-ck-hidden": true
         },
         "subagent_background": {
-          "description": "Let subagents run shell commands in the background.",
+          "description": "Let workers run shell commands in the background.",
           "type": "boolean",
-          "title": "Subagent background commands",
+          "title": "Background commands for workers",
           "x-ck-layers": [
             "user",
             "workspace",
@@ -1645,7 +1645,7 @@
           "x-ck-hidden": true
         },
         "detach_on_user_message": {
-          "description": "Stop waiting on a long shell command when you send a new message. Applies to sessions that start after the change.",
+          "description": "Stop waiting on a long shell command when you send a new message. Applies to chats that start after the change.",
           "type": "boolean",
           "title": "Stop waiting on new message",
           "x-ck-layers": [
@@ -1731,7 +1731,7 @@
           "type": "integer",
           "default": 120000,
           "minimum": 0,
-          "title": "Maximum watch wait (milliseconds)",
+          "title": "Longest wait on a background command (milliseconds)",
           "x-ck-layers": [
             "user",
             "workspace",
@@ -1742,11 +1742,11 @@
           "x-ck-hidden": true
         },
         "worker_wait_max_ms": {
-          "description": "Set the longest time, in milliseconds, that a subagent waits on one command before it gets control back.",
+          "description": "Set the longest time, in milliseconds, that a worker waits on one command before it gets control back.",
           "type": "integer",
           "default": 1800000,
           "minimum": 0,
-          "title": "Maximum subagent wait (milliseconds)",
+          "title": "Longest wait of a worker (milliseconds)",
           "x-ck-layers": [
             "user",
             "workspace",
@@ -1809,12 +1809,12 @@
           "x-ck-level": "expert"
         },
         "memory_limit_mib": {
-          "description": "Limit the memory, in MiB, that each local shell command can use.",
+          "description": "Limit the RAM, in MiB, that each local shell command can use.",
           "type": "integer",
           "x-ck-required": false,
           "minimum": 1,
           "maximum": 4294967295,
-          "title": "Command memory limit (MiB)",
+          "title": "RAM limit per command (MiB)",
           "x-ck-layers": [
             "user",
             "workspace",
@@ -1846,7 +1846,7 @@
           "x-ck-level": "expert"
         },
         "powershell_tool": {
-          "description": "In Pi, add the PowerShell tool when Pi does not report which of its tools are on. Applies to sessions that start after the change.",
+          "description": "In Pi, add the PowerShell tool when Pi does not report which of its tools are on. Applies to chats that start after the change.",
           "type": "boolean",
           "title": "Pi PowerShell tool",
           "x-ck-layers": [
@@ -2383,7 +2383,7 @@
           "x-ck-level": "advanced"
         },
         "idle_shutdown": {
-          "description": "Stop language servers that sit idle, to free memory.",
+          "description": "Stop language servers that sit idle, to free RAM.",
           "type": "boolean",
           "title": "Shut down idle servers",
           "x-ck-layers": [
@@ -2416,11 +2416,11 @@
           "x-ck-level": "advanced"
         },
         "worker_rust_analyzers": {
-          "description": "Set the most rust-analyzer processes that subagent sessions can run at once.",
+          "description": "Set the most rust-analyzer processes that workers can run at once.",
           "type": "integer",
           "default": 2,
           "minimum": 0,
-          "title": "Maximum worker rust-analyzers",
+          "title": "Most rust-analyzers for workers",
           "x-ck-layers": [
             "user",
             "workspace",
@@ -2504,7 +2504,7 @@
                     "x-ck-required": false,
                     "description": "Workspace root marker files. AFT walks up from each opened file looking for any of these."
                   },
-                  "title": "Project root markers",
+                  "title": "Files that mark the project folder",
                   "x-ck-layers": [
                     "user"
                   ],
@@ -2696,11 +2696,11 @@
       "x-ck-section": "Tools"
     },
     "semantic": {
-      "description": "Choose the service that powers meaning search, and how AFT connects to it.",
+      "description": "Choose the service that powers search by meaning, and how AFT connects to it.",
       "type": "object",
       "properties": {
         "backend": {
-          "description": "Choose the embedding provider for meaning search.",
+          "description": "Choose the embedding provider for search by meaning.",
           "type": "string",
           "default": "synapse",
           "title": "Provider",
@@ -2732,9 +2732,9 @@
           "x-ck-level": "advanced"
         },
         "model": {
-          "description": "Choose the embedding model; Local AI Engine uses its default model when none is set. Applies to sessions that start after the change.",
+          "description": "Choose the embedding model; Local AI Engine uses its default model when none is set. Applies to chats that start after the change.",
           "type": "string",
-          "title": "Model",
+          "title": "Embedding model",
           "x-ck-layers": [
             "user",
             "workspace",
@@ -2768,7 +2768,7 @@
           "x-ck-level": "advanced"
         },
         "timeout_ms": {
-          "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches. Applies to sessions that start after the change.",
+          "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches. Applies to chats that start after the change.",
           "type": "integer",
           "default": 25000,
           "minimum": 0,
@@ -2809,7 +2809,7 @@
           "x-ck-level": "expert"
         },
         "max_batch_size": {
-          "description": "Set the most items that AFT sends to the embedding provider in one batch. Applies to sessions that start after the change.",
+          "description": "Set the most items that AFT sends to the embedding provider in one batch. Applies to chats that start after the change.",
           "type": "integer",
           "default": 64,
           "minimum": 0,
@@ -2823,7 +2823,7 @@
           "x-ck-level": "expert"
         },
         "max_input_tokens": {
-          "description": "Set the most tokens a remote embedding provider gets per item; a change rebuilds the index. Applies to sessions that start after the change.",
+          "description": "Set the most tokens a remote embedding provider gets per item; a change rebuilds the index. Applies to chats that start after the change.",
           "type": "integer",
           "x-ck-required": false,
           "minimum": 0,
@@ -2837,7 +2837,7 @@
           "x-ck-level": "expert"
         },
         "max_files": {
-          "description": "Set the most project files that meaning search indexes. Applies to sessions that start after the change.",
+          "description": "Set the most project files that search by meaning indexes. Applies to chats that start after the change.",
           "type": "integer",
           "default": 20000,
           "minimum": 0,
@@ -2851,7 +2851,7 @@
           "x-ck-level": "advanced"
         }
       },
-      "title": "Meaning search",
+      "title": "Search by meaning",
       "x-ck-layers": [
         "user",
         "workspace",
@@ -2912,7 +2912,7 @@
             "model": {
               "description": "Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set.",
               "type": "string",
-              "title": "Model",
+              "title": "Ranking model",
               "x-ck-layers": [
                 "user"
               ],
@@ -3122,9 +3122,9 @@
           "x-ck-level": "advanced"
         },
         "default_demand": {
-          "description": "Choose the runner that a remote run uses when the agent names none. For Linux, add ,net to request internet access or ,offline to rule it out; otherwise Remote Builds settings decide.",
+          "description": "Choose the build server that a remote run uses when the agent names none. For Linux, add ,net to request internet access or ,offline to rule it out; otherwise Remote Builds settings decide.",
           "type": "string",
-          "title": "Default runner",
+          "title": "Default build server",
           "x-ck-shown-when": {
             "setting": "/remote_exec/enabled",
             "equals": true
@@ -3159,10 +3159,10 @@
       "x-ck-order": 100
     },
     "harnesses": {
-      "description": "Override settings for one agent app only, such as OpenCode or Pi.",
+      "description": "Override settings for one app only, such as OpenCode or Pi.",
       "type": "object",
       "unevaluatedProperties": false,
-      "title": "Per-agent overrides",
+      "title": "Overrides per app",
       "x-ck-layers": [
         "user",
         "workspace",
@@ -3175,7 +3175,7 @@
           "type": "object",
           "properties": {
             "edit_mode": {
-              "description": "Choose how agents read and edit files. Applies to sessions that start after the change.",
+              "description": "Choose how agents read and edit files. Applies to chats that start after the change.",
               "type": "string",
               "title": "Edit style",
               "x-ck-layers": [
@@ -3782,7 +3782,7 @@
                   "x-ck-required": false
                 },
                 "background": {
-                  "description": "Let agents run long shell commands in the background. Applies to sessions that start after the change.",
+                  "description": "Let agents run long shell commands in the background. Applies to chats that start after the change.",
                   "type": "boolean",
                   "title": "Allow background commands",
                   "x-ck-layers": [
@@ -3808,7 +3808,7 @@
                 "subagent_background": {
                   "description": "Let subagents run shell commands in the background.",
                   "type": "boolean",
-                  "title": "Subagent background commands",
+                  "title": "Background commands for workers",
                   "x-ck-layers": [
                     "user",
                     "workspace",
@@ -3818,7 +3818,7 @@
                   "x-ck-required": false
                 },
                 "detach_on_user_message": {
-                  "description": "Stop waiting on a long shell command when you send a new message. Applies to sessions that start after the change.",
+                  "description": "Stop waiting on a long shell command when you send a new message. Applies to chats that start after the change.",
                   "type": "boolean",
                   "title": "Stop waiting on new message",
                   "x-ck-layers": [
@@ -3869,7 +3869,7 @@
                   "type": "integer",
                   "x-ck-required": false,
                   "minimum": 0,
-                  "title": "Maximum watch wait (milliseconds)",
+                  "title": "Longest wait on a background command (milliseconds)",
                   "x-ck-layers": [
                     "user",
                     "workspace",
@@ -3882,7 +3882,7 @@
                   "type": "integer",
                   "x-ck-required": false,
                   "minimum": 0,
-                  "title": "Maximum subagent wait (milliseconds)",
+                  "title": "Longest wait of a worker (milliseconds)",
                   "x-ck-layers": [
                     "user",
                     "workspace",
@@ -3932,7 +3932,7 @@
                   "x-ck-required": false,
                   "minimum": 1,
                   "maximum": 4294967295,
-                  "title": "Command memory limit (MiB)",
+                  "title": "RAM limit per command (MiB)",
                   "x-ck-layers": [
                     "user",
                     "workspace",
@@ -4454,7 +4454,7 @@
                     "model": {
                       "description": "Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set.",
                       "type": "string",
-                      "title": "Model",
+                      "title": "Ranking model",
                       "x-ck-layers": [
                         "user"
                       ],
@@ -4718,7 +4718,7 @@
                   "x-ck-required": false
                 }
               },
-              "title": "Meaning search",
+              "title": "Search by meaning",
               "x-ck-layers": [
                 "user",
                 "workspace",
@@ -4749,7 +4749,7 @@
       ],
       "x-ck-apply": "live",
       "x-ck-required": false,
-      "description": "The settings of Agent Foundational Toolkit."
+      "description": "An older name for \"Access outside the project\". When on, AFT's file tools refuse every path outside the project."
     },
     "dev": {
       "type": "object",

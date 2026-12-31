@@ -276,6 +276,7 @@ fn repository_identity(root: &Path) -> Option<PathBuf> {
             let git_dir = if metadata.is_dir() {
                 marker
             } else {
+                aft_base::cloud_files::require_local_metadata(&marker, &metadata).ok()?;
                 let pointer = std::fs::read_to_string(&marker).ok()?;
                 let pointer = pointer.trim().strip_prefix("gitdir:")?.trim();
                 let pointer = PathBuf::from(pointer);
@@ -285,7 +286,8 @@ fn repository_identity(root: &Path) -> Option<PathBuf> {
                     current.join(pointer)
                 }
             };
-            let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+            let common = match crate::bounded_io::read_content_to_string(git_dir.join("commondir"))
+            {
                 Ok(text) => {
                     let text = PathBuf::from(text.trim());
                     if text.is_absolute() {

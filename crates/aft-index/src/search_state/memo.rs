@@ -67,6 +67,7 @@ impl DigestProofCache {
 }
 
 fn regular_file_stat(path: &Path) -> Option<NativeStat> {
+    aft_base::cloud_files::require_local(path).ok()?;
     let stat = NativeStat::read(path).ok()?;
     // NativeStat observes the final component without following symlinks. Its
     // proof cannot certify the bytes of a symlink's independently changing target.
@@ -108,6 +109,7 @@ fn read_digest_after_open(
         return Ok(compute_content_digest(file.bytes()));
     }
     super::waits::timed(super::waits::SearchWait::FileRead, || {
+        aft_base::cloud_files::require_local_for_search(path)?;
         let mut file = aft_base::call_places::open(path)?;
         let (digest, bytes, stat) = digest_open_file_after_stat(&mut file, after_open)?;
         #[cfg(any(test, feature = "test-support"))]
@@ -232,6 +234,7 @@ pub fn compute_content_digest(bytes: &[u8]) -> String {
 
 /// Compute content digest for a file on disk.
 pub fn compute_file_content_digest(path: &Path) -> Option<String> {
+    aft_base::cloud_files::require_local_for_search(path).ok()?;
     let mut file = aft_base::call_places::open(path).ok()?;
     digest_open_file(&mut file)
         .ok()
@@ -968,6 +971,7 @@ impl ExactMemoStore {
         crate::search_test_counts::record_memo_file_read(path);
         before_read();
         let read_wait = super::waits::time(super::waits::SearchWait::FileRead);
+        aft_base::cloud_files::require_local_for_search(path).map_err(|_| path.to_path_buf())?;
         let mut file = aft_base::call_places::open(path).map_err(|_| path.to_path_buf())?;
         let opened = NativeStat::read_open_file(&file, path).ok();
         let (digest, bytes, read_stat) =

@@ -49,7 +49,17 @@ pub(super) fn files_table_widths(
     let language_width = rows
         .iter()
         .filter_map(|row| match row {
-            OutlineTableRow::File(file_id) => Some(file_entries[*file_id].language.len()),
+            OutlineTableRow::File(file_id) => {
+                let entry = &file_entries[*file_id];
+                Some(
+                    entry.language.len()
+                        + entry
+                            .document
+                            .as_ref()
+                            .and_then(|doc| doc.title.as_ref())
+                            .map_or(0, |title| 4 + title.len()),
+                )
+            }
             OutlineTableRow::Rollup(_) => None,
         })
         .max()
@@ -80,6 +90,17 @@ pub(super) fn files_table_fields(
     match row {
         OutlineTableRow::File(file_id) => {
             let entry = &file_entries[*file_id];
+            if let Some(document) = &entry.document {
+                let middle = match &document.title {
+                    Some(title) => format!("{} · {title}", entry.language),
+                    None => entry.language.clone(),
+                };
+                return (
+                    entry.path.clone(),
+                    middle,
+                    entry.lines.map(|lines| lines.to_string()),
+                );
+            }
             (
                 entry.path.clone(),
                 format!(

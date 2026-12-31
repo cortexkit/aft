@@ -150,6 +150,20 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     let link = language_link(ctx, Path::new(file), &path);
     let language_path = link.as_deref().unwrap_or(&path);
 
+    let (source, observation) = match edit::read_edit_source(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            return edit::text_target::refusal(&e).map_or_else(
+                || Response::error(&req.id, "file_not_found", format!("{}: {}", file, e)),
+                |error| Response::from_error(&req.id, error),
+            );
+        }
+    };
+    if let Err(response) = super::edit_approval::observe(&req.id, &path, &observation) {
+        return response;
+    }
+    super::edit_approval::remember_targets([(Path::new(file), path.as_path())]);
+
     // Resolve symbol
     let matches = match crate::parser::resolve_symbol_with_stored_grammar(
         ctx.provider(),
@@ -248,18 +262,6 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     let target = &filtered[0].symbol;
-
-    // Read file content
-    let (source, observation) = match edit::read_edit_source(&path) {
-        Ok(s) => s,
-        Err(e) => {
-            return Response::error(&req.id, "file_not_found", format!("{}: {}", file, e));
-        }
-    };
-    if let Err(response) = super::edit_approval::observe(&req.id, &path, &observation) {
-        return response;
-    }
-    super::edit_approval::remember_targets([(Path::new(file), path.as_path())]);
 
     let symbol_end_byte =
         edit::line_col_to_byte(&source, target.range.end_line, target.range.end_col);

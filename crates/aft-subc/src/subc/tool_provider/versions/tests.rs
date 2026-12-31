@@ -57,7 +57,7 @@ fn outline_minor_bump_keeps_major_one_pins_live() {
         .find(|tool| tool.catalog.name == "outline")
         .unwrap()
         .catalog;
-    assert_eq!(tool.version, Some(ToolVersion::new(1, 2, 0)));
+    assert_eq!(tool.version, Some(ToolVersion::new(1, 3, 0)));
     let current = tool.schema_pin().encode().unwrap();
     assert!(current.ends_with(":1"), "{current}");
 

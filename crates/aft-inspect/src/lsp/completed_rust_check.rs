@@ -189,6 +189,7 @@ fn expired(deadline: Instant) -> Option<()> {
 fn read_bounded(path: &Path, deadline: Instant) -> Option<Vec<u8>> {
     expired(deadline)?;
     look::check(path).ok()?;
+    aft_base::cloud_files::require_local(path).ok()?;
     let mut file = fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 65536];

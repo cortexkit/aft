@@ -9,11 +9,122 @@ use std::time::{Instant, SystemTime};
 use rayon::prelude::*;
 
 use super::{
-    decompose_grep_pattern, io_error_means_missing_on_disk, is_binary_bytes, is_binary_grep_input,
-    matching_lines_in_content, matching_lines_streamed, open_grep_file, GrepExaminationLimits,
-    GrepFileCollection, GrepFileMatches, GrepFileRead, GrepMatch, IndexStatus, SearchMatcher,
+    decompose_grep_pattern, io_error_means_missing_on_disk, is_binary_bytes,
+    matching_lines_in_content, matching_lines_streamed, GrepExaminationLimits, GrepFileCollection,
+    GrepFileMatches, GrepMatch, IndexStatus, SearchMatcher,
 };
 use crate::pattern_compile::CompiledPattern;
+
+/// A grep input the way its scan will read it.
+pub(crate) enum GrepFileRead {
+    /// The whole file.
+    Whole(Vec<u8>),
+    /// A large text file to read in steps.
+    Large(LargeGrepFile),
+}
+
+/// A large grep input opened through the grep opener, its first bytes read.
+pub(crate) struct LargeGrepFile {
+    pub(crate) reader: crate::bounded_io::Reader,
+    /// The bytes the binary check read; the scan starts with them.
+    pub(crate) head: Vec<u8>,
+}
+
+/// Open a grep input and check its first 1,024 bytes for binary data before
+/// reserving the rest of the file. A text file is then read whole, except
+/// that one whose size at open is a large read, when `stream` says the scan
+/// can read it in steps, is returned open instead. Admission, the binary
+/// check and the deadline are the same either way.
+pub(crate) fn open_grep_file(
+    path: &Path,
+    deadline: Option<Instant>,
+    authorized_task_artifact: bool,
+    site: crate::large_read::Site,
+    stream: impl FnOnce() -> bool,
+) -> std::io::Result<GrepFileRead> {
+    open_grep_file_after_open(
+        path,
+        deadline,
+        authorized_task_artifact,
+        site,
+        stream,
+        || {},
+        false,
+    )
+}
+
+pub(crate) fn open_named_grep_file(
+    path: &Path,
+    deadline: Option<Instant>,
+    authorized_task_artifact: bool,
+    site: crate::large_read::Site,
+    stream: impl FnOnce() -> bool,
+) -> std::io::Result<GrepFileRead> {
+    open_grep_file_after_open(
+        path,
+        deadline,
+        authorized_task_artifact,
+        site,
+        stream,
+        || {},
+        true,
+    )
+}
+
+#[derive(Debug)]
+struct BinaryGrepInput;
+
+impl std::fmt::Display for BinaryGrepInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("binary grep input")
+    }
+}
+
+impl std::error::Error for BinaryGrepInput {}
+
+pub(crate) fn is_binary_grep_input(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<BinaryGrepInput>())
+}
+
+pub(super) fn open_grep_file_after_open(
+    path: &Path,
+    deadline: Option<Instant>,
+    authorized_task_artifact: bool,
+    site: crate::large_read::Site,
+    stream: impl FnOnce() -> bool,
+    after_open: impl FnOnce(),
+    named: bool,
+) -> std::io::Result<GrepFileRead> {
+    let mut reader = if named || authorized_task_artifact {
+        crate::project_content::reader_bounded(path, deadline, authorized_task_artifact)?
+    } else {
+        crate::project_content::reader_bounded_local(path, deadline)?
+    };
+    after_open();
+    let sniff_bytes = reader.size_at_open().min(1024) as usize;
+    let prefix = reader.chunk(Vec::new(), sniff_bytes)?;
+    if crate::zero_gaps::binary_prefix(&prefix, prefix.len() as u64 == reader.size_at_open()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            BinaryGrepInput,
+        ));
+    }
+    if prefix.len() < 1024 {
+        return Ok(GrepFileRead::Whole(prefix));
+    }
+    if crate::large_read::is_large(reader.size_at_open()) && stream() {
+        return Ok(GrepFileRead::Large(LargeGrepFile {
+            reader,
+            head: prefix,
+        }));
+    }
+    crate::large_read::allow_whole(site, path, reader.size_at_open())?;
+    // Bound the small branch too: a log can grow after its descriptor opens.
+    let remaining = reader.size_at_open().saturating_sub(prefix.len() as u64) as usize;
+    reader.append(prefix, remaining).map(GrepFileRead::Whole)
+}
 
 /// What [`scan_files`] found and how far it got.
 #[derive(Debug, Default)]
@@ -143,6 +254,10 @@ pub fn scan_files(
                     });
                 }
                 let fetched = match fetched {
+                    Err(error) if aft_base::cloud_files::is_cloud_only_error(&error) => {
+                        aft_base::cloud_files::note_omission(path);
+                        return None;
+                    }
                     Ok(fetched) => fetched,
                     Err(error) => {
                         if error.kind() == std::io::ErrorKind::TimedOut {

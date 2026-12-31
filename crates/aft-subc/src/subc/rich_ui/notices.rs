@@ -1,4 +1,4 @@
-//! Display records for runner-facing bash notices, separate from the notice text.
+//! Display records for runner-facing notices, separate from their transport.
 
 use cortexkit_role_tool_display::{NoticeBody, NoticeWrite, MAX_NOTICE_RECORD_BYTES};
 use serde_json::json;
@@ -8,11 +8,14 @@ use subc_protocol::Principal;
 use crate::bash_background::persistence::PersistedTask;
 use crate::protocol::PushFrame;
 
+mod message;
 mod views;
+pub(in crate::subc) use message::{for_message, MessageKind};
 pub(in crate::subc) use views::{view, view_pins};
 
 pub(crate) const WRITER_CAPABILITY: Option<&str> =
     Some(cortexkit_role_tool_display::NOTICE_RECORD_WRITER_CAPABILITY);
+pub(crate) const EACH_CAPABILITY: &str = "notice-record-each/v1";
 const RECORD_ID_PREFIX: &str = "notice:";
 
 pub(crate) fn is_notice_id(id: &str) -> bool {
@@ -282,9 +285,6 @@ pub(in crate::subc) fn for_send(
     now_ms: u64,
 ) -> Option<PullRecord> {
     WRITER_CAPABILITY?;
-    crate::late_result_bus::notice_display_reader()
-        .ok()
-        .flatten()?;
     let body = body(frame, metadata, now_ms, |text| {
         registry.mask_notice_text(metadata, text)
     })?;

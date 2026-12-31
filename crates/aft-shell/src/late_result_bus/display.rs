@@ -127,6 +127,7 @@ static REFRESH_READER: Notify = Notify::const_new();
 
 pub(super) fn invalidate_reader() {
     READER.lock().invalidate();
+    super::NOTICE_AVAILABILITY.notify_waiters();
 }
 
 pub(super) fn reader() -> Result<Option<String>, subc_protocol::ErrorBody> {
@@ -200,6 +201,7 @@ pub(super) async fn watch_reader(
                         }
                         let refresh_after =
                             READER.lock().update(epoch, &mut listing.modules.to_vec());
+                        super::NOTICE_AVAILABILITY.notify_waiters();
                         let refresh_at = tokio::time::Instant::now()
                             + refresh_after.unwrap_or(Duration::from_secs(5 * 60));
                         delay = Duration::from_secs(1);

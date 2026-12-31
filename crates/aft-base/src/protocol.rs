@@ -769,6 +769,15 @@ impl Response {
         }
     }
 
+    pub fn from_error(id: impl Into<String>, error: &crate::error::AftError) -> Self {
+        Self {
+            id: id.into(),
+            success: false,
+            data: error.to_error_json(),
+            notices: Default::default(),
+        }
+    }
+
     /// Build an error response with `code`, `message`, and additional structured data.
     ///
     /// The `extra` fields are merged into the top-level response alongside `code` and `message`.

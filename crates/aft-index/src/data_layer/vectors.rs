@@ -92,6 +92,7 @@ const MAX_IDENTITY_STRING: usize = 4096;
 pub struct Producer {
     model: ModelIdentity,
     caps: EmbedTextCaps,
+    fastembed: bool,
     synapse_default_pin: Option<Arc<crate::synapse_embed::SynapseIdentity>>,
 }
 
@@ -122,6 +123,7 @@ impl Producer {
                 chunk_template: fingerprint.chunking_version,
             },
             caps: fingerprint.embed_text_caps,
+            fastembed: fingerprint.backend == "fastembed",
             synapse_default_pin: fingerprint.synapse_default_pin().map(Arc::new),
         }
     }
@@ -140,6 +142,7 @@ impl Producer {
         Self {
             model,
             caps: EmbedTextCaps::default(),
+            fastembed: false,
             synapse_default_pin: None,
         }
     }
@@ -379,6 +382,9 @@ pub struct Coverage {
     pub files_too_large: usize,
     /// Files that could not be read or cut into chunks, with why.
     pub files_failed: Vec<(PathBuf, String)>,
+    /// Members with no local source and no previously indexed content.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cloud_only: Vec<PathBuf>,
     /// Files within `semantic.max_files` still waiting for vectors.
     pub pending: Vec<PathBuf>,
     /// Files past `semantic.max_files` that no checkout has embedded.
@@ -402,6 +408,7 @@ impl Coverage {
         self.pending.is_empty()
             && self.past_cap == 0
             && self.skipped_parses.is_empty()
+            && self.cloud_only.is_empty()
             && self.grammar_outline_failures().next().is_none()
     }
 
@@ -495,8 +502,9 @@ fn survey(
             continue;
         }
         let gap = meaning_gap(state, view.planes().callgraph, record, downloaded);
-        let admitted = gap.is_none() && applicable < max_files;
-        if gap.is_none() {
+        let can_fill = gap.is_none() && record.kind != PathKind::CloudOnly;
+        let admitted = can_fill && applicable < max_files;
+        if can_fill {
             applicable += 1;
         }
         while earlier
@@ -799,6 +807,10 @@ impl Members {
         };
         for file in &surveyed {
             let coverage = &mut members.coverage;
+            if file.kind == PathKind::CloudOnly {
+                coverage.cloud_only.push(absolute(&file.path));
+                continue;
+            }
             if let Some(reason) = &file.gap {
                 coverage
                     .skipped_parses
@@ -904,6 +916,7 @@ pub struct MeaningSnapshot {
     members: Arc<Members>,
     root: PathBuf,
     dimensions: usize,
+    fastembed: bool,
     synapse_default_pin: Option<Arc<crate::synapse_embed::SynapseIdentity>>,
 }
 
@@ -945,12 +958,17 @@ impl MeaningSnapshot {
             members: Arc::new(Members::empty(view, Generation::EMPTY)),
             root: view.root().to_path_buf(),
             dimensions: 0,
+            fastembed: false,
             synapse_default_pin: None,
         }
     }
 
     pub(super) fn synapse_default_pin(&self) -> Option<&crate::synapse_embed::SynapseIdentity> {
         self.synapse_default_pin.as_deref()
+    }
+
+    pub(super) fn uses_fastembed(&self) -> bool {
+        self.fastembed
     }
 
     /// How much of the view this generation covers.
@@ -1690,6 +1708,7 @@ impl VectorPlane {
             members,
             root: view.root().to_path_buf(),
             dimensions: self.producer.model.dimensions as usize,
+            fastembed: self.producer.fastembed,
             synapse_default_pin: self.producer.synapse_default_pin.clone(),
         })
     }
@@ -1714,6 +1733,7 @@ impl VectorPlane {
             members,
             root: view.root().to_path_buf(),
             dimensions: self.producer.model.dimensions as usize,
+            fastembed: self.producer.fastembed,
             synapse_default_pin: self.producer.synapse_default_pin.clone(),
         })
     }
@@ -3231,6 +3251,7 @@ aft_store::heap_bytes_of_fields!(Coverage {
     files_embedded,
     files_too_large,
     files_failed,
+    cloud_only,
     pending,
     past_cap,
     chunks,
@@ -3350,6 +3371,7 @@ mod tests {
                 chunk_template: 2,
             },
             caps: EmbedTextCaps::default(),
+            fastembed: false,
             synapse_default_pin: None,
         }
     }

@@ -276,22 +276,28 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut captures = HashMap::new();
     let mut versions = HashMap::new();
     let history_off = history_is_off(ctx);
-    let read = |path: &Path| {
+    let read = |path: &Path, explicit_target: bool| {
+        let decode = |bytes: &[u8]| {
+            if explicit_target {
+                edit::text_target::require_text(path, bytes)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            }
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        };
         if history_off {
             let bytes = CapturedRegularFile::read_without_capture(path)?;
-            let text = String::from_utf8(bytes).map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error())
-            })?;
-            return Ok((text, None));
+            return Ok((decode(&bytes)?, None));
         }
-        match CapturedRegularFile::read_text(path)? {
-            Some((capture, text)) => Ok((text, Some(capture))),
-            None => call_places::read_to_string(path).map(|text| (text, None)),
+        match CapturedRegularFile::read(path)? {
+            Some(capture) => Ok((decode(capture.bytes())?, Some(capture))),
+            None => Ok((decode(&call_places::read(path)?)?, None)),
         }
     };
     let mut source_version =
         edit::mutation::Version::existing(source_path, std::sync::Arc::from([]));
-    let source_content = match read(source_path) {
+    let source_content = match read(source_path, true) {
         Ok((source, capture)) => {
             if let Some(capture) = capture {
                 captures.insert(source_path.to_path_buf(), capture);
@@ -299,6 +305,9 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             source
         }
         Err(error) => {
+            if let Some(error) = edit::text_target::refusal(&error) {
+                return Response::from_error(&req.id, error);
+            }
             return Response::error(&req.id, "file_not_found", format!("{}: {}", file, error));
         }
     };
@@ -374,14 +383,19 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         edit::mutation::Version::missing(dest_path)
     };
     let dest_content = if dest_path.exists() {
-        match read(dest_path) {
+        match read(dest_path, true) {
             Ok((content, capture)) => {
                 if let Some(capture) = capture {
                     captures.insert(dest_path.to_path_buf(), capture);
                 }
                 content
             }
-            Err(error) => return Response::error(&req.id, "io_error", error.to_string()),
+            Err(error) => {
+                if let Some(error) = edit::text_target::refusal(&error) {
+                    return Response::from_error(&req.id, error);
+                }
+                return Response::error(&req.id, "io_error", error.to_string());
+            }
         }
     } else {
         String::new()
@@ -452,7 +466,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         }
         let mut version =
             edit::mutation::Version::existing(consumer_file, std::sync::Arc::from([]));
-        let Ok((consumer_content, consumer_capture)) = read(consumer_file) else {
+        let Ok((consumer_content, consumer_capture)) = read(consumer_file, false) else {
             continue;
         };
 
@@ -518,8 +532,11 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     let admissions =
         std::cell::RefCell::new(paths.iter().cloned().zip(locks).collect::<HashMap<_, _>>());
     for (path, version) in &versions {
-        if let Err(error) = version.check(path) {
-            return Response::error(&req.id, error.code(), error.to_string());
+        if let Err(error) = version
+            .check(path)
+            .and_then(|()| version.require_text(path))
+        {
+            return Response::from_error(&req.id, &error);
         }
     }
     let checkpoint_name = {

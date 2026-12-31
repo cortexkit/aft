@@ -233,25 +233,31 @@ fn validate_effective(
 
     let mut value = value.clone();
     let is_default = |path: &str| sources.get(path) == Some(&subc_config::Layer::Default);
-    let strip_head_default = |block: &mut Value, prefix: &str| {
-        // Only the shell route knows whether it can ask for approval to leave
-        // the sandbox. Do not mistake the schema default for a person's choice.
-        if is_default(&format!("{prefix}/sandbox/profile/head")) {
-            if let Some(profile) = block
-                .pointer_mut("/sandbox/profile")
-                .and_then(Value::as_object_mut)
-            {
-                profile.remove("head");
+    // Do not mistake the schema default for a person's choice where AFT treats
+    // the two differently.
+    let strip_defaults = |block: &mut Value, prefix: &str| {
+        for (parent, key) in [
+            // Only the shell route knows whether it can ask for approval to
+            // leave the sandbox.
+            ("/sandbox/profile", "head"),
+            // Only an engine that nobody chose may be replaced by AFT's own
+            // small model when it has none for code.
+            ("/semantic", "backend"),
+        ] {
+            if is_default(&format!("{prefix}{parent}/{key}")) {
+                if let Some(parent) = block.pointer_mut(parent).and_then(Value::as_object_mut) {
+                    parent.remove(key);
+                }
             }
         }
     };
-    strip_head_default(&mut value, "");
+    strip_defaults(&mut value, "");
     translate(&mut value, is_default("/file_access/outside_project"));
     if let Some(harnesses) = value.get_mut("harnesses").and_then(Value::as_object_mut) {
         for (name, block) in harnesses {
             let name = name.replace('~', "~0").replace('/', "~1");
             let prefix = format!("/harnesses/{name}");
-            strip_head_default(block, &prefix);
+            strip_defaults(block, &prefix);
             let path = format!("{prefix}/file_access/outside_project");
             translate(block, is_default(path.as_str()));
         }

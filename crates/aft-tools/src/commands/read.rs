@@ -31,6 +31,7 @@ use crate::response_finalize::{DispatchOutcome, PendingResponse};
 use image_encode::{
     caller_is_broca, encode_fitted_image, encode_jpeg, encode_resized_image, image_is_opaque,
 };
+mod document;
 mod image_encode;
 mod image_resize;
 mod image_webp;
@@ -132,11 +133,9 @@ struct ProcessedImage {
     orientation_applied: bool,
 }
 
-fn read_magic(path: &Path) -> std::io::Result<Vec<u8>> {
+fn open_with_magic(path: &Path) -> std::io::Result<(Vec<u8>, std::fs::File)> {
     let mut file = crate::task_temp_reads::open_observed(path)?;
-    let mut magic = [0u8; MEDIA_MAGIC_BYTES];
-    let len = file.read(&mut magic)?;
-    Ok(magic[..len].to_vec())
+    Ok((super::document::head(&mut file)?, file))
 }
 
 fn sniff_media(bytes: &[u8]) -> Option<SniffedMedia> {
@@ -210,6 +209,7 @@ fn media_file_too_large_response(id: &str, byte_size: u64) -> Response {
 
 enum PreparedPathRead {
     Response(Response),
+    Document(super::document::Input),
     Media {
         raw_bytes: Vec<u8>,
         media: SniffedMedia,
@@ -223,9 +223,13 @@ enum PreparedPathRead {
 }
 
 impl PreparedPathRead {
-    fn into_response(self, id: &str) -> Response {
+    fn into_response(self, req: &RawRequest, ctx: &AppContext) -> Response {
+        let id = &req.id;
         let (raw_bytes, media) = match self {
             Self::Response(response) => return response,
+            Self::Document(input) => {
+                return document::read(req, &crate::root_cache::cache_root(&ctx.config()), input)
+            }
             Self::Floor { fallback, .. } => {
                 return Response::error(id, "denied_floor", fallback);
             }
@@ -281,13 +285,24 @@ fn prepare_media_read(
 }
 
 fn handle_pdf_media(id: &str, raw_bytes: Vec<u8>) -> Response {
-    let byte_size = raw_bytes.len();
-    let data = match encode_base64_checked(&raw_bytes, |encoded_len| {
-        format!(
-            "PDF too large to inline (base64 payload {} bytes > {} bytes)",
-            encoded_len, MAX_INLINE_BASE64_BYTES
-        )
-    }) {
+    pdf_response(id, raw_bytes.len(), &raw_bytes)
+}
+
+fn pdf_response(id: &str, byte_size: usize, raw_bytes: &[u8]) -> Response {
+    let encoded = base64_len(byte_size).map_or_else(
+        || Err("attachment is too large to measure".to_string()),
+        |encoded_len| {
+            if encoded_len <= MAX_INLINE_BASE64_BYTES {
+                debug_assert_eq!(byte_size, raw_bytes.len());
+                return Ok(BASE64.encode(raw_bytes));
+            }
+            Err(format!(
+                "PDF too large to inline (base64 payload {} bytes > {} bytes)",
+                encoded_len, MAX_INLINE_BASE64_BYTES
+            ))
+        },
+    );
+    let data = match encoded {
         Ok(data) => data,
         Err(_) if byte_size >= crate::response_finalize::MAX_RESULT_BYTES => {
             return crate::response_finalize::pdf_too_large(id, byte_size);
@@ -1734,6 +1749,8 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut captured_source = None;
     let mut response = handle_read_local(req, ctx, capture_source, &mut captured_source);
     if !response.success
+        || response.data["kind"] == "document"
+        || response.data["document_pending"] == true
         || response
             .data
             .get("content")
@@ -1986,7 +2003,7 @@ fn handle_revision_read(req: &RawRequest, ctx: &AppContext, reference: &str) -> 
         Err(refusal) => return refusal,
     };
     let mut response =
-        handle_read_path(req, &staged, false, &mut None, &mut None).into_response(&req.id);
+        handle_read_path(req, &staged, false, &mut None, &mut None).into_response(req, ctx);
     session.annotate(&mut response);
     response
 }
@@ -2173,7 +2190,15 @@ fn handle_read_file(
 
     if let Some(opened) = ctx.output_files().open(req.session(), &path) {
         return opened
-            .and_then(|file| registered::read_with_capture(req, file, None, captured_source))
+            .and_then(|file| {
+                registered::read_with_capture(
+                    req,
+                    file,
+                    None,
+                    captured_source,
+                    Some((requested, ctx)),
+                )
+            })
             .unwrap_or_else(|error| {
                 Response::error(
                     &req.id,
@@ -2190,8 +2215,14 @@ fn handle_read_file(
         return opened
             .and_then(|file| {
                 let size = file.len().ok();
-                registered::read_with_capture(req, file, size, captured_source)
-                    .map_err(|error| format!("artifact_refused: {error}"))
+                registered::read_with_capture(
+                    req,
+                    file,
+                    size,
+                    captured_source,
+                    Some((requested, ctx)),
+                )
+                .map_err(|error| format!("artifact_refused: {error}"))
             })
             .unwrap_or_else(|error| {
                 Response::error(
@@ -2265,7 +2296,7 @@ fn handle_read_file(
             // Decoding, resizing and base64 encoding are CPU work, not OS access.
             // Run them after the filesystem helper returns so a slow image uses
             // the image-processing timeout rather than the filesystem deadline.
-            let response = response.into_response(&req.id);
+            let response = response.into_response(req, ctx);
             if response.data["code"] == "not_found" {
                 return missing::response(req, ctx, &path);
             }
@@ -2309,7 +2340,7 @@ fn handle_read_path(
     }
     *observed_size = Some(metadata.len());
 
-    let magic = match read_magic(path) {
+    let (magic, mut opened) = match open_with_magic(path) {
         Ok(magic) => magic,
         Err(e) => {
             if let Some(alias) = aft_base::opened_floor::protected_alias(&e) {
@@ -2332,6 +2363,17 @@ fn handle_read_path(
             ));
         }
     };
+    match super::document::Input::prepare(path, &magic, &mut opened, Some(metadata.len())) {
+        Ok(Some(document)) => return PreparedPathRead::Document(document),
+        Ok(None) => {}
+        Err(error) => {
+            return PreparedPathRead::Response(Response::error(
+                &req.id,
+                "io_error",
+                format!("read: failed to read file: {error}"),
+            ))
+        }
+    }
     if let Some(media) = sniff_media(&magic) {
         return prepare_media_read(
             req,

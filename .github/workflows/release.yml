@@ -193,7 +193,7 @@ jobs:
       # which aren't on crates.io yet. The rehearsal of a build does the same.
       - name: Rehearse crates.io publishing
         if: github.event_name == 'workflow_dispatch' && inputs.rehearse_publishing
-        run: cargo publish --dry-run --locked -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-compress -p aft-net -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-lsp-install -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
+        run: cargo publish --dry-run --locked -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-compress -p aft-net -p aft-db -p aft-parse -p aft-documents -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-lsp-install -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
 
       - name: Publish to crates.io
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -714,7 +714,7 @@ jobs:
         run: rustup toolchain install "$RUST_VERSION" --profile minimal
       - name: Generate the app's notices
         if: matrix.built == 'true' && env.AFT_MACOS_APP == 'true'
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
         with:
@@ -835,7 +835,7 @@ jobs:
         run: rustup toolchain install "$RUST_VERSION" --profile minimal
       - name: Generate the app's notices
         if: matrix.built == 'true'
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
         with:
@@ -1242,12 +1242,12 @@ jobs:
       # Cargo's local registry overlay, without needing unpublished siblings on
       # crates.io. Stable Cargo >=1.90 supports this selection mode.
       - name: Rehearse crates.io publishing
-        run: cargo publish --dry-run --locked --allow-dirty -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-compress -p aft-net -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-lsp-install -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
+        run: cargo publish --dry-run --locked --allow-dirty -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-compress -p aft-net -p aft-db -p aft-parse -p aft-documents -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-lsp-install -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
 
       # Cargo can discard the dry-run staging archives after verification.
       # Keep a package copy for inspection without compiling the crates again.
       - name: Materialize crate archives for inspection
-        run: cargo package --locked --allow-dirty --no-verify -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-compress -p aft-net -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-lsp-install -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
+        run: cargo package --locked --allow-dirty --no-verify -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-compress -p aft-net -p aft-db -p aft-parse -p aft-documents -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-lsp-install -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
 
       # Mirrors the inline 10 MiB check in scripts/release.sh (crates.io package
       # sizes). A publish dry run does not enforce the registry's upload limit.
@@ -1266,7 +1266,7 @@ jobs:
           crate_dir = Path(metadata["target_directory"]) / "package"
           # Check both top-level archives and any copies in Cargo's staging folders.
           crates = sorted(crate_dir.rglob("*.crate"))
-          expected = {"aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-compress", "aft-net", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools"}
+          expected = {"aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-compress", "aft-net", "aft-db", "aft-parse", "aft-documents", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools"}
           filenames = {crate.name for crate in crates}
           found = {
               package["name"] for package in metadata["packages"]
@@ -1421,7 +1421,7 @@ jobs:
           done
 
       - name: Generate macOS ARM64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.rust_version }}
         with:
@@ -1431,7 +1431,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/darwin-arm64/THIRD-PARTY-NOTICES.md
       - name: Generate macOS x64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.darwin_x64_rust_version }}
         with:
@@ -1441,7 +1441,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/darwin-x64/THIRD-PARTY-NOTICES.md
       - name: Generate Linux ARM64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-linux-arm64.outputs.rust_version }}
         with:
@@ -1451,7 +1451,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/linux-arm64/THIRD-PARTY-NOTICES.md
       - name: Generate Linux x64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-linux-x64.outputs.rust_version }}
         with:
@@ -1461,7 +1461,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/linux-x64/THIRD-PARTY-NOTICES.md
       - name: Generate Windows ARM64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-win32-arm64.outputs.rust_version }}
         with:
@@ -1473,7 +1473,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/windows-arm64/THIRD-PARTY-NOTICES.md
       - name: Generate Windows x64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-win32-x64.outputs.rust_version }}
         with:
@@ -1526,7 +1526,7 @@ jobs:
           ls -la ./*.zip ./*.zip.sha256
 
       - name: Check macOS ARM64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.rust_version }}
         with:
@@ -1537,7 +1537,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-darwin-arm64.zip
       - name: Check macOS x64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.darwin_x64_rust_version }}
         with:
@@ -1548,7 +1548,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-darwin-x64.zip
       - name: Check Linux ARM64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-linux-arm64.outputs.rust_version }}
         with:
@@ -1559,7 +1559,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-linux-arm64.zip
       - name: Check Linux x64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-linux-x64.outputs.rust_version }}
         with:
@@ -1570,7 +1570,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-linux-x64.zip
       - name: Check Windows ARM64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-win32-arm64.outputs.rust_version }}
         with:
@@ -1583,7 +1583,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-windows-arm64.zip
       - name: Check Windows x64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-win32-x64.outputs.rust_version }}
         with:

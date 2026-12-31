@@ -25,16 +25,16 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
             )
         }
         "sandbox.profile.head" => {
-            let credentials = "Main agents' commands can't read passwords or keys";
+            let credentials = "Fonsos' commands can't read passwords or keys";
             (
                 None,
                 [
-                    ("off".into(), "Main agents' commands run without a sandbox"),
+                    ("off".into(), "Fonsos' commands run without a sandbox"),
                     ("credentials".into(), credentials),
                     ("credentials".into(), credentials),
                     (
                         "strict".into(),
-                        "Main agents' commands write only in the project and other allowed locations",
+                        "Fonsos' commands write only in the project and other allowed locations",
                     ),
                 ],
             )

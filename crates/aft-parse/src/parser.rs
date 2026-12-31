@@ -577,7 +577,7 @@ pub use crate::lang_id::LangId;
 /// Detect a file's language, resolving ambiguous headers from their contents.
 pub fn detect_language(path: &Path) -> Option<LangId> {
     if is_h_header(path) {
-        return read_source(path)
+        return source_read::read_local_source(path)
             .ok()
             .and_then(|source| detect_language_from_source(path, &source))
             .or(Some(LangId::C));

@@ -27,7 +27,7 @@ async fn notice_records_gate_opens_only_after_every_notice_view_put_is_acknowled
         .filter(|(pin, _)| pin.starts_with("nv1:"))
         .cloned()
         .collect();
-    assert_eq!(notice_views.len(), 3);
+    assert_eq!(notice_views.len(), 5);
     let ready = NoticeViewsReady::default();
     let mut publication = Publication::new(&ready);
     let mut writer = RejectLast(notice_views.len());
@@ -99,7 +99,7 @@ async fn bus_views_bytes_match_every_served_pin_and_full_pin_key() {
     };
     let (before_keys, before_bytes, _) = costs(true);
     let (keys, bytes, largest) = costs(false);
-    assert_eq!(before_keys, tool_views::legacy_pins().len() + 3);
+    assert_eq!(before_keys, tool_views::legacy_pins().len() + 5);
     assert!(keys > before_keys);
     let bounds = declaration();
     assert!(largest <= bounds.max_value_bytes as usize);
@@ -164,7 +164,13 @@ async fn notice_records_bus_views_and_tool_views_decode_as_the_same_one_pin_repl
         .sync_for_test(&mut writer, crate::subc::tool_views::bus_snapshot())
         .await
         .unwrap();
-    for name in ["bash_finished", "bash_still_running", "bash_watch"] {
+    for name in [
+        "bash_finished",
+        "bash_still_running",
+        "bash_watch",
+        "hint",
+        "warning",
+    ] {
         let pin = format!("nv1:aft:{name}:1");
         let route = crate::subc::tool_views::answer(json!({"pins":[pin]})).unwrap();
         let bytes = &writer

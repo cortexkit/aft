@@ -41,7 +41,7 @@ Below the engine, six area crates own the implementations:
 | `aft-shell` | Shell execution, sandbox spawning, task tracking and worker broker provisioning | `aft-github`, `aft-edit`; its tests also use `aft-inspect` and `aft-index` |
 
 Areas can use shared foundation, database, parsing and index-format code from
-`aft-base`, `aft-compress`, `aft-db`, `aft-net`, `aft-parse` and `aft-store`, and the standalone
+`aft-base`, `aft-compress`, `aft-db`, `aft-documents`, `aft-net`, `aft-parse` and `aft-store`, and the standalone
 `aft-tokenizer` and `aft-secret-rules` libraries. `aft-compress` sits above
 `aft-base` and below the area crates, and owns bash output compression,
 the filter registry and the list envelope of bash output
@@ -49,6 +49,9 @@ the filter registry and the list envelope of bash output
 it owns URL fetching, secret consent, the secret proxy and local-secret policy.
 `aft-base` owns process-group supervision (`process`), which the shell and
 language servers share.
+`aft-documents` owns document text and source locations. AFT passes opened,
+hashed bytes to a separate, bounded reader process. Compressed text is cached
+by content, format and reader version outside the project index families.
 
 `aft-shell` compiles beside `aft-index` and `aft-inspect`, so its library must
 not depend on either; it reaches the file watcher through an interface that the

@@ -3,6 +3,7 @@
   "aft-base": 104,
   "aft-compress": 1,
   "aft-db": 54,
+  "aft-documents": 0,
   "aft-edit": 130,
   "aft-engine": 96,
   "aft-github": 32,

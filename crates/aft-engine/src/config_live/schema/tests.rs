@@ -569,7 +569,7 @@ fn config_settings_approved_titles_and_harness_copies() {
         ("/properties/github/title", "GitHub"),
         (
             "/properties/bash/properties/worker_wait_max_ms/title",
-            "Maximum subagent wait (milliseconds)",
+            "Longest wait of a worker (milliseconds)",
         ),
         (
             "/properties/index/properties/roots/items/properties/path/title",
@@ -657,13 +657,13 @@ fn config_settings_served_group_titles_and_descriptions() {
     for (name, title, description) in [
         (
             "backup",
-            "Undo backups",
-            "Set how AFT keeps undo backups of the files that agents change.",
+            "Undo and local history",
+            "Set how AFT keeps earlier versions of the files that agents change.",
         ),
         (
             "idle",
             "Idle cleanup",
-            "Set how long AFT keeps index data for folders and checkouts that no session is using.",
+            "Set how long AFT keeps index data for folders and checkouts that no chat is using.",
         ),
         (
             "git",
@@ -687,8 +687,8 @@ fn config_settings_served_group_titles_and_descriptions() {
         ),
         (
             "semantic",
-            "Meaning search",
-            "Choose the service that powers meaning search, and how AFT connects to it.",
+            "Search by meaning",
+            "Choose the service that powers search by meaning, and how AFT connects to it.",
         ),
     ] {
         assert_eq!(
@@ -1090,7 +1090,7 @@ fn config_settings_sandbox_close_cortexkit_data_is_live_and_raise_only() {
         setting["title"],
         "Keep file tools out of the CortexKit data folder"
     );
-    assert_eq!(setting["description"], "When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder.");
+    assert_eq!(setting["description"], "When on, file tools refuse every path in the CortexKit data folder. An agent can still read its own command output, worker checkouts and the staging folder.");
     assert_eq!(setting["type"], "boolean");
     assert_eq!(setting["default"], false);
     assert_eq!(setting["x-ck-level"], "advanced");
@@ -1114,7 +1114,7 @@ fn sandbox_escape_declaration_is_advanced_live_and_user_only() {
     let schema = validated();
     let fields = &schema.normalized()["properties"];
     let setting = &fields["sandbox"]["properties"]["escape"];
-    assert_eq!(setting["title"], "Sandbox escape");
+    assert_eq!(setting["title"], "Commands outside the sandbox");
     assert_eq!(setting["description"], "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need it, except for programs that you always allow in this project.");
     assert_eq!(
         setting["oneOf"],

@@ -333,6 +333,18 @@ pub const SURFACE_SPECS: &[SurfaceSpec] = &[
     },
     SurfaceSpec {
         requires: None,
+        command: "grep",
+        mode: "",
+        list_id: "payload.document_errors",
+        unit: Unit::Files,
+        narrow: &["path", "include"],
+        reasons: &[ReasonSpec {
+            reason: Reason::Cap,
+            kind: ReasonKind::Selecting,
+        }],
+    },
+    SurfaceSpec {
+        requires: None,
         command: "search",
         mode: "",
         list_id: "payload.skipped_files",
@@ -502,6 +514,11 @@ fn build_case_envelope(surface: SurfaceSpec, fired: &[Reason]) -> Option<ListEnv
     if surface.list_id == "payload.skipped_files" {
         return Some(skipped_files_envelope(20, 23));
     }
+    if surface.list_id == "payload.document_errors" {
+        return Some(aft_index::list_surfaces::grep::document_errors_envelope(
+            5, 7,
+        ));
+    }
     let has = |reason| fired.contains(&reason);
     match (surface.command, surface.mode) {
         ("ast_search", "matches") => Some(aft_index::list_surfaces::ast_search_envelope(
@@ -639,6 +656,9 @@ fn expected_total(surface: SurfaceSpec, fired: &[Reason]) -> Total {
     }
     if surface.list_id == "payload.skipped_files" {
         return Total::Exact(23);
+    }
+    if surface.list_id == "payload.document_errors" {
+        return Total::Exact(7);
     }
     let has = |reason| fired.contains(&reason);
     match (surface.command, surface.mode) {
@@ -2005,6 +2025,23 @@ pub fn capped_parity_fixtures() -> Vec<CappedParityFixture> {
             reply: ignored_entries_fixture(),
         },
         CappedParityFixture {
+            name: "grep/document_errors",
+            command: "grep",
+            mode: "",
+            list_id: "payload.document_errors",
+            reply: json!({
+                "text": concat!("No matches.\n\nCouldn't search these documents:",
+                    "\nnotes-1.pdf: damaged\nnotes-2.pdf: damaged\nnotes-3.pdf: damaged",
+                    "\nnotes-4.pdf: damaged\nnotes-5.pdf: damaged\nand 2 more"),
+                "matches": [], "total_matches": 0, "complete": false,
+                "documents_unreadable": 7,
+                "document_errors": (1..=5).map(|id| json!({
+                    "file": format!("notes-{id}.pdf"), "reason": "damaged",
+                })).collect::<Vec<_>>(),
+                "document_errors_list_envelope": aft_index::list_surfaces::grep::document_errors_envelope(5, 7),
+            }),
+        },
+        CappedParityFixture {
             name: "callgraph/unresolved_callers_7",
             command: "callgraph",
             mode: "callers",
@@ -2220,10 +2257,13 @@ pub fn validate_capped_parity_coverage(fixtures: &[CappedParityFixture]) -> Vec<
 
 pub fn render_transports(fixture: &CappedParityFixture) -> (String, String) {
     let subc_text = render(fixture.command, fixture.mode, &fixture.reply);
-    if fixture.list_id == "payload.ignored_entries" {
-        // This secondary list's sentence already names the omitted remainder.
+    if matches!(
+        fixture.list_id,
+        "payload.ignored_entries" | "payload.document_errors"
+    ) {
+        // The secondary list's sentence already names the omitted remainder.
         // Both transports still select the primary match-row envelope, not a
-        // second generic trailer for the informational boundary preview.
+        // second generic trailer for the preview.
         let ndjson = build_ndjson_text(
             fixture.reply["text"].as_str().unwrap(),
             &fixture.reply,

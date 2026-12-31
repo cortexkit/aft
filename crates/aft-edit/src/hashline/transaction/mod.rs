@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use aft_base::call_places;
 
 use crate::backup::{new_op_id, BackupStore};
-use crate::edit::guarded::{remove_seen, replace_seen, ReplaceError};
+use crate::edit::guarded::{remove_seen, replace_text_seen, ReplaceError};
 use crate::hashline::apply::{
     commit_registers_if_complete, plan_apply, ApplyPlan, FileClassification, FileResult,
     MutationState, PlannedFile, RegisterStore, SectionPlanInput, StagedRegisters,
@@ -749,10 +749,8 @@ fn execute_mutate(
     let path = &file.canonical_path;
     let seen = if !path.exists() {
         crate::edit::mutation::Version::missing(path)
-    } else if file.remove_file {
-        crate::edit::mutation::Version::existing(path, file.baseline_bytes.as_slice().into())
     } else {
-        crate::edit::mutation::Version::without_content(path)
+        crate::edit::mutation::Version::existing(path, file.baseline_bytes.as_slice().into())
     };
     if drift_fault || !baseline_matches(path, &file.baseline_bytes) {
         return drift(ctx, journaled);
@@ -815,7 +813,7 @@ fn execute_mutate(
 
     let written = match ensure_parent_dirs(path)
         .map_err(ReplaceError::Failed)
-        .and_then(|()| replace_seen(path, &file.final_bytes, &seen))
+        .and_then(|()| replace_text_seen(path, &file.final_bytes, &seen))
     {
         Ok(write) => Ok(write.warnings),
         Err(ReplaceError::Changed(_)) => return drift(ctx, journaled),

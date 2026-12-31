@@ -545,6 +545,7 @@ pub(super) fn process_reliable_push_frame(
     frame: PushFrame,
 ) {
     if let PushFrame::ConfigureWarnings(warning) = &frame {
+        let registry = metrics.completion_delivery.registry(&root);
         // Send a root-wide warning to each bound runner when no session is named.
         for route in routes.values().filter(|route| {
             route.root == root
@@ -554,7 +555,7 @@ pub(super) fn process_reliable_push_frame(
                     .as_ref()
                     .is_none_or(|session| &route.session == session)
         }) {
-            super::runner_notices::warning(route, &root, warning);
+            super::runner_notices::warning(route, &root, warning, registry.as_ref());
         }
         return;
     }

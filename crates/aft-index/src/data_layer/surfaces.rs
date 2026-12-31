@@ -582,6 +582,7 @@ fn report_inner(ctx: &dyn IndexHost, cached_only: bool) -> Option<DataStoreRepor
                     filling: false,
                     waiting: false,
                     times: Default::default(),
+                    builtin_code_model: false,
                 }),
                 ..DataStoreReport::both(plane(config.indexes.trigram))
             }
@@ -693,6 +694,7 @@ pub struct MeaningReport {
     /// When the fill and its last store happened, as the fill recorded
     /// them (see [`super::meaning::FillTimes`]).
     pub(crate) times: super::meaning::FillTimes,
+    pub(crate) builtin_code_model: bool,
 }
 
 /// How the meaning plane stands; see [`MeaningReport`].
@@ -850,6 +852,12 @@ impl MeaningReport {
         });
         value["filling"] = json!(self.filling);
         value["waiting_for_another_fill"] = json!(self.waiting);
+        if self.builtin_code_model {
+            value["backend"] = json!(crate::config::SemanticBackend::Fastembed.as_str());
+            value["model"] = json!(crate::config::DEFAULT_SEMANTIC_MODEL);
+            value["model_selection_note"] =
+                json!(aft_base::semantic_status::BUILTIN_CODE_MODEL_NOTE);
+        }
         value
     }
 
@@ -864,6 +872,9 @@ impl MeaningReport {
         let nonzero = |count: usize| (count > 0).then_some(count);
         let mut fill = SemanticFillHealth {
             filling: self.filling.then_some(true),
+            model_selection_note: self
+                .builtin_code_model
+                .then_some(aft_base::semantic_status::BUILTIN_CODE_MODEL_NOTE),
             ..SemanticFillHealth::default()
         };
         let mut health = SemanticHealthComponentSnapshot {
@@ -997,6 +1008,7 @@ fn meaning_report(
         filling,
         waiting,
         times: checkout.meaning_fill_times(),
+        builtin_code_model: checkout.builtin_code_model(),
     })
 }
 
@@ -1750,10 +1762,12 @@ fn apply_to_status_inner(payload: &mut Value, report: &DataStoreReport, push: bo
         } else {
             meaning
         };
-        // The model and backend labels still come from the configuration.
+        // A producer selected by discovery takes precedence over config labels.
         for label in ["backend", "model"] {
-            if let Some(value) = payload["semantic_index"].get(label).cloned() {
-                semantic[label] = value;
+            if semantic.get(label).is_none() {
+                if let Some(value) = payload["semantic_index"].get(label).cloned() {
+                    semantic[label] = value;
+                }
             }
         }
         payload["semantic_index"] = semantic;
@@ -2352,6 +2366,7 @@ pub(crate) mod tests {
             chunks_failed: 3,
         };
         let filling = MeaningReport {
+            builtin_code_model: false,
             plane: MeaningPlane::Serving {
                 complete: false,
                 refreshing: false,
@@ -2397,6 +2412,7 @@ pub(crate) mod tests {
 
         // Filled: ready, with only the failures it recorded.
         let ready = MeaningReport {
+            builtin_code_model: false,
             plane: MeaningPlane::Serving {
                 complete: true,
                 refreshing: false,
@@ -2421,6 +2437,7 @@ pub(crate) mod tests {
         );
 
         let failed = MeaningReport {
+            builtin_code_model: false,
             plane: MeaningPlane::Failed("embedding model: no backend".into()),
             filling: false,
             waiting: false,
@@ -2446,6 +2463,7 @@ pub(crate) mod tests {
         ] {
             let report = MeaningReport {
                 plane: MeaningPlane::Off(off),
+                builtin_code_model: false,
                 filling: false,
                 waiting: false,
                 times: FillTimes::default(),
@@ -2459,6 +2477,7 @@ pub(crate) mod tests {
             assert_eq!(report.status_json()["reason"], reason);
         }
         let starting = MeaningReport {
+            builtin_code_model: false,
             plane: MeaningPlane::Building {
                 stage: crate::data_layer::meaning::STARTING_STAGE.into(),
                 files: None,
@@ -2480,9 +2499,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn builtin_code_model_uses_local_labels_and_the_same_note_in_status_and_health() {
+        let mut report = DataStoreReport::both(PlaneReport::of(READY));
+        report.meaning = Some(MeaningReport {
+            plane: MeaningPlane::Ready,
+            filling: false,
+            waiting: false,
+            times: Default::default(),
+            builtin_code_model: true,
+        });
+        let mut status = json!({"semantic_index": {"backend": "synapse", "model": ""}});
+        apply_to_status_push(&mut status, &report);
+        let semantic = &status["semantic_index"];
+        assert_eq!(semantic["backend"], "fastembed");
+        assert_eq!(semantic["model"], "all-MiniLM-L6-v2");
+        let health = serde_json::to_value(report.meaning_health(true).unwrap()).unwrap();
+        assert_eq!(health["status"], "ready");
+        assert_eq!(
+            health["model_selection_note"],
+            semantic["model_selection_note"]
+        );
+        assert_eq!(health["model_selection_note"], "The Local AI Engine has no model for code on this computer, so AFT uses its own small one.");
+    }
+
+    #[test]
     fn luau_s4_round5_meaning_report_marks_only_luau_outline_failures_incomplete() {
         for luau_failed in [0, 1] {
             let report = MeaningReport {
+                builtin_code_model: false,
                 plane: MeaningPlane::Serving {
                     complete: luau_failed == 0,
                     refreshing: true,

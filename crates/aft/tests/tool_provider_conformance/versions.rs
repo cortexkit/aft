@@ -35,7 +35,8 @@ pub(super) fn fixture() -> ToolVersionFixture {
             arguments: json!({"filePath":".cortexkit/aft.jsonc"}),
         },
         newer: MinorVersionProbe {
-            version: ToolVersion::new(1, 2, 0),
+            // Far above any real minor version, so `read` can move on.
+            version: ToolVersion::new(1, 1000, 0),
             input_schema: newer,
             arguments: json!({"path":".cortexkit/aft.jsonc", "futureArgument":true}),
         },

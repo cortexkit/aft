@@ -36,7 +36,7 @@
     "note": "A project's setting can turn an index off, but can't turn on one that you turned off."
   },
   "/index/roots": {
-    "applies": "at once if no session is open in the folder, otherwise when a session next opens there"
+    "applies": "at once if no chat is open in the folder, otherwise when a chat next opens there"
   },
   "/index/roots/path": {
     "values": "the full path of a folder; `~` means your home folder",
@@ -67,7 +67,7 @@
   },
   "/idle/checkout_hours": {
     "values": "a whole number; AFT uses at least 1 and at most 8760",
-    "note": "AFT keeps the index of a project with an open session, and of the folders in `/index/roots`."
+    "note": "AFT keeps the index of a project with an open chat, and of the folders in `/index/roots`."
   },
   "/backup/max_depth": { "values": "a whole number above 0" },
   "/backup/max_file_size": {
@@ -230,7 +230,7 @@
   },
   "/bash/worker_wait_max_ms": {
     "values": "a whole number, 60000 or more",
-    "note": "The command keeps running after the wait ends. The limit also applies when a main agent waits for a command to finish."
+    "note": "The command keeps running after the wait ends. The limit also applies when a Fonso waits for a command to finish."
   },
   "/bash/linux_scope": {
     "note": "It needs systemd. Interactive commands in a sandbox don't use it. Commands in such a group can keep running while AFT restarts."
@@ -351,7 +351,7 @@
   },
   "/semantic/max_files": {
     "values": "a whole number above 0",
-    "note": "Meaning search doesn't find files past this number; text search still does."
+    "note": "Search by meaning doesn't find files past this number; text search still does."
   },
   "/search/rerank/backend": {
     "note": "`onnx` downloads a model and can use a lot of processor time. `remote` sends your question and pieces of your code to the server you choose.",

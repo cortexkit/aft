@@ -208,6 +208,7 @@ fn unread_reason(state: &CheckoutState, record: &PathRecord) -> Option<&'static 
     match record.kind {
         PathKind::Oversize => Some(TOO_LARGE),
         PathKind::Unreadable => Some(UNREADABLE),
+        PathKind::CloudOnly => Some("content is only in the cloud"),
         PathKind::Text | PathKind::Large => (state.skipped_parses().get(record.path.as_slice())?
             == grammar::INVALID_UTF8_REASON)
             .then_some(INVALID_UTF8),

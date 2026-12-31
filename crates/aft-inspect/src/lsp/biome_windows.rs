@@ -12,7 +12,9 @@ pub(super) fn resolve_native_proxy(
     let shim_dir = shim.parent()?;
     // Both local (.bin) and npm global shims reference the package's JS entry.
     // Leave custom batch files alone, even if they sit next to node_modules.
-    let script = std::fs::read_to_string(shim).ok()?.replace('\\', "/");
+    let script = crate::bounded_io::read_content_to_string(shim)
+        .ok()?
+        .replace('\\', "/");
     if !script.contains(NPM_ENTRY) {
         return None;
     }

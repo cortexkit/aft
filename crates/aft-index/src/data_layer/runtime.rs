@@ -385,7 +385,7 @@ impl Runner {
             Pool::Build if request_id == BUILD_REQUEST => Turn::Build {
                 waiters: Arc::clone(&self.waiters),
             },
-            Pool::Build | Pool::Fill | Pool::Symbols => Turn::InOrder,
+            Pool::Build | Pool::Fill | Pool::Symbols | Pool::Documents => Turn::InOrder,
         }
     }
 
@@ -570,6 +570,7 @@ fn wake_paused_fills(lane: String) {
 /// itself and the handle that starts it.
 struct Work {
     checkout: Arc<Checkout>,
+    documents: documents::Fill,
     runner: Runner,
     missing_sources: parking_lot::Mutex<MissingSources>,
     stopped: AtomicBool,
@@ -2143,6 +2144,7 @@ impl DataCheckout {
                 executor: parking_lot::Mutex::new(executor),
             },
             checkout,
+            documents: documents::Fill::default(),
             building: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
             build_tasks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2832,6 +2834,8 @@ fn record(work: &Arc<Work>, root: &Path, paths: &[PathBuf]) -> usize {
             work.checkout.root().display()
         );
         work.compare_after_failed_recording();
+    } else {
+        work.documents_changed();
     }
     relative_paths.len()
 }
@@ -3102,7 +3106,9 @@ impl DataCheckout {
         let wanted = match &state {
             MeaningState::Off | MeaningState::Unpublished => false,
             MeaningState::Starting | MeaningState::Blocked(_) => true,
-            MeaningState::Serving { snapshot, .. } => super::meaning::waiting(snapshot.coverage()),
+            MeaningState::Serving { snapshot, .. } => {
+                super::meaning::waiting(snapshot.coverage()) || self.work.meaning.model_probe_due()
+            }
         };
         if wanted {
             self.work.start_fill();
@@ -3189,6 +3195,10 @@ impl DataCheckout {
     /// configuration, so pending files are refreshes, not a first build.
     pub(crate) fn meaning_filled(&self) -> bool {
         self.work.meaning.filled()
+    }
+
+    pub(crate) fn builtin_code_model(&self) -> bool {
+        self.work.meaning.builtin_code_model()
     }
 
     /// What the last fill round reported, if a fill ran.
@@ -3368,6 +3378,7 @@ pub fn memory_figure_walks_for_test() -> usize {
 pub mod publication_fixture;
 
 mod busy_retry;
+mod documents;
 mod gap_retry;
 mod own_turn;
 pub(in crate::data_layer) mod pool;

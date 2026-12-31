@@ -175,6 +175,9 @@ fn hit(row: &GrepMatch, texts: &RowTexts) -> Value {
     );
     let span = span(row, text, origin, content);
     let mut hit = json!({"line": row.line, "text": text});
+    if let Some(place) = &row.place {
+        hit["place"] = json!(place);
+    }
     if cut {
         // The apps compare a whole line with the file to notice a change.
         hit["cut"] = json!(true);

@@ -77,6 +77,8 @@ mod moved_access;
 
 #[doc(hidden)]
 pub mod guarded;
+#[doc(hidden)]
+pub mod text_target;
 
 #[cfg(windows)]
 #[doc(hidden)]
@@ -1676,13 +1678,10 @@ impl EditObservation {
 #[doc(hidden)]
 pub fn read_edit_source(path: &Path) -> std::io::Result<(String, EditObservation)> {
     let (bytes, observation) = read_edit_bytes(path)?;
+    text_target::require_text(path, &bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     let text = std::str::from_utf8(&bytes)
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "stream did not contain valid UTF-8",
-            )
-        })?
+        .expect("text target was checked")
         .to_owned();
     Ok((text, observation))
 }
@@ -1740,6 +1739,7 @@ pub fn auto_backup_observed(
     mutation::before_check(path);
     let _locks = mutation::lock_files(&[path]);
     observation.expected.check(path)?;
+    observation.expected.require_text(path)?;
     let _phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Backup);
     let started = std::time::Instant::now();
     crate::backup::latency::take();
@@ -2766,6 +2766,8 @@ pub fn write_format_validate(
     config: &Config,
     params: &serde_json::Value,
 ) -> Result<WriteResult, AftError> {
+    let locks = mutation::lock_files(&[path]);
+    let seen = mutation::Version::read(path);
     write_format_validate_impl(
         tool_policy,
         path,
@@ -2775,9 +2777,9 @@ pub fn write_format_validate(
         false,
         None,
         false,
+        Some(locks),
         None,
-        None,
-        Expected::Anything,
+        Expected::Version(&seen),
     )
 }
 
@@ -2913,7 +2915,6 @@ pub mod tool_launcher;
 /// What the shared write pipeline must find at the path to write there.
 #[derive(Clone, Copy)]
 enum Expected<'a> {
-    Anything,
     /// This version, which can also say that there is no file.
     Version(&'a mutation::Version),
     /// No file, because the content is moved here from this path.
@@ -2934,6 +2935,10 @@ fn write_format_validate_impl(
     expected: Expected<'_>,
 ) -> Result<WriteResult, AftError> {
     let language_path = config.language_link.unwrap_or(path);
+    if let Expected::Version(seen) = expected {
+        seen.check_without_reading(path)?;
+        seen.require_text(path)?;
+    }
     // A file this call creates has no prior content: it cannot be rolled back
     // to anything, so an invalid result is kept and reported through
     // `syntax_error_line` instead. With `syntax_checked_by_caller`, the file
@@ -2969,13 +2974,10 @@ fn write_format_validate_impl(
     let write_phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Write);
     let content_bytes = content.as_bytes();
     let write = match expected {
-        Expected::Anything => {
-            atomic_write_source(path, content_bytes).map_err(ReplaceError::Failed)
-        }
         // Compared once more here: parsing the old text, syncing the new one
         // and asking about a settings file take time, in which an editor can
         // save the file.
-        Expected::Version(seen) => guarded::replace_seen(path, content_bytes, seen),
+        Expected::Version(seen) => guarded::replace_text_seen(path, content_bytes, seen),
         Expected::MovedFrom(source) => {
             atomic_create_source(path, content_bytes, source).map_err(ReplaceError::Failed)
         }
@@ -3906,7 +3908,7 @@ mod tests {
     }
 
     #[test]
-    fn a03_buffer_identity_rollback_and_utf8_parity() {
+    fn a03_buffer_identity_rollback_and_encoding_refusal() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("edge.ts");
         std::fs::write(&path, "const value = 1;\n").unwrap();
@@ -3946,10 +3948,25 @@ mod tests {
             "function { external-invalid"
         );
         std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        let before = blake3::hash(&std::fs::read(&path).unwrap());
+        let error = read_edit_source(&path)
+            .err()
+            .expect("UTF-16 must be refused");
         assert_eq!(
-            read_edit_source(&path).err().unwrap().to_string(),
-            std::fs::read_to_string(&path).err().unwrap().to_string()
+            text_target::refusal(&error).unwrap().to_error_json()["kind"],
+            "UTF-16"
         );
+        let error = write_format_validate(
+            &crate::edit::test_launcher::Unconfined,
+            &path,
+            "const value = 2;\n",
+            &Config::default(),
+            &serde_json::json!({}),
+        )
+        .err()
+        .expect("the shared writer must also refuse UTF-16");
+        assert_eq!(error.code(), "not_a_text_file");
+        assert_eq!(blake3::hash(&std::fs::read(&path).unwrap()), before);
     }
 
     // --- line_col_to_byte ---
@@ -5119,10 +5136,14 @@ pub fn parse_file_imports_observed(
     ),
     crate::error::AftError,
 > {
-    let (source, observation) =
-        read_edit_source(path).map_err(|error| crate::error::AftError::FileNotFound {
+    let (bytes, observation) =
+        read_edit_bytes(path).map_err(|error| crate::error::AftError::FileNotFound {
             path: format!("{}: {error}", path.display()),
         })?;
+    text_target::require_text(path, &bytes)?;
+    let source = std::str::from_utf8(&bytes)
+        .expect("text target was checked")
+        .to_owned();
     let tree = crate::parser::parse_source_with_cached_parser(path, &source, lang)?;
     let block = crate::imports::parse_imports(&source, &tree, lang);
     Ok((source, tree, block, observation))
