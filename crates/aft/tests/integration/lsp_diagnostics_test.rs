@@ -12,7 +12,7 @@ use aft::commands::lsp_diagnostics::handle_lsp_diagnostics;
 use aft::commands::move_file::handle_move_file;
 use aft::commands::write::handle_write;
 use aft::config::{Config, UserServerDef};
-use aft::context::AppContext;
+use aft::context::{edit_diagnostics::PostWriteFile, AppContext};
 use aft::lsp::child_registry::LspChildRegistry;
 use aft::lsp::client::{LspClient, LspEvent};
 use aft::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
@@ -744,7 +744,7 @@ fn watched_config_file_event_types_follow_current_file_state() {
     wait_for_publish(&mut ctx.lsp());
 
     ctx.lsp_post_write(
-        source,
+        PostWriteFile::new(source, None, source),
         "export const value = 3;\n",
         &serde_json::json!({
             "multi_file_write_paths": [
@@ -788,7 +788,7 @@ fn watched_config_file_event_types_accept_explicit_created_changed_deleted() {
     wait_for_publish(&mut ctx.lsp());
 
     ctx.lsp_post_write(
-        source,
+        PostWriteFile::new(source, None, source),
         "export const value = 3;\n",
         &serde_json::json!({
             "multi_file_write_paths": [
@@ -3868,6 +3868,10 @@ mod patch_delivery;
 
 #[path = "lsp_diagnostics_test/hashline_delivery.rs"]
 mod hashline_delivery;
+
+#[cfg(unix)]
+#[path = "lsp_diagnostics_test/linked_edits.rs"]
+mod linked_edits;
 
 mod mutation_events {
     use super::*;

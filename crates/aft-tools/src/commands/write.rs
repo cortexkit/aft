@@ -5,7 +5,7 @@ use std::path::Path;
 use aft_base::held_entry::HeldEntry;
 use lsp_types::FileChangeType;
 
-use crate::context::AppContext;
+use crate::context::{edit_diagnostics::PostWriteFile, AppContext};
 use crate::edit;
 use crate::protocol::{RawRequest, Response};
 
@@ -224,8 +224,11 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
             FileChangeType::CREATED
         };
         ctx.lsp_notify_watched_config_file(path.as_path(), config_change_type);
-        write_result.lsp_outcome =
-            ctx.lsp_post_write(link.as_deref().unwrap_or(&path), final_content, &req.params);
+        write_result.lsp_outcome = ctx.lsp_post_write(
+            PostWriteFile::new(&path, link.as_deref(), Path::new(file)),
+            final_content,
+            &req.params,
+        );
     }
 
     log::debug!("write: {}", file);
