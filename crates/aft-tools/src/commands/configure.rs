@@ -3015,7 +3015,7 @@ fn handle_configure_inner(
     if let Err(error) = crate::agent_child_env::maintain(&next_config, &child_storage_root) {
         return Response::error(&req.id, "child_environment_unavailable", error);
     }
-    // Resolve the plugin-managed ONNX Runtime before the semantic build worker
+    // Resolve the managed ONNX Runtime before the semantic build worker
     // thread spawns below. This sets the process-global ORT_DYLIB_PATH once at
     // startup so pre_validate_onnx_runtime finds the runtime the plugin already
     // downloaded (issue #128). Idempotent: once ORT_DYLIB_PATH is set (by us or

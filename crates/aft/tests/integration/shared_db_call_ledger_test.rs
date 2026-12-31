@@ -1,8 +1,7 @@
-//! A standalone `aft` process (a plugin bridge session, for example) can share
-//! one `aft.db` with a running subc module. Only the module admits keyed
-//! tool-provider calls, so only the module may run the call ledger's restart
-//! recovery: a standalone process that recovered on opening the database
-//! would settle the module's in-flight calls as not started or unknown.
+//! An `aft-pipe` test process can share `aft.db` with a running module.
+//! Only the module admits keyed tool calls and may recover the call ledger.
+//! Recovery on another connection could settle the module's in-flight calls
+//! as not started or unknown.
 
 use std::time::{Duration, Instant};
 

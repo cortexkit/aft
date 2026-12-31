@@ -1,5 +1,7 @@
 # Plugin e2e repair verification
 
+This is a recorded 0.x test run. Its jobs and commands do not apply to current AFT.
+
 Baseline: `14533e309dfd75b6c9757849fca22008c0d4d44d`; macOS arm64, Bun 1.4.2.
 
 All suite runs were serial, after `cargo build -p agent-file-tools --bin aft` completed (103 s). No product code changed.

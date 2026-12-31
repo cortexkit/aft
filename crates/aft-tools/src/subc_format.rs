@@ -1213,7 +1213,6 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-// Mirrors per-tool OpenCode wrapper error handling in packages/opencode-plugin/src/tools/*.ts.
 fn bash_task_id(data: &Value) -> &str {
     data.get("task_id")
         .and_then(Value::as_str)
@@ -1382,9 +1381,6 @@ fn format_bash_status(
     text
 }
 
-// Formats a kill result exactly as the OpenCode tool does
-// (packages/opencode-plugin/src/tools/bash.ts createBashKillTool), so catalog
-// consumers show the model the same text.
 fn format_bash_kill(data: &Value) -> String {
     let task_id = bash_task_id(data);
     let status = data.get("status").and_then(Value::as_str);
@@ -1427,8 +1423,6 @@ fn format_bash_kill(data: &Value) -> String {
     outcome
 }
 
-// Formats a PTY write result exactly as the OpenCode tool does
-// (packages/opencode-plugin/src/tools/bash_write.ts createBashWriteTool).
 fn format_bash_write(data: &Value) -> String {
     format!(
         "{{\n  \"bytes_written\": {}\n}}",
@@ -1460,7 +1454,6 @@ fn format_error(bare_name: &str, data: &Value, ctx: &FormatContext) -> String {
     }
 }
 
-// Mirrors packages/opencode-plugin/src/tools/hoisted.ts createWriteTool.
 fn format_write_response(data: &Value) -> String {
     if let Some(text) = github_comment_text(data) {
         return text;
@@ -1502,7 +1495,6 @@ fn format_write_response(data: &Value) -> String {
     output
 }
 
-// Mirrors packages/opencode-plugin/src/tools/hoisted.ts createEditTool.
 fn format_edit_response(data: &Value) -> String {
     if let Some(text) = github_comment_text(data) {
         return text;
@@ -1838,7 +1830,6 @@ mod edit_diagnostics_tests {
     }
 }
 
-// Mirrors packages/aft-bridge/src/edit-summary.ts formatEditSummary.
 fn format_edit_summary(data: &Value) -> String {
     if data.get("rolled_back").and_then(Value::as_bool) == Some(true) {
         return "Edit rolled back: the change produced invalid syntax, so the file was left unchanged."
@@ -1913,8 +1904,7 @@ fn format_edit_summary(data: &Value) -> String {
 /// One line per loose (fuzzy) match: the producer's `notice`, followed by
 /// any file text that differed from `oldString` in more than whitespace. A
 /// notice identical to the previous one is not repeated, so a replace-all
-/// over many identical matches shows it once. Mirrors the fuzzy block of
-/// packages/aft-bridge/src/edit-summary.ts formatEditSummary.
+/// over many identical matches shows it once.
 fn append_loose_match_notices(s: &mut String, data: &Value) {
     let entries: Vec<&Value> = match data.get("fuzzy_matches").and_then(Value::as_array) {
         Some(entries) => entries.iter().collect(),
@@ -1969,7 +1959,6 @@ fn format_auto_formatted_suffix(data: &Value) -> String {
     " Auto-formatted.".to_string()
 }
 
-// Mirrors packages/opencode-plugin/src/tools/hoisted.ts createReadTool.
 fn format_read(data: &Value, agent_specified_range: bool) -> String {
     if let Some(entries) = data.get("entries").and_then(Value::as_array) {
         return entries
@@ -2120,7 +2109,6 @@ pub(crate) fn format_read_footer(agent_specified_range: bool, data: &Value) -> S
     }
 }
 
-// Mirrors packages/opencode-plugin/src/tools/search.ts formatGrepOutput.
 pub(crate) fn append_glob_envelope_trailer(
     text: &str,
     envelope: &crate::list_envelope::ListEnvelope,
@@ -2725,8 +2713,6 @@ pub(crate) fn format_search_for_test(data: &Value) -> String {
     format_search(data, false)
 }
 
-// Mirrors packages/opencode-plugin/src/tools/semantic.ts semanticTools.
-//
 // `gaps_unrelated` is `PendingNotices::search_gaps_unrelated`. Steps that ran
 // after the search and found it incomplete for another reason list it in `gaps`.
 fn format_search(data: &Value, gaps_unrelated: bool) -> String {
@@ -2845,7 +2831,6 @@ fn extra_honesty_note(data: &Value, partial: bool) -> Option<String> {
     }
 }
 
-// Mirrors packages/opencode-plugin/src/tools/reading.ts aft_outline dispatch.
 fn format_outline(response: &Response, mode: OutlineMode) -> String {
     match mode {
         OutlineMode::Text => format_outline_text(&response.data),
@@ -3352,7 +3337,6 @@ mod zoom_other_calls_tests {
     }
 }
 
-// Mirrors packages/opencode-plugin/src/tools/inspect.ts inspectTools.
 fn format_inspect(response: &Response) -> String {
     if let Some(text) = format_inspect_terminal(&response.data) {
         return text;
@@ -3404,7 +3388,6 @@ fn inspect_partial_header(data: &Value) -> Option<String> {
     Some(format!("PARTIAL — {reason}"))
 }
 
-// Mirrors packages/opencode-plugin/src/tools/inspect.ts appendRenderedDiagnostics.
 fn append_rendered_diagnostics(text: &str, data: &Value) -> String {
     if text.starts_with("PARTIAL — ") {
         return text.to_string();

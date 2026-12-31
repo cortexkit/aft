@@ -248,7 +248,8 @@ the corrected cases carry their evidence (file and line) in their `notes` in
   `crates/aft/src/commands/semantic_search/mod.rs`
   (`format_lexical_unavailable_text`, line 3792, and
   `format_grep_lexical_unavailable_text`, line 3811). The Pi renderer
-  `packages/pi-plugin/src/tools/semantic.ts` stays: it shows a non-ready
+  `packages/pi-plugin/src/tools/semantic.ts` stays in the answer key for that
+  revision: it shows a non-ready
   `semantic_status` as a warning and prints "Semantic index is not ready."
   (lines 86-105). The OpenCode `tools/semantic.ts` is dropped; it passes the
   engine's text through and renders nothing itself.

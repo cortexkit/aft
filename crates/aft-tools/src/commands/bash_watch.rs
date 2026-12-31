@@ -38,10 +38,9 @@ use crate::protocol::{RawRequest, Response};
 use crate::response_finalize::{DispatchOutcome, PendingResponse, PendingResponseSender};
 use crate::task_watch_lines::EACH_LINE_NEEDS_BACKGROUND;
 
-/// The wait a primary session's watch gets when it passes no timeout. Mirrors
-/// `DEFAULT_PRIMARY_WATCH_TIMEOUT_MS` in `packages/aft-bridge/src/bash-hints.ts`.
+/// The wait a primary session gets when it passes no timeout.
 pub const DEFAULT_PRIMARY_WATCH_TIMEOUT_MS: u64 = 30_000;
-/// The largest timeout a worker may pass, as in the plugins' tool schema.
+/// The largest timeout a worker may pass.
 pub(crate) const MAX_WATCH_TIMEOUT_MS: u64 = 1_800_000;
 /// How much recent output a regex watch keeps for matching across reads.
 const REGEX_SCAN_WINDOW_BYTES: usize = 64 * 1024;

@@ -1,5 +1,4 @@
-//! Feature-based configuration policy shared by the resolver, the configure
-//! handler and (later) the setup/doctor CLI.
+//! Feature configuration policy for the resolver, configure handler, and doctor.
 //!
 //! Configuration used to pick a tool surface level (`tool_surface`), a hoisting
 //! mode (`hoist_builtin_tools`) and a set of index booleans. It now has one
@@ -19,9 +18,7 @@
 //! load, and the current keys then pass through the normal user/project trust
 //! rules. The remaining data-layer rename ([`DATA_LAYER_RETIRED_PATHS`]) gets a notice until
 //! [`DATA_LAYER_KEYS_REFUSED_FROM`] and are refused from that release on. A
-//! project file is never written, only reported with a notice. The TypeScript plugins carry a mirror of
-//! the same rules in `packages/aft-bridge/src/feature-config.ts`; the config
-//! parity fixtures and the shared notice-projection fixtures keep them equal.
+//! project file is never written by the resolver. It reports a notice instead.
 
 use std::collections::BTreeSet;
 

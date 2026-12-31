@@ -462,7 +462,7 @@ fn wait_limit_message(
     }
 }
 
-/// Port of OpenCode `packages/opencode-plugin/src/tools/bash.ts` `formatPromotionMessage` (lines 603-614).
+/// Explain why a foreground command moved to the background and how to follow it.
 pub fn format_promotion_message(
     task_id: &str,
     timeout: Option<u64>,
@@ -505,8 +505,7 @@ pub fn format_module_drain_detach_message(
     )
 }
 
-/// Port of OpenCode `packages/opencode-plugin/src/tools/bash.ts` `formatBackgroundLaunch` (lines 593-601).
-/// Worded per role like [`format_background_handoff_tail`].
+/// Describe a background launch using the caller's available tools.
 pub fn format_background_launch(
     task_id: &str,
     pty: bool,

@@ -1,7 +1,4 @@
-//! Apply parsed update chunks to file content.
-//!
-//! This ports `applyUpdateChunks` and its diagnostics from
-//! `packages/opencode-plugin/src/patch-parser.ts`.
+//! Apply parsed update chunks and report why failed matches did not apply.
 
 use crate::edit::LineEnding;
 use crate::fuzzy_match::{content_spans, ignored_by_pass, FuzzyMatch, ReindentPlan};

@@ -1,6 +1,4 @@
-//! Parser for the opencode `*** Begin Patch` envelope.
-//!
-//! This ports the pure parsing half of `packages/opencode-plugin/src/patch-parser.ts`.
+//! Parse file operations in the `*** Begin Patch` envelope.
 
 use regex::Regex;
 use std::sync::OnceLock;

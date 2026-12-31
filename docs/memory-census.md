@@ -350,7 +350,6 @@ madvise, a daemon that once crossed the line keeps running a pass every five
 minutes; that cadence is bounded and each pass returns what was freed since the
 last one, so the trigger was left as is.
 
-`aft profile --memory` renders this contract when supplied a daemon census. In
-standalone mode it reports that no shared process exists to attribute rather
-than fabricating a census. The `ck health aft --memory` client can delegate to
-this operation and render the same payload.
+`ck-aft profile --memory` renders this contract when it has a daemon census.
+Without a daemon it reports that no shared process exists to measure.
+`ck health aft --memory` can delegate to this operation and render the same payload.

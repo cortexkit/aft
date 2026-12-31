@@ -1145,7 +1145,7 @@ impl ProjectRoles {
 }
 
 /// Length of the longest directory prefix in `dirs` that contains `file`
-/// (segment-aware: `packages/aft` does not match `packages/aft-bridge`).
+/// (`tools/core` does not match `tools/core-extra`).
 fn best_prefix_len(dirs: &[String], file: &str) -> Option<usize> {
     dirs.iter()
         .filter(|dir| file == dir.as_str() || file.starts_with(&format!("{dir}/")))

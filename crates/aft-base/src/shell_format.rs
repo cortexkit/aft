@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-/// Port of `packages/aft-bridge/src/bash-format.ts` `formatSeconds` (lines 3-6).
+/// Format seconds to one decimal place, omitting a trailing `.0`.
 pub fn format_seconds(ms: u64) -> String {
     let mut seconds = format!("{:.1}", ms as f64 / 1000.0);
     if seconds.ends_with(".0") {
