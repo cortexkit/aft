@@ -26,7 +26,7 @@ pub(super) struct Reads {
     retained_bytes: usize,
     prepared: HashMap<PathBuf, (OutlineFileContentStats, bool)>,
     pub(super) cloud_only: HashSet<PathBuf>,
-    document_root: Option<PathBuf>,
+    documents: Option<Arc<document::DocumentSummaries>>,
     pub(super) omitted: usize,
     pub(super) stopped: bool,
     pub(super) sources: HashMap<PathBuf, SmallSource>,
@@ -38,9 +38,9 @@ pub(super) struct SmallSource {
 }
 
 impl Reads {
-    pub(super) fn new(document_root: PathBuf) -> Self {
+    pub(super) fn new(documents: Arc<document::DocumentSummaries>) -> Self {
         Self {
-            document_root: Some(document_root),
+            documents: Some(documents),
             ..Self::default()
         }
     }
@@ -116,7 +116,7 @@ impl Reads {
             && detect_language(path).is_some()
             && downloaded_language(path).is_none();
         let leaf_request = leaf_request.map(str::to_owned);
-        let document_root = self.document_root.clone();
+        let documents = self.documents.clone();
         #[cfg(test)]
         let timeout_during_read = TIMEOUT_DURING_READ_AFTER.get() == Some(self.examined);
         let result = crate::bounded_io::with_optional_read(|| {
@@ -134,7 +134,13 @@ impl Reads {
                     aft_base::cloud_files::note_omission(&path);
                     return Ok(Ok((unknown(), None, true)));
                 }
-                let result = match inspect(&path, at, retain_source, document_root.as_deref()) {
+                let result = match inspect(
+                    &path,
+                    at,
+                    retain_source,
+                    documents.as_deref(),
+                    leaf_request.is_some(),
+                ) {
                     Ok(content) => Ok(content),
                     Err(error) => {
                         if let Some(id) = leaf_request.filter(|_| {
@@ -269,19 +275,27 @@ pub(super) fn inspect(
     path: &Path,
     at: Option<Instant>,
     retain_source: bool,
-    document_root: Option<&Path>,
+    documents: Option<&document::DocumentSummaries>,
+    discovered: bool,
 ) -> std::io::Result<(OutlineFileContentStats, Option<SmallSource>)> {
     #[cfg(all(test, unix))]
     crate::bounded_io::tests::note_open(path);
     let (mut file, metadata) = crate::bounded_io::open_walked_content(path, at)?;
     let size = metadata.len();
     let mut sample = [0u8; BINARY_SAMPLE_BYTES];
-    let mut sample_len = 0;
     // Keep only small sources for the rows that might be expanded. Holding the
     // whole source of every rolled-up file would grow with the size of the tree.
     let sample_size = usize::try_from(size)
         .unwrap_or(usize::MAX)
         .min(sample.len());
+    let mut sample_len = 0;
+    if let Some(documents) = documents.filter(|_| discovered) {
+        let (prefix, document) = documents.discovered(path, &file, &mut sample[..sample_size])?;
+        if let Some(document) = document {
+            return Ok((document_stats(document), None));
+        }
+        sample_len = prefix;
+    }
     while sample_len < sample_size {
         let read = file.read(&mut sample[sample_len..sample_size])?;
         if read == 0 {
@@ -290,23 +304,10 @@ pub(super) fn inspect(
         sample_len += read;
     }
     let sample = &sample[..sample_len];
-    if let Some(root) = document_root {
-        use crate::commands::document::{Input, Mode, Outcome, Summary};
+    if let Some(documents) = documents.filter(|_| !discovered) {
+        use crate::commands::document::Input;
         if let Some(input) = Input::prepare(path, sample, &mut file, Some(size))? {
-            let format = input.format;
-            let outcome = input.resolve(root, Mode::Known);
-            let lines = match &outcome {
-                Outcome::Text(text) => Some(text.text.lines().count()),
-                _ => None,
-            };
-            return Ok((
-                OutlineFileContentStats {
-                    binary: false,
-                    lines,
-                    document: Some(Summary::from_outcome(format, outcome)),
-                },
-                None,
-            ));
+            return Ok((document_stats(documents.explicit(input)), None));
         }
     }
     if !sample.is_empty() && content_inspector::inspect(sample).is_binary() {
@@ -353,4 +354,12 @@ pub(super) fn inspect(
         },
         source,
     ))
+}
+
+fn document_stats(document: document::DocumentSummary) -> OutlineFileContentStats {
+    OutlineFileContentStats {
+        binary: false,
+        lines: document.lines,
+        document: Some(document.summary),
+    }
 }

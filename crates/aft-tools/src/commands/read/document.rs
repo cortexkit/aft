@@ -22,32 +22,30 @@ pub(super) fn read(req: &RawRequest, root: &Path, input: Input) -> Response {
         Vec::new()
     };
     let outcome = input.resolve(root, Mode::Read(document::deadline()));
-    if format == Format::Pdf {
-        if let Some(notice) = pdf_attachment(&outcome) {
-            capture::media(SniffedMedia::Pdf, size);
-            let mut response = if size > super::MAX_FILE_READ_BYTES {
-                super::media_file_too_large_response(&req.id, size)
-            } else {
-                super::pdf_response(&req.id, size as usize, &pdf_bytes)
-            };
-            if let Some(notice) = notice {
-                let notice = if notice == PDF_NO_TEXT && response.data.get("attachments").is_none()
-                {
-                    "This PDF has no text layer.".into()
-                } else {
-                    notice
-                };
-                let key = if response.success {
-                    "content"
-                } else {
-                    "message"
-                };
-                let previous = response.data[key].as_str().unwrap_or_default();
-                response.data[key] = format!("{previous}\n{notice}").into();
-                response.data["document_notice"] = notice.into();
-            }
-            return response;
-        }
+    if let Some(notice) = (format == Format::Pdf)
+        .then(|| pdf_attachment(&outcome))
+        .flatten()
+    {
+        capture::media(SniffedMedia::Pdf, size);
+        let mut response = if size > super::MAX_FILE_READ_BYTES {
+            super::media_file_too_large_response(&req.id, size)
+        } else {
+            super::pdf_response(&req.id, size as usize, &pdf_bytes)
+        };
+        let notice = if notice == PDF_NO_TEXT && response.data.get("attachments").is_none() {
+            "This PDF has no text layer.".into()
+        } else {
+            notice
+        };
+        let key = if response.success {
+            "content"
+        } else {
+            "message"
+        };
+        let previous = response.data[key].as_str().unwrap_or_default();
+        response.data[key] = format!("{previous}\n{notice}").into();
+        response.data["document_notice"] = notice.into();
+        return response;
     }
     match outcome.into_text(&req.id, "read") {
         Ok(text) => render(req, &text, size),
@@ -55,13 +53,11 @@ pub(super) fn read(req: &RawRequest, root: &Path, input: Input) -> Response {
     }
 }
 
-/// `None` uses the ordinary text/error/pending reply; `Some` uses the PDF
-/// attachment, optionally with a sentence explaining why it has no text.
-fn pdf_attachment(outcome: &Outcome) -> Option<Option<String>> {
+/// Explain why the original file should be attached instead of showing text.
+fn pdf_attachment(outcome: &Outcome) -> Option<String> {
     match outcome {
-        Outcome::Error(DocumentError::NotSupported) => Some(None),
         Outcome::Error(DocumentError::Protected) | Outcome::Pending => None,
-        Outcome::Error(error) => Some(Some(error.to_string())),
+        Outcome::Error(error) => Some(error.to_string()),
         Outcome::Text(text) => {
             // Every page has a numbered marker, including truly blank pages
             // that don't produce a PageWithoutText gap. Markers aren't text.
@@ -74,7 +70,7 @@ fn pdf_attachment(outcome: &Outcome) -> Option<Option<String>> {
             let has_text = text.text.lines().enumerate().any(|(index, line)| {
                 markers.next_if(|number| *number == index + 1).is_none() && !line.trim().is_empty()
             });
-            (!has_text).then(|| Some(PDF_NO_TEXT.into()))
+            (!has_text).then(|| PDF_NO_TEXT.into())
         }
     }
 }

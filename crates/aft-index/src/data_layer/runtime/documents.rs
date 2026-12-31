@@ -1,0 +1,249 @@
+use std::collections::{HashSet, VecDeque};
+use std::time::SystemTime;
+
+use aft_base::native_stat::NativeStat;
+use aft_documents::Format;
+
+use super::{ClearOnDrop, DataCheckout, Pool, Work};
+use crate::data_layer::host::IndexHost;
+use crate::data_layer::text_scope::ViewScope;
+use crate::document_list::{source, DocumentList, MAX_DOCUMENTS};
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const REQUEST: &str = "data-layer-document-fill";
+const SLICE_FILES: usize = 32;
+const CHECKPOINT_FILES: usize = 256;
+
+#[derive(Default)]
+pub(super) struct Fill {
+    running: Arc<AtomicBool>,
+    state: parking_lot::Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    settings: Option<Arc<Settings>>,
+    dirty: bool,
+    round: Option<Round>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Settings {
+    cache: PathBuf,
+    read_deny: Vec<PathBuf>,
+}
+
+struct Round {
+    remaining: VecDeque<(PathBuf, SystemTime)>,
+    list: DocumentList,
+    changed: bool,
+    since_write: usize,
+    started: Instant,
+    total: usize,
+    cloud: usize,
+    excess: usize,
+}
+
+impl DataCheckout {
+    pub(super) fn configure_documents(&self, ctx: &dyn IndexHost) {
+        if !self.checkout().planes().text
+            || !aft_base::git_probe::repository_absence_confirmed(self.root())
+        {
+            let mut state = self.work.documents.state.lock();
+            *state = State::default();
+            return;
+        }
+        let settings = Settings {
+            cache: ctx.cache_dir(),
+            read_deny: ctx.config().sandbox.read_deny.clone(),
+        };
+        let mut state = self.work.documents.state.lock();
+        if state.settings.as_deref() != Some(&settings) {
+            state.settings = Some(Arc::new(settings));
+            state.round = None;
+        }
+        drop(state);
+        let work = Arc::downgrade(&self.work);
+        self.checkout().set_document_fill(Arc::new(move || {
+            if let Some(work) = work.upgrade() {
+                work.documents_changed();
+            }
+        }));
+        self.work.documents_changed();
+    }
+}
+
+impl Work {
+    pub(super) fn documents_changed(self: &Arc<Self>) {
+        {
+            let mut state = self.documents.state.lock();
+            if state.settings.is_none() {
+                return;
+            }
+            state.dirty = true;
+        }
+        self.start_documents();
+    }
+
+    fn start_documents(self: &Arc<Self>) {
+        if self.stopped.load(Ordering::Acquire)
+            || self.documents.running.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let flag = ClearOnDrop(Arc::clone(&self.documents.running));
+        let work = Arc::clone(self);
+        self.runner.run_deferred(REQUEST, Pool::Documents, move || {
+            if work.documents_stopped() {
+                return;
+            }
+            let ran = work.document_round();
+            drop(flag);
+            let more = {
+                let state = work.documents.state.lock();
+                state.settings.is_some() && (state.dirty || (ran && state.round.is_some()))
+            };
+            if more {
+                work.start_documents();
+            }
+        });
+    }
+
+    fn documents_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire) || crate::executor::current_job_cancelled()
+    }
+
+    fn document_round(&self) -> bool {
+        let (settings, round) = {
+            let mut state = self.documents.state.lock();
+            let Some(settings) = state.settings.clone() else {
+                return false;
+            };
+            let dirty = std::mem::take(&mut state.dirty);
+            let round = state.round.take().filter(|_| !dirty);
+            (settings, round)
+        };
+        let root = self.checkout.root();
+        let _deny = crate::data_layer::read_fence::read_deny_guard(
+            &settings.read_deny,
+            &aft_base::read_deny::home_folder(),
+        );
+        let _own = aft_base::project_content::work_for_project(root);
+        let Some(mut round) = round.or_else(|| self.survey_documents(&settings)) else {
+            return false;
+        };
+        for _ in 0..SLICE_FILES {
+            if self.documents_stopped()
+                || self
+                    .documents
+                    .state
+                    .lock()
+                    .settings
+                    .as_ref()
+                    .is_none_or(|current| !Arc::ptr_eq(current, &settings))
+            {
+                return false;
+            }
+            let Some((path, _)) = round.remaining.pop_front() else {
+                break;
+            };
+            if aft_base::read_deny::holds_target(&path) {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            if let Err(error) = aft_base::cloud_files::require_local(&path) {
+                round.cloud += usize::from(aft_base::cloud_files::is_cloud_only_error(&error));
+                round.changed |= round.list.remove(relative);
+                continue;
+            }
+            if NativeStat::read(&path)
+                .ok()
+                .and_then(|stamp| round.list.known(relative, &stamp))
+                .is_some_and(|identity| !identity.lacks_trigrams())
+            {
+                continue;
+            }
+            round.changed |= round.list.remove(relative);
+            let deadline = Instant::now() + Duration::from_secs(21);
+            let Ok(open) = source::OpenDocument::open_search(&path, deadline) else {
+                continue;
+            };
+            let stamp = open.stamp.clone();
+            let Ok(input) = open.prepare(&path, &settings.cache, deadline) else {
+                continue;
+            };
+            if self.documents_stopped() {
+                return false;
+            }
+            let identity = input.extract(&settings.cache, deadline);
+            if let Some((stamp, identity)) = stamp.zip(identity) {
+                round.list.insert(relative.to_path_buf(), stamp, identity);
+                round.changed = true;
+                round.since_write += 1;
+            }
+        }
+        let mut state = self.documents.state.lock();
+        if state
+            .settings
+            .as_ref()
+            .is_none_or(|current| !Arc::ptr_eq(current, &settings))
+        {
+            return true;
+        }
+        let done = round.remaining.is_empty();
+        if round.changed && (done || state.dirty || round.since_write >= CHECKPOINT_FILES) {
+            if let Err(error) = round.list.publish(&settings.cache, root) {
+                crate::slog_debug!(
+                    "could not keep the document list for {}: {error}",
+                    root.display()
+                );
+            }
+            round.since_write = 0;
+            round.changed = false;
+        }
+        if done {
+            crate::slog_info!("document fill finished for {}: {} candidates, {} cloud-only, {} over the limit, {} ms", root.display(), round.total, round.cloud, round.excess, round.started.elapsed().as_millis());
+        } else {
+            state.round = Some(round);
+        }
+        true
+    }
+
+    fn survey_documents(&self, settings: &Settings) -> Option<Round> {
+        let root = self.checkout.root();
+        if !aft_base::git_probe::repository_absence_confirmed(root) {
+            return None;
+        }
+        let view = self.checkout.view()?;
+        let scope = ViewScope::of(view, root)?;
+        let mut files = scope
+            .listing_rows()
+            .filter(|(path, _)| Format::from_name(path).is_some())
+            .collect::<Vec<_>>();
+        files.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let excess = files.len().saturating_sub(MAX_DOCUMENTS);
+        files.truncate(MAX_DOCUMENTS);
+        let members: HashSet<_> = files
+            .iter()
+            .filter_map(|(path, _)| path.strip_prefix(root).ok())
+            .collect();
+        let mut list = DocumentList::load(&settings.cache, root);
+        let changed = list.retain(|path| members.contains(path));
+        Some(Round {
+            total: files.len(),
+            remaining: files.into(),
+            list,
+            changed,
+            since_write: 0,
+            started: Instant::now(),
+            cloud: 0,
+            excess,
+        })
+    }
+}

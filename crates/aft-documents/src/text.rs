@@ -140,7 +140,7 @@ impl TextBuilder {
         if self.full {
             return;
         }
-        let label = label.into();
+        let label = crate::normalize::text(&label.into()).into_owned();
         if kind != PartKind::Heading {
             self.space();
         }
@@ -170,6 +170,7 @@ impl TextBuilder {
         if self.full {
             return false;
         }
+        let line = crate::normalize::text(line);
         if self.text.len() + line.len() + 1 > self.limit {
             self.cut();
             return false;
@@ -196,6 +197,7 @@ impl TextBuilder {
         // A book or presentation may have gaps in many different parts. Keep
         // first-observed order without searching all prior parts for each gap.
         use std::collections::hash_map::Entry;
+        let place = place.map(|place| crate::normalize::text(&place).into_owned());
         match self.gap_indices.entry((kind, place)) {
             Entry::Occupied(index) => self.gaps[*index.get()].count += count,
             Entry::Vacant(index) => {
@@ -244,7 +246,9 @@ impl TextBuilder {
         }
         DocumentText {
             format,
-            title: title.filter(|title| !title.trim().is_empty()),
+            title: title
+                .map(|title| crate::normalize::text(&title).into_owned())
+                .filter(|title| !title.trim().is_empty()),
             text: self.text,
             parts: self.parts,
             gaps: self.gaps,
@@ -266,6 +270,20 @@ mod tests {
 
     fn page(number: u32) -> Locator {
         Locator::Page { number }
+    }
+
+    #[test]
+    fn document_text_normalizes_words_and_labels_without_breaking_joined_scripts() {
+        let mut builder = TextBuilder::new(1_000);
+        builder.begin(PartKind::Page, "Fu\u{308}r", None, 1, page(1));
+        builder.line("re\u{ad}\u{200b}new a\u{2060}bc fu\u{308}r a\u{200d}b");
+        builder.line("می\u{200c}خواهم क्\u{200d}ष 👩\u{200d}💻");
+        let text = builder.finish(Format::Pdf, None);
+        assert_eq!(text.parts[0].label, "Für");
+        assert_eq!(
+            text.text,
+            "── Für ──\nrenew abc für ab\nمی\u{200c}خواهم क्\u{200d}ष 👩\u{200d}💻\n"
+        );
     }
 
     #[test]

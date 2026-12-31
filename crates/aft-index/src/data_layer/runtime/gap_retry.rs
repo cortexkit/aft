@@ -415,6 +415,7 @@ impl Work {
         }
         if report {
             self.notify_status_change();
+            self.documents_changed();
         }
         if resume {
             self.resume_comparison();

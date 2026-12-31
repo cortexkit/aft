@@ -22,39 +22,55 @@ pub enum Format {
 }
 
 impl Format {
+    /// An ending can nominate a document for discovery but does not prove its format.
+    pub fn from_extension(ending: &str) -> Option<Self> {
+        match ending.to_ascii_lowercase().as_str() {
+            "docx" | "docm" | "dotx" => Some(Self::Word),
+            "xlsx" | "xlsm" | "xltx" => Some(Self::Excel),
+            "xls" => Some(Self::OldExcel),
+            "ods" => Some(Self::OpenSheet),
+            "pptx" | "pptm" | "ppsx" => Some(Self::PowerPoint),
+            "epub" => Some(Self::Epub),
+            "eml" => Some(Self::Email),
+            "mbox" => Some(Self::Mailbox),
+            "pdf" => Some(Self::Pdf),
+            _ => None,
+        }
+    }
+
+    pub fn from_name(name: &Path) -> Option<Self> {
+        Self::from_extension(name.extension()?.to_str()?)
+    }
+
     /// The format of a file by its name and its first bytes. Both must agree, except
     /// for a PDF, which its first bytes prove.
     pub fn detect(name: &Path, head: &[u8]) -> Option<Self> {
         if head.starts_with(b"%PDF-") {
             return Some(Self::Pdf);
         }
-        let ending = name.extension()?.to_str()?.to_ascii_lowercase();
+        let format = Self::from_name(name)?;
         let zip = head.starts_with(b"PK\x03\x04");
         // Encrypted Office Open XML uses a compound file, not ZIP. Its directory
         // can be past the header read here, so `read` checks the stream itself.
         let compound = head.starts_with(COMPOUND_MAGIC);
-        match ending.as_str() {
-            "docx" | "docm" | "dotx" if zip || compound => Some(Self::Word),
-            "xlsx" | "xlsm" | "xltx" if zip || compound => Some(Self::Excel),
-            "xls" if compound || bare_biff(head) => Some(Self::OldExcel),
-            "ods" if zip => Some(Self::OpenSheet),
-            "pptx" | "pptm" | "ppsx" if zip || compound => Some(Self::PowerPoint),
-            "epub" if zip => Some(Self::Epub),
-            "eml" if is_header(email_headers(head)) => Some(Self::Email),
-            "mbox" if head.starts_with(b"From ") => Some(Self::Mailbox),
-            _ => None,
-        }
+        let signature_matches = match format {
+            Self::Word | Self::Excel | Self::PowerPoint => zip || compound,
+            Self::OpenSheet | Self::Epub => zip,
+            Self::OldExcel => compound || bare_biff(head),
+            Self::Email => is_header(email_headers(head)),
+            Self::Mailbox => head.starts_with(b"From "),
+            Self::Pdf => false,
+        };
+        signature_matches.then_some(format)
     }
 
     /// The version of what a reader puts out. A higher one makes AFT read a file
     /// again whose text it has kept.
     pub fn version(self) -> u32 {
-        1
-    }
-
-    /// Whether this build has an extractor for this format.
-    pub fn has_reader(self) -> bool {
-        !matches!(self, Self::Pdf)
+        match self {
+            Self::Pdf => 3,
+            _ => 2,
+        }
     }
 
     /// "an Excel file", for a sentence.

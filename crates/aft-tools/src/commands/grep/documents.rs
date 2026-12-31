@@ -1,0 +1,181 @@
+use std::io;
+use std::path::Path;
+use std::time::Instant;
+
+use aft_base::native_stat::NativeStat;
+use aft_documents::Format;
+use aft_index::document_list::source::Outcome;
+use aft_index::grep_executor::documents::DocumentGrep;
+use serde_json::{json, Value};
+
+use crate::commands::document::{self, Input, Mode, Opened};
+
+pub(super) fn enabled() -> bool {
+    // Benchmark the same grep request with and without the document lane.
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("AFT_TEST_GREP_TEXT_ONLY").is_some() {
+        return false;
+    }
+    true
+}
+
+pub(super) fn include_formats(include: &[String]) -> Vec<Format> {
+    let mut formats = Vec::new();
+    for glob in include.iter().flat_map(|glob| super::expand_braces(glob)) {
+        if let Some(format) = Format::from_name(Path::new(&glob)) {
+            if !formats.contains(&format) {
+                formats.push(format);
+            }
+        }
+    }
+    formats
+}
+
+fn checked(path: &Path) -> io::Result<Opened> {
+    if aft_db::read_fence::refuses(path) || aft_base::read_deny::leaves_out_target(path) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    aft_base::cloud_files::require_local(path)?;
+    let (file, metadata) = aft_base::project_content::open_with_metadata(path)?;
+    aft_base::cloud_files::require_local_metadata(path, &metadata)?;
+    Ok(Opened::from_file(path, file, metadata))
+}
+
+fn optional<T>(result: Option<io::Result<T>>) -> io::Result<T> {
+    result.unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::TimedOut)))
+}
+
+pub(super) fn stamp(path: &Path, deadline: Instant) -> io::Result<Option<NativeStat>> {
+    optional(crate::bounded_io::with_optional_read(|| {
+        crate::bounded_io::run(path, Some(deadline), |path| {
+            let opened = checked(&path)?;
+            Ok(NativeStat::read_open_file(opened.file(), &path).ok())
+        })
+    }))
+}
+
+pub(super) fn read(path: &Path, cache: &Path, deadline: Instant) -> io::Result<Outcome> {
+    let input: Option<Input> = optional(crate::bounded_io::with_optional_read(|| {
+        crate::bounded_io::run(path, Some(deadline), |path| checked(&path)?.prepare())
+    }))?;
+    Ok(
+        match input.map(|input| input.resolve(cache, Mode::Read(deadline))) {
+            None => Outcome::NotDocument,
+            Some(document::Outcome::Text(text)) => Outcome::Text(text),
+            Some(document::Outcome::Pending) => Outcome::Pending,
+            Some(document::Outcome::Error(reason)) => Outcome::Failed(reason),
+        },
+    )
+}
+
+pub(super) fn disclose(body: &mut Value, documents: &DocumentGrep, project: &Path) {
+    if documents.pending > 0 {
+        body["documents_pending"] = json!(documents.pending);
+        let subject = if documents.pending == 1 {
+            "document is"
+        } else {
+            "documents are"
+        };
+        append(
+            body,
+            &format!(
+                "{} {subject} still being read; ask again in a moment.",
+                documents.pending
+            ),
+        );
+    }
+    if documents.excess > 0 {
+        body["documents_over_limit"] = json!(documents.excess);
+        append(body, &format!("{} documents over the {}-document limit weren't searched. Narrow with `path` or `include`.",
+            documents.excess, aft_index::document_list::MAX_DOCUMENTS));
+    }
+    if documents.incomplete_walk {
+        body["document_walk_incomplete"] = json!(true);
+        append(
+            body,
+            "Document discovery stopped early; some documents may not have been searched.",
+        );
+    }
+    if documents.pending > 0
+        || documents.excess > 0
+        || documents.incomplete_walk
+        || !documents.failed.is_empty()
+    {
+        body["complete"] = json!(false);
+    }
+    if !documents.failed.is_empty() {
+        const DOCUMENT_FAILURES_SHOWN: usize = 5;
+        body["documents_unreadable"] = json!(documents.failed.len());
+        let mut note = String::from("Couldn't search these documents:");
+        let errors = documents
+            .failed
+            .iter()
+            .take(DOCUMENT_FAILURES_SHOWN)
+            .map(|(path, reason)| {
+                let file = super::display_path(path, project);
+                note.push_str(&format!("\n{file}: {reason}"));
+                json!({"file": file, "reason": reason})
+            })
+            .collect::<Vec<_>>();
+        body["document_errors"] = json!(errors);
+        let more = documents
+            .failed
+            .len()
+            .saturating_sub(DOCUMENT_FAILURES_SHOWN);
+        if more > 0 {
+            let envelope = aft_index::list_surfaces::grep::document_errors_envelope(
+                errors.len(),
+                documents.failed.len(),
+            );
+            body["document_errors_list_envelope"] = json!(envelope);
+            note.push_str(&format!("\nand {more} more"));
+        }
+        append(body, &note);
+    }
+}
+
+pub(super) fn append(body: &mut Value, note: &str) {
+    let text = body["text"].as_str().unwrap_or_default();
+    body["text"] = json!(format!("{text}\n\n{note}"));
+}
+
+pub(super) fn row(row: &crate::search_index::GrepMatch, text: &str, file: &str) -> String {
+    match &row.place {
+        Some(place) => format!("{file}:{}: {text} [{place}]", row.line),
+        None => format!("{}: {text}", row.line),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_grep_counts_but_never_opens_a_cloud_document_even_when_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::policy_path::policy_path(dir.path());
+        let cloud = root.join("cloud.docx");
+        std::fs::write(&cloud, b"PK\x03\x04needle").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let _cloud = aft_base::cloud_files::test_support::mark_cloud_only(&cloud);
+        let opens = crate::project_content::Probe::new(&root);
+        for path in [&root, &cloud] {
+            let req = serde_json::from_value(json!({
+                "id": "cloud-doc-grep", "command": "grep", "path": path, "pattern": "needle"
+            }))
+            .unwrap();
+            let result = super::super::handle_grep(&req, &ctx);
+            assert!(result.success, "{result:?}");
+            assert_eq!(result.data["cloud_only"]["count"], 1, "{result:?}");
+            assert_eq!(result.data["complete"], false, "{result:?}");
+            assert_eq!(result.data["total_matches"], 0, "{result:?}");
+        }
+        assert!(!opens.paths().contains(&cloud));
+    }
+}

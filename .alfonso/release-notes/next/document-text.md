@@ -1,1 +1,1 @@
-`read`, `outline` and `zoom` understand Word, Excel, PowerPoint, EPUB and email files: the text comes with line numbers, and lines like `── slide 3 ──` name the place.
+`read`, `outline`, `zoom` and `grep` understand PDF, Word, Excel, PowerPoint, EPUB and email files. Text comes with line numbers and places like page 4 or slide 3. In a Git repository, use `grep`'s `include` filter to search documents.

@@ -19,35 +19,9 @@ fn pdf(page_has_text: &[bool]) -> DocumentText {
 }
 
 #[test]
-fn document_pdf_fallback_with_no_reader_preserves_legacy_attachment() {
-    assert_eq!(
-        pdf_attachment(&Outcome::Error(DocumentError::NotSupported)),
-        Some(None)
-    );
-    if !Format::Pdf.has_reader() {
-        let root = tempfile::tempdir().unwrap();
-        let bytes = b"%PDF-1.7\nfake PDF\n";
-        let input = Input::prepare(Path::new("fake.pdf"), bytes, &mut &[][..], None)
-            .unwrap()
-            .unwrap();
-        let req = RawRequest {
-            id: "pdf".into(),
-            command: "read".into(),
-            lsp_hints: None,
-            session_id: None,
-            params: json!({"start_line":9}),
-        };
-        assert_eq!(
-            read(&req, root.path(), input).data,
-            super::super::handle_pdf_media(&req.id, bytes.to_vec()).data
-        );
-    }
-}
-
-#[test]
 fn document_pdf_fallback_distinguishes_scans_text_and_broken_readers() {
     let decide = |pages: &[bool]| pdf_attachment(&Outcome::Text(Arc::new(pdf(pages))));
-    assert_eq!(decide(&[false, false]), Some(Some(PDF_NO_TEXT.into())));
+    assert_eq!(decide(&[false, false]), Some(PDF_NO_TEXT.into()));
     assert_eq!(decide(&[false, true]), None);
     assert_eq!(decide(&[true]), None);
     for error in [
@@ -61,7 +35,7 @@ fn document_pdf_fallback_distinguishes_scans_text_and_broken_readers() {
     ] {
         assert_eq!(
             pdf_attachment(&Outcome::Error(error.clone())),
-            Some(Some(error.to_string()))
+            Some(error.to_string())
         );
     }
     assert_eq!(
@@ -76,12 +50,12 @@ fn document_pdf_fallback_ignores_markers_even_without_scan_gaps() {
     let mut blank = pdf(&[false, false]);
     blank.gaps.clear();
     let decision = pdf_attachment(&Outcome::Text(Arc::new(blank)));
-    assert_eq!(decision, Some(Some(PDF_NO_TEXT.into())));
+    assert_eq!(decision, Some(PDF_NO_TEXT.into()));
 
     let mut mixed = pdf(&[false, false]);
     mixed.gaps.pop();
     let decision = pdf_attachment(&Outcome::Text(Arc::new(mixed)));
-    assert_eq!(decision, Some(Some(PDF_NO_TEXT.into())));
+    assert_eq!(decision, Some(PDF_NO_TEXT.into()));
 }
 
 #[test]

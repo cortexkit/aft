@@ -17,6 +17,8 @@ calamine = "=0.41.0"
 cfb = "=0.17.0"
 flate2 = "1"
 html5ever = "0.38.0"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
 mail-parser = "=0.11.1"
 pdf_oxide = { version = "=0.3.82", default-features = false, features = ["legacy-crypto"] }
 quick-xml = "0.39.4"

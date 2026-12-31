@@ -1,7 +1,7 @@
 /// <reference path="../../bun-test.d.ts" />
 
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { deflateSync } from "node:zlib";
 import type { BridgePool } from "@cortexkit/aft-bridge";
 import type { ToolContext, ToolResult } from "@opencode-ai/plugin";
@@ -287,12 +287,18 @@ maybeDescribe("e2e read command", () => {
     );
   });
 
-  test("hoisted read tool preserves image and PDF attachments while using server text", async () => {
+  test("hoisted read preserves image and unreadable PDF attachments but returns readable PDF text", async () => {
     const h = await harness();
     const pngBytes = onePixelPng();
     const pdfBytes = Buffer.from("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n", "utf8");
     await writeFile(h.path("pixel.png"), pngBytes);
-    await writeFile(h.path("doc.pdf"), pdfBytes);
+    await writeFile(h.path("broken.pdf"), pdfBytes);
+    await writeFile(
+      h.path("doc.pdf"),
+      await readFile(
+        new URL("../../../../../crates/aft/tests/fixtures/document-two-pages.pdf", import.meta.url),
+      ),
+    );
 
     const image = await executeReadTool(h, { filePath: "pixel.png" });
     expect(withoutTrailingStatusBar(image.output)).toBe(
@@ -310,8 +316,8 @@ maybeDescribe("e2e read command", () => {
     expect(image.metadata?.isImage).toBe(true);
     expect(image.metadata?.isPdf).toBe(false);
 
-    const pdf = await executeReadTool(h, { filePath: "doc.pdf" });
-    expect(withoutTrailingStatusBar(pdf.output)).toBe(
+    const pdf = await executeReadTool(h, { filePath: "broken.pdf" });
+    expect(withoutTrailingStatusBar(pdf.output)).toContain(
       `Read PDF attachment (${pdfBytes.length} bytes).`,
     );
     expect(pdf.attachments).toEqual([
@@ -322,9 +328,14 @@ maybeDescribe("e2e read command", () => {
       },
     ]);
     expect(pdf.metadata?.preview).toBe(pdf.output);
-    expect(String(pdf.metadata?.filepath).endsWith("/doc.pdf")).toBe(true);
+    expect(String(pdf.metadata?.filepath).endsWith("/broken.pdf")).toBe(true);
     expect(pdf.metadata?.isImage).toBe(false);
     expect(pdf.metadata?.isPdf).toBe(true);
+
+    const text = await executeReadTool(h, { filePath: "doc.pdf" });
+    expect(text.output).toContain("── page 2 ──");
+    expect(text.output).toContain("A copper telescope");
+    expect(text.attachments ?? []).toEqual([]);
   });
 
   test("hoisted read tool throws missing-file errors from tool_call", async () => {

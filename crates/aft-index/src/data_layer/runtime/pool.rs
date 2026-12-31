@@ -27,6 +27,8 @@ pub(in crate::data_layer) enum Pool {
     Build,
     /// Meaning-search fill rounds, which mostly wait on an embedding backend.
     Fill,
+    /// One low-priority extraction at a time across all document roots.
+    Documents,
     /// Call-graph refreshes and rescans after edits: short, and wanted soon.
     Refresh,
     /// Filling a root's symbol cache from the store's records.
@@ -76,6 +78,7 @@ impl Pool {
         match self {
             Pool::Build => crate::data_layer::checkout::COLD_BUILD_CAP,
             Pool::Fill | Pool::Symbols => 2,
+            Pool::Documents => 1,
             Pool::Refresh => 4,
         }
     }
@@ -83,11 +86,13 @@ impl Pool {
     fn state(self) -> &'static parking_lot::Mutex<PoolState> {
         static BUILD: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
         static FILL: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
+        static DOCUMENTS: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
         static REFRESH: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
         static SYMBOLS: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
         match self {
             Pool::Build => &BUILD,
             Pool::Fill => &FILL,
+            Pool::Documents => &DOCUMENTS,
             Pool::Refresh => &REFRESH,
             Pool::Symbols => &SYMBOLS,
         }

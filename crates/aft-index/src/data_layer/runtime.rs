@@ -385,7 +385,7 @@ impl Runner {
             Pool::Build if request_id == BUILD_REQUEST => Turn::Build {
                 waiters: Arc::clone(&self.waiters),
             },
-            Pool::Build | Pool::Fill | Pool::Symbols => Turn::InOrder,
+            Pool::Build | Pool::Fill | Pool::Symbols | Pool::Documents => Turn::InOrder,
         }
     }
 
@@ -570,6 +570,7 @@ fn wake_paused_fills(lane: String) {
 /// itself and the handle that starts it.
 struct Work {
     checkout: Arc<Checkout>,
+    documents: documents::Fill,
     runner: Runner,
     missing_sources: parking_lot::Mutex<MissingSources>,
     stopped: AtomicBool,
@@ -2143,6 +2144,7 @@ impl DataCheckout {
                 executor: parking_lot::Mutex::new(executor),
             },
             checkout,
+            documents: documents::Fill::default(),
             building: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
             build_tasks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2832,6 +2834,8 @@ fn record(work: &Arc<Work>, root: &Path, paths: &[PathBuf]) -> usize {
             work.checkout.root().display()
         );
         work.compare_after_failed_recording();
+    } else {
+        work.documents_changed();
     }
     relative_paths.len()
 }
@@ -3374,6 +3378,7 @@ pub fn memory_figure_walks_for_test() -> usize {
 pub mod publication_fixture;
 
 mod busy_retry;
+mod documents;
 mod gap_retry;
 mod own_turn;
 pub(in crate::data_layer) mod pool;

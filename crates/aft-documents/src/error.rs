@@ -21,7 +21,7 @@ pub enum DocumentError {
     ReaderEnded {
         what: String,
     },
-    /// This version of AFT doesn't read this format.
+    /// The reader doesn't support this variant of the format.
     NotSupported,
 }
 

@@ -35,6 +35,7 @@ aft-base = { path = "../aft-base", version = "0.86.0" }
 aft-net = { path = "../aft-net", version = "0.86.0" }
 aft-compress = { path = "../aft-compress", version = "0.86.0" }
 aft-db = { path = "../aft-db", version = "0.86.0" }
+aft-documents = { path = "../aft-documents", version = "0.86.0" }
 aft-edit = { path = "../aft-edit", version = "0.86.0" }
 aft-parse = { path = "../aft-parse", version = "0.86.0" }
 aft-store = { path = "../aft-store", version = "0.86.0" }

@@ -9,6 +9,9 @@ mod cache;
 mod error;
 mod format;
 pub(crate) mod html;
+#[doc(hidden)]
+pub mod list_storage;
+mod normalize;
 mod package;
 pub mod process;
 pub mod readers;
@@ -16,6 +19,7 @@ mod text;
 
 pub use error::DocumentError;
 pub use format::{Format, HEAD_BYTES};
+pub use normalize::nfc;
 pub use process::DocumentReader;
 pub use text::{DocumentText, Gap, GapKind, Locator, Part, PartKind, TextBuilder};
 

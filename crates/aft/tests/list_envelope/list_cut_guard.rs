@@ -194,7 +194,10 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
 /// Checks if a surface's command matches the file containing the discovered cut.
 fn surface_matches_file(command: &str, file: &str) -> bool {
     match command {
-        "grep" => file == "commands/grep.rs" || file == "subc_format.rs",
+        "grep" => matches!(
+            file,
+            "commands/grep.rs" | "commands/grep/documents.rs" | "subc_format.rs"
+        ),
         "glob" => file == "commands/glob.rs" || file == "subc_format.rs",
         "conflicts" => file == "commands/conflicts/render.rs",
         "callgraph" => file == "data_layer/callgraph_store_adapter.rs" || file == "subc_format.rs",
