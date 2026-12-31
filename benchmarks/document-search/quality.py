@@ -193,6 +193,8 @@ def evaluate(binary, workdir, dataset, language, limit):
                 stats[f"{name}_five"] += any(map(correct, results))
             band = overlap_band(question, text)
             stats[f"queries_{band}"] += 1
+            if not any(map(correct, actual)):
+                stats[f"top_five_misses_{band}"] += 1
             if not actual or not correct(actual[0]):
                 stats[f"misses_{band}"] += 1
                 stats["misses_no_rows"] += not actual
