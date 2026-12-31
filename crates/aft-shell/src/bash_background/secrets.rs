@@ -297,9 +297,12 @@ fn resolve_remote_https(
             env.get("DEVELOPER_DIR")
                 .map(std::ffi::OsString::from)
                 .or_else(|| {
-                    (!crate::shell_env_provider::removals(env)
-                        .iter()
-                        .any(|name| name == "DEVELOPER_DIR"))
+                    // A sandboxed command starts from a clean environment, so
+                    // it doesn't see the choice that AFT itself runs with.
+                    (plan.local_secret_without_sandbox()
+                        && !crate::shell_env_provider::removals(env)
+                            .iter()
+                            .any(|name| name == "DEVELOPER_DIR"))
                     .then(|| std::env::var_os("DEVELOPER_DIR"))
                     .flatten()
                 })

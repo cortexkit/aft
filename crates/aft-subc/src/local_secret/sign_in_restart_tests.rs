@@ -10,6 +10,7 @@ use aft_net::secret_proxy::tests::{Server as HttpsServer, TestUpstream, K1};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -218,7 +219,11 @@ fn root() -> tempfile::TempDir {
     let workspace =
         Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../target/scratch");
     fs::create_dir_all(&workspace).unwrap();
-    let root = tempfile::tempdir_in(workspace.canonicalize().unwrap()).unwrap();
+    // Fixture trust is given only to a folder that nobody else can open.
+    let root = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(workspace.canonicalize().unwrap())
+        .unwrap();
     for folder in ["home/.ssh", "project", "storage"] {
         fs::create_dir_all(root.path().join(folder)).unwrap();
     }

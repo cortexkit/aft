@@ -98,6 +98,12 @@ impl OtherGit {
                     Path::new(std::str::from_utf8(&output.stdout).unwrap().trim())
                         .starts_with(developer)
                 );
+                // The command gets this Xcode; AFT itself runs with another choice.
+                fs::write(
+                    root.join(PROVIDER_EXPORT),
+                    json!({"DEVELOPER_DIR": developer}).to_string(),
+                )
+                .unwrap();
             }
             Self::FakeHomebrew => self.prepare_fake(root),
         }
@@ -106,7 +112,10 @@ impl OtherGit {
     pub(super) fn owner_env(&self, root: &Path) -> Vec<(String, String)> {
         let (first, developer) = match self {
             Self::Homebrew => (Some("/opt/homebrew/bin"), None),
-            Self::Xcode(path) => (Some("/usr/bin"), Some(path.clone())),
+            Self::Xcode(_) => (
+                Some("/usr/bin"),
+                Some(PathBuf::from("/Library/Developer/CommandLineTools")),
+            ),
             Self::FakeHomebrew => (None, Some(root.join("fake-developer"))),
         };
         let mut env = Vec::new();
@@ -126,7 +135,7 @@ impl OtherGit {
     }
 
     pub(super) fn configure_provider(&self, root: &Path, config: &mut aft_engine::config::Config) {
-        if !matches!(self, Self::FakeHomebrew) {
+        if matches!(self, Self::Homebrew) {
             return;
         }
         config.shell.env_provider = Some(aft_engine::config::ShellEnvProvider {
@@ -138,7 +147,9 @@ impl OtherGit {
             timeout_ms: 2000,
             watch: vec![],
         });
-        config.sandbox.read_deny.push(root.join(DENIED_SENTINEL));
+        if matches!(self, Self::FakeHomebrew) {
+            config.sandbox.read_deny.push(root.join(DENIED_SENTINEL));
+        }
     }
 
     fn prepare_fake(&self, root: &Path) {
