@@ -174,18 +174,23 @@ fn rss(pid: u32) -> u64 {
 }
 
 fn reader_rss(pid: u32) -> u64 {
-    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+    let Ok(processes) = fs::read_dir("/proc") else {
         return 0;
     };
-    tasks
+    processes
         .filter_map(Result::ok)
-        .filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
-        .flat_map(|children| {
-            children
-                .split_whitespace()
-                .filter_map(|id| id.parse().ok())
-                .map(rss)
-                .collect::<Vec<_>>()
+        .filter_map(|process| {
+            let child = process.file_name().to_str()?.parse().ok()?;
+            let status = fs::read_to_string(process.path().join("status")).ok()?;
+            let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"))?;
+            if parent.trim().parse::<u32>().ok()? != pid {
+                return None;
+            }
+            let command = fs::read(process.path().join("cmdline")).ok()?;
+            command
+                .split(|&byte| byte == 0)
+                .any(|arg| arg == b"--aft-document-reader")
+                .then(|| rss(child))
         })
         .max()
         .unwrap_or(0)
