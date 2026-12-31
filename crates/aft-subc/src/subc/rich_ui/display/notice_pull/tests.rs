@@ -109,7 +109,7 @@ async fn notice_announcement_is_published_before_the_runner_receives_the_hint() 
         .receiver
         .try_recv()
         .expect("runner received the hint");
-    assert_eq!(send.request["params"]["text"], text);
+    assert_eq!(send.request["params"]["prompt"], text);
     let ids = bus.ready.lock().clone();
     assert_eq!(ids.len(), 1);
     let bytes = writer
