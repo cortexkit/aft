@@ -1591,10 +1591,6 @@ async fn send_first_read(
         &mut HashMap::new(),
         &mut HashMap::new(),
         &mut 1,
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        &mut HashMap::new(),
         |request, ctx| aft_tools::commands::read::handle_read(&request, ctx),
         &DeferredResponseSender {
             entries,
