@@ -18,6 +18,7 @@ pub fn command_may_run_checker(command: &str) -> bool {
             | "edit_symbol"
             | "batch"
             | "apply_patch"
+            | "hashline_edit"
             | "inline_symbol"
             | "extract_function"
             | "move_symbol"

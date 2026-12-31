@@ -18,8 +18,10 @@ OPERATION
 of that path. A tagged read retains only the rows it shows, so each line address
 must be within the read result. Gap addresses also require the adjacent rows,
 and `REM` and `MV` require a whole-file tagged read. Tags rotate after a mutation;
-read the file again before a follow-up patch. An edit response can show a tag for
-changed context, but it may not retain all rows needed by the next operation.
+use the new tag and the returned line numbers for a follow-up patch, or read the
+file again if you need rows the response did not show. Line-tag edits use the same
+formatter and full-checker settings as `patch`; when a file is formatted, the
+returned tag and line numbers describe the formatted file.
 
 ## Addresses
 
