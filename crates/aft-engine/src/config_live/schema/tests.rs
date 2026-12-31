@@ -569,7 +569,7 @@ fn config_settings_approved_titles_and_harness_copies() {
         ("/properties/github/title", "GitHub"),
         (
             "/properties/bash/properties/worker_wait_max_ms/title",
-            "Maximum subagent wait (milliseconds)",
+            "Longest wait of a worker (milliseconds)",
         ),
         (
             "/properties/index/properties/roots/items/properties/path/title",
@@ -1090,7 +1090,7 @@ fn config_settings_sandbox_close_cortexkit_data_is_live_and_raise_only() {
         setting["title"],
         "Keep file tools out of the CortexKit data folder"
     );
-    assert_eq!(setting["description"], "When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder.");
+    assert_eq!(setting["description"], "When on, file tools refuse every path in the CortexKit data folder. An agent can still read its own command output, worker checkouts and the staging folder.");
     assert_eq!(setting["type"], "boolean");
     assert_eq!(setting["default"], false);
     assert_eq!(setting["x-ck-level"], "advanced");
