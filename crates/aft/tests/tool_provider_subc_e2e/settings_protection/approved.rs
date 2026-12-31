@@ -11,8 +11,8 @@ pub(in crate::tool_provider_subc_e2e) async fn approved_old_names_count_without_
         let (home, program): (PathBuf, PathBuf) = serde_json::from_str(&case).unwrap();
         return starts_protected(&home, &program).await;
     }
-    let program = small_binary();
-    let (_temp, home, _project) = hermetic_home();
+    let program = fixture_binary::small_aft_binary(&aft_binary::source_binary());
+    let (_temp, home, _project) = fresh_hermetic_home();
     // The scripted approval provider requires the executable name to start
     // with `ckdev-`. Keep the copy in the writable fixture for runner cleanup.
     let binary = home.join("tmp/ckdev-settings-test");

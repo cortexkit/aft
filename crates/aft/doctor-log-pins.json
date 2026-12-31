@@ -1,6 +1,6 @@
 {
   "aft": 14,
-  "aft-base": 105,
+  "aft-base": 104,
   "aft-compress": 1,
   "aft-db": 54,
   "aft-edit": 130,
@@ -14,7 +14,7 @@
   "aft-parse": 7,
   "aft-shell": 337,
   "aft-store": 3,
-  "aft-subc": 395,
+  "aft-subc": 388,
   "aft-tokenizer": 0,
   "aft-tools": 85
 }
