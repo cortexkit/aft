@@ -36,8 +36,9 @@ fn document_grep_measure() {
         let mut aft = AftProcess::spawn();
         let started = Instant::now();
         configure_grep(&mut aft, &root, true, &[]);
+        let cache = aft.cache_dir().join("aft");
         loop {
-            let ready = aft_documents::list_storage::load(aft.cache_dir(), &root)
+            let ready = aft_documents::list_storage::load(&cache, &root)
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .is_some_and(|list| {
                     list["entries"]
@@ -50,7 +51,7 @@ fn document_grep_measure() {
             assert!(
                 started.elapsed() < Duration::from_secs(240),
                 "background document list never reached {count} entries in {}",
-                aft.cache_dir().display()
+                cache.display()
             );
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -144,7 +145,7 @@ fn document_grep_measure_git_code_parity() {
             replies.push(serde_json::to_vec(&response).unwrap());
             assert_eq!(response["total_matches"], 1, "{response}");
             assert!(
-                !aft.cache_dir().join("documents").exists(),
+                !aft.cache_dir().join("aft/documents").exists(),
                 "ordinary Git grep accessed the document cache"
             );
         }

@@ -167,7 +167,7 @@ fn document_grep_never_uses_saved_text_after_its_path_is_denied() {
     let mut aft = AftProcess::spawn();
     configure_grep(&mut aft, root.path(), false, &[]);
     assert_eq!(grep(&mut aft, "violet", json!({}))["total_matches"], 1);
-    assert!(std::fs::read_dir(aft.cache_dir().join("documents"))
+    assert!(std::fs::read_dir(aft.cache_dir().join("aft/documents"))
         .unwrap()
         .any(|entry| { entry.unwrap().file_name().as_encoded_bytes().len() == 2 }));
     configure_grep(&mut aft, root.path(), false, &[&closed]);
