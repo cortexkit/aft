@@ -277,7 +277,7 @@ fn pictures_drawings_and_undecodable_letters_are_not_blank_pages() {
 #[test]
 fn encrypted_pdfs_with_an_empty_opening_password_read_but_locked_ones_do_not() {
     fn encrypted(password: &str) -> Vec<u8> {
-        let mut editor = DocumentEditor::open_from_bytes(simple_pdf()).unwrap();
+        let mut editor = DocumentEditor::from_bytes(simple_pdf()).unwrap();
         let config = EncryptionConfig::new(password, "fixture owner password")
             .with_algorithm(EncryptionAlgorithm::Rc4_128)
             .with_permissions(Permissions {

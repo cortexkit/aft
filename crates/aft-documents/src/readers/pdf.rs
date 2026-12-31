@@ -28,7 +28,7 @@ fn read_until(
         });
     }
     let (doc, count) = recover(|| {
-        let doc = PdfDocument::open_from_bytes(bytes.to_vec()).map_err(|error| match error {
+        let doc = PdfDocument::from_bytes(bytes.to_vec()).map_err(|error| match error {
             pdf_oxide::Error::EncryptedPdf => DocumentError::Protected,
             _ => damaged("PDF header or cross-reference table"),
         })?;
