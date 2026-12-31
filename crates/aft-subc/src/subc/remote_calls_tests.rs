@@ -233,6 +233,8 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
             let channel = u16::try_from(index + 1).unwrap();
             let corr = u64::from(channel) * 2;
             let mut bind = bind(channel, REMOTE, scope, "tool_provider");
+            bind["consumer_capabilities"] =
+                json!(["held-reply/v1", "tool-result/v1", "call-yield/v1"]);
             if index == 7 {
                 bind.as_object_mut().unwrap().remove("scope");
             }
@@ -271,6 +273,8 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
             let channel = 40 + index as u16;
             let corr = u64::from(channel) * 2;
             let mut bind = bind(channel, REMOTE, scope, "tool_provider");
+            bind["consumer_capabilities"] =
+                json!(["held-reply/v1", "tool-result/v1", "call-yield/v1"]);
             if let Some(principal) = principal {
                 bind["principal"] = principal;
             } else {

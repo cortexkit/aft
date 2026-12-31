@@ -205,7 +205,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
             String::from_utf8_lossy(&ack.body)
         );
         let mut call = json!({
-            "name": "read", "arguments": {"path":"note.txt"},
+            "name": "read", "preset": "head", "arguments": {"path":"note.txt"},
         });
         if harness == "pi" {
             call["op"] = json!("tool.call");
@@ -214,7 +214,12 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
         }
         send(&mut daemon, FrameType::Request, channel, 1, 21, call).await;
         let reply = receive(&mut daemon, channel, 21).await;
-        assert_eq!(reply.header.ty, FrameType::Response);
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
         let result: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(result["isError"], false, "{harness}: {result}");
         replies.push(reply);
