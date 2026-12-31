@@ -13,7 +13,6 @@ use std::path::Path;
 mod held_release;
 #[path = "call_yield_test/personal.rs"]
 mod personal;
-pub(super) use personal::{bind_personal, hand_back_personal_bash};
 
 const SESSION: &str = "yield-session";
 const OTHER_SESSION: &str = "yield-other-session";
@@ -365,7 +364,7 @@ async fn read_pid(path: &Path) -> i32 {
 
 /// A command that records its shell's pid, prints a line, then runs until
 /// `release` exists.
-pub(super) fn held_command(pid: &Path, release: &Path) -> String {
+fn held_command(pid: &Path, release: &Path) -> String {
     format!(
         "echo $$ > '{}'; echo started; {}; echo released",
         pid.display(),

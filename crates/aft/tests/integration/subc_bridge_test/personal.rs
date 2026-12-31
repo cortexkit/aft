@@ -72,7 +72,7 @@ async fn bind_chat(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn bind_chat_configured(
+pub(in crate::subc_bridge_test) async fn bind_chat_configured(
     stream: &mut tokio::net::TcpStream,
     root: &std::path::Path,
     channel: u16,

@@ -3030,8 +3030,8 @@ fn subc_bridge_repeat_breaker_uses_shared_transport_fixture() {
 }
 
 #[test]
-fn subc_bridge_repeat_breaker_steers_bash_on_every_answer_path() {
-    repeat_breaker::run_bash_answer_paths();
+fn subc_bridge_repeat_breaker_steers_rewritten_and_finished_personal_bash() {
+    repeat_breaker::run_personal_bash_answer_paths();
 }
 
 #[test]
