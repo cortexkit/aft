@@ -97,6 +97,27 @@ fn document_search_finds_pattern_beside_multilingual_question_and_names_unreadab
         .contains("Couldn't search these documents:"));
 }
 
+#[test]
+fn document_search_includes_a_named_external_folder_without_a_borrowed_index() {
+    let session = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let root = external.path();
+    fs::write(
+        root.join("contract.docx"),
+        word_with_body("The lease deposit is paid."),
+    )
+    .unwrap();
+    fs::write(root.join("notes.txt"), "The lease deposit is refundable.\n").unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, session.path(), false, &[]);
+    for query in ["lease", "lease deposit"] {
+        let reply = search(&mut aft, json!({"path": root, "query": query, "top_k":5}));
+        assert_eq!(reply["semantic_status"], "external_unindexed", "{reply}");
+        assert_eq!(reply["result_count"], 2, "{reply}");
+        assert_eq!(reply["results"][1]["lane"], "document", "{reply}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "optimised warm-corpus document search timing"]

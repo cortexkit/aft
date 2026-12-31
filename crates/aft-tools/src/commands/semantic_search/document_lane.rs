@@ -615,7 +615,7 @@ impl GrepPage {
         project: &Path,
         source: &'static str,
     ) -> Option<Self> {
-        let documents = active().filter(|documents| documents.has_hits())?;
+        active().filter(|documents| documents.has_hits())?;
         let text_hits: Vec<_> = match ranked {
             Some(ranked) => ranked
                 .iter()
@@ -623,13 +623,37 @@ impl GrepPage {
                 .collect(),
             None => matches.iter().map(|line| (line, None)).collect(),
         };
-        let page = documents.page(text_hits, |_| true, request);
+        Self::from_text(
+            request,
+            text_hits,
+            |_| true,
+            project,
+            |(line, ranked)| {
+                let value = ranked.map_or_else(
+                    || grep_match_to_json(line, source),
+                    |file| ranked_file_to_json(file, source),
+                );
+                (line, value)
+            },
+        )
+    }
+
+    pub(super) fn from_text<'a, T>(
+        request: ValidatedPageRequest,
+        rows: impl IntoIterator<Item = T>,
+        exact: impl Fn(&T) -> bool,
+        project: &Path,
+        render: impl Fn(T) -> (&'a GrepMatch, Value),
+    ) -> Option<Self> {
+        let documents = active().filter(|documents| documents.has_hits())?;
+        let page = documents.page(rows, exact, request);
         let mut out = snippet_bounds::BudgetedText::new(snippet_bounds::SEARCH_MAX_OUTPUT_BYTES);
         let mut results = Vec::new();
         let mut shown = 0;
         for (index, item) in page.rows.into_iter().enumerate() {
             let (value, printed) = match item {
-                Item::Text((line, ranked)) => {
+                Item::Text(item) => {
+                    let (line, value) = render(item);
                     let file = line.file.strip_prefix(project).unwrap_or(&line.file);
                     let separator = if out.is_empty() { "" } else { "\n\n" };
                     let printed =
@@ -638,10 +662,6 @@ impl GrepPage {
                             aft_base::windows_path::display_path_text(file),
                             line.line
                         )) && snippet_bounds::push_snippet_lines(&mut out, index, &line.line_text);
-                    let value = ranked.map_or_else(
-                        || grep_match_to_json(line, source),
-                        |file| ranked_file_to_json(file, source),
-                    );
                     (value, printed)
                 }
                 Item::Document(id) => {

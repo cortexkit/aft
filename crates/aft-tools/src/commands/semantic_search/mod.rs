@@ -2086,13 +2086,17 @@ fn handle_external_unindexed_fallback(
         external_exact::IdentifierTerms::from_query(&params.query, public_query(req))
             .filter(|_| file.is_none())
     {
+        let documents = document_lane::active();
         let outcome = external_exact::sweep(
             external_root,
             &terms,
             None,
             params.include_tests,
             Instant::now() + grep_executor::fallback_walk_budget(),
-            |path| folder_scope::can_read_external_member(req, ctx, path),
+            |path| {
+                documents.as_ref().is_none_or(|docs| !docs.contains(path))
+                    && folder_scope::can_read_external_member(req, ctx, path)
+            },
         );
         if search_cancellation_requested() {
             return cancelled_search_response(req);
@@ -2105,12 +2109,23 @@ fn handle_external_unindexed_fallback(
             params.offset,
             top_k,
         );
-        return external_fallback_response(
+        let mixed = paging::parse_public_page_request(&req.params)
+            .ok()
+            .and_then(|request| {
+                document_lane::GrepPage::from_text(
+                    request,
+                    &outcome.hits,
+                    |hit| hit.is_exact(),
+                    &display_root,
+                    |hit| (&hit.grep, hit.row_json()),
+                )
+            });
+        return response::external_fallback_response(
             req,
             params,
             shape,
             external_root,
-            ExternalFallbackBody {
+            response::ExternalFallbackBody {
                 results: reply.results,
                 text: reply.text,
                 walk_truncated: !outcome.fully_covered(),
@@ -2121,7 +2136,8 @@ fn handle_external_unindexed_fallback(
                 fully_degraded: false,
                 envelope: reply.envelope,
                 exact_sweep: Some(reply.summary),
-            },
+            }
+            .with_mixed(mixed, params.offset),
         );
     }
     let compiled = match pattern_compile::compile(
@@ -2166,7 +2182,11 @@ fn handle_external_unindexed_fallback(
     let grep_params = grep_executor::GrepParams {
         include: Vec::new(),
         exclude: Vec::new(),
-        max_results: top_k,
+        max_results: if document_lane::active().is_some_and(|documents| documents.has_hits()) {
+            params.offset.saturating_add(top_k)
+        } else {
+            top_k
+        },
         path_exclusion: grep_path_exclusion(params.include_tests || file.is_some()),
     };
     let result = waits::timed(waits::SearchWait::Grep, || {
@@ -2192,12 +2212,17 @@ fn handle_external_unindexed_fallback(
         result.engine_capped,
         result.walk_truncated || result.skipped_foreign_mounts > 0,
     );
-    external_fallback_response(
+    let mixed = paging::parse_public_page_request(&req.params)
+        .ok()
+        .and_then(|request| {
+            document_lane::GrepPage::build(request, &result.matches, None, &display_root, "literal")
+        });
+    response::external_fallback_response(
         req,
         params,
         shape,
         external_root,
-        ExternalFallbackBody {
+        response::ExternalFallbackBody {
             results: result_values,
             text,
             walk_truncated: result.walk_truncated,
@@ -2207,70 +2232,8 @@ fn handle_external_unindexed_fallback(
             fully_degraded: false,
             envelope,
             exact_sweep: None,
-        },
-    )
-}
-
-/// Results of an external search that had no usable borrowed index.
-struct ExternalFallbackBody {
-    results: Vec<serde_json::Value>,
-    text: String,
-    /// The scan stopped before covering the project.
-    walk_truncated: bool,
-    more_available: bool,
-    engine_capped: bool,
-    fully_degraded: bool,
-    envelope: Option<ListEnvelope>,
-    /// Coverage record of an identifier's exact-occurrence sweep.
-    exact_sweep: Option<serde_json::Value>,
-}
-
-fn external_fallback_response(
-    req: &RawRequest,
-    params: &SemanticSearchParams,
-    shape: &QueryShape,
-    external_root: &Path,
-    body: ExternalFallbackBody,
-) -> Response {
-    let text = body.text;
-
-    let mut warnings = vec![format!(
-        "No AFT index exists for {} — returning a bounded lexical scan (no semantic ranking). Open a session in that project for full indexed search.",
-        aft_base::windows_path::display_path_text(folder_scope::folder().as_deref().unwrap_or(external_root))
-    )];
-    if body.walk_truncated {
-        warnings.push(
-            "Lexical scan stopped early (file-count or time budget reached); results may be incomplete.".to_string(),
-        );
-    }
-
-    let mut extras = external_response_extras(external_root, &ExternalBorrowMetadata::default())
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    if let Some(envelope) = &body.envelope {
-        crate::list_surfaces::search::attach_projected_search_envelope(&mut extras, envelope);
-    }
-    if let Some(summary) = body.exact_sweep {
-        extras.insert("exact_sweep".to_string(), summary);
-    }
-    search_response(
-        req,
-        SearchResponseParts {
-            query: &params.query,
-            interpreted_as: "literal",
-            query_kind: query_kind_label(shape.kind),
-            semantic_status: "external_unindexed",
-            status: "ready",
-            complete: !body.walk_truncated,
-            text,
-            results: body.results,
-            more_available: body.more_available,
-            engine_capped: body.engine_capped,
-            fully_degraded: body.fully_degraded,
-            warnings,
-            extras,
-        },
+        }
+        .with_mixed(mixed, params.offset),
     )
 }
 

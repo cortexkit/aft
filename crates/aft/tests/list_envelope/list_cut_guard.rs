@@ -206,6 +206,7 @@ fn surface_matches_file(command: &str, file: &str) -> bool {
         "search" => {
             file == "commands/semantic_search/mod.rs"
                 || file == "commands/semantic_search/document_lane.rs"
+                || file == "commands/semantic_search/response.rs"
                 || file == "commands/semantic_search/exact_lane.rs"
                 || file == "commands/semantic_search/exact_lane/fallback_files.rs"
                 || file == "search_state/request_files.rs"
