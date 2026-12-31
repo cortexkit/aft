@@ -428,6 +428,7 @@ describe("grep and aft_search structured results", () => {
     };
     const text = "Budget.xlsx:14: | 12 | Rent | [Budget!B12]";
     const { tools } = hoisted(() => ({ ...grepReply, matches: [match], text }), { grep: true });
+    markNested();
     const result = await run(tools.get("grep")!, { pattern: "Rent" }, NESTED);
     expect(result.structuredContent?.matches).toEqual([match]);
     expect(result.content).toEqual([{ type: "text", text }]);
