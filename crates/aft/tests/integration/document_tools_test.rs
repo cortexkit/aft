@@ -307,13 +307,11 @@ fn document_tools_extract_real_word_powerpoint_and_epub_files() {
     }
     let folder = send(json!({"id":"folder-doc", "command":"outline", "directory":dir.path()}));
     let text = folder["text"].as_str().unwrap();
-    assert!(
-        text.contains("slides.pptx") && text.contains("1 slide"),
-        "{folder}"
-    );
-    assert!(!text.contains("Milestones"), "{folder}");
     // Reading a document doesn't give an unindexed folder a file stamp. A
     // folder outline can identify the format, but must not hash it for a title.
+    assert!(text.contains("slides.pptx  PowerPoint"), "{folder}");
+    assert!(!text.contains("1 slide"), "{folder}");
+    assert!(!text.contains("Milestones"), "{folder}");
     assert!(text.contains("atlas.epub  EPUB"), "{folder}");
     assert!(!text.contains("Star atlas"), "{folder}");
     let array = send(
