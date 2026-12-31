@@ -155,6 +155,7 @@ fn release_shell(
         if let Err(error) = release.write_all(b"run\n") {
             let task_id = &task.task_id;
             crate::slog_warn!("background task {task_id} bootstrap release failed: {error}");
+            return false;
         }
     }
     true
@@ -1094,6 +1095,7 @@ impl BgTaskRegistry {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let proof_deadline =
             (task.started + hard_kill.limit()).min(Instant::now() + Duration::from_secs(10));
+        let mut started = false;
         let released = loop {
             let mut state = task
                 .lock_state()
@@ -1106,6 +1108,7 @@ impl BgTaskRegistry {
                     if let Some(released) =
                         crate::local_secret::program_input::release_step(child, proof_deadline)
                     {
+                        started = released;
                         break released;
                     }
                     // Stop and the watchdog need the same task lock while
@@ -1114,11 +1117,15 @@ impl BgTaskRegistry {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 }
-                break release_shell(child, &task, &workdir, command, shell);
+                started = release_shell(child, &task, &workdir, command, shell);
+                break true;
             } else {
                 break false;
             }
         };
+        if started {
+            super::super::note_command_started();
+        }
         if released {
             bootstrap_gate.disarm();
         }
@@ -1501,6 +1508,9 @@ impl BgTaskRegistry {
             }
         };
 
+        if !defer_bootstrap {
+            super::super::note_command_started();
+        }
         if defer_bootstrap {
             if let Some(pid) = runtime.child_pid {
                 metadata.child_pid = Some(pid);
@@ -1724,6 +1734,7 @@ impl BgTaskRegistry {
             };
             if released {
                 bootstrap_guard.armed = false;
+                super::super::note_command_started();
             }
         }
 

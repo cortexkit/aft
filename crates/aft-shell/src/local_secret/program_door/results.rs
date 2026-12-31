@@ -67,8 +67,8 @@ impl StartAudit {
     }
 }
 
-/// A report is owned by the daemon that observed the answer, not by the
-/// listener or its supervisor. Dropping it before handoff means no exec was possible.
+/// A report is owned by the daemon that observed the answer. It is consumed by
+/// the first start outcome, or by a drop before successful handoff.
 pub struct OnceReport(Option<Box<dyn FnOnce(StartOutcome) + Send>>);
 
 impl OnceReport {
@@ -322,6 +322,26 @@ pub fn read_results(storage: &Path, task_id: &str) -> Vec<StartResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn once_report_sends_the_observed_outcome_or_refusal_on_drop() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for outcome in [
+            StartOutcome::Executed,
+            StartOutcome::ApprovedNotExecuted,
+            StartOutcome::OutcomeUnknown,
+        ] {
+            let tx = tx.clone();
+            OnceReport::new(move |actual| tx.send(actual).unwrap()).finish(outcome);
+            assert_eq!(rx.try_recv().unwrap(), outcome);
+            assert!(rx.try_recv().is_err());
+        }
+        drop(OnceReport::new(move |actual| tx.send(actual).unwrap()));
+        assert_eq!(
+            rx.into_iter().collect::<Vec<_>>(),
+            [StartOutcome::ApprovedNotExecuted]
+        );
+    }
 
     #[test]
     fn program_door_results_ignore_incomplete_and_mismatched_files_and_hide_open() {
