@@ -803,7 +803,6 @@ mod daemon {
         fn set(&mut self, form: Option<&Form>) {
             self.module = None;
             let mut user = json!({
-                "storage_dir": self.data_home.join("aft"),
                 "indexes": {"trigram": true, "semantic": false, "callgraph": true},
                 "disabled_tools": [],
             });

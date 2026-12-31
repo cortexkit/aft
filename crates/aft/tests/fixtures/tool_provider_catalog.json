@@ -1178,7 +1178,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -5755,7 +5756,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -7910,7 +7912,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -10049,7 +10052,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -11308,7 +11312,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -16169,7 +16174,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -18466,7 +18472,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -20747,7 +20754,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",

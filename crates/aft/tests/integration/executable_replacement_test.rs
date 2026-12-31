@@ -50,7 +50,7 @@ impl Daemon {
     ) -> Self {
         use std::os::unix::process::CommandExt;
 
-        write_pin_config(home, storage, "off", shim_binary);
+        write_pin_config(home, "off", shim_binary);
         let listener = write_connection_file(root).await;
         let child = Command::new(binary)
             .arg("--subc")
@@ -121,34 +121,32 @@ fn quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
-async fn configure(aft: &mut Daemon, home: &Path, project: &Path, storage: &Path, mode: &str) {
-    configure_with_shim_binary(aft, home, project, storage, mode, None).await;
+async fn configure(aft: &mut Daemon, home: &Path, project: &Path, mode: &str) {
+    configure_with_shim_binary(aft, home, project, mode, None).await;
 }
 
 async fn configure_with_shim_binary(
     aft: &mut Daemon,
     home: &Path,
     project: &Path,
-    storage: &Path,
     mode: &str,
     shim_binary: Option<&Path>,
 ) {
-    write_pin_config(home, storage, mode, shim_binary);
+    write_pin_config(home, mode, shim_binary);
     crate::test_helpers::service_peer::publish_user_config(&mut aft.stream).await;
     aft.epoch += 1;
     bind_route_at_epoch(&mut aft.stream, project, aft.epoch).await;
 }
 
-fn write_pin_config(home: &Path, storage: &Path, mode: &str, shim_binary: Option<&Path>) {
+fn write_pin_config(home: &Path, mode: &str, shim_binary: Option<&Path>) {
     let config_dir = home.join("config/cortexkit");
     std::fs::create_dir_all(&config_dir).unwrap();
     let mut config = json!({
-        "storage_dir": storage,
         "indexes": { "trigram": false, "semantic": false, "callgraph": false },
         "github": { "shim": true },
         "git": { "co_author": "off" },
         "sandbox": { "profile": { "head": mode } },
-        "bash": { "background": true, "rewrite": true, "shell": "/bin/bash" },
+        "bash": { "background": true, "rewrite": true },
     });
     if let Some(binary) = shim_binary {
         config["gh_shim"] = json!({ "binary_path": binary });
@@ -266,7 +264,7 @@ async fn pinned_executable_daemon_creates_pin_and_removes_it_on_clean_exit() {
     let deploy = root.join("aft-deploy");
     copy_and_warm_aft(&deploy);
     let mut aft = Daemon::spawn(&deploy, &root, &home, &storage).await;
-    configure(&mut aft, &home, &project, &storage, "off").await;
+    configure(&mut aft, &home, &project, "off").await;
     let pins = pin_directories(&storage);
     assert_eq!(pins.len(), 1, "{pins:?}");
     aft.shutdown().await;
@@ -322,7 +320,7 @@ async fn pinned_executable_real_server_survives_binary_replacement_and_cleans_de
     assert!(built.status.success(), "{built:?}");
 
     let mut aft = Daemon::spawn(&deploy, &root, &home, &storage).await;
-    configure(&mut aft, &home, &project, &storage, "off").await;
+    configure(&mut aft, &home, &project, "off").await;
     let pins = pin_directories(&storage);
     assert_eq!(pins.len(), 1, "{pins:?}");
     let first_pin = pins[0].clone();
@@ -362,7 +360,6 @@ async fn pinned_executable_real_server_survives_binary_replacement_and_cleans_de
         &mut aft,
         &home,
         &project,
-        &storage,
         &deploy,
         &pinned_image,
         &original,
@@ -380,7 +377,7 @@ async fn pinned_executable_real_server_survives_binary_replacement_and_cleans_de
     assert!(output.contains("\"shim_version\""), "{shim:?}");
     assert!(!output.contains("REPLACEMENT_IMAGE"), "{shim:?}");
 
-    configure(&mut aft, &home, &project, &storage, "strict").await;
+    configure(&mut aft, &home, &project, "strict").await;
     let native = foreground(
         &mut aft,
         &format!(
@@ -417,7 +414,7 @@ async fn pinned_executable_real_server_survives_binary_replacement_and_cleans_de
     let other_deploy = root.join("aft-other");
     copy_and_warm_aft(&other_deploy);
     let mut other = Daemon::spawn(&other_deploy, &root, &home, &storage).await;
-    configure(&mut other, &home, &project, &storage, "off").await;
+    configure(&mut other, &home, &project, "off").await;
     assert_eq!(pin_directories(&storage).len(), 2);
     assert_eq!(std::fs::read_link(&gh).unwrap(), pinned_image);
     let original_again = foreground(&mut aft, "gh --shim-version").await;
@@ -452,7 +449,7 @@ async fn pinned_executable_real_server_survives_binary_replacement_and_cleans_de
     assert!(first_pin.exists(), "crash unexpectedly removed the pin");
 
     let mut restarted = Daemon::spawn(&other_deploy, &root, &home, &storage).await;
-    configure(&mut restarted, &home, &project, &storage, "off").await;
+    configure(&mut restarted, &home, &project, "off").await;
     assert!(!first_pin.exists(), "a dead server's pin was retained");
     assert_eq!(pin_directories(&storage).len(), 1);
     restarted.shutdown().await;

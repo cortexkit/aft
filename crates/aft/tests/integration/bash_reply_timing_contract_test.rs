@@ -2136,7 +2136,9 @@ fn a02_exit_to_reply_samples(enforce_cadence: bool) {
         {
             tokio::time::sleep(Duration::from_millis(gap_ms)).await;
             let pidfile = h.project.path().join(format!("wrapper-{i}.pid"));
+            let armed = h.project.path().join(format!("wrapper-{i}.armed"));
             let observer_file = pidfile.clone();
+            let observer_armed = armed.clone();
             let observer_tasks = session_tasks_dir(&h.runner_task_storage(), SESSION_ID);
             let observer = std::thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(15);
@@ -2172,6 +2174,8 @@ fn a02_exit_to_reply_samples(enforce_cadence: bool) {
                 let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
                 assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
                 let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
+                // A slow observer must not miss the exit it is timing.
+                std::fs::write(observer_armed, "").unwrap();
                 let mut event = libc::pollfd {
                     fd: file.as_raw_fd(),
                     events: libc::POLLIN,
@@ -2184,8 +2188,9 @@ fn a02_exit_to_reply_samples(enforce_cadence: bool) {
                 (pid, exited)
             });
             let command = format!(
-                "printf '%s' \"$PPID\" > {}; sleep 0.1; printf audit-ok",
-                shell_quote(&pidfile)
+                "printf '%s' \"$PPID\" > {}; sleep 0.1; while [ ! -e {} ]; do sleep 0.01; done; printf audit-ok",
+                shell_quote(&pidfile),
+                shell_quote(&armed)
             );
             let corr = 901 + i as u64;
             send_tool_call(

@@ -258,6 +258,7 @@ impl Session {
         };
         assert_eq!(health["status"], status);
         let detail = health["detail"].as_str().unwrap();
+        assert_eq!(detail.matches(" is damaged (").count(), 1, "{detail}");
         // Each part of AFT names the file in the spelling it was given, and
         // Windows' temporary folder has a short and a long one.
         let shown = detail
@@ -368,9 +369,24 @@ async fn cannot_be_opened(damage: Damage) {
     let probe = fs::read_to_string(fixture.root.join("probe.txt")).unwrap();
     assert_eq!(probe, "alpha\nbeta\n");
     assert!(!fixture.root.join("ran.txt").exists());
-    // One line for the damage, and nothing else repeats SQLite's words.
     let lines = log_lines(&fixture, &["is damaged", "malformed", "not a database"]);
-    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("the database is damaged; edits and commands"))
+            .count(),
+        1,
+        "{lines:#?}"
+    );
+    // Opening the project can also log why it could not read the recorded
+    // project identity. That does not add another damage notice to health.
+    assert!(
+        lines.iter().all(
+            |line| line.contains("the database is damaged; edits and commands")
+                || line.contains("legacy pin unreadable (aft.db busy): identity provisional")
+        ),
+        "{lines:#?}"
+    );
     drop(session);
     assert_eq!(fixture.checksum(), before);
     for name in fixture.files() {
@@ -435,7 +451,23 @@ fn damaged_database_page_met_late_refuses_only_the_calls_that_need_it() {
             session.works(tool, &fixture).await;
         }
         let lines = log_lines(&fixture, &["is damaged"]);
-        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(
+                    |line| line.contains("a part of the database is damaged; calls that need it")
+                )
+                .count(),
+            1,
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().all(|line| line
+                .contains("a part of the database is damaged; calls that need it")
+                || (line.contains("native sandbox failed before command execution")
+                    && line.contains(PART_REFUSAL))),
+            "{lines:#?}"
+        );
     });
 }
 

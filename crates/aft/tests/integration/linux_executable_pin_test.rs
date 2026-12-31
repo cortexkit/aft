@@ -12,12 +12,11 @@ pub(super) async fn check_shell_pin_protection(
     aft: &mut Daemon,
     home: &Path,
     project: &Path,
-    storage: &Path,
     deploy: &Path,
     pin: &Path,
     original: &Metadata,
 ) {
-    configure(aft, home, project, storage, "strict").await;
+    configure(aft, home, project, "strict").await;
     let ready = project.join("task-image-alias");
     let before = pin.metadata().unwrap();
     let task = call_with_permissions(aft, json!({
@@ -119,7 +118,7 @@ pub(super) async fn check_shell_pin_protection(
         ),
         "starting shell tasks touched the deployed executable"
     );
-    configure(aft, home, project, storage, "off").await;
+    configure(aft, home, project, "off").await;
 }
 
 #[tokio::test]
@@ -140,8 +139,8 @@ async fn pinned_executable_linux_concurrent_daemons_share_the_complete_pin() {
         Daemon::spawn(&deploy, &first_root, &home, &storage),
         Daemon::spawn(&deploy, &second_root, &home, &storage),
     );
-    configure(&mut first, &home, &project, &storage, "off").await;
-    configure(&mut second, &home, &project, &storage, "off").await;
+    configure(&mut first, &home, &project, "off").await;
+    configure(&mut second, &home, &project, "off").await;
     let pins = pin_directories(&storage);
     assert_eq!(pins.len(), 2);
     let pin = fs::read_link(pins[0].join("shims/gh")).unwrap();
@@ -199,7 +198,7 @@ async fn pinned_executable_linux_shell_keeps_the_gh_shim_refusal() {
         Some(&real_gh),
     )
     .await;
-    configure_with_shim_binary(&mut aft, &home, &project, &storage, "off", Some(&real_gh)).await;
+    configure_with_shim_binary(&mut aft, &home, &project, "off", Some(&real_gh)).await;
 
     let result = foreground(&mut aft, "gh --shim-version").await;
     aft.shutdown().await;
@@ -267,7 +266,7 @@ async fn pinned_executable_linux_peer_replay_keeps_a_starting_shell_shim() {
         assert_eq!(stream.read_u8().await.unwrap(), b'1');
     };
     let limit = Duration::from_secs(30);
-    configure(&mut first, &home, &project, &storage, "off").await;
+    configure(&mut first, &home, &project, "off").await;
     tokio::time::timeout(limit, checkpoint(&first_replayed))
         .await
         .unwrap();
@@ -293,7 +292,7 @@ async fn pinned_executable_linux_peer_replay_keeps_a_starting_shell_shim() {
         assert_eq!(before["status"], "starting", "{before:?}");
         assert!(before["child_pid"].is_null(), "{before:?}");
         assert!(shim.exists(), "missing held shell shim: {shim:?}");
-        configure(&mut peer, &home, &project, &storage, "off").await;
+        configure(&mut peer, &home, &project, "off").await;
         checkpoint(&peer_replayed).await;
         let after = read_task();
         let shim_retained = shim.exists();

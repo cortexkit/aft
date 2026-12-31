@@ -38,7 +38,7 @@ async fn pinned_executable_app_daemon_survives_replacement_and_restores_its_pin(
     std::os::unix::fs::symlink(app.join(PROGRAM), &start).unwrap();
 
     let mut aft = Daemon::spawn(&start, &root, &home, &storage).await;
-    configure(&mut aft, &home, &project, &storage, "off").await;
+    configure(&mut aft, &home, &project, "off").await;
     let pins = pin_directories(&storage);
     assert_eq!(pins.len(), 1, "{pins:?}");
     let pinned = pins[0].join(APP);
@@ -52,7 +52,7 @@ async fn pinned_executable_app_daemon_survives_replacement_and_restores_its_pin(
     std::fs::rename(&next, &app).unwrap();
 
     for mode in ["off", "strict"] {
-        configure(&mut aft, &home, &project, &storage, mode).await;
+        configure(&mut aft, &home, &project, mode).await;
         assert_shim_runs(&mut aft, mode).await;
         std::fs::remove_file(pinned.join("Contents/Info.plist")).unwrap();
         assert_shim_runs(&mut aft, &format!("{mode}, damaged pin")).await;
@@ -131,7 +131,7 @@ async fn assert_commands_cannot_change_launchers(root: &Path, form: &str, progra
     std::os::unix::fs::symlink(program, &start).unwrap();
     let mut aft = Daemon::spawn(&start, root, &home, &storage).await;
     for mode in ["standard", "strict"] {
-        configure(&mut aft, &home, &project, &storage, mode).await;
+        configure(&mut aft, &home, &project, mode).await;
         let pin = pin_directories(&storage).remove(0);
         let pinned = std::fs::read_link(pin.join("shims/gh")).unwrap();
         let others: &[PathBuf] = if form == "app" {
@@ -168,7 +168,7 @@ async fn pinned_executable_app_update_keeps_the_pin_of_a_running_task() {
     std::os::unix::fs::symlink(app.join(PROGRAM), &start).unwrap();
 
     let mut old = Daemon::spawn(&start, &root, &home, &storage).await;
-    configure(&mut old, &home, &project, &storage, "strict").await;
+    configure(&mut old, &home, &project, "strict").await;
     let task = call_with_permissions(
         &mut old,
         json!({
@@ -206,7 +206,7 @@ async fn pinned_executable_app_update_keeps_the_pin_of_a_running_task() {
     old.shutdown().await;
     assert!(old_pin.join(APP).join(PROGRAM).is_file());
     let mut new = Daemon::spawn(&start, &root, &home, &storage).await;
-    configure(&mut new, &home, &project, &storage, "strict").await;
+    configure(&mut new, &home, &project, "strict").await;
     let mut pins = pin_directories(&storage);
     assert_eq!(pins.len(), 2, "{pins:?}");
     pins.retain(|pin| *pin != old_pin);
@@ -223,7 +223,7 @@ async fn pinned_executable_app_update_keeps_the_pin_of_a_running_task() {
     let _ = std::fs::remove_dir_all(image);
     new.shutdown().await;
     let mut last = Daemon::spawn(&start, &root, &home, &storage).await;
-    configure(&mut last, &home, &project, &storage, "off").await;
+    configure(&mut last, &home, &project, "off").await;
     assert!(!old_pin.exists(), "the pin outlived its last task");
     last.shutdown().await;
     assert!(pin_directories(&storage).is_empty());

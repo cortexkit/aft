@@ -200,10 +200,29 @@ fn personal_disabled_tool_is_hidden_and_refused_at_dispatch() {
                 assert_eq!(reply.header.ty, FrameType::Error);
                 let reply: Value = serde_json::from_slice(&reply.body).unwrap();
                 assert_eq!(reply["code"], "tool_disabled", "{reply}");
-                // Editing the file alone does not replace the service's view.
-                std::fs::write(&user_config, r#"{ "disabled_tools": [] }"#).unwrap();
+                if corr == 412 {
+                    // This setting stays unchanged in the running module even
+                    // when the service offers an updated settings view.
+                    std::fs::write(&user_config, r#"{ "disabled_tools": [] }"#).unwrap();
+                    service_peer::publish_user_config_requiring_restart(&mut stream).await;
+                }
             }
-            service_peer::publish_user_config(&mut stream).await;
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+        bridge_dispatch,
+    );
+
+    // The service starts a fresh module with the new view after the refusal.
+    run_subc_bridge_production_test_with_user_config(
+        "personal_disabled_tool_is_enabled_after_module_restart",
+        Duration::from_secs(30),
+        r#"{ "disabled_tools": [] }"#,
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            std::fs::write(root1.join("private.txt"), "not sent to the chat\n").unwrap();
             bind_chat(
                 &mut stream,
                 &root1,

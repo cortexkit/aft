@@ -20,7 +20,7 @@ pub struct ServiceResponder {
     scope_watch_exhausted: bool,
     watches: HashSet<u64>,
     settings_generation: u64,
-    pending_settings: HashMap<Option<String>, u64>,
+    pending_settings: HashMap<Option<String>, (u64, bool)>,
     project_files: HashMap<String, PathBuf>,
     scopes: Vec<ScopeStamp>,
 }
@@ -41,9 +41,17 @@ impl ServiceResponder {
     /// Announce a settings delivery and require AFT to acknowledge it before
     /// the driver tests a bind that depends on the new view.
     pub fn settings_changed(&mut self, project: Option<String>) -> Frame {
+        self.announce_settings(project, false)
+    }
+
+    pub fn user_settings_changed_requiring_restart(&mut self) -> Frame {
+        self.announce_settings(None, true)
+    }
+
+    fn announce_settings(&mut self, project: Option<String>, require_restart: bool) -> Frame {
         self.settings_generation += 1;
         self.pending_settings
-            .insert(project.clone(), self.settings_generation);
+            .insert(project.clone(), (self.settings_generation, require_restart));
         let mut change = ConfigChanged::new(self.settings_generation, vec![]);
         change.project_id = project;
         Frame::build(
@@ -113,7 +121,7 @@ impl ServiceResponder {
             "config.get" => self.config_get(body),
             "config.applied" => {
                 let applied: ConfigAppliedRequest = serde_json::from_value(body).unwrap();
-                let generation = self
+                let (generation, require_restart) = self
                     .pending_settings
                     .remove(&applied.project_id)
                     .expect("announced settings delivery");
@@ -121,11 +129,16 @@ impl ServiceResponder {
                     (applied.generation, applied.attempt),
                     (generation, generation)
                 );
-                assert!(
-                    applied.result.is_ack(),
-                    "fixture settings rejected: {:?}",
-                    applied.reasons
-                );
+                if require_restart {
+                    assert!(!applied.result.is_ack());
+                    assert_eq!(applied.reasons, ["settings_require_restart"]);
+                } else {
+                    assert!(
+                        applied.result.is_ack(),
+                        "fixture settings rejected: {:?}",
+                        applied.reasons
+                    );
+                }
                 (FrameType::Response, json!(ConfigAppliedReply::new()))
             }
             "config.modules" => (
@@ -219,7 +232,10 @@ impl ServiceResponder {
                 layers.push(snapshot);
             }
         }
-        let pending = self.pending_settings.get(&request.project_id).copied();
+        let pending = self
+            .pending_settings
+            .get(&request.project_id)
+            .map(|(generation, _)| *generation);
         let mut view = ConfigView::new(
             pending.unwrap_or_default(),
             effective,

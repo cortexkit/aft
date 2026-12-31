@@ -99,8 +99,23 @@ pub(crate) async fn serve_project_config(stream: &mut TcpStream) {
 }
 
 pub(crate) async fn publish_user_config(stream: &mut TcpStream) {
-    let change = with_peer(stream, |peer| peer.responder.settings_changed(None))
-        .expect("registered settings peer");
+    publish_user_config_change(stream, |service| service.settings_changed(None)).await;
+}
+
+pub(crate) async fn publish_user_config_requiring_restart(stream: &mut TcpStream) {
+    publish_user_config_change(
+        stream,
+        ServiceResponder::user_settings_changed_requiring_restart,
+    )
+    .await;
+}
+
+async fn publish_user_config_change(
+    stream: &mut TcpStream,
+    change: impl FnOnce(&mut ServiceResponder) -> Frame,
+) {
+    let change =
+        with_peer(stream, |peer| change(&mut peer.responder)).expect("registered settings peer");
     write_frame(stream, &change).await.unwrap();
     serve_until(stream, |body| body["op"] == "config.applied").await;
 }
