@@ -1,6 +1,11 @@
 //! Reuse or construct a query embedder for the index being searched.
 
+use super::{telemetry, try_read_with_budget, INTERACTIVE_ARTIFACT_READ_BUDGET};
 use super::{waits, AppContext, EmbeddingModel, QueryBudget};
+use crate::commands::data_search::{DataMeaning, MeaningIndex};
+use crate::config::SemanticBackend;
+use crate::semantic_index::SemanticIndexFingerprint;
+use crate::synapse_embed::SynapseIdentity;
 
 #[cfg(test)]
 #[path = "query_embedding_tests.rs"]
@@ -51,25 +56,91 @@ fn precomputed_query_vector(query: &str) -> Option<Vec<f32>> {
     })
 }
 
+#[derive(Default)]
+pub(super) struct QueryProducer {
+    pub pin: Option<SynapseIdentity>,
+    pub fastembed: bool,
+}
+
+impl QueryProducer {
+    pub fn of(fingerprint: Option<&SemanticIndexFingerprint>) -> Self {
+        Self {
+            pin: fingerprint.and_then(SemanticIndexFingerprint::synapse_default_pin),
+            fastembed: fingerprint.is_some_and(|fp| fp.backend == "fastembed"),
+        }
+    }
+}
+
+/// Embed for the producer on the same snapshot that search will read.
+pub(super) fn embed_query_for_data(
+    query: &str,
+    ctx: &AppContext,
+    meaning: &DataMeaning,
+) -> Result<Vec<f32>, String> {
+    let _cost = telemetry::CostPhase::start("embedding");
+    let producer = QueryProducer {
+        pin: meaning.synapse_default_pin().cloned(),
+        fastembed: meaning.uses_fastembed(),
+    };
+    embed_query_for_dimension(
+        query,
+        ctx,
+        MeaningIndex::Data(meaning).dimension(),
+        producer,
+    )
+}
+
+pub(super) fn embed_query(query: &str, ctx: &AppContext) -> Result<Vec<f32>, String> {
+    let _cost = telemetry::CostPhase::start("embedding");
+    #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
+    crate::semantic_index::observe_query_embedding_phase("embed_query_entry");
+    let (dimension, producer) = {
+        let index = try_read_with_budget(ctx.semantic_index(), INTERACTIVE_ARTIFACT_READ_BUDGET)
+            .ok_or_else(|| {
+                format!(
+                    "semantic index remained busy beyond {}ms",
+                    INTERACTIVE_ARTIFACT_READ_BUDGET.as_millis()
+                )
+            })?;
+        index.as_ref().map_or_else(
+            || (None, QueryProducer::default()),
+            |index| {
+                (
+                    MeaningIndex::Snapshot(index).dimension(),
+                    QueryProducer::of(index.fingerprint()),
+                )
+            },
+        )
+    };
+    embed_query_for_dimension(query, ctx, dimension, producer)
+}
+
 pub(super) fn embed_query_for_dimension(
     query: &str,
     ctx: &AppContext,
     index_dimension: Option<usize>,
-    pin: Option<&crate::synapse_embed::SynapseIdentity>,
+    producer: QueryProducer,
 ) -> Result<Vec<f32>, String> {
-    // A vector prepared for another root has no proof it used this index's pin.
-    if pin.is_none() {
+    let semantic_config = ctx.config().semantic.clone();
+    let pin = producer.pin.as_ref();
+    let builtin_code = producer.fastembed
+        && semantic_config.backend == SemanticBackend::Synapse
+        && semantic_config.synapse_builtin_fallback
+        && semantic_config.model.is_empty();
+    // A vector prepared for another root has no proof it used this plane's
+    // Synapse pin or the built-in embedder that replaced Synapse here.
+    if pin.is_none() && !builtin_code {
         if let Some(query_vector) = precomputed_query_vector(query) {
             check_query_dimension(&query_vector, index_dimension)?;
             return Ok(query_vector);
         }
     }
-    let semantic_config = ctx.config().semantic.clone();
     let query_budget = QueryBudget::from_config(&semantic_config);
     let needs_model = |model: Option<&EmbeddingModel>| {
         model.is_none_or(|model| {
             !model.uses_api_key_reference(semantic_config.api_key.as_ref())
                 || pin.is_some_and(|pin| !model.uses_synapse_default_pin(pin))
+                || (builtin_code && model.backend() != SemanticBackend::Fastembed)
         })
     };
     let mut unused_model = None;
@@ -87,7 +158,11 @@ pub(super) fn embed_query_for_dimension(
         // Building the query model (loading it, or reaching the backend) is
         // part of the first query's embedding wait.
         let constructed_model = waits::timed(waits::SearchWait::Embed, || {
-            EmbeddingModel::from_config_for_pinned_query(&semantic_config, pin)
+            if builtin_code {
+                EmbeddingModel::from_builtin_code_model_for_query(&semantic_config)
+            } else {
+                EmbeddingModel::from_config_for_pinned_query(&semantic_config, pin)
+            }
         });
         #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
         crate::semantic_index::observe_query_embedding_phase("model_construction_end");

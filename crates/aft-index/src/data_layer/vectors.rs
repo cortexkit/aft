@@ -92,6 +92,7 @@ const MAX_IDENTITY_STRING: usize = 4096;
 pub struct Producer {
     model: ModelIdentity,
     caps: EmbedTextCaps,
+    fastembed: bool,
     synapse_default_pin: Option<Arc<crate::synapse_embed::SynapseIdentity>>,
 }
 
@@ -122,6 +123,7 @@ impl Producer {
                 chunk_template: fingerprint.chunking_version,
             },
             caps: fingerprint.embed_text_caps,
+            fastembed: fingerprint.backend == "fastembed",
             synapse_default_pin: fingerprint.synapse_default_pin().map(Arc::new),
         }
     }
@@ -140,6 +142,7 @@ impl Producer {
         Self {
             model,
             caps: EmbedTextCaps::default(),
+            fastembed: false,
             synapse_default_pin: None,
         }
     }
@@ -913,6 +916,7 @@ pub struct MeaningSnapshot {
     members: Arc<Members>,
     root: PathBuf,
     dimensions: usize,
+    fastembed: bool,
     synapse_default_pin: Option<Arc<crate::synapse_embed::SynapseIdentity>>,
 }
 
@@ -954,12 +958,17 @@ impl MeaningSnapshot {
             members: Arc::new(Members::empty(view, Generation::EMPTY)),
             root: view.root().to_path_buf(),
             dimensions: 0,
+            fastembed: false,
             synapse_default_pin: None,
         }
     }
 
     pub(super) fn synapse_default_pin(&self) -> Option<&crate::synapse_embed::SynapseIdentity> {
         self.synapse_default_pin.as_deref()
+    }
+
+    pub(super) fn uses_fastembed(&self) -> bool {
+        self.fastembed
     }
 
     /// How much of the view this generation covers.
@@ -1699,6 +1708,7 @@ impl VectorPlane {
             members,
             root: view.root().to_path_buf(),
             dimensions: self.producer.model.dimensions as usize,
+            fastembed: self.producer.fastembed,
             synapse_default_pin: self.producer.synapse_default_pin.clone(),
         })
     }
@@ -1723,6 +1733,7 @@ impl VectorPlane {
             members,
             root: view.root().to_path_buf(),
             dimensions: self.producer.model.dimensions as usize,
+            fastembed: self.producer.fastembed,
             synapse_default_pin: self.producer.synapse_default_pin.clone(),
         })
     }
@@ -3360,6 +3371,7 @@ mod tests {
                 chunk_template: 2,
             },
             caps: EmbedTextCaps::default(),
+            fastembed: false,
             synapse_default_pin: None,
         }
     }

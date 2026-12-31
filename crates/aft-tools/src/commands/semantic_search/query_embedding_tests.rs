@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use aft_engine::test_bridge::display_data::test_config_file::write;
 use serde_json::{json, Value};
 
-use super::embed_query_for_dimension;
+use super::{embed_query_for_dimension, QueryProducer};
 use crate::config::Config;
 use crate::config_live::{self, ConfigSources, ReloadOutcome, TierSource};
 use crate::config_resolve::{resolve_config, ConfigTier};
@@ -72,7 +72,8 @@ fn standalone_query_uses_new_env_key_after_live_reload() {
     });
     config_live::finish_configure(&ctx, true);
 
-    let search_embedding = |text| embed_query_for_dimension(text, &ctx, Some(2), None);
+    let search_embedding =
+        |text| embed_query_for_dimension(text, &ctx, Some(2), QueryProducer::default());
     assert_eq!(search_embedding("before reload").unwrap(), [1.0, 0.0]);
 
     std::fs::write(&user_path, settings(NEW_VAR)).unwrap();
@@ -144,7 +145,9 @@ fn query_uses_current_instruction_after_reload_and_reconfigure() {
         assert!(response.success, "configure failed: {:?}", response.data);
     };
     let search = || {
-        let vector = embed_query_for_dimension("cache probe", &ctx, Some(2), None).unwrap();
+        let vector =
+            embed_query_for_dimension("cache probe", &ctx, Some(2), QueryProducer::default())
+                .unwrap();
         assert_eq!(vector, [1.0, 0.0]);
         ctx.semantic_embedding_model()
             .lock()

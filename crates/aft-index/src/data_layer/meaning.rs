@@ -30,7 +30,7 @@ use super::status::MeaningOff;
 use super::vectors::{Coverage, FillBudget, FillProgress, MeaningSnapshot, Producer, VectorPlane};
 use crate::config::{SemanticBackend, SemanticBackendConfig};
 use crate::ort_install::managed::{late_onnx_runtime_for_backend, WAITING_FOR_RUNTIME};
-use crate::semantic_index::SemanticEmbeddingModel;
+use crate::semantic_index::{model::EmbeddingSelection, SemanticEmbeddingModel};
 
 /// Files whose vectors one fill job publishes together: a round of the
 /// fill, and the step in which searches see its progress.
@@ -184,6 +184,8 @@ pub(crate) struct Meaning {
     /// checkout has not checked admission yet. Take this before `plane` if
     /// both are needed.
     config: Mutex<Option<ConfiguredMeaning>>,
+    /// Discovery holds no local model and never runs on the query path.
+    model_probe: Mutex<ModelProbe>,
     /// The paths whose files a fill must not embed.
     read_deny: Arc<aft_base::read_deny::Live>,
     /// The plane for `config`, made by the first fill round under it.
@@ -226,6 +228,178 @@ struct ConfiguredMeaning {
     /// An admission recheck for the same backend configuration keeps this revision.
     revision: u64,
     backend: Option<SemanticBackendConfig>,
+}
+
+const MODEL_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiscoveredModel {
+    Synapse(String, crate::synapse_embed::SynapseIdentity),
+    Builtin,
+}
+
+#[derive(Default)]
+struct ModelProbe {
+    checked_at: Option<std::time::Instant>,
+    current: Option<(DiscoveredModel, EmbeddingSelection)>,
+    candidate: Option<DiscoveredModel>,
+}
+
+impl ModelProbe {
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.current.is_none()
+            || self
+                .checked_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= MODEL_RECHECK)
+    }
+
+    fn observe(
+        &mut self,
+        now: std::time::Instant,
+        result: Result<EmbeddingSelection, String>,
+    ) -> Result<bool, String> {
+        self.checked_at = Some(now);
+        let selection = match result {
+            Ok(selection) => selection,
+            Err(error) => {
+                self.candidate = None;
+                return if self.current.is_some() {
+                    Ok(false)
+                } else {
+                    Err(error)
+                };
+            }
+        };
+        let found = match selection.discovered_model() {
+            Some((model, pin)) => DiscoveredModel::Synapse(model, pin),
+            None => DiscoveredModel::Builtin,
+        };
+        let changed = self
+            .current
+            .as_ref()
+            .is_some_and(|(current, _)| *current != found);
+        if changed && self.candidate.as_ref() != Some(&found) {
+            // While the engine is starting its list can be incomplete. Require
+            // a second matching answer before replacing the current producer.
+            self.candidate = Some(found);
+            return Ok(false);
+        }
+        self.candidate = None;
+        self.current = Some((found, selection));
+        Ok(changed)
+    }
+}
+
+#[cfg(test)]
+mod model_probe_tests {
+    use super::*;
+    use crate::semantic_index::{
+        local_embedding_provider::LocalEmbeddingProvider, SemanticIndexFingerprint,
+    };
+    use crate::synapse_embed::pause_test_support::{
+        models_list_code_sample, with_changing_synapse_catalog, START,
+    };
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    struct TwoDimensions;
+
+    impl LocalEmbeddingProvider for TwoDimensions {
+        fn embed(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+            Ok(vec![vec![1.0, 0.0]; texts.len()])
+        }
+    }
+
+    #[test]
+    fn synapse_code_model_switches_both_ways_without_rekeying_on_a_list_failure() {
+        let reply = AtomicUsize::new(0);
+        with_changing_synapse_catalog(
+            move || match reply.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 | 7 | 8 => models_list_code_sample(false),
+                3 => json!({"result":{"models":"unreadable"}}),
+                _ => models_list_code_sample(true),
+            },
+            Arc::new(AtomicU64::new(START)),
+            START,
+            |_| unreachable!("embedding should not be refused"),
+            |mut config, _requests| {
+                // The fixture only accepts one connection. Keep its route open
+                // even while the selected model does not use Synapse.
+                config.model = "bekko-embedding-a25m".into();
+                let _route = EmbeddingSelection::resolve(&config, None).unwrap();
+                config.model.clear();
+                config.synapse_builtin_fallback = true;
+                let local = SemanticIndexFingerprint::for_config_dimension(
+                    &SemanticBackendConfig::default(),
+                    2,
+                );
+                let fingerprint = |selection: &EmbeddingSelection| {
+                    let mut model = if matches!(selection, EmbeddingSelection::BuiltinForCode) {
+                        assert_eq!(
+                            selection.effective_config(&config).model,
+                            "all-MiniLM-L6-v2"
+                        );
+                        SemanticEmbeddingModel::from_local_provider_for_test(
+                            Box::new(TwoDimensions),
+                            config.route_project_root.clone().unwrap(),
+                        )
+                    } else {
+                        SemanticEmbeddingModel::from_selection(&config, selection.clone(), false)
+                            .unwrap()
+                    };
+                    model.fingerprint(&config).unwrap()
+                };
+                let mut probe = ModelProbe::default();
+                let mut now = Instant::now();
+                let mut engine = None;
+                for (round, changed) in [false, false, false, false, true, false, false, true]
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert!(probe.due(now));
+                    let answer = EmbeddingSelection::resolve(&config, None);
+                    assert_eq!(
+                        answer.is_err(),
+                        round == 2,
+                        "round {round}: {:?}",
+                        answer.as_ref().err()
+                    );
+                    assert_eq!(
+                        probe.observe(now, answer).unwrap(),
+                        changed,
+                        "round {round}"
+                    );
+                    assert!(!probe.due(now));
+                    now += MODEL_RECHECK;
+                    let (_, current) = probe.current.as_ref().unwrap();
+                    let actual = fingerprint(current);
+                    match round {
+                        4 => {
+                            assert_eq!(actual.backend, "synapse");
+                            assert_eq!(
+                                actual.synapse_default_pin().unwrap().fingerprint,
+                                "62b20d3a03d6e17a6022925dc3c5da4766bc89b1e11233d8c5c10d146871b37c"
+                            );
+                            assert_ne!(
+                                Producer::from_fingerprint(&actual).model(),
+                                Producer::from_fingerprint(&local).model()
+                            );
+                            engine = Some(actual);
+                        }
+                        5 | 6 => assert_eq!(&actual, engine.as_ref().unwrap()),
+                        _ => {
+                            assert_eq!(actual, local);
+                            assert_eq!(
+                                Producer::from_fingerprint(&actual).model(),
+                                Producer::from_fingerprint(&local).model()
+                            );
+                        }
+                    }
+                }
+            },
+        );
+    }
 }
 
 /// How long a read-only plane serves the generation it read before it looks
@@ -302,6 +476,7 @@ impl Meaning {
         });
         // Clear the old state while still holding config so a new round
         // cannot install a plane only to have it cleared here.
+        *lock(&self.model_probe) = ModelProbe::default();
         *lock(&self.plane) = None;
         *lock(&self.failure) = None;
         *lock(&self.progress) = None;
@@ -434,8 +609,61 @@ impl Meaning {
 
     pub(super) fn synapse_lane(&self) -> Option<String> {
         self.config()
-            .filter(|(_, config)| config.backend == crate::config::SemanticBackend::Synapse)
+            .filter(|(_, config)| {
+                config.backend == SemanticBackend::Synapse && !self.builtin_code_model()
+            })
             .map(|(_, config)| config.model)
+    }
+
+    pub(super) fn builtin_code_model(&self) -> bool {
+        matches!(
+            &lock(&self.model_probe).current,
+            Some((DiscoveredModel::Builtin, _))
+        )
+    }
+
+    fn auto_synapse(config: &SemanticBackendConfig) -> bool {
+        config.backend == SemanticBackend::Synapse && config.model.is_empty()
+    }
+
+    pub(super) fn model_probe_due(&self) -> bool {
+        lock(&self.config)
+            .as_ref()
+            .and_then(|current| current.backend.as_ref())
+            .is_some_and(Self::auto_synapse)
+            && lock(&self.model_probe).due(std::time::Instant::now())
+    }
+
+    fn embedding_selection(
+        &self,
+        config: &SemanticBackendConfig,
+        revision: u64,
+    ) -> Result<Option<EmbeddingSelection>, String> {
+        if !Self::auto_synapse(config) {
+            return EmbeddingSelection::resolve(config, None).map(Some);
+        }
+        if lock(&self.model_probe).due(std::time::Instant::now()) {
+            let result = EmbeddingSelection::resolve(config, None);
+            let current = lock(&self.config);
+            if !current
+                .as_ref()
+                .is_some_and(|config| config.revision == revision)
+            {
+                return Ok(None);
+            }
+            let mut probe = lock(&self.model_probe);
+            if probe.observe(std::time::Instant::now(), result)? {
+                // Vectors remain stored under the model that produced them.
+                // Only the active plane is replaced, as on a config change.
+                *lock(&self.plane) = None;
+                self.filled
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        Ok(lock(&self.model_probe)
+            .current
+            .as_ref()
+            .map(|(_, selection)| selection.clone()))
     }
 
     /// How meaning search stands for `view`, the checkout's current view
@@ -800,12 +1028,13 @@ impl Meaning {
                 .as_ref()
                 .filter(|configured| configured.revision == revision)
                 .map(|configured| Arc::clone(&configured.plane));
-            if let Some(plane) = existing {
-                match plane.fill_waiting() {
-                    Ok(false) => return Round::Done,
-                    Ok(true) => {}
-                    Err(error) => return Round::from_write_error(error),
-                }
+            let up_to_date = match existing.as_ref().map(|plane| plane.fill_waiting()) {
+                Some(Ok(false)) => true,
+                Some(Err(error)) => return Round::from_write_error(error),
+                _ => false,
+            };
+            if up_to_date && !self.model_probe_due() {
+                return Round::Done;
             }
             *model = None;
             #[cfg(any(test, feature = "test-support"))]
@@ -837,10 +1066,21 @@ impl Meaning {
             }
             #[cfg(feature = "test-hooks")]
             hold_model_creation_for_exit_test();
-            match SemanticEmbeddingModel::from_config(config) {
-                Ok(loaded) => *model = Some((config.clone(), loaded)),
+            let selection = match self.embedding_selection(config, revision) {
+                Ok(Some(selection)) => selection,
+                Ok(None) => return Round::More,
                 Err(error) => {
                     return Round::Failed(self.failure(checkout.root(), error, Some(config)))
+                }
+            };
+            if up_to_date && existing.is_some_and(|plane| self.is_current_plane(&plane)) {
+                return Round::Done;
+            }
+            let effective = selection.effective_config(config).into_owned();
+            match SemanticEmbeddingModel::from_selection(config, selection, false) {
+                Ok(loaded) => *model = Some((config.clone(), loaded)),
+                Err(error) => {
+                    return Round::Failed(self.failure(checkout.root(), error, Some(&effective)))
                 }
             }
         }

@@ -384,6 +384,8 @@ pub enum SynapseEmbeddingError {
     InvalidConnectionFile(String),
     /// Synapse has models, but marks none as the default for embedding.
     MissingModel,
+    /// A successful models.list found no installed, admitted code embedder.
+    NoCodeModel,
     /// This computer cannot search by meaning, and nothing is broken.
     Off(MeaningOff),
     DaemonUnavailable(String),
@@ -428,6 +430,7 @@ impl fmt::Display for SynapseEmbeddingError {
             Self::MissingModel => formatter.write_str(
                 "The meaning-search service has no model selected. Use exact search or ask the person to select a model."
             ),
+            Self::NoCodeModel => formatter.write_str(aft_base::semantic_status::BUILTIN_CODE_MODEL_NOTE),
             Self::Off(off) => formatter.write_str(off.reason()),
             Self::DaemonUnavailable(error) => {
                 write!(formatter, "synapse_daemon_unavailable: {error}")
@@ -598,6 +601,16 @@ pub mod pause_test_support {
         refusal: impl Fn(u64) -> Value + Send + 'static,
         run: impl FnOnce(SemanticBackendConfig, Requests) -> T,
     ) -> T {
+        with_changing_synapse_catalog(move || models_list.clone(), clock, ready_at, refusal, run)
+    }
+
+    pub(crate) fn with_changing_synapse_catalog<T>(
+        models_list: impl Fn() -> Value + Send + 'static,
+        clock: Arc<AtomicU64>,
+        ready_at: u64,
+        refusal: impl Fn(u64) -> Value + Send + 'static,
+        run: impl FnOnce(SemanticBackendConfig, Requests) -> T,
+    ) -> T {
         use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
         // The real client sends project-free management opens only to daemon 0.39+.
         const FAKE_DAEMON_VERSION: &str = "0.39.0";
@@ -656,7 +669,7 @@ pub mod pause_test_support {
                         drop(requests);
                         let params = &value["params"];
                         let reply = if value["method"] == MODELS_LIST_OPERATION {
-                            models_list.clone()
+                            models_list()
                         } else if now < ready_at {
                             refusal(now)
                         } else {
@@ -699,6 +712,28 @@ pub mod pause_test_support {
             _ => panic!("unknown models.list sample {name}"),
         };
         serde_json::from_str::<Value>(sample).unwrap()["response"].clone()
+    }
+
+    /// Simulate the CPU and GPU lanes using the captured default-row shape.
+    #[cfg(test)]
+    pub(crate) fn models_list_code_sample(big_model_installed: bool) -> Value {
+        let mut sample = models_list_default_sample("both-tasks-marked");
+        let rows = sample["result"]["models"].as_array_mut().unwrap();
+        rows[0]["task"] = json!("rerank");
+        rows[0]["suited_for"] = json!(["text"]);
+        let mut big = rows[1].clone();
+        big.as_object_mut().unwrap().remove("default_for_task");
+        big["task"] = json!("embed");
+        big["suited_for"] = json!(["unknown-future-purpose", "code"]);
+        rows[1]["task"] = json!("embed");
+        rows[1]["model_id"] = json!("bekko-embedding-a25m");
+        rows[1]["device_class"] = json!("cpu");
+        rows[1]["fingerprints"] = json!(["bekko-cpu-pin"]);
+        rows[1]["suited_for"] = json!(["text"]);
+        if big_model_installed {
+            rows.push(big);
+        }
+        sample
     }
 
     #[cfg(test)]
@@ -827,6 +862,7 @@ impl ModelServability {
 pub struct SynapseModelMetadata {
     pub model: String,
     is_embedding_default: bool,
+    code_embedder: bool,
     pub dims: Option<usize>,
     pub recommended_rows: usize,
     pub recommended_token_budget: usize,
@@ -1049,7 +1085,8 @@ impl SynapseEmbeddingClient {
             consecutive_timeouts: 0,
             circuit_open_until: None,
         };
-        let (metadata, models_list_envelope) = runtime.block_on(state.discover_model(pin))?;
+        let (metadata, models_list_envelope) =
+            runtime.block_on(state.discover_model(pin, config.synapse_builtin_fallback))?;
         Ok(Self {
             runtime,
             state,
@@ -1552,23 +1589,13 @@ impl SynapseState {
     async fn discover_model(
         &mut self,
         pin: Option<&SynapseIdentity>,
+        builtin_fallback: bool,
     ) -> Result<(SynapseModelMetadata, Vec<u8>), SynapseEmbeddingError> {
         let timeout = self.call_timeout.min(Duration::from_secs(3));
         let reply = self.call(MODELS_LIST_OPERATION, json!({}), timeout).await?;
         let raw = serde_json::to_vec(&reply)
             .map_err(|error| SynapseEmbeddingError::InvalidEnvelope(error.to_string()))?;
         let mut models = parse_models_list(&raw)?;
-        // A Synapse that marks task defaults and marks none for embedding has
-        // no embedding model, for example when only a reranker is downloaded.
-        // An older Synapse marks nothing, so its missing mark says nothing.
-        let no_embedding_model = pin.is_none()
-            && (models.is_empty()
-                || (self.model.is_empty()
-                    && !models.iter().any(|model| model.is_embedding_default)
-                    && marks_task_defaults(&reply)));
-        if no_embedding_model {
-            return Err(self.no_model_error(timeout).await);
-        }
         let selected = if let Some(pin) = pin {
             let Some(model) = models
                 .iter_mut()
@@ -1589,14 +1616,32 @@ impl SynapseState {
             }
             Some(model)
         } else if self.model.is_empty() {
-            let mut defaults = models.iter_mut().filter(|model| model.is_embedding_default);
-            let model = defaults.next().ok_or(SynapseEmbeddingError::MissingModel)?;
+            let mut defaults = models.iter().filter(|model| model.is_embedding_default);
+            let default = defaults.next();
             if defaults.next().is_some() {
                 return Err(SynapseEmbeddingError::InvalidEnvelope(
                     "models.list marked multiple default embedding models".into(),
                 ));
             }
-            Some(model)
+            let code = models
+                .iter()
+                .filter(|model| model.code_embedder)
+                .min_by_key(|model| (!model.is_embedding_default, model.model.as_str()));
+            let authoritative = models.is_empty() || identifies_tasks(&reply);
+            if code.is_none() && builtin_fallback && authoritative {
+                return Err(SynapseEmbeddingError::NoCodeModel);
+            }
+            let Some(chosen) = code.or(default) else {
+                return Err(if authoritative {
+                    self.no_model_error(timeout).await
+                } else {
+                    SynapseEmbeddingError::MissingModel
+                });
+            };
+            let chosen = chosen.model.clone();
+            models.iter_mut().find(|model| model.model == chosen)
+        } else if models.is_empty() {
+            return Err(self.no_model_error(timeout).await);
         } else {
             models.iter_mut().find(|model| model.model == self.model)
         };
@@ -1993,16 +2038,29 @@ async fn synapse_is_not_configured(consumer: &SubcConsumer) -> bool {
         .any(|entry| entry.module_id == SYNAPSE_MODULE_ID))
 }
 
-/// Whether any `models.list` entry names the task it is the default for.
-fn marks_task_defaults(reply: &Value) -> bool {
-    reply
-        .get("models")
-        .and_then(Value::as_array)
-        .is_some_and(|models| {
-            models
+fn identifies_tasks(reply: &Value) -> bool {
+    models_list_entries(reply).is_some_and(|models| {
+        models.iter().any(|model| {
+            ["task", "default_for_task"]
                 .iter()
-                .any(|model| model.get("default_for_task").is_some_and(Value::is_string))
+                .any(|field| model.get(field).is_some_and(Value::is_string))
         })
+    })
+}
+
+pub(crate) fn is_code_model(entry: &Value, task: &str) -> bool {
+    let task_matches = entry["task"]
+        .as_str()
+        .or_else(|| entry["default_for_task"].as_str())
+        == Some(task);
+    let suits_code = entry.get("suited_for").is_none_or(|purposes| {
+        purposes
+            .as_array()
+            .is_some_and(|purposes| purposes.iter().any(|purpose| purpose == "code"))
+    });
+    // The list contains only installed lanes that can run here. Unloaded
+    // models and pending self-checks can take a request and load on first use.
+    task_matches && suits_code && matches!(model_servability(entry), ModelServability::Servable)
 }
 
 fn catalog_advertises_operations(
@@ -2218,53 +2276,62 @@ fn transient_refusal(
     })
 }
 
+fn model_servability(entry: &Value) -> ModelServability {
+    let admission = entry.get("serving_admission");
+    let self_check = entry.get("self_check").and_then(Value::as_object);
+    if admission.is_some() || self_check.is_some() {
+        let self_check_state = self_check
+            .and_then(|check| check.get("state"))
+            .and_then(Value::as_str);
+        let admission_state = admission.and_then(Value::as_str);
+        if admission_state == Some("enabled")
+            || (admission.is_none() && self_check_state != Some("failed"))
+        {
+            ModelServability::Servable
+        } else {
+            ModelServability::Refused(Some(format!(
+                "serving_admission: {}; reason: {}; self_check.state: {}",
+                admission_state.unwrap_or("missing or invalid"),
+                entry["serving_admission_reason"]
+                    .as_str()
+                    .unwrap_or("unspecified"),
+                self_check_state.unwrap_or("unknown"),
+            )))
+        }
+    } else if entry.get("certified").and_then(Value::as_bool) == Some(false)
+        || string_field(entry, &["status", "state"]).as_deref() == Some("not_certified")
+    {
+        ModelServability::Refused(None)
+    } else {
+        ModelServability::Servable
+    }
+}
+
+fn models_list_entries(value: &Value) -> Option<&Vec<Value>> {
+    let envelope = value.get("result").unwrap_or(value);
+    envelope
+        .get("models")
+        .and_then(Value::as_array)
+        .or_else(|| envelope.get("entries").and_then(Value::as_array))
+        .or_else(|| envelope.as_array())
+}
+
 fn parse_models_list(raw: &[u8]) -> Result<Vec<SynapseModelMetadata>, SynapseEmbeddingError> {
     let value: Value = serde_json::from_slice(raw)
         .map_err(|error| SynapseEmbeddingError::InvalidEnvelope(error.to_string()))?;
     let envelope = value.get("result").unwrap_or(&value);
     let table_epoch = integer_field(envelope, &["table_epoch", "tableEpoch"]);
-    let entries = if let Some(entries) = envelope.get("models").and_then(Value::as_array) {
-        entries
-    } else if let Some(entries) = envelope.get("entries").and_then(Value::as_array) {
-        entries
-    } else if let Some(entries) = envelope.as_array() {
-        entries
-    } else {
-        return Err(SynapseEmbeddingError::InvalidEnvelope(
-            "models.list response has no models array".to_string(),
-        ));
-    };
+    let entries = models_list_entries(&value).ok_or_else(|| {
+        SynapseEmbeddingError::InvalidEnvelope("models.list response has no models array".into())
+    })?;
     let mut models = Vec::with_capacity(entries.len());
     for entry in entries {
+        if entry["task"].as_str().is_some_and(|task| task != "embed") {
+            continue;
+        }
         let model = string_field(entry, &["model", "model_id"]).ok_or_else(|| {
             SynapseEmbeddingError::InvalidEnvelope("model entry has no id".to_string())
         })?;
-        // Catalog lanes gate on serving_admission, not certification: a pending
-        // self-check runs only on the first request, so refusing it here would
-        // prevent it from ever running. Legacy lanes have no self_check object
-        // and still require certification. Unknown catalog admission fails closed.
-        let servability =
-            if let Some(self_check) = entry.get("self_check").and_then(Value::as_object) {
-                let self_check_state = self_check.get("state").and_then(Value::as_str);
-                match entry.get("serving_admission").and_then(Value::as_str) {
-                    Some("enabled") => ModelServability::Servable,
-                    admission => ModelServability::Refused(Some(format!(
-                        "serving_admission: {}; reason: {}; self_check.state: {}",
-                        admission.unwrap_or("missing or invalid"),
-                        entry
-                            .get("serving_admission_reason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unspecified"),
-                        self_check_state.unwrap_or("unknown"),
-                    ))),
-                }
-            } else if entry.get("certified").and_then(Value::as_bool) == Some(false)
-                || string_field(entry, &["status", "state"]).as_deref() == Some("not_certified")
-            {
-                ModelServability::Refused(None)
-            } else {
-                ModelServability::Servable
-            };
         let fingerprint = string_field(entry, &["fingerprint"])
             .or_else(|| {
                 entry
@@ -2294,6 +2361,7 @@ fn parse_models_list(raw: &[u8]) -> Result<Vec<SynapseModelMetadata>, SynapseEmb
             model,
             is_embedding_default: entry.get("default_for_task").and_then(Value::as_str)
                 == Some("embed"),
+            code_embedder: is_code_model(entry, "embed"),
             dims,
             recommended_rows,
             recommended_token_budget,
@@ -2303,7 +2371,7 @@ fn parse_models_list(raw: &[u8]) -> Result<Vec<SynapseModelMetadata>, SynapseEmb
             inline_tokens: entry["inline_budget"]["max_tokens"]
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok()),
-            servability,
+            servability: model_servability(entry),
             identity: SynapseIdentity {
                 fingerprint,
                 table_epoch: model_epoch,
@@ -3262,6 +3330,54 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn synapse_code_model_prefers_an_admitted_alternate_but_preserves_explicit_choices() {
+        use super::pause_test_support::*;
+        let mut sample = models_list_code_sample(true);
+        let rows = sample["result"]["models"].as_array_mut().unwrap();
+        let mut disabled = rows[2].clone();
+        disabled["model_id"] = json!("a-disabled-embedder");
+        disabled["serving_admission"] = json!("disabled");
+        rows.push(disabled);
+        let mut unmarked_legacy = rows[2].clone();
+        unmarked_legacy["model_id"] = json!("a-legacy-row-without-a-task");
+        unmarked_legacy.as_object_mut().unwrap().remove("task");
+        rows.push(unmarked_legacy);
+        rows[2].as_object_mut().unwrap().remove("serving_admission");
+        with_fake_synapse_catalog(
+            sample,
+            Arc::new(std::sync::atomic::AtomicU64::new(START)),
+            START,
+            |_| unreachable!("discovery does not embed"),
+            |mut config, _| {
+                config.model.clear();
+                // Choosing the engine explicitly still allows a better model inside it.
+                let client = SynapseEmbeddingClient::from_config(&config).unwrap();
+                assert_eq!(client.metadata().model, "qwen3-embedding-0.6b-metal");
+                config.synapse_builtin_fallback = true;
+                config.model = "bekko-embedding-a25m".into();
+                let client = SynapseEmbeddingClient::from_config(&config).unwrap();
+                assert_eq!(client.metadata().model, "bekko-embedding-a25m");
+            },
+        );
+        with_fake_synapse_catalog(
+            models_list_code_sample(false),
+            Arc::new(std::sync::atomic::AtomicU64::new(START)),
+            START,
+            |_| unreachable!("discovery does not embed"),
+            |mut config, _| {
+                config.model.clear();
+                let client = SynapseEmbeddingClient::from_config(&config).unwrap();
+                assert_eq!(client.metadata().model, "bekko-embedding-a25m");
+                config.synapse_builtin_fallback = true;
+                assert_eq!(
+                    SynapseEmbeddingClient::from_config(&config).err(),
+                    Some(SynapseEmbeddingError::NoCodeModel)
+                );
+            },
+        );
     }
 
     #[test]

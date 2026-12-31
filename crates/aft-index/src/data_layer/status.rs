@@ -221,6 +221,8 @@ impl SemanticHealthComponentSnapshot {
 /// (`waiting_for_another_fill`).
 #[derive(Debug, Clone, Default, serde::Serialize, PartialEq, Eq)]
 pub struct SemanticFillHealth {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_selection_note: Option<&'static str>,
     /// Files meaning search applies to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<usize>,
