@@ -1,1 +1,0 @@
-- When you stop a Fonso, its open cards from AFT say "You stopped this" once they close. Requires Approvals 0.100.0 or newer. A card that another call still needs stays open.
