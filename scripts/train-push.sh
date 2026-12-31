@@ -1132,33 +1132,8 @@ required_check_failure_reason() {
   fi
 }
 
-is_governed_align_commit() {
-  local commit="$1" subject path count=0
-  subject="$(git -C "$REPO" show -s --format=%s "$commit")" || return 1
-  case "$subject" in
-    "Align governed publication manifests"|"Align release manifest and evidence") ;;
-    *) return 1 ;;
-  esac
-  while IFS= read -r path; do
-    [ -n "$path" ] || continue
-    case "$path" in
-      docs/v0.49-agent-prefix-capture.json|\
-      docs/v0.49-agent-surface-manifest.json|\
-      docs/v0.49-legacy-vocabulary-allowlist.json|\
-      docs/v0.49-release-evidence.json|\
-      docs/v0.49-release-manifest.json) ;;
-      *) return 1 ;;
-    esac
-    count=$((count + 1))
-  done < <(git -C "$REPO" diff-tree --root --no-commit-id --no-renames --name-only -r "$commit")
-  [ "$count" -gt 0 ]
-}
-
 restack_child() {
   local target target_name old_base="$parent_base" merges before="$head_sha"
-  local commit align_count=0
-  local align_tmp align_drop_file align_editor
-  local -a align_drop_shas=()
   target_name="${parent_arg:-$parent_name}"
   target="$(git -C "$REPO" rev-parse --verify -q "refs/remotes/$remote/train/$target_name" || true)"
   if [ -z "$target" ]; then
@@ -1171,54 +1146,10 @@ restack_child() {
     refuse "cannot restack onto a train that already contains this child"
   merges="$(git -C "$REPO" rev-list --merges "$old_base..$head_sha")"
   [ -z "$merges" ] || refuse "child carries merge commit(s); not rebasing because merge-only resolutions would be lost; restack by hand"
-  for commit in $(git -C "$REPO" rev-list --reverse "$old_base..$before"); do
-    if is_governed_align_commit "$commit"; then
-      align_drop_shas+=("$commit")
-      align_count=$((align_count + 1))
-    fi
-  done
   say "restacking $train_name: replay only $old_base..$head_sha onto $target"
-  if [ "$align_count" -gt 0 ]; then
-    align_tmp="$(mktemp -d "${TMPDIR:-/tmp}/train-push-align.XXXXXX")"
-    align_drop_file="$align_tmp/drop-commits"
-    align_editor="$align_tmp/sequence-editor"
-    printf '%s\n' "${align_drop_shas[@]}" > "$align_drop_file"
-    cat > "$align_editor" <<'EDITOR'
-#!/usr/bin/env bash
-set -euo pipefail
-python3 - "$1" "${TRAIN_PUSH_ALIGN_DROP_FILE:?}" <<'PY'
-import pathlib, re, sys
-
-todo = pathlib.Path(sys.argv[1])
-drops = [line.strip() for line in pathlib.Path(sys.argv[2]).read_text().splitlines() if line.strip()]
-rewritten = []
-for line in todo.read_text().splitlines(keepends=True):
-    ending = line[len(line.rstrip("\r\n")):]
-    content = line[:-len(ending)] if ending else line
-    match = re.match(r"^(\s*)pick(\s+)([0-9a-f]+)(.*)$", content)
-    if match and any(commit.startswith(match.group(3)) for commit in drops):
-        content = f"{match.group(1)}drop{match.group(2)}{match.group(3)}{match.group(4)}"
-    rewritten.append(content + ending)
-todo.write_text("".join(rewritten))
-PY
-EDITOR
-    chmod +x "$align_editor"
-    if ! TRAIN_PUSH_ALIGN_DROP_FILE="$align_drop_file" GIT_SEQUENCE_EDITOR="$align_editor" \
-      git -C "$REPO" rebase -i --onto "$target" "$old_base"; then
-      rm -rf "$align_tmp"
-      git -C "$REPO" rebase --abort >/dev/null 2>&1 || true
-      refuse "restack conflicted; rebase aborted (was $before); resolve by hand and repush"
-    fi
-    rm -rf "$align_tmp"
-  elif ! git -C "$REPO" rebase --onto "$target" "$old_base"; then
+  if ! git -C "$REPO" rebase --onto "$target" "$old_base"; then
     git -C "$REPO" rebase --abort >/dev/null 2>&1 || true
     refuse "restack conflicted; rebase aborted (was $before); resolve by hand and repush"
-  fi
-  if [ "$align_count" -gt 0 ]; then
-    say "checking publication inputs after dropping $align_count obsolete generated Align commit(s)"
-    if ! (cd "$REPO" && node scripts/release-gate-v049.mjs --check-inputs); then
-      refuse "publication input check failed after restack; inspect the rebased tree before repushing"
-    fi
   fi
   head_sha="$(git -C "$REPO" rev-parse HEAD)"
   [ "$head_sha" != "$before" ] || refuse "restack did not change the sha; resume with scripts/train-push.sh $train_name (same-sha CI recovery)"
@@ -1763,8 +1694,7 @@ fi
 # file, so nothing here may assume this repository's layout: each preflight
 # runs only when its script exists, and the header line names which ones ran
 # so a repository with none is distinguishable from one whose block was
-# deleted. Publication inputs are checked in a disposable snapshot: no
-# generated document, alignment commit, or native release build is needed.
+# deleted.
 preflights_ran=()
 if [ -f "$REPO/scripts/check-file-sizes.py" ]; then
   python3 "$REPO/scripts/check-file-sizes.py" --self-test \
@@ -1772,11 +1702,6 @@ if [ -f "$REPO/scripts/check-file-sizes.py" ]; then
   python3 "$REPO/scripts/check-file-sizes.py" \
     || refuse "file-size check failed — split growing files and lower stale pins"
   preflights_ran+=(file-sizes)
-fi
-if [ -f "$REPO/scripts/release-gate-v049.mjs" ]; then
-  node "$REPO/scripts/release-gate-v049.mjs" --check-inputs \
-    || refuse "publication input check failed — fix the source, schema, policy, or reviewed vocabulary allowlist"
-  preflights_ran+=(publication-inputs)
 fi
 # A repository may add its own preflights beside this script without editing
 # it; the hook is sourced so it can call `refuse` and `say`.

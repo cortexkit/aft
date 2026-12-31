@@ -149,8 +149,6 @@ warm_macos_product_binary() {
 warm_macos_product_binary
 run_logged "gated-push: running gate: $*" "$@"
 
-run_logged "gated-push: publication inputs" node scripts/release-gate-v049.mjs --check-inputs
-
 # Keep main fmt-clean per push. Put the helpful remediation in the logged step
 # while preserving a nonzero status for drift.
 cargo_fmt_check() {

@@ -165,9 +165,18 @@ class MergeQueueWorkflowTests(unittest.TestCase):
         self.assertEqual(checkout["with"]["ref"], "${{ github.event.pull_request.head.sha || github.sha }}")
         identity = next(step for step in job["steps"] if step.get("name") == "Original PR commit identity and agent attribution")
         self.assertIn("scripts/landing-policy.py", identity["run"])
-        aggregate = next(step for step in job["steps"] if step.get("name") == "Governed-docs aggregate input validator")
-        self.assertIn("node scripts/release-gate-v049.mjs --check-inputs", aggregate["run"])
-        self.assertNotIn("--prepare", aggregate["run"])
+        steps = {step.get("name"): step for step in job["steps"]}
+        for name, commands in (
+            ("No ignored files tracked under .cortexkit", ["scripts/check-cortexkit-tracking.sh"]),
+            ("Hand-written source file sizes", ["python3 scripts/check-file-sizes.py --self-test",
+                                                "python3 scripts/check-file-sizes.py"]),
+            ("Documentation page lists the current settings", ["python3 scripts/generate-module-page.py --check"]),
+        ):
+            with self.subTest(step=name):
+                self.assertEqual(steps[name]["run"].splitlines(), commands)
+                for step in (identity, steps[name]):
+                    self.assertNotIn("if", step)
+                    self.assertNotIn("continue-on-error", step)
 
     def test_search_gate_pins_queue_base_head_and_explicit_descriptor(self) -> None:
         gate = self.workflow["jobs"]["search-quality-gate"]

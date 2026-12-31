@@ -44,13 +44,6 @@ done
 BIN_DIR="$TMP_ROOT/bin"
 mkdir -p "$BIN_DIR"
 
-# The governed-docs preflight shells out to bun and node. Those checks are not
-# what this test is about, and the fixtures have no docs/ manifests, so both are
-# stubbed green.
-printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN_DIR/bun"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN_DIR/node"
-chmod +x "$BIN_DIR/bun" "$BIN_DIR/node"
-
 # Canned gh. It answers with the value real gh would print AFTER applying the
 # --jq expression, selected by the --json field list, so watch-ci.sh's parsing
 # is exercised unchanged. `on-watch.sh`, if present, runs once on the first
@@ -449,19 +442,6 @@ new_fixture() {
   cp "$SCRIPT_DIR/check-path-deps.py" "$dir/work/scripts/check-path-deps.py"
   cp "$SCRIPT_DIR/lib/operator-gh.sh" "$dir/work/scripts/lib/operator-gh.sh"
   cp "$SCRIPT_DIR/lib/workflow-gates.py" "$dir/work/scripts/lib/workflow-gates.py"
-  cat > "$dir/work/scripts/align-governed-docs.sh" <<'ALIGN'
-#!/usr/bin/env bash
-set -euo pipefail
-echo called >> "$TRAIN_PUSH_TEST_STATE/align-calls"
-printf 'fresh alignment\n' > docs/v0.49-agent-surface-manifest.json
-git add docs/v0.49-agent-surface-manifest.json
-git commit -qm "Align governed publication manifests"
-printf 'fresh release manifest\n' > docs/v0.49-release-manifest.json
-printf 'fresh release evidence\n' > docs/v0.49-release-evidence.json
-git add docs/v0.49-release-manifest.json docs/v0.49-release-evidence.json
-git commit -qm "Align release manifest and evidence"
-ALIGN
-  chmod +x "$dir/work/scripts/align-governed-docs.sh"
   git -C "$dir/work" add base.txt .github/workflows/tests.yml scripts
   git -C "$dir/work" commit -qm "base"
   git -C "$dir/work" remote add origin "$dir/origin.git"
@@ -897,107 +877,6 @@ PY
   [ "$(git -C "$dir/child" rev-list --count "$new_parent..HEAD")" = 1 ] ||
     fail "restack replayed parent commits instead of only the child"
   [ -f "$dir/child/parent-fix.txt" ] || fail "restack lost the parent's fix"
-}
-
-test_stack_align_restack() {
-  local dir pid new_parent old_align_one old_align_two hand_subject old_child child_sha pushed
-  dir="$(stack_child_fixture stack-align)"
-  mkdir -p "$dir/child/docs"
-  printf 'child manifest\n' > "$dir/child/docs/v0.49-agent-surface-manifest.json"
-  git -C "$dir/child" add docs/v0.49-agent-surface-manifest.json
-  git -C "$dir/child" commit -qm "Align governed publication manifests"
-  old_align_one="$(git -C "$dir/child" rev-parse HEAD)"
-  printf 'child release manifest\n' > "$dir/child/docs/v0.49-release-manifest.json"
-  git -C "$dir/child" add docs/v0.49-release-manifest.json
-  git -C "$dir/child" commit -qm "Align release manifest and evidence"
-  old_align_two="$(git -C "$dir/child" rev-parse HEAD)"
-  printf 'manual work\n' > "$dir/child/manual.txt"
-  git -C "$dir/child" add manual.txt
-  git -C "$dir/child" commit -qm "Align governed publication manifests"
-
-  # Record the original parent base and let the child finish its first CI run.
-  TRAIN_PUSH_TEST_PARENT_ATTEMPTS=2 start_stack_train "$dir" child child --on parent
-  pid="$STACK_PID"
-  if wait_stack_push "$dir" child; then complete_stack_ci "$dir" child success; fi
-  join_stack_train "$dir" "$pid" child
-
-  # The new parent tip changes the same governed files as both generated commits.
-  mkdir -p "$dir/parent/docs"
-  printf 'parent manifest\n' > "$dir/parent/docs/v0.49-agent-surface-manifest.json"
-  printf 'parent release manifest\n' > "$dir/parent/docs/v0.49-release-manifest.json"
-  git -C "$dir/parent" add docs/v0.49-agent-surface-manifest.json docs/v0.49-release-manifest.json
-  git -C "$dir/parent" commit -qm "parent: refresh governed manifests"
-  new_parent="$(git -C "$dir/parent" rev-parse HEAD)"
-  git -C "$dir/parent" push -q origin HEAD:refs/heads/train/parent
-  complete_stack_ci "$dir" parent success
-  TRAIN_PUSH_TEST_CWD="$dir/parent" run_train "$dir" parent --land
-  expect_rc 0 "parent with refreshed governed manifests lands before child restack"
-
-  rm -f "$dir/child.rc" "$dir/child.out"
-  rm -f "$dir/ci-state/runs"/*.json
-  old_child="$(git -C "$dir/child" rev-parse HEAD)"
-  start_stack_train "$dir" child child --restack
-  pid="$STACK_PID"
-  pushed=0
-  for _ in $(seq 1 100); do
-    child_sha="$(origin_ref "$dir" refs/heads/train/child)"
-    if [ -n "$child_sha" ] && [ "$child_sha" != "$old_child" ] &&
-      [ "$(python3 - "$dir/ci-state/runs" <<'PY'
-import json, pathlib, sys
-print(sum(json.loads(p.read_text())['branch'] == 'train/child' for p in pathlib.Path(sys.argv[1]).glob('*.json')))
-PY
-)" -gt 0 ]; then
-      pushed=1
-      break
-    fi
-    [ -f "$dir/child.rc" ] && break
-    sleep 0.02
-  done
-  if [ "$pushed" -ne 1 ]; then
-    join_stack_train "$dir" "$pid" child
-    fail "restacking conflicting generated Align commits succeeds"
-    return
-  fi
-  complete_stack_ci "$dir" child success
-  join_stack_train "$dir" "$pid" child
-  if [ "$LAST_RC" -eq 0 ]; then
-    ok "restacking conflicting generated Align commits succeeds"
-  else
-    fail "restacking conflicting generated Align commits succeeds"
-    return
-  fi
-  [ "$(python3 - "$dir/child" "$new_parent" <<'PY'
-import subprocess, sys
-repo, base = sys.argv[1:]
-allowed = {
-    'docs/v0.49-agent-prefix-capture.json',
-    'docs/v0.49-agent-surface-manifest.json',
-    'docs/v0.49-legacy-vocabulary-allowlist.json',
-    'docs/v0.49-release-evidence.json',
-    'docs/v0.49-release-manifest.json',
-}
-commits = subprocess.check_output(['git', '-C', repo, 'rev-list', '--reverse', f'{base}..HEAD'], text=True).splitlines()
-count = 0
-for commit in commits:
-    subject = subprocess.check_output(['git', '-C', repo, 'show', '-s', '--format=%s', commit], text=True).strip()
-    paths = subprocess.check_output(['git', '-C', repo, 'diff-tree', '--root', '--no-commit-id', '--no-renames', '--name-only', '-r', commit], text=True).splitlines()
-    if subject in {'Align governed publication manifests', 'Align release manifest and evidence'} and paths and set(paths) <= allowed:
-        count += 1
-print(count)
-PY
-)" = 0 ] ||
-    fail "restack leaves no generated Align commits"
-  [ ! -f "$dir/ci-state/align-calls" ] ||
-    fail "restack never runs the obsolete governed-doc aligner"
-  hand_subject="$(git -C "$dir/child" log -1 --format=%s HEAD -- manual.txt)"
-  if [ -f "$dir/child/manual.txt" ] && [ "$hand_subject" = "Align governed publication manifests" ]; then
-    ok "an exact-subject hand commit touching an ungoverned file is retained"
-  else
-    fail "an exact-subject hand commit touching an ungoverned file is retained"
-  fi
-  ! git -C "$dir/child" merge-base --is-ancestor "$old_align_one" HEAD &&
-    ! git -C "$dir/child" merge-base --is-ancestor "$old_align_two" HEAD ||
-    fail "the old generated Align commits are not replayed"
 }
 
 test_stack_chain() {
@@ -1595,7 +1474,6 @@ run_stack_tests() {
   test_stack_base_not_on_main
   test_stack_parent_red
   test_stack_changed_parent
-  test_stack_align_restack
   test_stack_abandoned_parent
   test_stack_name_lock
   test_stack_name_lock_recovery
@@ -1807,11 +1685,34 @@ if [ "${TRAIN_PUSH_TEST_CASE:-}" = lock-workspace ]; then
   exit 0
 fi
 
+test_file_size_preflight() {
+  local dir
+  dir="$(new_fixture sizefails)"
+  printf 'import sys\nsys.exit(0 if sys.argv[1:] == ["--self-test"] else 1)\n' > "$dir/work/scripts/check-file-sizes.py"
+  git -C "$dir/work" add scripts/check-file-sizes.py
+  git -C "$dir/work" commit -qm "carry the file-size scanner"
+  add_train_commit "$dir/work" "oversize"
+  run_train "$dir" oversize
+  expect_rc 2 "a failing file-size check refuses the train"
+  expect_out "file-size check failed" "the refusal names the file-size check"
+  if git -C "$dir/origin.git" show-ref --quiet "refs/heads/train/oversize"; then
+    fail "a failing file-size check still pushed the train branch"
+  else
+    ok "nothing was pushed after the file-size check refused"
+  fi
+}
+
+if [ "${TRAIN_PUSH_TEST_CASE:-}" = file-size-preflight ]; then
+  test_file_size_preflight
+  [ "$failures" = 0 ] || exit 1
+  echo "train-push.test.sh: file-size preflight passed ($checks checks)"
+  exit 0
+fi
+
 case "${TRAIN_PUSH_TEST_CASE:-}" in
   stack-base) test_stack_base_not_on_main ;;
   stack-red) test_stack_parent_red ;;
   stack-changed) test_stack_changed_parent ;;
-  stack-align) test_stack_align_restack ;;
   stack-chain) test_stack_chain ;;
   stack-abandoned) test_stack_abandoned_parent ;;
   stack-name-lock) test_stack_name_lock ;;
@@ -3069,16 +2970,13 @@ else
 fi
 
 # --- lifted into a repository with no preflight scripts --------------------
-# Other repositories carry this script as a file. A fixture has none of this
-# repository's governed-docs scripts, so a train there must land with the header
-# naming that nothing ran, rather than refusing at step zero over a file that
-# does not exist (the first lift failed exactly that way).
+# Other repositories carry this script as a file. A train there must land
+# without repository-specific preflights if their scripts are absent.
 dir="$(new_fixture lifted)"
 add_train_commit "$dir/work" "lifted"
 run_train "$dir" lifted
 expect_rc 0 "a repository with no preflight scripts lands"
 expect_out "preflights: none" "the header says no preflight ran"
-expect_no_out "governed-surface" "no governed-docs gate ran where its script is absent"
 
 # --- repo-local preflight hook: named when it runs, able to refuse ---------
 dir="$(new_fixture localhook)"
@@ -3107,23 +3005,8 @@ else
   ok "nothing was pushed after the preflight refused"
 fi
 
-# --- the publication input gate still runs where its script exists --------
-# The existence check must not turn into a skip: a failing input gate refuses
-# the train before push. Shadow the harness's green node stub for this run.
-dir="$(new_fixture auditfails)"
-mkdir -p "$dir/work/scripts" "$dir/failbin"
-: > "$dir/work/scripts/release-gate-v049.mjs"
-git -C "$dir/work" add scripts/release-gate-v049.mjs
-git -C "$dir/work" commit -qm "carry the publication input gate"
-add_train_commit "$dir/work" "audited"
-printf '#!/usr/bin/env bash\nexit 1\n' > "$dir/failbin/node"
-chmod +x "$dir/failbin/node"
-saved_bin="$BIN_DIR"
-BIN_DIR="$dir/failbin:$saved_bin"
-run_train "$dir" audited
-BIN_DIR="$saved_bin"
-expect_rc 2 "a present, failing publication input gate refuses the train"
-expect_out "publication input check failed" "the refusal names the gate"
+# --- the file-size preflight refuses a train when the scanner fails ---------
+test_file_size_preflight
 
 # --- the gating workflow is a parameter, not this repository's filename ----
 # Lifts whose gate is ci.yml refused at "no .github/workflows/tests.yml" while

@@ -21,6 +21,7 @@ import merge_pr_gates
 ROOT = Path(__file__).resolve().parents[2]
 OWNER = "94532+ualtinok@users.noreply.github.com"
 COAUTHOR = "Co-authored-by: alfonso-aft <289616620+alfonso-aft@users.noreply.github.com>"
+CARGO_RELEASE_FIXTURES = {"aft": "agent-file-tools", "aft-tokenizer": "aft-tokenizer"}
 
 FAKE_GH = r'''
 import datetime, io, json, os, pathlib, re, subprocess, sys, urllib.parse, zipfile
@@ -516,7 +517,6 @@ class PRFixture(unittest.TestCase):
             if json.loads(state.read_text()).get("no_tested_run"):
                 sys.exit("release-tested-run: REFUSED: no manual run was made on this source")
             """))
-        (self.repo / "scripts/release-gate-v049.mjs").write_text("// Fixture publication gate driven by the fake node executable.\n")
         self.git("init", "-qb", "main")
         self.git("config", "user.name", "ualtinok")
         self.git("config", "user.email", OWNER)
@@ -528,6 +528,10 @@ class PRFixture(unittest.TestCase):
             path = self.repo / "packages" / package / "package.json"
             path.parent.mkdir(parents=True)
             path.write_text(json.dumps({"version": "1.0.0"}))
+        for crate, name in CARGO_RELEASE_FIXTURES.items():
+            path = self.repo / "crates" / crate / "Cargo.toml"
+            path.parent.mkdir(parents=True)
+            path.write_text(f'[package]\nname = "{name}"\nversion = "1.0.0"\n')
         checks = self.repo / ".github/required-checks.txt"
         checks.parent.mkdir()
         checks.write_text("Landing policy\n")
@@ -551,29 +555,18 @@ class PRFixture(unittest.TestCase):
         executable.chmod(0o755)
         node = bin_dir / "node"
         node.write_text(f"#!{sys.executable}\n" + r'''
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, re, sys
 args = sys.argv[1:]
-if '--snapshot-dir' not in args:
-    if args[0] == 'scripts/version-sync.mjs':
-        for path in pathlib.Path('packages').glob('*/package.json'):
-            value = json.loads(path.read_text()); value['version'] = args[1]
-            path.write_text(json.dumps(value))
-        import re
-        for path in pathlib.Path('crates').glob('*/Cargo.toml'):
-            path.write_text(re.sub(r'(?m)^version = "[^"]*"', f'version = "{args[1]}"', path.read_text()))
-        if os.environ.get('PR_TEST_SYNC_EXTRA'):
-            pathlib.Path('fix-one').write_text('changed by the version bump\n')
+if args[0] == 'scripts/check-release-notes.mjs':
     sys.exit(0)
-state = pathlib.Path(os.environ['PR_TEST_STATE'])
-head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-with state.with_suffix('.calls').open('a') as f:
-    f.write(json.dumps({'args': ['node', *args], 'source_oid': head}) + '\n')
-folder = pathlib.Path(args[args.index('--snapshot-dir')+1])
-record = folder / 'snapshot.json'
-if '--prepare' in args:
-    record.write_text(json.dumps({'source_oid': head}))
-else:
-    assert json.loads(record.read_text())['source_oid'] == head
+assert args[0] == 'scripts/version-sync.mjs', args
+for path in pathlib.Path('packages').glob('*/package.json'):
+    value = json.loads(path.read_text()); value['version'] = args[1]
+    path.write_text(json.dumps(value))
+for path in pathlib.Path('crates').glob('*/Cargo.toml'):
+    path.write_text(re.sub(r'(?m)^version = "[^"]*"', f'version = "{args[1]}"', path.read_text()))
+if os.environ.get('PR_TEST_SYNC_EXTRA'):
+    pathlib.Path('fix-one').write_text('changed by the version bump\n')
 ''')
         node.chmod(0o755)
         for tool in ('bun', 'cargo'):
@@ -2214,7 +2207,10 @@ class ReleaseQueueTests(PRFixture):
                        env=self.env, check=True, capture_output=True)
         for package in ("aft-bridge", "opencode-plugin", "pi-plugin"):
             (self.repo / "packages" / package / "package.json").write_text(json.dumps({"version": "1.0.1"}))
-        self.git("add", "packages")
+        for crate, name in CARGO_RELEASE_FIXTURES.items():
+            path = self.repo / "crates" / crate / "Cargo.toml"
+            path.write_text(f'[package]\nname = "{name}"\nversion = "1.0.1"\n')
+        self.git("add", "packages", "crates")
         self.git("commit", "-qm", "release: v1.0.1\n\n" + COAUTHOR)
         subprocess.run([sys.executable, str(helper), "checkpoint", "1.0.1"], cwd=self.repo,
                        env=self.env, check=True, capture_output=True)
@@ -2235,8 +2231,13 @@ class ReleaseQueueTests(PRFixture):
         self.write_state(exists=True, queued=True)
         return path
 
-    def merge_queued_release(self) -> str:
-        self.git("merge", "--no-ff", "-qm", "GitHub integration", "land/release-1.0.1")
+    def merge_queued_release(self, *, stale_crate: str | None = None) -> str:
+        if stale_crate:
+            self.git("merge", "--no-ff", "--no-commit", "land/release-1.0.1")
+            self.git("restore", "--source", "HEAD", "--staged", "--worktree", f"crates/{stale_crate}/Cargo.toml")
+            self.git("commit", "-qm", "GitHub integration")
+        else:
+            self.git("merge", "--no-ff", "-qm", "GitHub integration", "land/release-1.0.1")
         oid = self.git("rev-parse", "HEAD")
         self.advance_origin_main()
         self.write_state(merged=True, queued=False, merge_oid=oid)
@@ -2406,10 +2407,8 @@ class ReleaseQueueTests(PRFixture):
         self.assertEqual(final, self.git("rev-parse", "origin/main"))
         self.assertEqual(self.git("branch", "--show-current"), "main")
         self.assertEqual(self.git("status", "--porcelain"), "")
-        publication = [call for call in self.calls() if call["args"][0] == "node"]
-        self.assertEqual(len(publication), 2)
-        self.assertTrue(all(call["source_oid"] == final for call in publication))
-        self.assertIn("--prepare", publication[0]["args"])
+        tested = json.loads((self.state_path.parent / "tested-run-args").read_text())
+        self.assertEqual(tested[tested.index("--commit") + 1], final)
         again = self.run_script("release.sh", "1.0.1")
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(len([call for call in self.calls() if call["args"][:2] == ["pr", "create"]]), 1)
@@ -2424,6 +2423,23 @@ class ReleaseQueueTests(PRFixture):
         self.assertNotEqual(exists.returncode, 0)
         self.assertEqual(self.git("branch", "--show-current"), "main")
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def assert_release_refuses_stale_cargo_version(self, crate: str) -> None:
+        self.queue_release()
+        oid = self.merge_queued_release(stale_crate=crate)
+
+        result = self.run_script("release.sh", "1.0.1")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"{oid}: crates/{crate}/Cargo.toml version '1.0.0' does not match release 1.0.1", result.stderr)
+        self.assertEqual(self.git("tag", "--list", "v1.0.1"), "")
+        self.assertEqual(self.git("ls-remote", "--tags", "origin", "refs/tags/v1.0.1"), "")
+
+    def test_release_refuses_stale_facade_version_at_the_landed_commit(self) -> None:
+        self.assert_release_refuses_stale_cargo_version("aft")
+
+    def test_release_refuses_stale_tokenizer_version_at_the_landed_commit(self) -> None:
+        self.assert_release_refuses_stale_cargo_version("aft-tokenizer")
 
     def test_release_refuses_to_tag_a_source_without_a_tested_build_and_resumes_with_one(self) -> None:
         self.prepare()
@@ -2552,8 +2568,8 @@ class ReleaseTagCommitTests(PRFixture):
         self.assertEqual(self.git("rev-list", "-n", "1", "v1.0.1"), fix)
         self.assertNotEqual(fix, merge)
         self.assertEqual((self.state_path.parent / "watched-oid").read_text().strip(), fix)
-        publication = [call for call in self.calls() if call["args"][0] == "node"]
-        self.assertTrue(publication and all(call["source_oid"] == fix for call in publication))
+        tested = json.loads((self.state_path.parent / "tested-run-args").read_text())
+        self.assertEqual(tested[tested.index("--commit") + 1], fix)
 
     def test_refuses_follow_up_that_changes_shipped_code(self) -> None:
         self.land_red_release()

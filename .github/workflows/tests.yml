@@ -121,28 +121,6 @@ jobs:
           path: ${{ runner.temp }}/queue-context.json
           if-no-files-found: error
           retention-days: 7
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-      - name: Install governed-input validator dependencies
-        uses: ./.github/actions/bun-install-retry
-      - name: Build bridge dependency for workspace imports
-        run: bun run --cwd packages/aft-bridge build
-      - name: Governed-docs aggregate input validator
-        run: |
-          set -euo pipefail
-          # A runner that briefly cannot reach github.com must not fail the
-          # check: retry the tag fetch before giving up.
-          for attempt in 1 2 3; do
-            git fetch --no-tags origin refs/tags/v0.48.1:refs/tags/v0.48.1 && break
-            if [ "$attempt" = 3 ]; then exit 1; fi
-            sleep 20
-          done
-          node scripts/release-gate-v049.mjs --check-inputs
 
   # The jobs below wait for this one only on a push to main: elsewhere it is
   # skipped at once, and `!cancelled()` lets them start.

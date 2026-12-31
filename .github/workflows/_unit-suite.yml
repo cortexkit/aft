@@ -525,20 +525,6 @@ jobs:
       - name: Bun typecheck
         run: bun run typecheck
 
-      # Validate current source and activation evidence without committing
-      # branch-dependent digests. This source-only gate never builds Cargo.
-      - name: Publication input gate
-        run: |
-          set -euo pipefail
-          # A runner that briefly cannot reach github.com must not fail the
-          # merge-queue group: retry the tag fetch before giving up.
-          for attempt in 1 2 3; do
-            git fetch --force origin refs/tags/v0.48.1:refs/tags/v0.48.1 && break
-            if [ "$attempt" = 3 ]; then exit 1; fi
-            sleep 20
-          done
-          node scripts/release-gate-v049.mjs --check-inputs
-
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
@@ -556,10 +542,8 @@ jobs:
         # Build all enabled binary targets, including hashline-schema-artifact.
         run: cargo build --features wasm-grammars -p agent-file-tools
 
-      # release-gate --check-inputs validates JS artifacts without Cargo.
-      # This full check also compares the committed hashline schema to its Rust
-      # generator, preventing stale native schemas from landing on main while
-      # reusing the generator from the debug build rather than invoking Cargo again.
+      # Compare the committed hashline schema to the Rust generator from the
+      # debug build instead of invoking Cargo again.
       - name: Native generated-schema byte gate
         run: bun packages/opencode-plugin/scripts/build-tool-schemas.ts --check
         env:

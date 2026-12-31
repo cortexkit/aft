@@ -270,23 +270,6 @@ for crate in "${release_crates[@]}"; do
   echo "    $crate: $crate_bytes bytes"
 done
 
-# Validate publication inputs before checking CI and bumping versions.
-# Snapshots are disposable; only source and release policy belong in Git.
-# The final candidate snapshot is prepared after the version commit below.
-release_line="$(printf '%s' "$VERSION" | cut -d. -f1,2)"
-line_slug="v${release_line//./}"
-gate_script="scripts/release-gate-${line_slug}.mjs"
-if [[ ! -f "$gate_script" && -f "scripts/release-gate-v049.mjs" ]]; then
-  gate_script="scripts/release-gate-v049.mjs"
-fi
-if [[ -f "$gate_script" ]]; then
-  echo "  publication inputs ($gate_script)..."
-  node "$gate_script" --check-inputs || {
-    echo "Error: publication inputs failed; fix the source, generated schema, policy, or reviewed vocabulary allowlist"
-    exit 1
-  }
-fi
-
 # The test suites run in CI, not here. A release needs a completed, successful
 # Tests run (Linux, macOS and Windows, unit and end-to-end) on the main commit
 # it starts from. Re-running them on a developer machine added no coverage, and
@@ -351,30 +334,6 @@ if git diff --cached --quiet; then
   echo "  (no changes — versions already at $VERSION)"
 else
   git commit -m "release: $TAG" -m "Co-authored-by: $RELEASE_COAUTHOR"
-fi
-
-# Freeze and validate the exact committed candidate before tagging. The publish
-# workflow independently prepares the same records from the tagged source and
-# retains them as an artifact; neither path commits branch-dependent digests.
-if [[ -f "$gate_script" ]]; then
-  (
-    mkdir -p target/scratch
-    snapshot_dir="$(mktemp -d "target/scratch/aft-release-publication.XXXXXX")"
-    # Under macOS /bin/bash 3.2 an unbound name aborts this subshell with status
-    # 0 while the EXIT trap is set, which would pass the gate unrun. The trap
-    # keeps a nonzero status and fails a 0 unless both gate runs finished.
-    gates_finished=0
-    cleanup_snapshot() {
-      local status=$?
-      rm -rf "$snapshot_dir"
-      if [ "$status" -eq 0 ] && [ "$gates_finished" != 1 ]; then status=1; fi
-      exit "$status"
-    }
-    trap cleanup_snapshot EXIT
-    node "$gate_script" --prepare --snapshot-dir "$snapshot_dir" --candidate || exit 1
-    node "$gate_script" --snapshot-dir "$snapshot_dir" --candidate || exit 1
-    gates_finished=1
-  ) || { echo "Error: committed release candidate failed publication gates"; exit 1; }
 fi
 
 python3 "$RELEASE_QUEUE" checkpoint "$VERSION"
