@@ -12,7 +12,7 @@ These artifacts freeze the repository facts and target contracts before implemen
 | `catalog.json` | Ordered plan-v1 tuples, runtime prerequisites and explicit exclusions |
 | `harnesses.json` | Actual accepted CLI selectors and mapping to four registration adapters |
 | `inventory.md` | Human-readable gate-removal and raw-to-resolved carrier inventory |
-| `check-parity-baseline.ts` | Executable pinned-ID/count guard |
+| `check-parity-baseline.mjs` | Executable pinned-ID/count guard |
 | `migration-policy.json` | One shared new-policy version and exact retired-path/alias mapping |
 
 ## Registration provenance
@@ -32,7 +32,7 @@ Package versions in `crates/aft/Cargo.toml` and the four npm package manifests a
 From the repository root, run this **before** snapshot regeneration and after it; it pins the old IDs rather than only checking a self-derived fixture count:
 
 ```sh
-bun spec/feature-config/check-parity-baseline.ts
+node spec/feature-config/check-parity-baseline.mjs
 cargo test --features test-hooks -p agent-file-tools --test integration config_parity
 ```
 
