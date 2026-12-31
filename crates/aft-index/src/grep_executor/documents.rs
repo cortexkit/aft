@@ -50,7 +50,7 @@ struct Accumulator {
 }
 
 pub use scope::{is_plain, omitted};
-pub use visit::{scan, DocumentReport};
+pub use visit::{scan, scan_with_notes, DocumentReport};
 
 /// A grep matcher that shares the original-file access check and text read
 /// with passage ranking.
@@ -82,12 +82,32 @@ impl<'a> PatternMatches<'a> {
     pub fn visit(&self, path: &Path, text: &DocumentText) {
         let count = match_document(
             path,
-            text,
+            &text.text,
+            &text.parts,
+            Some(text.format),
             &self.pattern,
             self.cap,
             self.deadline,
             &self.matches,
         );
+        self.note_counts(count);
+    }
+
+    pub fn visit_note(&self, path: &Path, text: &str) {
+        let count = match_document(
+            path,
+            text,
+            &[],
+            None,
+            &self.pattern,
+            self.cap,
+            self.deadline,
+            &self.matches,
+        );
+        self.note_counts(count);
+    }
+
+    fn note_counts(&self, count: usize) {
         let mut matches = self.matches.lock();
         matches.total += count;
         matches.files_searched += 1;
@@ -142,13 +162,14 @@ pub fn search(
 
 fn match_document(
     file: &Path,
-    document: &DocumentText,
+    text: &str,
+    parts: &[Part],
+    format: Option<Format>,
     pattern: &CompiledPattern,
     cap: usize,
     deadline: Instant,
     matches: &Mutex<Accumulator>,
 ) -> usize {
-    let text = &document.text;
     let mut lines = WholeLines::fallback(text.as_bytes());
     let mut count = 0;
     let mut next = 0;
@@ -158,10 +179,8 @@ fn match_document(
         }
         let (line, column, line_text, next_line) = lines.line_details(start);
         next = next_line.max(start + 1);
-        let after = document
-            .parts
-            .partition_point(|part| part.first_line <= line);
-        let previous = &document.parts[..after];
+        let after = parts.partition_point(|part| part.first_line <= line);
+        let previous = &parts[..after];
         if previous
             .iter()
             .rev()
@@ -190,13 +209,8 @@ fn match_document(
             .get(line_start..next_line)
             .unwrap_or_default()
             .trim_end_matches('\n');
-        let place = place(
-            document.format,
-            previous,
-            original_line,
-            start - line_start,
-            &lines,
-        );
+        let place = format
+            .map(|format| place(format, previous, original_line, start - line_start, &lines));
         let (match_text, match_full_bytes) = lines.kept_match(start, end, MatchTextKept::Printed);
         matches.rows.insert(
             (file.to_path_buf(), line),
@@ -207,7 +221,7 @@ fn match_document(
                 line_text,
                 match_text,
                 match_full_bytes,
-                place: Some(place),
+                place,
             },
         );
         true
@@ -309,7 +323,9 @@ mod tests {
         let matches = Mutex::new(Accumulator::default());
         match_document(
             Path::new("Budget.xlsx"),
-            text,
+            &text.text,
+            &text.parts,
+            Some(text.format),
             &scope::nfc_pattern(&pattern),
             100,
             Instant::now() + std::time::Duration::from_secs(5),

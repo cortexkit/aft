@@ -1,0 +1,1 @@
+Search can now find passages in PDFs, Office files, EPUBs, email, and notes even if your question uses different words or another language. This works outside Git repositories and keeps document text on your devices unless you allow your provider to use it. You can also search documents by words only.

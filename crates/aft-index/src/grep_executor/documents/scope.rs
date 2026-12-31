@@ -50,6 +50,7 @@ pub(super) fn candidates(
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
+    notes: bool,
     deadline: Instant,
 ) -> Option<Candidates> {
     let active = scope
@@ -57,7 +58,9 @@ pub(super) fn candidates(
         .iter()
         .filter_map(|root| {
             if named_files.contains(&root.search_root) {
-                return Format::from_name(&root.search_root).map(|_| (root, true, true));
+                return (Format::from_name(&root.search_root).is_some()
+                    || (notes && crate::document_plane::is_note(&root.search_root)))
+                .then_some((root, true, true));
             }
             let plain = is_plain(&root.search_root);
             (plain || !named_formats.is_empty()).then_some((root, false, plain))
@@ -67,6 +70,7 @@ pub(super) fn candidates(
         return None;
     }
     let mut files = HashMap::new();
+    let mut note_folders = HashMap::new();
     let mut incomplete = false;
     let current = view(ctx);
     for (root, named_file, plain) in active {
@@ -81,8 +85,12 @@ pub(super) fn candidates(
                 ctx.external_grep_member_check(request, session, resolved.as_deref())
             });
         let mut consider = |path: &Path, time: Option<SystemTime>, single_name| {
-            if !Format::from_name(path)
+            if !(Format::from_name(path)
                 .is_some_and(|format| plain || named_formats.contains(&format))
+                || (notes
+                    && plain
+                    && crate::document_plane::is_note(path)
+                    && crate::document_plane::plain_parent(path, &mut note_folders)))
                 || params
                     .path_exclusion
                     .is_some_and(|exclude| exclude(path, project))

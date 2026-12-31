@@ -15,6 +15,7 @@ pub enum Exact {
     Phrase,
 }
 
+#[derive(Clone)]
 pub struct Hit {
     pub file: PathBuf,
     pub first_line: u32,
@@ -124,6 +125,10 @@ impl Query {
         self.terms.is_empty()
     }
 
+    pub fn word_count(&self) -> usize {
+        self.phrase.len()
+    }
+
     /// Return the contribution to BM25's corpus totals only if none of the
     /// query words or their allowed variations can occur in any scored field.
     pub fn absent_totals(
@@ -149,13 +154,31 @@ impl Query {
     }
 
     pub fn scan(&self, path: &Path, document: &DocumentText, deadline: Instant) -> Corpus {
+        self.scan_text(path, &document.text, deadline, |visit| {
+            passages::for_each(document, visit)
+        })
+    }
+
+    pub fn scan_note(&self, path: &Path, text: &str, deadline: Instant) -> Corpus {
+        self.scan_text(path, text, deadline, |visit| {
+            passages::for_each_note(text, visit)
+        })
+    }
+
+    fn scan_text<'a>(
+        &self,
+        path: &Path,
+        text: &'a str,
+        deadline: Instant,
+        split: impl FnOnce(&mut dyn FnMut(passages::Passage<'a>) -> bool),
+    ) -> Corpus {
         let mut corpus = Corpus::new(self);
         if self.is_empty() {
             return corpus;
         }
         let mut file = Terms::new(self);
         file.add(self, file_name(path), 2.0);
-        passages::for_each(document, |passage| {
+        split(&mut |passage| {
             if Instant::now() >= deadline {
                 return false;
             }
@@ -220,7 +243,7 @@ impl Query {
                     exact: position.exact,
                     score: 0.0,
                     // Long prose slices can share one source line number.
-                    byte_offset: passage.text.as_ptr() as usize - document.text.as_ptr() as usize,
+                    byte_offset: passage.text.as_ptr() as usize - text.as_ptr() as usize,
                 },
             });
             true

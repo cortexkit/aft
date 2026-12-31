@@ -21,6 +21,7 @@ pub struct SynapseReranker {
     requested_model: String,
     fingerprint: RerankFingerprint,
     max_queue_ms: u64,
+    document_candidates: bool,
     transport: Mutex<SynapseRerankTransport>,
     pin_refused: AtomicBool,
 }
@@ -149,6 +150,7 @@ impl SynapseReranker {
             },
             fingerprint,
             max_queue_ms,
+            document_candidates: documents,
             transport: Mutex::new(transport),
             pin_refused: AtomicBool::new(false),
         })
@@ -261,13 +263,14 @@ impl RerankBackend for SynapseReranker {
             .try_lock_until(deadline)
             .ok_or(RerankError::Timeout)?;
         let pin = &self.fingerprint.revision;
-        score_via(
+        score_via_with(
             &self.requested_model,
             pin,
             self.max_queue_ms,
             query,
             docs,
             deadline,
+            self.document_candidates,
             |params| {
                 if !aft_base::read_deny::may_send() {
                     return Err(RerankError::Unavailable(
@@ -369,6 +372,7 @@ fn fit_candidates<'a>(query: &str, docs: &[RerankDoc<'a>]) -> Result<Vec<&'a str
         .collect())
 }
 
+#[cfg(test)]
 fn score_via(
     model: &str,
     pin: &str,
@@ -376,6 +380,20 @@ fn score_via(
     query: &str,
     docs: &[RerankDoc<'_>],
     deadline: Instant,
+    call: impl FnOnce(Value) -> Result<Value, RerankError>,
+) -> Result<Vec<f32>, RerankError> {
+    score_via_with(model, pin, max_queue_ms, query, docs, deadline, false, call)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_via_with(
+    model: &str,
+    pin: &str,
+    max_queue_ms: u64,
+    query: &str,
+    docs: &[RerankDoc<'_>],
+    deadline: Instant,
+    document_candidates: bool,
     call: impl FnOnce(Value) -> Result<Value, RerankError>,
 ) -> Result<Vec<f32>, RerankError> {
     if docs.len() > 20 {
@@ -393,7 +411,13 @@ fn score_via(
     if deadline_ms == 0 {
         return Err(RerankError::Timeout);
     }
-    let candidates = fit_candidates(query, docs)?;
+    let candidates = if document_candidates {
+        // The document planner has already chosen a window and request size.
+        // Don't shorten the passages again before sending them to the model.
+        docs.iter().map(|doc| doc.text).collect()
+    } else {
+        fit_candidates(query, docs)?
+    };
     let mut params = json!({"query":query, "candidates":candidates, "required_fingerprint":pin, "allow_equivalent":false, "accept_declared":false, "max_queue_ms":max_queue_ms.min(deadline_ms), "deadline_ms":deadline_ms});
     if !model.is_empty() {
         params["model"] = json!(model);

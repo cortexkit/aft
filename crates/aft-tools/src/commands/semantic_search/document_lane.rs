@@ -14,11 +14,15 @@ use super::{paging::ValidatedPageRequest, *};
 use crate::commands::grep;
 use crate::context::WorkerSearchTool;
 
+#[path = "document_question.rs"]
+mod question;
+
 const MAX_HEAD_PASSAGES_PER_FILE: usize = 3;
 const DIVERSE_HEAD_LENGTH: usize = 10;
 
 thread_local! {
     static ACTIVE: RefCell<Option<Arc<Documents>>> = const { RefCell::new(None) };
+    static NOTE_FENCE: RefCell<Option<Arc<aft_index::data_layer::runtime::DataCheckout>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn active() -> Option<Arc<Documents>> {
@@ -32,25 +36,53 @@ pub(super) struct Documents {
     pattern_total: usize,
     pattern_examined: usize,
     pattern_capped: bool,
+    exact_before_diversity: bool,
     report: DocumentReport,
 }
 
-pub(super) struct Restore(Option<Arc<Documents>>);
+pub(super) fn held_code_note(path: &Path) -> bool {
+    NOTE_FENCE.with(|state| {
+        state.borrow().as_ref().is_some_and(|checkout| {
+            path.starts_with(checkout.root())
+                && checkout.keeps_notes_out_of_code_requests()
+                && aft_index::document_plane::is_note(path)
+        })
+    })
+}
+
+pub(super) fn code_note_send_guard<'a>(
+    paths: impl Iterator<Item = &'a Path> + 'a,
+) -> Option<aft_base::read_deny::SendGuard> {
+    let checkout = NOTE_FENCE.with(|state| state.borrow().clone())?;
+    paths
+        .into_iter()
+        .any(|path| path.starts_with(checkout.root()) && aft_index::document_plane::is_note(path))
+        .then(|| {
+            aft_base::read_deny::send_only_while(move || {
+                !checkout.keeps_notes_out_of_code_requests()
+            })
+        })
+}
+
+pub(super) struct Restore(
+    Option<Arc<Documents>>,
+    Option<Arc<aft_index::data_layer::runtime::DataCheckout>>,
+);
 
 impl Drop for Restore {
     fn drop(&mut self) {
         ACTIVE.with(|state| state.replace(std::mem::take(&mut self.0)));
+        NOTE_FENCE.with(|state| state.replace(self.1.take()));
     }
-}
-
-pub(super) fn enter(documents: Option<Arc<Documents>>) -> Restore {
-    Restore(ACTIVE.with(|state| state.replace(documents)))
 }
 
 pub(super) struct Scope {
     pub(super) named: bool,
     documents: Option<Arc<Documents>>,
     project: PathBuf,
+    session: String,
+    meaning: question::Reply,
+    note_fence: Option<Arc<aft_index::data_layer::runtime::DataCheckout>>,
 }
 
 impl Scope {
@@ -63,19 +95,35 @@ impl Scope {
     ) -> Result<Self, Response> {
         let file = folder_scope::file();
         let folder = folder_scope::folder();
-        let named = file
+        let named_document = file
             .as_deref()
             .is_some_and(|path| Format::from_name(path).is_some());
         let mut scope = Self {
-            named,
+            named: named_document,
             documents: None,
             project: project.to_path_buf(),
+            session: req.session().to_owned(),
+            meaning: question::Reply::default(),
+            note_fence: None,
         };
-        if !named && (file.is_some() || !documents::is_plain(folder.as_deref().unwrap_or(project)))
+        let named_note = file
+            .as_deref()
+            .is_some_and(aft_index::document_plane::is_note);
+        if (!named_document && !named_note && file.is_some())
+            || (file.is_none() && !documents::is_plain(folder.as_deref().unwrap_or(project)))
         {
             return Ok(scope);
         }
+        let meaning = question::Request::for_checkout(ctx, project);
+        scope.note_fence = meaning.as_ref().map(question::Request::note_fence);
+        let notes = meaning.as_ref().is_some_and(question::Request::notes);
+        scope.named |= named_note && notes;
+        if file.is_some() && !scope.named {
+            return Ok(scope);
+        }
         let deadline = crate::commands::document::deadline();
+        let started = std::time::Instant::now();
+        let question = query;
         let query = rank::Query::new(query);
         let corpus = Mutex::new(rank::Corpus::new(&query));
         let pattern = pattern.map(|pattern| {
@@ -115,7 +163,7 @@ impl Scope {
             .map(Path::to_path_buf)
             .into_iter()
             .collect::<Vec<_>>();
-        let report = documents::scan(
+        let report = documents::scan_with_notes(
             ctx,
             &grep_scope,
             project,
@@ -146,15 +194,27 @@ impl Scope {
                 let part = query.scan(path, text, deadline);
                 corpus.lock().add(part);
             },
+            notes.then_some(|path: &Path, text: &str| {
+                if let Some(pattern) = &pattern {
+                    pattern.visit_note(path, text);
+                }
+                corpus.lock().add(query.scan_note(path, text, deadline));
+            }),
         );
-        scope.documents = report.map(|report| {
-            Arc::new(Documents::new(
-                corpus.into_inner().ranked(),
+        if let Some(report) = report {
+            let mut hits = corpus.into_inner().ranked();
+            if let Some(meaning) = meaning {
+                (hits, scope.meaning) =
+                    meaning.rank(ctx, question, hits, &report, deadline, started);
+            }
+            scope.documents = Some(Arc::new(Documents::new(
+                hits,
                 pattern,
                 query.is_empty(),
+                exact_before_diversity(question, &query),
                 report,
-            ))
-        });
+            )));
+        }
         // A text file can have a document extension. The reader's format
         // check, not the extension, determines whether text search skips it.
         scope.named &= scope.has_work();
@@ -162,7 +222,10 @@ impl Scope {
     }
 
     pub(super) fn enter(&self) -> Restore {
-        enter(self.documents.clone())
+        Restore(
+            ACTIVE.with(|state| state.replace(self.documents.clone())),
+            NOTE_FENCE.with(|state| state.replace(self.note_fence.clone())),
+        )
     }
 
     pub(super) fn has_work(&self) -> bool {
@@ -184,6 +247,7 @@ impl Scope {
             if documents.pattern_examined > 0 {
                 response.data["document_pattern_matches"] = json!(documents.pattern_total);
             }
+            self.meaning.attach(&mut response.data, &self.session);
         }
         response
     }
@@ -282,6 +346,7 @@ impl Documents {
         mut hits: Vec<rank::Hit>,
         pattern: Option<PatternMatches<'_>>,
         pattern_only: bool,
+        exact_before_diversity: bool,
         report: DocumentReport,
     ) -> Self {
         let prose_files = hits.iter().map(|hit| hit.file.clone()).collect();
@@ -327,6 +392,7 @@ impl Documents {
             pattern_total,
             pattern_examined,
             pattern_capped,
+            exact_before_diversity,
             report,
         }
     }
@@ -514,7 +580,10 @@ impl Documents {
             }
             positions.set(position + 1);
         };
-        for (mut text, mut documents) in [(text_exact, doc_exact), (text_other, doc_other)] {
+        for (tier, (mut text, mut documents)) in [(text_exact, doc_exact), (text_other, doc_other)]
+            .into_iter()
+            .enumerate()
+        {
             while !text.is_empty() || !documents.is_empty() {
                 if let Some(item) = text.pop_front() {
                     push(Item::Text(item));
@@ -536,6 +605,12 @@ impl Documents {
                     }
                 }
             }
+            if tier == 0 && self.exact_before_diversity {
+                for index in held.drain(..) {
+                    *counts.entry(self.hits[index].file.as_path()).or_insert(0) += 1;
+                    push(Item::Document(index));
+                }
+            }
         }
         // With fewer than ten results there is no head to keep diverse.
         for index in held {
@@ -546,6 +621,10 @@ impl Documents {
             total: positions.get(),
         }
     }
+}
+
+fn exact_before_diversity(question: &str, query: &rank::Query) -> bool {
+    query.word_count() >= 2 || super::rerank::is_whole_quoted(question)
 }
 
 pub(super) fn attach_envelope(
@@ -738,14 +817,8 @@ mod tests {
             pattern_total: 0,
             pattern_examined: 0,
             pattern_capped: false,
-            report: DocumentReport {
-                handled_paths: HashSet::new(),
-                pending: 0,
-                excess: 0,
-                failed: Vec::new(),
-                partly_searched: Vec::new(),
-                incomplete_walk: false,
-            },
+            exact_before_diversity: false,
+            report: DocumentReport::default(),
         };
         let order = |documents: &Documents| -> Vec<(String, u32)> {
             let request =
@@ -770,6 +843,59 @@ mod tests {
         assert_eq!(several.len(), 7);
         assert_eq!(several[3].0, "b.pdf");
         assert_eq!(several[5], ("a.pdf".to_owned(), 4));
+    }
+
+    fn document_tiers(question: &str) -> Vec<u32> {
+        let hits = (1..=6)
+            .map(|line| rank::Hit {
+                file: match line {
+                    1..=4 => "lease.pdf",
+                    _ => "terms.pdf",
+                }
+                .into(),
+                first_line: line,
+                last_line: line,
+                place: "page 1".into(),
+                lines: Vec::new(),
+                exact: (line < 6).then_some(rank::Exact::Phrase),
+                score: 1.0,
+                byte_offset: line as usize,
+            })
+            .collect();
+        let query = rank::Query::new(question);
+        let documents = Documents::new(
+            hits,
+            None,
+            false,
+            exact_before_diversity(question, &query),
+            DocumentReport::default(),
+        );
+        let page =
+            paging::parse_public_page_request(&json!({"query": question, "top_k": 20})).unwrap();
+        documents
+            .page::<()>([], |_| false, page)
+            .rows
+            .into_iter()
+            .map(|row| match row {
+                Item::Document(index) => documents.hit(index).first_line,
+                Item::Text(()) => unreachable!(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn document_tiers_a_multiword_question_keeps_every_exact_passage_first() {
+        assert_eq!(document_tiers("lease notice"), vec![1, 2, 3, 5, 4, 6]);
+    }
+
+    #[test]
+    fn document_tiers_one_word_lets_a_diverse_nonexact_result_overtake() {
+        assert_eq!(document_tiers("lease"), vec![1, 2, 3, 5, 6, 4]);
+    }
+
+    #[test]
+    fn document_tiers_one_quoted_word_keeps_every_exact_passage_first() {
+        assert_eq!(document_tiers("\"lease\""), vec![1, 2, 3, 5, 4, 6]);
     }
 
     #[test]

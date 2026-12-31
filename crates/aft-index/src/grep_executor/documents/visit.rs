@@ -10,6 +10,7 @@ use super::{scope, GrepParams, GrepScope, PathFilters};
 use crate::data_layer::host::IndexHost;
 use crate::document_list::{source, DocumentIdentity, DocumentList};
 
+#[derive(Default)]
 pub struct DocumentReport {
     pub handled_paths: HashSet<PathBuf>,
     pub pending: usize,
@@ -38,6 +39,39 @@ pub fn scan(
     may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
     visit: impl Fn(&Path, &DocumentText) + Sync,
 ) -> Option<DocumentReport> {
+    scan_with_notes(
+        ctx,
+        scope,
+        project,
+        filters,
+        params,
+        named_files,
+        named_formats,
+        deadline,
+        open,
+        read,
+        may_match,
+        visit,
+        None::<fn(&Path, &str)>,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn scan_with_notes(
+    ctx: &impl IndexHost,
+    scope: &GrepScope,
+    project: &Path,
+    filters: &PathFilters,
+    params: &GrepParams,
+    named_files: &[PathBuf],
+    named_formats: &[Format],
+    deadline: Instant,
+    open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
+    read: impl Fn(&Path, &Path, Instant) -> std::io::Result<source::Outcome>,
+    may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
+    visit: impl Fn(&Path, &DocumentText) + Sync,
+    note: Option<impl Fn(&Path, &str) + Sync>,
+) -> Option<DocumentReport> {
     let candidates = scope::candidates(
         ctx,
         scope,
@@ -46,6 +80,7 @@ pub fn scan(
         params,
         named_files,
         named_formats,
+        note.is_some(),
         deadline,
     )?;
     let canonical_root = ctx
@@ -70,6 +105,21 @@ pub fn scan(
                     return Lookup::Outcome(source::Outcome::Pending);
                 }
                 let path = &candidate.path;
+                if let Some(note) = note
+                    .as_ref()
+                    .filter(|_| crate::document_plane::is_note(path))
+                {
+                    if let Err(error) = open(path, deadline) {
+                        return Lookup::Error(error);
+                    }
+                    return match source::read_note(path, deadline) {
+                        Ok(text) => {
+                            note(path, &text);
+                            Lookup::Searched(false)
+                        }
+                        Err(error) => Lookup::Error(error),
+                    };
+                }
                 let stamp = match open(path, deadline) {
                     Ok(stamp) => stamp,
                     Err(error) => return Lookup::Error(error),

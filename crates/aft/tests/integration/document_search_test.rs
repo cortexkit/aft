@@ -33,6 +33,12 @@ fn document_search_keeps_pdf_silent_in_git_until_it_is_named() {
     assert_eq!(hit["lane"], "document", "{named}");
     assert_eq!(hit["place"], "page 2");
     assert!(named["text"].as_str().unwrap().contains("[page 2]"));
+    assert!(named.get("document_meaning").is_none());
+    assert!(!aft
+        .cache_dir()
+        .join("aft")
+        .join(aft_index::document_plane::DIRECTORY)
+        .exists());
 }
 
 #[test]
