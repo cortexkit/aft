@@ -38,7 +38,7 @@ COVERED = {
 }
 PLATFORMS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
 TAG_PUBLISH_GUARD = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
-RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-compress", "aft-net", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
+RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-compress", "aft-net", "aft-db", "aft-parse", "aft-documents", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
 REHEARSAL_VERSION = "0.63.5-rehearsal.1.1"
 BUILD_GUARD = "github.event_name != 'push' && !inputs.rehearse_publishing"
 REHEARSE_PUBLISHING = "github.event_name == 'workflow_dispatch' && inputs.rehearse_publishing"
@@ -1451,7 +1451,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "must require aft-engine =" + re.escape(REHEARSAL_VERSION)):
                     exec(script, {})
                 write_rehearsal_crate(upper)
-                for name in ("agent-file-tools", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc"):
+                for name in ("agent-file-tools", "aft-parse", "aft-documents", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc"):
                     archive = next(file for file in files if file.name.startswith(name + "-"))
                     for size in (10 * 1024 * 1024, 10 * 1024 * 1024 + 1):
                         with self.subTest(package=name, size=size):

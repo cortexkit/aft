@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::Format;
@@ -79,11 +81,12 @@ pub struct Gap {
     pub count: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GapKind {
     Picture,
     Chart,
+    Animation,
     EmbeddedObject,
     /// Words that tracked changes have deleted.
     DeletedText,
@@ -104,6 +107,7 @@ pub struct TextBuilder {
     limit: usize,
     parts: Vec<Part>,
     gaps: Vec<Gap>,
+    gap_indices: HashMap<(GapKind, Option<String>), usize>,
     full: bool,
 }
 
@@ -115,6 +119,7 @@ impl TextBuilder {
             limit,
             parts: Vec::new(),
             gaps: Vec::new(),
+            gap_indices: HashMap::new(),
             full: false,
         }
     }
@@ -186,14 +191,19 @@ impl TextBuilder {
     }
 
     pub fn gap(&mut self, kind: GapKind, place: Option<String>, count: u32) {
-        if let Some(known) = self
-            .gaps
-            .iter_mut()
-            .find(|gap| gap.kind == kind && gap.place == place)
-        {
-            known.count += count;
-        } else {
-            self.gaps.push(Gap { kind, place, count });
+        // A book or presentation may have gaps in many different parts. Keep
+        // first-observed order without searching all prior parts for each gap.
+        use std::collections::hash_map::Entry;
+        match self.gap_indices.entry((kind, place)) {
+            Entry::Occupied(index) => self.gaps[*index.get()].count += count,
+            Entry::Vacant(index) => {
+                self.gaps.push(Gap {
+                    kind,
+                    place: index.key().1.clone(),
+                    count,
+                });
+                index.insert(self.gaps.len() - 1);
+            }
         }
     }
 

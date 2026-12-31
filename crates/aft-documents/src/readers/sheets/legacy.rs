@@ -4,7 +4,7 @@ use calamine::{
     Data, DataRef, Dimensions, Ods, OdsError, Range, Reader, SheetType, SheetVisible, Xls,
     XlsError, XlsOptions,
 };
-use quick_xml::events::Event;
+use sheet_xml::events::Event;
 
 use super::{
     archive, budget, damaged, number, DocumentError, GapKind, Limits, Point, Sheet, TextBuilder,
@@ -322,6 +322,6 @@ fn preflight_ods(zip: &mut archive::Archive<'_>, limit: u64) -> Result<(), Docum
     }
 }
 
-fn repeat(tag: &quick_xml::events::BytesStart<'_>, attr: &str) -> Result<u64, DocumentError> {
+fn repeat(tag: &sheet_xml::events::BytesStart<'_>, attr: &str) -> Result<u64, DocumentError> {
     archive::attr(tag, attr)?.map_or(Ok(1), |value| value.parse().map_err(|_| damaged()))
 }

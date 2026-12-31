@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Cursor, Read};
 
-use quick_xml::{
+use sheet_xml::{
     events::{BytesStart, Event},
     Reader,
 };
@@ -121,7 +121,7 @@ pub(super) fn attr(event: &BytesStart<'_>, key: &str) -> Result<Option<String>, 
         .try_get_attribute(key)
         .map_err(|_| damaged())?
         .map(|value| {
-            quick_xml::escape::unescape(&value.value)
+            sheet_xml::escape::unescape(&value.value)
                 .map(|value| value.into_owned())
                 .map_err(|_| damaged())
         })

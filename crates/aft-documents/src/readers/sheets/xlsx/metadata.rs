@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use calamine::Dimensions;
-use quick_xml::events::Event;
+use sheet_xml::events::Event;
 
 use super::{archive, damaged, validate, DocumentError, Point};
 
@@ -187,7 +187,7 @@ fn comments(
                 } else {
                     let name = entity.as_ref();
                     value.push_str(
-                        quick_xml::escape::resolve_predefined_entity(name).ok_or_else(damaged)?,
+                        sheet_xml::escape::resolve_predefined_entity(name).ok_or_else(damaged)?,
                     );
                 }
             }
@@ -235,7 +235,7 @@ fn relationships(
     }
 }
 
-fn relation_id(tag: &quick_xml::events::BytesStart<'_>) -> Result<Option<String>, DocumentError> {
+fn relation_id(tag: &sheet_xml::events::BytesStart<'_>) -> Result<Option<String>, DocumentError> {
     for attr in tag.attributes() {
         let attr = attr.map_err(|_| damaged())?;
         if attr.key.as_ref().contains(':') && attr.key.local_name().as_ref() == "id" {

@@ -19,7 +19,7 @@ import sys
 import tomllib
 
 missing = {}
-for crate in ("aft-compress", "aft-net", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc"):
+for crate in ("aft-compress", "aft-net", "aft-documents", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc"):
     manifest = Path("crates") / crate / "Cargo.toml"
     if not manifest.is_file():
         missing[crate] = manifest
@@ -118,6 +118,7 @@ sleep 30
 publish_crate aft-db
 sleep 30
 publish_crate aft-parse
+if [[ -f crates/aft-documents/Cargo.toml ]]; then sleep 30; publish_crate aft-documents; fi
 if [[ -f crates/aft-edit/Cargo.toml ]]; then sleep 30; publish_crate aft-edit; fi
 if [[ -f crates/aft-index/Cargo.toml ]]; then sleep 30; publish_crate aft-index; fi
 if [[ -f crates/aft-inspect/Cargo.toml ]]; then sleep 30; publish_crate aft-inspect; fi

@@ -149,13 +149,19 @@ dependencies = [
 name = "aft-documents"
 version = "0.86.0"
 dependencies = [
+ "aft-base",
+ "aft-store",
  "calamine",
  "cfb",
+ "flate2",
  "html5ever",
+ "libc",
  "mail-parser",
+ "quick-xml 0.39.4",
  "quick-xml 0.42.0",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
@@ -915,6 +921,7 @@ dependencies = [
  "aft-base",
  "aft-compress",
  "aft-db",
+ "aft-documents",
  "aft-engine",
  "aft-github",
  "aft-index",

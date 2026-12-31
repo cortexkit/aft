@@ -5,7 +5,7 @@ use std::io::Cursor;
 use calamine::{
     DataRef, Dimensions, Reader, SheetType, SheetVisible, Xlsx, XlsxError, XlsxFormulaMetadata,
 };
-use quick_xml::events::Event;
+use sheet_xml::events::Event;
 
 use super::{archive, damaged, number, DocumentError, GapKind, Limits, Point, Sheet, TextBuilder};
 

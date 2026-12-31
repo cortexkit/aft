@@ -4,7 +4,7 @@ use std::{
 };
 
 use calamine::Dimensions;
-use quick_xml::{events::Event, XmlVersion};
+use sheet_xml::{events::Event, XmlVersion};
 
 use super::{
     archive, budget, damaged, dense_cap, repeat, DocumentError, Limits, VisualCell, VisualSheet,
@@ -192,7 +192,7 @@ fn cell(
                     target.push(ch);
                 } else {
                     target.push_str(
-                        quick_xml::escape::resolve_predefined_entity(entity.as_ref())
+                        sheet_xml::escape::resolve_predefined_entity(entity.as_ref())
                             .ok_or_else(damaged)?,
                     );
                 }
@@ -210,7 +210,7 @@ fn cell(
 }
 
 fn drawing(
-    tag: &quick_xml::events::BytesStart<'_>,
+    tag: &sheet_xml::events::BytesStart<'_>,
     visual: &mut VisualSheet,
     targets: &HashSet<String>,
 ) -> Result<(), DocumentError> {
