@@ -3102,7 +3102,9 @@ impl DataCheckout {
         let wanted = match &state {
             MeaningState::Off | MeaningState::Unpublished => false,
             MeaningState::Starting | MeaningState::Blocked(_) => true,
-            MeaningState::Serving { snapshot, .. } => super::meaning::waiting(snapshot.coverage()),
+            MeaningState::Serving { snapshot, .. } => {
+                super::meaning::waiting(snapshot.coverage()) || self.work.meaning.model_probe_due()
+            }
         };
         if wanted {
             self.work.start_fill();
@@ -3189,6 +3191,10 @@ impl DataCheckout {
     /// configuration, so pending files are refreshes, not a first build.
     pub(crate) fn meaning_filled(&self) -> bool {
         self.work.meaning.filled()
+    }
+
+    pub(crate) fn builtin_code_model(&self) -> bool {
+        self.work.meaning.builtin_code_model()
     }
 
     /// What the last fill round reported, if a fill ran.

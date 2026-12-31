@@ -121,6 +121,11 @@ impl DataMeaning {
         self.snapshot.synapse_default_pin()
     }
 
+    #[doc(hidden)]
+    pub fn uses_fastembed(&self) -> bool {
+        self.snapshot.uses_fastembed()
+    }
+
     /// The summary today's index gives for chunks the embedder refused, in
     /// the same words, with how many there are and why; `None` when the
     /// embedder refused none.

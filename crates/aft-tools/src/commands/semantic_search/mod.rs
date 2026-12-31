@@ -30,8 +30,10 @@ pub mod paging;
 mod path_lookup;
 mod query_embedding;
 pub use crate::search_b2::plan_table;
-use query_embedding::embed_query_for_dimension;
 pub use query_embedding::with_precomputed_query_vector;
+use query_embedding::{
+    embed_query, embed_query_for_data, embed_query_for_dimension, QueryProducer,
+};
 pub mod planner;
 pub mod provenance;
 mod recall_audit;
@@ -7732,43 +7734,8 @@ fn data_meaning_for(
     )
 }
 
-/// The query's embedding for a search of the data layer's meaning plane:
-/// as [`embed_query`], checked against the plane's vector length.
-fn embed_query_for_data(
-    query: &str,
-    ctx: &AppContext,
-    meaning: &crate::commands::data_search::DataMeaning,
-) -> Result<Vec<f32>, String> {
-    let _cost = telemetry::CostPhase::start("embedding");
-    let dimension = crate::commands::data_search::MeaningIndex::Data(meaning).dimension();
-    embed_query_for_dimension(query, ctx, dimension, meaning.synapse_default_pin())
-}
-
 fn search_index_ready(ctx: &AppContext) -> bool {
     crate::commands::data_search::DataText::ready(ctx).is_some()
-}
-
-fn embed_query(query: &str, ctx: &AppContext) -> Result<Vec<f32>, String> {
-    let _cost = telemetry::CostPhase::start("embedding");
-    #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-    crate::semantic_index::observe_query_embedding_phase("embed_query_entry");
-    let (index_dimension, pin) = {
-        let semantic_index =
-            try_read_with_budget(ctx.semantic_index(), INTERACTIVE_ARTIFACT_READ_BUDGET)
-                .ok_or_else(|| {
-                    format!(
-                        "semantic index remained busy beyond {}ms",
-                        INTERACTIVE_ARTIFACT_READ_BUDGET.as_millis()
-                    )
-                })?;
-        semantic_index.as_ref().map_or((None, None), |index| {
-            (
-                crate::commands::data_search::MeaningIndex::Snapshot(index).dimension(),
-                index.fingerprint().and_then(|fp| fp.synapse_default_pin()),
-            )
-        })
-    };
-    embed_query_for_dimension(query, ctx, index_dimension, pin.as_ref())
 }
 
 /// Classified query-embedding failure: the user-facing `detail` line that names
@@ -11344,7 +11311,8 @@ mod tests {
             ),
         );
 
-        let query = || embed_query_for_dimension("same query", &ctx, Some(2), None);
+        let query =
+            || embed_query_for_dimension("same query", &ctx, Some(2), QueryProducer::default());
         assert!(query().unwrap_err().contains("returned 3, index expects 2"));
         assert_eq!(query().unwrap(), vec![1.0; 2]);
         assert_eq!(query().unwrap(), vec![1.0; 2]);

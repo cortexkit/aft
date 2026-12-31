@@ -1,11 +1,67 @@
 //! Construct embedding models for fills and for queries of an existing index.
 
 use super::*;
-use aft_base::config::ApiKeyReference;
+use aft_base::config::{ApiKeyReference, DEFAULT_SEMANTIC_MODEL};
 use aft_base::provider_vault::{send_with_vault_retry, sensitive_bearer, HeldKey};
 use aft_base::spend_usage::{self, Attempt, Owner, Provider, WorkClass};
 use reqwest::header::HeaderValue;
 use std::sync::Weak;
+
+#[derive(Clone)]
+pub(crate) enum EmbeddingSelection {
+    Configured,
+    Synapse(Arc<Mutex<SynapseEmbeddingClient>>),
+    BuiltinForCode,
+}
+
+impl EmbeddingSelection {
+    pub(crate) fn resolve(
+        config: &SemanticBackendConfig,
+        pin: Option<&SynapseIdentity>,
+    ) -> Result<Self, String> {
+        use crate::synapse_embed::SynapseEmbeddingError;
+        if config.backend != SemanticBackend::Synapse {
+            return Ok(Self::Configured);
+        }
+        match SynapseEmbeddingClient::from_config_with_pin(config, pin) {
+            Ok(client) => Ok(Self::Synapse(Arc::new(Mutex::new(client)))),
+            Err(SynapseEmbeddingError::NoCodeModel) => Ok(Self::BuiltinForCode),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    pub(crate) fn discovered_model(&self) -> Option<(String, SynapseIdentity)> {
+        let Self::Synapse(client) = self else {
+            return None;
+        };
+        let client = client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some((client.metadata().model.clone(), client.identity().clone()))
+    }
+
+    pub(crate) fn effective_config<'a>(
+        &self,
+        config: &'a SemanticBackendConfig,
+    ) -> std::borrow::Cow<'a, SemanticBackendConfig> {
+        match self {
+            Self::BuiltinForCode => std::borrow::Cow::Owned(builtin_code_config(config)),
+            _ => std::borrow::Cow::Borrowed(config),
+        }
+    }
+}
+
+fn builtin_code_config(config: &SemanticBackendConfig) -> SemanticBackendConfig {
+    SemanticBackendConfig {
+        backend: SemanticBackend::Fastembed,
+        model: DEFAULT_SEMANTIC_MODEL.into(),
+        base_url: None,
+        base_url_template: None,
+        api_key: None,
+        synapse_builtin_fallback: false,
+        ..config.clone()
+    }
+}
 
 impl SemanticEmbeddingEngine {
     /// The same backend for a query handle: the local query worker, the
@@ -195,12 +251,7 @@ impl SemanticEmbeddingModel {
     }
 
     pub fn from_config(config: &SemanticBackendConfig) -> Result<Self, String> {
-        Self::from_config_with_timeout_ms(
-            config,
-            configured_embedding_timeout_ms(config),
-            false,
-            None,
-        )
+        Self::from_selection(config, EmbeddingSelection::resolve(config, None)?, false)
     }
 
     pub fn from_config_for_query(config: &SemanticBackendConfig) -> Result<Self, String> {
@@ -218,20 +269,39 @@ impl SemanticEmbeddingModel {
         }
         // Keep the configured timeout for build requests; QueryBudget overrides
         // each interactive request. Local queries select only the warm query session.
-        Self::from_config_with_timeout_ms(
-            config,
-            configured_embedding_timeout_ms(config),
-            true,
-            pin,
-        )
+        Self::from_selection(config, EmbeddingSelection::resolve(config, pin)?, true)
     }
 
-    fn from_config_with_timeout_ms(
+    /// Use the vector plane's producer, not a fresh discovery result, when
+    /// embedding a query for vectors already indexed by the built-in model.
+    #[doc(hidden)]
+    pub fn from_builtin_code_model_for_query(
         config: &SemanticBackendConfig,
-        timeout_ms: u64,
-        local_query_only: bool,
-        pin: Option<&SynapseIdentity>,
     ) -> Result<Self, String> {
+        Self::from_selection(config, EmbeddingSelection::BuiltinForCode, true)
+    }
+
+    pub(super) fn fingerprint_config(
+        &self,
+        config: &SemanticBackendConfig,
+        dimension: usize,
+    ) -> SemanticIndexFingerprint {
+        if self.backend == SemanticBackend::Fastembed && config.backend == SemanticBackend::Synapse
+        {
+            SemanticIndexFingerprint::from_config(&builtin_code_config(config), dimension)
+        } else {
+            SemanticIndexFingerprint::from_config(config, dimension)
+        }
+    }
+
+    pub(crate) fn from_selection(
+        config: &SemanticBackendConfig,
+        selection: EmbeddingSelection,
+        local_query_only: bool,
+    ) -> Result<Self, String> {
+        let effective = selection.effective_config(config);
+        let config = effective.as_ref();
+        let timeout_ms = configured_embedding_timeout_ms(config);
         let max_batch_size = if config.max_batch_size == 0 {
             DEFAULT_MAX_BATCH_SIZE
         } else {
@@ -318,10 +388,12 @@ impl SemanticEmbeddingModel {
                     base_url,
                 }
             }
-            SemanticBackend::Synapse => SemanticEmbeddingEngine::Synapse(Arc::new(Mutex::new(
-                SynapseEmbeddingClient::from_config_with_pin(config, pin)
-                    .map_err(|error| error.to_string())?,
-            ))),
+            SemanticBackend::Synapse => {
+                let EmbeddingSelection::Synapse(client) = selection else {
+                    unreachable!("Synapse model discovery precedes model construction")
+                };
+                SemanticEmbeddingEngine::Synapse(client)
+            }
         };
         let (max_batch_size, synapse_default_pin, synapse_default_model) = match &engine {
             SemanticEmbeddingEngine::Synapse(client) => {

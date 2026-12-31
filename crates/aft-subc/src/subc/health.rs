@@ -4145,6 +4145,15 @@ pub fn build_health_diagnostic_rollup_from_actors(
     let meaning_off = candidates
         .iter()
         .find_map(|candidate| index_planes::meaning_off(&candidate.health));
+    let meaning_model_note = candidates.iter().find_map(|candidate| {
+        candidate
+            .health
+            .semantic_index
+            .as_ref()?
+            .fill
+            .as_ref()?
+            .model_selection_note
+    });
     let disk_full_detail = candidates
         .iter()
         .map(|candidate| &candidate.health)
@@ -4467,6 +4476,9 @@ pub fn build_health_diagnostic_rollup_from_actors(
     if let Some(off) = meaning_off {
         metrics[MEANING_OFF_METRIC] = json!(format!("off. {}", off.reason()));
     }
+    if let Some(note) = meaning_model_note {
+        metrics[MEANING_MODEL_NOTE_METRIC] = json!(note);
+    }
     let findings_metrics = json!({
         "roots": diagnostics_roots,
         "embedding_backend": metrics["embedding_backend"],
@@ -4513,6 +4525,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
 /// Absent while it is not. It is one plain value because the status page shows
 /// a module's top-level values and leaves out nested ones.
 const MEANING_OFF_METRIC: &str = "search_by_meaning";
+const MEANING_MODEL_NOTE_METRIC: &str = "meaning_model_selection_note";
 
 /// How many roots with a failed index store the operator detail names, in
 /// path order; the rest are only counted.
@@ -4834,6 +4847,11 @@ fn assemble_health_report_with_settings(
     let detail = match (detail, meaning) {
         (Some(detail), Some(meaning)) => Some(format!("{detail}; {meaning}")),
         (detail, meaning) => detail.or(meaning),
+    };
+    let detail = match (detail, rollup.metrics[MEANING_MODEL_NOTE_METRIC].as_str()) {
+        (Some(detail), Some(note)) => Some(format!("{detail} {note}")),
+        (None, Some(note)) => Some(note.to_owned()),
+        (detail, None) => detail,
     };
     let mut report = HealthReport::ok();
     report.status = if scheduler_degraded || watch_gap_unresolved {
