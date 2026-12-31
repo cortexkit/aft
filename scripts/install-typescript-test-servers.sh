@@ -34,7 +34,15 @@ install_into() {
   rm -rf "$dir"
   mkdir -p "$dir"
   printf '{"name":"%s","private":true}\n' "$(basename "$dir")" >"$dir/package.json"
-  (cd "$dir" && bun add --exact --dev "$@")
+  (cd "$dir" && npm install --save-exact --save-dev --ignore-scripts --no-audit --no-fund "$@")
+}
+
+check_program_version() {
+  local program="$1" expected="$2" actual
+  if ! actual="$("$program" --version)" || [ "$actual" != "$expected" ]; then
+    printf 'Expected %s to report %s, got %s\n' "$program" "$expected" "${actual:-no version}" >&2
+    exit 1
+  fi
 }
 
 ts7="$dest/ts7"
@@ -67,6 +75,11 @@ fi
   echo "typescript@$TS4_VERSION in $ts4 is missing or has no lib/tsserver.js" >&2
   exit 1
 }
+
+check_program_version "$ts7/node_modules/.bin/tsc" "Version $TS7_VERSION"
+check_program_version "$ts5/node_modules/.bin/tsc" "Version $TS5_VERSION"
+check_program_version "$ts5/node_modules/.bin/typescript-language-server" "$TSLS_VERSION"
+check_program_version "$ts4/node_modules/.bin/tsc" "Version $TS4_VERSION"
 
 echo "TypeScript $TS7_VERSION: $ts7/node_modules"
 echo "TypeScript $TS5_VERSION + typescript-language-server $TSLS_VERSION: $ts5/node_modules"

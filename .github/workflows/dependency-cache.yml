@@ -59,8 +59,6 @@ jobs:
             os: macos-26
           - folder: windows-x64-dev
             os: windows-2025
-          - folder: windows-x64-stage
-            os: windows-2025
           - folder: windows-arm64-dev
             os: windows-11-arm
     env:
@@ -124,9 +122,6 @@ jobs:
             linux-ci-storm)
               cargo build --locked --profile ci-storm -p agent-file-tools --bin aft --features wasm-grammars
               cargo test --locked --no-run --profile ci-storm -p agent-file-tools --test sandbox_launch_probe --features wasm-grammars,test-hooks
-              ;;
-            windows-x64-stage)
-              cargo rustc --locked --profile stage -p agent-file-tools --bin aft --target x86_64-pc-windows-msvc --features wasm-grammars
               ;;
             *)
               echo "::error::No build command for folder $DEPS_FOLDER"

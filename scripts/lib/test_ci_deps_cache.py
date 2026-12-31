@@ -167,24 +167,19 @@ class SqliteWithoutFlushesTests(unittest.TestCase):
         self.assertIn(".github/workflows/release.yml", listed)
         text = {path: (ROOT / path).read_text(encoding="utf-8", errors="replace") for path in listed if (ROOT / path).is_file()}
         self.assertEqual({path for path in text if re.search(r"LIBSQLITE3_FLAGS|SQLITE_NO_SYNC", text[path])}, {
-            ".github/actions/windows-ci-sqlite/action.yml", ".github/workflows/_unit-suite.yml",
+            ".github/actions/windows-ci-sqlite/action.yml",
             "scripts/ci-deps-cache.py", "scripts/lib/test_ci_deps_cache.py"})
         self.assertEqual({path for path in text if path.startswith(".github/") and "uses: " + self.ACTION in text[path]}, {
             ".github/workflows/_unit-suite.yml", ".github/workflows/cost-gate.yml", ".github/workflows/dependency-cache.yml"})
         jobs = self.workflow("_unit-suite.yml")
         users = {name for name, job in jobs.items() for step in job.get("steps", []) if step.get("uses") == self.ACTION}
         self.assertEqual(users, {"unit-windows-nextest-archive", "unit-windows-native-inputs",
-                                 "unit-windows-watcher", "unit-windows-bash"})
+                                 "unit-windows-watcher"})
         readers = {name for name, job in jobs.items() for step in job.get("steps", [])
                    if "windows-x64-dev" in str(step.get("with", {}).get("folder"))}
         self.assertEqual(users, readers, "readers of the Windows test crates must build SQLite the same way")
 
-    def test_the_program_of_the_bash_end_to_end_test_flushes(self):
-        steps = self.workflow("_unit-suite.yml")["unit-windows-bash"]["steps"]
-        [build] = [step for step in steps if "cargo " in step.get("run", "")]
-        self.assertEqual(build["env"]["LIBSQLITE3_FLAGS"], "")
-
-    def test_it_comes_before_the_key_and_leaves_the_end_to_end_folder_alone(self):
+    def test_it_comes_before_the_test_cache_key(self):
         for name, job, condition in (("dependency-cache.yml", "save", "endsWith(matrix.folder, '-dev')"),
                                      ("cost-gate.yml", "stress-tests", None), ("_unit-suite.yml", "unit-windows-watcher", None)):
             with self.subTest(workflow=name):

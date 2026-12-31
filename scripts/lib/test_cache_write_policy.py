@@ -25,7 +25,7 @@ def main_write_condition(file: str) -> str:
     condition = "github.ref == 'refs/heads/main'"
     if file == "tests.yml":
         return condition + " && toJSON(inputs.cache_write) != 'false'"
-    if file in ("_unit-suite.yml", "_e2e-suite.yml"):
+    if file == "_unit-suite.yml":
         return condition + " && inputs.cache_write"
     return condition
 

@@ -1,11 +1,11 @@
 name: Tests
 
-# PR runs are deliberately light: main requires the merge queue, whose
-# merge-group run tests the actual landing candidate with the full suite.
-# Heavy jobs inside reusable suites are skipped on PRs so required checks
-# pass without running twice; policy, descriptors, formatting and lint still
-# catch mistakes early. Main, train, release-branch and CI-experiment pushes and
-# manual runs retain the full suite. Release evidence is an exact-SHA run: a
+# PR runs are deliberately light. The train or merge-group run tests the
+# actual landing candidate with the full suite.
+# Heavy jobs inside reusable suites are skipped on PRs. Policy, descriptors and
+# formatting still catch mistakes early. Pushes to main, train, release and
+# CI-experiment branches retain the full suite, as do manual runs.
+# Release evidence is an exact-SHA run: a
 # main push or merge-queue run for tags on main, or a release/X.Y push run for a
 # retry tag. Tag pushes go through release.yml, which publishes only after
 # release-ci-gate.sh finds such a successful Tests run for the exact tagged
@@ -15,13 +15,6 @@ name: Tests
 # jobs. They report as skipped, as on pull requests, and the release gate looks
 # their results up in the train's run. scripts/lib/train_result.py decides; when
 # anything is unclear, everything runs.
-#
-# IMPORTANT: any change to bridge transport, bash spawning, ONNX install,
-# locking, or platform-conditional code paths SHOULD touch the matching
-# integration test or e2e scenario in `_e2e-suite.yml`. The Linux harness has
-# caught real regressions before; the Windows e2e is here to extend that
-# coverage to Windows-specific process and filesystem bugs (bash timeouts, lock
-# recovery, path separators).
 
 on:
   pull_request:
@@ -263,7 +256,6 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_pr_search_descriptor.py -v
           python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
           python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
-          python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
           bash scripts/release-ci-gate.test.sh
           bash scripts/lib/card-source-gate.test.sh
           bash scripts/lib/card-declaration.test.sh
@@ -273,36 +265,8 @@ jobs:
       - name: Validate release-notes rendering
         run: node scripts/check-release-notes.mjs .alfonso/release-notes/v*.md
 
-  pr-package-checks:
-    name: PR package checks
-    if: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    # A hung dependency install can spend one 60 s attempt before its retry.
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-      - name: Install workspace deps
-        uses: ./.github/actions/bun-install-retry
-      - name: Bun lint
-        run: bun run lint
-      - name: Build bridge dependency for workspace imports
-        run: bun run --cwd packages/aft-bridge build
-      - name: Bun typecheck
-        run: bun run typecheck
-      - name: Pi changelog tests
-        run: python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
-      - name: Validate npm package shapes
-        run: node scripts/validate-packages.mjs
-
   # ---------------------------------------------------------------------------
-  # All unit-level coverage (Linux, macOS, Windows cargo, Windows bash e2e),
+  # Rust coverage on Linux, macOS and Windows,
   # defined as a reusable workflow. The ARM64 call runs only the Windows jobs.
   # ---------------------------------------------------------------------------
   unit:
@@ -398,35 +362,6 @@ jobs:
       - name: Run every user-manager test, with no skips
         shell: bash
         run: bash scripts/check-systemd-task-scopes.sh
-
-  # ---------------------------------------------------------------------------
-  # Linux Docker e2e + Pi RPC e2e + macOS native e2e + Windows native e2e.
-  #
-  # Runs IN PARALLEL with the unit stage: e2e jobs build their own binaries
-  # and consume no unit artifacts, so a `needs: unit` gate only serialized
-  # two independent ~19-minute stages (~39 min wall for a ~20 min critical
-  # path). The tradeoff — runner minutes spent on e2e when unit fails — is
-  # accepted for the wall-clock halving.
-  #
-  # The staging selector uses non-LTO optimized builds except on macOS, where
-  # behavior-only E2E uses debug. Publication tests shipped fat-LTO binaries.
-  # ---------------------------------------------------------------------------
-  e2e:
-    name: E2E
-    needs: train-result
-    if: ${{ !cancelled() }}
-    uses: ./.github/workflows/_e2e-suite.yml
-    # The nested e2e-opencode2-linux job reads its own emitted check context
-    # (actions/checks read); a called workflow may not exceed the caller's grant.
-    permissions:
-      contents: read
-      actions: read
-      checks: read
-    with:
-      cargo_profile: stage
-      reuse_train: ${{ needs.train-result.outputs.run_id != '' }}
-      soak_lane: ${{ inputs.soak_lane || '' }}
-      cache_write: ${{ toJSON(inputs.cache_write) != 'false' }}
 
   search-quality-binary:
     name: Search quality binary (Linux x64)

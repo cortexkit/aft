@@ -1,6 +1,0 @@
-FROM --platform=linux/amd64 mirror.gcr.io/library/rust:1-bookworm
-ARG CARGO_PROFILE=release
-WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
-COPY crates/ crates/
-RUN cargo build --profile "$CARGO_PROFILE" -p agent-file-tools
