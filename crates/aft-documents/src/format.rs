@@ -89,8 +89,11 @@ pub(crate) fn bare_biff(bytes: &[u8]) -> bool {
 }
 
 /// An email begins with a header field: a name without spaces, then a colon.
-fn is_header(head: &[u8]) -> bool {
-    let line = head.split(|byte| *byte == b'\n').next().unwrap_or(head);
+pub(crate) fn is_header(head: &[u8]) -> bool {
+    let line = head
+        .split(|&byte| matches!(byte, b'\r' | b'\n'))
+        .next()
+        .unwrap_or(head);
     line.iter()
         .position(|byte| *byte == b':')
         .is_some_and(|colon| colon > 0 && line[..colon].iter().all(u8::is_ascii_graphic))
