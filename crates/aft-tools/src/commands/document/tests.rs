@@ -188,3 +188,28 @@ fn document_zoom_selects_pdf_pages_and_suggests_nearest_labels() {
     let message = response.data["message"].as_str().unwrap();
     assert!(message.contains("nearest: [page 6"), "{message}");
 }
+
+#[test]
+fn document_outline_and_zoom_name_what_the_text_leaves_out() {
+    let mut builder = TextBuilder::new(1024);
+    for number in [1, 2] {
+        let label = format!("page {number}");
+        builder.begin(PartKind::Page, &label, None, 1, Locator::Page { number });
+        if number == 1 {
+            builder.line("A made-up offer.");
+        } else {
+            builder.gap(
+                aft_documents::GapKind::PageWithoutText,
+                Some(label.clone()),
+                1,
+            );
+        }
+    }
+    let text = builder.finish(Format::Pdf, None);
+    let note = "(Not in the text: page 2 has no text layer.)";
+    let whole = outline(&text, "offer.pdf", Path::new("offer.pdf"));
+    assert!(whole["text"].as_str().unwrap().ends_with(note), "{whole}");
+    let part = |selector| zoom("zoom", &text, Path::new("offer.pdf"), selector).data;
+    assert_eq!(part("page 2")["document_notice"], note);
+    assert!(part("page 1").get("document_notice").is_none());
+}

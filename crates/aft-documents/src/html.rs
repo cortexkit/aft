@@ -40,6 +40,29 @@ pub(crate) fn to_markdown(input: &str, text: &mut TextBuilder, place: Option<&st
 
 struct Sink<'a>(RefCell<Markdown<'a>>);
 
+/// Elements that begin and end a line of their own.
+fn is_block(name: &str) -> bool {
+    matches!(
+        name,
+        "br" | "p"
+            | "div"
+            | "blockquote"
+            | "section"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "figure"
+            | "figcaption"
+            | "address"
+    )
+}
+
 impl TokenSink for Sink<'_> {
     type Handle = ();
 
@@ -120,12 +143,10 @@ impl Markdown<'_> {
                 self.cell = true;
             }
             ("td" | "th", false) => self.end_cell(),
-            ("br", true) if self.cell => self.whitespace = true,
-            (
-                "br" | "p" | "div" | "blockquote" | "section" | "h1" | "h2" | "h3" | "h4" | "h5"
-                | "h6",
-                _,
-            ) if !self.cell => {
+            // A cell stays on one line, but the words of two blocks in it don't
+            // run together.
+            (name, _) if self.cell && (is_block(name) || name == "li") => self.whitespace = true,
+            (name, _) if is_block(name) => {
                 self.flush();
                 if start && tag.name.starts_with('h') {
                     for _ in 0..tag.name.as_bytes()[1] - b'0' {

@@ -20,7 +20,7 @@ fn pdf(page_has_text: &[bool]) -> DocumentText {
 
 #[test]
 fn document_pdf_fallback_distinguishes_scans_text_and_broken_readers() {
-    let decide = |pages: &[bool]| pdf_attachment(&Outcome::Text(Arc::new(pdf(pages))));
+    let decide = |pages: &[bool]| pdf_attachment(&Outcome::Text(Arc::new(pdf(pages))), None);
     assert_eq!(decide(&[false, false]), Some(PDF_NO_TEXT.into()));
     assert_eq!(decide(&[false, true]), None);
     assert_eq!(decide(&[true]), None);
@@ -34,28 +34,56 @@ fn document_pdf_fallback_distinguishes_scans_text_and_broken_readers() {
         DocumentError::UnpacksTooLarge { limit: 256 << 20 },
     ] {
         assert_eq!(
-            pdf_attachment(&Outcome::Error(error.clone())),
+            pdf_attachment(&Outcome::Error(error.clone()), None),
             Some(error.to_string())
         );
     }
     assert_eq!(
-        pdf_attachment(&Outcome::Error(DocumentError::Protected)),
+        pdf_attachment(&Outcome::Error(DocumentError::Protected), None),
         None
     );
-    assert_eq!(pdf_attachment(&Outcome::Pending), None);
+    assert_eq!(pdf_attachment(&Outcome::Pending, None), None);
 }
 
 #[test]
 fn document_pdf_fallback_ignores_markers_even_without_scan_gaps() {
     let mut blank = pdf(&[false, false]);
     blank.gaps.clear();
-    let decision = pdf_attachment(&Outcome::Text(Arc::new(blank)));
+    let decision = pdf_attachment(&Outcome::Text(Arc::new(blank)), None);
     assert_eq!(decision, Some(PDF_NO_TEXT.into()));
 
     let mut mixed = pdf(&[false, false]);
     mixed.gaps.pop();
-    let decision = pdf_attachment(&Outcome::Text(Arc::new(mixed)));
+    let decision = pdf_attachment(&Outcome::Text(Arc::new(mixed)), None);
     assert_eq!(decision, Some(PDF_NO_TEXT.into()));
+}
+
+/// Page 1 has text in lines 1 to 3, page 2 is a scan in line 4, page 3 has text again.
+#[test]
+fn document_pdf_with_a_scanned_page_is_attached_only_for_that_page() {
+    let mixed = Outcome::Text(Arc::new(pdf(&[true, false, true])));
+    let decide = |start, end| {
+        let window = ReadWindow {
+            start,
+            end,
+            limit: 2000,
+        };
+        pdf_attachment(&mixed, Some(&window))
+    };
+    let Outcome::Text(text) = &mixed else {
+        unreachable!()
+    };
+    let scanned = scanned_pages(text).collect::<Vec<_>>();
+    assert_eq!(scanned.len(), 1);
+    let page = scanned[0] as u32;
+    assert_eq!(
+        decide(page, Some(page.into())),
+        Some(PAGES_WITHOUT_TEXT.into())
+    );
+    assert_eq!(decide(1, None), None, "the whole text");
+    assert_eq!(decide(1, Some(1)), None, "the marker of a page with text");
+    assert_eq!(decide(page, Some(1)), None, "a range that is refused later");
+    assert_eq!(decide(500, None), None, "past the end");
 }
 
 #[test]
@@ -68,7 +96,7 @@ fn document_read_renders_only_selected_lines_and_their_markers() {
         params: json!({"start_line":4,"limit":1}),
     };
     let response = render(&req, &pdf(&[true, true, false]), 99);
-    assert_eq!(response.data["content"], "4: ── page 2 ──\n(PDF, 3 pages, 7 lines of text · lines 4-4 shown · next: startLine 5)\n(Not in the text: page 3 has no text layer.)");
+    assert_eq!(response.data["content"], "4: ── page 2 ──\n(PDF, 3 pages, 7 lines of text · lines 4-4 shown · next: startLine 5)\n(Not in the text: page 3 has no text layer.)\n(To see such a page, read only its line, for example startLine 7 and endLine 7. The PDF is then attached.)");
     assert_eq!(
         response.data["parts"],
         json!([{"label":"page 2", "kind":"page", "first_line":4}])

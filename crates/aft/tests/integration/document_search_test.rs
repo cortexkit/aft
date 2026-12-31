@@ -1,4 +1,4 @@
-use super::{configure_grep, word_with_body, AftProcess};
+use super::{configure_grep, word_with_body, xlsx_with_omitted_tail, AftProcess};
 use serde_json::{json, Value};
 use std::fs;
 
@@ -116,6 +116,58 @@ fn document_search_includes_a_named_external_folder_without_a_borrowed_index() {
         assert_eq!(reply["result_count"], 2, "{reply}");
         assert_eq!(reply["results"][1]["lane"], "document", "{reply}");
     }
+}
+
+#[test]
+fn document_search_discloses_missing_words_even_when_a_saved_filter_rules_out_the_text() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("long.xlsx");
+    fs::write(&file, xlsx_with_omitted_tail()).unwrap();
+
+    let check = |reply: Value| {
+        assert_eq!(reply["success"], true, "{reply}");
+        assert_eq!(reply["complete"], false, "{reply}");
+        assert_eq!(reply["documents_partly_searched"], 1, "{reply}");
+        assert_eq!(reply["result_count"], 0, "{reply}");
+        assert!(
+            reply["text"].as_str().unwrap().contains(
+                "long.xlsx has parts without readable text, so a match there isn't listed. \
+             `read` on it says which."
+            ),
+            "{reply}"
+        );
+    };
+
+    let mut cold = AftProcess::spawn();
+    configure_grep(&mut cold, &root, false, &[]);
+    check(search(&mut cold, json!({"path": file, "query": "violet"})));
+
+    let mut warm = AftProcess::spawn();
+    configure_grep(&mut warm, &root, true, &[]);
+    let cache = warm.cache_dir().join("aft");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let saved = aft_documents::list_storage::load(&cache, &root)
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        if saved.is_some_and(|list| {
+            let identity = &list["entries"]["long.xlsx"]["identity"]["Document"];
+            identity["trigrams"].is_string() && identity["leaves_out_words"] == true
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "document list never saved the filter"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    check(search(
+        &mut warm,
+        json!({"path": file, "pattern": "violet"}),
+    ));
 }
 
 #[cfg(target_os = "linux")]

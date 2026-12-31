@@ -15,6 +15,8 @@ pub struct DocumentReport {
     pub pending: usize,
     pub excess: usize,
     pub failed: Vec<(PathBuf, String)>,
+    /// Documents whose saved text leaves words out, even if the filter ruled the text out.
+    pub partly_searched: Vec<PathBuf>,
     pub incomplete_walk: bool,
     pub(super) filtered: usize,
 }
@@ -77,8 +79,8 @@ pub fn scan(
                     .ok()
                     .zip(stamp.as_ref())
                     .and_then(|(relative, stamp)| list.known(relative, stamp));
-                if identity.is_some_and(|identity| !may_match(path, identity)) {
-                    return Lookup::Filtered;
+                if let Some(identity) = identity.filter(|identity| !may_match(path, identity)) {
+                    return Lookup::Filtered(identity.leaves_out_words());
                 }
                 let known = identity.and_then(|identity| source::known(&cache, identity));
                 match known {
@@ -93,6 +95,7 @@ pub fn scan(
         pending: 0,
         excess: candidates.excess,
         failed: Vec::new(),
+        partly_searched: Vec::new(),
         incomplete_walk: candidates.incomplete,
         filtered: 0,
     };
@@ -112,8 +115,17 @@ pub fn scan(
                 result.failed.push((path.clone(), error.to_string()))
             }
             Lookup::Outcome(source::Outcome::Pending) => result.pending += 1,
-            Lookup::Filtered => result.filtered += 1,
-            Lookup::Searched => {}
+            Lookup::Filtered(leaves_out_words) => {
+                result.filtered += 1;
+                if leaves_out_words {
+                    result.partly_searched.push(path.clone());
+                }
+            }
+            Lookup::Searched(leaves_out_words) => {
+                if leaves_out_words {
+                    result.partly_searched.push(path.clone());
+                }
+            }
             Lookup::Outcome(source::Outcome::Text(_)) => unreachable!(),
             Lookup::Error(error) => {
                 if aft_base::cloud_files::is_cloud_only_error(&error) {
@@ -135,8 +147,8 @@ enum Lookup {
     Cold,
     Error(std::io::Error),
     Outcome(source::Outcome),
-    Searched,
-    Filtered,
+    Searched(bool),
+    Filtered(bool),
 }
 
 fn looked_up(
@@ -151,7 +163,7 @@ fn looked_up(
             if stopped() {
                 Lookup::Outcome(source::Outcome::Pending)
             } else {
-                Lookup::Searched
+                Lookup::Searched(text.leaves_out_words())
             }
         }
         other => Lookup::Outcome(other),

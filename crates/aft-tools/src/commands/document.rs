@@ -5,7 +5,9 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-pub(super) use render::{bounded_label, count_label, outline, zoom, zoom_lines, Summary};
+pub(super) use render::{
+    bounded_label, count_label, gaps_line, outline, zoom, zoom_lines, Summary,
+};
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};

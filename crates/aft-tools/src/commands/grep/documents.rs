@@ -100,8 +100,26 @@ pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport
             "Document discovery stopped early; some documents may not have been searched.",
         );
     }
+    if let Some(first) = documents.partly_searched.first() {
+        let count = documents.partly_searched.len();
+        body["documents_partly_searched"] = json!(count);
+        let file = super::display_path(first, project);
+        let note = if count == 1 {
+            format!(
+                "{file} has parts without readable text, so a match there isn't listed. \
+                 `read` on it says which."
+            )
+        } else {
+            format!(
+                "{count} documents have parts without readable text, so matches there aren't \
+                 listed, for example {file}. `read` on a document says which."
+            )
+        };
+        append(body, &note);
+    }
     if documents.pending > 0
         || documents.excess > 0
+        || !documents.partly_searched.is_empty()
         || documents.incomplete_walk
         || !documents.failed.is_empty()
     {

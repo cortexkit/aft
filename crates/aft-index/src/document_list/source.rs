@@ -122,8 +122,9 @@ impl Prepared {
                     },
                 };
                 Some(match answer {
-                    Ok(text) => DocumentIdentity::from_content(format, content, None)
-                        .with_trigrams(&text.text),
+                    Ok(text) => {
+                        DocumentIdentity::from_content(format, content, None).with_text(&text)
+                    }
                     // Reader exits expire with their saved result, not with the file stamp.
                     Err(DocumentError::ReaderEnded { .. }) => {
                         DocumentIdentity::from_content(format, content, None)

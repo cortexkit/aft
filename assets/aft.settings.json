@@ -2197,7 +2197,7 @@
                     "x-ck-required": false,
                     "description": "Workspace root marker files. AFT walks up from each opened file looking for any of these."
                   },
-                  "title": "Project root markers",
+                  "title": "Files that mark the project folder",
                   "x-ck-layers": [
                     "user"
                   ],

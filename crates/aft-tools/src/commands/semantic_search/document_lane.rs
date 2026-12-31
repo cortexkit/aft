@@ -356,6 +356,7 @@ impl Documents {
             || self.report.pending > 0
             || self.report.excess > 0
             || self.report.incomplete_walk
+            || !self.report.partly_searched.is_empty()
             || !self.report.failed.is_empty()
     }
 

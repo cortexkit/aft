@@ -205,6 +205,14 @@ fn is_block(name: &str) -> bool {
             | "pre"
             | "blockquote"
             | "hr"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "figure"
+            | "figcaption"
+            | "address"
+            | "details"
+            | "summary"
     )
 }
 
@@ -307,7 +315,9 @@ impl Inline {
                     self.space = false;
                 }
                 "img" => self.picture(node.attr(Ns::None, "alt"), pictures),
-                "p" | "div" | "tr" | "td" | "th" => {
+                // Inside a cell or a list item everything stays on one line,
+                // but the words of two blocks don't run together.
+                name if is_block(name) || matches!(name, "tr" | "td" | "th" | "li") => {
                     self.space = true;
                     self.children(node, pictures);
                     self.space = true;
