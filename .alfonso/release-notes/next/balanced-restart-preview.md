@@ -1,0 +1,1 @@
+- At the Balanced safety level, finished commands can show their last lines again after AFT restarts. AFT still withholds the preview when it can't verify that the output is safe.

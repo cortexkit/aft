@@ -5,6 +5,9 @@ use aft::local_secret::program_door::queue;
 use aft::local_secret::sudo_approval::test_support::{self, FakeSudo};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "sudo_restart_preview.rs"]
+mod sudo_restart_preview;
+
 const RECORDED: &str = include_str!("../../../aft-shell/tests/fixtures/sudo-listings/macos-26.txt");
 const PASSWORD: &str = "invented-sudo-door-test-password";
 const INPUT_SESSION: &str = "sudo-password-head";
@@ -291,6 +294,7 @@ pub(super) fn password_provider() {
                     filed.send(()).unwrap();
                     yes.await.unwrap();
                 }
+                sudo_restart_preview::observe_password_request(&display.command).await;
                 Ok(Approved::new(
                     vault::Material::new(PASSWORD.as_bytes().to_vec()),
                     Some(now_ms() + 60_000),
@@ -314,6 +318,7 @@ pub(super) fn password_provider() {
 fn password_door(
     f: &Fixture,
     session: &str,
+    level: SandboxMode,
 ) -> (
     Decision,
     test_support::Installed,
@@ -408,7 +413,7 @@ fn password_door(
     let options = queue::SudoOptions::for_call(true, Some(f.project.clone()), Some(db));
     let handler = decision_with_options(
         f,
-        SandboxMode::Strict,
+        level,
         Arc::new(|_, _| panic!("a password request must not file ordinary consent")),
         options,
     );
@@ -435,7 +440,7 @@ fn native_program_door_sudo_password_guards_piped_input_and_handles_disconnects(
         "exec 0<&-; /bin/sleep .4; printf 'survived closed stdin\\n'",
     );
     f.executable("signal-input", "exec 0<&-; /bin/sleep .3; kill -TERM $$");
-    let (handler, _installed, _keep) = password_door(&f, session);
+    let (handler, _installed, _keep) = password_door(&f, session, SandboxMode::Strict);
     let output = launch(
         &f,
         session,
@@ -508,7 +513,7 @@ fn native_program_door_sudo_password_masks_output_and_preserves_pipe_lifetime() 
     // The first task of this chat starts without any existing output mask.
     let f = Fixture::new();
     let session = "sudo-forwarding-head";
-    let (handler, _installed, _keep) = password_door(&f, session);
+    let (handler, _installed, _keep) = password_door(&f, session, SandboxMode::Strict);
     check_sudo_output(&f, session, handler.clone(), PASSWORD);
     check_sudo_output_pipes(&f, session, handler);
 }

@@ -21,6 +21,8 @@ mod program_closing;
 mod program_hints;
 #[path = "program_input.rs"]
 mod program_input;
+#[path = "restart_preview.rs"]
+mod restart_preview;
 #[path = "sudo_door.rs"]
 mod sudo_door;
 
@@ -30,6 +32,7 @@ struct Fixture {
     project: PathBuf,
     storage: PathBuf,
     path: PathBuf,
+    notify: bool,
     _root: TempDir,
 }
 
@@ -75,6 +78,7 @@ impl Fixture {
             project,
             storage,
             path,
+            notify: false,
             _root: root,
         }
     }
@@ -159,7 +163,7 @@ impl Fixture {
                 HardKill::After(limit),
                 &self.ctx,
                 false,
-                false,
+                self.notify,
                 false,
                 pty,
                 24,

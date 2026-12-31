@@ -455,6 +455,8 @@ fn valid_mask_id(id: &str) -> bool {
 
 #[cfg(unix)]
 mod detached;
+#[cfg(all(unix, feature = "test-support"))]
+pub use detached::last_reader_pid_for_test;
 #[cfg(all(unix, test))]
 pub(crate) use detached::LAST_READER_PID;
 #[cfg(unix)]

@@ -176,6 +176,10 @@ fn once(_: &Card) -> CardAnswer {
     }
 }
 
+pub(super) fn approve_once(f: &Fixture) -> Decision {
+    decision(f, State::new(f), SandboxEscape::Allow, HashMap::new(), once)
+}
+
 type Question = (Card, tokio::sync::oneshot::Sender<CardAnswer>);
 
 pub(super) fn queued_decision(

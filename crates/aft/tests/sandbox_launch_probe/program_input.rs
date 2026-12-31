@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 const PASSWORD: &str = "invented-program-input-test";
 const SESSION: &str = "program-input-probe";
 const CARD_ID: &str = "0123456789ABCDEFGHJKMNPQRS";
+static SESSION_LOCK: Mutex<()> = Mutex::new(());
 
 const SOURCE: &str = r#"
 #include <stdio.h>
@@ -42,6 +43,15 @@ int main(int argc, char **argv) {
     if (strcmp(password, "invented-program-input-test\n") != 0) return 11;
     printf("stdout received <%s>\n", password);
     fprintf(stderr, "stderr received <%s>\n", password);
+    if (strcmp(argv[1], "restart") == 0) {
+        printf("%512s\n", "waiting for restart");
+        fflush(stdout);
+        for (int i = 0; access("restart-release", F_OK) != 0; ++i) {
+            if (i == 300) return 14;
+            usleep(20000);
+        }
+        puts("after-restart");
+    }
     return 0;
 }
 "#;
@@ -205,7 +215,6 @@ fn native_program_input_uses_the_same_handoff_without_a_sandbox_in_open_mode() {
 
 fn check_program_input(mode: SandboxMode) {
     // Both sandbox levels use the same test vault session.
-    static SESSION_LOCK: Mutex<()> = Mutex::new(());
     let _session = SESSION_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -314,6 +323,74 @@ fn check_program_input(mode: SandboxMode) {
     );
 
     check_permission_order(&fixture, &workdir);
+}
+
+#[test]
+fn native_restart_preview_keeps_saved_program_input_masked() {
+    skip_if_landlock_absent!();
+    #[cfg(target_os = "linux")]
+    if !shows_hardened_peer_birth() {
+        assert_ne!(
+            std::env::var("AFT_TEST_REQUIRE_PEER_BIRTH").as_deref(),
+            Ok("1")
+        );
+        eprintln!("SKIP native program-input restart: /proc hides hardened processes");
+        return;
+    }
+    let _session = SESSION_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let f = Fixture::new();
+    let program = install_binary(&f, "reader", SOURCE);
+    let started = request(
+        &f,
+        Arc::new(Vault {
+            mode: ReplyMode::Yes,
+            seen: Mutex::default(),
+            sha256: format!("{:x}", Sha256::digest(fs::read(&program).unwrap())),
+            written: f.path.join("reader"),
+            workdir: f.project.canonicalize().unwrap(),
+            program,
+        }),
+        "reader restart <<< '{{ck-secret:backup}}' 2>&1".into(),
+        8000,
+        true,
+        &[],
+    );
+    assert!(started.success, "{started:?}");
+    let id = started.data["task_id"].as_str().unwrap();
+    let layout = aft::bash_background::persistence::resolve_task(&f.storage, SESSION, id).unwrap();
+    assert!(layout.paths.control_dir.join("output-reader").is_file());
+    restart_preview::wait_for("masked input in capture", || {
+        let out = fs::read_to_string(&layout.paths.stdout).unwrap();
+        assert!(!out.contains(PASSWORD));
+        out.contains("stdout received <{{ck-secret:local-")
+    });
+    f.ctx.bash_background().detach();
+    let replacement = restart_preview::replay(&f, SESSION);
+    fs::write(f.project.join("restart-release"), "").unwrap();
+    // The direct program leaves no shell exit marker. Its replayed output
+    // must still be masked when the replacement cannot recover its exit code.
+    let status = restart_preview::check_previews(&f, &replacement, SESSION, id, true);
+    assert!(!status.output_preview.contains(PASSWORD));
+    for (stream, path) in [
+        ("stdout", &layout.paths.stdout),
+        ("stderr", &layout.paths.stderr),
+    ] {
+        let output = fs::read_to_string(path).unwrap();
+        let masked = format!("{stream} received <{{{{ck-secret:local-");
+        assert!(
+            !output.contains(PASSWORD),
+            "the {stream} capture contains the password"
+        );
+        assert!(output.contains(&masked), "{stream}: {output}");
+        assert!(
+            status.output_preview.contains(&masked),
+            "{}",
+            status.output_preview
+        );
+    }
+    replacement.shutdown();
 }
 
 #[cfg(target_os = "linux")]
