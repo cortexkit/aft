@@ -5,18 +5,21 @@
 //! stands in the file. Readers get bytes from anywhere, so they run in a process of
 //! their own and never open a file themselves.
 
+mod cache;
 mod error;
 mod format;
 mod package;
+pub mod process;
 pub mod readers;
 mod text;
 
 pub use error::DocumentError;
 pub use format::{Format, HEAD_BYTES};
+pub use process::DocumentReader;
 pub use text::{DocumentText, Gap, GapKind, Locator, Part, PartKind, TextBuilder};
 
 /// What one document may cost. A reader checks these while it works, not afterwards.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Limits {
     /// The file itself.
     pub file_bytes: u64,
