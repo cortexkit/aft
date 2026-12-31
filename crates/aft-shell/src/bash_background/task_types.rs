@@ -177,8 +177,17 @@ impl BgTask {
         false
     }
 
+    /// Whether a record of the end still lacks the note that this process,
+    /// which launched the command, saw it.
+    pub(super) fn owes_end_note(&self, metadata: &PersistedTask) -> bool {
+        metadata.is_terminal()
+            && !metadata.launcher_saw_end
+            && self.launched_here.load(Ordering::Acquire)
+    }
+
     pub(super) fn mark_terminal_now(&self, metadata: &mut PersistedTask) {
         self.revoke_local_secret_listeners();
+        metadata.launcher_saw_end |= self.owes_end_note(metadata);
         #[cfg(windows)]
         if let Some(job) = self
             .local_secret_job
