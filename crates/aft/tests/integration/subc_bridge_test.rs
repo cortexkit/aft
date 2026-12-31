@@ -7070,7 +7070,6 @@ async fn drive_module_draining_releases_every_held_request_daemon(input: FakeDae
         assert_eq!(status["task_id"], task.as_str());
         assert_eq!(status["exit_code"], 0);
     }
-    .await;
     send_connection_goodbye(&mut stream).await;
 
     // The drain quiesced before the daemon closed the connection.
