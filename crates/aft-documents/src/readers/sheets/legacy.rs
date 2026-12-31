@@ -47,16 +47,33 @@ pub(super) fn ods(
     text: &mut TextBuilder,
     cells: &mut usize,
 ) -> Result<(), DocumentError> {
-    let mut zip = archive::open(bytes, limits.unpacked_bytes)?;
+    let (mut zip, unread) = archive::inspect(bytes, limits.unpacked_bytes)?;
+    if unread.contains("content.xml") || unread.contains("mimetype") {
+        return Err(damaged());
+    }
     preflight_ods(&mut zip, limits.unpacked_bytes)?;
-    let mut visuals = ods_visual::read(&mut zip, limits)?;
-    let mut book = std::panic::catch_unwind(|| Ods::new(Cursor::new(bytes)))
-        .map_err(|_| damaged())?
-        .map_err(|error| match error {
-            OdsError::Password => DocumentError::Protected,
-            OdsError::CellLimitExceeded { .. } => budget(limits.unpacked_bytes),
-            _ => damaged(),
-        })?;
+    let manifest = "META-INF/manifest.xml";
+    let missing_manifest = unread.contains(manifest) || zip.index_for_name(manifest).is_none();
+    let mut visuals = ods_visual::read(&mut zip, limits, missing_manifest)?;
+    let repaired = if missing_manifest {
+        let markup = r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"/>"#;
+        Some(archive::rewrite(
+            &mut zip,
+            &unread,
+            &[(manifest.into(), markup.into())],
+            limits.file_bytes.saturating_add(8 << 20),
+        )?)
+    } else {
+        None
+    };
+    let mut book =
+        std::panic::catch_unwind(|| Ods::new(Cursor::new(repaired.as_deref().unwrap_or(bytes))))
+            .map_err(|_| damaged())?
+            .map_err(|error| match error {
+                OdsError::Password => DocumentError::Protected,
+                OdsError::CellLimitExceeded { .. } => budget(limits.unpacked_bytes),
+                _ => damaged(),
+            })?;
     for tab in book.sheets_metadata().to_vec() {
         if text.is_full() {
             break;
@@ -71,6 +88,12 @@ pub(super) fn ods(
             text,
         );
     }
+    for path in &unread {
+        text.gap(GapKind::UnreadPart, Some(path.clone()), 1);
+    }
+    if missing_manifest && !unread.contains(manifest) {
+        text.gap(GapKind::UnreadPart, Some(manifest.into()), 1);
+    }
     Ok(())
 }
 
@@ -80,6 +103,9 @@ pub(super) fn xls(
     text: &mut TextBuilder,
     cells: &mut usize,
 ) -> Result<(), DocumentError> {
+    if crate::format::bare_biff(bytes) {
+        return Err(DocumentError::NotSupported);
+    }
     let mut compound = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| damaged())?;
     let workbook = compound
         .entry("/Workbook")

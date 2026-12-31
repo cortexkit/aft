@@ -38,6 +38,7 @@ fn xlsx(sheet: &str, epoch: bool, extra: &[(&str, &str)]) -> Vec<u8> {
         ("xl/worksheets/sheet1.xml", sheet),
         ("xl/styles.xml", styles),
     ];
+    files.retain(|(path, _)| !extra.iter().any(|(override_path, _)| override_path == path));
     files.extend_from_slice(extra);
     zip(&files)
 }
@@ -144,10 +145,9 @@ fn document_xlsx_bad_xml_zip_and_unpacked_budget() {
         "</deep>".repeat(100_000)
     );
     let bytes = xlsx(&deep, false, &[]);
-    assert!(matches!(
-        read(Format::Excel, &bytes, &Limits::default()),
-        Err(DocumentError::Damaged { .. })
-    ));
+    let deep = read(Format::Excel, &bytes, &Limits::default()).unwrap();
+    assert!(deep.gaps.iter().any(|gap| gap.kind == GapKind::UnreadPart
+        && gap.place.as_deref() == Some("xl/worksheets/sheet1.xml")));
     let bomb = "0".repeat(120_000);
     let bytes = xlsx(
         "<worksheet><sheetData/></worksheet>",
@@ -168,9 +168,10 @@ fn document_xlsx_bad_xml_zip_and_unpacked_budget() {
     );
     let mut wrong_size = xlsx("<worksheet><sheetData/></worksheet>", false, &[]);
     let central = wrong_size
-        .windows(4)
-        .rposition(|sig| sig == b"PK\x01\x02")
+        .windows(b"xl/workbook.xml".len())
+        .rposition(|name| name == b"xl/workbook.xml")
         .unwrap();
+    let central = central - 46;
     wrong_size[central + 24..central + 28].copy_from_slice(&0u32.to_le_bytes());
     assert!(matches!(
         read(Format::Excel, &wrong_size, &Limits::default()),
@@ -184,10 +185,130 @@ fn document_xlsx_bad_xml_zip_and_unpacked_budget() {
         false,
         &[("xl/worksheets/_rels/sheet1.xml.rels", &rels)],
     );
+    let cycle = read(Format::Excel, &cycle, &Limits::default()).unwrap();
+    assert!(cycle.gaps.iter().any(|gap| gap.kind == GapKind::UnreadPart
+        && gap.place.as_deref() == Some("xl/worksheets/_rels/sheet1.xml.rels")));
+}
+
+#[test]
+fn document_xlsx_partial_workbook_keeps_cells_when_optional_parts_break() {
+    let book = format!(
+        r#"<workbook xmlns:r="{RELS}"><sheets><sheet name="Readable" r:id="tab"/><sheet name="Broken" r:id="broken" state="hidden"/><sheet name="Unlinked"/></sheets></workbook>"#
+    );
+    let rels = format!(
+        r#"<Relationships><Relationship Id="tab" Type="{RELS}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="broken" Type="{RELS}/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#
+    );
+    let sides = format!(
+        r#"<Relationships><Relationship Id="comment" Type="{RELS}/comments" Target="../missing-comment.xml"/><Relationship Id="drawing" Type="{RELS}/drawing" Target="../bad-drawing.xml"/></Relationships>"#
+    );
+    let sheet = r#"<worksheet xmlns:r="r"><sheetData><row r="1"><c r="A1" s="1"><v>1234.56</v></c></row></sheetData><hyperlinks><hyperlink ref="A1" r:id="missing"/></hyperlinks></worksheet>"#;
+    let book = xlsx(
+        sheet,
+        false,
+        &[
+            ("xl/workbook.xml", &book),
+            ("xl/_rels/workbook.xml.rels", &rels),
+            ("xl/worksheets/_rels/sheet1.xml.rels", &sides),
+            ("xl/worksheets/sheet2.xml", "<worksheet><sheetData>"),
+            ("xl/styles.xml", "<styleSheet><broken>"),
+            ("xl/bad-drawing.xml", "<drawing><pic>"),
+        ],
+    );
+    let result = read(Format::Excel, &book, &Limits::default()).unwrap();
+    assert_eq!(
+        result
+            .parts
+            .iter()
+            .map(|part| part.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Readable", "Broken", "Unlinked"]
+    );
+    assert!(result.text.contains("| 1 | 1234.56 |"), "{}", result.text);
+    assert!(result
+        .text
+        .contains("── sheet Broken: unreadable, hidden ──"));
+    for path in [
+        "xl/styles.xml",
+        "xl/missing-comment.xml",
+        "xl/bad-drawing.xml",
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        "xl/worksheets/sheet2.xml",
+        "Unlinked",
+    ] {
+        assert!(
+            result
+                .gaps
+                .iter()
+                .any(|gap| gap.kind == GapKind::UnreadPart && gap.place.as_deref() == Some(path)),
+            "{path}: {:?}",
+            result.gaps
+        );
+    }
+}
+
+#[test]
+fn document_xlsx_vendor_paths_and_one_invalid_cell_keep_later_cells() {
+    let root = format!(
+        r#"<Relationships><Relationship Id="book" Type="{RELS}/officeDocument" Target="xl\workbook.xml"/></Relationships>"#
+    );
+    let workbook = format!(
+        r#"<workbook xmlns:r="{RELS}"><sheets><sheet name="Workshop" r:id="tab"/></sheets></workbook>"#
+    );
+    let rels = format!(
+        r#"<Relationships><Relationship Id="tab" Type="{RELS}/worksheet" Target="worksheets\sheet1.xml"/></Relationships>"#
+    );
+    let bytes = zip(&[
+        (r"_rels\.rels", &root),
+        (r"xl\workbook.xml", &workbook),
+        (r"xl\_rels\workbook.xml.rels", &rels),
+        (
+            r"xl\worksheets\sheet1.xml",
+            r#"<worksheet><sheetData><row r="1"><c r="1"><v>1</v></c><c r="B1"><v>13</v></c></row></sheetData></worksheet>"#,
+        ),
+    ]);
+    let result = read(Format::Excel, &bytes, &Limits::default()).unwrap();
+    assert!(result.text.contains("| 1 | 13 |"), "{}", result.text);
+    assert!(result.gaps.iter().any(|gap| gap.kind == GapKind::UnreadPart
+        && gap.place.as_deref() == Some("xl/worksheets/sheet1.xml")));
+}
+
+#[test]
+fn document_xlsx_rejects_ambiguous_package_paths() {
+    let markup = "<workbook><sheets/></workbook>";
+    let bytes = zip(&[("xl/workbook.xml", markup), (r"xl\workbook.xml", markup)]);
     assert!(matches!(
-        read(Format::Excel, &cycle, &Limits::default()),
+        read(Format::Excel, &bytes, &Limits::default()),
         Err(DocumentError::Damaged { .. })
     ));
+    // Patch both local and central entry names, since the ZIP writer refuses
+    // to create an archive with exactly duplicate names.
+    let mut duplicates = zip(&[("xl/workbook.xml", markup), ("xl/fakebook.xml", markup)]);
+    let entries: Vec<_> = duplicates
+        .windows(15)
+        .enumerate()
+        .filter_map(|(offset, name)| (name == b"xl/fakebook.xml").then_some(offset))
+        .collect();
+    assert_eq!(entries.len(), 2);
+    for offset in entries {
+        duplicates[offset..offset + 15].copy_from_slice(b"xl/workbook.xml");
+    }
+    assert!(matches!(
+        read(Format::Excel, &duplicates, &Limits::default()),
+        Err(DocumentError::Damaged { .. })
+    ));
+}
+
+#[test]
+fn document_excel_recognizes_raw_early_biff_without_calling_it_corrupt() {
+    let raw = [0x09, 0x02, 0x06, 0x00, 0, 0, 0x10, 0, 0, 0, 0x0a, 0, 0, 0];
+    assert_eq!(
+        Format::detect(Path::new("Workshop.xls"), &raw),
+        Some(Format::OldExcel)
+    );
+    assert_eq!(
+        read(Format::OldExcel, &raw, &Limits::default()),
+        Err(DocumentError::NotSupported)
+    );
 }
 
 #[test]
@@ -403,6 +524,25 @@ fn document_mail_mime_structure_is_bounded_even_without_a_body() {
         read(Format::Email, raw.as_bytes(), &Limits::default()),
         Err(DocumentError::Damaged { .. })
     ));
+}
+
+#[test]
+fn document_mail_accepts_an_exported_unix_envelope_and_empty_header_section() {
+    let exported = b"From invented Sat Jan 1 08:00:00 2027\r\nFrom: sample@example.invalid\r\nSubject: Notice\r\n\r\nBody line\r\n";
+    assert_eq!(
+        Format::detect(Path::new("notice.eml"), exported),
+        Some(Format::Email)
+    );
+    let document = read(Format::Email, exported, &Limits::default()).unwrap();
+    assert!(!document.text.contains("invented"));
+    assert!(document.text.contains("Subject: Notice\n\nBody line"));
+    let headerless = read(
+        Format::Email,
+        b"\r\nA message with no headers.\r\n",
+        &Limits::default(),
+    )
+    .unwrap();
+    assert!(headerless.text.contains("A message with no headers."));
 }
 
 #[test]

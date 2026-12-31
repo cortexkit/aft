@@ -29,7 +29,8 @@ pub fn read(format: Format, bytes: &[u8], limits: &Limits) -> Result<DocumentTex
     let mut source: Box<dyn Iterator<Item = (usize, usize, &[u8])>> = if mbox {
         Box::new(mailbox)
     } else {
-        Box::new(std::iter::once((0, 0, bytes)))
+        let raw = crate::format::email_headers(bytes);
+        Box::new(std::iter::once((0, bytes.len() - raw.len(), raw)))
     };
     while !text.is_full() {
         let Some((offset, header, raw)) = source.next() else {
@@ -105,11 +106,14 @@ fn guard_mime(
         .split(|&byte| matches!(byte, b'\r' | b'\n'))
         .next()
         .ok_or_else(damaged)?;
-    let colon = field
+    let header = field
         .iter()
         .position(|&byte| byte == b':')
-        .ok_or_else(damaged)?;
-    if colon == 0 || !field[..colon].iter().all(u8::is_ascii_graphic) {
+        .is_some_and(|colon| colon != 0 && field[..colon].iter().all(u8::is_ascii_graphic));
+    // An empty RFC 5322 header section starts with a newline. A binary file
+    // or an arbitrary line without a separator is not an email message.
+    let headerless = raw.starts_with(b"\n") || raw.starts_with(b"\r\n");
+    if !header && !headerless {
         return Err(damaged());
     }
     mime_structure(parser, raw, budget, limit, 0).map(|_| ())

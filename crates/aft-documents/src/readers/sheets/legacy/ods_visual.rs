@@ -13,8 +13,13 @@ use super::{
 pub(super) fn read(
     zip: &mut archive::Archive<'_>,
     limits: &Limits,
+    missing_manifest: bool,
 ) -> Result<HashMap<String, VisualSheet>, DocumentError> {
-    let chart_targets = charts(zip)?;
+    let chart_targets = if missing_manifest {
+        HashSet::new()
+    } else {
+        charts(zip)?
+    };
     let mut xml = archive::xml(zip, "content.xml")?.ok_or_else(damaged)?;
     let mut buf = Vec::new();
     let mut out = HashMap::new();

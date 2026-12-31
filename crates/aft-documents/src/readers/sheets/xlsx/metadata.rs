@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write;
 
 use calamine::Dimensions;
 use sheet_xml::events::Event;
@@ -20,6 +21,21 @@ pub(super) struct CellNote {
     pub comment: Option<String>,
 }
 
+pub(super) struct Book {
+    pub workbook: String,
+    pub styles: String,
+    pub strings: String,
+    pub epoch: bool,
+    pub tabs: Vec<Tab>,
+}
+
+pub(super) struct Tab {
+    pub name: String,
+    pub path: Option<String>,
+    pub hidden: bool,
+    pub chart: bool,
+}
+
 struct Relation {
     kind: String,
     target: String,
@@ -28,8 +44,9 @@ struct Relation {
 
 pub(super) fn sheets(
     zip: &mut archive::Archive<'_>,
-) -> Result<HashMap<String, String>, DocumentError> {
-    let root = relationships(zip, "")?;
+    unread: &mut BTreeSet<String>,
+) -> Result<Book, DocumentError> {
+    let root = side_relationships(zip, "", unread);
     let workbook = root
         .values()
         .find(|r| r.kind == "officeDocument" && !r.external)
@@ -37,33 +54,107 @@ pub(super) fn sheets(
             || Ok("xl/workbook.xml".into()),
             |r| archive::package_path("", &r.target),
         )?;
-    let rels = relationships(zip, &workbook)?;
+    if unread.contains(&workbook) {
+        return Err(damaged());
+    }
+    let rels = side_relationships(zip, &workbook, unread);
     let mut xml = archive::xml(zip, &workbook)?.ok_or_else(damaged)?;
     let mut buf = Vec::new();
-    let mut out = HashMap::new();
+    let mut tabs = Vec::new();
+    let mut names = HashSet::new();
     let mut tab_paths = HashSet::new();
+    let mut epoch = false;
+    let mut root_seen = false;
     loop {
         match archive::next(&mut xml, &mut buf)? {
-            Event::Start(tag) if tag.local_name().as_ref() == "sheet" => {
-                let name = archive::attr(&tag, "name")?.ok_or_else(damaged)?;
-                let id = relation_id(&tag)?.ok_or_else(damaged)?;
-                let relation = rels.get(&id).filter(|r| !r.external).ok_or_else(damaged)?;
-                let path = archive::package_path(&workbook, &relation.target)?;
-                if path == workbook || !tab_paths.insert(path.clone()) {
-                    return Err(damaged());
-                }
-                if out.insert(name, path).is_some() {
-                    return Err(damaged());
+            Event::Start(tag) if tag.local_name().as_ref() == "workbook" => root_seen = true,
+            Event::Start(tag) if tag.local_name().as_ref() == "workbookPr" => {
+                if let Some(flag) = archive::attr(&tag, "date1904")? {
+                    epoch = matches!(flag.as_str(), "true" | "1");
                 }
             }
-            Event::Eof => return Ok(out),
+            Event::Start(tag) if tag.local_name().as_ref() == "sheet" => {
+                let name = archive::attr(&tag, "name")?.ok_or_else(damaged)?;
+                if !names.insert(name.clone()) {
+                    return Err(damaged());
+                }
+                let relation = relation_id(&tag)?
+                    .and_then(|id| rels.get(&id))
+                    .filter(|r| !r.external);
+                let path = relation
+                    .and_then(|relation| archive::package_path(&workbook, &relation.target).ok())
+                    .filter(|path| path != &workbook && tab_paths.insert(path.clone()));
+                let hidden = matches!(
+                    archive::attr(&tag, "state")?.as_deref(),
+                    Some("hidden" | "veryHidden")
+                );
+                let chart = relation.is_some_and(|relation| relation.kind == "chartsheet");
+                tabs.push(Tab {
+                    name,
+                    path,
+                    hidden,
+                    chart,
+                });
+            }
+            Event::Eof if root_seen => break,
+            Event::Eof => return Err(damaged()),
             _ => {}
         }
     }
+    Ok(Book {
+        styles: archive::package_path(&workbook, "styles.xml")?,
+        strings: archive::package_path(&workbook, "sharedStrings.xml")?,
+        workbook,
+        epoch,
+        tabs,
+    })
 }
 
-pub(super) fn sheet(zip: &mut archive::Archive<'_>, path: &str) -> Result<Metadata, DocumentError> {
-    let rels = relationships(zip, path)?;
+impl Book {
+    pub(super) fn replacement(&self, unread: &BTreeSet<String>) -> Vec<(String, String)> {
+        use sheet_xml::escape::escape;
+        const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let package = format!(
+            r#"<Relationships><Relationship Id="book" Type="{OFFICE}/officeDocument" Target="/{}"/></Relationships>"#,
+            escape(&self.workbook)
+        );
+        let mut workbook = format!(
+            r#"<workbook xmlns:r="{OFFICE}"><workbookPr date1904="{}"/><sheets>"#,
+            u8::from(self.epoch)
+        );
+        let mut relations = String::from("<Relationships>");
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let Some(path) = tab.path.as_ref().filter(|path| !unread.contains(*path)) else {
+                continue;
+            };
+            let kind = if tab.chart { "chartsheet" } else { "worksheet" };
+            let _ = write!(
+                workbook,
+                r#"<sheet name="{}" r:id="tab{i}"/>"#,
+                escape(&tab.name)
+            );
+            let _ = write!(
+                relations,
+                r#"<Relationship Id="tab{i}" Type="{OFFICE}/{kind}" Target="/{}"/>"#,
+                escape(path)
+            );
+        }
+        workbook.push_str("</sheets></workbook>");
+        relations.push_str("</Relationships>");
+        vec![
+            ("_rels/.rels".into(), package),
+            (self.workbook.clone(), workbook),
+            (relationship_path(&self.workbook), relations),
+        ]
+    }
+}
+
+pub(super) fn sheet(
+    zip: &mut archive::Archive<'_>,
+    path: &str,
+    unread: &mut BTreeSet<String>,
+) -> Result<Metadata, DocumentError> {
+    let rels = side_relationships(zip, path, unread);
     let mut meta = Metadata::default();
     let mut buf = Vec::new();
     {
@@ -81,11 +172,20 @@ pub(super) fn sheet(zip: &mut archive::Archive<'_>, path: &str) -> Result<Metada
                         meta.merges.push(Dimensions::new(start, end));
                     }
                     "hyperlink" => {
-                        let reference = archive::attr(&tag, "ref")?.ok_or_else(damaged)?;
-                        let position = point(reference.split(':').next().ok_or_else(damaged)?)?;
-                        let target = relation_id(&tag)?
-                            .and_then(|id| rels.get(&id))
+                        let Some(position) = archive::attr(&tag, "ref")?.and_then(|range| {
+                            point(range.split(':').next().unwrap_or(&range)).ok()
+                        }) else {
+                            unread.insert(path.into());
+                            continue;
+                        };
+                        let id = relation_id(&tag)?;
+                        let target = id
+                            .as_ref()
+                            .and_then(|id| rels.get(id))
                             .map(|r| r.target.as_str());
+                        if id.is_some() && target.is_none() {
+                            unread.insert(relationship_path(path));
+                        }
                         let location = archive::attr(&tag, "location")?;
                         let link = match (target, location) {
                             (Some(target), Some(location)) => Some(format!("{target}#{location}")),
@@ -96,6 +196,9 @@ pub(super) fn sheet(zip: &mut archive::Archive<'_>, path: &str) -> Result<Metada
                         cell.link = link;
                         cell.display = archive::attr(&tag, "display")?;
                     }
+                    "drawing" if relation_id(&tag)?.is_some_and(|id| !rels.contains_key(&id)) => {
+                        unread.insert(relationship_path(path));
+                    }
                     _ => {}
                 },
                 Event::Eof => break,
@@ -104,37 +207,74 @@ pub(super) fn sheet(zip: &mut archive::Archive<'_>, path: &str) -> Result<Metada
         }
     }
     for relation in rels.values().filter(|r| !r.external) {
-        match relation.kind.as_str() {
-            "comments" | "threadedComment" => {
-                let target = archive::package_path(path, &relation.target)?;
-                if target == path {
-                    return Err(damaged());
-                }
-                comments(zip, &target, &mut meta.cells)?;
-            }
-            "drawing" => {
-                let target = archive::package_path(path, &relation.target)?;
-                if target == path {
-                    return Err(damaged());
-                }
-                let mut xml = archive::xml(zip, &target)?.ok_or_else(damaged)?;
-                loop {
-                    match archive::next(&mut xml, &mut buf)? {
-                        Event::Start(tag) if tag.local_name().as_ref() == "pic" => {
-                            meta.pictures += 1
-                        }
-                        Event::Start(tag) if tag.local_name().as_ref() == "chart" => {
-                            meta.charts += 1
-                        }
-                        Event::Eof => break,
-                        _ => {}
+        let part = match relation.kind.as_str() {
+            "comments" | "threadedComment" | "drawing" => {
+                match archive::package_path(path, &relation.target) {
+                    Ok(target) if target != path => target,
+                    _ => {
+                        unread.insert(relationship_path(path));
+                        continue;
                     }
                 }
             }
+            _ => continue,
+        };
+        if unread.contains(&part) {
+            continue;
+        }
+        match relation.kind.as_str() {
+            "comments" | "threadedComment" => {
+                let mut notes = BTreeMap::new();
+                if comments(zip, &part, &mut notes).is_err() {
+                    unread.insert(part);
+                    continue;
+                }
+                for (pos, note) in notes {
+                    if let Some(comment) = note.comment {
+                        append_comment(&mut meta.cells, pos, comment);
+                    }
+                }
+            }
+            "drawing" => match drawing(zip, &part, &mut buf) {
+                Ok((pictures, charts)) => {
+                    meta.pictures += pictures;
+                    meta.charts += charts;
+                }
+                Err(_) => {
+                    unread.insert(part);
+                }
+            },
             _ => {}
         }
     }
     Ok(meta)
+}
+
+fn drawing(
+    zip: &mut archive::Archive<'_>,
+    path: &str,
+    buf: &mut Vec<u8>,
+) -> Result<(u32, u32), DocumentError> {
+    let mut xml = archive::xml(zip, path)?.ok_or_else(damaged)?;
+    let (mut pictures, mut charts) = (0, 0);
+    loop {
+        match archive::next(&mut xml, buf)? {
+            Event::Start(tag) if tag.local_name().as_ref() == "pic" => pictures += 1,
+            Event::Start(tag) if tag.local_name().as_ref() == "chart" => charts += 1,
+            Event::Eof => return Ok((pictures, charts)),
+            _ => {}
+        }
+    }
+}
+
+fn append_comment(cells: &mut BTreeMap<Point, CellNote>, pos: Point, comment: String) {
+    let entry = cells.entry(pos).or_default();
+    if let Some(existing) = &mut entry.comment {
+        existing.push_str("; ");
+        existing.push_str(&comment);
+    } else {
+        entry.comment = Some(comment);
+    }
 }
 
 fn comments(
@@ -170,14 +310,7 @@ fn comments(
             {
                 in_text = false;
                 if let Some(pos) = current.take() {
-                    let cell = cells.entry(pos).or_default();
-                    if let Some(existing) = &mut cell.comment {
-                        existing.push_str("; ");
-                        existing.push_str(&value);
-                        value.clear();
-                    } else {
-                        cell.comment = Some(std::mem::take(&mut value));
-                    }
+                    append_comment(cells, pos, std::mem::take(&mut value));
                 }
             }
             Event::Text(text) if in_text => value.push_str(text.as_ref()),
@@ -201,13 +334,7 @@ fn relationships(
     zip: &mut archive::Archive<'_>,
     owner: &str,
 ) -> Result<BTreeMap<String, Relation>, DocumentError> {
-    let path = if owner.is_empty() {
-        "_rels/.rels".into()
-    } else if let Some((folder, file)) = owner.rsplit_once('/') {
-        format!("{folder}/_rels/{file}.rels")
-    } else {
-        format!("_rels/{owner}.rels")
-    };
+    let path = relationship_path(owner);
     let mut out = BTreeMap::new();
     let Some(mut xml) = archive::xml(zip, &path)? else {
         return Ok(out);
@@ -235,6 +362,31 @@ fn relationships(
     }
 }
 
+fn relationship_path(owner: &str) -> String {
+    if owner.is_empty() {
+        "_rels/.rels".into()
+    } else if let Some((folder, file)) = owner.rsplit_once('/') {
+        format!("{folder}/_rels/{file}.rels")
+    } else {
+        format!("_rels/{owner}.rels")
+    }
+}
+
+fn side_relationships(
+    zip: &mut archive::Archive<'_>,
+    owner: &str,
+    unread: &mut BTreeSet<String>,
+) -> BTreeMap<String, Relation> {
+    let path = relationship_path(owner);
+    if unread.contains(&path) {
+        return BTreeMap::new();
+    }
+    relationships(zip, owner).unwrap_or_else(|_| {
+        unread.insert(path);
+        BTreeMap::new()
+    })
+}
+
 fn relation_id(tag: &sheet_xml::events::BytesStart<'_>) -> Result<Option<String>, DocumentError> {
     for attr in tag.attributes() {
         let attr = attr.map_err(|_| damaged())?;
@@ -245,7 +397,7 @@ fn relation_id(tag: &sheet_xml::events::BytesStart<'_>) -> Result<Option<String>
     Ok(None)
 }
 
-fn point(reference: &str) -> Result<Point, DocumentError> {
+pub(super) fn point(reference: &str) -> Result<Point, DocumentError> {
     let reference = reference.trim_start_matches('$');
     let split = reference
         .bytes()

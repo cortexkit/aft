@@ -36,11 +36,11 @@ impl Format {
         match ending.as_str() {
             "docx" | "docm" | "dotx" if zip || compound => Some(Self::Word),
             "xlsx" | "xlsm" | "xltx" if zip || compound => Some(Self::Excel),
-            "xls" if compound => Some(Self::OldExcel),
+            "xls" if compound || bare_biff(head) => Some(Self::OldExcel),
             "ods" if zip => Some(Self::OpenSheet),
             "pptx" | "pptm" | "ppsx" if zip || compound => Some(Self::PowerPoint),
             "epub" if zip => Some(Self::Epub),
-            "eml" if is_header(head) => Some(Self::Email),
+            "eml" if is_header(email_headers(head)) => Some(Self::Email),
             "mbox" if head.starts_with(b"From ") => Some(Self::Mailbox),
             _ => None,
         }
@@ -65,6 +65,27 @@ impl Format {
             Self::Pdf => "a PDF",
         }
     }
+}
+
+/// Some exports keep the envelope line before an otherwise standalone message.
+pub(crate) fn email_headers(bytes: &[u8]) -> &[u8] {
+    if bytes.starts_with(b"From ") {
+        bytes
+            .splitn(2, |&byte| byte == b'\n')
+            .nth(1)
+            .unwrap_or_default()
+    } else {
+        bytes
+    }
+}
+
+/// Excel 2–4 files can be raw binary streams rather than compound documents.
+pub(crate) fn bare_biff(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        [0x09, 0x00, 0x04, 0x00, 0x00, 0x00, _, 0x00, ..]
+            | [0x09, 0x02 | 0x04, 0x06, 0x00, 0x00, 0x00, _, 0x00, ..]
+    )
 }
 
 /// An email begins with a header field: a name without spaces, then a colon.
