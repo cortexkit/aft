@@ -6,6 +6,9 @@ use crate::package::{Node, Ns, Span, Tree};
 use super::{Result, DAMAGED};
 
 pub(super) fn span(tree: &Tree, node: &Node) -> Result<Span> {
+    if std::ptr::eq(&**tree, node) {
+        return tree.root_span().ok_or(DAMAGED);
+    }
     tree.positions()
         .and_then(|positions| positions.get(node))
         .ok_or(DAMAGED)
