@@ -5,6 +5,7 @@ use super::symbol_render::search_symbol_kind_label as symbol_kind_label;
 pub mod comparator;
 pub mod confidence;
 pub mod data_file;
+mod document_lane;
 pub use crate::search_state::evidence_descriptor;
 pub mod exact_lane;
 pub mod extensions;
@@ -28,6 +29,7 @@ mod embed_refusal;
 mod nearest_names;
 pub mod paging;
 mod path_lookup;
+mod pattern_request;
 mod query_embedding;
 pub use crate::search_b2::plan_table;
 pub use query_embedding::with_precomputed_query_vector;
@@ -40,6 +42,8 @@ mod recall_audit;
 pub(crate) mod regex_route;
 pub use crate::search_state::request_files;
 mod reply_hints;
+mod response;
+use response::search_response;
 pub(crate) mod rerank;
 pub mod scoring;
 pub(crate) mod snippet_bounds;
@@ -240,6 +244,7 @@ pub struct HybridResult {
     pub hybrid_boosted: bool,
     pub exact: bool,
     pub(crate) textual_evidence: bool,
+    pub(crate) document_place: Option<String>,
     pub(crate) fusion_score: f32,
     pub snippet: String,
 }
@@ -586,12 +591,30 @@ fn handle_semantic_search_with_disk_fallback(
         std::ops::ControlFlow::Continue(scope) => scope,
         std::ops::ControlFlow::Break(response) => return response,
     };
+    let documents = match document_lane::Scope::collect(
+        req,
+        ctx,
+        external_root.as_deref().unwrap_or(&project_root),
+        query,
+        pattern.as_ref().map(|(_, pattern)| &pattern.compiled),
+    ) {
+        Ok(documents) => documents,
+        Err(response) => return response,
+    };
+    let _documents = documents.enter();
+    if documents.named {
+        let response = documents.named_reply(req, query, page_request);
+        return match pattern {
+            Some((original, pattern)) => entry::disclose_pattern(response, original, &pattern),
+            None => response,
+        };
+    }
     // Compose routing, plans, variants and readiness at the command boundary.
     let extensions = crate::commands::semantic_search::planner::install_defaults();
     let import_building = false;
-    let allow_disk_fallback = allow_disk_fallback || import_building;
+    let allow_disk_fallback = allow_disk_fallback || import_building || documents.has_work();
     if let Some((original, pattern)) = pattern {
-        let response = handle_pattern_request(
+        let response = pattern_request::handle_pattern_request(
             req,
             ctx,
             page_request,
@@ -602,6 +625,11 @@ fn handle_semantic_search_with_disk_fallback(
             external_root.as_deref(),
             pattern_page,
         );
+        let response = if response.data["code"] == "search_engine_failed" && documents.has_work() {
+            documents.only_documents(req, query, page_request, &response)
+        } else {
+            documents.disclose(response)
+        };
         return entry::disclose_pattern(response, original, &pattern);
     }
     if let Some(reason) = ctx
@@ -638,7 +666,7 @@ fn handle_semantic_search_with_disk_fallback(
             params.top_k,
         );
         response.data["cache_unavailable_reason"] = serde_json::json!(code);
-        return response;
+        return documents.disclose(response);
     }
     let (shape, facts) = extensions.classify(&raw_query);
     let variants = extensions.variants(Token {
@@ -724,7 +752,15 @@ fn handle_semantic_search_with_disk_fallback(
             SearchLaneStatus::observe_current(ctx).attach_labels(&mut response, ctx, req);
         }
     }
-    response
+    if matches!(
+        response.data["code"].as_str(),
+        Some("search_engine_failed" | "no_search_lanes_enabled")
+    ) && documents.has_work()
+    {
+        documents.only_documents(req, query, page_request, &response)
+    } else {
+        documents.disclose(response)
+    }
 }
 
 /// Tell the agent, once per session and root, that a query which would have
@@ -780,116 +816,6 @@ fn attach_not_opened_notice(
         }
     }
     data.insert("semantic_notice".to_string(), serde_json::json!(notice));
-}
-
-/// Serve a request that carries a `pattern`. With `pattern` alone, the
-/// pattern runs the ranked regex route (one result per matching file,
-/// definitions first). With `query` beside it, the split-query plan runs (see
-/// `split_query`). Neither consults the query-shape classifier that picks the
-/// lanes for a query-only request.
-fn handle_pattern_request(
-    req: &RawRequest,
-    ctx: &AppContext,
-    page_request: paging::ValidatedPageRequest,
-    extensions: &dyn extensions::SearchExtensions,
-    prose: Option<&str>,
-    pattern: &str,
-    compiled: &pattern_compile::CompiledPattern,
-    external_root: Option<&Path>,
-    pattern_page: Option<&mut Option<ChildPatternPage>>,
-) -> Response {
-    use extensions::Root;
-
-    if let Some(root) = external_root {
-        return external_pattern::handle(
-            req,
-            ctx,
-            page_request,
-            extensions,
-            prose,
-            pattern,
-            compiled,
-            root,
-        );
-    }
-    let project_root = grep_executor::project_root(ctx);
-    let runtime_source = RuntimeReadinessSource { ctx };
-    let root = Root::new(
-        &project_root,
-        &runtime_source as &dyn extensions::ReadinessSource,
-    );
-    let readiness = extensions.sample_readiness(&root);
-    if readiness.cancelled() || search_cancellation_requested() {
-        return cancelled_search_response(req);
-    }
-    let include_tests = req
-        .params
-        .get("include_tests")
-        .or_else(|| req.params.get("includeTests"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let _embedding_attribution = crate::search_b2::embed_counter::install(req.id.clone());
-    let (plan, mut response) = match prose {
-        None => {
-            let plan = extensions.plan(
-                &SearchShape::Regex,
-                &crate::commands::semantic_search::planner::lane_plan::no_query_facts(),
-                &readiness,
-            );
-            let semantic_status = try_read_with_budget(
-                ctx.semantic_index_status(),
-                INTERACTIVE_ARTIFACT_READ_BUDGET,
-            )
-            .map_or("unavailable", |status| semantic_status_label(&status));
-            let mut response = handle_grep_search(
-                req,
-                ctx,
-                pattern,
-                page_request.offset(),
-                page_request.top_k(),
-                &query_shape::classify(pattern),
-                SearchMode::Regex,
-                semantic_status,
-                Vec::new(),
-                &project_root,
-                include_tests,
-                page_request,
-                extensions,
-                &plan,
-                Some(compiled),
-                None,
-                pattern_page,
-            );
-            if let Some(data) = response.data.as_object_mut() {
-                data.insert("query".to_string(), serde_json::json!(""));
-                data.insert("pattern".to_string(), serde_json::json!(pattern));
-            }
-            (plan, response)
-        }
-        Some(prose) => {
-            let plan = split_query_plan(extensions, prose, &readiness);
-            handle_split_search(
-                req,
-                ctx,
-                page_request,
-                extensions,
-                plan,
-                &project_root,
-                prose,
-                pattern,
-                compiled,
-                include_tests,
-                None,
-                pattern_page,
-            )
-        }
-    };
-    if response.success {
-        let embedding_counts = crate::search_b2::embed_counter::read(&req.id);
-        attach_search_execution_metadata(&mut response, &plan, embedding_counts);
-        SearchLaneStatus::observe_current(ctx).attach_labels(&mut response, ctx, req);
-    }
-    response
 }
 
 /// The lane plan of a split request: exactly the plan `query` alone would
@@ -1531,11 +1457,12 @@ fn handle_split_search<'a>(
             if let Some(object) = value.as_object_mut() {
                 object.insert(
                     "matched_by".to_string(),
-                    serde_json::json!(split_query::matched_by(
-                        &result.file,
-                        &pattern_found,
-                        &prose_found
-                    )),
+                    serde_json::json!(document_lane::active()
+                        .filter(|_| result.document_place.is_some())
+                        .map_or_else(
+                            || split_query::matched_by(&result.file, &pattern_found, &prose_found),
+                            |documents| documents.matched_by(&result.file)
+                        )),
                 );
                 if let Some(host) = supports.get(&result.file) {
                     // A definition the pattern named, admitted for its own
@@ -2575,10 +2502,20 @@ fn handle_grep_search(
     }
 
     let result_source = if literal { "literal" } else { "regex" };
+    let display_root = external.map(|_| absolute_display_root(project_root));
+    let render_root = display_root.as_deref().unwrap_or(project_root);
+    let mixed = document_lane::GrepPage::build(
+        page_request,
+        &result.matches,
+        ranked_files.as_deref(),
+        render_root,
+        result_source,
+    );
     if result.matches.is_empty()
         && result.index_read_gaps.is_empty()
         && search_index_ready(ctx)
         && !explicit_pattern
+        && mixed.is_none()
     {
         return zero_result_escalation_response(
             req,
@@ -2601,7 +2538,7 @@ fn handle_grep_search(
 
     let ranked_total = ranked_files.as_ref().map(Vec::len);
     let interval_end = offset.saturating_add(top_k);
-    let interval_has_more = if ranked_files.is_some() {
+    let mut interval_has_more = if ranked_files.is_some() {
         // Every ranked file is already in hand, one result each; a deeper page
         // can only show those. A bound on the examination is disclosed
         // separately.
@@ -2617,7 +2554,7 @@ fn handle_grep_search(
         .collect();
     let ranked_page: Option<Vec<regex_route::RankedFile>> =
         ranked_files.map(|files| files.into_iter().skip(offset).take(top_k).collect());
-    let result_values = match &ranked_page {
+    let mut result_values = match &ranked_page {
         Some(page) => page
             .iter()
             .map(|file| ranked_file_to_json(file, result_source))
@@ -2636,8 +2573,6 @@ fn handle_grep_search(
             IndexStatus::Building | IndexStatus::Fallback
         )
         && (!explicit_pattern || bounded_walk);
-    let display_root = external.map(|_| absolute_display_root(project_root));
-    let render_root = display_root.as_deref().unwrap_or(project_root);
     let mut text = regex_route::format_search_page(
         ranked_page.as_deref(),
         &result,
@@ -2689,6 +2624,21 @@ fn handle_grep_search(
         ),
     } {
         crate::list_surfaces::search::attach_projected_search_envelope(&mut extras, &envelope);
+    }
+    if let Some(mixed) = mixed {
+        interval_has_more |= interval_end < mixed.total;
+        text = format!("{}\n[interpreted_as: {interpreted_as}]", mixed.text);
+        if let Some(note) = examination_note.as_deref() {
+            text.push_str(&format!("\n{note}"));
+        }
+        result_values = mixed.results;
+        extras.insert("rendered_results".into(), serde_json::json!(mixed.shown));
+        document_lane::attach_envelope(
+            &mut extras,
+            result_values.len(),
+            mixed.total,
+            result.engine_capped || bounded_walk,
+        );
     }
     let response = search_response(
         req,
@@ -4922,6 +4872,7 @@ fn run_engine_ranking(
             hybrid_boosted: false,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.0,
             snippet: result.snippet.clone(),
         };
@@ -5315,6 +5266,7 @@ fn run_engine_ranking(
         paging::recut_page(&mut page.reply, page_request);
         Some(placements)
     });
+    let document_page = document_lane::RankedPage::select(&mut page.reply, page_request);
     // Backstop against a stale index (for example a borrowed snapshot that
     // still lists another checkout's files): drop page entries whose file is
     // not on disk. Only the returned page is checked, and nothing is re-ranked
@@ -5419,7 +5371,7 @@ fn run_engine_ranking(
     // so the list is then only a lower bound, however much of it the page shows.
     let trailer = SearchTrailer::from_page(&page, ExactPassState::Complete)
         .map_err(|error| error.to_string())?;
-    let results_list_envelope = match split {
+    let mut results_list_envelope = match split {
         Some(split) if split.patterns.examination.capped => trailer.bounded_input_projection(),
         _ if identifier_exact_capped && page.stop_state == paging::StopState::S2Exhausted => {
             trailer.bounded_input_projection()
@@ -5457,6 +5409,7 @@ fn run_engine_ranking(
             hybrid_boosted: false,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.0,
             snippet: String::new(),
         });
@@ -5547,9 +5500,19 @@ fn run_engine_ranking(
         results.push(result);
     }
 
+    if let Some(documents) = &document_page {
+        results = documents.merge(&page.reply, results);
+        results_list_envelope = document_lane::page_envelope(
+            results.len(),
+            documents.total,
+            !matches!(page.stop_state, paging::StopState::S2Exhausted)
+                || split.is_some_and(|split| split.patterns.examination.capped),
+        );
+    }
+
     let page_end = page_request.offset().saturating_add(page_request.top_k());
     let prose_found = split.map(|_| query_paths);
-    if let Some(answer) = &not_found {
+    if let Some(answer) = not_found.as_ref().filter(|_| document_page.is_none()) {
         // The answer replaces the fuzzy ranking: its results are the nearest
         // names, paged like any list so every page size agrees.
         let results = answer
@@ -5571,6 +5534,7 @@ fn run_engine_ranking(
                 hybrid_boosted: false,
                 exact: false,
                 textual_evidence: false,
+                document_place: None,
                 fusion_score: 0.0,
                 snippet: name.line_text.clone(),
             })
@@ -5609,7 +5573,10 @@ fn run_engine_ranking(
         // Lane exhaustion describes the materialized page, not the separately
         // bounded identifier fallback. A cap cannot certify no further results.
         more_available: identifier_exact_capped
-            || page_end < page.reply.canonical_list.len()
+            || page_end
+                < document_page
+                    .as_ref()
+                    .map_or_else(|| page.reply.canonical_list.len(), |page| page.total)
             || !matches!(page.stop_state, paging::StopState::S2Exhausted),
         engine_capped: identifier_exact_capped
             || matches!(page.stop_state, paging::StopState::S3DepthCap),
@@ -5626,7 +5593,7 @@ fn run_engine_ranking(
         prose_found,
         split_placements,
         not_found: None,
-        literal_absent,
+        literal_absent: literal_absent.filter(|_| document_page.is_none()),
     })
 }
 
@@ -6344,107 +6311,6 @@ fn zero_result_escalation_response(
     response
 }
 
-fn search_response(req: &RawRequest, mut parts: SearchResponseParts<'_>) -> Response {
-    if search_cancellation_requested() {
-        return cancelled_search_response(req);
-    }
-    let result_count = parts.result_count();
-    if let Some(shown) = parts
-        .extras
-        .get("rendered_results")
-        .and_then(serde_json::Value::as_u64)
-        .map(|shown| shown as usize)
-        .filter(|shown| *shown < result_count)
-    {
-        let key = crate::list_surfaces::search::SEARCH_WIRE_KEY;
-        let mut envelope = parts
-            .extras
-            .get(key)
-            .cloned()
-            .and_then(|value| serde_json::from_value::<ListEnvelope>(value).ok())
-            .unwrap_or_else(|| {
-                ListEnvelope::new(
-                    result_count,
-                    Total::Exact(result_count),
-                    Unit::Results,
-                    Vec::new(),
-                    crate::list_surfaces::search::SEARCH_NARROW,
-                )
-            });
-        envelope.shown = shown;
-        envelope.causes.push(Reason::Budget);
-        envelope
-            .causes
-            .sort_by_key(|reason| std::cmp::Reverse(reason.precedence()));
-        envelope.causes.dedup();
-        envelope.reason = envelope.causes.first().copied();
-        envelope.unit = Unit::Results;
-        parts.extras.insert(
-            key.to_owned(),
-            serde_json::to_value(envelope).expect("list envelope"),
-        );
-    }
-    let envelope_supplied = parts
-        .extras
-        .contains_key(crate::list_surfaces::search::SEARCH_WIRE_KEY);
-    let text = if envelope_supplied {
-        parts
-            .text
-            .replace(" More results available; raise topK to see more.", "")
-    } else {
-        parts.text
-    };
-    let mut object = serde_json::Map::new();
-    object.insert("status".to_string(), serde_json::json!(parts.status));
-    object.insert("complete".to_string(), serde_json::json!(parts.complete));
-    object.insert("text".to_string(), serde_json::json!(text));
-    object.insert("query".to_string(), serde_json::json!(parts.query));
-    object.insert(
-        "include_tests".to_string(),
-        serde_json::json!(req
-            .params
-            .get("include_tests")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)),
-    );
-    object.insert(
-        "interpreted_as".to_string(),
-        serde_json::json!(parts.interpreted_as),
-    );
-    object.insert(
-        "query_kind".to_string(),
-        serde_json::json!(parts.query_kind),
-    );
-    object.insert("result_count".to_string(), serde_json::json!(result_count));
-    object.insert(
-        "results".to_string(),
-        serde_json::Value::Array(parts.results),
-    );
-    object.insert(
-        "more_available".to_string(),
-        serde_json::json!(parts.more_available),
-    );
-    object.insert(
-        "engine_capped".to_string(),
-        serde_json::json!(parts.engine_capped),
-    );
-    object.insert(
-        "fully_degraded".to_string(),
-        serde_json::json!(parts.fully_degraded),
-    );
-    object.insert(
-        "semantic_status".to_string(),
-        serde_json::json!(parts.semantic_status),
-    );
-    if !parts.warnings.is_empty() {
-        object.insert("warnings".to_string(), serde_json::json!(parts.warnings));
-    }
-    for (key, value) in parts.extras {
-        object.insert(key, value);
-    }
-    Response::success(&req.id, serde_json::Value::Object(object))
-}
-
 /// Build protocol fixtures with the production ranked renderer and its own
 /// admitted-result count, without requiring matching files in a search index.
 #[cfg(any(test, feature = "test-support"))]
@@ -6664,10 +6530,15 @@ fn semantic_unavailable_grep_fallback_response(
     project_root: &Path,
     top_k: usize,
 ) -> Response {
+    let mixed = document_lane::active().is_some_and(|documents| documents.has_hits());
     let fallback = match execute_degraded_grep_fallback(
         &params.query,
         project_root,
-        top_k,
+        if mixed {
+            DEGRADED_GREP_RESULT_LIMIT
+        } else {
+            top_k
+        },
         params.include_tests,
         &req.id,
     ) {
@@ -6705,12 +6576,12 @@ fn semantic_unavailable_grep_fallback_response(
         );
     }
 
-    let result_values = result
+    let mut result_values = result
         .matches
         .iter()
         .map(|grep_match| grep_match_to_json(grep_match, "literal"))
         .collect::<Vec<_>>();
-    let more_available = result.truncated
+    let mut more_available = result.truncated
         || result.total_matches > result.matches.len()
         || fallback.file_cap_reached
         || fallback.walk_budget_reached
@@ -6769,6 +6640,31 @@ fn semantic_unavailable_grep_fallback_response(
             lead.push_str(warning);
         }
         text = format!("{lead}\n\n{text}");
+    }
+    if let Some((request, mixed)) = mixed
+        .then(|| paging::parse_public_page_request(&req.params).ok())
+        .flatten()
+        .and_then(|request| {
+            document_lane::GrepPage::build(
+                request,
+                &result.matches,
+                None,
+                result_display_root(project_root),
+                "literal",
+            )
+            .map(|mixed| (request, mixed))
+        })
+    {
+        more_available |= (request.interval_end() as usize) < mixed.total;
+        text = format!("{detail}\n\n{}\n\n[semantic: {footer_reason}]", mixed.text);
+        result_values = mixed.results;
+        extras.insert("rendered_results".into(), serde_json::json!(mixed.shown));
+        document_lane::attach_envelope(
+            &mut extras,
+            result_values.len(),
+            mixed.total,
+            result.engine_capped,
+        );
     }
 
     search_response(
@@ -9155,8 +9051,9 @@ fn format_result_sections_counted(
     let annotations = ctx
         .map(|ctx| blast_radius_annotations(ctx, results))
         .unwrap_or_else(|| vec![None; results.len()]);
-    let mut group_order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, Vec<(usize, &HybridResult)>> = HashMap::new();
+    let mixed = results.iter().any(|row| row.document_place.is_some());
+    let mut group_order = Vec::new();
+    let mut groups = HashMap::<_, Vec<_>>::new();
 
     for (index, result) in results.iter().enumerate() {
         let display_path = result
@@ -9165,19 +9062,30 @@ fn format_result_sections_counted(
             .unwrap_or(&result.file)
             .display()
             .to_string();
-        if !groups.contains_key(&display_path) {
-            group_order.push(display_path.clone());
+        // In a mixed page grouping by file would move later passages up past
+        // intervening text results.
+        let group = (display_path, mixed.then_some(index));
+        if !groups.contains_key(&group) {
+            group_order.push(group.clone());
         }
-        groups
-            .entry(display_path)
-            .or_default()
-            .push((index, result));
+        groups.entry(group).or_default().push((index, result));
     }
 
     let mut out = snippet_bounds::BudgetedText::new(max_bytes);
     let mut shown = 0usize;
-    'groups: for file in &group_order {
-        let matching_line = groups[file].iter().find(|(_, result)| {
+    'groups: for key in &group_order {
+        let (file, _) = key;
+        let entries = &groups[key];
+        if let [(index, row)] = entries.as_slice() {
+            if let Some(place) = &row.document_place {
+                if !document_lane::push_row(&mut out, file, row, place, *index) {
+                    break;
+                }
+                shown += 1;
+                continue;
+            }
+        }
+        let matching_line = entries.iter().find(|(_, result)| {
             matches!(result.kind, SymbolKind::FileSummary)
                 && (result.textual_evidence || result.source == "lexical")
                 && !result.snippet.trim().is_empty()
@@ -9191,10 +9099,8 @@ fn format_result_sections_counted(
         if let Some((_, result)) = matching_line {
             header.push_str(&format!(":{}", display_line_number(result.start_line)));
         }
-        let exact = groups[file].iter().any(|(_, result)| result.exact);
-        let lexical = groups[file]
-            .iter()
-            .any(|(_, result)| result.source == "lexical");
+        let exact = entries.iter().any(|(_, result)| result.exact);
+        let lexical = entries.iter().any(|(_, result)| result.source == "lexical");
         match textual_hits {
             TextualHits::Matches => {
                 if exact {
@@ -9207,11 +9113,7 @@ fn format_result_sections_counted(
             // The literal occurs in no file, so exact-tier evidence here is
             // only a declaration or mention of one of its words: similar too.
             TextualHits::Similar => {
-                if lexical
-                    || groups[file]
-                        .iter()
-                        .any(|(_, result)| result.textual_evidence)
-                {
+                if lexical || entries.iter().any(|(_, result)| result.textual_evidence) {
                     header.push_str(SIMILAR_LABEL);
                 }
             }
@@ -9231,7 +9133,7 @@ fn format_result_sections_counted(
         // extension), symbol header at 2 spaces, snippet body at 6. Without
         // this, file paths and symbol headers were both at col 0 and could
         // only be told apart by parsing the "[kind] lines X-Y" suffix.
-        for (index, result) in &groups[file] {
+        for (index, result) in entries {
             if matching_line.is_some_and(|(matching_index, _)| matching_index == index) {
                 continue;
             }
@@ -9378,6 +9280,9 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 }
 
 fn result_to_json(result: &HybridResult) -> serde_json::Value {
+    if let Some(place) = &result.document_place {
+        return document_lane::row_json(result, place);
+    }
     let is_file_level = matches!(result.kind, SymbolKind::FileSummary);
     let is_matching_line = is_file_level
         && (result.textual_evidence || snippet_set_by_engine(result))
@@ -14453,6 +14358,7 @@ mod tests {
             hybrid_boosted: false,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.0,
         }];
 
@@ -14487,6 +14393,7 @@ mod tests {
             hybrid_boosted: true,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.1,
             snippet: String::new(),
         }];
@@ -14872,6 +14779,7 @@ mod tests {
             hybrid_boosted: false,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.0,
         }
     }
@@ -15028,6 +14936,7 @@ mod tests {
             hybrid_boosted: false,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.0,
         }];
 
@@ -15092,6 +15001,7 @@ mod tests {
             hybrid_boosted: false,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.0,
         }
     }
@@ -15444,6 +15354,7 @@ mod tests {
             hybrid_boosted: false,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.0,
         }];
 
@@ -15544,6 +15455,7 @@ mod tests {
             hybrid_boosted: false,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.0,
         }];
 
@@ -15597,6 +15509,7 @@ mod tests {
             hybrid_boosted: false,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.0,
         }];
 
@@ -15678,6 +15591,7 @@ mod tests {
             hybrid_boosted: false,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.0,
         }];
         // Must not panic; header renders, no snippet body.
@@ -15917,6 +15831,7 @@ mod tests {
             hybrid_boosted: false,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.0,
         };
 

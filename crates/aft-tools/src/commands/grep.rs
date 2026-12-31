@@ -64,7 +64,7 @@ mod contract_tests {
 
 /// Matching lines the engine keeps for one request: every row the offset
 /// limit can reach, plus one page.
-fn store_cap(project_root: &Path, page_size: usize) -> usize {
+pub(super) fn store_cap(project_root: &Path, page_size: usize) -> usize {
     #[cfg(test)]
     if let Some(cap) = work_probe::store_cap(project_root) {
         return cap;
@@ -762,7 +762,7 @@ fn saved_output_candidate(params: &serde_json::Value) -> Option<&str> {
     })
 }
 
-fn closed_cortexkit_data_path(path: &Path, _: &Path) -> bool {
+pub(super) fn closed_cortexkit_data_path(path: &Path, _: &Path) -> bool {
     crate::project_content::is_cortexkit_data_outside_carveouts(path)
 }
 

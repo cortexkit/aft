@@ -9,6 +9,8 @@ use super::helpers::AftProcess;
 #[cfg(target_os = "linux")]
 #[path = "document_grep_measure.rs"]
 mod measure;
+#[path = "document_search_test.rs"]
+mod search;
 
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";

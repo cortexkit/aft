@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 
 use super::{empty_grep_result, merge::GrepMerge, GrepParams, GrepScope, PathFilters};
 use crate::data_layer::host::IndexHost;
-use crate::document_list::source;
+use crate::document_list::{source, DocumentIdentity};
 use crate::large_read::{MatchTextKept, ScanLines, WholeLines};
 use crate::pattern_compile::CompiledPattern;
 use crate::search_index::{GrepMatch, GrepResult};
@@ -49,8 +49,60 @@ struct Accumulator {
     rows: BTreeMap<(PathBuf, u32), GrepMatch>,
 }
 
-pub use scope::omitted;
+pub use scope::{is_plain, omitted};
 pub use visit::{scan, DocumentReport};
+
+/// A grep matcher that shares the original-file access check and text read
+/// with passage ranking.
+pub struct PatternMatches<'a> {
+    pattern: std::borrow::Cow<'a, CompiledPattern>,
+    required: Vec<usize>,
+    deadline: Instant,
+    cap: usize,
+    matches: Mutex<Accumulator>,
+}
+
+impl<'a> PatternMatches<'a> {
+    pub fn new(pattern: &'a CompiledPattern, deadline: Instant, cap: usize) -> Self {
+        let pattern = scope::nfc_pattern(pattern);
+        let required = crate::document_list::trigrams::for_pattern(&pattern);
+        Self {
+            pattern,
+            required,
+            deadline,
+            cap,
+            matches: Mutex::default(),
+        }
+    }
+
+    pub fn may_match(&self, identity: &DocumentIdentity) -> bool {
+        identity.may_match(&self.required)
+    }
+
+    pub fn visit(&self, path: &Path, text: &DocumentText) {
+        let count = match_document(
+            path,
+            text,
+            &self.pattern,
+            self.cap,
+            self.deadline,
+            &self.matches,
+        );
+        let mut matches = self.matches.lock();
+        matches.total += count;
+        matches.files_searched += 1;
+        matches.files_with_matches += usize::from(count > 0);
+    }
+
+    pub fn into_rows(self) -> (Vec<GrepMatch>, usize, usize) {
+        let matches = self.matches.into_inner();
+        (
+            matches.rows.into_values().collect(),
+            matches.total,
+            matches.files_searched,
+        )
+    }
+}
 
 /// Document lookups are independent of text postings. Cached text is matched
 /// in parallel; cache misses are extracted one at a time, newest first.
@@ -67,9 +119,7 @@ pub fn search(
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
     read: impl Fn(&Path, &Path, Instant) -> std::io::Result<source::Outcome>,
 ) -> Option<DocumentGrep> {
-    let pattern = scope::nfc_pattern(pattern);
-    let required = crate::document_list::trigrams::for_pattern(&pattern);
-    let matches = Mutex::new(Accumulator::default());
+    let matches = PatternMatches::new(pattern, deadline, params.max_results);
     let report = scan(
         ctx,
         scope,
@@ -81,19 +131,12 @@ pub fn search(
         deadline,
         open,
         read,
-        |_, identity| identity.may_match(&required),
-        |path, text| {
-            let count =
-                match_document(path, text, &pattern, params.max_results, deadline, &matches);
-            let mut matches = matches.lock();
-            matches.total += count;
-            matches.files_searched += 1;
-            matches.files_with_matches += usize::from(count > 0);
-        },
+        |_, identity| matches.may_match(identity),
+        |path, text| matches.visit(path, text),
     )?;
     Some(DocumentGrep {
         report,
-        matches: matches.into_inner(),
+        matches: matches.matches.into_inner(),
     })
 }
 

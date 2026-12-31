@@ -1,0 +1,171 @@
+use super::{configure_grep, word_with_body, AftProcess};
+use serde_json::{json, Value};
+use std::fs;
+
+fn search(aft: &mut AftProcess, params: Value) -> Value {
+    let mut request = json!({"id":"doc-search", "command":"semantic_search"});
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(params.as_object().unwrap().clone());
+    aft.send(&request.to_string())
+}
+
+#[test]
+fn document_search_keeps_pdf_silent_in_git_until_it_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(root)
+        .status()
+        .unwrap()
+        .success());
+    let file = root.join("telescope.pdf");
+    fs::write(&file, include_bytes!("../fixtures/document-two-pages.pdf")).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root, false, &[]);
+    let implicit = search(&mut aft, json!({"pattern":"copper telescope"}));
+    assert_eq!(implicit["results"], json!([]), "{implicit}");
+    assert!(implicit.get("documents_pending").is_none());
+    let named = search(&mut aft, json!({"path": file, "query":"copper telescope"}));
+    let hit = &named["results"][0];
+    assert_eq!(hit["lane"], "document", "{named}");
+    assert_eq!(hit["place"], "page 2");
+    assert!(named["text"].as_str().unwrap().contains("[page 2]"));
+}
+
+#[test]
+fn document_search_mixes_exact_text_and_document_rows_and_pages_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("contract.docx"),
+        word_with_body("The lease deposit is paid by the tenant."),
+    )
+    .unwrap();
+    fs::write(
+        root.join("contract.txt"),
+        "The lease deposit is refundable.\n",
+    )
+    .unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root, false, &[]);
+    let full = search(&mut aft, json!({"query":"lease deposit", "top_k":5}));
+    assert_eq!(full["result_count"], 2, "{full}");
+    assert!(
+        full["results"][0]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("contract.txt"),
+        "{full}"
+    );
+    assert_eq!(full["results"][1]["lane"], "document", "{full}");
+    let second = search(
+        &mut aft,
+        json!({"query":"lease deposit", "top_k":1, "offset":1}),
+    );
+    assert_eq!(second["results"][0], full["results"][1], "{second}");
+}
+
+#[test]
+fn document_search_finds_pattern_beside_multilingual_question_and_names_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("rent.docx"),
+        word_with_body("İş yeri kirasının bedeli. Registration 3CDE."),
+    )
+    .unwrap();
+    fs::write(
+        root.join("broken.pdf"),
+        b"%PDF-1.7\nthis is not a readable PDF",
+    )
+    .unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root, false, &[]);
+    let reply = search(
+        &mut aft,
+        json!({"query":"iş yeri kira bedeli", "pattern":"3CDE"}),
+    );
+    assert_eq!(reply["results"][0]["lane"], "document", "{reply}");
+    assert_eq!(reply["results"][0]["matched_by"], "both", "{reply}");
+    assert_eq!(reply["documents_unreadable"], 1, "{reply}");
+    assert!(reply["text"]
+        .as_str()
+        .unwrap()
+        .contains("Couldn't search these documents:"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "optimised warm-corpus document search timing"]
+fn document_search_measure_saved_corpus() {
+    use std::time::{Duration, Instant};
+
+    const COUNT: usize = 5_000;
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let body = "A report about distribution, costs, and local revenue. ".repeat(1_850);
+    for index in 0..COUNT {
+        let subject = if index % 100 == 0 {
+            "The lease requires refundable deposits."
+        } else {
+            "The store reports yearly sales."
+        };
+        fs::write(
+            root.join(format!("report-{index:05}.docx")),
+            word_with_body(&format!("{subject} Report {index:05}. {body}")),
+        )
+        .unwrap();
+    }
+    let mut aft = AftProcess::spawn();
+    let fill = Instant::now();
+    configure_grep(&mut aft, &root, true, &[]);
+    let cache = aft.cache_dir().join("aft");
+    loop {
+        let ready = aft_documents::list_storage::load(&cache, &root)
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|list| {
+                list["entries"]
+                    .as_object()
+                    .is_some_and(|entries| entries.len() == COUNT)
+            });
+        if ready {
+            break;
+        }
+        assert!(
+            fill.elapsed() < Duration::from_secs(360),
+            "document index did not finish in {}",
+            cache.display()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!(
+        "document-search corpus count={COUNT} bytes_per_document={} fill_ms={:.1}",
+        body.len(),
+        fill.elapsed().as_secs_f64() * 1_000.0
+    );
+    for (kind, query) in [
+        ("hit", "does lease require refundable deposits"),
+        ("miss", "orchards blossom beneath distant mountains"),
+    ] {
+        for repeat in 0..3 {
+            let started = Instant::now();
+            let response = search(&mut aft, json!({"query":query,"top_k":5}));
+            eprintln!(
+                "document-search warm_{kind} repeat={repeat} wall_ms={:.1} results={} pending={}",
+                started.elapsed().as_secs_f64() * 1_000.0,
+                response["result_count"],
+                response["documents_pending"].as_u64().unwrap_or_default()
+            );
+            assert_eq!(response["success"], true, "{response}");
+            assert_eq!(
+                response["result_count"],
+                if kind == "hit" { 5 } else { 0 },
+                "{response}"
+            );
+            assert!(response.get("documents_pending").is_none(), "{response}");
+        }
+    }
+}

@@ -4,7 +4,10 @@ use std::borrow::Cow;
 
 use icu_casemap::CaseMapperBorrowed;
 use icu_normalizer::DecomposingNormalizerBorrowed;
-use icu_properties::{props::GeneralCategoryGroup, CodePointSetData};
+use icu_properties::{
+    props::{GeneralCategory, GeneralCategoryGroup},
+    CodePointMapData,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Fold a literal independently of the characters on either side of it. Do not
@@ -19,7 +22,7 @@ pub fn text(value: &str) -> Cow<'_, str> {
         };
     }
     let cased = CaseMapperBorrowed::new().fold_string(value);
-    let marks = CodePointSetData::for_general_category_group(GeneralCategoryGroup::Mark);
+    let category = CodePointMapData::<GeneralCategory>::new();
     let nfd = DecomposingNormalizerBorrowed::new_nfd();
     let mut folded = String::with_capacity(cased.len());
     let mut scalar = [0; 4];
@@ -29,11 +32,13 @@ pub fn text(value: &str) -> Cow<'_, str> {
             continue;
         }
         let decomposed = nfd.normalize(ch.encode_utf8(&mut scalar));
-        folded.extend(
-            decomposed.chars().filter_map(|ch| {
-                (!marks.contains(ch)).then_some(if ch == 'ı' { 'i' } else { ch })
-            }),
-        );
+        folded.extend(decomposed.chars().filter_map(|ch| {
+            (!GeneralCategoryGroup::Mark.contains(category.get(ch))).then_some(if ch == 'ı' {
+                'i'
+            } else {
+                ch
+            })
+        }));
     }
     Cow::Owned(folded)
 }
