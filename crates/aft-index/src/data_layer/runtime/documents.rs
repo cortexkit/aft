@@ -9,7 +9,7 @@ use crate::data_layer::host::IndexHost;
 use crate::data_layer::text_scope::ViewScope;
 use crate::document_list::{source, DocumentList, MAX_DOCUMENTS};
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
