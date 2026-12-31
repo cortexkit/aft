@@ -219,27 +219,39 @@ fn restart_capture_preview_is_not_checkpointed_again_by_recovery() {
 
 #[test]
 fn restart_capture_preview_stays_for_a_command_that_ended_before_the_restart() {
-    let root = tempfile::tempdir().unwrap();
-    let original = BgTaskRegistry::default();
-    register(&original, root.path(), ORIGINAL, '0');
-    let task = spawn(&original, root.path(), "printf 'ended-before\\n'", true);
-    wait_done(&original, &task);
-    let record = original.task(&task).unwrap().paths.json.clone();
-    original.detach();
-    let read = || super::super::super::persistence::read_task(&record).unwrap();
-    assert!(read().detached_output);
+    for (command, stop) in [
+        ("printf 'ended-before\\n'", false),
+        ("printf 'ended-before\\n'; sleep 60", true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let original = BgTaskRegistry::default();
+        register(&original, root.path(), ORIGINAL, '0');
+        let task = spawn(&original, root.path(), command, true);
+        let paths = original.task(&task).unwrap().paths.clone();
+        if stop {
+            wait_for("the reader saved the output", || {
+                fs::metadata(&paths.stdout).is_ok_and(|file| file.len() > 0)
+            });
+            original.kill(&task, SESSION).unwrap();
+        }
+        wait_done(&original, &task);
+        original.detach();
+        let record = super::super::super::persistence::read_task(&paths.json).unwrap();
+        assert!(record.detached_output);
+        assert_eq!(record.status == BgTaskStatus::Killed, stop);
 
-    let replacement = BgTaskRegistry::default();
-    replacement.replay_session(root.path(), SESSION).unwrap();
-    let status = replacement
-        .status(&task, SESSION, Some(root.path()), Some(root.path()), 8192)
-        .unwrap();
-    assert!(
-        status.output_preview.contains("ended-before"),
-        "{}",
-        status.output_preview
-    );
-    replacement.shutdown();
+        let replacement = BgTaskRegistry::default();
+        replacement.replay_session(root.path(), SESSION).unwrap();
+        let status = replacement
+            .status(&task, SESSION, Some(root.path()), Some(root.path()), 8192)
+            .unwrap();
+        assert!(
+            status.output_preview.contains("ended-before"),
+            "stopped={stop}: {}",
+            status.output_preview
+        );
+        replacement.shutdown();
+    }
 }
 
 /// The middle process approves a secret that the first one's reader never
