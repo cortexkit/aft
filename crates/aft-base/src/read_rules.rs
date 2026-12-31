@@ -104,7 +104,7 @@ pub struct Compiled {
 }
 
 impl Compiled {
-    fn new(mut rules: Vec<Rule>, windows: bool) -> Result<Self, InvalidRules> {
+    fn new(rules: Vec<Rule>, windows: bool) -> Result<Self, InvalidRules> {
         let mut hash = blake3::Hasher::new();
         for rule in &rules {
             hash.update(&(rule.resource.len() as u64).to_le_bytes());
@@ -112,16 +112,15 @@ impl Compiled {
             hash.update(&[rule.effect as u8]);
         }
         let fingerprint = hash.finalize();
-        // An initial allow cannot override anything; no match already allows.
-        let Some(first) = rules.iter().position(|rule| rule.effect != Effect::Allow) else {
+        if rules.is_empty() {
             return Ok(Self {
                 regex: None,
                 effects: Vec::new(),
                 windows,
                 fingerprint,
             });
-        };
-        let patterns = rules[first..]
+        }
+        let patterns = rules
             .iter()
             .rev()
             .map(|rule| pattern(&rule.resource, windows))
@@ -132,7 +131,7 @@ impl Compiled {
             .map_err(|_| InvalidRules)?;
         Ok(Self {
             regex: Some(regex),
-            effects: rules.drain(first..).rev().map(|rule| rule.effect).collect(),
+            effects: rules.into_iter().rev().map(|rule| rule.effect).collect(),
             windows,
             fingerprint,
         })
@@ -143,20 +142,22 @@ impl Compiled {
     }
 
     pub fn effect(&self, input: &str) -> Effect {
+        self.matched_effect(input).unwrap_or(Effect::Allow)
+    }
+
+    pub(crate) fn matched_effect(&self, input: &str) -> Option<Effect> {
         self.regex
             .as_ref()
             .and_then(|regex| {
-                let input = normalize(input, self.windows);
+                let input = normalize_resource(input, self.windows);
                 regex.find(input.as_bytes())
             })
-            .map_or(Effect::Allow, |found| {
-                self.effects[found.pattern().as_usize()]
-            })
+            .map(|found| self.effects[found.pattern().as_usize()])
     }
 }
 
 fn pattern(resource: &str, windows: bool) -> String {
-    let resource = normalize(resource, windows);
+    let resource = normalize_resource(resource, windows);
     let (main, optional) = resource
         .strip_suffix(" *")
         .map_or((resource.as_ref(), false), |head| (head, true));
@@ -184,6 +185,16 @@ fn pattern(resource: &str, windows: bool) -> String {
     }
     pattern.push_str(r"\z)");
     pattern
+}
+
+fn normalize_resource(text: &str, windows: bool) -> Cow<'_, str> {
+    if windows && text.starts_with(['\\', '/']) {
+        let native = text.replace('/', "\\");
+        if let Some(plain) = crate::windows_path::non_verbatim_path_text(&native) {
+            return Cow::Owned(normalize(&plain, true).into_owned());
+        }
+    }
+    normalize(text, windows)
 }
 
 fn normalize(text: &str, windows: bool) -> Cow<'_, str> {
@@ -227,19 +238,73 @@ fn normalize(text: &str, windows: bool) -> Cow<'_, str> {
     )
 }
 
-/// The resource shown to the person for a file permission question. Search
-/// rules use the same spelling, including the absolute path outside the root.
-pub fn permission_path<'a>(root: &Path, path: &'a Path) -> Cow<'a, str> {
-    if root.parent().is_some() {
-        if let Ok(relative) = path.strip_prefix(root) {
-            return if relative.as_os_str().is_empty() {
-                Cow::Borrowed(".")
-            } else {
-                relative.to_string_lossy()
-            };
-        }
+/// A comparison spelling only. Open the file using the original path.
+pub(crate) fn comparison_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    return Cow::Owned(crate::windows_path::normalize_windows_path(path));
+    #[cfg(not(windows))]
+    Cow::Borrowed(path)
+}
+
+pub(crate) fn relative_to<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    if root.parent().is_none() {
+        return None;
     }
-    path.to_string_lossy()
+    if let Ok(tail) = path.strip_prefix(root) {
+        return Some(tail);
+    }
+    #[cfg(windows)]
+    {
+        let mut tail = path.components();
+        for expected in root.components() {
+            let actual = tail.next()?.as_os_str().to_str()?;
+            let expected = expected.as_os_str().to_str()?;
+            if normalize(actual, true) != normalize(expected, true) {
+                return None;
+            }
+        }
+        return Some(tail.as_path());
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// The path in a host permission question and in local read-rule matching.
+pub fn permission_path(root: &Path, canonical_root: &Path, path: &Path) -> String {
+    let path = comparison_path(path);
+    let root = comparison_path(root);
+    let canonical_root = comparison_path(canonical_root);
+    resource(&path, &root, &canonical_root).into_owned()
+}
+
+pub(crate) fn resource<'a>(path: &'a Path, root: &Path, canonical_root: &Path) -> Cow<'a, str> {
+    if let Some(tail) = relative_to(path, root).or_else(|| relative_to(path, canonical_root)) {
+        return if tail.as_os_str().is_empty() {
+            Cow::Borrowed(".")
+        } else {
+            resource_text(tail)
+        };
+    }
+    resource_text(path)
+}
+
+fn resource_text(path: &Path) -> Cow<'_, str> {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if text.contains('\\') {
+        return Cow::Owned(text.replace('\\', "/"));
+    }
+    text
+}
+
+/// Whether host patterns are equivalent after normalizing Windows spelling.
+/// Short Windows path aliases and symlink spellings still differ.
+pub fn same_permission_path(left: &str, right: &str) -> bool {
+    if cfg!(windows) {
+        normalize_resource(left, true) == normalize_resource(right, true)
+    } else {
+        left == right
+    }
 }
 
 #[cfg(test)]
@@ -316,5 +381,37 @@ mod tests {
             assert_eq!(rules.effect("vault/nested/secret.txt"), Effect::Deny);
             assert_eq!(rules.effect("outside.txt"), Effect::Allow);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_rules_use_the_same_resource_for_verbatim_and_short_project_roots() {
+        use crate::read_deny::RuleFilter;
+
+        let written = Path::new(r"D:\AFT-CI~1\project");
+        let canonical = Path::new(r"\\?\D:\aft-ci-temporary\project");
+        let indexed = Path::new(r"\\?\d:\AFT-CI-TEMPORARY\PROJECT\Sources\Closed.rs");
+        let list = Compiled::new(
+            vec![Rule {
+                resource: "sources/closed.rs".into(),
+                effect: Effect::Deny,
+            }],
+            true,
+        )
+        .unwrap();
+        let filter = RuleFilter::new(Arc::new(list), written, canonical, false);
+        assert_eq!(
+            permission_path(written, canonical, indexed),
+            "Sources/Closed.rs"
+        );
+        assert_eq!(filter.effect(indexed), Effect::Deny);
+        assert_eq!(
+            filter.effect(&written.join("sources/closed.rs")),
+            Effect::Deny
+        );
+        assert_eq!(
+            filter.effect(&written.join("sources/open.rs")),
+            Effect::Allow
+        );
     }
 }

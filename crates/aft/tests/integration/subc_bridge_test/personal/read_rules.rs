@@ -6,6 +6,16 @@ fn rules(entries: &[(&str, &str)]) -> Value {
     }).collect::<Vec<_>>()})
 }
 
+// On macOS deliberately bind through a folder link, not just whatever
+// spelling the runner happens to choose for its temporary directory.
+#[cfg(target_os = "macos")]
+fn linked_read_rules_root(root: &Path) -> (tempfile::TempDir, std::path::PathBuf) {
+    let owner = tempfile::tempdir().unwrap();
+    let linked = owner.path().join("linked-project");
+    std::os::unix::fs::symlink(root, &linked).unwrap();
+    (owner, linked)
+}
+
 async fn submit(
     stream: &mut tokio::net::TcpStream,
     channel: u16,
@@ -73,6 +83,67 @@ fn dispatch_read_rules_probe(req: RawRequest, ctx: &AppContext) -> Response {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn personal_read_rules_close_either_spelling_of_an_outside_file() {
+    run_subc_bridge_test(
+        "personal_read_rules_close_either_spelling_of_an_outside_file",
+        Duration::from_secs(60),
+        |input| async move {
+            outside::set_outside(&input, "allow");
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            let named = temp.path().join("outside.txt");
+            std::fs::write(&named, "outside marker").unwrap();
+            let resolved = named.canonicalize().unwrap();
+            assert!(named.starts_with("/tmp") && resolved.starts_with("/private/tmp"));
+            bind(&mut stream, &root1).await;
+            for (index, denied) in ["/tmp/**", "/private/tmp/**"].into_iter().enumerate() {
+                let id = 420 + index as u64;
+                submit(
+                    &mut stream,
+                    CH,
+                    id,
+                    "grep",
+                    json!({"pattern":"outside marker","path":named}),
+                    Some(rules(&[("*", "allow"), (denied, "deny")])),
+                )
+                .await;
+                let (replies, asks) = answers(&mut stream, &[id]).await;
+                let response = tool_result_body(&replies[0]);
+                assert_eq!(response["isError"], true, "{response}");
+                assert!(
+                    !response.to_string().contains("outside marker"),
+                    "{response}"
+                );
+                assert!(
+                    asks.is_empty(),
+                    "the closed file must not reach the host: {asks:?}"
+                );
+            }
+            send(&mut stream, 422, "read", json!({"path":named}), None).await;
+            let (id, ask) = question(&mut stream).await;
+            assert_eq!(ask["patterns"], json!([named, resolved]));
+            assert_eq!(ask["always"], ask["patterns"]);
+            assert_eq!(ask["metadata"]["filepath"], json!(named));
+            send_bash_elicitation_reply(
+                &mut stream,
+                CH,
+                id,
+                answer("decline", "denied_by_rule", "deny"),
+            )
+            .await;
+            let frame = terminal(&mut stream, 422).await;
+            assert!(tool_result_is_error(&frame));
+            assert!(!tool_result_text(&frame).contains("outside marker"));
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
 pub(super) fn dispatch_only_deferred_probe(req: RawRequest, ctx: &AppContext) -> Response {
     match req.command.as_str() {
         "semantic_search" | "inspect" => Response::error(
@@ -96,8 +167,8 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
                 executor,
                 ..
             } = open_fake_daemon_session(input).await;
-            let root = root1.canonicalize().unwrap();
-            let hold = aft_index::data_layer::runtime::hold_builds_for_test(&root);
+            let root = ProjectRootId::from_path(&root1).unwrap();
+            let hold = aft_index::data_layer::runtime::hold_builds_for_test(root.as_path());
             std::fs::write(
                 root1.join("open.rs"),
                 "pub fn paired_probe() {}\n// TODO: open deferred rule probe\n",
@@ -119,9 +190,7 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
                 json!({"indexes":{"trigram":true,"semantic":false,"callgraph":false}}),
             )
             .await;
-            let actor = executor
-                .actor_context(&ProjectRootId::from_path(&root1).unwrap())
-                .unwrap();
+            let actor = executor.actor_context(&root).unwrap();
             // A personal route can keep its first build idle until a caller
             // needs it. Put that build in flight while publication is held.
             let checkout = actor.data_checkout().expect("bound text checkout");
@@ -213,6 +282,8 @@ fn personal_read_rules_isolate_two_callers_of_the_same_project() {
             let FakeDaemonSession {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
+            #[cfg(target_os = "macos")]
+            let (_link, root1) = linked_read_rules_root(&root1);
             let indexed = json!({"indexes":{"trigram":true,"semantic":false,"callgraph":true}});
             std::fs::create_dir(root1.join("vault")).unwrap();
             std::fs::write(root1.join("open.ts"), "export function openReadRule() {}\nopenReadRule();\n// TODO: open read-rule-marker\n").unwrap();
@@ -568,6 +639,8 @@ fn personal_read_rules_hide_zoom_sources_and_conflicted_files() {
             let FakeDaemonSession {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
+            #[cfg(target_os = "macos")]
+            let (_link, root1) = linked_read_rules_root(&root1);
             for name in ["open-first", "filtered-first"] {
                 std::fs::write(
                     root1.join(format!("entry-{name}.ts")),

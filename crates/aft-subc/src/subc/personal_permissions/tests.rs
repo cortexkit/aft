@@ -178,7 +178,7 @@ fn personal_trial_permission_resources_match_host_shapes() {
         "/notes/plan.md"
     });
     let inside = root.join("src").join("a.ts");
-    let inside_pattern = Path::new("src").join("a.ts");
+    let inside_pattern = "src/a.ts";
     for (path, diff, permission, pattern, metadata) in [
         (
             inside.as_path(),
@@ -204,7 +204,8 @@ fn personal_trial_permission_resources_match_host_shapes() {
         ),
     ] {
         assert_eq!(
-            file_question(root, path, diff).body(41, Some("call-1"))["params"]["_meta"][META],
+            file_question(root, root, path, path, diff).body(41, Some("call-1"))["params"]["_meta"]
+                [META],
             json!({
                 "version":1, "in_reply_to":41, "call_key":"call-1", "permission":permission, "patterns":[pattern],
                 "always":["*"], "metadata":metadata, "exception":false,
@@ -216,7 +217,7 @@ fn personal_trial_permission_resources_match_host_shapes() {
         operation: AccessOperation::Read,
         kind: GrantKind::File,
     };
-    let body = outside_question(&grant, "opencode", false).body(41, None);
+    let body = outside_question(&grant, outside, "opencode", false).body(41, None);
     assert_eq!(
         body["params"]["_meta"][META],
         json!({
@@ -270,7 +271,7 @@ fn personal_trial_argument_question_names_all_delete_paths() {
         lsp_hints: None,
         params: args.clone(),
     };
-    let question = questions::from_arguments("delete", &args, &request, root).unwrap();
+    let question = questions::from_arguments("delete", &args, &request, root, root).unwrap();
     assert_eq!(question.permission, "edit");
     assert_eq!(question.patterns, ["a.txt", "b.txt"]);
     assert_eq!(question.metadata, json!({"action":"delete","count":2}));
@@ -297,10 +298,10 @@ fn personal_trial_only_the_pi_outside_question_can_use_unavailable() {
         operation: AccessOperation::Read,
         kind: GrantKind::File,
     };
-    let outside = outside_question(&grant, "pi", false);
+    let outside = outside_question(&grant, &grant.path, "pi", false);
     assert!(outside.allow_without_screen("pi"));
     assert!(!outside.allow_without_screen("opencode"));
-    assert!(!file_question(root, root, None).allow_without_screen("pi"));
+    assert!(!file_question(root, root, root, root, None).allow_without_screen("pi"));
     let body = outside.body(41, None);
     assert_eq!(
         body["params"]["_meta"][META]["title"],

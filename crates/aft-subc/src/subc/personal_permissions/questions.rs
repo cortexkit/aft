@@ -7,12 +7,13 @@ pub(super) fn from_arguments(
     args: &Value,
     request: &RawRequest,
     root: &Path,
+    canonical_root: &Path,
 ) -> Option<Question> {
     let params = &request.params;
     let file_patterns = |paths: &[&str]| {
         let mut patterns = Vec::new();
         for path in paths {
-            let pattern = permission_path(root, Path::new(path));
+            let pattern = permission_path(root, canonical_root, Path::new(path));
             if !patterns.contains(&pattern) {
                 patterns.push(pattern);
             }
@@ -244,7 +245,7 @@ pub(super) fn terminal_text(harness: &str, request: &RawRequest, args: &Value) -
 
 pub(super) fn change(root: &Path, patterns: Vec<String>, metadata: Value) -> Question {
     let patterns = if patterns.is_empty() {
-        vec![permission_path(root, root)]
+        vec![permission_path(root, root, root)]
     } else {
         patterns
     };
@@ -350,6 +351,7 @@ pub(super) fn external_search(grant: &AccessGrant, rules_only: bool) -> Question
 
 pub(super) fn mutation(
     root: &Path,
+    canonical_root: &Path,
     command: &str,
     params: &Value,
     response: &Value,
@@ -359,12 +361,12 @@ pub(super) fn mutation(
     let fallback = || {
         paths
             .iter()
-            .map(|path| permission_path(root, path))
+            .map(|path| permission_path(root, canonical_root, path))
             .collect()
     };
     if matches!(command, "undo" | "restore_checkpoint" | "safety_purge") {
         let mut patterns: Vec<String> = strings(response, "paths")
-            .map(|path| permission_path(root, Path::new(path)))
+            .map(|path| permission_path(root, canonical_root, Path::new(path)))
             .collect();
         let metadata = match command {
             "undo" if params["file"].is_string() => json!({"filepath":params["file"]}),
@@ -372,7 +374,7 @@ pub(super) fn mutation(
             "restore_checkpoint" => json!({"checkpoint":params["name"]}),
             _ => {
                 let path = Path::new(params["file"].as_str()?);
-                let target = permission_path(root, path);
+                let target = permission_path(root, canonical_root, path);
                 let mut selected = vec![target.clone()];
                 if path.is_dir() {
                     selected.push(Path::new(&target).join("*").to_string_lossy().into_owned());
@@ -408,7 +410,7 @@ pub(super) fn mutation(
             "affected_rel_paths"
         },
     )
-    .map(|path| permission_path(root, Path::new(path)))
+    .map(|path| permission_path(root, canonical_root, Path::new(path)))
     .collect();
     let patterns = if patterns.is_empty() {
         fallback()

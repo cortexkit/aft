@@ -41,7 +41,7 @@ fn personal_ask_to_change_opencode_defers_to_host_rules_for_outside_reads() {
                 send(&mut stream, corr, "read", json!({"path":path}), None).await;
                 let (rule, request) = question(&mut stream).await;
                 assert_eq!(request["permission"], "external_directory", "{request}");
-                assert_eq!(request["patterns"], json!([path]));
+                assert_eq!(request["patterns"], outside_patterns(&path));
                 assert_eq!(request["rules_only"], true);
                 let allowed = outcome == "allowed";
                 let reply = if allowed {

@@ -358,11 +358,18 @@ impl AppContext {
         } else {
             format!("path '{path}' needs outside-access permission")
         };
+        let mut data = serde_json::json!({"ask": grant});
+        if matches!(
+            access_policy::current_ask_route(),
+            AskRoute::Elicitation { .. }
+        ) {
+            data["ask_as_written"] = serde_json::json!(original);
+        }
         Err(Response::error_with_data(
             req_id,
             access_policy::ACCESS_ASK_REQUIRED,
             message,
-            serde_json::json!({"ask": grant}),
+            data,
         ))
     }
 }
