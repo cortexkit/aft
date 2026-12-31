@@ -14,10 +14,17 @@ const TRUNCATED: &str = "\n... (diff truncated)";
 pub const STALE_APPROVAL: &str = "personal_approval_stale";
 
 #[derive(Clone)]
+pub struct NamedTarget {
+    pub written: PathBuf,
+    pub operation_path: PathBuf,
+    pub resolved: PathBuf,
+}
+
+#[derive(Clone)]
 pub enum Baseline {
     Files {
         versions: BTreeMap<PathBuf, Version>,
-        named_paths: Vec<(PathBuf, PathBuf)>,
+        named_paths: Vec<NamedTarget>,
     },
     Paths(Vec<PathBuf>),
     Comment(String, String),
@@ -63,7 +70,7 @@ impl Baseline {
         }
     }
 
-    pub fn named_paths(&self) -> &[(PathBuf, PathBuf)] {
+    pub fn named_paths(&self) -> &[NamedTarget] {
         match self {
             Self::Files { named_paths, .. } => named_paths,
             _ => &[],
@@ -102,11 +109,25 @@ pub(super) fn observe(
 pub(super) fn remember_targets<'a>(targets: impl IntoIterator<Item = (&'a Path, &'a Path)>) {
     STAGE.with_borrow_mut(|stage| {
         if let Some(Stage::Preview(Some(Baseline::Files { named_paths, .. }))) = stage {
-            named_paths.extend(
-                targets
-                    .into_iter()
-                    .map(|(named, path)| (named.into(), path.into())),
-            );
+            let places = aft_base::call_places::current();
+            named_paths.extend(targets.into_iter().map(|(named, path)| {
+                // Unrestricted tools can hold and open a checked file under
+                // its original spelling. Use the location the policy judged,
+                // not that spelling, for the second host rule check.
+                let resolved = places
+                    .as_ref()
+                    .and_then(|places| {
+                        places
+                            .content_target(path)
+                            .or_else(|| places.content_target(named))
+                    })
+                    .unwrap_or_else(|| path.to_path_buf());
+                NamedTarget {
+                    written: named.into(),
+                    operation_path: path.into(),
+                    resolved,
+                }
+            }));
         }
     });
 }

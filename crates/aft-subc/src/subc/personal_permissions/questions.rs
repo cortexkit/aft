@@ -467,14 +467,20 @@ pub(super) fn mutation(
         return Some(change(root, patterns, metadata));
     }
     let mut files = FilePatterns::default();
-    for (written, resolved) in baseline.named_paths() {
-        files.add(root, canonical_root, Some(written), resolved, false);
+    for target in baseline.named_paths() {
+        files.add(
+            root,
+            canonical_root,
+            Some(&target.written),
+            &target.resolved,
+            false,
+        );
     }
     for path in paths.iter().filter(|path| {
         !baseline
             .named_paths()
             .iter()
-            .any(|(_, resolved)| resolved == **path)
+            .any(|target| target.operation_path == **path)
     }) {
         files.add(root, canonical_root, None, path, false);
     }

@@ -20,6 +20,12 @@ use std::sync::Arc;
 /// What one call's path checks decided. Every location is a resolved path in
 /// the form of [`crate::policy_path::policy_path`].
 pub trait CallPlaces: Send + Sync {
+    /// The resolved location recorded when this call checked the named path.
+    /// Permission questions use it without doing another filesystem lookup.
+    fn checked_location(&self, _path: &Path) -> Option<PathBuf> {
+        None
+    }
+
     /// Where the call may write the content of the file it names `path`: the
     /// file itself, or the target of a link that the check followed.
     fn content_target(&self, path: &Path) -> Option<PathBuf>;

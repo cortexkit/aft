@@ -304,11 +304,16 @@ fn prepare(
                                 || !path.is_dir()
                                 || closed_rule
                             {
+                                let resolved = match verified {
+                                    Ok(checked) => checked_read_location(path, checked),
+                                    Err(error) => consent::requested_ask(&error)
+                                        .map_or_else(|| path.to_path_buf(), |grant| grant.path),
+                                };
                                 questions.push(file_question(
                                     root,
                                     canonical_root,
                                     path,
-                                    verified.as_deref().unwrap_or(path),
+                                    &resolved,
                                     None,
                                 ));
                             }
@@ -378,7 +383,7 @@ fn prepare(
                     }
                     let resolved =
                         match ctx.validate_read_path(&request.id, &run.identity.session, &path) {
-                            Ok(resolved) => resolved,
+                            Ok(checked) => checked_read_location(&path, checked),
                             Err(error) => return error,
                         };
                     let artifact = ctx
@@ -1062,4 +1067,10 @@ fn ask_as_written<'a>(response: &'a Response, grant: &'a AccessGrant) -> &'a Pat
         .as_str()
         .map(Path::new)
         .unwrap_or(&grant.path)
+}
+
+fn checked_read_location(written: &Path, fallback: PathBuf) -> PathBuf {
+    aft_base::call_places::current()
+        .and_then(|places| places.checked_location(written))
+        .unwrap_or(fallback)
 }

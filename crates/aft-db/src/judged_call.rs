@@ -178,6 +178,10 @@ impl JudgedCall {
 }
 
 impl CallPlaces for JudgedCall {
+    fn checked_location(&self, path: &Path) -> Option<PathBuf> {
+        self.state.read().locations.get(key(path).as_ref()).cloned()
+    }
+
     fn content_target(&self, path: &Path) -> Option<PathBuf> {
         let state = self.state.read();
         let path = &*key(path);

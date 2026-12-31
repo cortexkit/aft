@@ -133,6 +133,7 @@ fn personal_ask_to_change_opencode_defers_to_host_rules_for_outside_reads() {
                 if allowed {
                     let (read, request) = question(&mut stream).await;
                     assert_eq!(request["permission"], "read");
+                    assert_eq!(request["patterns"], outside_patterns(&path));
                     allow(&mut stream, read).await;
                 }
                 let response = terminal(&mut stream, corr).await;
