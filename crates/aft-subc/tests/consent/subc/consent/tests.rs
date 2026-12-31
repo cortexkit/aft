@@ -2140,10 +2140,12 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
     // daemon determination before the run can discard the remaining consent.
     note_route_closed(route_key(41, 1));
     describes.goodbye(stamp.clone());
-    let query = tokio::time::timeout(Duration::from_secs(30), controls.recv())
-        .await
-        .expect("parked consent work must trigger scope.describe without a shell task")
-        .unwrap();
+    let query = tokio::time::timeout(
+        Duration::from_secs(30),
+        aft_subc::testing::scope_describe::next_fixture_describe(&mut controls, &pending),
+    )
+    .await
+    .expect("parked consent work must trigger scope.describe without a shell task");
     let body: Value = serde_json::from_slice(&query.body).unwrap();
     assert_eq!(body["op"], "scope.describe");
     assert_eq!(body["ref"], stamp.scope_ref);

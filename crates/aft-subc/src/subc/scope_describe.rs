@@ -1286,6 +1286,41 @@ async fn revoke(executor: Arc<Executor>, stamp: &ScopeStamp) -> ScopeRevokeResul
     ScopeRevokeResult { keys, complete }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+fn fixture_describe(
+    frame: crate::subc::wire::WriterFrame,
+    pending: &readiness::PendingControlReplies,
+) -> Option<crate::subc::wire::WriterFrame> {
+    if frame.header.ty == FrameType::Cancel && frame.header.channel == 0 {
+        // An epoch change cancels the previous scope-watch stream.
+        return None;
+    }
+    if let Some(reply) = crate::service_startup::ServiceResponder::default()
+        .with_scope_watch_exhausted()
+        .response(&frame, &["scope.describe"])
+    {
+        pending.resolve(reply);
+        None
+    } else {
+        Some(frame)
+    }
+}
+
+/// Let describe-driven tests answer the query they are testing. Refuse watch
+/// slots so the module uses its polling path even if it sends a watch first.
+#[cfg(any(test, feature = "test-hooks"))]
+pub async fn next_fixture_describe(
+    frames: &mut mpsc::Receiver<crate::subc::wire::WriterFrame>,
+    pending: &readiness::PendingControlReplies,
+) -> crate::subc::wire::WriterFrame {
+    loop {
+        let frame = frames.recv().await.expect("scope control stream closed");
+        if let Some(query) = fixture_describe(frame, pending) {
+            return query;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1563,36 +1598,6 @@ mod tests {
             Some("not_started")
         );
         assert!(!ledger::begin_approved(&conn, &key).unwrap());
-    }
-
-    fn fixture_describe(
-        frame: crate::subc::wire::WriterFrame,
-        pending: &readiness::PendingControlReplies,
-    ) -> Option<crate::subc::wire::WriterFrame> {
-        if frame.header.ty == FrameType::Cancel && frame.header.channel == 0 {
-            // An epoch change cancels the previous scope-watch stream.
-            return None;
-        }
-        if let Some(reply) = crate::service_startup::ServiceResponder::default()
-            .with_scope_watch_exhausted()
-            .response(&frame, &["scope.describe"])
-        {
-            pending.resolve(reply);
-            None
-        } else {
-            Some(frame)
-        }
-    }
-
-    async fn next_fixture_describe(
-        frames: &mut mpsc::Receiver<crate::subc::wire::WriterFrame>,
-        pending: &readiness::PendingControlReplies,
-    ) -> crate::subc::wire::WriterFrame {
-        loop {
-            if let Some(frame) = fixture_describe(frames.recv().await.unwrap(), pending) {
-                return frame;
-            }
-        }
     }
 
     fn try_fixture_describe(

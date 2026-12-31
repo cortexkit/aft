@@ -5,7 +5,33 @@ use std::net::SocketAddr;
 use aft_subc::testing::{finish_service_startup_with, ServiceResponder};
 use subc_protocol::{Frame, FrameType};
 use subc_transport::{read_frame, write_frame, FrameIoError};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SocketKey {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix(std::os::fd::RawFd),
+}
+
+pub(crate) trait ServiceSocket: AsyncRead + AsyncWrite + Unpin + Send {
+    fn service_key(&self) -> Option<SocketKey>;
+}
+
+impl ServiceSocket for TcpStream {
+    fn service_key(&self) -> Option<SocketKey> {
+        self.peer_addr().ok().map(SocketKey::Tcp)
+    }
+}
+
+#[cfg(unix)]
+impl ServiceSocket for tokio::net::UnixStream {
+    fn service_key(&self) -> Option<SocketKey> {
+        use std::os::fd::AsRawFd;
+        Some(SocketKey::Unix(self.as_raw_fd()))
+    }
+}
 
 pub(crate) struct Peer {
     responder: ServiceResponder,
@@ -31,13 +57,17 @@ impl Peer {
     }
 }
 
-// Socket fixtures run on their own current-thread runtimes. Key by the remote
-// address so a driver can open a replacement connection.
+// Socket fixtures drive each connection from one runtime thread. The peer key
+// keeps a replacement connection separate from the original.
 thread_local! {
-    static PEERS: RefCell<HashMap<SocketAddr, Peer>> = RefCell::default();
+    static PEERS: RefCell<HashMap<SocketKey, Peer>> = RefCell::default();
 }
 
-pub(crate) async fn finish_startup(stream: &mut TcpStream, hello: &Frame, manual_ops: &[&str]) {
+pub(crate) async fn finish_startup(
+    stream: &mut impl ServiceSocket,
+    hello: &Frame,
+    manual_ops: &[&str],
+) {
     let mut responder = ServiceResponder::default();
     if manual_ops.contains(&"scope.describe") {
         // A healthy watch would suppress the polling these callers drive.
@@ -47,10 +77,14 @@ pub(crate) async fn finish_startup(stream: &mut TcpStream, hello: &Frame, manual
     register(stream, responder, manual_ops);
 }
 
-pub(crate) fn register(stream: &TcpStream, responder: ServiceResponder, manual_ops: &[&str]) {
+pub(crate) fn register(
+    stream: &dyn ServiceSocket,
+    responder: ServiceResponder,
+    manual_ops: &[&str],
+) {
     PEERS.with_borrow_mut(|peers| {
         peers.insert(
-            stream.peer_addr().expect("fixture connection address"),
+            stream.service_key().expect("fixture connection key"),
             Peer {
                 responder,
                 manual_ops: manual_ops.iter().map(|op| (*op).into()).collect(),
@@ -59,29 +93,29 @@ pub(crate) fn register(stream: &TcpStream, responder: ServiceResponder, manual_o
     });
 }
 
-pub(crate) fn is_registered(stream: &TcpStream) -> bool {
+pub(crate) fn is_registered(stream: &dyn ServiceSocket) -> bool {
     with_peer(stream, |_| ()).is_some()
 }
 
-pub(crate) fn observe_bind(stream: &TcpStream, frame: &Frame) {
+pub(crate) fn observe_bind(stream: &dyn ServiceSocket, frame: &Frame) {
     with_peer(stream, |peer| peer.observe_bind(frame));
 }
 
-pub(crate) fn take(stream: &TcpStream) -> Peer {
-    let addr = stream.peer_addr().expect("fixture connection address");
-    PEERS.with_borrow_mut(|peers| peers.remove(&addr).expect("registered fixture connection"))
+pub(crate) fn take(stream: &dyn ServiceSocket) -> Peer {
+    let key = stream.service_key().expect("fixture connection key");
+    PEERS.with_borrow_mut(|peers| peers.remove(&key).expect("registered fixture connection"))
 }
 
 pub(crate) async fn read_service_frame(
-    stream: &mut TcpStream,
+    mut stream: &mut dyn ServiceSocket,
 ) -> Result<Option<Frame>, FrameIoError> {
-    while let Some(frame) = read_frame(stream).await? {
+    while let Some(frame) = read_frame(&mut stream).await? {
         if with_peer(stream, |peer| peer.cancel_watch(&frame)) == Some(true) {
             continue;
         }
         let response = with_peer(stream, |peer| peer.response(&frame)).flatten();
         if let Some(response) = response {
-            write_frame(stream, &response).await?;
+            write_frame(&mut stream, &response).await?;
         } else {
             return Ok(Some(frame));
         }
@@ -143,7 +177,7 @@ async fn serve_until(stream: &mut TcpStream, received: impl Fn(&serde_json::Valu
     .expect("module did not finish its settings request");
 }
 
-fn with_peer<T>(stream: &TcpStream, visit: impl FnOnce(&mut Peer) -> T) -> Option<T> {
-    let addr = stream.peer_addr().ok()?;
-    PEERS.with_borrow_mut(|peers| peers.get_mut(&addr).map(visit))
+fn with_peer<T>(stream: &dyn ServiceSocket, visit: impl FnOnce(&mut Peer) -> T) -> Option<T> {
+    let key = stream.service_key()?;
+    PEERS.with_borrow_mut(|peers| peers.get_mut(&key).map(visit))
 }

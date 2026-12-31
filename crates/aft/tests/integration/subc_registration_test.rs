@@ -188,7 +188,7 @@ async fn registration_fake_hello_and_no_shell_inherits_channel() {
         .unwrap(),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut channel, &hello).await;
+    crate::test_helpers::service_peer::finish_startup(&mut channel, &hello, &[]).await;
     bind_route(&mut channel, &root).await;
 
     for (corr, label, background, pty) in [

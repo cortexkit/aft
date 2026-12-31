@@ -421,7 +421,8 @@ mod tests {
         for field in [
             "route=7@1",
             "module=aft",
-            "path=.",
+            "route_kind=management",
+            "path=none",
             "harness=opencode",
             "principal=reserved:opencode",
             "scope=none",

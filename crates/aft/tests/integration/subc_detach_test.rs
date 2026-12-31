@@ -1529,11 +1529,22 @@ async fn accept_module_hello(listener: &ModuleListener) -> (TcpStream, Frame) {
 }
 
 pub(super) trait FixtureIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
-    fn service_socket(&mut self) -> Option<&mut TcpStream>;
+    fn service_socket(
+        &mut self,
+    ) -> Option<&mut dyn crate::test_helpers::service_peer::ServiceSocket>;
 }
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static> FixtureIo for T {
-    fn service_socket(&mut self) -> Option<&mut TcpStream> {
-        (self as &mut dyn std::any::Any).downcast_mut()
+    fn service_socket(
+        &mut self,
+    ) -> Option<&mut dyn crate::test_helpers::service_peer::ServiceSocket> {
+        let socket = self as &mut dyn std::any::Any;
+        #[cfg(unix)]
+        if socket.is::<tokio::net::UnixStream>() {
+            return socket
+                .downcast_mut::<tokio::net::UnixStream>()
+                .map(|stream| stream as _);
+        }
+        socket.downcast_mut::<TcpStream>().map(|stream| stream as _)
     }
 }
 

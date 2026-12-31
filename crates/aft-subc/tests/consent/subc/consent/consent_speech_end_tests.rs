@@ -65,9 +65,9 @@ impl ScopeEndControl {
     async fn next(&mut self) -> WriterFrame {
         // A frame the program never sends still fails; the generous wait only
         // absorbs a loaded macOS runner, which missed a 10 s budget.
-        let frame = tokio::time::timeout(Duration::from_secs(30), self.frames.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(30),
+            scope_describe::next_fixture_describe(&mut self.frames, &self.pending))
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(
             frame.header.ty,

@@ -6062,15 +6062,40 @@ mod tests {
     fn render_catalog_fixture(fixture: &Value) -> Value {
         let disabled: Vec<String> =
             serde_json::from_value(fixture["disabled_tools"].clone()).unwrap();
-        catalog_for_session_with(
+        render_catalog_fixture_request(
+            fixture,
             fixture["request"].clone(),
             &disabled,
-            fixture["powershell_available"].as_bool().unwrap(),
-            remote_runs(fixture),
-            crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-            head_settings(fixture),
+            &Default::default(),
         )
         .unwrap()
+    }
+
+    fn render_catalog_fixture_request(
+        fixture: &Value,
+        request: Value,
+        disabled: &[String],
+        overrides: &text_overrides::Registry,
+    ) -> Result<Value, ErrorBody> {
+        let (request, preset) = validate_catalog_request(request)?;
+        let selected = overrides.resolve(&request)?;
+        catalog_for_route_with_override(
+            request,
+            preset,
+            disabled,
+            fixture["powershell_available"].as_bool().unwrap(),
+            (remote_runs(fixture), false),
+            crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+            (
+                false,
+                fixture["scoped"].as_bool().unwrap_or(false),
+                false,
+                "",
+            ),
+            head_settings(fixture),
+            selected.as_ref(),
+        )
+        .map(|rendered| rendered.answer)
     }
 
     mod catalog_platform {
@@ -6314,26 +6339,11 @@ mod tests {
     ) {
         let disabled: Vec<String> =
             serde_json::from_value(fixture["disabled_tools"].clone()).unwrap();
-        let available = fixture["powershell_available"].as_bool().unwrap();
         let runon = remote_runs(fixture);
-        let catalog = |request: Value, disabled: &[String], available: bool| {
-            let (request, preset) = validate_catalog_request(request)?;
-            let selected = overrides.resolve(&request)?;
-            catalog_for_route_with_override(
-                request,
-                preset,
-                disabled,
-                available,
-                (runon, false),
-                crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-                (false, false, false, ""),
-                head_settings(fixture),
-                selected.as_ref(),
-            )
-            .map(|rendered| rendered.answer)
-        };
+        let catalog =
+            |request| render_catalog_fixture_request(fixture, request, &disabled, overrides);
         let request = fixture["request"].clone();
-        let actual = catalog(request.clone(), &disabled, available).unwrap();
+        let actual = catalog(request.clone()).unwrap();
         // The Commands paragraph names the macOS setuid limit only for
         // workers serving Bash on macOS.
         let generation = actual["generation"].clone();
@@ -6391,13 +6401,10 @@ mod tests {
         let mut digest_request = request;
         digest_request["digest_only"] = json!(true);
         assert_eq!(
-            catalog(digest_request, &disabled, available).unwrap(),
+            catalog(digest_request).unwrap(),
             json!({"generation": generation, "catalog_digest": catalog_digest})
         );
-        assert_eq!(
-            catalog(fixture["request"].clone(), &disabled, available).unwrap(),
-            actual
-        );
+        assert_eq!(catalog(fixture["request"].clone()).unwrap(), actual);
     }
 
     fn catalog_golden_difference(expected: &Value, actual: &Value, path: &str) -> String {

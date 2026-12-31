@@ -116,7 +116,18 @@ impl Daemon {
         daemon
     }
 
-    async fn send(&mut self, ty: FrameType, channel: u16, corr: u64, body: Value) {
+    async fn send(&mut self, ty: FrameType, channel: u16, corr: u64, mut body: Value) {
+        // Project routes now carry a scope, so a plain tool request names
+        // the same head role it had before the fixture bound with a scope.
+        if ty == FrameType::Request
+            && channel != 0
+            && body.get("preset").is_none()
+            && body["name"]
+                .as_str()
+                .is_some_and(|name| !name.starts_with("tool."))
+        {
+            body["preset"] = json!("head");
+        }
         let epoch = u32::from(channel != 0);
         let body = if body.is_null() {
             Vec::new()
