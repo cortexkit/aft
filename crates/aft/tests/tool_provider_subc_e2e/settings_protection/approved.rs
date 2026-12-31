@@ -13,7 +13,10 @@ pub(in crate::tool_provider_subc_e2e) async fn approved_old_names_count_without_
     }
     let program = small_binary();
     let (_temp, home, _project) = hermetic_home();
-    let binary = cortexkit_test_support::ckdev_binary(std::env::current_exe().unwrap());
+    // The scripted approval provider requires the executable name to start
+    // with `ckdev-`. Keep the copy in the writable fixture for runner cleanup.
+    let binary = home.join("tmp/ckdev-settings-test");
+    std::fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
     let output = Command::new(binary)
         .args(["--ignored", "--nocapture", "--exact"])
         .arg("tool_provider_subc_e2e::settings_real_daemon_approved_old_names_count_without_rewriting")
