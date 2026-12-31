@@ -1,7 +1,8 @@
 # Configuration
 
-AFT uses a two-level config system: user-level defaults plus project-level overrides.
-Both files are JSONC (comments allowed). These are the default locations:
+Open Agent Foundational Toolkit in the Alfonso app's settings, or edit the files below.
+User settings set the defaults. Project settings can override some values.
+Both files are JSONC (JSON with comments).
 
 | Scope | Path |
 |---|---|
@@ -11,19 +12,16 @@ Both files are JSONC (comments allowed). These are the default locations:
 Where this page names `~/.config/cortexkit`, Windows uses `%APPDATA%\cortexkit`. On every
 system, a set `XDG_CONFIG_HOME` moves the folder to `$XDG_CONFIG_HOME/cortexkit`.
 
-AFT under the CortexKit service uses `aft.module.jsonc` from the same folder if
-that file exists when AFT starts. It replaces `aft.jsonc` for the whole run;
-the two files are never merged. Standalone AFT and the OpenCode and Pi plugins
-continue to use `aft.jsonc` and never read `aft.module.jsonc`.
+If the user settings folder contains `aft.module.jsonc` when AFT starts,
+the service uses it instead of `aft.jsonc`. It never merges the two files.
 
 By default, a Fonso can read files in the CortexKit settings folder and asks before changing them.
 With `file_access.outside_project: allow`, it can also change them without asking. That includes any key or token files still there:
 secrets belong in the vault, never in the settings folder. When Subconscious's settings
 protection is on, an edit of a module's file that waits for approval becomes a proposal
 for you, and an agent's file tools edit that file without asking for access first.
-They still ask for `aft.jsonc` and `magic-context.jsonc`, which the OpenCode and Pi plugins
-also read without Subconscious, for their module-only counterparts, and for files whose changes
-take effect as soon as they are saved. CortexKit's state
+File tools still ask before editing shared settings files, module-only settings files,
+and files whose changes take effect as soon as they are saved. CortexKit's state
 folder (`~/.local/state/cortexkit` or its `XDG_STATE_HOME` equivalent), AFT's storage
 directory, and the daemon connection file remain blocked. In CortexKit's data folder
 (`~/.local/share/cortexkit` or its `XDG_DATA_HOME` equivalent), file tools never open
@@ -32,19 +30,10 @@ message-bus data. Other files there follow the normal rules for paths outside th
 `sandbox.close_cortexkit_data` closes the rest of the data folder (see
 [Native command sandbox](#native-command-sandbox)).
 
-When Subconscious advertises `config.gate`, AFT declares its settings schema
-so the desktop app can display and edit them. AFT uses the user settings that
-Subconscious returns, not a separate read of the selected file. With settings protection off,
-Subconscious reads that file and supplies the effective values at generation 0.
-It notifies AFT when those values change, even though the generation stays at 0.
-Settings that require a restart still need one.
-
-On a stamped install, AFT uses the last approved view while a new declaration
-awaits approval. If there is no approved view, AFT does not become ready and
-does not fall back to the file. If an older service refuses the module file's
-name, AFT can read that same file itself when settings protection is off. Standalone
-AFT and older daemons that do not advertise `config.gate` keep the existing
-file-based settings behavior.
+CortexKit supplies AFT with the effective user settings. With Settings protection off,
+changes take effect without approval. Settings that require a restart still need one.
+With protection on, AFT keeps using the last approved settings until you approve a
+change. If there are no approved settings yet, AFT does not become ready.
 
 `dev.text_overrides` is a hidden, user-only setting for benchmarks. **Do not use
 it outside a dedicated benchmark stack.** Map override names to absolute JSON file paths, for
@@ -67,13 +56,9 @@ Files reload when changed; `aft.status` shows loaded and invalid overrides.
 Hiding `read` does not change the edit schema. Turn off hashline when benchmarking
 an override that hides `read`, since the model can no longer get the line tags that edits need.
 
-For the removal order and harness-specific registration steps, see [Uninstall](../README.md#uninstall).
-
-OMP uses this same CortexKit user file; register its Pi-compatible plugin with `npx @cortexkit/aft@latest setup --harness omp`.
-
 `bash.watch_sync_max_ms` bounds synchronous `bash_watch` calls in a main session, which should only cover a short remaining wait on a task; it defaults to 120 seconds because longer synchronous waits keep the agent turn occupied. For longer commands, use `bash({background:true})` and let the completion reminder wake you, or use `bash({wait:true})` when the result is needed before anything else. A delegated (subagent) session is not bounded by it; it uses `bash.worker_wait_max_ms` instead. Values are clamped to 1000..=1800000 with a warning; set it to `1800000` in user or project config to restore the old 30-minute cap.
 
-`bash.worker_wait_max_ms` bounds blocking `bash` calls in every session, including heads (`wait: true`, or foreground calls forced to block, such as when `bash.subagent_background` is false). It also bounds delegated (subagent) `bash_watch` calls, including an explicit timeout. Head watches still use `bash.watch_sync_max_ms`. At the limit the command is not killed: it keeps running in the background, and the caller gets its task id, elapsed time and latest output, so it can inspect it, wait again where `bash_watch` is available, or `bash_kill` it. Blocking calls and worker watches push the command's default 30-minute hard kill to at least this long after the wait; an explicit command `timeout` is never extended. The default is `1800000` (30 minutes); a value below `60000` is a config error that drops the `bash` block, not a silent clamp. User and project config may both set it, and harness blocks override it like the other `bash` keys. The key was originally worker-only; its name is retained so existing user and project configurations keep working when blocking head calls use it too.
+`bash.worker_wait_max_ms` caps blocking shell calls and delegated `bash_watch` calls. At the limit the command keeps running in the background. The reply includes its task ID and latest output. An explicit command `timeout` is never extended. The default is 1800000 (30 minutes). A value below 60000 is refused.
 
 `bash.changed_files` lists the project files that changed while a shell command ran. Only user configuration can turn it on; a project can only set `"off"`.
 
@@ -85,12 +70,14 @@ The list covers a time window, so changes made by other processes in that window
 
 `bash.env` adds fixed variables to every local shell command (for example, `"env": { "TZ": "UTC" }`). Both tiers accept it, with one shape:
 
-- **User tier** always applies. **Project tier** applies when Settings protection is on and the service delivers the project's approved settings. When protection is off or its state is unknown, only projects already on AFT's trust list can set these variables. A linked worktree inherits its main checkout's prior trust unless it was withdrawn from the worktree.
+- **User settings** always count. A project's settings count for `bash.env` when Settings protection is on and you have approved them. A project that AFT trusted before stays trusted. A linked worktree inherits its main checkout's prior trust unless it was withdrawn from the worktree.
 - On the same name, **the user value wins** and the project value is ignored; a project can add names but cannot undo a user's. A harness block's `bash.env` merges its names into that tier's base map instead of replacing it.
 - Refused names reject the whole config, naming the key: names that hijack startup, redirect a lookup root, inject into an interpreter or Git, or drive AFT, the sandbox, or a build worker are refused at both tiers, and credentials, identity, proxy, and TLS-trust names are refused at the project tier only. Matching is case-insensitive on every platform.
 - `bash.runon_env` (user tier only) lists the `bash.env` names whose value also goes to a `runon` build-server job. Every other value applies to local commands only, a project's values are never sent, and the job's disclosure names what it did not receive.
 
 Per-call `env` entries and the command's own `export` both override configured values, and config and protection changes apply to future commands without a restart. Bash lists the applied names with their tier, never their values, once per session. It also says when protection is off and the project map isn't used, or when a user value shadows a project value. When a command starts while the same trimmed command is already running in the same project and canonical working directory, AFT adds a warning with its task ID, age, and whether it belongs to this session; the command still runs.
+
+## Project output filters
 
 `bash.filters` defines named filters for compressed shell output. Use the same sections as in a TOML filter, written as JSON. For example:
 
@@ -109,7 +96,7 @@ Per-call `env` entries and the command's own `export` both override configured v
 
 If `filter.matches` is omitted, the name is the command to match. A settings file can define up to 50 filters, each up to 4 KiB as JSON. AFT names and skips definitions that exceed those limits or fail to compile. Project filters take precedence over user filters, which take precedence over built-ins when they match the same command. Within each tier, a valid setting replaces a filter file of the same name.
 
-User filter settings always count. With the default `bash.project_filters: "trusted_only"`, project filter settings follow the same trust rule as `bash.env`. The project's legacy `.cortexkit/aft/filters/` folder still needs prior trust of that checkout; approving the settings file doesn't approve that folder. Nothing in that folder is converted. Set `bash.project_filters: "always"` in your own settings to use both project filter settings and legacy filter files without approval or prior trust. This does not allow project `bash.env`.
+When compression is on, user filters count. With the default `bash.project_filters: "trusted_only"`, project filter settings count when Settings protection is on and you have approved the project's settings. A project that AFT trusted before stays trusted. Approving settings does not approve files in the project's old `.cortexkit/aft/filters/` folder. Those still need prior AFT trust. Set `bash.project_filters: "always"` in your user settings to allow both kinds of project filters without approval. This does not allow project `bash.env`.
 
 On Linux, daemon mode puts bash tasks, sandboxed or not, in systemd user scopes by default (`bash.linux_scope: true`). Tasks can continue to run through an AFT module restart while the same systemd user manager is active.
 
@@ -139,44 +126,20 @@ On macOS, `bash.disclaim_privacy: true` makes agent shells (including background
 
 Background-task completion and pattern-watch notices are delivered only to the session that started the task; other sessions bound to the same project may still inspect or stop the task by ID.
 
-Older installs used per-harness paths (`~/.config/opencode/aft.jsonc`, `~/.pi/agent/aft.jsonc`,
-and their project-level equivalents). On first load, the plugin migrates them to the CortexKit
-location automatically and leaves a `.MOVED_READPLEASE` marker behind.
+## Per-app settings
 
-## Harness-specific overrides
+Use `harnesses.opencode` for OpenCode 2, `harnesses.pi` for Pi, or `harnesses.runner`
+for Model Runner. Use `mcp:<client>` or `fed:<fingerprint>` for a specific MCP or
+federated connection. These overrides are for settings that apply per session or
+tool call, such as `format_on_edit`.
+An app override wins within its tier. AFT combines the user base, user override,
+project base, and project override, in that order. The same project limits apply.
+For example, a project cannot change your embedding credentials or weaken the sandbox.
+Nested `harnesses` blocks and unknown app names are ignored.
 
-Use the top-level `harnesses` object when the same machine runs more than one AFT host. Each
-entry may set any normal config field except `harnesses` when AFT or a plugin reads the file
-itself. When Subconscious supplies the settings, an entry may set only settings that apply per
-session or call: for example, `lsp` accepts only `diagnostics_on_edit`, and `sandbox` only
-`read_deny`, `write_allow` and `write_deny`. Nested `harnesses` objects are ignored with a warning. Unknown harness names are ignored so a shared config remains forward-compatible.
-
-For the active harness, AFT resolves settings in this exact order:
-
-1. base user config
-2. user `harnesses.<active>` override
-3. base project config
-4. project `harnesses.<active>` override
-
-An override wins within its own tier. The existing project trust boundary is applied only after
-its harness override is combined: project harness overrides can change project-safe fields such
-as `edit_mode`, but cannot supply user-only settings such as LSP executable configuration,
-semantic credentials, subc transport, or sandbox weakening.
-
-For example, keep every tool on OpenCode while Pi keeps its native `grep`
-(a harness block can only add disables to the base list; removing a base
-disable requires editing the base list):
-
-```jsonc
-{
-  "disabled_tools": [],
-  "harnesses": {
-    "pi": {
-      "disabled_tools": ["grep"]
-    }
-  }
-}
-```
+`disabled_tools` affects personal OpenCode 2 and Pi chats. It does not change a
+Fonso's or worker's tools. A change applies to new personal chats. See
+[Settings](module/aft.md#settings) for the other settings and their defaults.
 
 ## Storage Root Environment Override
 
@@ -190,7 +153,7 @@ For a missing checkout folder, index retention uses a one-day age window from th
 
 Set `AFT_STORAGE_DIR` to place AFT's SQLite databases, WALs, writer leases, and indexes on a local disk when `$HOME` is NFS-mounted (for example on corporate or HPC systems). The variable is process state, not a JSONC configuration key, and an empty value is treated as unset. Relative values are resolved to an absolute path at first read; `~` and `~/...` are expanded using the current user's home directory.
 
-Storage resolution is identical for plugins, standalone binaries, and warmup:
+AFT resolves the storage root in this order:
 `AFT_STORAGE_DIR` (explicit override) > `XDG_DATA_HOME/cortexkit/aft` when set > the platform data directory (`~/.local/share/cortexkit/aft` on POSIX, or `%LOCALAPPDATA%/cortexkit/aft` on Windows with its documented fallbacks). The statfs-based root key refuses to combine storage roots from different filesystems, preventing a local override from silently sharing indexes with the old NFS root.
 
 On macOS, AFT flushes its own files and directories with plain `fsync()` by default for faster edits and shell commands. Set `durability.macos_full_sync: true` at the top level of the user config (`~/.config/cortexkit/aft.jsonc`) to restore full drive-cache flushes (`F_FULLFSYNC`, falling back to `fsync` on unsupported mounts); project values and values in `harnesses.<name>` blocks (even in user config) are ignored because the policy is process-wide, and changes apply to the next sync without a restart. Plain `fsync` gets data to the drive but not out of its volatile cache, so a power loss can lose the last few writes; a daemon kill or OS crash loses nothing extra. The setting has no effect on Linux or Windows, or on SQLite, which keeps plain `fsync` with `PRAGMA fullfsync` off.
@@ -215,15 +178,21 @@ A path that runs through symlinks (macOS `/var` or `/tmp`, a symlinked home, an 
 
 After first successful use, AFT remembers the configured directory's device/inode identity (Windows volume serial/file id) and volume UUID when available in durable `retention/cache-parents.json`, not on the cache volume. A mismatch reports `cache_dir is not the volume it was` and keeps caches off; selecting a new path starts fresh. On macOS, `/Volumes` itself is refused, and a path below `/Volumes/<name>` on the system or Data volume is treated as an unmounted-volume stub, even on first use. First enrollment requires a cache parent on a different device from the durable storage root (or its nearest existing ancestor). A same-device directory, including an unmounted mount-point stub outside `/Volumes`, is refused with `cache_dir_on_storage_device`, visible in configure warnings, health/memory census and doctor. A previously registered parent still has to pass the saved-identity check on every bind.
 
-The artifact root, `<storage.cache_dir>/aft`, contains `views/`, `blobs/`, `callgraph/`, `semantic/` (including local embedding and reranker models), `index/`, `symbols/` and `inspect/`. Views and blobs always share this root and volume. Writer leases, reader markers, publication temporaries and retention trash stay beside their cache artifacts, so moving caches does not introduce cross-volume publish or retirement renames. Health, memory census and `aft doctor` report the cache location. `AFT_CACHE_DIR` still controls downloaded binaries and language-server packages; it is not this setting.
+The artifact root, `<storage.cache_dir>/aft`, contains `views/`, `blobs/`, `callgraph/`, `semantic/` (including local embedding and reranker models), `index/`, `symbols/` and `inspect/`. Views and blobs always share this root and volume. Writer leases, reader markers, publication temporaries and retention trash stay beside their cache artifacts, so moving caches does not introduce cross-volume publish or retirement renames. Health, memory census and `ck doctor` report the cache location. `AFT_CACHE_DIR` still controls downloaded language-server packages; it is not this setting.
 
 Leaving the setting unset or choosing `{"kind": "default"}` preserves the existing layout for a storage root that has never used a cache directory. Once a storage root has kept its caches in a cache directory, choosing `default` or removing the setting keeps caches off with `cache_dir_unavailable`. Choose `{"kind": "main_disk"}` to deliberately return caches to the storage root. AFT rewrites older values on load: a path string becomes `{"kind": "dir", "path": "…"}` and `null` becomes `{"kind": "main_disk"}`. Storage sections and storage-like misspellings (such as `storge` or `cachedir`) are `invalid_cache_config` errors, not defaults. Unknown sections whose values contain `cache_dir` and section names within two single-character edits of `storage` are treated as storage-like; unrelated unknown keys retain the existing warning/partial-load behavior. The distinct process-state name `storage_dir` is not interpreted as a cache-parent selector. Durable state stays in the storage root selected above: `aft.db` and its WAL/SHM, checkpoints, harness backups and bash tasks, shims, retention metadata, artifact-owner manifests, dSYMs, logs, `engram-catalog.json` and `trusted-filter-projects.json`. ENGRAM's catalog remains relative to that storage root and declares only folders that actually exist there; caches on another volume are not catalog entries.
 
-Changing the setting builds fresh caches; nothing is migrated. Stop AFT sessions using the storage root being cleaned. Updated cache-using processes, including standalone sessions and `aft index`, hold a shared kernel lock at `<storage_dir>/retention/daemon-use.lock` before cache access; the main process retains it until the main process exits. Configuration snapshots hold a lease for any additional storage root they select. Cleanup takes the same lock exclusively before preparing cache namespaces and retains it across inventory, confirmation and deletion. For this release's upgrade window, a conservative host-wide subc-daemon check additionally refuses cleanup while a daemon is running, including older daemon versions that do not hold the root lock. Stop those daemons before cleanup. `aft doctor --fix` reclaims only `views/`, `blobs/`, `callgraph/`, `semantic/`, `index/`, `symbols/` and `inspect/` inside recorded, marked, inactive artifact roots. It never removes unmarked folders under the durable storage root.
+Changing `storage.cache_dir` builds fresh caches. It does not move your old ones.
+Stop the CortexKit service before cleaning caches. AFT locks the storage root
+during cleanup so it can't delete a cache that another process is using.
 
-For the original storage-root caches, run the separate `aft cache clean-old` operation (also available via `npx @cortexkit/aft cache clean-old`). This is an explicit, confirmation-gated exception for old unmarked caches: **only** `views/`, `blobs/`, `callgraph/`, `semantic/`, `index/`, `symbols/` and `inspect/` directly under the resolved durable storage root are eligible. The root must already contain a regular `aft.db` or its matching AFT owner marker; cleanup cannot create its own ownership proof. It must not be the active artifact root, and `storage.cache_dir` must be active, enrolled and on a different device. Harness folders, other names and durable state are never selected. Symlinked or foreign-device domains, nested mounts and hardlinked files refuse the operation. The prompt lists every exact candidate path and byte size plus the total, then requires the exact word `delete`; without a terminal, explicit `--yes` is required. See `aft cache clean-old --help` for this exception and its prerequisites.
+Run `ck-aft cache clean-old` to remove caches left directly under the storage root.
+It works only when the new cache is active on another device and AFT can verify
+that it owns the old storage. It lists the affected paths and sizes and asks
+before deleting anything. It does not delete databases, backups or other durable
+data. Use `ck-aft cache clean-old --help` for the prerequisites and options.
 
-Both operations preflight every root and candidate before deleting anything, refuse live daemons independently of cache leases, and delete through pinned directory handles. Cache directory/file creation also walks from the admitted root handle, refusing symlinks and foreign mounts below it; a pathname is not reused as creation authority after that walk. Root/candidate symlinks, changed identities, nested mounts and aliases of durable or active directories refuse cleanup. Preflight is read-only and refuses symlinks, special files and linked coordination files anywhere it inspects; marker inspection and any marker sweeping use bounded, no-follow, directory-handle-relative operations. Existing coordination files also refuse cleanup rather than being reclaimed or heartbeated: stop their owner and repair stale locks before retrying. Each context holds `.aft-in-use.lock` shared while using a root, including retired roots with in-flight readers; cache/semantic/symbol/writer locks and pins provide additional protection. Unavailable configured roots refuse cleanup altogether. Partial failures report completed removals and partial-directory progress. On Windows filesystems without POSIX delete disposition, an accepted legacy disposition counts as removed with a `removed_with_warning` entry explaining that removal remains pending until handles close. Root directories and durable state are never removed; ordinary startup and plain `aft doctor` do not delete caches.
+AFT checks every root and candidate before removing anything. It refuses to delete through a symlink, nested mount, or path that changed during cleanup. If a reader still uses the cache, cleanup refuses. Partial failures list what was removed. On Windows, an entry marked `removed_with_warning` can remain until an open handle closes. AFT does not remove root directories or durable state.
 
 Background retirement records the validated source and top-level member identities in `.aft-retirement.json` before moving data into domain- or mount-local trash. The reaper checks that proof on every retry and keeps it until the payload has been removed, so interrupted unlinks can resume without trusting a replacement directory. Unverified or pre-existing trash without a matching proof is retained rather than guessed to be safe. Mount-local pending hints remain on durable storage and are cleared only after the matching trash generation and its directory barriers have completed.
 
@@ -231,28 +200,28 @@ Protection censuses, size inventories and recursive removal each have a 64-level
 
 ## Uninstall paths
 
-Delete the user and project config files listed above, then delete the data roots below. A non-empty environment override takes precedence over the corresponding default.
+If you remove AFT from CortexKit and want to discard its settings and local history,
+stop AFT and finish or stop its background tasks first. Then delete the settings
+files and data roots below. A non-empty environment override takes precedence.
 
 **Shared storage root** (`AFT_STORAGE_DIR`): if unset, AFT uses `XDG_DATA_HOME/cortexkit/aft/` when `XDG_DATA_HOME` is set. Otherwise, POSIX uses `~/.local/share/cortexkit/aft/`; Windows uses `%LOCALAPPDATA%/cortexkit/aft/`, then `%APPDATA%/cortexkit/aft/`, then `%USERPROFILE%/AppData/Local/cortexkit/aft/`. This root contains indexes, databases, background-task records, logs, and backup history.
 
 **Rebuildable artifact namespaces** (`storage.cache_dir`): if configured, also remove the registered `<storage.cache_dir>/aft/` namespace and any inactive namespaces recorded in the storage root. Do not delete the cache parent itself: it may contain unrelated data.
 
-**Downloaded-binary and LSP cache** (`AFT_CACHE_DIR`): if unset, POSIX uses `${XDG_CACHE_HOME}/aft/` when `XDG_CACHE_HOME` is set, otherwise `~/.cache/aft/`. Windows uses `%LOCALAPPDATA%/aft/`, then `%APPDATA%/aft/`, then `%USERPROFILE%/AppData/Local/aft/`. The `bin/`, `lsp-packages/`, and `lsp-binaries/` subdirectories are under this root.
+**Language server cache** (`AFT_CACHE_DIR`): if unset, POSIX uses `$XDG_CACHE_HOME/aft` when that variable is set, otherwise `~/.cache/aft/`. Windows uses `%LOCALAPPDATA%/aft/`, then `%APPDATA%/aft/`, then `%USERPROFILE%/AppData/Local/aft/`. The `lsp-packages/` and `lsp-binaries/` subdirectories are under this root.
 
 The backup store treats its on-disk tree as authoritative across processes; deleting the storage root permanently deletes undo history for past edits, but does not delete project files.
 
 ## CPU profile
 
-On macOS, profile a running AFT subc daemon with its matching release dSYM in one command:
+On macOS, profile the running AFT module with its matching release dSYM:
 
 ```sh
-npx @cortexkit/aft doctor --profile 4
+~/.local/share/cortexkit/bin/ck-aft profile --seconds 4
 ```
 
-`--profile` accepts an optional sampling duration in seconds. The command finds a single
-`aft --subc` or `ck-aft --subc` process (or use native `aft profile --pid <pid>`), verifies the
-running image UUID against a local or downloaded dSYM, and reports a running-versus-waiting
-thread census. Pass `--json` through to the native command for tooling.
+The command checks that the dSYM matches the running program. Use `--pid <pid>`
+if several copies are running. Add `--json` for a JSON report.
 
 ```text
 AFT CPU profile (macos-sample)
@@ -263,7 +232,7 @@ Top inclusive running symbols:
     392 aft::search_index::build ...
 ```
 
-Raw sampler output is withheld unless native `aft profile --raw` is explicitly requested.
+Raw sampler output is withheld unless native `ck-aft profile --raw` is explicitly requested.
 
 ### Release symbols
 
@@ -271,8 +240,8 @@ GitHub release assets include separate symbol archives for both `x64` and `arm64
 `aft-darwin-<arch>-dsym.zip` on macOS, `aft-linux-<arch>-debug.zip` on Linux, and
 `aft-windows-<arch>-pdb.zip` on Windows. Always use the archive from the **same
 release and architecture** as the executable that produced the stack or dump.
-These archives are not installed by npm and are not runtime dependencies. The
-executables retain only the small debuglink (Linux) or PDB reference (Windows),
+These archives are not runtime dependencies. The release executables retain
+only a debuglink (Linux) or PDB reference (Windows),
 not the debug payload. The release build checks ELF build IDs and Windows PDB
 GUID/age pairs before uploading the archives.
 
@@ -340,9 +309,8 @@ restart. Work already admitted keeps its profile. Meaning search is not disabled
 by `lean`; its own settings still control whether it runs. The allocator change
 applies only to Linux builds using jemalloc, not macOS or Windows.
 
-The unused `callgraph_chunk_size` key is removed. From 0.67, user configuration
-that still sets it is refused with `removed_config_key`; projects drop it with a
-notice. Run `npx @cortexkit/aft doctor --fix` to remove it.
+AFT no longer uses `callgraph_chunk_size`. Remove it from your settings.
+Run `ck doctor` if an old key keeps AFT from loading its settings.
 
 - `index`: Configure indexes for folders even when no session is open in them. By default, no folders are configured for standing indexing.
 - `index.roots`: List the folders to index, with a path and a list of indexes to build for each folder. The default is an empty list.
@@ -378,17 +346,8 @@ Omit an optional setting instead of using `null`.
   // "nix" has no auto-detection and formats only when set explicitly to "nixfmt")
   // Keys: "typescript", "python", "rust", "go", "nix"
   // Values: "biome" | "oxfmt" | "prettier" | "deno" | "ruff" | "black" | "rustfmt" | "goimports" | "gofmt" | "nixfmt" | "none"
-  // "nixfmt" is accepted only under the "nix" key: it formats Nix files only, so
-  // pairing it with another language drops just that entry when the file is read
-  // (the Rust resolver warns; the plugins warn and drop the entry, and the
-  // editor schema rejects it) instead of
-  // disabling that language's formatter detection — the map's other entries stay
-  // in effect and a lower-precedence config file's value for that language survives.
-  // Harness blocks follow the same rule: a refused pair is dropped from the
-  // block (the notice names harnesses.<name>.formatter) and the block's rest
-  // still applies; a block's formatter map as a whole replaces the file's —
-  // unless refusal emptied it, which folds as no formatter override, while an
-  // explicitly empty {} still replaces and clears, as written.
+  // Use "nixfmt" only with the "nix" key. AFT skips invalid pairs and
+  // keeps other entries. The same rule applies in per-app overrides.
   "formatter": {
     "typescript": "biome",
     "rust": "rustfmt"
@@ -401,28 +360,8 @@ Omit an optional setting instead of using `null`.
     "typescript": "biome"
   },
 
-  // How missing formatter/checker/LSP warnings appear after configure.
-  // Default: "toast" — 10s TUI/HTTP toast, no session chat pollution.
-  // "log" — plugin log only. "chat" — legacy ignored messages in the transcript.
-  // Formatter warnings run only when format_on_edit is true or formatter.<lang> is set.
-  // Checker warnings run only when validate_on_edit is "syntax"/"full" or checker.<lang> is set.
-  // (There is no top-level "formatters" key — use format_on_edit / formatter / checker.)
-  "configure_warnings_delivery": "toast",
-
-  // Tools that are NOT registered. Every other AFT tool is registered:
-  // read, write, edit, apply_patch, grep, glob, bash (plus the independent
-  // bash_status/bash_watch/bash_write/bash_kill companions), aft_outline,
-  // aft_zoom, aft_search, aft_callgraph, aft_inspect, aft_safety,
-  // aft_conflicts, aft_delete, aft_move, ast_grep_search, ast_grep_replace.
-  // Absent from the user config => ["aft_move", "aft_delete"]. An explicit list
-  // replaces that default: [] enables both, ["aft_search"] disables only search.
-  // Disabling a host name (read, grep, bash, ...) leaves the host's own tool.
-  // Harness blocks and project config can only add names; a project cannot
-  // disable aft_safety or a host tool slot. Unknown names are kept and
-  // reported once per load. Pi/OMP have no apply_patch or glob tools.
-  // In the CortexKit stack (runner sessions) AFT applies none of this list,
-  // the built-in default included: the persona picks each session's tools.
-  // The OpenCode and Pi plugins keep it.
+  // Hide these AFT tools from new personal OpenCode 2 or Pi chats.
+  // Fonsos and workers use their roles to choose tools instead.
   "disabled_tools": ["aft_move", "aft_delete"],
 
   // Background indexes. Each defaults on and builds independently of which
@@ -433,8 +372,7 @@ Omit an optional setting instead of using `null`.
     // Trigram index for indexed grep/glob and the lexical aft_search lane.
     // With false, no text index is built, and grep and glob walk the folder.
     "trigram": true,
-    // Semantic index for the semantic aft_search lane. The standalone backend
-    // may download an ONNX runtime and model and use CPU.
+    // Index for search by meaning.
     "semantic": true,
     // Persisted call-graph store for aft_callgraph and enrichment.
     "callgraph": true
@@ -443,10 +381,8 @@ Omit an optional setting instead of using `null`.
   // When project_root is exactly $HOME, every index is force-disabled because the
   // home directory is not treated as a project root.
 
-  // Optional embedding-backend configuration for aft_search. If "backend" is omitted,
-  // AFT uses Local AI Engine ("synapse") under CortexKit and "fastembed" (local ONNX)
-  // in standalone mode. Other providers are "openai_compatible" (any /v1/embeddings
-  // endpoint) and "ollama" (self-hosted at /api/embeddings).
+  // If "backend" is omitted, AFT uses Local AI Engine ("synapse").
+  // Other choices are "fastembed" (local ONNX), "openai_compatible" and "ollama".
   //
   // USER-only fields: "backend", "base_url", and "api_key" (project config cannot
   // inject these — strict-allowlist trust boundary). Project config can tune
@@ -466,7 +402,6 @@ Omit an optional setting instead of using `null`.
     // "base_url": "https://api.openai.com/v1",   // required for openai_compatible / ollama
     // "base_url": "{env:EMBEDDING_BASE_URL}/v1", // environment variable in a URL
     // "api_key": "{vault:apikey:openai}",         // CortexKit: vault reference (not the key)
-    // "api_key": "{env:OPENAI_API_KEY}",         // standalone only: environment variable reference
     "timeout_ms": 25000,                // INDEX BUILD request floor. HTTP batch deadlines scale with
                                          // batch size and a successful wall-time-per-item EMA (25% new,
                                          // 75% prior) with 2x safety. Before the first success, the
@@ -496,30 +431,6 @@ Omit an optional setting instead of using `null`.
   // apply: file tools never open your login files. Set this in user config only.
   "file_access": { "outside_project": "ask_to_change" },
 
-  "pi": {
-    // Plain Pi: ask in Pi's own terminal UI before an AFT tool reaches a path
-    // outside the project. Default: true. Off, outside access is allowed
-    // without asking. Print, JSON and RPC sessions have no screen to ask on
-    // and never ask. Credentials, AFT's data folder, `sandbox.read_deny` and
-    // `file_access.outside_project: refuse` refuse either way. Only user config can
-    // turn it off; a project config may only turn it on. Not used on OMP,
-    // where OMP's own `tools.approvalMode` decides: AFT reports a call that
-    // names an outside path as the "exec" tier there.
-    "external_access_ask": true
-  },
-
-  // OpenCode plugin only. When true, the auto-update hook installs newer
-  // @cortexkit/aft-opencode versions automatically when your OpenCode plugin
-  // entry is unpinned (no version, or a `latest` tag). When false, the hook still
-  // notifies you that an update is available but does not install it. Local-dev
-  // (file://) and pinned (@x.y.z) installs always notify-only regardless of this
-  // setting. `aft setup` and `aft doctor --fix` write a pinned entry matching the
-  // CLI version, so update by running `npx @cortexkit/aft@latest doctor --fix`.
-  // Default: true. USER-only — strict-allowlist trust boundary refuses to honor
-  // this field from project-level config to prevent hostile repos from silently
-  // suppressing security updates.
-  "auto_update": true,
-
   // The table under "Built-in servers" below lists every built-in language
   // server. Add your own with `lsp.servers`. Disable any with `lsp.disabled`.
   "lsp": {
@@ -542,11 +453,8 @@ Omit an optional setting instead of using `null`.
     "python": "ty"  // "auto" (default) | "pyright" | "ty"
   },
 
-  // Bash runtime configuration (graduated from experimental.bash.* in v0.27.2).
-  // Registration of `bash` and its companions is controlled by disabled_tools;
-  // `bash.enabled: false` turns the runtime gate off: bash operations
-  // (including the companions) report bash_disabled. Legacy `bash: false`
-  // also turns off rewrite, compression, and background execution.
+  // Set "enabled" to false to make AFT decline shell calls. The old
+  // "bash": false also turns off rewriting, compression, and background execution.
   "bash": {
     // Runtime gate. Default true.
     "enabled": true,
@@ -578,37 +486,14 @@ Omit an optional setting instead of using `null`.
     // Default true.
     "background": true,
 
-    // Allow subagents to run background bash. When false, `background: true`
-    // is converted to a foreground call that blocks until the command
-    // finishes, at most `worker_wait_max_ms` (after which the command moves to
-    // the background and the subagent is told how to keep waiting), and an
-    // async `bash_watch` becomes a sync wait of up to `worker_wait_max_ms`.
-    // Default true because workers are
-    // multi-turn and use bash_watch to wait. OpenCode applies it to sessions
-    // with a parent session; Pi applies it to headless runs (`pi -p`,
-    // `--mode json`) and to processes started with MAGIC_CONTEXT_PI_SUBAGENT=1,
-    // where `pty: true` is then refused.
-    "subagent_background": true,
-
     // How long a foreground bash call blocks before auto-promoting the task
     // to the background. Minimum 5000; lower values are clamped up. Default 15000.
     "foreground_wait_window_ms": 15000,
 
-    // Pi-only fallback for older Pi versions that cannot report whether its
-    // optional default PowerShell tool is enabled. OpenCode never registers it.
-    "powershell_tool": false,
-
-    // Whether any new message (typed, or one such as a subagent's completion)
-    // detaches a blocking `wait: true` bash call to the background and ends a
-    // waiting `bash_watch`. Default true. Set false to keep both blocking
-    // through such messages; even then, a message containing `&detach` forces the
-    // detach (the token is stripped before the model sees the message).
+    // In a personal OpenCode 2 or Pi chat, a new message can end a shell
+    // wait. The command keeps running. Set false to keep waiting.
     "detach_on_user_message": true,
 
-    // OpenCode 2 only. When AFT cannot read a shell command, compare its text
-    // with your permission rules instead of always asking. Default false.
-    // User config only. See "Shell commands AFT cannot read" for what you give up.
-    "match_unreadable_text": false,
     // Read-only schema trailers after missing-table/column errors. Default true;
     // user and project tiers. SQLite on Unix; literal paths, a leading `~`,
     // or an in-command `VAR=value` assignment referenced as `$VAR` (no globs,
@@ -641,7 +526,7 @@ Omit an optional setting instead of using `null`.
     "priority": "normal",
 
     // Linux daemon scopes are on by default. User config can disable them.
-    // Standalone mode, PTY tasks, and native-sandbox launches do not use them.
+    // Sandboxed PTY commands do not use these scopes.
     "linux_scope": true,
     // User-only scope ceiling without an explicit timeout (seconds).
     // Range: 1 through 4294967295. Default 86400 (24 hours).
@@ -668,7 +553,7 @@ Omit an optional setting instead of using `null`.
       // Intentional mirror pairs, matched against project-root-relative
       // forward-slash paths. Groups fully spanning one pair are suppressed but
       // still counted in the duplicates summary.
-      "expected_mirrors": [{ "source": "plugin/**", "mirror": "pi-plugin/**" }]
+      "expected_mirrors": [{ "source": "src/**", "mirror": "examples/mirror/**" }]
     }
   },
 
@@ -743,8 +628,6 @@ Omit an optional setting instead of using `null`.
   }
 ```
 
-On Pi versions that expose the live default-tool registry, AFT registers `powershell` only when Pi has enabled its optional built-in tool. If that registry is unavailable, set `bash.powershell_tool` to `true` to mirror Pi's setting explicitly. The default is `false`; this key does not register a tool on OpenCode.
-
 AFT auto-detects the formatter and checker from project config files (`biome.json` → biome,
 `.oxfmtrc.json` / `.oxfmtrc.jsonc` / `oxfmt.config.ts` → oxfmt, `.prettierrc` → prettier,
 `Cargo.toml` → rustfmt, `pyproject.toml` → ruff/black, `go.mod` → goimports). Local tool binaries
@@ -764,7 +647,7 @@ Hashline mode needs both the `read` and `edit` tools. If `disabled_tools` remove
 
 ## Search reranking
 
-`search.rerank` lets a model reorder the top `aft_search` results. It defaults to Local AI Engine (`synapse`) under CortexKit and `off` in standalone mode.
+`search.rerank` lets a model reorder the top `aft_search` results. It defaults to Local AI Engine (`synapse`).
 
 ```jsonc
 {
@@ -777,7 +660,6 @@ Hashline mode needs both the `read` and `edit` tools. If `disabled_tools` remove
       // "endpoint": "https://host/v1",   // remote only: base URL; AFT appends /rerank
       // "endpoint": "{env:RERANK_BASE_URL}/v1", // environment variable in a URL
       // "api_key": "{vault:apikey:voyage}", // remote on CortexKit: vault reference (not the key)
-      // "api_key": "{env:RERANK_API_KEY}",  // remote in standalone: environment variable reference
       "top_n": 20,                // results reranked per search (default 20, at most 200; the
                                   //   backend caps it too: 64 for onnx, 20 for remote and synapse)
       "timeout_ms": 1500          // budget per search (default 1500, clamped to 50..15000)
@@ -797,7 +679,7 @@ What gets reranked:
 
 Under CortexKit, use a `{vault:<credential id>}` reference in user config for `semantic.api_key` and `search.rerank.api_key`. AFT declares read access to the vault's embedding-provider group; keys in that group work with no extra grant. AFT refuses literal keys in both settings. It reads vault keys ahead of use and refreshes them every five minutes. If the embedding key is unavailable, meaning search falls back to word matches. If the reranking key is unavailable, search keeps the original result order.
 
-In standalone mode, including standalone OpenCode and Pi, use `{env:NAME}` in these API key settings instead. In either mode, `semantic.base_url` and `search.rerank.endpoint` accept `{env:NAME}` as the whole value or as part of the URL. `NAME` must match `[A-Za-z_][A-Za-z0-9_]*`; file references, nested references and defaults are not supported. If a variable is missing or empty, AFT warns and treats the setting as unset. Run `aft doctor --fix` to migrate an existing `api_key_env` setting.
+`semantic.base_url` and `search.rerank.endpoint` can read part or all of a URL from `{env:NAME}`. `NAME` must match `[A-Za-z_][A-Za-z0-9_]*`. File references, nested references and defaults do not work. AFT warns if the variable is missing or empty. Run `ck doctor` if your settings still use `api_key_env`.
 
 Backends:
 
@@ -838,7 +720,7 @@ The user-only `github` block controls the AFT GitHub integrations. `read` and `w
 
 `github.write: true` implies read: with `github.read` absent or `false`, read is still enabled and a warning names both keys. This prevents edits from addressing a comment ordinal the agent cannot inspect. Untrusted MCP and forced-restrict binds treat every GitHub integration as disabled regardless of user configuration.
 
-AFT maintains `<storage_root>/shims/gh` (or `gh.exe` on Windows, [details](gh-shim.md#gh-on-windows)) and prepends that directory only to governed child processes. The shim routes eligible commands through the existing command list, identity, classification, and refusal path before calling the first real `gh` later on `PATH`; the operator's shell startup files and terminal `PATH` are never changed. The advanced `gh_shim.binary_path` setting still selects an absolute development or deployed AFT image; a `gh_shim` block containing only `binary_path` loads normally. The retired `gh_read` block and the `gh_shim.enabled` leaf are refused with `removed_config_key:gh_read; run npx @cortexkit/aft doctor --fix` and `removed_config_key:gh_shim.enabled; run npx @cortexkit/aft doctor --fix`; the whole configuration is then not used until `npx @cortexkit/aft doctor --fix` rewrites them to `github.read` and `github.shim`.
+AFT adds its `gh` shim to the PATH of governed child processes. It does not change your terminal's PATH. The advanced `gh_shim.binary_path` setting can point to an absolute path for a different build. If your settings still use `gh_read` or `gh_shim.enabled`, run `ck doctor`. The current keys are `github.read` and `github.shim`.
 
 When reads are enabled, `read`, `aft_outline`, and `aft_zoom` accept `issue://NUMBER` and `pr://NUMBER`, including `issue://OWNER/REPO/NUMBER` and `pr://OWNER/REPO/NUMBER`. When writes are enabled, `write` on a base resource publishes a conversation comment after the host's edit-class permission prompt displays the exact body. `edit` accepts only an `edits[]` find/replace request on `issue://.../comments/K` or `pr://.../comments/K`; it fetches the live body, applies the normal matcher, and then attempts an id-addressed edit through the governed shim. Review-thread comments are not supported. GitHub comment mutations do not create aft_safety snapshots and cannot be undone through aft_safety.
 
@@ -850,95 +732,14 @@ Every enabled GitHub resource read fetches live data; a prior read never satisfi
 
 If no fallback copy exists, the live-fetch error is returned unchanged. Successful structured `gh` mutations invalidate matching fallback copies, and concurrent reads of the same resource share one in-flight live fetch.
 
-## OpenCode read rules and search permissions
+## Personal OpenCode 2 chats
 
-On OpenCode 1 and 2, `read` permission rules govern `read`, `aft_outline` and
-`aft_zoom`. Outline and zoom ask for each file whose content they return, including
-files read at a git revision. A single denied file is refused; batches leave out
-denied entries and report their permission errors while returning allowed entries.
-URL targets do not use file-read permission.
-
-`grep` and `aft_search` are governed by their own permissions. They can return
-matched lines from files denied by a `read` rule. Use path restrictions or deny
-rules on the search tools to keep secrets out of results; do not rely on a `read`
-deny to hide a file from search.
-
-## OpenCode 2 permission prompts
-
-When OpenCode 2's rules resolve a tool call to "ask", AFT calls the host's in-process `permission.assert` and waits for its answer. Configured allow/deny decisions keep their fast path; edit requests still carry `metadata.diff` for the built-in diff view. Denials and feedback are returned as permission failures; rejecting without feedback ends the current step.
-
-**OpenCode 2.0.29 or newer is required.** A V2 context without `permission.assert` is refused at startup rather than silently losing permission-gated tools. Prompts work without HTTP discovery or a readable server password, including standalone hosts and passwordless `opencode serve` launches.
-
-The removed `opencode.server_url` and `opencode.server_password_env` settings now fail configuration loading with `removed_config_key`. Run `npx @cortexkit/aft doctor --fix` to remove them; no replacement setting is needed.
-
-### Shell commands AFT cannot read
-
-Some shell commands contain a part that AFT cannot read, for example a variable or a command substitution. If you have a `deny` or `ask` rule for shell commands, AFT asks you about each of these commands, also when your rules allow all other commands. It asks because a denied command can hide in the part that it cannot read. Commands for a build server (`runon`) follow the same rules.
-
-With only `allow` rules, AFT asks in two cases:
-
-- **OpenCode 2 before 2.4.4:** AFT asks about each of these commands, whatever your rules are. A managed policy of your organization can deny shell commands, these versions do not check it for a command that AFT cannot read, and AFT cannot find out if there is such a policy. Update OpenCode to stop these questions.
-- **AFT cannot get your rules from OpenCode 2:** it then asks to be safe.
-
-OpenCode 1 also asks if you have a `deny` or `ask` rule for shell commands, but it cannot ask when another rule, such as `"*": "allow"`, allows the command first. AFT then does not run the command, and tells the agent which part it cannot read. To get the question, add a rule for `unreadable` as the last one. With `"allow"` in place of `"ask"`, these commands run without a question:
-
-```jsonc
-"permission": {
-  "bash": { "*": "allow", "git stash *": "deny", "unreadable *": "ask" }
-}
-```
-
-An agent that works alone can stop on many of these questions. In OpenCode 2, `bash.match_unreadable_text: true` makes AFT compare the text of the command with your rules instead:
-
-- A rule is compared with each line of the command and with the text from each position where a program can start: after a separator such as `;` or `&&`, in a substitution, after a wrapper such as `env`, `timeout` or `sudo`, and in a quoted script such as the text of `bash -c`. AFT also compares forms without the folder of a program, without Git options before the subcommand, and without redirects.
-- For each text, the last rule that matches decides, as for all commands. Of these results, the strictest counts: `deny` refuses the command, and `ask` gives the question. A text that no rule matches also gives the question.
-- The request also contains `*`, which only a rule for all commands matches. An agent that has only narrow `allow` rules, such as `git status *`, thus still gets the question. If its rules deny all other commands, the command is refused.
-- For the command, AFT gives OpenCode nothing to save, so the answer is for this command only.
-- If AFT knows a folder outside the project that the command uses, it first sends an `external_directory` request for it. If your rules refuse the folder, the command does not run. You can save the answer to this question, but not for a folder of a process such as `/proc/self/cwd`, because each process finds another folder there.
-- From a line that it cannot read, AFT knows only absolute paths, paths in your home folder, the working folder, and a path such as `../other/a` until the command changes the folder. `cd sub && X=1 cat ../../other/a` and `rm -rf "$DIR"` thus give no question for a folder. If a path starts outside the project but its end is not known, such as `/srv/$name`, AFT asks you about the command.
-- AFT asks you, as without the setting, when it cannot tell what a part of the command is or which folders it uses. Examples are quotes that it cannot follow, `eval`, `trap`, a shell that reads its script from a here-document or a pipe, `bash -c` with a variable in its script, and a function that replaces a program such as `ls`.
-- A very long command, or a command with many scripts in scripts, can take too much time to compare. AFT then also asks you.
-
-**What you give up:** this is a comparison of text. **A denied command that is built from variables, or read from a file, can run without a question.** With a rule that denies `git stash *` and allows all other commands, `x=stash; git $x` and `bash "$script"` run, although they can start `git stash`. A command can also use a folder outside the project without a question. Leave the setting off if you rely on a `deny` rule to stop such commands.
-
-Some other commands can also start `git stash` without a question, for example:
-
-- a program in a variable that a different program reads: `EDITOR='git stash' git commit $x`
-- a program with its folder after a program that AFT does not know: `strace /usr/bin/git stash $x`. The text keeps `/usr/bin/git`, so a rule for `git stash *` does not match it.
-- a script that touches its option: `git rebase --exec='git stash' $x`
-- words that another program or a variable gives: `echo stash | xargs git $x`, `$(which git) stash`, `git $options stash`
-
-AFT leaves out text that no program in the command runs, such as a comment, the words of a `grep` search, or a Python script in a here-document. A Python script can start a denied command itself. This comparison does not find that.
-
-A here-document can also write a text file, for example `cat > notes.md <<'E'`. AFT leaves out this text only when each program that the command starts is on a short list of programs that do not run a file, such as `ls`, `wc` or `git add`. With a different program in the command, AFT compares the text of the file also.
-
-A rule that starts with `*` applies to all text that AFT leaves out.
-
-The comparison can also refuse a command that only contains the text of a denied command, for example in a quoted string.
-
-The setting is off by default. Only your user config can turn it on; AFT ignores it in a project config and reports that. It applies to OpenCode 2 and to commands on this machine. For commands that use `runon`, AFT asks as without the setting. The setting has no effect when the shell is PowerShell or CMD. AFT reads a change of the config file without a restart.
-
-A managed policy of your organization can deny some shell commands (rules that start with `shell:`). From OpenCode 2.4.4, OpenCode then still asks about a command that AFT cannot read. OpenCode before 2.4.4 does not do this. On these versions, the setting also applies when a managed policy denies some shell commands. A denied command that the text shows is still refused.
-
-## OpenCode 2 background wakes over subc
-
-With `subc.connection_file` set, background shell completions and pattern matches wake their owning OpenCode 2 session through a session-scoped subscription. Notifications remain unacknowledged until the host admits the wake.
-
-- `subc.client_reaper`: Close the plugin's Subconscious routes to a checkout after two consecutive checks find the folder missing. Off by default.
-
-After a Location reload or host restart, AFT restores subscriptions in the background for up to 20 of that Location directory's newest sessions whose last update was within 24 hours. Recovery is sequential and does not delay Location startup or inspect another workspace's sessions. Sessions outside that window or cap recover on their next tool call or prompt.
-
-## OpenCode TUI preferences
-
-The AFT sidebar and the OpenCode 2 prompt footer read their display settings from the `aft` entry of OpenCode's shared `tui-preferences.jsonc`, not from `aft.jsonc`. The file is `$OPENCODE_CONFIG_DIR/tui-preferences.jsonc` when that variable is set, otherwise `$XDG_CONFIG_HOME/opencode/tui-preferences.jsonc` (default `~/.config/opencode/tui-preferences.jsonc`); `OPENCODE_TUI_PREFERENCES_FILE` names a different file. Edits take effect while OpenCode is running, without a restart.
-
-`footer` (default `true`) controls the AFT health line in the OpenCode 2 prompt footer (`AFT E0 W0 | T0`). Set it to `false` to remove the line; the sidebar and `/aft-status` are unaffected. A value other than `true` or `false` is ignored and the line stays on. OpenCode 1 has no AFT footer line, so the key has no effect there.
-
-```jsonc
-{
-  "aft": { "footer": false }
-}
-```
+AFT follows your OpenCode permission rules through CortexKit. Outline and zoom check
+read permission for each file they return, including reads at a Git revision. A
+batch can return allowed entries and list separate errors for those it could not read.
+Search leaves out denied files and does not show content from files that need an
+approval. File-name searches can still list those names. Shell commands follow
+shell permissions and the sandbox, not these file search rules.
 
 ## Git co-authorship
 
@@ -980,11 +781,11 @@ The setting is honored only in user config; a project config can't select a prov
 
 When OpenCode and Pi use AFT through the CortexKit service on macOS, Linux, or Windows, `remote_exec.enabled: true` in your user config adds the `runon` argument to Bash. A call with `runon: "linux"` runs its whole command line on the remote Linux build server instead of this machine; `windows` and `macos` name the other build machines (see [bash](tools.md#bash)). Standalone NDJSON sessions never register the parameter, even with this setting enabled. Remote-build guidance is shown only alongside an available parameter; default catalogs show neither. Provider availability is checked at call time, and a missing provider is refused by name without a local run. Nothing runs remotely unless a call asks for it. `remote_exec.default_demand` names the runner demand a `runon` call without specifics runs under; it never makes a call remote by itself.
 
-`remote_exec.enabled` and `remote_exec.default_demand` are user-only. A project config may set `remote_exec.enabled: false` to turn remote runs off for that project, and then a `runon` call there is refused with `remote runs are off for this project`; a project value of `true`, or any `default_demand`, is ignored with a warning. The enabled switch is live; plugins refresh their tool registration when it changes. Broca workers additionally need their persisted plan's `remote_exec.enabled` to be true. Turning whole-line `runon` off does not stop deployed worker plans' enabled `commands` prefix routing.
+`remote_exec.enabled` and `remote_exec.default_demand` are user-only. A project config may set `remote_exec.enabled: false` to turn remote runs off for that project, and then a `runon` call there is refused with `remote runs are off for this project`; a project value of `true`, or any `default_demand`, is ignored with a warning. The enabled switch is live. Broca workers additionally need their persisted plan's `remote_exec.enabled` to be true. Turning whole-line `runon` off does not stop deployed worker plans' enabled `commands` prefix routing.
 
 ## Saved folder access
 
-With the default `file_access.outside_project: ask_to_change`, a Fonso's file tools read outside the project without asking and ask before writing, moving or deleting files there. On Windows, a network folder still asks the first time, because opening it signs you in to that server. Workers still ask as before. In AFT 1.0, `ask_to_change` also lets your own OpenCode or Pi chat read outside the project through CortexKit, subject to your OpenCode permission rules. Standalone AFT and the old OpenCode, Pi and OMP plugins still treat `ask_to_change` as `ask`; their host's permission rules still apply. The setting does not open protected paths or give a Fonso permission to hand outside folders to a worker.
+With the default `file_access.outside_project: ask_to_change`, a Fonso's file tools read outside the project without asking and ask before writing, moving or deleting files there. On Windows, a network folder still asks the first time, because opening it signs you in to that server. Workers still ask as before. In AFT 1.0, `ask_to_change` also lets your own OpenCode or Pi chat read outside the project through CortexKit, subject to your OpenCode permission rules. The setting does not open protected paths or give a Fonso permission to hand outside folders to a worker.
 
 When a file tool needs permission, AFT asks through a folder-access card in the CortexKit apps. An answer you save there is kept for that agent or worker until its session ends. Under the daemon, the apps' Permissions pages list these saved answers (one row per folder per agent or worker) and can revoke them. A revoke takes effect at once: the next tool call needs the permission again if no other rule opens the folder, and shell commands still running with that folder in their sandbox are stopped and end as `killed (folder access revoked)`. Commands running on a build server (`runon`) work on a copy of the checkout outside this machine's sandbox and are not stopped. Grants saved before AFT recorded grant times show the time of the upgrade instead.
 
@@ -1006,7 +807,7 @@ With `ask`, when a project folder is no longer approved, its reads ask again wit
 }
 ```
 
-These are the defaults with the CortexKit service where it can offer sandbox escape approval. Without the CortexKit service, AFT starts at `off` for the main agent. Sessions authenticated as Alfonso workers use `worker`; heads, standalone invocations and other trusted sessions without that worker identity use `head`. Untrusted binds, including `mcp:*` and unverified principals, always use `strict`, even when both configured roles are `off`. A project may only harden a role (`off` < `credentials` < `standard` < `strict`), never loosen the user's choice. If a project sets only one role, the other stays unchanged. Project `read_deny` entries accumulate when AFT reads the project file itself, as in standalone mode; when Subconscious supplies the settings, it takes `read_deny` only from the user's settings. The user-only `write_allow` adds grants to `strict`, and exceptions inside `write_deny` folders to `credentials` and `standard`; it does not carve out exceptions to fixed denies. The user-only `write_deny` protects folders at `credentials` and `standard` (see [Protected folders](#protected-folders)). Live changes apply to new commands; running tasks keep their original profile.
+These are the defaults with the CortexKit service where it can offer sandbox escape approval. Without the CortexKit service, AFT starts at `off` for the main agent. Sessions authenticated as Alfonso workers use `worker`; heads and other trusted sessions without that worker identity use `head`. Untrusted binds, including `mcp:*` and unverified principals, always use `strict`, even when both configured roles are `off`. A project may only harden a role (`off` < `credentials` < `standard` < `strict`), never loosen the user's choice. If a project sets only one role, the other stays unchanged. CortexKit takes `read_deny` only from user settings. The user-only `write_allow` adds grants to `strict`, and exceptions inside `write_deny` folders to `credentials` and `standard`; it does not carve out exceptions to fixed denies. The user-only `write_deny` protects folders at `credentials` and `standard` (see [Protected folders](#protected-folders)). Live changes apply to new commands; running tasks keep their original profile.
 
 `sandbox.close_cortexkit_data` defaults to `false`. Turn it on to restore the AFT 0.68.0 file-tool refusal for the whole CortexKit data folder, including files directly in it (`~/.local/share/cortexkit` or `$XDG_DATA_HOME/cortexkit`). A session can still read its own command output and saved tool output. Worker checkouts under `alfonso/worktrees`, the `staging` folder and, for its own sessions only, an agent's working folder `prefrontal/agents/<agent id>/workspace` keep their usual access rules. A project can turn the setting on but cannot override a user's `true`. Live changes apply to new file-tool calls; this setting does not change the shell sandbox.
 
@@ -1041,7 +842,7 @@ On macOS, `credentials`, `standard` and `strict` protect the credential files li
 
 ### Sandbox escape
 
-On macOS, Linux and Windows, a trusted local session with a command sandbox can use `bash`'s `escape_sandbox` argument to request that an exact command run outside the sandbox. AFT still checks the shell's ordinary permission asks first. In a session that cannot show those asks, the approval card also covers folders outside the project that the command names. If there is no matching saved approval, the person can approve the command once or decline it on a CortexKit approval card. The OpenCode and Pi plugins offer the argument only on macOS and Linux.
+On macOS, Linux and Windows, a trusted local session with a command sandbox can use `bash`'s `escape_sandbox` argument to request that an exact command run outside the sandbox. AFT still checks the shell's ordinary permission asks first. In a session that cannot show those asks, the approval card also covers folders outside the project that the command names. If there is no matching saved approval, the person can approve the command once or decline it on a CortexKit approval card. Availability depends on the session and its ability to show an approval card.
 
 When the card offers **Always allow these programs for this project**, that choice saves the resolved executable paths for the project and any registered worktrees selected on the card. A later escape in one of those sessions runs without a card only when AFT can verify every program in the command and all are still covered. Newly added or detached worktrees are not covered. The list is shared by the project's heads and workers; you can't add entries to this list in settings. Untrusted sessions, remote runs (`runon`), and sessions without a sandbox do not use the list.
 
@@ -1053,7 +854,7 @@ A command authorized by the list starts its output with `sandbox escape: ran out
 
 ### Approval at program start
 
-A local main agent on macOS or Linux that can show approval cards can ask when a listed program starts by name. This runs only that program outside the sandbox, not the whole `bash` command. It doesn't apply to remote jobs, workers, standalone AFT, Windows, terminal calls (`pty`) or commands with a secret placeholder. At Open (`off`), this mechanism applies only to [`sudo`](module/aft.md#when-a-command-starts-sudo).
+A local main agent on macOS or Linux that can show approval cards can ask when a listed program starts by name. This runs only that program outside the sandbox, not the whole `bash` command. It doesn't apply to remote jobs, workers, Windows, terminal calls (`pty`) or commands with a secret placeholder. At Open (`off`), this mechanism applies only to [`sudo`](module/aft.md#when-a-command-starts-sudo).
 
 The program and subcommand determine whether AFT asks. For example, `npm login` can ask but `npm test -- -t login` does not. A program with known login files can run inside when none exists. Sign-in calls and programs that use closed service sockets or might use a login that AFT can't see don't get that exception. A token supplied by the command can keep the call inside. If a variable points to a file or socket instead, AFT asks only when all the named places exist and are closed by the sandbox. An SSH address counts as closed. AFT does not drop a pointing variable to make the program use a default instead. For example, a `KUBECONFIG` that names an open file and a closed file stays as set, and the call stays inside.
 
@@ -1071,7 +872,7 @@ With `sandbox.escape: "ask"`, each start that needs approval asks unless a saved
 
 ### Additional login and service restrictions
 
-At every sandboxed level on macOS and Linux, AFT closes additional saved logins and service sockets for local main agents and workers that can use `escape_sandbox`. This includes eligible terminal and secret-placeholder commands, which can't ask at program start. The extra restrictions don't apply to other routes, remote runs, standalone AFT, or Windows. This doesn't remove existing restrictions, such as the deny for `/var/run/docker.sock` where it already applies. File tools refuse the additional login places even when the shell restrictions don't apply.
+At every sandboxed level on macOS and Linux, AFT closes additional saved logins and service sockets for local main agents and workers that can use `escape_sandbox`. This includes eligible terminal and secret-placeholder commands, which can't ask at program start. The extra restrictions don't apply to other routes, remote runs, or Windows. This doesn't remove existing restrictions, such as the deny for `/var/run/docker.sock` where it already applies. File tools refuse the additional login places even when the shell restrictions don't apply.
 
 The service restrictions cover Docker, containerd, Podman, Colima, OrbStack, Lima, Rancher Desktop, Parallels and libvirt. They include a Unix socket named by `DOCKER_HOST` or `CONTAINER_HOST` at command start. AFT also closes VM keys in places such as `~/.lima/_config`, `~/.orbstack/ssh` and Colima's per-profile `ssh_config`. Login protections cover the operator's saved login paths, including known environment overrides. Examples are Helm's registry config and Vercel's `auth.json`. Disabling the question for a program doesn't open these places. See [the Linux backend limits](#linux-and-windows-guarantee-boundary).
 
@@ -1117,7 +918,7 @@ On macOS these pathname denies also cover direct creation of missing controls an
 
 **Linux with bubblewrap:** Local launches use `/usr/bin/bwrap` when its user-namespace probe succeeds. `credentials` masks the credential floor and configured `sandbox.read_deny` paths, mounts `sandbox.write_deny` folders read-only, but otherwise leaves filesystem access broad. `standard` also masks private stores, with explicit checkout and task exceptions, and uses read-only mounts for protected checkout controls and sibling trees. The mount layer can hide protected socket paths and protect existing nested paths that Landlock cannot subtract from a writable root. An absent mount target can be reported as unenforced; for example, an existing common Git `info/` directory can be mounted read-only before `info/attributes` exists, but an absent `info/` directory cannot be bound. The same applies to the worker project controls: a worker can still create an absent `.mcp.json` or a missing `.vscode/` tree inside a writable checkout, but an existing `.vscode/` can be mounted read-only even before `tasks.json` exists. These profiles do not isolate general network access or all Unix sockets. `strict` combines its Landlock allowlist with the mount layer on these local launches.
 
-**Linux direct Landlock:** AFT falls back when `/usr/bin/bwrap` is missing or its probe reports that unprivileged user namespaces are unavailable. Other probe or sandbox setup errors refuse the launch rather than silently dropping the mount layer. Once bubblewrap has worked in a running AFT, there is no fallback any more: while bubblewrap fails, commands are refused. `credentials` and `standard` split their broad read grants around the built-in and configured read denies. Without bubblewrap neither profile is a filesystem write boundary. AFT does not install bubblewrap automatically; `ck doctor` says when it is missing, too old or not allowed to work, and how to change that. `aft sandbox-launch --support` prints the backend that launches use.
+**Linux direct Landlock:** AFT falls back when `/usr/bin/bwrap` is missing or its probe reports that unprivileged user namespaces are unavailable. Other probe or sandbox setup errors refuse the launch rather than silently dropping the mount layer. Once bubblewrap has worked in a running AFT, there is no fallback any more: while bubblewrap fails, commands are refused. `credentials` and `standard` split their broad read grants around the built-in and configured read denies. Without bubblewrap neither profile is a filesystem write boundary. AFT does not install bubblewrap automatically; `ck doctor` says when it is missing, too old or not allowed to work, and how to change that. `~/.local/share/cortexkit/bin/ck-aft sandbox-launch --support` prints the backend that launches use.
 
 - A new entry in a folder whose read grant was split stays unreadable to the running command until the next command recomputes the grants.
 - A command can still list names in a denied folder, even when it cannot read the contents of the files inside it.
@@ -1138,9 +939,11 @@ On Windows, sandboxed commands can write only to the project, approved folders, 
 
 ### Retired sandbox settings
 
-AFT replaces `"relaxed"` with `"standard"` in `sandbox.profile.worker` or `sandbox.profile.head`. It rewrites the user file once, with a notice and a backup of the original. It translates project files in memory with a notice and leaves them untouched. The translated value follows the same raise-only rule: a project worker at `relaxed` raises a user worker at `off` to `standard`. Run `npx @cortexkit/aft doctor --fix` to rewrite retired values explicitly.
+Use `standard` instead of `relaxed` in `sandbox.profile.head` or `sandbox.profile.worker`.
+A project override can only make the sandbox stricter.
 
-`sandbox.enabled` is also retired. AFT rewrites it in the user file on load, with a backup, but does not automatically rewrite shared project config. From v0.64, a user file that still contains the key after an attempted rewrite is refused with `removed_config_key:sandbox.enabled; run npx @cortexkit/aft doctor --fix`. `doctor --fix` rewrites it as below while preserving JSONC comments and unrelated keys.
+`sandbox.enabled` is retired. Run `ck doctor` if the old key is still in your user settings.
+Use the mappings below to update a project file.
 
 - `true` becomes `{ "worker": "strict", "head": "strict" }`.
 - Explicit `false` becomes `{ "worker": "standard", "head": "off" }`.
@@ -1165,10 +968,10 @@ retires the settings that chose between the old index routes:
 
 From v0.65.0, `views.enabled`, `views.callgraph_copies` and
 `worktree.ram_overlay` are refused in user config with
-`removed_config_key:<key>; run npx @cortexkit/aft doctor --fix`.
+`removed_config_key`.
 Project config still loads: AFT ignores these keys and shows the existing
 notice explaining why each no longer does anything, without editing the file.
-`npx @cortexkit/aft doctor --fix` removes them from either file.
+Run `ck doctor` for old keys in your user settings. Remove them from project files yourself.
 `views.idle_checkout_hours` keeps its existing translation and release-gated
 refusal policy; use `idle.checkout_hours` instead.
 
@@ -1178,33 +981,12 @@ folder. `semantic.max_files` stays as a limit on embedding cost.
 
 ### Feature-based configuration (v0.58)
 
-v0.58 replaces surface levels with one rule — a tool is registered unless it is
-in `disabled_tools` — and makes the background indexes first-class
-(`indexes.trigram`, `indexes.semantic`, `indexes.callgraph`, all default on).
-From v0.64 AFT no longer reads the retired keys in the table below except
-`bridge.hang_threshold`: they were retired in v0.62 or earlier, and a config
-file that still sets one, in its base or in a `harnesses` block, is refused with
-`removed_config_key:<key>; run npx @cortexkit/aft doctor --fix` (for an
-`aft_`-prefixed name in `disabled_tools`, `<key>` is that name, for example
-`aft_read`). `npx @cortexkit/aft doctor --fix` rewrites each one to its
-current equivalent:
+The settings below use retired names. Run `ck doctor` when a user file is
+refused with `removed_config_key`. If you accept the offered fix, doctor saves a
+backup and preserves comments and unrelated keys. To fix a project file, change
+it yourself. Approve its settings again if Settings protection is on.
 
-- **User file** (`~/.config/cortexkit/aft.jsonc`): AFT rewrites the file to the
-  current keys the first time it reads it, with the same comment-preserving
-  migration `npx @cortexkit/aft doctor --fix` performs. The previous text is
-  kept beside it as `aft.jsonc.bak-<unix seconds>`, and one notice says the
-  file was updated. A read-only file, or one AFT cannot write, is left alone
-  and refused. While settings approval is on in CortexKit, AFT leaves the file
-  alone and reads old names as the current ones.
-- **Project file** (`<project>/.cortexkit/aft.jsonc`, including its
-  `harnesses` blocks): it is shared through the repository, so AFT never
-  writes it, and it is refused until you run `npx @cortexkit/aft doctor --fix`
-  in the project.
-
-`bridge.hang_threshold`, retired in v0.63, is still read: AFT drops it with a
-notice, and `doctor --fix` deletes it.
-
-| Retired input | What `doctor --fix` writes |
+| Retired input | Current setting |
 | --- | --- |
 | `tool_surface`, `hoist_builtin_tools`, `enabled` | `disabled_tools` |
 | `search_index`, `experimental_search_index` | `indexes.trigram` |
@@ -1214,7 +996,7 @@ notice, and `doctor --fix` deletes it.
 | `gh_read.enabled`, `gh_shim.enabled` | `github.read`, `github.shim` (`gh_shim.binary_path` stays) |
 | `idle.lsp_ttl_minutes` | `lsp.idle_minutes` |
 | `inspect.tier2_soft_deadline_ms`, `inspect.max_drill_down_items` | removed (they had no effect) |
-| `bridge.hang_threshold` | removed (no effect: see [Bridge request timeouts](#bridge-request-timeouts)) |
+| `bridge.hang_threshold` | Removed. It does not affect service calls. |
 | `inspect.tier2_idle_minutes` | removed (no effect: whole-repository analyses run only when `aft_inspect` is called) |
 | `aft_read`, `aft_write`, `aft_edit`, `aft_apply_patch`, `aft_grep`, `aft_glob`, `aft_bash` in `disabled_tools` | `read`, `write`, `edit`, `apply_patch`, `grep`, `glob`, `bash` |
 
@@ -1235,13 +1017,6 @@ in `disabled_tools` to unregister them. An explicit `disabled_tools` in the same
 block, including `[]`, wins over every generated name. Project configs cannot
 disable `aft_safety` or host tool slots, whether directly or through a legacy
 key.
-
-A configuration AFT cannot use — a file that does not parse or a missing
-`subc.connection_file` — no longer falls back to defaults. The plugin still loads, every AFT tool call
-returns the error and how to fix it, the sidebar and status show it, and no
-indexing starts until the file is fixed and the host restarted.
-
-When `subc.connection_file` points to a running CortexKit service with AFT 1.0 or later, the OpenCode and Pi plugins use their own AFT program for the project instead, just as if the setting were absent. They show a notice once and keep using their own program until restarted. An unreachable or broken service still reports an error; it does not switch the plugins to their own program.
 
 When `FASTEMBED_CACHE_DIR` is not set, the local embedding model is cached in
 `$XDG_CACHE_HOME/fastembed` if `XDG_CACHE_HOME` is an absolute path, otherwise
@@ -1285,7 +1060,7 @@ top-level `bash` block shown above, and `experimental` now holds only `lsp_ty`.
 From v0.64 a config that still sets one of the flat `experimental_*` keys or an
 `experimental.bash` block is refused like the keys in
 [Feature-based configuration](#feature-based-configuration-v058).
-`npx @cortexkit/aft doctor --fix` moves them to `experimental.lsp_ty`,
+Run `ck doctor` for old keys in user settings. In project settings, move them to `experimental.lsp_ty`,
 `indexes` and top-level `bash`. A block that sets any of `rewrite`, `compress`
 or `background` becomes a `bash` block with the flags it left out set to
 `false`, as the old block treated them; a block with only the
@@ -1315,12 +1090,8 @@ prevents new worker rust-analyzer starts; inspect reports **PARTIAL** with
 `rust_analyzer_capacity_exhausted` when it cannot start one. Head analyzers do
 not count toward this limit. The general `lsp.max_servers` limit still applies.
 
-Under the daemon, one AFT process serves every harness's sessions, so both
-limits are budgets shared by all of them and come from the top-level user
-value. A value in a `harnesses.<name>` block, like a project value, can lower
-the limit for that harness's roots but never raises the shared budget. In
-standalone mode each AFT process serves one harness, so that harness's value
-sets the process budget.
+The AFT module shares both limits across sessions. It takes the budget from the
+top-level user settings.
 
 TypeScript packages in one repository share a server per resolved SDK version,
 even with separate `node_modules` installs and no root `package.json`. Packages
@@ -1334,11 +1105,11 @@ not time since the language server last emitted a diagnostic. It defaults to
 `60`; integer values are clamped to `5..=1440`. Set `lsp.idle_shutdown` to `false`
 to disable idle reaping; it defaults to `true`. This does not prevent shutdown on unbind, eviction or daemon
 shutdown, and is independent of `idle.root_ttl_minutes`. Reaped servers respawn
-when next needed. The same activity definition applies to standalone and subc.
+when next needed.
 
 These are **tighten-only resource settings**: project config may lower the user's
 number or turn idle shutdown on, but may not raise the number or turn idle shutdown off.
-The Rust resolver reports attempts to loosen these limits. Both plugins apply the same floor. The default `60` is the floor
+The Rust resolver reports attempts to loosen these limits. The default `60` is the floor
 when the user did not set it. Active harness overrides obey their tier's trust
 rules. Changes apply live, at the next request/maintenance boundary, without
 restarting AFT. A project edit cannot remove an already published tightening
@@ -1361,9 +1132,8 @@ changes apply live; work already admitted retains its pinned configuration.
 are removed (`inspect.tier2_pass_timeout_ms` and `aft_inspect.topK` are what they
 used to approximate). These old keys are refused like the ones in
 [Feature-based configuration](#feature-based-configuration-v058), including inside
-harness blocks. `npx @cortexkit/aft doctor --fix`, and the automatic rewrite of
-the user file, move the old idle value to `lsp.idle_minutes`, clamped to the new
-range (an existing canonical value wins), and drop the two inert inspect keys.
+harness blocks. Run `ck doctor` for help with old keys in user settings. In
+project files, use `lsp.idle_minutes` and remove the two retired inspect keys.
 
 AFT runs language servers in-process for post-edit diagnostics and for
 `aft_inspect`. Servers are spawned lazily — only when a file matching their extensions is touched, and
@@ -1496,17 +1266,11 @@ To restore automatic checks, set the following in your **user** config:
 This keeps the built-in Cargo `--locked` arguments. To override those arguments,
 set `cargo.extraArgs` or `cargo.metadataExtraArgs` explicitly, for example to `[]`.
 
-**Missing-tool warnings:** on startup, AFT detects configured-but-missing formatters, type
-checkers, and LSP binaries (for languages your project actually uses) and surfaces a one-time
-notification per warning through whatever notification channel the harness exposes (OpenCode's
-ignored-message channel, Pi's status messages). Dismissed warnings do not re-fire on plugin
-updates — dedupe is per-warning-content, persisted in `<storage_dir>/warned_tools.json`.
-
 ## LSP auto-install
 
 AFT auto-installs language servers your project actually needs. npm-distributed servers are
-installed with `npm install --no-save --ignore-scripts` into AFT's cache (works under Node-only
-hosts, no Bun required); standalone binaries (clangd, lua-ls, zls, tinymist, texlab) download from
+installed without running package scripts. Language server binaries (clangd,
+lua-ls, zls, tinymist and texlab) download from
 GitHub releases. If one of these standalone servers is already on your PATH, AFT uses yours and
 downloads nothing, unless you pin a version of it in `lsp.versions`. The cache lives at `~/.cache/aft/lsp-packages/` and `~/.cache/aft/lsp-binaries/`
 (Windows: `%LOCALAPPDATA%/aft/...`).
@@ -1543,38 +1307,17 @@ Configure via `lsp.*`:
 `lsp.disabled` are **user-only** — values from project config (`<project>/.cortexkit/aft.jsonc`)
 are stripped on load. A hostile repository cannot weaken your supply-chain
 defenses, redirect AFT to download a different binary, or silently disable LSPs you rely on.
-The plugin logs a warning when it strips a project-level setting.
+AFT logs a warning if it drops a project setting.
 
-**Trust-On-First-Use (TOFU) verification:** AFT records the SHA-256 of every downloaded
-GitHub release archive in `.aft-installed`. If the same tag is ever re-installed with a
-different hash, AFT refuses the install and points to `aft doctor --clear` for manual
-recovery. The hash is also logged to the plugin log on every install for forensic comparison
-against published checksums.
+**Trust on first use:** AFT records the SHA-256 of each downloaded GitHub release
+archive in `.aft-installed`. If a later download of the same tag has a different
+hash, AFT refuses it. See `ck module logs aft` for the error.
 
 **What we do not do (yet):** AFT does **not** ship a vetted checksum allowlist. The TOFU
 defense above only protects against post-cache-warmup tampering; the very first install of
 any tag is accepted as-is once it passes the grace window and TLS verification. Supply-chain
 attacks faster than the grace window are a residual risk. A fully-vetted allowlist is on the
 roadmap.
-
-## Bridge request timeouts
-
-`bridge.request_timeout_ms` (user config only, default 30000) is the transport
-budget for one request to the shared `aft` process. A request that runs out of
-it fails on its own, with a note that a timed-out edit may still have been
-applied; other requests and the shared process are not affected. Timeouts never
-restart the shared process. Its hang watchdog restarts it when a request sent
-since the process last wrote a message has gone unanswered, with no message of
-any kind from the process, for twice the longest budget among those requests and the calls still
-waiting (at least 60 seconds). This happens even if every caller has already
-timed out, so the next call gets a fresh process. A call to a read-only
-tool (`read`, `outline`, `zoom`, `grep`, `glob`, `search`, `callgraph`,
-`inspect`) cut off by that restart is retried once, unless it was cancelled.
-
-`bridge.hang_threshold` used to count timeouts toward that restart and no longer
-does anything. It is retired: loading drops it with a one-line notice, the
-user file is rewritten automatically, and `npx @cortexkit/aft doctor --fix`
-removes it from a project file.
 
 ## Durable logs and performance ticks
 
@@ -1590,12 +1333,7 @@ on Windows). See [Uninstall paths](#uninstall-paths) for the complete fallback o
   for example `2026-12-26T17:35:00.000Z WARN  aft.lsp: server exited`. When the
   harness is known, the record can bind a session after the logger name, such
   as `[session=opencode:ses_abc]`.
-- OpenCode and Pi plugin messages share `aft-plugin.log`, which also rolls at
-  32 MiB into one `.1` backup. The `[aft-plugin]` and `[aft-pi]` tags identify
-  the source.
-- Module lines continue to go to stderr as well, so daemon capture remains
-  available while the durable files provide a module-owned history. The plugins
-  do not copy these records into `aft-plugin.log`.
+- Module records also go to the CortexKit service log. Read it with `ck module logs aft`.
 
 When AFT is active, the module emits a `perf tick:` line at most once per minute.
 It summarizes watcher and drain activity, Tier-2 and semantic work, callgraph
@@ -1605,8 +1343,7 @@ semantics and defaults to `info`.
 
 ## Working with large repositories
 
-If you point AFT at a very large directory (monorepo root, `~/Work`, `/home`, etc.), certain
-features guard against unbounded work to keep the bridge responsive:
+If you point AFT at a large directory, it limits indexing and tool work to stay responsive:
 
 - **Call-graph ops** (`callers`, `trace_to`, `trace_data`, `impact`) use the persisted store and
   are not capped by the removed legacy in-memory reverse-index limit.
@@ -1615,8 +1352,6 @@ features guard against unbounded work to keep the bridge responsive:
   when using a remote backend that embeds server-side, or lower it on memory-constrained machines.
 - **`grep`, `glob`, `read`, `edit`, and other tools** work at any size.
 
-Commands with heavier workloads get longer per-call timeouts: 60s for `callers`, `trace_to`,
-`trace_data`, `impact`, `grep`, `glob`; 45s for `semantic_search`; 30s for everything else.
 For best results in very large trees, point AFT at a specific project subdirectory.
 
 
@@ -1641,7 +1376,7 @@ named file is always searched.
 
 ## Oxlint language server
 
-Install Oxlint in the project with `npm install --save-dev oxlint` and add an
+Add Oxlint as a project dependency and add an
 `.oxlintrc.json` or `.oxlintrc` configuration file to enable its JS/TS diagnostics.
 AFT starts `node_modules/.bin/oxlint --lsp` (supported since Oxlint 1.29.0).
 If the project's `node_modules/.bin/oxc_language_server` is present, AFT prefers

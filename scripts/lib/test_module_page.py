@@ -9,6 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("generate_module_page", ROOT / "scripts/generate-module-page.py")
+assert SPEC is not None and SPEC.loader is not None
 module_page = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(module_page)
 
@@ -41,16 +42,35 @@ class ModulePageTests(unittest.TestCase):
         with self.assertRaisesRegex(module_page.PageError, message):
             self.render()
 
-    def test_page_is_current_and_has_a_heading_for_every_setting(self) -> None:
+    def test_page_is_current_and_covers_each_setting_once(self) -> None:
         page = module_page.PAGE.read_text(encoding="utf-8")
         self.assertEqual(module_page.splice(page, self.render()), page)
         settings = page.split("\n## Settings\n")[1].split("\n## ")[0]
-        headings = re.findall(r"^### `(/[^`]*)`$", settings, re.MULTILINE)
+        active, legacy = settings.split("\n### Settings kept for AFT 0.x\n")
+        headings = re.findall(r"^### `(/[^`]*)`$", active, re.MULTILINE)
+        legacy_paths = re.findall(r"^- `(/[^`]*)`$", legacy, re.MULTILINE)
+        self.assertEqual(set(legacy_paths), {path for path, note in self.notes.items() if note.get("legacy")})
+        self.assertEqual(len(legacy_paths), len(set(legacy_paths)))
+        self.assertEqual(legacy_paths.count("/auto_update"), 1)
+        self.assertNotIn("**Default:**", legacy)
+        self.assertNotIn("### `/harnesses/", settings)
         wanted = leaves(self.schema)
-        self.assertIn("/harnesses/bash/compress", wanted)
         self.assertIn("/lsp/servers/binary", wanted)
-        self.assertEqual(wanted - set(headings), set())
+        covered_as_groups = ["/harnesses", *legacy_paths]
+        wanted = {
+            path for path in wanted
+            if not any(path == group or path.startswith(group + "/") for group in covered_as_groups)
+        }
+        self.assertLessEqual(wanted, set(headings))
         self.assertEqual(len(headings), len(set(headings)))
+        for path in ("/disabled_tools", "/bash/detach_on_user_message", "/bash/filters"):
+            self.assertIn(path, headings)
+            setting = active.split(f"### `{path}`\n", 1)[1].split("\n### ", 1)[0]
+            self.assertIn("**Default:**", setting)
+
+    def test_visible_setting_cannot_be_listed_as_legacy(self) -> None:
+        self.notes["/bash/compress"] = {"legacy": True}
+        self.assert_refused("/bash/compress: a legacy setting must be hidden in the schema")
 
     def test_format_on_edit_does_not_promise_a_fixed_delay(self) -> None:
         setting = self.render().split("### `/format_on_edit`\n", 1)[1].split("\n### ", 1)[0]
