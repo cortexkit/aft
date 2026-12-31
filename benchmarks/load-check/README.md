@@ -56,12 +56,10 @@ Semantic and inspect/LSP work are disabled; trigram, callgraph and watchers stay
 
 ## Provision, build and run in one job
 
-Use the shell tool's `runon: "linux,12c,net"` selector for jobs compiling AFT:
-the release compiler needs the larger memory allocation. Record that allocation;
-for comparisons to eight-CPU runs, restrict runtime affinity to eight of the
-allocated CPUs **after** building, identically for both binary arms. CPU remains
-measured in absolute cores, with the same 0.8-core budget. Never build or load-test
-on the operator's Mac.
+Use a Linux build server with eight vCPUs and 12 GB of memory. Fetching the
+corpus requires network access. Record the allocation and use the same runtime
+affinity for both arms. CPU is measured in absolute cores, with the same
+0.8-core budget.
 The fake daemon's `state/connection.json` must have no group/world-writable ancestor. Put results
 under a newly created private directory in the checkout, not shared `target/` or
 `.cortexkit/` mounts (which may be group-writable on the server); the
@@ -69,33 +67,33 @@ production transport intentionally refuses insecure connection-file parents.
 Build-server snapshots do not preserve ignored binaries/state between jobs.
 Commit the harness first and print `git log -1` at job start. Use a writable,
 exact-revision clone as the subject if the snapshot's Git index is read-only.
-Keep real `target/`, installed `node_modules/`, and the four pinned corpus clones
+Keep real `target/` and the four pinned corpus clones
 (ripgrep, flask, fastify and turborepo, from `benchmarks/aft-search/corpus/corpus.toml`)
 in that subject; do not copy a target directory into itself.
 
 ```sh
 git log -1 --oneline
-cargo build --offline --release -p agent-file-tools --bin aft --example views_perf_daemon -j 12
-bun install --frozen-lockfile
+cargo build --offline --release -p agent-file-tools --bin aft --example views_perf_daemon --features wasm-grammars -j 8
 python3 benchmarks/aft-search/provision_corpus.py
 python3 benchmarks/load-check/run.py --self-test
 
-# Baseline and candidate are prebuilt Linux binaries. Both arms run serially
+# Use prebuilt Linux binaries. Both arms run serially
 # against exactly the same subject, deterministic arrivals and CPU allocation.
 mkdir -m 700 .load-check-private
 python3 benchmarks/load-check/run.py \
   --repo /path/to/populated-subject \
-  --baseline /path/to/baseline/aft --binary /path/to/candidate/aft \
+  --baseline /path/to/baseline/aft --binary "${CARGO_TARGET_DIR:-target}/release/aft" \
   --baseline-pipe-binary /path/to/baseline/aft-pipe \
-  --broker target/release/examples/views_perf_daemon \
+  --broker "${CARGO_TARGET_DIR:-target}/release/examples/views_perf_daemon" \
   --rate 600 --duration 240 --out .load-check-private/results
 ```
 
 `--baseline` selects both transports and all three lifecycle cases for the
-baseline and candidate. The service arms use the two `aft` executables. The
-standalone candidate uses release `aft-pipe` by default; `--pipe-binary` selects
-another build. Omit `--baseline-pipe-binary` only if the older baseline `aft`
-still serves stdin. Independent state prevents one arm from warming another.
+baseline and candidate. The service arms use `views_perf_daemon` to start the
+two `aft` executables. The stdin candidate uses release `aft-pipe` by default;
+`--pipe-binary` selects another build. Omit `--baseline-pipe-binary` only if the
+older baseline `aft` still serves stdin. Independent state prevents one arm
+from warming another.
 Both see the same real subject, selected inputs, arrival spacing, session count,
 in-flight cap and affinity mask. Matrix checkpoints are written after each phase;
 per-phase failures do not stop the other cases. For a harness-only current-main

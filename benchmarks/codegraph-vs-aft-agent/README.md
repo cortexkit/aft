@@ -12,7 +12,7 @@ This benchmark runs OpenCode CLI against the same deterministic task set with tw
 
 The LLM is `opencode-go/deepseek-v4-flash-free` through `https://opencode.ai/zen/v1`. If a run fails due to rate limiting, the harness retries that task with `opencode-go/deepseek-v4-pro`. API keys are read from `OPENCODE_API_KEY`, `OPENAI_API_KEY`, or a mounted `~/.local/share/opencode/auth.json`; keys are never written to images or reports.
 
-## Run
+## Run from the archived checkout
 
 ```bash
 # Real LLM run (recommended to start small)

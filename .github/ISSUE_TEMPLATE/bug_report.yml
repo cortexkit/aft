@@ -1,21 +1,20 @@
 name: Bug Report
-description: Report a bug or unexpected behavior
+description: Report a problem with AFT in CortexKit
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! To make debugging faster, please run:
-        ```
-        npx @cortexkit/aft@latest doctor --issue
-        ```
-        and paste the generated report in the Diagnostics field below.
+        Run `ck doctor --issue`. Review the report and remove private information
+        before pasting it into Diagnostics below.
+
+        [Report vulnerabilities privately.](https://github.com/cortexkit/aft/security/advisories/new)
 
   - type: input
     id: title
     attributes:
       label: Short description
-      placeholder: "aft_search is not available even with experimental_semantic_search enabled"
+      placeholder: "Search does not find a file in my project"
     validations:
       required: true
 
@@ -23,7 +22,7 @@ body:
     id: description
     attributes:
       label: What happened?
-      description: Describe the problem, what you expected, and what you observed.
+      description: List the steps to reproduce the problem, what you expected, and what happened.
     validations:
       required: true
 
@@ -31,20 +30,20 @@ body:
     id: diagnostics
     attributes:
       label: Diagnostics
-      description: Paste the output of `npx @cortexkit/aft@latest doctor --issue` here, or fill in the sections below manually.
+      description: Paste the reviewed report from `ck doctor --issue` here, or fill in the fields below.
       render: markdown
 
   - type: input
-    id: plugin_version
+    id: cortexkit_version
     attributes:
-      label: Plugin version
-      placeholder: "0.11.0"
+      label: CortexKit service version
+      placeholder: "0.25.68"
 
   - type: input
     id: binary_version
     attributes:
-      label: AFT binary version
-      placeholder: "0.11.0"
+      label: AFT version
+      placeholder: "1.0.0"
 
   - type: input
     id: platform
@@ -56,5 +55,5 @@ body:
     id: logs
     attributes:
       label: Log output (optional)
-      description: Contents of `/tmp/aft-plugin.log` (sanitized — remove your username/home path before pasting).
+      description: Include relevant CortexKit or AFT logs. Remove keys, tokens, private paths and code before posting.
       render: shell

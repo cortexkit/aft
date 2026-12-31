@@ -2,4 +2,4 @@ blank_issues_enabled: false
 contact_links:
   - name: Documentation
     url: https://github.com/cortexkit/aft#readme
-    about: Read the README for setup and configuration
+    about: Read the README for AFT setup and configuration in CortexKit.
