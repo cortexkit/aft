@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::io::{BufRead, Read};
 use std::ops::Deref;
 use std::rc::Rc;
@@ -21,6 +22,29 @@ pub(crate) struct Tree {
     root: Node,
     remaining: Rc<Cell<usize>>,
     cost: usize,
+    positions: Option<Positions>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Span {
+    pub start: u32,
+    pub open: u32,
+    pub close: u32,
+    pub end: u32,
+}
+
+pub(crate) struct Positions(HashMap<*const Node, Span>);
+
+impl Positions {
+    pub(crate) fn get(&self, node: &Node) -> Option<Span> {
+        self.0.get(&std::ptr::from_ref(node)).copied()
+    }
+}
+
+impl Tree {
+    pub(crate) fn positions(&self) -> Option<&Positions> {
+        self.positions.as_ref()
+    }
 }
 
 impl Deref for Tree {
@@ -180,6 +204,14 @@ fn element(item: &Content) -> Option<&Node> {
 }
 
 pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<Tree> {
+    parse_inner(input, remaining, false)
+}
+
+pub(super) fn parse_positioned(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<Tree> {
+    parse_inner(input, remaining, true)
+}
+
+fn parse_inner(input: impl BufRead, remaining: &Rc<Cell<usize>>, positioned: bool) -> Result<Tree> {
     let mut reader = NsReader::from_reader(TokenInput {
         input,
         remaining: MAX_TOKEN,
@@ -190,10 +222,22 @@ pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<
     let mut budget = remaining.get();
     let mut bindings = 0;
     let mut doctype = false;
+    let mut spans = Vec::new();
+    let mut active = Vec::new();
     loop {
         buf.clear();
         reader.get_mut().remaining = MAX_TOKEN;
+        let before = if positioned {
+            reader.buffer_position() as u32
+        } else {
+            0
+        };
         let event = reader.read_event_into(&mut buf);
+        let after = if positioned {
+            reader.buffer_position() as u32
+        } else {
+            0
+        };
         if reader.get_ref().remaining == 0 && event.is_err() {
             return Err(xml_limit("XML token"));
         }
@@ -203,6 +247,16 @@ pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<
                     return Err(xml_limit("XML nesting"));
                 }
                 let node = node(&reader, &start, &mut budget, MAX_BINDINGS - bindings)?;
+                if positioned {
+                    charge(&mut budget, 6 * std::mem::size_of::<Span>())?;
+                    active.push(spans.len());
+                    spans.push(Span {
+                        start: before,
+                        open: after,
+                        close: after,
+                        end: after,
+                    });
+                }
                 bindings += node.bindings;
                 stack.push(node);
             }
@@ -211,6 +265,15 @@ pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<
                     return Err(xml_limit("XML nesting"));
                 }
                 let node = node(&reader, &start, &mut budget, MAX_BINDINGS - bindings)?;
+                if positioned {
+                    charge(&mut budget, 6 * std::mem::size_of::<Span>())?;
+                    spans.push(Span {
+                        start: before,
+                        open: after,
+                        close: after,
+                        end: after,
+                    });
+                }
                 attach(node, &mut stack, &mut root)?;
             }
             Event::End(_) => {
@@ -218,6 +281,13 @@ pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<
                     .pop()
                     .ok_or_else(|| damaged("unexpected XML end tag"))?;
                 bindings -= node.bindings;
+                if positioned {
+                    let span = &mut spans[active
+                        .pop()
+                        .ok_or_else(|| damaged("unexpected XML end tag"))?];
+                    span.close = before;
+                    span.end = after;
+                }
                 attach(node, &mut stack, &mut root)?;
             }
             Event::Text(text) => {
@@ -254,15 +324,28 @@ pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<
             }
             Event::Eof if stack.is_empty() => {
                 let root = root.ok_or_else(|| damaged("XML has no root element"))?;
+                // Child elements live in heap allocations and don't move when
+                // the tree is returned. Its root, which is not edited, does.
+                let positions = positioned.then(|| {
+                    Positions(
+                        root.descendants()
+                            .map(std::ptr::from_ref)
+                            .zip(spans.into_iter().skip(1))
+                            .collect(),
+                    )
+                });
                 let cost = remaining.replace(budget) - budget;
                 return Ok(Tree {
                     root,
                     remaining: Rc::clone(remaining),
                     cost,
+                    positions,
                 });
             }
             Event::Eof => return Err(damaged("incomplete XML")),
-            Event::DocType(_) if stack.is_empty() && root.is_none() && !doctype => doctype = true,
+            Event::DocType(_) if !positioned && stack.is_empty() && root.is_none() && !doctype => {
+                doctype = true
+            }
             Event::DocType(_) => return Err(damaged("misplaced XML doctype")),
             _ => {}
         }

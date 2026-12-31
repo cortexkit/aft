@@ -6,6 +6,7 @@
 //! their own and never open a file themselves.
 
 mod cache;
+mod edit;
 mod error;
 mod format;
 pub(crate) mod html;
@@ -17,6 +18,7 @@ pub mod process;
 pub mod readers;
 mod text;
 
+pub use edit::{lock_file_beside, EditNote, EditRefusal, EditRequest, EditedDocument};
 pub use error::DocumentError;
 pub use format::{Format, HEAD_BYTES};
 pub use normalize::nfc;

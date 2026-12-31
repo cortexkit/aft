@@ -1,3 +1,4 @@
+mod edit;
 mod inline;
 mod numbering;
 mod styles;
@@ -7,8 +8,15 @@ use std::collections::{HashMap, HashSet};
 use self::inline::{Counts, Inline, References};
 use self::numbering::{ListState, Numbering};
 use self::styles::{val, Styles, W};
-use crate::package::{damaged, Line, Node, Ns, Package, Relationships, Result, Tree, UnreadParts};
-use crate::{DocumentError, DocumentText, Format, Limits, Locator, PartKind, TextBuilder};
+use crate::package::{
+    damaged, Line, Node, Ns, Origin, Package, Piece, Positions, Relationships, Result, Span, Tree,
+    UnreadParts,
+};
+use crate::{
+    DocumentError, DocumentText, EditRefusal, Format, Limits, Locator, PartKind, TextBuilder,
+};
+
+pub(crate) use edit::edit;
 
 const WORD_TYPES: &[&str] = &[
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
@@ -17,10 +25,22 @@ const WORD_TYPES: &[&str] = &[
 ];
 
 pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
+    read_inner(bytes, limits, None)
+}
+
+fn read_inner(
+    bytes: &[u8],
+    limits: &Limits,
+    mut places: Option<&mut Places>,
+) -> Result<DocumentText> {
     let mut package = Package::open(bytes, limits)?;
     let mut unread = UnreadParts::default();
     let (entry, title) = package.office_main(WORD_TYPES, &mut unread)?;
-    let doc = package.xml(&entry)?;
+    let doc = if places.is_some() {
+        package.positioned_xml(&entry)?
+    } else {
+        package.xml(&entry)?
+    };
     if !doc.is(W, "document") {
         return Err(damaged("invalid Word document part"));
     }
@@ -40,14 +60,18 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
         Numbering::read,
     )?
     .unwrap_or_default();
-    let mut related = |kind| {
+    let positioned = places.is_some();
+    let mut related = |kind, positioned| {
         unread
-            .recover(kind, related(&mut package, &rels, kind))
+            .recover(
+                kind,
+                related_with_places(&mut package, &rels, kind, positioned),
+            )
             .map(Option::flatten)
     };
-    let comments = related("comments")?;
-    let footnotes = related("footnotes")?;
-    let endnotes = related("endnotes")?;
+    let comments = related("comments", false)?;
+    let footnotes = related("footnotes", positioned)?;
+    let endnotes = related("endnotes", positioned)?;
     let mut refs = References::new(
         comments.as_deref(),
         footnotes.as_deref(),
@@ -66,6 +90,7 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
         entry: &entry,
         rels: &rels,
         indices: indices(&doc),
+        positions: doc.positions(),
     };
     Render::new(
         &options,
@@ -74,6 +99,7 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
         &mut refs,
         &mut counts,
         &mut unread,
+        places.as_deref_mut(),
     )
     .blocks(body)?;
 
@@ -96,13 +122,14 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
             if !seen.insert(entry) {
                 continue;
             }
-            let root = typed_part(&mut package, entry, kind).and_then(|root| {
-                if root.is(W, tag) {
-                    Ok(root)
-                } else {
-                    Err(damaged("invalid Word header or footer part"))
-                }
-            });
+            let root =
+                typed_part_with_places(&mut package, entry, kind, positioned).and_then(|root| {
+                    if root.is(W, tag) {
+                        Ok(root)
+                    } else {
+                        Err(damaged("invalid Word header or footer part"))
+                    }
+                });
             let Some(root) = unread.recover(kind, root)? else {
                 continue;
             };
@@ -113,6 +140,7 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
                 entry,
                 rels: &rels,
                 indices: indices(&root),
+                positions: root.positions(),
             };
             out.space();
             out.line(label);
@@ -123,6 +151,7 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
                 &mut refs,
                 &mut counts,
                 &mut unread,
+                places.as_deref_mut(),
             )
             .blocks(&root);
             unread.recover(kind, result)?;
@@ -137,6 +166,11 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
             &mut unread,
             limits.text_bytes,
             &mut out,
+            places,
+            [
+                footnotes.as_ref().and_then(Tree::positions),
+                endnotes.as_ref().and_then(Tree::positions),
+            ],
         )?;
     }
     counts.emit(&mut out);
@@ -144,6 +178,7 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
     Ok(out.finish(Format::Word, title))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_notes(
     package: &mut Package<'_>,
     rels: &Relationships,
@@ -152,6 +187,8 @@ fn render_notes(
     unread: &mut UnreadParts,
     limit: usize,
     out: &mut TextBuilder,
+    mut places: Option<&mut Places>,
+    positions: [Option<&Positions>; 2],
 ) -> Result<()> {
     let notes = refs.notes();
     if notes.is_empty() {
@@ -185,10 +222,24 @@ fn render_notes(
             break;
         }
         let note_rels = if note.footnote { &foot_rels } else { &end_rels };
-        let mut line = Line::new(limit);
-        line.push(&format!("[^{}]: ", index + 1));
-        let result =
-            Inline::new(note_rels, refs, counts, unread, false, limit).note(note.node, &mut line);
+        let mut line = Line::positioned(limit, places.is_some());
+        let prefix = format!("[^{}]: ", index + 1);
+        if places.is_some() {
+            line.push_origin(
+                &prefix,
+                Origin::Note {
+                    footnote: note.footnote,
+                    id: note.node.attr(W, "id").unwrap_or_default().into(),
+                    prefix: true,
+                },
+            );
+        } else {
+            line.push(&prefix);
+        }
+        let positions = positions[usize::from(!note.footnote)];
+        let result = Inline::new(note_rels, refs, counts, unread, false, limit)
+            .with_positions(positions)
+            .note(note.node, &mut line);
         if unread
             .recover(
                 if note.footnote {
@@ -200,7 +251,24 @@ fn render_notes(
             )?
             .is_some()
         {
-            line.emit(out);
+            if let Some(places) = places.as_deref_mut() {
+                let part = rels
+                    .one(if note.footnote {
+                        "footnotes"
+                    } else {
+                        "endnotes"
+                    })?
+                    .unwrap_or_default();
+                places.emit(
+                    out,
+                    line,
+                    part,
+                    positions.and_then(|positions| positions.get(note.node)),
+                    Block::Note,
+                )?;
+            } else {
+                line.emit(out);
+            }
         }
     }
     Ok(())
@@ -219,15 +287,30 @@ fn read_related<T>(
 }
 
 fn related(package: &mut Package<'_>, rels: &Relationships, kind: &str) -> Result<Option<Tree>> {
+    related_with_places(package, rels, kind, false)
+}
+
+fn related_with_places(
+    package: &mut Package<'_>,
+    rels: &Relationships,
+    kind: &str,
+    positioned: bool,
+) -> Result<Option<Tree>> {
     rels.one(kind)?
-        .map(|entry| typed_part(package, entry, kind))
+        .map(|entry| typed_part_with_places(package, entry, kind, positioned))
         .transpose()
 }
 
-fn typed_part(package: &mut Package<'_>, entry: &str, kind: &str) -> Result<Tree> {
-    package.typed_xml(
+fn typed_part_with_places(
+    package: &mut Package<'_>,
+    entry: &str,
+    kind: &str,
+    positioned: bool,
+) -> Result<Tree> {
+    package.typed_xml_with_places(
         entry,
         &format!("application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml"),
+        positioned,
     )
 }
 
@@ -274,6 +357,69 @@ struct Source<'a> {
     entry: &'a str,
     rels: &'a Relationships,
     indices: HashMap<*const Node, u32>,
+    positions: Option<&'a Positions>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Block {
+    Paragraph,
+    Row,
+    Note,
+}
+
+struct PlacedLine {
+    entry: std::sync::Arc<str>,
+    span: Option<Span>,
+    block: Block,
+    pieces: Vec<Piece>,
+}
+
+#[derive(Default)]
+struct Places {
+    entries: HashSet<std::sync::Arc<str>>,
+    lines: HashMap<usize, PlacedLine>,
+    cost: usize,
+}
+
+impl Places {
+    fn emit(
+        &mut self,
+        out: &mut TextBuilder,
+        line: Line,
+        entry: &str,
+        span: Option<Span>,
+        block: Block,
+    ) -> Result<bool> {
+        let index = out.line_index();
+        let emitted = line.emit(out);
+        if emitted {
+            let pieces = line.into_pieces();
+            self.cost += std::mem::size_of::<PlacedLine>()
+                + pieces.capacity() * std::mem::size_of::<Piece>();
+            if self.cost > 96 << 20 {
+                return Err(DocumentError::ReaderEnded {
+                    what: "Word text places limit reached".into(),
+                });
+            }
+            let entry = if let Some(entry) = self.entries.get(entry) {
+                entry.clone()
+            } else {
+                let entry: std::sync::Arc<str> = entry.into();
+                self.entries.insert(entry.clone());
+                entry
+            };
+            self.lines.insert(
+                index,
+                PlacedLine {
+                    entry,
+                    span,
+                    block,
+                    pieces,
+                },
+            );
+        }
+        Ok(emitted)
+    }
 }
 
 struct Heading {
@@ -288,6 +434,7 @@ struct Render<'a, 'notes> {
     out: &'a mut TextBuilder,
     inline: Inline<'a, 'notes>,
     lists: ListState,
+    places: Option<&'a mut Places>,
 }
 
 impl<'a, 'notes> Render<'a, 'notes> {
@@ -298,13 +445,16 @@ impl<'a, 'notes> Render<'a, 'notes> {
         refs: &'a mut References<'notes>,
         counts: &'a mut Counts,
         unread: &'a mut UnreadParts,
+        places: Option<&'a mut Places>,
     ) -> Self {
         Self {
             options,
             source,
             out,
-            inline: Inline::new(source.rels, refs, counts, unread, true, options.limit),
+            inline: Inline::new(source.rels, refs, counts, unread, true, options.limit)
+                .with_positions(source.positions),
             lists: ListState::default(),
+            places,
         }
     }
 
@@ -323,7 +473,7 @@ impl<'a, 'notes> Render<'a, 'notes> {
                 if line.text().trim().is_empty() && !line.is_cut() {
                     self.out.space();
                 } else {
-                    line.emit(self.out);
+                    self.emit(line, child, Block::Paragraph)?;
                 }
                 self.text_boxes(child, None)?;
             } else if child.is(W, "tbl") {
@@ -337,6 +487,21 @@ impl<'a, 'notes> Render<'a, 'notes> {
             }
         }
         Ok(())
+    }
+
+    fn emit(&mut self, line: Line, node: &Node, block: Block) -> Result<bool> {
+        match self.places.as_deref_mut() {
+            Some(places) => places.emit(
+                self.out,
+                line,
+                self.source.entry,
+                self.source
+                    .positions
+                    .and_then(|positions| positions.get(node)),
+                block,
+            ),
+            None => Ok(line.emit(self.out)),
+        }
     }
 
     fn begin(&mut self, heading: Heading) {
@@ -354,9 +519,9 @@ impl<'a, 'notes> Render<'a, 'notes> {
 
     fn paragraph(&mut self, node: &Node, limit: usize) -> Result<(Line, Option<Heading>)> {
         let (props, style) = self.options.styles.paragraph(node);
-        let mut text = Line::new(limit);
+        let mut text = Line::positioned(limit, self.places.is_some());
         self.inline.children(node, &mut text)?;
-        let mut line = Line::new(limit);
+        let mut line = Line::positioned(limit, self.places.is_some());
         let heading = props
             .outline
             .filter(|&level| level < 9)
@@ -372,8 +537,11 @@ impl<'a, 'notes> Render<'a, 'notes> {
                     })
             });
         if let Some(heading) = &heading {
-            line.push(&"#".repeat(usize::from(heading.level.min(6))));
-            line.push(" ");
+            line.push_mark(
+                &"#".repeat(usize::from(heading.level.min(6))),
+                EditRefusal::HeadingMark,
+            );
+            line.push_mark(" ", EditRefusal::HeadingMark);
         }
         let prefix = self
             .options
@@ -398,14 +566,14 @@ impl<'a, 'notes> Render<'a, 'notes> {
                 break;
             }
             if node.is(W, "tr") {
-                let mut pending = Cell::new(self.options.limit);
-                pending.line.push("|");
+                let mut pending = Cell::new(self.options.limit, self.places.is_some());
+                pending.line.push_mark("|", EditRefusal::TableColumns);
                 let mut columns = 0;
                 self.row(node, &mut pending, &mut columns)?;
                 for heading in pending.headings {
                     self.begin(heading);
                 }
-                if !pending.line.emit(self.out) {
+                if !self.emit(pending.line, node, Block::Row)? {
                     break;
                 }
                 if *first {
@@ -442,14 +610,21 @@ impl<'a, 'notes> Render<'a, 'notes> {
                         .and_then(|props| props.child(W, name))
                         .is_some_and(|merge| val(merge) != Some("restart"))
                 });
-                pending.line.push(" ");
+                pending.line.push_mark(
+                    " ",
+                    if continuation {
+                        EditRefusal::MergedCell
+                    } else {
+                        EditRefusal::TableColumns
+                    },
+                );
                 if !continuation {
-                    let mut cell = Cell::new(pending.line.remaining());
+                    let mut cell = Cell::new(pending.line.remaining(), self.places.is_some());
                     self.cell(node, &mut cell)?;
                     pending.line.push_cell(&cell.line);
                     pending.headings.extend(cell.headings);
                 }
-                pending.line.push(" |");
+                pending.line.push_mark(" |", EditRefusal::TableColumns);
                 let span = props
                     .and_then(|props| props.child(W, "gridSpan"))
                     .and_then(val)
@@ -463,7 +638,7 @@ impl<'a, 'notes> Render<'a, 'notes> {
                         what: "Word table column limit reached".into(),
                     })?;
                 for _ in 1..span {
-                    pending.line.push("  |");
+                    pending.line.push_mark("  |", EditRefusal::MergedCell);
                 }
             } else if deleted(node) {
                 self.inline.count_deleted();
@@ -487,7 +662,9 @@ impl<'a, 'notes> Render<'a, 'notes> {
                 self.inline.count_deleted();
             } else if child.is(W, "p") {
                 if !pending.line.text().is_empty() {
-                    pending.line.push("<br>");
+                    pending
+                        .line
+                        .push_mark("<br>", EditRefusal::LastCellParagraph);
                 }
                 let (line, heading) = self.paragraph(child, pending.line.remaining())?;
                 pending.line.append(&line);
@@ -523,7 +700,7 @@ impl<'a, 'notes> Render<'a, 'notes> {
                 if index != 0 {
                     pending.line.push(" / ");
                 }
-                let mut cell = Cell::new(pending.line.remaining());
+                let mut cell = Cell::new(pending.line.remaining(), self.places.is_some());
                 self.cell(node, &mut cell)?;
                 pending.line.append(&cell.line);
                 pending.headings.extend(cell.headings);
@@ -564,9 +741,9 @@ struct Cell {
 }
 
 impl Cell {
-    fn new(limit: usize) -> Self {
+    fn new(limit: usize, positioned: bool) -> Self {
         Self {
-            line: Line::new(limit),
+            line: Line::positioned(limit, positioned),
             headings: Vec::new(),
         }
     }

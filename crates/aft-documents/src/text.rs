@@ -228,6 +228,10 @@ impl TextBuilder {
         self.full
     }
 
+    pub(crate) fn line_index(&self) -> usize {
+        self.lines as usize
+    }
+
     pub(crate) fn remaining(&self) -> usize {
         self.limit - self.text.len()
     }

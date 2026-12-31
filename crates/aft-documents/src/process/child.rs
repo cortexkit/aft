@@ -58,7 +58,19 @@ fn serve(parent: u32) -> io::Result<()> {
     let mut output = io::stdout().lock();
     output.write_all(&READY)?;
     output.flush()?;
-    while let Some((request, bytes)) = wire::read_request(&mut input)? {
+    while let Some(wire::Incoming {
+        request,
+        bytes,
+        edit,
+    }) = wire::read_request(&mut input)?
+    {
+        if let Some(edit) = edit {
+            #[cfg(test)]
+            super::tests::fixture_answer(request.format, &bytes);
+            let result = crate::edit::run(request.format, bytes, edit.borrow(), &request.limits);
+            wire::write_edit_answer(&mut output, &result)?;
+            continue;
+        }
         #[cfg(test)]
         if let Some(answer) = super::tests::fixture_answer(request.format, &bytes) {
             wire::write_answer(&mut output, &answer)?;

@@ -2,7 +2,9 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DocumentError, DocumentText, Format, Limits};
+use crate::{
+    DocumentError, DocumentText, EditNote, EditRefusal, EditRequest, EditedDocument, Format, Limits,
+};
 
 pub(super) type Answer = Result<DocumentText, DocumentError>;
 
@@ -11,11 +13,40 @@ pub(super) type Answer = Result<DocumentText, DocumentError>;
 pub(crate) const MAX_ANSWER_BYTES: usize = 256 << 20;
 const MAX_HEADER_BYTES: usize = 255;
 const MAX_FILE_BYTES: usize = 64 << 20;
+const MAX_TEXT_BYTES: usize = 32 << 20;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Request {
     pub format: Format,
     pub limits: Limits,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Header {
+    #[serde(flatten)]
+    request: Request,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edit: Option<[usize; 2]>,
+}
+
+pub(super) struct EditText {
+    pub old: String,
+    pub new: String,
+}
+
+impl EditText {
+    pub(super) fn borrow(&self) -> EditRequest<'_> {
+        EditRequest {
+            old: &self.old,
+            new: &self.new,
+        }
+    }
+}
+
+pub(super) struct Incoming {
+    pub request: Request,
+    pub bytes: Vec<u8>,
+    pub edit: Option<EditText>,
 }
 
 fn invalid_frame() -> io::Error {
@@ -24,22 +55,36 @@ fn invalid_frame() -> io::Error {
 
 pub(super) fn write_request(
     mut out: impl Write,
-    request: &Request,
+    request: Request,
     bytes: &[u8],
+    edit: Option<&EditText>,
 ) -> io::Result<()> {
-    let header = serde_json::to_vec(request)?;
-    if header.len() > MAX_HEADER_BYTES || bytes.len() > MAX_FILE_BYTES {
+    let lengths = edit.map(|text| [text.old.len(), text.new.len()]);
+    let header = serde_json::to_vec(&Header {
+        request,
+        edit: lengths,
+    })?;
+    let [old, new] = lengths.unwrap_or_default();
+    if header.len() > MAX_HEADER_BYTES
+        || bytes.len() > MAX_FILE_BYTES
+        || old > MAX_TEXT_BYTES
+        || new > MAX_TEXT_BYTES
+    {
         return Err(invalid_frame());
     }
-    let length = 1 + header.len() + bytes.len();
+    let length = 1 + header.len() + bytes.len() + old + new;
     out.write_all(&(length as u32).to_le_bytes())?;
     out.write_all(&[header.len() as u8])?;
     out.write_all(&header)?;
     out.write_all(bytes)?;
+    if let Some(edit) = edit {
+        out.write_all(edit.old.as_bytes())?;
+        out.write_all(edit.new.as_bytes())?;
+    }
     out.flush()
 }
 
-pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<(Request, Vec<u8>)>> {
+pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<Incoming>> {
     let mut length = [0; 4];
     match input.read_exact(&mut length[..1]) {
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -47,28 +92,50 @@ pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<(Request, 
     }
     input.read_exact(&mut length[1..])?;
     let length = u32::from_le_bytes(length) as usize;
-    if !(1..=1 + MAX_HEADER_BYTES + MAX_FILE_BYTES).contains(&length) {
+    if !(1..=1 + MAX_HEADER_BYTES + MAX_FILE_BYTES + 2 * MAX_TEXT_BYTES).contains(&length) {
         return Err(invalid_frame());
     }
     let mut header_len = [0];
     input.read_exact(&mut header_len)?;
     let header_len = usize::from(header_len[0]);
-    let file_len = length
+    let payload_len = length
         .checked_sub(1 + header_len)
         .ok_or_else(invalid_frame)?;
-    if file_len > MAX_FILE_BYTES {
-        return Err(invalid_frame());
-    }
     let mut header = [0; MAX_HEADER_BYTES];
     input.read_exact(&mut header[..header_len])?;
-    let mut request: Request = serde_json::from_slice(&header[..header_len])?;
+    let Header { mut request, edit } = serde_json::from_slice(&header[..header_len])?;
     let defaults = Limits::default();
     request.limits.file_bytes = request.limits.file_bytes.min(defaults.file_bytes);
     request.limits.unpacked_bytes = request.limits.unpacked_bytes.min(defaults.unpacked_bytes);
     request.limits.text_bytes = request.limits.text_bytes.min(defaults.text_bytes);
+    let [old, new] = edit.unwrap_or_default();
+    if old > request.limits.text_bytes || new > request.limits.text_bytes {
+        return Err(invalid_frame());
+    }
+    let file_len = payload_len
+        .checked_sub(old + new)
+        .filter(|len| *len <= MAX_FILE_BYTES)
+        .ok_or_else(invalid_frame)?;
     let mut bytes = vec![0; file_len];
     input.read_exact(&mut bytes)?;
-    Ok(Some((request, bytes)))
+    let edit = if edit.is_some() {
+        let mut read_text = |size| {
+            let mut buf = vec![0; size];
+            input.read_exact(&mut buf)?;
+            String::from_utf8(buf).map_err(|_| invalid_frame())
+        };
+        Some(EditText {
+            old: read_text(old)?,
+            new: read_text(new)?,
+        })
+    } else {
+        None
+    };
+    Ok(Some(Incoming {
+        request,
+        bytes,
+        edit,
+    }))
 }
 
 struct BoundedAnswer(Vec<u8>);
@@ -88,14 +155,22 @@ impl Write for BoundedAnswer {
 }
 
 pub(super) fn write_answer(mut out: impl Write, answer: &Answer) -> io::Result<()> {
-    let mut payload = BoundedAnswer(Vec::new());
-    serde_json::to_writer(&mut payload, answer)?;
-    out.write_all(&(payload.0.len() as u32).to_le_bytes())?;
-    out.write_all(&payload.0)?;
+    write_json(&mut out, answer)?;
     out.flush()
 }
 
-pub(super) fn read_answer(mut input: impl Read) -> io::Result<Answer> {
+fn write_json(mut out: impl Write, answer: &impl Serialize) -> io::Result<()> {
+    let mut payload = BoundedAnswer(Vec::new());
+    serde_json::to_writer(&mut payload, answer)?;
+    out.write_all(&(payload.0.len() as u32).to_le_bytes())?;
+    out.write_all(&payload.0)
+}
+
+pub(super) fn read_answer(input: impl Read) -> io::Result<Answer> {
+    read_json(input)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(mut input: impl Read) -> io::Result<T> {
     let mut bytes = [0; 4];
     input.read_exact(&mut bytes)?;
     let length = u32::from_le_bytes(bytes) as usize;
@@ -108,6 +183,52 @@ pub(super) fn read_answer(mut input: impl Read) -> io::Result<Answer> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok(answer)
+}
+
+pub(super) type EditAnswer = Result<EditedDocument, EditRefusal>;
+
+#[derive(Serialize)]
+struct EditHeaderRef<'a> {
+    text: &'a DocumentText,
+    notes: &'a [EditNote],
+    size: usize,
+}
+
+#[derive(Deserialize)]
+struct EditHeader {
+    text: DocumentText,
+    notes: Vec<EditNote>,
+    size: usize,
+}
+
+pub(super) fn write_edit_answer(mut out: impl Write, answer: &EditAnswer) -> io::Result<()> {
+    let meta = answer.as_ref().map(|edit| EditHeaderRef {
+        text: &edit.text,
+        notes: &edit.notes,
+        size: edit.bytes.len(),
+    });
+    write_json(&mut out, &meta)?;
+    if let Ok(edit) = answer {
+        out.write_all(&edit.bytes)?;
+    }
+    out.flush()
+}
+
+pub(super) fn read_edit_answer(mut input: impl Read) -> io::Result<EditAnswer> {
+    let result: Result<EditHeader, EditRefusal> = read_json(&mut input)?;
+    match result {
+        Ok(meta) if meta.size <= MAX_FILE_BYTES => {
+            let mut bytes = vec![0; meta.size];
+            input.read_exact(&mut bytes)?;
+            Ok(Ok(EditedDocument {
+                bytes,
+                text: meta.text,
+                notes: meta.notes,
+            }))
+        }
+        Ok(_) => Err(invalid_frame()),
+        Err(refusal) => Ok(Err(refusal)),
+    }
 }
 
 #[cfg(test)]
