@@ -49,7 +49,12 @@ struct HermeticDaemon {
 
 impl HermeticDaemon {
     async fn start(home: &Path) -> Self {
-        Self::start_with(home, |config| config).await
+        Self::start_with(home, |config| {
+            config
+                .with_config_store_root(home.join("authority"))
+                .unwrap()
+        })
+        .await
     }
 
     async fn start_with(
@@ -283,13 +288,29 @@ async fn stop_session_repeats_are_bounded_by_daemon_tool_route_credit() {
     assert_eq!(receive(&mut module).await.header.corr, 34);
 }
 
-fn hermetic_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
+fn hermetic_home() -> (PathBuf, PathBuf) {
+    // The test runner gives the embedded daemon its own config home. AFT
+    // must use that same path for the service to accept its declaration.
+    let home = std::env::var_os("AFT_REAL_DAEMON_CASE_DIR")
+        .map(PathBuf::from)
+        .expect("run the ignored daemon tests with scripts/ci-real-daemon-tests.sh");
+    let project = prepare_hermetic_home(&home);
+    (home, project)
+}
+
+#[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
+fn fresh_hermetic_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
     // The CI runner owns cleanup while it retains logs for its failure report.
     let temp = tempfile::Builder::new()
         .disable_cleanup(diagnostics::enabled())
         .tempdir()
         .unwrap();
     let home = std::fs::canonicalize(temp.path()).unwrap();
+    let project = prepare_hermetic_home(&home);
+    (temp, home, project)
+}
+
+fn prepare_hermetic_home(home: &Path) -> PathBuf {
     for dir in [
         "runtime",
         "config/cortexkit",
@@ -354,7 +375,7 @@ fn hermetic_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
     )
     .unwrap();
     std::fs::write(project.join("seed.txt"), "seed line one\nseed line two\n").unwrap();
-    (temp, home, project)
+    project
 }
 
 fn options(role_versions: Option<&[(&str, &str)]>) -> CallOptions {
@@ -430,40 +451,9 @@ async fn wait_for_json_result(path: &Path, home: &Path, context: &str) -> Value 
     feature = "test-timing-hooks"
 ))]
 #[tokio::test]
-#[ignore = "requires CK_SUBC_BIN pointing to a daemon that serves scope.watch"]
+#[ignore = "requires the embedded daemon and scope-owner fixture"]
 async fn scope_watch_real_daemon_confirms_end_after_route_close_without_polling() {
-    scope_watch_daemon_case("CK_SUBC_BIN", true).await;
-}
-
-#[cfg(all(
-    target_os = "linux",
-    feature = "test-scope-owner",
-    feature = "test-timing-hooks"
-))]
-#[tokio::test]
-#[ignore = "requires the pinned v0.21.3 archive via AFT_TEST_SUBC_CORE_BINARY"]
-async fn scope_watch_pinned_daemon_keeps_polling_and_confirms_end() {
-    scope_watch_daemon_case("AFT_TEST_SUBC_CORE_BINARY", false).await;
-}
-
-#[cfg(all(
-    target_os = "linux",
-    feature = "test-scope-owner",
-    feature = "test-timing-hooks"
-))]
-async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
-    use std::os::unix::process::CommandExt;
-    use std::process::Stdio;
     use subc_client_rs::CloseRouteOptions;
-    struct ChildDaemon(std::process::Child);
-    impl Drop for ChildDaemon {
-        fn drop(&mut self) {
-            unsafe {
-                libc::kill(-(self.0.id() as i32), libc::SIGKILL);
-            }
-            let _ = self.0.wait();
-        }
-    }
     fn record(directory: &Path) -> Option<Value> {
         for entry in std::fs::read_dir(directory).ok()?.flatten() {
             let path = entry.path();
@@ -501,73 +491,18 @@ async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
-    let binary = PathBuf::from(
-        std::env::var_os(binary_env).unwrap_or_else(|| panic!("provide {binary_env}")),
-    );
-    let binary = crate::test_helpers::executable_cache::cached_executable_named(
-        &std::fs::read(binary).unwrap(),
-        "ckdev-subc",
-    )
-    .unwrap();
-    let (_temp, home, project) = hermetic_home();
+    let (home, project) = hermetic_home();
     let health_file = home.join("watch-health.json");
     let config_path = home.join("config/cortexkit/subc.jsonc");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
-    config["port"] = json!(0);
     config["modules"]["aft"]["env"]["AFT_TEST_SCOPE_POLL_MS"] = json!("100");
     config["modules"]["aft"]["env"]["AFT_TEST_SCOPE_WATCH_HEALTH_FILE"] = json!(health_file);
     config["modules"]["aft-test-scope-owner"]["env"]["AFT_TEST_SCOPE_WATCH_END"] = json!("1");
     std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let mut daemon = ChildDaemon(
-        Command::new(binary)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", home.join("home"))
-            .env("XDG_RUNTIME_DIR", home.join("runtime"))
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_STATE_HOME", home.join("state"))
-            .env("XDG_CACHE_HOME", home.join("cache"))
-            .env("TMPDIR", home.join("tmp"))
-            .env("SUBC_PORT", "0")
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(
-                std::fs::File::create(home.join("daemon.stderr")).unwrap(),
-            ))
-            .spawn()
-            .expect("start isolated fixture daemon"),
-    );
-    let connection = home.join("runtime/subc-connection.json");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while !connection.exists() {
-        assert!(
-            daemon.0.try_wait().unwrap().is_none(),
-            "daemon exited: {}",
-            fixture_logs(&home)
-        );
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "daemon startup deadline: {}",
-            fixture_logs(&home)
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let consumer = SubcConsumer::connect(&connection, ConsumerOptions::default())
+    let daemon = HermeticDaemon::start(&home).await;
+    let consumer = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
         .await
         .unwrap();
-    if !expect_watch {
-        assert_eq!(
-            consumer
-                .server_describe()
-                .await
-                .unwrap()
-                .build_git_sha
-                .as_deref(),
-            Some("b86f6d159cd7286e5edd3baa9b9671cdd9d73f7a")
-        );
-    }
     let route = open(
         &consumer,
         &project,
@@ -582,55 +517,30 @@ async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
         .unwrap_or_else(|error| panic!("background bash request: {error}; fixture logs:\n{}", fixture_logs(&home)));
     let reply: Value = serde_json::from_slice(&reply).unwrap();
     assert_ne!(reply["isError"], true, "bash launch refused: {reply}");
-    let initial = health_at(&health_file, |health| {
-        if expect_watch {
-            health["descriptions"] == 1 && health["watched"] == 1 && health["polled"] == 0
-        } else {
-            health["opens"] == 0
-                && health["polled"] == 1
-                && health["fallbacks"].as_u64().unwrap_or(0) >= 1
-        }
+    health_at(&health_file, |health| {
+        health["descriptions"] == 1 && health["watched"] == 1 && health["polled"] == 0
     })
     .await;
-    let initial_descriptions = initial["descriptions"].as_u64().unwrap();
-    if !expect_watch {
-        assert!(initial["fallbacks"].as_u64().unwrap() >= 1);
-    }
     consumer
         .close_handle(&route, CloseRouteOptions::default())
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5500)).await;
     let before_end = health_at(&health_file, |health| {
-        if expect_watch {
-            health["descriptions"] == 1 && health["watched"] == 1
-        } else {
-            health["opens"] == 0
-                && health["polled"] == 1
-                && health["descriptions"].as_u64().unwrap_or(0) > initial_descriptions
-        }
+        health["descriptions"] == 1 && health["watched"] == 1
     })
     .await;
-    let before_end_descriptions = before_end["descriptions"].as_u64().unwrap();
-    if expect_watch {
-        assert_eq!(
-            before_end_descriptions, 1,
-            "route close and 55 fallback intervals must not poll a healthy watch"
-        );
-    }
+    assert_eq!(
+        before_end["descriptions"], 1,
+        "route close and 55 fallback intervals must not poll a healthy watch"
+    );
     assert_eq!(
         record(&home).expect("background task metadata")["status"],
         "running"
     );
     std::fs::write(home.join("scope-owner.end"), b"end").unwrap();
-    let final_health = health_at(&health_file, |health| {
-        health["watched"] == 0
-            && health["polled"] == 0
-            && if expect_watch {
-                health["descriptions"] == 2
-            } else {
-                health["descriptions"].as_u64().unwrap_or(0) > before_end_descriptions
-            }
+    health_at(&health_file, |health| {
+        health["watched"] == 0 && health["polled"] == 0 && health["descriptions"] == 2
     })
     .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -647,12 +557,7 @@ async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    if expect_watch {
-        assert_eq!(final_health["descriptions"], 2);
-        println!("real daemon scope.watch: 1 initial describe; 0 describes across route close and 55 fallback intervals; 1 confirming describe for the end; killed (scope revoked)");
-    } else {
-        println!("pinned daemon scope.watch fallback: initial describes={initial_descriptions}; describes after route close and 55 intervals={before_end_descriptions}; after confirmed end={}; watches opened=0; killed (scope revoked)", final_health["descriptions"]);
-    }
+    println!("real daemon scope.watch: one initial describe, no polling after route close, one confirming describe on end");
     consumer.close().await;
 }
 
@@ -846,7 +751,7 @@ fn legacy_reply_comparison_rejects_a_plugin_id_from_another_route() {
 #[tokio::test]
 #[ignore = "opt-in daemon 0.39 integration; run with --features test-scope-owner"]
 async fn tool_provider_subc_e2e_role_versions_select_v1_and_leave_legacy_routes_unchanged() {
-    let (_temp, home, project) = hermetic_home();
+    let (home, project) = hermetic_home();
     let daemon = HermeticDaemon::start(&home).await;
     let consumer = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
         .await
@@ -1007,7 +912,7 @@ async fn tool_provider_subc_e2e_role_versions_select_v1_and_leave_legacy_routes_
 #[tokio::test]
 #[ignore = "opt-in daemon 0.39 integration; run with --features test-scope-owner"]
 async fn tool_provider_subc_e2e_scope_workdir_compatibility_bind_serves_files() {
-    let (_temp, home, project) = hermetic_home();
+    let (home, project) = hermetic_home();
     let daemon = HermeticDaemon::start(&home).await;
     let consumer = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
         .await
@@ -1126,7 +1031,7 @@ async fn open_legacy_root(
 }
 
 async fn legacy_root_case(no_project: bool, scoped_without_workdir: bool) {
-    let (_temp, home, project) = hermetic_home();
+    let (home, project) = hermetic_home();
     let daemon = HermeticDaemon::start(&home).await;
     let root = if no_project {
         Path::new("/")
@@ -1257,7 +1162,7 @@ fn assert_ordered_completion_expiry(params: &Value, fixture_started_at: u64) {
 #[ignore = "opt-in real-daemon runner transport; Linux only, needs test-scope-owner"]
 async fn runner_notice_real_daemon_scoped_carrier_authority() {
     let fixture_started_at = notice_fixture_now_ms();
-    let (_temp, home, _project) = hermetic_home();
+    let (home, _project) = hermetic_home();
     let config_path = home.join("config/cortexkit/subc.jsonc");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
     let helper = option_env!("CARGO_BIN_EXE_aft-test-scope-owner").unwrap();
@@ -1332,7 +1237,7 @@ async fn runner_notice_real_daemon_scoped_carrier_authority() {
 #[ignore = "opt-in real-daemon runner transport; Linux only, needs test-scope-owner"]
 async fn runner_notice_real_daemon_recovers_concrete_harnesses_without_model() {
     let fixture_started_at = notice_fixture_now_ms();
-    let (_temp, home, _project) = hermetic_home();
+    let (home, _project) = hermetic_home();
     let config_path = home.join("config/cortexkit/subc.jsonc");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
     let mut module = config["modules"]["aft-test-scope-owner"].clone();
@@ -1413,7 +1318,7 @@ async fn runner_notice_real_daemon_recovers_concrete_harnesses_without_model() {
 #[tokio::test]
 #[ignore = "opt-in real-daemon consumer identity; Linux only, needs test-scope-owner"]
 async fn vault_transports_real_daemon_keep_implicit_aft_principal_and_scope() {
-    let (_temp, home, _project) = hermetic_home();
+    let (home, _project) = hermetic_home();
     let config_path = home.join("config/cortexkit/subc.jsonc");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
     let mut module = config["modules"]["aft-test-scope-owner"].clone();
@@ -1460,7 +1365,7 @@ async fn basal_flow_head_read_capture_uses_real_route_open() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use sha2::{Digest, Sha256};
 
-    let (_temp, home, project) = hermetic_home();
+    let (home, project) = hermetic_home();
     let script = b"export default 37;\n";
     let manifest = b"{\"id\":\"sample\"}\n";
     std::fs::create_dir(project.join("flows")).unwrap();

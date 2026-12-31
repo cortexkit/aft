@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_audit_push_during_inflight_describe_still_gets_confirmed() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scope = stamp(0);
     let source = vec![scope.clone()];
     let (_handle, mut ended, worker) = start_with_scope_source(
@@ -40,7 +40,7 @@ async fn scope_watch_audit_push_during_inflight_describe_still_gets_confirmed() 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_pending_trigger_rechecks_unsynced_error_and_timeout_answers() {
     for failure in ["not_synced", "error", "timeout"] {
-        let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+        let (control, pending, mut frames) = control();
         let scope = stamp(0);
         let source = vec![scope.clone()];
         let (_handle, mut ended, worker) = start_with_scope_source(
@@ -103,7 +103,7 @@ async fn scope_watch_pending_trigger_rechecks_unsynced_error_and_timeout_answers
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_trigger_on_a_queued_key_is_not_consumed_by_its_first_probe() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scopes: Vec<_> = (0..5).map(stamp).collect();
     let source = scopes.clone();
     let (_handle, mut ended, worker) = start_with_scope_source(
@@ -160,7 +160,7 @@ async fn scope_watch_snapshot_rearm_during_inflight_probe_retains_every_nonlive_
         ScopeWatchStatus::Superseded,
         ScopeWatchStatus::UnknownScope,
     ] {
-        let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+        let (control, pending, mut frames) = control();
         let scope = stamp(0);
         let scopes = Arc::new(StdMutex::new(vec![scope.clone()]));
         let source = scopes.clone();
@@ -230,7 +230,7 @@ async fn scope_watch_pending_push_with_already_ended_answer_kills_once() {
     let scope = stamp(0);
     let task = spawn_scoped(&ctx, &root, &scope, "sleep 30");
     let source = vec![scope.clone()];
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let (_handle, mut ended, worker) =
         start_with_scope_source(control, executor, Duration::from_secs(60), move || {
             std::future::ready(source.clone())
@@ -278,7 +278,7 @@ async fn scope_watch_pending_push_with_already_ended_answer_kills_once() {
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_coverage_waits_for_snapshot_and_verification_is_spread_out() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scopes: HashMap<_, _> = (0..2)
         .map(|i| {
             let scope = stamp(i);
@@ -320,7 +320,7 @@ async fn scope_watch_coverage_waits_for_snapshot_and_verification_is_spread_out(
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_slow_verification_confirms_a_lost_push_and_counts_it() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scope = stamp(0);
     let source = vec![scope.clone()];
     let (_handle, mut ended, worker) = start_with_scope_source(
@@ -359,7 +359,7 @@ async fn scope_watch_slow_verification_confirms_a_lost_push_and_counts_it() {
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_verification_shared_epochs_keep_one_ref_cooldown_across_rearm() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scope = stamp(0);
     let mut newer = scope.clone();
     newer.scope_epoch = 2;
@@ -447,7 +447,7 @@ async fn scope_watch_verification_new_epoch_inherits_its_refs_existing_cooldown(
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_probe_panic_releases_the_ref_and_pending_keys() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     control.panic_next_describe.store(true, Ordering::Relaxed);
     let scope = stamp(0);
     let source = vec![scope.clone()];
@@ -502,7 +502,7 @@ async fn scope_watch_probe_panic_releases_the_ref_and_pending_keys() {
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_completed_and_removed_keys_leave_no_poll_or_confirmed_bookkeeping() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scope = stamp(0);
     let scopes = Arc::new(StdMutex::new(vec![scope.clone()]));
     let source = scopes.clone();
@@ -559,7 +559,7 @@ async fn scope_watch_completed_and_removed_keys_leave_no_poll_or_confirmed_bookk
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_mutation_hints_share_one_fixed_debounce_window() {
-    let (control, _pending, _frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, _pending, _frames) = control();
     let reads = Arc::new(AtomicUsize::new(0));
     let source = reads.clone();
     let (_handle, _ended, worker) = start_with_scope_source(
@@ -681,7 +681,7 @@ async fn scope_watch_census_skips_bad_grant_and_held_rows_without_hiding_valid_s
         )
         .unwrap();
     }
-    let (control, _pending, _frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, _pending, _frames) = control();
     let runs = Arc::new(run_scope::RunScopes::new(control));
     let inventory = work_scopes(executor, runs, scope_watch::Census::Full).await;
     assert!(
@@ -716,7 +716,7 @@ async fn scope_watch_confirmed_grant_cleanup_keeps_retrying_under_full_coverage(
         .unwrap();
         conn.execute_batch("CREATE TRIGGER reject_grant_cleanup BEFORE DELETE ON access_grants BEGIN SELECT RAISE(ABORT,'temporary grant cleanup failure'); END;").unwrap();
     }
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let runs = Arc::new(run_scope::RunScopes::new(control.clone()));
     let (_handle, mut ended, worker) = start(control.clone(), executor, runs);
     let watch = opening_watch(&pending, &mut frames).await;
@@ -775,7 +775,7 @@ async fn scope_watch_confirmed_grant_cleanup_keeps_retrying_under_full_coverage(
 #[tokio::test(start_paused = true)]
 async fn scope_census_reads_shells_again_only_after_a_shell_change_or_a_failed_read() {
     use scope_watch::{Census, Inventory, Source};
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let hints = Arc::new(TestHints::default());
     let reads = Arc::new(StdMutex::new(Vec::new()));
     let shells = Arc::new(StdMutex::new(Some(vec![stamp(0)])));
@@ -872,7 +872,7 @@ async fn ledger_only_census_leaves_every_shell_registry_unread() {
         ledger::State::Prepared,
     )
     .unwrap();
-    let (control, _pending, _frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, _pending, _frames) = control();
     let runs = Arc::new(run_scope::RunScopes::new(control));
     let full = work_scopes(executor.clone(), runs.clone(), scope_watch::Census::Full).await;
     assert_eq!(full.sources[0].len(), 1);

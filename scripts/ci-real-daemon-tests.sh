@@ -57,7 +57,6 @@ printf '==> Building and running ignored real-daemon tool-provider tests\n'
 heartbeat=$!
 
 # The real daemon is the dev-only subc-daemon dependency pinned in Cargo.toml.
-# fetch-subc-core.sh supplies a different daemon for the plugin suites, not these tests.
 # The filter names the whole module rather than a test-name prefix: every
 # ignored test there needs the real daemon, and a prefix silently skips tests
 # named differently (the runner_notice_real_daemon_* tests).

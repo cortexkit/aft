@@ -13,7 +13,6 @@ impl ScopeEndControl {
             writer,
             Arc::new(DispatchPathMetrics::new()),
             PROTOCOL_VERSION,
-            vec![subc_protocol::scope::SCOPE_DESCRIBE_OP.into()],
             vec![],
             pending.clone(),
             HELLO_CORR + 1,

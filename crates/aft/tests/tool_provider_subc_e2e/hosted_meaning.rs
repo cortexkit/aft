@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 const QUESTION: &str = "Where does the spacecraft decide on a safe place to land?";
 
 pub(super) async fn check_route(harness: &str, worker: bool) {
-    let (_temp, home, project) = hermetic_home();
+    let (home, project) = hermetic_home();
     let (base_url, start_embedding, mock) = MockEmbedder::start().await;
     configure(&home, &project, &base_url, worker);
     let daemon = HermeticDaemon::start(&home).await;

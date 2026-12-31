@@ -1449,12 +1449,7 @@ async fn permission_daemon() -> PermissionDaemon {
         FrameType::HelloAck,
         0,
         HELLO_CORR,
-        serde_json::to_vec(&json!({
-            "negotiated_ver": hello.protocol_ver,
-            "subc_ops": ["operator.confirm"],
-            "subc_capabilities": []
-        }))
-        .unwrap(),
+        serde_json::to_vec(&crate::service_startup::supported_service_ack()).unwrap(),
     )
     .await;
     // Share the database the module opens itself: on macOS its startup opens

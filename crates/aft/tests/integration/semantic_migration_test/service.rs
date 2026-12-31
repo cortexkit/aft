@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use aft_base::process_spawn::CommandExt as _;
 use subc_protocol::session::ModuleControlRequest;
-use subc_protocol::{Frame, FrameType, ModuleHelloAckBody, PROTOCOL_VERSION};
+use subc_protocol::{Frame, FrameType};
 use subc_transport::authenticate_server;
 use tokio::net::TcpStream as Bus;
 
@@ -40,7 +40,7 @@ impl Drop for Module {
 }
 
 impl Module {
-    async fn start(fixture: &Fixture, gate: bool, synapse: Option<Value>) -> Self {
+    async fn start(fixture: &Fixture, custom_settings: bool, synapse: Option<Value>) -> Self {
         let state = fixture.home.path();
         let listener = write_raw_connection_file_with_version(state, DAEMON_VERSION).await;
         let connection = state.join("subc-connection.json");
@@ -102,23 +102,7 @@ impl Module {
                 0,
                 0,
                 hello.header.corr,
-                serde_json::to_vec(&ModuleHelloAckBody {
-                    negotiated_ver: PROTOCOL_VERSION,
-                    subc_ops: if gate {
-                        vec!["catalog.update".into()]
-                    } else {
-                        vec![]
-                    },
-                    subc_capabilities: if gate {
-                        vec![subc_client_rs::config::CONFIG_GATE_CAPABILITY.into()]
-                    } else {
-                        vec![]
-                    },
-                    storage: None,
-                    machine_id: None,
-                    resume_token: None,
-                })
-                .unwrap(),
+                serde_json::to_vec(&aft_subc::testing::supported_service_ack()).unwrap(),
             )
             .unwrap(),
         )
@@ -147,6 +131,9 @@ impl Module {
                 }
             }
         });
+        if !custom_settings {
+            aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+        }
         Self {
             child: child.0.take().unwrap(),
             stream,
@@ -500,7 +487,7 @@ async fn refuse_user_settings(module: &mut Module, fixture: &Fixture, stamped: b
                 "config.modules" => {
                     assert!(refused);
                     approval_answered = true;
-                    (FrameType::Response, json!({"op":op,"stamped":stamped}))
+                    (FrameType::Response, json!({"op":op,"stamped":stamped,"modules":[]}))
                 }
                 "catalog.update" => (FrameType::Response, json!({"op":op})),
                 _ => panic!("unexpected settings request: {body:#}"),

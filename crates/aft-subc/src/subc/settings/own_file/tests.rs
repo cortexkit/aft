@@ -1,4 +1,3 @@
-use super::super::approval::stand_in::{owner_required, ClientSide, Core};
 use super::super::tests::{frame, incoming};
 use super::*;
 
@@ -148,7 +147,7 @@ async fn start(
     approval: Option<bool>,
     views: Vec<Option<Value>>,
 ) -> (Arc<Session>, Arc<AppContext>, Vec<String>) {
-    start_with(Core::Older, path, Says::AtOnce(approval), views).await
+    start_with(path, Says::AtOnce(approval), views).await
 }
 
 /// How the service says whether settings approval is on.
@@ -164,7 +163,6 @@ enum Says {
 }
 
 async fn start_with(
-    core: Core,
     path: &Path,
     says: Says,
     views: Vec<Option<Value>>,
@@ -178,13 +176,9 @@ async fn start_with(
         metrics.clone(),
         PROTOCOL_VERSION,
         vec![],
-        vec![],
         replies.clone(),
         2,
     );
-    let (questions, mut client_questions) = mpsc::unbounded_channel();
-    let client = ClientSide::start(questions);
-    control.approval_line.allow_client(&client.connection_file);
     let modules = |approval: Option<bool>| {
         let mut reply = json!({"op": "config.modules", "modules": []});
         if let Some(on) = approval {
@@ -201,13 +195,10 @@ async fn start_with(
     let boot = startup::drive_first_view(
         &control,
         &ctx,
-        (
-            Some((
-                declaration,
-                Schema::new(crate::config_live::schema::settings_declaration()).unwrap(),
-            )),
-            false,
-        ),
+        Some((
+            declaration,
+            Schema::new(crate::config_live::schema::settings_declaration()).unwrap(),
+        )),
         &mut incoming_rx,
         &replies,
         &writer,
@@ -217,26 +208,13 @@ async fn start_with(
     let mut views = views.into_iter();
     let service = async {
         loop {
-            let (corr, request) = tokio::select! {
-                own = written.recv() => {
-                    let own = own.unwrap();
-                    // The end of a watch is a frame without a body.
-                    if own.header.ty != FrameType::Request {
-                        continue;
-                    }
-                    let body: Value = serde_json::from_slice(&own.body).unwrap();
-                    (own.header.corr, body)
-                }
-                Some(question) = client_questions.recv() => {
-                    assert_eq!(question.body["op"], "config.modules");
-                    asked.push("config.modules as a client".into());
-                    let Says::AtOnce(approval) = says else {
-                        panic!("only the own connection answers late here");
-                    };
-                    assert!(question.answer(FrameType::Response, modules(approval)));
-                    continue;
-                }
-            };
+            let own = written.recv().await.unwrap();
+            // The end of a watch is a frame without a body.
+            if own.header.ty != FrameType::Request {
+                continue;
+            }
+            let corr = own.header.corr;
+            let request: Value = serde_json::from_slice(&own.body).unwrap();
             let op = request["op"].as_str().unwrap().to_owned();
             let reply = match op.as_str() {
                 "config.get" => match views.next().expect("one more config.get than expected") {
@@ -262,12 +240,9 @@ async fn start_with(
                     ))
                     .unwrap(),
                 ),
-                "config.modules" => match (core, says) {
-                    (Core::Older, _) => frame(FrameType::Error, corr, owner_required()),
-                    (_, Says::AtOnce(approval)) => {
-                        frame(FrameType::Response, corr, modules(approval))
-                    }
-                    (_, Says::Late(after, on)) => {
+                "config.modules" => match says {
+                    Says::AtOnce(approval) => frame(FrameType::Response, corr, modules(approval)),
+                    Says::Late(after, on) => {
                         let (incoming_tx, reply) = (incoming_tx.clone(), modules(Some(on)));
                         tokio::spawn(async move {
                             tokio::time::sleep(after).await;
@@ -277,7 +252,7 @@ async fn start_with(
                         asked.push(op);
                         continue;
                     }
-                    (_, Says::ByWatch(_) | Says::Never) => {
+                    Says::ByWatch(_) | Says::Never => {
                         asked.push(op);
                         continue;
                     }
@@ -340,10 +315,9 @@ async fn old_names_are_rewritten_and_the_service_is_asked_again() {
             "config.declare",
             "config.get",
             "config.modules",
-            "config.modules as a client",
+            "config.get",
         ]
     );
-    assert_eq!(asked[4], "config.get");
 }
 
 /// A newer service doesn't refuse the file for an old name. It uses the rest,
@@ -403,22 +377,6 @@ async fn a_left_out_old_name_counts_only_while_approval_is_off() {
         assert!(notice.is_none());
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-}
-
-#[tokio::test]
-async fn a_service_that_answers_on_the_own_connection_gets_no_client_connection() {
-    let (_dir, path) = file(r#"{"my_note": 1, "format_on_edit": true}"#);
-    let (session, ctx, asked) = start_with(
-        Core::Since25_47,
-        &path,
-        Says::AtOnce(Some(false)),
-        vec![None],
-    )
-    .await;
-    assert!(ctx.config_unpinned().format_on_edit);
-    assert!(health(&session).unwrap().contains("my_note"));
-    assert!(asked.iter().any(|op| op == "config.modules"));
-    assert!(!asked.iter().any(|op| op == "config.modules as a client"));
 }
 
 #[tokio::test]
@@ -538,7 +496,7 @@ async fn a_late_answer_at_the_start_still_counts() {
         (Says::ByWatch(false), 2),
     ] {
         let started = tokio::time::Instant::now();
-        let (session, ctx, asked) = start_with(Core::Since25_47, &path, says, vec![None]).await;
+        let (session, ctx, asked) = start_with(&path, says, vec![None]).await;
         assert_eq!(started.elapsed().as_secs(), seconds);
         let config = ctx.config_unpinned();
         assert!(config.format_on_edit);
@@ -549,7 +507,7 @@ async fn a_late_answer_at_the_start_still_counts() {
         assert_eq!(questions.count(), 1, "{asked:?}");
     }
     let says = Says::Late(Duration::from_secs(3), true);
-    let (session, ctx, _) = start_with(Core::Since25_47, &path, says, vec![None]).await;
+    let (session, ctx, _) = start_with(&path, says, vec![None]).await;
     assert!(!ctx.config_unpinned().format_on_edit);
     assert!(health(&session).unwrap().contains("standard settings"));
 }
@@ -558,7 +516,7 @@ async fn a_late_answer_at_the_start_still_counts() {
 async fn the_start_waits_ten_seconds_at_most_for_the_answer() {
     let (_dir, path) = file(r#"{"my_note": 1, "format_on_edit": true}"#);
     let started = tokio::time::Instant::now();
-    let (session, ctx, _) = start_with(Core::Since25_47, &path, Says::Never, vec![None]).await;
+    let (session, ctx, _) = start_with(&path, Says::Never, vec![None]).await;
     assert_eq!(started.elapsed().as_secs(), 10);
     let config = ctx.config_unpinned();
     assert!(!config.format_on_edit);

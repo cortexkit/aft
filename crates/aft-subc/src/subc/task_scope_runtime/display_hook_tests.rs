@@ -132,20 +132,13 @@ fn daemon_startup_hooks_publish_display_and_shipped_views() {
                     0,
                     0,
                     hello.header.corr,
-                    serde_json::to_vec(&ModuleHelloAckBody {
-                        negotiated_ver: PROTOCOL_VERSION,
-                        subc_ops: Vec::new(),
-                        subc_capabilities: Vec::new(),
-                        storage: None,
-                        machine_id: None,
-                        resume_token: None,
-                    })
-                    .unwrap(),
+                    serde_json::to_vec(&service_requirements::supported_service_ack()).unwrap(),
                 )
                 .unwrap();
                 subc_transport::write_frame(&mut stream, &ack)
                     .await
                     .unwrap();
+                crate::service_startup::finish_service_startup(&mut stream, &hello).await;
 
                 for step in [Step::Registered, Step::StartingBus, Step::StartedDisplay] {
                     assert_eq!(recorded.recv().await, Some(step));

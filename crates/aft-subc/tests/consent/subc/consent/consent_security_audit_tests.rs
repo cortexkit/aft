@@ -101,7 +101,6 @@ async fn audit_confirm_scope_end(f: &Fixture, run: &RouteIdentity) {
         writer,
         Arc::new(DispatchPathMetrics::new()),
         PROTOCOL_VERSION,
-        vec![subc_protocol::scope::SCOPE_DESCRIBE_OP.into()],
         vec![],
         pending.clone(),
         HELLO_CORR + 1,

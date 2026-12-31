@@ -150,7 +150,8 @@ def export_case(fixture, output):
     write_log(case_output / "daemon.log", daemon or ["No daemon events recorded."])
     child_rows = []
     scratch = fixture / "tmp"
-    for home in [] if scratch.is_symlink() else sorted(scratch.glob(".tmp*"))[:2]:
+    nested_homes = [] if scratch.is_symlink() else sorted(scratch.glob(".tmp*"))[:2]
+    for home in [fixture, *nested_homes]:
         logs = home / "logs"
         if home.is_symlink() or logs.is_symlink():
             continue

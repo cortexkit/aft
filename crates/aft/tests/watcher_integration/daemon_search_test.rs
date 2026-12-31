@@ -7,8 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use subc_protocol::session::{ModuleControlRequest, ModuleControlResponse};
 use subc_protocol::{
-    BindIdentity, Flags, Frame, FrameType, ModuleHelloAckBody, Principal, Priority, RouteTarget,
-    PROTOCOL_VERSION,
+    BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget, PROTOCOL_VERSION,
 };
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
 use subc_transport::{authenticate_server, read_frame, write_frame};
@@ -127,20 +126,13 @@ impl Daemon {
                 0,
                 0,
                 hello.header.corr,
-                serde_json::to_vec(&ModuleHelloAckBody {
-                    negotiated_ver: PROTOCOL_VERSION,
-                    subc_ops: vec![],
-                    subc_capabilities: vec![],
-                    storage: None,
-                    machine_id: None,
-                    resume_token: None,
-                })
-                .unwrap(),
+                serde_json::to_vec(&aft_subc::testing::supported_service_ack()).unwrap(),
             )
             .unwrap(),
         )
         .await
         .unwrap();
+        aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
         let mut daemon = Self {
             child,
             stream,

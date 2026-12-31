@@ -18,9 +18,7 @@ async fn a_programs_job_sees_the_edit_its_head_session_was_still_making() {
     let (_dir, root) = test_support::test_root("program-build-job");
     let ctx = test_support::test_ctx();
     std::fs::write(root.as_path().join("file.txt"), "before-needle\n").unwrap();
-    let ack = json!({
-        "negotiated_ver": PROTOCOL_VERSION, "subc_ops": ["scope.describe"], "subc_capabilities": [],
-    });
+    let ack = json!(service_requirements::supported_service_ack());
     let mut daemon =
         Daemon::start_with_ack(root.as_path(), &ctx, ack, dispatch_job_reports_file, false).await;
     let head = Declares {

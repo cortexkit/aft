@@ -1,4 +1,4 @@
-use super::stand_in::{owner_required, ClientSide, Core, Question};
+use super::stand_in::Question;
 use super::*;
 use crate::access_policy::AskRoute;
 
@@ -9,14 +9,11 @@ struct Service {
     /// Ends when nothing on AFT's side keeps the connection any more.
     own: tokio::task::JoinHandle<()>,
     replies: readiness::PendingControlReplies,
-    client: ClientSide,
     watch: Option<ApprovalWatch>,
 }
 
-const BOTH: [Core; 2] = [Core::Older, Core::Since25_47];
-
 impl Service {
-    fn connect(core: Core) -> (Self, Arc<readiness::DaemonControl>) {
+    fn connect() -> (Self, Arc<readiness::DaemonControl>) {
         let (writer, mut written) = mpsc::channel::<WriterFrame>(16);
         let replies = readiness::PendingControlReplies::default();
         let control = Arc::new(readiness::DaemonControl::new(
@@ -24,28 +21,17 @@ impl Service {
             Arc::new(DispatchPathMetrics::new()),
             PROTOCOL_VERSION,
             vec![],
-            vec![],
             replies.clone(),
             2,
         ));
         let (questions, asked) = mpsc::unbounded_channel();
-        let client = ClientSide::start(questions.clone());
-        control.approval_line.allow_client(&client.connection_file);
         let answers = replies.clone();
         let own = tokio::spawn(async move {
             while let Some(frame) = written.recv().await {
                 if frame.header.ty != FrameType::Request {
                     continue;
                 }
-                let question = Question::own(&frame, answers.clone());
-                match core {
-                    Core::Older => {
-                        question.answer(FrameType::Error, owner_required());
-                    }
-                    Core::Since25_47 => {
-                        let _ = questions.send(question);
-                    }
-                }
+                let _ = questions.send(Question::own(&frame, answers.clone()));
             }
         });
         let service = Self {
@@ -53,16 +39,15 @@ impl Service {
             asked,
             own,
             replies,
-            client,
             watch: None,
         };
         (service, control)
     }
 
-    fn start(core: Core, greeting: (bool, bool)) -> Self {
-        let (mut service, control) = Self::connect(core);
+    fn start() -> Self {
+        let (mut service, control) = Self::connect();
         // The task that follows the state keeps the connection's side alive.
-        service.watch = Some(ApprovalWatch::start(greeting, &service.app, &control, None));
+        service.watch = Some(ApprovalWatch::start(&service.app, &control, None));
         service
     }
 
@@ -128,23 +113,11 @@ impl Service {
         let approval = self.app.settings_approval().unwrap();
         tokio::task::spawn_blocking(move || approval.holds_back(file))
     }
-
-    /// Status always uses the same client connection, including when watch
-    /// and file questions can be served on the module's own connection.
-    fn assert_connections(&self) {
-        assert_eq!(self.client.opened(), 1);
-    }
 }
 
 #[tokio::test]
 async fn settings_approval_follows_the_announced_state_and_asks_before_a_write() {
-    for core in BOTH {
-        follows_the_state_and_asks(core).await;
-    }
-}
-
-async fn follows_the_state_and_asks(core: Core) {
-    let mut service = Service::start(core, (true, true));
+    let mut service = Service::start();
     let approval = service.app.settings_approval().unwrap();
     assert!(!approval.announced_on(), "nothing is known yet");
     let watch = service.opened().await;
@@ -194,13 +167,10 @@ async fn follows_the_state_and_asks(core: Core) {
         assert_eq!(asked.await.unwrap(), expected, "{file}: {reply}");
     }
 
-    // A service that doesn't know the question, or can't answer it now.
-    for code in ["unknown_control_op", "config_busy"] {
-        let asked = service.ask("subc.jsonc");
-        let refusal = json!(ErrorBody::new(code, "refused"));
-        assert!(service.question().await.answer(FrameType::Error, refusal));
-        assert!(!asked.await.unwrap(), "{code}");
-    }
+    let asked = service.ask("subc.jsonc");
+    let refusal = json!(ErrorBody::new("config_busy", "refused"));
+    assert!(service.question().await.answer(FrameType::Error, refusal));
+    assert!(!asked.await.unwrap());
 
     // An answer that comes too late is a "no", also for the next question.
     let started = Instant::now();
@@ -218,52 +188,70 @@ async fn follows_the_state_and_asks(core: Core) {
 
     service.announce(&watch, false).await;
     service.announce(&watch, true).await;
-    service.assert_connections();
 }
 
 #[tokio::test]
 async fn settings_approval_question_at_the_start_ends_in_time() {
-    for core in BOTH {
-        let (mut service, control) = Service::connect(core);
-        let asking = control.clone();
-        let started = Instant::now();
-        let asked = tokio::spawn(async move { is_on(&asking).await });
-        let _unanswered = service.question().await;
-        assert_eq!(asked.await.unwrap(), None);
-        let waited = started.elapsed();
-        assert!(waited >= Duration::from_millis(1900), "{waited:?}");
-        assert!(waited < Duration::from_secs(20), "{waited:?}");
+    let (mut service, control) = Service::connect();
+    let asking = control.clone();
+    let started = Instant::now();
+    let asked = tokio::spawn(async move { is_on(&asking).await });
+    let _unanswered = service.question().await;
+    assert_eq!(asked.await.unwrap(), None);
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(1900), "{waited:?}");
+    assert!(waited < Duration::from_secs(20), "{waited:?}");
 
-        for on in [true, false] {
-            let asking = control.clone();
-            let asked = tokio::spawn(async move { is_on(&asking).await });
-            let reply = json!({"op": "config.modules", "stamped": on, "modules": []});
-            let question = service.question().await;
-            assert!(question.answer(FrameType::Response, reply));
-            assert_eq!(asked.await.unwrap(), Some(on));
-        }
-        // The watch uses the connection that the questions opened.
-        service.watch = Some(ApprovalWatch::start(
-            (true, true),
-            &service.app,
-            &control,
-            None,
-        ));
-        let watch = service.opened().await;
-        service.announce(&watch, true).await;
-        service.assert_connections();
+    for on in [true, false] {
+        let asking = control.clone();
+        let asked = tokio::spawn(async move { is_on(&asking).await });
+        let reply = json!({"op": "config.modules", "stamped": on, "modules": []});
+        let question = service.question().await;
+        assert!(question.answer(FrameType::Response, reply));
+        assert_eq!(asked.await.unwrap(), Some(on));
+    }
+    service.watch = Some(ApprovalWatch::start(&service.app, &control, None));
+    let watch = service.opened().await;
+    service.announce(&watch, true).await;
+}
+
+#[tokio::test]
+async fn settings_approval_stays_unknown_after_a_refusal_or_incomplete_reply() {
+    let (mut service, control) = Service::connect();
+    for (kind, body) in [
+        (FrameType::Error, json!(ErrorBody::new("busy", "refused"))),
+        (
+            FrameType::Response,
+            json!({"op":"config.modules","modules":[]}),
+        ),
+        (
+            FrameType::Response,
+            json!({"op":"config.modules","stamped":false}),
+        ),
+        (
+            FrameType::Response,
+            json!({"op":"config.modules","stamped":false,"modules":[{"module_id":"aft"}]}),
+        ),
+    ] {
+        let asking = control.clone();
+        let asked = tokio::spawn(async move { is_on(&asking).await });
+        assert!(service.question().await.answer(kind, body));
+        assert_eq!(asked.await.unwrap(), None);
     }
 }
 
-/// AFT has no identity to show on a client connection when the service didn't
-/// start it, and a service can have no socket for clients.
 #[tokio::test]
-async fn settings_approval_stays_unknown_without_a_client_connection() {
-    let (mut service, control) = Service::connect(Core::Older);
-    std::fs::remove_file(&service.client.connection_file).unwrap();
+async fn settings_approval_owner_refusal_without_local_identity_stays_unknown() {
+    let (mut service, control) = Service::connect();
+    let asking = control.clone();
+    let asked = tokio::spawn(async move { is_on(&asking).await });
+    assert!(service.question().await.answer(
+        FrameType::Error,
+        json!(ErrorBody::new("owner_required", "refused")),
+    ));
+    assert_eq!(asked.await.unwrap(), None);
+    assert!(control.approval_line.own_refused());
     assert_eq!(is_on(&control).await, None);
-    assert_eq!(service.client.opened(), 0);
-    assert!(service.asked.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -272,7 +260,7 @@ async fn settings_file_that_stops_waiting_for_approval_is_not_written() {
     let folder = dir.path().canonicalize().unwrap();
     let file = folder.join("sample.jsonc");
     std::fs::write(&file, "{}\n").unwrap();
-    let mut service = Service::start(Core::Older, (true, true));
+    let mut service = Service::start();
     let watch = service.opened().await;
     service.announce(&watch, true).await;
     let answer = |gated: bool| {
@@ -307,39 +295,23 @@ async fn settings_file_that_stops_waiting_for_approval_is_not_written() {
 
 #[tokio::test]
 async fn settings_approval_state_is_forgotten_when_the_watch_or_the_connection_ends() {
-    for core in BOTH {
-        let mut service = Service::start(core, (true, true));
-        let watch = service.opened().await;
-        service.announce(&watch, true).await;
-        let ended = json!(ErrorBody::new("config_unavailable", "gone"));
-        assert!(watch.answer(FrameType::Error, ended));
-        service.wait_for(false).await;
-        // AFT opens the watch again and learns the state from its first event.
-        let again = service.opened().await;
-        service.announce(&again, true).await;
-        service.assert_connections();
+    let mut service = Service::start();
+    let watch = service.opened().await;
+    service.announce(&watch, true).await;
+    let ended = json!(ErrorBody::new("config_unavailable", "gone"));
+    assert!(watch.answer(FrameType::Error, ended));
+    service.wait_for(false).await;
+    // AFT opens the watch again and learns the state from its first event.
+    let again = service.opened().await;
+    service.announce(&again, true).await;
 
-        let approval = service.app.settings_approval().unwrap();
-        service.watch.take();
-        assert!(service.app.settings_approval().is_none());
-        service.client.all_closed().await;
-        // A call that still runs gets no answer once the connection is gone.
-        (&mut service.own).await.unwrap();
-        let late = tokio::task::spawn_blocking(move || approval.holds_back("sample.jsonc"));
-        assert!(!late.await.unwrap());
-        service.assert_connections();
-    }
-}
-
-#[tokio::test]
-async fn settings_approval_is_unknown_with_an_older_service() {
-    for greeting in [(false, false), (false, true), (true, false)] {
-        let mut service = Service::start(Core::Older, greeting);
-        assert!(service.app.settings_approval().is_none(), "{greeting:?}");
-        (&mut service.own).await.unwrap();
-        assert!(service.asked.try_recv().is_err(), "{greeting:?}");
-        assert_eq!(service.client.opened(), 0, "{greeting:?}");
-    }
+    let approval = service.app.settings_approval().unwrap();
+    service.watch.take();
+    assert!(service.app.settings_approval().is_none());
+    // A call that still runs gets no answer once the connection is gone.
+    (&mut service.own).await.unwrap();
+    let late = tokio::task::spawn_blocking(move || approval.holds_back("sample.jsonc"));
+    assert!(!late.await.unwrap());
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! Register not-ready, then flip ready on the negotiated control connection.
 //!
-//! AFT sends `ready: false` on HELLO. When the daemon advertises
-//! `catalog.update`, AFT sends `ready: true` and retries with backoff until
-//! the daemon accepts it. Root artifacts still load lazily on first bind.
+//! AFT sends `ready: false` on HELLO, then sends `ready: true` and retries
+//! with backoff until the daemon accepts it. Root artifacts still load lazily
+//! on first bind.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use subc_protocol::manifest::ProviderRole;
 use subc_protocol::session::{
     ModuleControlRequestFromModule, ModuleControlResponseToModule, OperatorConfirmKind,
-    OperatorConfirmReply, OperatorConfirmRequest, MODULE_TO_SUBC_OP_CATALOG_UPDATE,
+    OperatorConfirmReply, OperatorConfirmRequest,
 };
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType};
 use tokio::sync::{mpsc, oneshot};
@@ -31,8 +31,6 @@ const SWAP_CANDIDATE_WARM_BUDGET: Duration = Duration::from_secs(90);
 /// Environment variable the subc supervisor sets on a swap candidate only.
 const SPAWN_ROLE_ENV: &str = "SUBC_SPAWN_ROLE";
 const SWAP_CANDIDATE_ROLE: &str = "swap_candidate";
-
-pub const AGENT_COMMANDS_OP: &str = "supervisor.agent_commands";
 
 /// Upper bound for one `catalog.update` attempt before it counts as failed.
 const READY_FLIP_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -78,8 +76,6 @@ impl SpawnRole {
 /// Why a daemon control request did not produce a usable answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlError {
-    /// The daemon's HelloAck does not list the op, so it cannot serve it.
-    NotAdvertised(&'static str),
     /// The daemon answered with a channel-0 Error frame.
     Refused {
         code: String,
@@ -95,7 +91,6 @@ pub enum ControlError {
 impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAdvertised(op) => write!(f, "daemon does not advertise {op}"),
             Self::Refused { code, message, .. } if message.is_empty() => f.write_str(code),
             Self::Refused { code, message, .. } => write!(f, "{code}: {message}"),
             Self::Timeout => f.write_str("timed out"),
@@ -301,7 +296,6 @@ pub struct DaemonControl {
     pub(super) speech: std::sync::OnceLock<super::speech_startup::Readiness>,
     pub(super) approval_line: super::settings::ApprovalLine,
     negotiated_ver: u8,
-    advertised_ops: Vec<String>,
     /// The provider roles from the HELLO manifest. `catalog.update` replaces
     /// the module's roles, so the flip must resend exactly these.
     provides: parking_lot::RwLock<Vec<ProviderRole>>,
@@ -318,9 +312,6 @@ impl DaemonControl {
         selectors: Vec<subc_client_rs::ScopeWatchSelector>,
         cancelled: oneshot::Sender<()>,
     ) -> Result<super::scope_watch::Subscription, ControlError> {
-        if !self.advertises(subc_control::ops::SCOPE_WATCH) {
-            return Err(ControlError::NotAdvertised(subc_control::ops::SCOPE_WATCH));
-        }
         let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel(257);
         self.pending
@@ -400,7 +391,6 @@ impl DaemonControl {
         writer: WriterSender,
         metrics: Arc<DispatchPathMetrics>,
         negotiated_ver: u8,
-        advertised_ops: Vec<String>,
         provides: Vec<ProviderRole>,
         pending: PendingControlReplies,
         first_corr: u64,
@@ -411,7 +401,6 @@ impl DaemonControl {
             speech: std::sync::OnceLock::new(),
             approval_line: Default::default(),
             negotiated_ver,
-            advertised_ops,
             provides: parking_lot::RwLock::new(provides),
             pending,
             next_corr: AtomicU64::new(first_corr),
@@ -419,16 +408,6 @@ impl DaemonControl {
             #[cfg(test)]
             panic_next_describe: std::sync::atomic::AtomicBool::new(false),
         }
-    }
-
-    pub(super) fn supports_ready_flip(&self) -> bool {
-        daemon_supports_ready_flip(&self.advertised_ops)
-    }
-
-    pub(super) fn advertises(&self, op: &str) -> bool {
-        self.advertised_ops
-            .iter()
-            .any(|advertised| advertised == op)
     }
 
     pub(super) async fn config_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
@@ -506,10 +485,6 @@ impl DaemonControl {
         #[cfg(test)]
         if self.panic_next_describe.swap(false, Ordering::Relaxed) {
             panic!("injected scope describe task panic");
-        }
-        const OP: &str = subc_protocol::scope::SCOPE_DESCRIBE_OP;
-        if !self.advertises(OP) {
-            return Err(ControlError::NotAdvertised(OP));
         }
         let _slot = self
             .describe_slots
@@ -601,9 +576,6 @@ impl DaemonControl {
         const OP: &str = "operator.confirm";
         // Match the client helper's budget, including writer backpressure.
         const TIMEOUT: Duration = Duration::from_secs(290);
-        if !self.advertises(OP) {
-            return Err(ControlError::NotAdvertised(OP).into());
-        }
         let body = OperatorConfirmRequest::new(summary, channel, epoch)
             .with_kind(Some(OperatorConfirmKind::Operation))
             .with_operation(Some(operation.into()));
@@ -663,9 +635,6 @@ impl DaemonControl {
         batch: crate::agent_commands::Batch,
     ) -> Result<(), subc_client_rs::AgentCommandsError> {
         use subc_client_rs::AgentCommandsError;
-        if !self.advertises(AGENT_COMMANDS_OP) {
-            return Err(AgentCommandsError::Unsupported);
-        }
         let body = ModuleControlRequestFromModule::AgentCommands {
             started: batch.started,
             finished: batch.finished,
@@ -692,9 +661,6 @@ impl DaemonControl {
                 let body: ErrorBody = serde_json::from_slice(&frame.body)
                     .map_err(|error| AgentCommandsError::Protocol(error.to_string()))?;
                 Err(match body.code.as_str() {
-                    "unsupported_control_frame" | "unknown_control_op" => {
-                        AgentCommandsError::Unsupported
-                    }
                     "not_supervised" | "not_registered" => AgentCommandsError::NotSupervised,
                     _ => AgentCommandsError::Refused(Box::new(body)),
                 })
@@ -812,15 +778,6 @@ impl DaemonControl {
     }
 }
 
-/// Whether the daemon can hold this module not-ready at all. A daemon that
-/// does not advertise `catalog.update` predates readiness: it ignores the
-/// manifest's `ready: false`, so there is nothing to flip and nothing to send.
-pub(super) fn daemon_supports_ready_flip(advertised_ops: &[String]) -> bool {
-    advertised_ops
-        .iter()
-        .any(|op| op == MODULE_TO_SUBC_OP_CATALOG_UPDATE)
-}
-
 /// Flip ready on the same control connection and correlation counter used by
 /// scope.describe. AFT loads root artifacts on first bind, not before the flip.
 pub(super) fn spawn(
@@ -828,12 +785,8 @@ pub(super) fn spawn(
     spawn_role: SpawnRole,
     hello_at: Instant,
     settings: Option<Arc<super::settings::Session>>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    if !control.supports_ready_flip() {
-        log::info!("readiness: daemon does not advertise catalog.update; no flip is sent");
-        return None;
-    }
-    Some(tokio::spawn(async move {
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         let flip_attempts = flip_ready_until_accepted(control.as_ref()).await;
         let report = ReadinessReport {
             role: spawn_role,
@@ -844,7 +797,7 @@ pub(super) fn spawn(
             settings.mark_ready();
         }
         log::info!("{report}");
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -907,9 +860,7 @@ mod tests {
         );
     }
 
-    pub(super) fn wire_control(
-        advertised: &[&str],
-    ) -> (
+    pub(super) fn wire_control() -> (
         DaemonControl,
         mpsc::Receiver<WriterFrame>,
         PendingControlReplies,
@@ -920,7 +871,6 @@ mod tests {
             tx,
             Arc::new(DispatchPathMetrics::new()),
             subc_protocol::PROTOCOL_VERSION,
-            advertised.iter().map(|op| (*op).to_string()).collect(),
             super::super::manifest::build_manifest().provides,
             pending.clone(),
             2,
@@ -933,81 +883,66 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn scope_describe_and_readiness_share_corrs_with_or_without_ready_flip() {
-        for catalog in [false, true] {
-            let mut ops = vec![
-                "supervisor.live_roots",
-                subc_protocol::scope::SCOPE_DESCRIBE_OP,
-            ];
-            if catalog {
-                ops.push(MODULE_TO_SUBC_OP_CATALOG_UPDATE);
+    async fn scope_describe_and_readiness_share_distinct_correlations() {
+        let (control, mut rx, pending) = wire_control();
+        let control = Arc::new(control);
+        let readiness = spawn(control.clone(), SpawnRole::PlainStart, Instant::now(), None);
+        let stamp = subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Direct,
+            "scope",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        );
+        let daemon = async {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                requests.push(
+                    tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                );
             }
-            let (control, mut rx, pending) = wire_control(&ops);
-            let control = Arc::new(control);
-            let readiness = spawn(control.clone(), SpawnRole::PlainStart, Instant::now(), None);
-            assert_eq!(readiness.is_some(), catalog);
-            let stamp = subc_protocol::scope::ScopeStamp::new(
-                subc_protocol::Principal::Direct,
-                "scope",
-                1,
-                subc_protocol::scope::ScopeKind::Head,
-            );
-            let daemon = async {
-                let expected_frames = if catalog { 2 } else { 1 };
-                let mut requests = Vec::new();
-                for _ in 0..expected_frames {
-                    requests.push(
-                        tokio::time::timeout(Duration::from_secs(1), rx.recv())
-                            .await
-                            .unwrap()
-                            .unwrap(),
-                    );
-                }
-                if catalog {
-                    assert_ne!(requests[0].header.corr, requests[1].header.corr);
-                }
-                assert_eq!(pending.len(), expected_frames);
-                for request in requests {
-                    let body: ModuleControlRequestFromModule =
-                        serde_json::from_slice(&request.body).unwrap();
-                    let response = match body {
-                        ModuleControlRequestFromModule::CatalogUpdate {
-                            ready: Some(true), ..
-                        } if catalog => ModuleControlResponseToModule::CatalogUpdate {},
-                        ModuleControlRequestFromModule::ScopeDescribe { owner, scope_ref } => {
-                            assert_eq!(owner, stamp.owner);
-                            assert_eq!(scope_ref, stamp.scope_ref);
-                            ModuleControlResponseToModule::ScopeDescribe {
-                                status: subc_protocol::scope::ScopeStatus::Live,
-                                scope_epoch: Some(1),
-                                daemon_incarnation: "daemon".into(),
-                                owner_synced: true,
-                                owner_configured: true,
-                                scope: Some(stamp.clone()),
-                            }
+            assert_ne!(requests[0].header.corr, requests[1].header.corr);
+            assert_eq!(pending.len(), 2);
+            for request in requests {
+                let body: ModuleControlRequestFromModule =
+                    serde_json::from_slice(&request.body).unwrap();
+                let response = match body {
+                    ModuleControlRequestFromModule::CatalogUpdate {
+                        ready: Some(true), ..
+                    } => ModuleControlResponseToModule::CatalogUpdate {},
+                    ModuleControlRequestFromModule::ScopeDescribe { owner, scope_ref } => {
+                        assert_eq!(owner, stamp.owner);
+                        assert_eq!(scope_ref, stamp.scope_ref);
+                        ModuleControlResponseToModule::ScopeDescribe {
+                            status: subc_protocol::scope::ScopeStatus::Live,
+                            scope_epoch: Some(1),
+                            daemon_incarnation: "daemon".into(),
+                            owner_synced: true,
+                            owner_configured: true,
+                            scope: Some(stamp.clone()),
                         }
-                        _ => panic!("unexpected request"),
-                    };
-                    assert!(pending.resolve(reply_frame(
-                        FrameType::Response,
-                        request.header.corr,
-                        serde_json::to_vec(&response).unwrap()
-                    )));
-                }
-            };
-            let (describe, ()) = tokio::join!(control.describe(&stamp), daemon);
-            assert!(describe.is_ok());
-            if let Some(readiness) = readiness {
-                readiness.await.unwrap();
+                    }
+                    _ => panic!("unexpected request"),
+                };
+                assert!(pending.resolve(reply_frame(
+                    FrameType::Response,
+                    request.header.corr,
+                    serde_json::to_vec(&response).unwrap()
+                )));
             }
-            assert!(rx.try_recv().is_err());
-            assert_eq!(pending.len(), 0);
-        }
+        };
+        let (describe, ()) = tokio::join!(control.describe(&stamp), daemon);
+        assert!(describe.is_ok());
+        readiness.await.unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(pending.len(), 0);
     }
 
     #[tokio::test]
     async fn ready_flip_resends_the_manifest_roles_with_ready_true() {
-        let (control, mut rx, pending) = wire_control(&[MODULE_TO_SUBC_OP_CATALOG_UPDATE]);
+        let (control, mut rx, pending) = wire_control();
         let daemon = async {
             let request = rx.recv().await.expect("request frame");
             assert_eq!(request.header.channel, 0);
@@ -1033,7 +968,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn abandoned_request_leaves_no_pending_entry_for_a_late_reply() {
-        let (control, mut rx, pending) = wire_control(&[MODULE_TO_SUBC_OP_CATALOG_UPDATE]);
+        let (control, mut rx, pending) = wire_control();
         let timed_out = tokio::time::timeout(Duration::from_secs(1), control.flip_ready()).await;
         assert!(timed_out.is_err());
         let request = rx.recv().await.expect("request frame");
@@ -1042,17 +977,6 @@ mod tests {
             request.header.corr,
             b"{}".to_vec(),
         )));
-    }
-
-    #[test]
-    fn ready_flip_is_sent_only_to_daemons_that_advertise_catalog_update() {
-        assert!(daemon_supports_ready_flip(&[
-            MODULE_TO_SUBC_OP_CATALOG_UPDATE.to_string()
-        ]));
-        assert!(!daemon_supports_ready_flip(&[]));
-        assert!(!daemon_supports_ready_flip(&[
-            "supervisor.live_roots".to_string()
-        ]));
     }
 }
 
@@ -1063,10 +987,7 @@ mod agent_commands_tests {
 
     #[tokio::test]
     async fn agent_commands_wire_uses_shared_correlation_and_exact_crate_bodies() {
-        let (control, mut rx, pending) = super::tests::wire_control(&[
-            "supervisor.agent_commands",
-            MODULE_TO_SUBC_OP_CATALOG_UPDATE,
-        ]);
+        let (control, mut rx, pending) = super::tests::wire_control();
         let root = AgentCommandRoot {
             pid: 42,
             start_time_ms: 1_700_000_000_123,
@@ -1128,15 +1049,14 @@ mod agent_commands_tests {
     }
 
     #[tokio::test]
-    async fn agent_commands_wire_classifies_busy_unsupported_and_permanent_refusals() {
+    async fn agent_commands_wire_classifies_busy_and_permanent_refusals() {
         for code in [
             "busy",
             "unsupported_control_frame",
             "not_supervised",
             "invalid_request",
         ] {
-            let (control, mut rx, pending) =
-                super::tests::wire_control(&["supervisor.agent_commands"]);
+            let (control, mut rx, pending) = super::tests::wire_control();
             let daemon = async {
                 let request = rx.recv().await.unwrap();
                 pending.resolve(super::tests::reply_frame(
@@ -1153,25 +1073,18 @@ mod agent_commands_tests {
             match code {
                 "busy" => assert!(error.is_retryable()),
                 "unsupported_control_frame" => {
-                    assert!(matches!(error, AgentCommandsError::Unsupported))
+                    assert!(matches!(error, AgentCommandsError::Refused(body) if body.code == code))
                 }
                 "not_supervised" => assert!(matches!(error, AgentCommandsError::NotSupervised)),
                 _ => assert!(!error.is_retryable()),
             }
             assert_eq!(pending.len(), 0);
         }
-        let (old, mut rx, _) = super::tests::wire_control(&[]);
-        assert!(matches!(
-            old.agent_commands(crate::agent_commands::Batch::default())
-                .await,
-            Err(AgentCommandsError::Unsupported)
-        ));
-        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]
     async fn agent_commands_wire_timeout_removes_shared_pending_entry() {
-        let (control, mut rx, pending) = super::tests::wire_control(&["supervisor.agent_commands"]);
+        let (control, mut rx, pending) = super::tests::wire_control();
         assert!(matches!(
             control
                 .agent_commands(crate::agent_commands::Batch::default())

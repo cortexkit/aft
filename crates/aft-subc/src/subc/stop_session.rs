@@ -1412,7 +1412,6 @@ mod tests {
             metrics.clone(),
             PROTOCOL_VERSION,
             vec![],
-            vec![],
             Default::default(),
             200,
         )));

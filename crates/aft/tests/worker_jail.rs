@@ -13,8 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use subc_protocol::session::{ModuleControlRequest, ModuleControlResponse};
 use subc_protocol::{
-    BindIdentity, Flags, Frame, FrameType, ModuleHelloAckBody, Principal, Priority, RouteTarget,
-    PROTOCOL_VERSION,
+    BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget, PROTOCOL_VERSION,
 };
 use subc_transport::{
     authenticate_server,
@@ -749,14 +748,7 @@ impl Jail {
         .unwrap();
         let hello = next_frame(&mut stream).await;
         assert_eq!(hello.header.ty, FrameType::Hello);
-        let ack = ModuleHelloAckBody {
-            negotiated_ver: PROTOCOL_VERSION,
-            subc_ops: vec![],
-            subc_capabilities: vec![],
-            storage: None,
-            machine_id: None,
-            resume_token: None,
-        };
+        let ack = aft_subc::testing::supported_service_ack();
         write_frame(
             &mut stream,
             &Frame::build(
@@ -771,6 +763,7 @@ impl Jail {
         )
         .await
         .unwrap();
+        aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
         let read_holder =
             std::sync::Arc::new(std::sync::Mutex::new(worker_gh_read::ReadHolder::default()));
         let read_router = tokio::spawn(worker_gh_read::serve(listener, read_holder.clone()));

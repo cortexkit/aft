@@ -579,7 +579,6 @@ impl RunScope {
             Arc::new(DispatchPathMetrics::new()),
             PROTOCOL_VERSION,
             vec![],
-            vec![],
             readiness::PendingControlReplies::default(),
             HELLO_CORR + 1,
         )));

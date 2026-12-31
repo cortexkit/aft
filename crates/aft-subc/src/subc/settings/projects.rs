@@ -124,11 +124,6 @@ impl Project {
                 self.handle_refusal(&mut current, executor, code).await;
                 return Ok(Fetched::Answered);
             }
-            Err(ControlError::NotAdvertised(_)) => {
-                self.handle_refusal(&mut current, executor, "not_advertised".into())
-                    .await;
-                return Ok(Fetched::Answered);
-            }
             Err(ControlError::Timeout | ControlError::ConnectionClosed) => {
                 return if matches!(*current, ViewState::Unloaded) {
                     Err("settings_request_failed")

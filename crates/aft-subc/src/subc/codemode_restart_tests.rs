@@ -82,7 +82,6 @@ impl Restart {
             writer,
             Arc::new(DispatchPathMetrics::new()),
             PROTOCOL_VERSION,
-            vec![subc_protocol::scope::SCOPE_DESCRIBE_OP.into()],
             vec![],
             replies.clone(),
             200,

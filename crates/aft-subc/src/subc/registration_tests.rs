@@ -139,7 +139,6 @@ async fn consumer_cases() {
         Arc::new(DispatchPathMetrics::new()),
         subc_protocol::PROTOCOL_VERSION,
         vec![],
-        vec![],
         pending.clone(),
         2,
     ));

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use subc_os::registration_channel::{ChildDescriptorSlots, DAEMON_PID_ENV, REGISTRATION_FD_ENV};
-use subc_protocol::{Frame, FrameType, ModuleHelloAckBody, PROTOCOL_VERSION};
+use subc_protocol::{Frame, FrameType};
 use subc_transport::authenticate_server;
 use tokio::net::UnixStream;
 
@@ -174,14 +174,7 @@ async fn registration_fake_hello_and_no_shell_inherits_channel() {
     assert!(body["manifest"]["provenance"]
         .get("launch_nonce_source")
         .is_none());
-    let ack = ModuleHelloAckBody {
-        negotiated_ver: PROTOCOL_VERSION,
-        subc_ops: vec![],
-        subc_capabilities: vec![],
-        storage: None,
-        machine_id: None,
-        resume_token: None,
-    };
+    let ack = aft_subc::testing::supported_service_ack();
     send_frame(
         &mut channel,
         Frame::build(
@@ -195,6 +188,7 @@ async fn registration_fake_hello_and_no_shell_inherits_channel() {
         .unwrap(),
     )
     .await;
+    aft_subc::testing::finish_service_startup(&mut channel, &hello).await;
     bind_route(&mut channel, &root).await;
 
     for (corr, label, background, pty) in [

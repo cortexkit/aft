@@ -34,8 +34,8 @@ use aft::config_resolve::{resolve_config, ConfigTier};
 use serde_json::{json, Value};
 use subc_protocol::session::{ModuleControlRequest, ModuleControlResponse};
 use subc_protocol::{
-    BindIdentity, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Principal,
-    Priority, RouteTarget, PROTOCOL_VERSION,
+    BindIdentity, Flags, Frame, FrameType, ModuleHelloBody, Principal, Priority, RouteTarget,
+    PROTOCOL_VERSION,
 };
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
 use subc_transport::{authenticate_server, read_frame, write_frame};
@@ -1913,19 +1913,13 @@ async fn accept_module(listener: &TcpListener) -> TcpStream {
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: Vec::new(),
-                subc_capabilities: Vec::new(),
-                storage: None,
-                machine_id: None,
-                resume_token: None,
-            })
-            .expect("hello ack body"),
+            serde_json::to_vec(&aft_subc::testing::supported_service_ack())
+                .expect("hello ack body"),
         )
         .expect("hello ack frame"),
     )
     .await;
+    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
     stream
 }
 

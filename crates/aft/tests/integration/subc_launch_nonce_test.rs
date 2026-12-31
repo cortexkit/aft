@@ -11,6 +11,7 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use aft_subc::testing::{finish_service_startup, supported_service_ack};
 use serde_json::{json, Value};
 use subc_os::launch_nonce::{LaunchNonceHandoff, LAUNCH_NONCE_FD_ENV};
 use subc_protocol::{
@@ -77,7 +78,7 @@ fn spawn_module_with_pipe_nonce(
     }
 }
 
-async fn accept_module_hello(listener: &TcpListener) -> (TcpStream, ModuleHelloBody) {
+async fn accept_module_hello(listener: &TcpListener) -> (TcpStream, Frame) {
     // A loaded CI runner can take well over 10 s to start a debug `aft --subc`.
     let (mut stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
         .await
@@ -112,29 +113,23 @@ async fn accept_module_hello(listener: &TcpListener) -> (TcpStream, ModuleHelloB
         hello.body.ends_with(suffix.as_bytes()),
         "legacy HELLO wire envelope changed"
     );
-    let body: ModuleHelloBody = serde_json::from_slice(&hello.body).expect("hello body");
+    (stream, hello)
+}
+
+async fn acknowledge(stream: &mut TcpStream, hello: &Frame, ack: &ModuleHelloAckBody) {
     send_frame(
-        &mut stream,
+        stream,
         Frame::build(
             FrameType::HelloAck,
             control_flags(),
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: Vec::new(),
-                subc_capabilities: Vec::new(),
-                storage: None,
-                machine_id: None,
-                resume_token: None,
-            })
-            .expect("hello ack body"),
+            serde_json::to_vec(ack).expect("hello ack body"),
         )
         .expect("hello ack frame"),
     )
     .await;
-    (stream, body)
 }
 
 fn assert_clean_child(label: &str, output: &str) {
@@ -167,7 +162,10 @@ fn subc_module_reads_the_pipe_nonce_and_no_child_inherits_it() {
 
         let mut module =
             spawn_module_with_pipe_nonce(&conn_path, config_home.path(), data_home.path());
-        let (mut stream, hello) = accept_module_hello(&listener).await;
+        let (mut stream, frame) = accept_module_hello(&listener).await;
+        acknowledge(&mut stream, &frame, &supported_service_ack()).await;
+        finish_service_startup(&mut stream, &frame).await;
+        let hello: ModuleHelloBody = serde_json::from_slice(&frame.body).expect("hello body");
 
         assert_eq!(
             hello.launch_nonce.as_deref(),
@@ -262,4 +260,59 @@ fn subc_module_reads_the_pipe_nonce_and_no_child_inherits_it() {
         let exit = module.wait_for_exit("module graceful shutdown");
         assert!(exit.success(), "module exit status: {exit}");
     });
+}
+
+#[tokio::test]
+async fn service_requirements_shipped_module_stays_not_ready_without_each_settings_capability() {
+    for missing in [
+        "config.gate",
+        "config.settings/v1",
+        "config.settings.projects/v1",
+    ] {
+        let storage = tempfile::tempdir().unwrap();
+        let conn = tempfile::tempdir().unwrap();
+        let config_home = tempfile::tempdir().unwrap();
+        let data_home = tempfile::tempdir().unwrap();
+        write_user_config(config_home.path(), storage.path());
+        let listener = write_connection_file(conn.path()).await;
+        let mut module = spawn_module_with_pipe_nonce(
+            &conn.path().join("subc-connection.json"),
+            config_home.path(),
+            data_home.path(),
+        );
+        let (mut stream, hello) = accept_module_hello(&listener).await;
+        let body: ModuleHelloBody = serde_json::from_slice(&hello.body).unwrap();
+        assert_eq!(body.manifest.ready, Some(false));
+        let mut ack = supported_service_ack();
+        ack.subc_capabilities.retain(|cap| cap != missing);
+        acknowledge(&mut stream, &hello, &ack).await;
+
+        for corr in [100, 101] {
+            send_frame(
+                &mut stream,
+                Frame::build(
+                    FrameType::Request,
+                    control_flags(),
+                    0,
+                    0,
+                    corr,
+                    br#"{"op":"health.check"}"#.to_vec(),
+                )
+                .unwrap(),
+            )
+            .await;
+            let response = read_any_frame_timeout(&mut stream, "too-old service health").await;
+            assert_eq!(
+                (response.header.ty, response.header.corr),
+                (FrameType::Response, corr)
+            );
+            let health: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(health["status"], "degraded");
+            assert_eq!(health["summary"], "Some parts of Agent Foundational Toolkit need a newer CortexKit. Files, search and commands work. Update it: `ck upgrade`");
+            assert!(health["detail"].as_str().unwrap().contains(missing));
+            assert!(health["causes"].to_string().contains("service_too_old"));
+        }
+        assert!(module.child.try_wait().unwrap().is_none());
+        send_connection_goodbye(&mut stream).await;
+    }
 }

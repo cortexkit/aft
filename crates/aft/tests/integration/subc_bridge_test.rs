@@ -23,12 +23,10 @@ use aft::subc::{
 };
 use serde_json::{json, Value};
 use subc_protocol::manifest::ProviderRole;
-use subc_protocol::session::{
-    HealthReport, ModuleControlRequest, ModuleControlResponse, MODULE_TO_SUBC_OP_CATALOG_UPDATE,
-};
+use subc_protocol::session::{HealthReport, ModuleControlRequest, ModuleControlResponse};
 use subc_protocol::{
-    BindIdentity, ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody,
-    Principal, Priority, RouteTarget, PROTOCOL_VERSION,
+    BindIdentity, ErrorBody, Flags, Frame, FrameType, ModuleHelloBody, Principal, Priority,
+    RouteTarget, PROTOCOL_VERSION,
 };
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
 use subc_transport::{authenticate_server, read_frame as read_subc_frame, write_frame};
@@ -45,7 +43,7 @@ mod readiness;
 mod repeat_breaker;
 mod worker_wait_limit;
 use readiness::personal;
-use readiness::{ack_catalog_update, empty_hello_ack, read_ready_catalog_update};
+use readiness::{ack_catalog_update, read_ready_catalog_update, supported_hello_ack};
 
 static BRIDGE_STATE: OnceLock<Mutex<Option<Arc<BridgeState>>>> = OnceLock::new();
 static BRIDGE_TEST_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
@@ -1702,11 +1700,12 @@ async fn complete_initial_attach(
             0,
             0,
             hello.header.corr,
-            empty_hello_ack(),
+            supported_hello_ack(),
         )
         .expect("hello ack frame"),
     )
     .await;
+    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
     send_connection_goodbye(&mut stream).await;
 }
 
@@ -3349,11 +3348,12 @@ async fn drive_s1_rejection_daemon(
             0,
             0,
             hello.header.corr,
-            empty_hello_ack(),
+            supported_hello_ack(),
         )
         .expect("hello ack frame"),
     )
     .await;
+    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
 
     // An mcp:* front binds a route with a CLEAN config (no marker).
     let bind = {
@@ -3551,29 +3551,18 @@ async fn drive_readiness_daemon(
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: vec![
-                    MODULE_TO_SUBC_OP_CATALOG_UPDATE.to_string(),
-                    "supervisor.live_roots".to_string(),
-                ],
-                subc_capabilities: Vec::new(),
-                storage: None,
-                machine_id: None,
-                resume_token: None,
-            })
-            .expect("hello ack body"),
+            supported_hello_ack(),
         )
         .expect("hello ack frame"),
     )
     .await;
+    aft_subc::testing::serve_initial_settings(&mut stream).await;
 
     // The ready catalog keeps every HELLO role, tool and metadata field,
     // including `delete` and `move`, which plugin routes disable by default.
     let expected_roles = hello_body.manifest.provides;
 
-    // The first request must be the ready flip, not a live-root query.
-    // Refuse the flip once to exercise the retry.
+    // Refuse the ready flip once to exercise the retry.
     let mut flip_corrs = Vec::new();
     for attempt in 0..2 {
         let (corr, provides) = read_ready_catalog_update(&mut stream).await;
@@ -3589,6 +3578,7 @@ async fn drive_readiness_daemon(
         }
     }
     assert_ne!(flip_corrs[0], flip_corrs[1], "each retry is a new request");
+    readiness::wait_for_settings_ready(&mut stream).await;
 
     // Sessions bind as before.
     let bind = {
@@ -3669,7 +3659,7 @@ pub(super) async fn open_fake_daemon_session_with_ops(
     input: FakeDaemonInput,
     advertised_ops: &[&str],
 ) -> (FakeDaemonSession, ModuleHelloBody) {
-    readiness::open_fake_daemon_session_with_features(input, advertised_ops, &[]).await
+    readiness::open_fake_daemon_session_starting(input, advertised_ops, false).await
 }
 
 pub(super) async fn open_fake_daemon_session(input: FakeDaemonInput) -> FakeDaemonSession {
@@ -6686,11 +6676,12 @@ async fn open_status_bar_module(input: &FakeDaemonInput) -> tokio::net::TcpStrea
             0,
             0,
             hello.header.corr,
-            empty_hello_ack(),
+            supported_hello_ack(),
         )
         .expect("hello ack frame"),
     )
     .await;
+    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
     send_route_bind(&mut stream, 1, 10, &input.root1).await;
     loop {
         let frame = read_frame_timeout(&mut stream, "RouteBindAck").await;
@@ -9350,11 +9341,12 @@ async fn drive_malformed_fed_harness_bind_production_daemon(
             0,
             0,
             hello.header.corr,
-            empty_hello_ack(),
+            supported_hello_ack(),
         )
         .expect("hello ack frame"),
     )
     .await;
+    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
 
     let bind = {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {

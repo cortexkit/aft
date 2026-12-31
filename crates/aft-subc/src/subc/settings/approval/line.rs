@@ -1,10 +1,9 @@
 //! Over which connection AFT asks the service about settings approval.
 //!
-//! The service answers these questions only to a caller whose user account it
-//! can see. Services before core 0.25.47 don't see it on the connection that
-//! AFT inherits at its start and refuse them there with `owner_required`. They
-//! see it on a client connection over the local socket, so AFT then opens one
-//! and keeps it as long as its own connection.
+//! An inherited registration channel may read these settings directly. A
+//! module attached over TCP can get `owner_required` instead. The service
+//! can observe the user account on a local client socket, so AFT retries there
+//! when it has an identity it can present.
 
 use super::*;
 use subc_client_rs::{ConsumerOptions, SubcConsumer};

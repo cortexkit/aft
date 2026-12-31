@@ -35,7 +35,6 @@ route capability review before a production trust root is installed:
 | --- | --- | --- |
 | `packages/aft-cli/src/lib/github.ts` | `gh issue create` | governed action and seam capability, or retire interactive filing |
 | `scripts/wait-release.sh` | `gh auth status`, `gh run cancel` | mechanical/admin declaration after operator review |
-| `scripts/fetch-subc-core.sh` | `gh release download` | mechanical declaration after supply-chain review |
 | `.github/workflows/bump-opencode.yml` | `gh pr create` | governed/admin declaration for the CI App identity |
 | `.github/workflows/discord-release.yml` and `release.yml` | `gh release view`, `gh workflow run` | mechanical/governed declaration after release-flow review |
 

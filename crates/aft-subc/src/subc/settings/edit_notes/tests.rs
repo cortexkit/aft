@@ -14,14 +14,13 @@ struct Service {
 }
 
 impl Service {
-    fn start(ops: &[&str]) -> Self {
+    fn start() -> Self {
         let (writer, written) = mpsc::channel(16);
         let replies = readiness::PendingControlReplies::default();
         let control = Arc::new(readiness::DaemonControl::new(
             writer,
             Arc::new(DispatchPathMetrics::new()),
             PROTOCOL_VERSION,
-            ops.iter().map(|op| (*op).to_owned()).collect(),
             vec![],
             replies.clone(),
             2,
@@ -83,18 +82,14 @@ const PROTECTION_LINE: &str = "Settings protection is on. If this change needs a
 
 impl Service {
     async fn watch_protection(&mut self) -> (super::super::approval::ApprovalWatch, u64) {
-        let watch = super::super::approval::ApprovalWatch::start(
-            (true, true),
-            &self.ctx.app(),
-            &self.control,
-            None,
-        );
+        let watch =
+            super::super::approval::ApprovalWatch::start(&self.ctx.app(), &self.control, None);
         let (corr, body) = self.request().await;
         assert_eq!(body, json!({"op": "config.watch", "modules": ["aft"]}));
         (watch, corr)
     }
 
-    async fn announce_protection(&self, corr: u64, on: bool) {
+    async fn announce_protection(&mut self, corr: u64, on: bool) {
         let body = json!({"op": "config.watch", "event": "resync", "modules": [], "stamped": on});
         let frame = Frame::build(
             FrameType::StreamData,
@@ -107,8 +102,16 @@ impl Service {
         .unwrap();
         assert!(self.replies.resolve(frame));
         let approval = self.ctx.app().settings_approval().unwrap();
+        let (corr, request) = self.request().await;
+        assert_eq!(request["op"], "config.status");
+        let mut status = subc_control::config::ConfigStatus::default();
+        status.state = if on { "active" } else { "unstamped" }.into();
+        status.approval = on.then(|| subc_control::config::ConfigApproval::new(true, None));
+        let body = serde_json::to_vec(&json!({"op":"config.status", "status":status})).unwrap();
+        let reply = Frame::build(FrameType::Response, control_flags(), 0, 0, corr, body).unwrap();
+        assert!(self.replies.resolve(reply));
         tokio::time::timeout(Duration::from_secs(30), async {
-            while approval.announced_on() != on {
+            while approval.project_settings_protected() != Some(on) {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })
@@ -154,7 +157,7 @@ impl Service {
 
 #[tokio::test]
 async fn settings_protection_result_only_follows_an_attributed_change_and_daemon_state() {
-    let mut service = Service::start(&[EDIT_NOTE]);
+    let mut service = Service::start();
     let (_watch, corr) = service.watch_protection().await;
     let folder = service._dir.path().join(".cortexkit");
     std::fs::create_dir(&folder).unwrap();
@@ -251,7 +254,7 @@ fn note(by: By) -> Note {
 
 #[tokio::test]
 async fn settings_note_names_the_agent() {
-    let mut service = Service::start(&[EDIT_NOTE]);
+    let mut service = Service::start();
     let identity = service.with_scope(head("agent_a"));
     service.report(&identity, note(By::Tool));
     let (corr, body) = service.request().await;
@@ -280,7 +283,7 @@ async fn settings_note_names_the_agent() {
 
 #[tokio::test]
 async fn settings_note_of_a_worker_names_its_head() {
-    let mut service = Service::start(&[EDIT_NOTE]);
+    let mut service = Service::start();
     let identity = service.with_scope(worker());
     // Its head isn't known yet, so this one names nobody and isn't sent.
     service.report(&identity, note(By::Tool));
@@ -303,7 +306,7 @@ async fn settings_note_of_a_worker_names_its_head() {
 
 #[tokio::test]
 async fn settings_note_of_a_session_without_an_agent_names_none() {
-    let mut service = Service::start(&[EDIT_NOTE]);
+    let mut service = Service::start();
     service.report(&service.identity, note(By::Tool));
     let (_, body) = service.request().await;
     assert!(body.get("agent_id").is_none());
@@ -316,12 +319,9 @@ async fn settings_note_of_a_session_without_an_agent_names_none() {
 }
 
 #[tokio::test]
-async fn settings_calls_are_recorded_only_for_a_service_that_takes_notes() {
-    let service = Service::start(&["config.modules"]);
+async fn settings_notes_require_a_trusted_caller_and_a_live_connection() {
     let trusted = BindTrust::FirstParty;
-    assert!(record(&service.ctx, &service.identity, trusted).is_none());
-
-    let mut service = Service::start(&[EDIT_NOTE]);
+    let mut service = Service::start();
     assert!(record(&service.ctx, &service.identity, trusted).is_some());
     let untrusted = record(&service.ctx, &service.identity, BindTrust::Untrusted);
     assert!(untrusted.is_none());
@@ -334,7 +334,7 @@ async fn settings_calls_are_recorded_only_for_a_service_that_takes_notes() {
 
 #[tokio::test]
 async fn settings_notes_never_wait_for_the_service() {
-    let mut service = Service::start(&[EDIT_NOTE]);
+    let mut service = Service::start();
     let started = Instant::now();
     // The service answers nothing.
     for _ in 0..WAITING * 3 {

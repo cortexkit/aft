@@ -6,6 +6,7 @@ use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use subc_protocol::scope::ScopeStamp;
+use subc_protocol::ModuleHelloAckBody;
 
 #[derive(Default)]
 pub(super) struct ReadHolder {

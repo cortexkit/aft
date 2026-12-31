@@ -60,7 +60,7 @@ impl Fixture {
         )));
         let executor = Arc::new(Executor::new());
         assert!(executor.register_actor(root.clone(), ctx.clone()));
-        let (control, pending, frames) = control(&["scope.describe", "scope.watch"]);
+        let (control, pending, frames) = control();
         let metrics = control.metrics.clone();
         let runs = Arc::new(run_scope::RunScopes::new(control.clone()));
         let watched_runs = runs.clone();
@@ -221,7 +221,7 @@ async fn prefrontal_scope_watch_holds_unconfigured_owner_until_confirmed_end() {
     let old = named("prefrontal");
     // The saved-grant sweep can ask about the same owner/ref as the watch
     // worker. Give it its own writer so its reply cannot stand in for a poll.
-    let (sweep_control, sweep_pending, mut sweep_frames) = control(&["scope.describe"]);
+    let (sweep_control, sweep_pending, mut sweep_frames) = control();
     let (start_sweep, sweep_start) = tokio::sync::oneshot::channel();
     let mut f = Fixture::new(
         &old,

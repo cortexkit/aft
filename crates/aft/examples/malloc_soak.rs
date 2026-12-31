@@ -1,5 +1,8 @@
 //! Isolated macOS allocation experiment; see docs/investigations/daemon-malloc-small-2026-09.md.
 //! The broker speaks the production subc transport to a separate AFT child.
+#[path = "../../aft-subc/src/testing/service_startup.rs"]
+mod service_startup;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -9,8 +12,7 @@ use std::{
 };
 use subc_protocol::session::ModuleControlRequest;
 use subc_protocol::{
-    BindIdentity, Flags, Frame, FrameType, ModuleHelloAckBody, Principal, Priority, RouteTarget,
-    PROTOCOL_VERSION,
+    BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget, PROTOCOL_VERSION,
 };
 use subc_transport::{
     authenticate_server,
@@ -199,7 +201,8 @@ fn main() {
         let hello = read_frame(&mut stream).await.unwrap().unwrap();
         assert_eq!(hello.header.ty, FrameType::Hello);
         write_frame(&mut stream, &Frame::build(FrameType::HelloAck, Flags::new(false, Priority::Passive, false), 0, 0, hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {negotiated_ver:PROTOCOL_VERSION, subc_ops:vec![], subc_capabilities:vec![], storage:None, machine_id:None, resume_token:None}).unwrap()).unwrap()).await.unwrap();
+            serde_json::to_vec(&service_startup::supported_service_ack()).unwrap()).unwrap()).await.unwrap();
+        service_startup::finish_service_startup(&mut stream, &hello).await;
         let mut corr = 100;
         bind(&mut stream, 100, &root, RouteTarget::ManagementSurface {module_id:"aft".into()}, &mut corr, &out).await;
         request(&mut stream, 100, &mut corr, json!({"op":"memory.census"}), &out).await;

@@ -671,16 +671,6 @@ impl Watches {
             if shard.keys.is_empty() || shard.task.is_some() || shard.retry_at > now {
                 continue;
             }
-            if !control.advertises(subc_control::ops::SCOPE_WATCH) {
-                shard.handoff_until = None;
-                if !self.warned_fallback {
-                    log::warn!("scope.watch unavailable; falling back to scope polling");
-                    self.warned_fallback = true;
-                    self.health.fallbacks += 1;
-                }
-                shard.retry_at = tokio::time::Instant::now() + interval;
-                continue;
-            }
             self.next_generation += 1;
             shard.generation = self.next_generation;
             let generation = shard.generation;

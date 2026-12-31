@@ -244,11 +244,7 @@ impl Tracker {
         if !self.owners.contains_key(&selector) {
             self.enroll(stamp);
         }
-        if self.owners[&selector] != pairing(stamp)
-            || !self
-                .control
-                .advertises(subc_protocol::scope::SCOPE_DESCRIBE_OP)
-        {
+        if self.owners[&selector] != pairing(stamp) {
             return Lifetime::default();
         }
         if self.ended.contains(&stamp_key(stamp)) {
@@ -337,7 +333,6 @@ pub(in crate::subc) fn test_tracker() -> (
         writer,
         Arc::new(DispatchPathMetrics::new()),
         PROTOCOL_VERSION,
-        vec![subc_protocol::scope::SCOPE_DESCRIBE_OP.into()],
         vec![],
         pending.clone(),
         HELLO_CORR + 1,

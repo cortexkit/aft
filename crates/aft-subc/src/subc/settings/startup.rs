@@ -1,12 +1,8 @@
 use super::super::health::causes;
 use super::*;
 use cortexkit_causes::{Causes, StaticCauseDefinition};
-use subc_protocol::session::{
-    HealthAnswer, HealthReport, HealthStatus, MODULE_CONTROL_OP_HEALTH_CHECK,
-};
+use subc_protocol::session::{HealthAnswer, HealthReport, HealthStatus};
 use subc_transport::read_frame;
-
-pub const PROJECT_SETTINGS_CAPABILITY: &str = "config.settings.projects/v1";
 
 pub(super) enum FirstViewError {
     Waiting(Waiting),
@@ -117,89 +113,11 @@ fn first_reply<R>(
     }
 }
 
-pub(in crate::subc) struct LegacySettings {
-    _watch: Option<crate::config_live::ConfigFileWatch>,
-}
-
-impl LegacySettings {
-    pub(in crate::subc) fn watch(
-        path: Option<&Path>,
-        ctx: &Arc<AppContext>,
-        executor: &Arc<Executor>,
-        control: &readiness::DaemonControl,
-    ) -> Self {
-        if path.is_none() {
-            crate::config_live::reload_file_history(ctx, None);
-        }
-        let _watch = path.map(|path| {
-            let ctx = ctx.clone();
-            let executor = Arc::downgrade(executor);
-            let registry = control.metrics.text_overrides.clone();
-            let watched = path.to_path_buf();
-            let reload = move || {
-                crate::config_live::reload_file_history(&ctx, Some(watched.clone()));
-                match crate::subc_config::catalog_user_config(Some(&watched)) {
-                    Ok(config) => {
-                        registry.configure(&config);
-                        if ctx.config_unpinned().index.roots != config.index.roots {
-                            publish_process_roots(&ctx, &config);
-                        }
-                    }
-                    Err(reason) => {
-                        tracing::warn!(path = %watched.display(), error = %reason, "subc catalog could not reload user settings")
-                    }
-                }
-                if let Some(executor) = executor.upgrade() {
-                    crate::config_live::request_reload_for_roots(&executor.actor_contexts());
-                }
-            };
-            reload();
-            crate::config_live::start_process_user_config_watch(path.to_path_buf(), reload)
-        });
-        Self { _watch }
-    }
-}
-
 pub(in crate::subc) struct Hello {
     pub(in crate::subc) ack: Option<ModuleHelloAckBody>,
     pub(in crate::subc) provides: Vec<subc_protocol::manifest::ProviderRole>,
     pub(in crate::subc) rich_ui: rich_ui::session::ProofCapabilities,
     pub(in crate::subc) at: tokio::time::Instant,
-}
-
-impl Hello {
-    /// Whether the service has settings approval at all, and whether it tells
-    /// if approval is on.
-    pub(in crate::subc) fn settings_approval(&self) -> (bool, bool) {
-        let supports = |name| {
-            self.ack
-                .as_ref()
-                .is_some_and(|ack| ack.subc_capabilities.iter().any(|cap| cap == name))
-        };
-        (
-            supports(CONFIG_GATE_CAPABILITY),
-            supports(super::approval::WATCH_CAPABILITY),
-        )
-    }
-
-    pub(in crate::subc) fn settings_modes(&self, manage_settings: bool) -> (bool, bool) {
-        let supports = |name| {
-            self.ack
-                .as_ref()
-                .is_some_and(|ack| ack.subc_capabilities.iter().any(|cap| cap == name))
-        };
-        let gated = manage_settings && supports(CONFIG_GATE_CAPABILITY);
-        let project_views = gated && supports(PROJECT_SETTINGS_CAPABILITY);
-        if gated {
-            let state = if project_views {
-                "user_and_project_views"
-            } else {
-                "user_view_only"
-            };
-            tracing::info!(state, "subc attach selected a daemon settings mode");
-        }
-        (gated, project_views)
-    }
 }
 
 pub(in crate::subc) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -271,7 +189,7 @@ pub(in crate::subc) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unp
         },
     };
     rich_ui::records::refresh_root_computer(ack.as_ref().and_then(|ack| ack.machine_id.as_deref()));
-    // A malformed acknowledgement cannot establish whether the daemon supports config.gate.
+    // Managed settings require a decodable acknowledgement.
     if manage_settings && ack.is_none() {
         return Err(SubcError::UnexpectedFrame {
             ty: FrameType::HelloAck,
@@ -288,29 +206,20 @@ pub(in crate::subc) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unp
 pub(in crate::subc) async fn wait_for_first_view(
     control: &readiness::DaemonControl,
     ctx: &Arc<AppContext>,
-    (user_path, project_views): (Option<&Path>, bool),
+    user_path: Option<&Path>,
     reader: &mut mpsc::Receiver<Result<DecodedFrame, SubcError>>,
     replies: &readiness::PendingControlReplies,
     writer: &WriterSender,
     metrics: &DispatchPathMetrics,
 ) -> Result<Result<Arc<Session>, ModuleLoopExit>, SubcError> {
     let declaration = declaration(user_path);
-    drive_first_view(
-        control,
-        ctx,
-        (declaration, project_views),
-        reader,
-        replies,
-        writer,
-        metrics,
-    )
-    .await
+    drive_first_view(control, ctx, declaration, reader, replies, writer, metrics).await
 }
 
 pub(super) async fn drive_first_view(
     control: &readiness::DaemonControl,
     ctx: &Arc<AppContext>,
-    (declaration, project_views): (Option<(ConfigDeclareRequest, Schema)>, bool),
+    declaration: Option<(ConfigDeclareRequest, Schema)>,
     reader: &mut mpsc::Receiver<Result<DecodedFrame, SubcError>>,
     replies: &readiness::PendingControlReplies,
     writer: &WriterSender,
@@ -455,15 +364,9 @@ pub(super) async fn drive_first_view(
             .map_err(|_| Waiting::CatalogUnavailable)?
             .map_err(|_| Waiting::CatalogUnavailable)?;
             let session = Arc::new(
-                Session::new(
-                    schema.clone(),
-                    ctx.clone(),
-                    tier,
-                    view.clone(),
-                    project_views && !local,
-                )
-                .with_user_file(input.user_file.clone(), file_notice)
-                .with_local_file(local),
+                Session::new(schema.clone(), ctx.clone(), tier, view.clone(), !local)
+                    .with_user_file(input.user_file.clone(), file_notice)
+                    .with_local_file(local),
             );
             let startup_ctx = ctx.clone();
             let user = session.user().clone();
@@ -566,47 +469,17 @@ pub(super) async fn pre_ready_reply(
             return Ok(Some(reply));
         }
     }
-    let (kind, body) = match frame.header.ty {
-        FrameType::Ping if frame.header.channel == 0 => (FrameType::Pong, Vec::new()),
-        FrameType::Request => {
-            let health_check = frame.header.channel == 0
-                && serde_json::from_slice::<Value>(&frame.body)
-                    .is_ok_and(|body| body["op"] == MODULE_CONTROL_OP_HEALTH_CHECK);
-            if health_check {
-                let (summary, cause) = error.health_summary();
-                let report = HealthReport {
-                    status: HealthStatus::Degraded,
-                    detail: Some(error.health_detail()),
-                    metrics: Some(json!({"settings": {"ready": false, "reason": error.reason()}})),
-                    summary: Some(summary.into()),
-                };
-                let answer =
-                    HealthAnswer::new(report).with_causes(Some(Causes::from(causes::make(cause))));
-                (
-                    FrameType::Response,
-                    serde_json::to_vec(&answer).map_err(SubcError::Json)?,
-                )
-            } else {
-                (
-                    FrameType::Error,
-                    serde_json::to_vec(&ErrorBody::new("module_warming", "module is warming"))
-                        .map_err(SubcError::Json)?,
-                )
-            }
-        }
-        _ => return Ok(None),
-    };
-    Frame::build_with_version(
-        frame.header.ver,
-        kind,
-        frame.header.flags,
-        frame.header.channel,
-        frame.header.epoch,
-        frame.header.corr,
-        body,
-    )
-    .map(Some)
-    .map_err(SubcError::FrameBuild)
+    service_requirements::pre_ready_control_reply(frame, || {
+        let (summary, cause) = error.health_summary();
+        let report = HealthReport {
+            status: HealthStatus::Degraded,
+            detail: Some(error.health_detail()),
+            metrics: Some(json!({"settings": {"ready": false, "reason": error.reason()}})),
+            summary: Some(summary.into()),
+        };
+        let answer = HealthAnswer::new(report).with_causes(Some(Causes::from(causes::make(cause))));
+        serde_json::to_vec(&answer).map_err(SubcError::Json)
+    })
 }
 
 pub(in crate::subc) fn initialize_storage(app: Arc<App>, storage_dir: &Path) {
@@ -621,10 +494,4 @@ pub(in crate::subc) fn initialize_task_cleanup(ctx: &AppContext, storage_dir: &P
         Duration::from_secs(ctx.config().bash.linux_scope_max_runtime_secs),
     );
     ctx.bash_background().start_task_scope_cleanup(storage_dir);
-}
-
-pub(in crate::subc) fn legacy_catalog(control: &readiness::DaemonControl) {
-    // The ready flip publishes these roles in the same update. The catalog
-    // lists every tool; dispatch refuses a tool a plugin route disabled.
-    control.set_catalog(build_manifest_without(&[]).provides);
 }

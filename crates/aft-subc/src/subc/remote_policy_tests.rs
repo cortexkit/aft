@@ -3119,15 +3119,7 @@ async fn exec_remote_module_loop_captures_its_authenticated_daemon_endpoint() {
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: vec![],
-                subc_capabilities: vec![],
-                storage: None,
-                machine_id: None,
-                resume_token: None,
-            })
-            .unwrap(),
+            serde_json::to_vec(&service_requirements::supported_service_ack()).unwrap(),
         )
         .unwrap();
         subc_transport::write_frame(&mut peer, &ack).await.unwrap();

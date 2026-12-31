@@ -187,9 +187,10 @@ async fn reply(stream: &mut TcpStream, corr: u64, ready: &mut Option<bool>) -> F
         let frame = read_any_frame_timeout(stream, "damaged database reply").await;
         if frame.header.ty == FrameType::Request && frame.header.channel == 0 {
             let body: Value = serde_json::from_slice(&frame.body).unwrap();
-            assert_eq!(body["op"], "catalog.update");
-            *ready = body["ready"].as_bool();
-            ack_catalog_update(stream, frame.header.corr).await;
+            if body["op"] == "catalog.update" {
+                *ready = body["ready"].as_bool();
+                ack_catalog_update(stream, frame.header.corr).await;
+            }
         } else if frame.header.corr == corr
             && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
         {
@@ -232,18 +233,19 @@ struct Session {
 impl Session {
     async fn start(fixture: &Fixture) -> Self {
         let (module, listener, key, daemon_id) = spawn_module(fixture).await;
-        let (stream, hello) = tokio::time::timeout(
+        let (mut stream, hello) = tokio::time::timeout(
             DEADLINE,
             accept_fake_module(
                 &listener,
                 &key,
                 &daemon_id,
                 &["scope.describe", "catalog.update"],
-                &[],
+                true,
             ),
         )
         .await
         .expect("the module registers");
+        aft_subc::testing::serve_initial_settings(&mut stream).await;
         Self {
             module,
             stream,
