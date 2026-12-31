@@ -1,4 +1,5 @@
-use std::ffi::OsStr;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +16,28 @@ use crate::{process::MAX_ANSWER_BYTES, DocumentError, DocumentText, Format};
 
 pub(crate) type Cached = Result<Arc<DocumentText>, DocumentError>;
 const MAX_CACHE_BYTES: u64 = 2 << 30;
+const TRIM_INTERVAL_BYTES: u64 = 128 << 20;
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const READER_ENDED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Compressed bytes written since this process last tried to trim each root.
+#[derive(Default)]
+pub(crate) struct Writes(HashMap<PathBuf, u64>);
+
+impl Writes {
+    fn should_trim(&mut self, root: &Path, written: u64) -> bool {
+        if let Some(total) = self.0.get_mut(root) {
+            *total = total.saturating_add(written);
+            if *total < TRIM_INTERVAL_BYTES {
+                return false;
+            }
+            *total = 0;
+        } else {
+            self.0.insert(root.to_owned(), 0);
+        }
+        true
+    }
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Key {
@@ -69,22 +91,32 @@ impl Key {
             serde_json::from_reader(&mut input).ok()?;
         if input.get_ref().limit() == 0
             || result.as_ref().is_ok_and(|text| text.format != self.format)
-            || !is_lasting(&result)
+            || !is_cacheable(&result)
         {
             return None;
         }
-        mark_recent(&dir, name, metadata.modified().ok());
+        let modified = metadata.modified().ok();
+        if matches!(result, Err(DocumentError::ReaderEnded { .. })) {
+            // A timeout may be caused by load rather than by these bytes.
+            // Leave this clock at the write time so repeated reads can't
+            // postpone the next attempt.
+            if modified?.elapsed().unwrap_or_default() >= READER_ENDED_TTL {
+                return None;
+            }
+        } else {
+            mark_recent(&dir, name, modified);
+        }
         Some(result.map(Arc::new))
     }
 
-    pub(crate) fn put(&self, result: &Cached) {
-        if is_lasting(result) {
+    pub(crate) fn put(&self, result: &Cached, writes: &mut Writes) {
+        if is_cacheable(result) {
             // A missing or unwritable cache must not lose the answer in hand.
-            let _ = self.write(result, MAX_CACHE_BYTES);
+            let _ = self.write(result, MAX_CACHE_BYTES, writes);
         }
     }
 
-    fn write(&self, result: &Cached, budget: u64) -> io::Result<()> {
+    fn write(&self, result: &Cached, budget: u64, writes: &mut Writes) -> io::Result<()> {
         let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
         serde_json::to_writer(&mut gz, &result.as_ref().map(Arc::as_ref))?;
         let bytes = gz.finish()?;
@@ -104,10 +136,9 @@ impl Key {
             }
             file => file?,
         };
-        // One budget across all AFT processes. Readers don't need this lock:
-        // a writer publishes by rename and eviction only removes whole files.
+        // Serialize publication with trimming in other AFT processes. Readers
+        // don't need this lock: rename publishes whole files.
         lock.lock()?;
-        make_room(&root, &shard, &name, budget - bytes.len() as u64)?;
         let dir = root.open_dir_at(OsStr::new(&shard))?;
         atomic_replace_with_hooks(
             &dir,
@@ -115,11 +146,17 @@ impl Key {
             &bytes,
             ReplaceSync::None,
             &mut NoReplaceHooks,
-        )
+        )?;
+        // A little overshoot is cheaper than scanning the entire cache after
+        // every document, especially when small results arrive together.
+        if writes.should_trim(&self.root, bytes.len() as u64) {
+            trim(&root, budget)?;
+        }
+        Ok(())
     }
 }
 
-fn is_lasting<T>(result: &Result<T, DocumentError>) -> bool {
+fn is_cacheable<T>(result: &Result<T, DocumentError>) -> bool {
     !matches!(result, Err(DocumentError::NotSupported))
 }
 
@@ -130,7 +167,11 @@ fn mark_recent(dir: &PinnedDir, name: &OsStr, modified: Option<SystemTime>) {
         .is_some_and(|age| age >= TOUCH_INTERVAL)
     {
         if let Ok(file) = dir.open_file(name, true) {
-            let _ = file.set_modified(now);
+            // A writer may have replaced what we read, possibly with an
+            // error whose time must not be changed.
+            if file.metadata().and_then(|m| m.modified()).ok() == modified {
+                let _ = file.set_modified(now);
+            }
         }
     }
 }
@@ -151,12 +192,7 @@ fn is_entry(name: &str, shard: &str) -> bool {
             .is_some_and(|(_, version)| version.parse::<u32>().is_ok())
 }
 
-fn make_room(
-    root: &PinnedDir,
-    target_shard: &str,
-    target_name: &str,
-    budget: u64,
-) -> io::Result<()> {
+fn trim(root: &PinnedDir, budget: u64) -> io::Result<()> {
     let mut total = 0u64;
     let mut entries = Vec::new();
     for shard in root.list_names()? {
@@ -166,25 +202,10 @@ fn make_room(
         let Ok(dir) = root.open_dir_at(&shard) else {
             continue;
         };
-        for name in dir.list_names()? {
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if name_str.starts_with(".aft-tmp-") {
-                // The lock excludes writers, so only a stopped writer can
-                // have left a staging file here.
-                let _ = dir.remove_file(&name);
-            }
-            if !is_entry(name_str, shard_name)
-                || (shard_name == target_shard && name_str == target_name)
-            {
-                continue;
-            }
-            let metadata = dir.open_file(&name, false)?.metadata()?;
-            total = total.saturating_add(metadata.len());
-            let used = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            entries.push((used, shard.clone(), name, metadata.len()));
-        }
+        scan_shard(&dir, shard_name, |name, size, used| {
+            total = total.saturating_add(size);
+            entries.push((used, shard.clone(), name, size));
+        })?;
     }
     if total > budget {
         entries.sort_unstable();
@@ -194,6 +215,113 @@ fn make_room(
             if total <= budget {
                 break;
             }
+        }
+    }
+    Ok(())
+}
+
+fn is_trim_candidate(dir: &PinnedDir, shard: &str, name: &OsStr) -> bool {
+    let Some(spelling) = name.to_str() else {
+        return false;
+    };
+    if spelling.starts_with(".aft-tmp-") {
+        // The lock excludes writers, so only a stopped writer can have left
+        // a staging file here.
+        let _ = dir.remove_file(name);
+    }
+    is_entry(spelling, shard)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn scan_shard(
+    dir: &PinnedDir,
+    shard: &str,
+    mut record: impl FnMut(OsString, u64, SystemTime),
+) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    for entry in dir.unix_entries()? {
+        let (name, _) = entry?;
+        if !is_trim_candidate(dir, shard, &name) {
+            continue;
+        }
+        let c_name = CString::new(name.as_bytes())?;
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe {
+            libc::fstatat(
+                dir.file.as_raw_fd(),
+                c_name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::NotFound {
+                continue;
+            }
+            return Err(error);
+        }
+        let stat = unsafe { stat.assume_init() };
+        if stat.st_mode & libc::S_IFMT == libc::S_IFREG {
+            let modified = SystemTime::UNIX_EPOCH
+                .checked_add(Duration::new(
+                    stat.st_mtime.max(0) as u64,
+                    stat.st_mtime_nsec as u32,
+                ))
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            record(name, stat.st_size.max(0) as u64, modified);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn scan_shard(
+    dir: &PinnedDir,
+    shard: &str,
+    mut record: impl FnMut(OsString, u64, SystemTime),
+) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    // Like PinnedDir::list_names, verify the path around enumeration. Windows
+    // DirEntry supplies metadata from the listing without opening the file.
+    dir.ensure_current_identity()?;
+    for entry in std::fs::read_dir(dir.path())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if is_trim_candidate(dir, shard, &name) {
+            let metadata = entry.metadata()?;
+            if metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            {
+                record(
+                    name,
+                    metadata.len(),
+                    metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                );
+            }
+        }
+    }
+    dir.ensure_current_identity()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn scan_shard(
+    dir: &PinnedDir,
+    shard: &str,
+    mut record: impl FnMut(OsString, u64, SystemTime),
+) -> io::Result<()> {
+    for name in dir.list_names()? {
+        if is_trim_candidate(dir, shard, &name) {
+            let metadata = dir.open_file(&name, false)?.metadata()?;
+            record(
+                name,
+                metadata.len(),
+                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            );
         }
     }
     Ok(())
@@ -209,9 +337,10 @@ mod tests {
             private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-doc-cache").unwrap();
         let key = Key::new(directory.path(), Format::Word, ContentKey::of(b"made-up"));
         let other = Key::new(directory.path(), Format::Pdf, key.content);
-        key.put(&Err(DocumentError::NotSupported));
+        let mut writes = Writes::default();
+        key.put(&Err(DocumentError::NotSupported), &mut writes);
         assert!(key.get().is_none());
-        key.put(&Err(DocumentError::Protected));
+        key.put(&Err(DocumentError::Protected), &mut writes);
         assert_eq!(key.get(), Some(Err(DocumentError::Protected)));
         assert!(other.get().is_none());
 
@@ -230,7 +359,7 @@ mod tests {
         bytes[last] ^= 0x80;
         std::fs::write(&path, bytes).unwrap();
         assert!(key.get().is_none());
-        key.put(&Err(DocumentError::Protected));
+        key.put(&Err(DocumentError::Protected), &mut writes);
         assert_eq!(key.get(), Some(Err(DocumentError::Protected)));
     }
 
@@ -247,8 +376,9 @@ mod tests {
         let used = key(2);
         let new = key(3);
         let error = Err(DocumentError::Protected);
-        old.put(&error);
-        used.put(&error);
+        let mut writes = Writes::default();
+        old.put(&error, &mut writes);
+        used.put(&error, &mut writes);
         let past = SystemTime::now() - 2 * TOUCH_INTERVAL;
         for key in [&old, &used] {
             std::fs::OpenOptions::new()
@@ -267,9 +397,81 @@ mod tests {
             std::fs::metadata(path(&used)).unwrap().modified().unwrap(),
             touched
         );
-        new.write(&error, 2 * metadata.len()).unwrap();
+        // A new AFT process checks the root on its first cached write.
+        new.write(&error, 2 * metadata.len(), &mut Writes::default())
+            .unwrap();
         assert!(old.get().is_none());
         assert_eq!(used.get(), Some(error.clone()));
         assert_eq!(new.get(), Some(error));
+    }
+
+    #[test]
+    fn document_cache_reader_ended_expires_one_day_after_write_even_if_read() {
+        let directory =
+            private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-doc-cache").unwrap();
+        let key = Key::new(directory.path(), Format::Word, ContentKey::of(b"made-up"));
+        let error = Err(DocumentError::ReaderEnded {
+            what: "reader timed out".into(),
+        });
+        let mut writes = Writes::default();
+        key.put(&error, &mut writes);
+        let (shard, name) = key.location();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(key.root.join(shard).join(name))
+            .unwrap();
+        file.set_modified(SystemTime::now() - READER_ENDED_TTL + 2 * TOUCH_INTERVAL)
+            .unwrap();
+        let written = file.metadata().unwrap().modified().unwrap();
+        assert_eq!(key.get(), Some(error.clone()));
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), written);
+        file.set_modified(SystemTime::now() - READER_ENDED_TTL - TOUCH_INTERVAL)
+            .unwrap();
+        assert!(key.get().is_none());
+        drop(file);
+        key.put(&error, &mut writes);
+        assert_eq!(key.get(), Some(error));
+    }
+
+    #[test]
+    fn document_cache_trims_on_first_write_and_after_another_128_mib_per_root() {
+        let directory =
+            private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-doc-cache").unwrap();
+        let key = |n| Key::new(directory.path(), Format::Word, ContentKey::of(&[n]));
+        let first = key(1);
+        let second = key(2);
+        let third = key(3);
+        let error = Err(DocumentError::Protected);
+
+        let mut writes = Writes::default();
+        first.put(&error, &mut writes);
+        let (shard, name) = first.location();
+        let metadata = std::fs::metadata(first.root.join(shard).join(name)).unwrap();
+        let bytes = metadata.len();
+        second.write(&error, bytes, &mut writes).unwrap();
+        // A small write can exceed the budget without a walk. Walking on
+        // every write would have removed one of the files already.
+        assert_eq!(first.get(), Some(error.clone()));
+        assert_eq!(second.get(), Some(error.clone()));
+        assert_eq!(writes.0.get(&first.root), Some(&bytes));
+        assert!(writes.should_trim(&first.root.join("other"), bytes));
+        assert_eq!(writes.0.get(&first.root), Some(&bytes));
+
+        assert!(!writes.should_trim(&first.root, TRIM_INTERVAL_BYTES - 2 * bytes));
+        let old = SystemTime::now() - 2 * TOUCH_INTERVAL;
+        for key in [&first, &second] {
+            let (shard, name) = key.location();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(key.root.join(shard).join(name))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        third.write(&error, bytes, &mut writes).unwrap();
+        assert!(first.get().is_none());
+        assert!(second.get().is_none());
+        assert_eq!(third.get(), Some(error));
+        assert_eq!(writes.0.get(&third.root), Some(&0));
     }
 }

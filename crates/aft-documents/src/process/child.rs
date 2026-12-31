@@ -35,7 +35,9 @@ pub fn run_entry(args: &[impl AsRef<OsStr>]) -> ExitCode {
 }
 
 fn serve(parent: u32) -> io::Result<()> {
-    platform::protect_child(parent)?;
+    platform::protect_child()?;
+    confine_self()?;
+    platform::watch_parent(parent)?;
     let mut input = BufReader::new(io::stdin().lock());
     let mut output = io::stdout().lock();
     output.write_all(&READY)?;
@@ -49,5 +51,11 @@ fn serve(parent: u32) -> io::Result<()> {
         let answer = crate::read(request.format, &bytes, &request.limits);
         wire::write_answer(&mut output, &answer)?;
     }
+    Ok(())
+}
+
+fn confine_self() -> io::Result<()> {
+    // Install confinement here while the process has one thread, before the
+    // parent watcher starts and before any document bytes enter the process.
     Ok(())
 }

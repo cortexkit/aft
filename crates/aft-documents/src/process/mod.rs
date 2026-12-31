@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use aft_store::ContentKey;
 
-use crate::cache::{Cached, Key};
+use crate::cache::{Cached, Key, Writes};
 use crate::{DocumentError, DocumentText, Format, Limits};
 
 pub use child::{run_entry, ENTRY_ARG};
@@ -166,6 +166,7 @@ impl Worker {
 
 fn run_queue(rx: mpsc::Receiver<Job>, pending: &Pending, idle: Duration, timeout: Duration) {
     let mut child = None;
+    let mut writes = Writes::default();
     loop {
         let job = match rx.recv_timeout(idle) {
             Ok(job) => job,
@@ -184,9 +185,9 @@ fn run_queue(rx: mpsc::Receiver<Job>, pending: &Pending, idle: Duration, timeout
             bytes,
             flight,
         } = job;
-        let answer = key
-            .get()
-            .unwrap_or_else(|| read_and_keep(&key, request, bytes, &mut child, timeout));
+        let answer = key.get().unwrap_or_else(|| {
+            read_and_keep(&key, request, bytes, &mut child, timeout, &mut writes)
+        });
         flight.publish(answer);
         pending.lock().unwrap().remove(&key);
     }
@@ -198,6 +199,7 @@ fn read_and_keep(
     bytes: Vec<u8>,
     child: &mut Option<transport::Reader>,
     timeout: Duration,
+    writes: &mut Writes,
 ) -> Cached {
     let file_limit = request.limits.file_bytes;
     let answer = if bytes.len() as u64 > file_limit {
@@ -221,6 +223,6 @@ fn read_and_keep(
         }
         result
     };
-    key.put(&answer);
+    key.put(&answer, writes);
     answer
 }

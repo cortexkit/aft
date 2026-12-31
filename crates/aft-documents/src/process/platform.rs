@@ -34,7 +34,7 @@ pub(super) fn configure(command: &mut Command) {
 #[cfg(not(any(target_os = "linux", windows)))]
 pub(super) fn configure(_: &mut Command) {}
 
-pub(super) fn protect_child(parent: u32) -> io::Result<()> {
+pub(super) fn protect_child() -> io::Result<()> {
     #[cfg(unix)]
     {
         let limits = libc::rlimit {
@@ -62,24 +62,64 @@ pub(super) fn protect_child(parent: u32) -> io::Result<()> {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        // stdin detects parent exit while idle. While a parser is stuck it may
-        // never read again, so a separate thread watches reparenting as well.
-        if unsafe { libc::getppid() } as u32 != parent {
-            return Err(io::Error::other("document reader lost its parent"));
-        }
-        std::thread::Builder::new()
-            .name("document-parent".into())
-            .spawn(move || loop {
-                if unsafe { libc::getppid() } as u32 != parent {
-                    unsafe { libc::_exit(1) };
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            })?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn watch_parent(_: u32) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn watch_parent(parent: u32) -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::ptr;
+
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = parent;
+    let monitor = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    event.ident = parent as _;
+    event.filter = libc::EVFILT_PROC;
+    event.flags = libc::EV_ADD | libc::EV_ONESHOT;
+    event.fflags = libc::NOTE_EXIT;
+    if unsafe { libc::kevent(fd, &event, 1, ptr::null_mut(), 0, ptr::null()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // If AFT died before registration, its PID may already name another
+    // process. After registration the queue remembers AFT's exit for us.
+    if unsafe { libc::getppid() } as u32 != parent {
+        return Err(io::Error::other("document reader lost its parent"));
+    }
+    std::thread::Builder::new()
+        .name("document-parent".into())
+        .spawn(move || loop {
+            // A stuck parser cannot observe EOF. Sleep in the kernel until
+            // the parent exits, without polling during an idle reader's life.
+            let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
+            if unsafe {
+                libc::kevent(
+                    monitor.as_raw_fd(),
+                    ptr::null(),
+                    0,
+                    event.as_mut_ptr(),
+                    1,
+                    ptr::null(),
+                )
+            } < 0
+                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            // If the monitor fails we can no longer promise to exit on parent death.
+            unsafe { libc::_exit(1) };
+        })?;
     Ok(())
 }
 
