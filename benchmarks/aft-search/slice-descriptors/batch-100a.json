@@ -1,7 +1,10 @@
 {
-  "slice_class": "ranking",
-  "kind": "paging",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
-  "fixtures": ["harness-goldens"],
-  "note": "The search tool's definition moved into its own file without changing its parameters or text; plugins, npm packages, and the stdin program were removed."
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [],
+  "note": "AFT 1.0 has no plugins, npm packages or stdin program of its own. The search tool's definition moved into its own file, a personal chat's first text search waits like a worker's, and a restarted engine is asked again; candidates, scoring, order and rendering stay. Ranked rows must stay byte-identical to the committed reference."
 }
