@@ -1063,11 +1063,10 @@ fn model_keeps(name: &str, uses_patch: bool) -> bool {
     }
 }
 
-/// The hashline rule naming which calls mint the tags a patch addresses, worded
-/// as the OpenCode plugin words it (`hashlineTagSourceSentence` in
-/// `packages/opencode-plugin/src/hashline-tag-sources.ts`): the bash rewrite
-/// path only while bash rewrites `cat`/`head`/`tail`, and each navigation tool
-/// that looks like a tag source only when `serves` names it as served.
+/// The hashline rule naming which calls mint the tags a patch addresses: the
+/// bash rewrite path only while bash rewrites `cat`/`head`/`tail`, and each
+/// navigation tool that looks like a tag source only when `serves` names it as
+/// served.
 fn hashline_tag_source_sentence(bash_rewrites: bool, serves: impl Fn(&str) -> bool) -> String {
     let rewrites = if bash_rewrites {
         " (and accepted AFT `cat`/`head`/`tail` rewrites)"

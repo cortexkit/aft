@@ -25,12 +25,13 @@ crates/aft-store/      Index store formats: segments, family lifecycle, text, co
 crates/aft-tokenizer/  Standalone Claude token-counting library
 crates/secret-rules/   Secret placeholder grammar, key location rules, response scrubbing
 crates/aft-fake-lsp/   Fake language server used by LSP tests
-test-vectors/         Contract fixtures read by Rust tests
+test-vectors/          Contract fixtures read by Rust tests
 grammars/              Pinned tree-sitter grammar builds (Luau, SystemVerilog, HLSL) and their provenance
 benchmarks/            Search, retrieval, and compression benchmarks
 scripts/               Release, validation, generation, and telemetry
 docs/                  User and design documentation (tools, config, CLI, design notes, investigations)
 licenses/              Third-party license texts and component list for release notices
+spec/                  Settings fixtures that Rust tests read, with their original specification
 spikes/                Throwaway prototypes kept for reference
 assets/                Generated config schema and settings declaration, repository images
 .github/workflows/     CI, release, and PR gate workflows
