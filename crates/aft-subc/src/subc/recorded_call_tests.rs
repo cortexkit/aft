@@ -603,7 +603,7 @@ async fn wait_asked(daemon: &mut Daemon, corr: u64) {
 async fn unapproved_shell_can_be_resent_after_a_drain(asked: bool) {
     let (_dir, root) = test_support::test_root("unapproved-shell-drain");
     let ctx = test_support::test_ctx();
-    let shell = json!({"name":"bash", "call_key":"unapproved-shell", "arguments":{
+    let shell = json!({"name":"bash", "preset":"head", "call_key":"unapproved-shell", "arguments":{
         "command":"true", "description":"Run nothing"
     }});
     let mut daemon = untrusted_daemon(&root, &ctx).await;

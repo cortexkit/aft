@@ -1308,6 +1308,7 @@ fn fixture_describe(
 
 /// Let describe-driven tests answer the query they are testing. Refuse watch
 /// slots so the module uses its polling path even if it sends a watch first.
+/// Tool replies still pass through after the describe has been answered.
 #[cfg(any(test, feature = "test-hooks"))]
 pub async fn next_fixture_describe(
     frames: &mut mpsc::Receiver<crate::subc::wire::WriterFrame>,

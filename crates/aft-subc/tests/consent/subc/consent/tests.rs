@@ -2171,10 +2171,13 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
     // A retry crosses the same run admission seam as a real incoming frame.
     // It must be refused before it can reach the tool or claim an approval.
     assert!(scopes.defer(request(8), &f.worker, &ready).is_ok());
-    let refusal = tokio::time::timeout(Duration::from_secs(30), controls.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let refusal = tokio::time::timeout(
+        Duration::from_secs(30),
+        aft_subc::testing::scope_describe::next_fixture_describe(&mut controls, &pending),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refusal.header.corr, 8);
     assert_eq!(refusal.header.ty, FrameType::Error);
     let body: Value = serde_json::from_slice(&refusal.body).unwrap();
     assert_eq!(body["code"], "run_scope_revoked");

@@ -19,6 +19,15 @@ struct Daemon {
     consumer_capabilities: Option<Vec<String>>,
 }
 
+fn classic_head(session: &str) -> subc_protocol::scope::ScopeStamp {
+    subc_protocol::scope::ScopeStamp::new(
+        Principal::Direct,
+        session,
+        1,
+        subc_protocol::scope::ScopeKind::Head,
+    )
+}
+
 impl Daemon {
     async fn start(root: &Path, ctx: &Arc<AppContext>, ops: &[&str], dispatch: DispatchFn) -> Self {
         Self::start_with_ack(root, ctx, json!({"subc_ops": ops}), dispatch, false).await
@@ -116,18 +125,7 @@ impl Daemon {
         daemon
     }
 
-    async fn send(&mut self, ty: FrameType, channel: u16, corr: u64, mut body: Value) {
-        // Project routes now carry a scope, so a plain tool request names
-        // the same head role it had before the fixture bound with a scope.
-        if ty == FrameType::Request
-            && channel != 0
-            && body.get("preset").is_none()
-            && body["name"]
-                .as_str()
-                .is_some_and(|name| !name.starts_with("tool."))
-        {
-            body["preset"] = json!("head");
-        }
+    async fn send(&mut self, ty: FrameType, channel: u16, corr: u64, body: Value) {
         let epoch = u32::from(channel != 0);
         let body = if body.is_null() {
             Vec::new()
@@ -168,8 +166,16 @@ impl Daemon {
     }
 
     async fn bind_session(&mut self, root: &Path, channel: u16, provider_v1: bool, session: &str) {
-        self.bind_with_scope(root, channel, provider_v1, session, None)
-            .await;
+        // Bind a head session, not a worker session. A worker policy read
+        // could run before the ledger or dispatch gate the test is exercising.
+        self.bind_with_scope(
+            root,
+            channel,
+            provider_v1,
+            session,
+            Some(classic_head(session)),
+        )
+        .await;
     }
 
     async fn bind_with_scope(
@@ -769,7 +775,15 @@ async fn step_order_expired_key_that_is_still_stored_is_answered_without_running
         check(&conn);
     };
     with_conn(&|conn| {
-        ledger::admit(conn, &key, &digest, None, ledger::State::DispatchStarted).unwrap();
+        let scope = tool_provider::ledger_scope(&classic_head("edge-lifecycle"));
+        ledger::admit(
+            conn,
+            &key,
+            &digest,
+            Some(&scope),
+            ledger::State::DispatchStarted,
+        )
+        .unwrap();
         let old = ledger::RecordedFrame {
             ty: FrameType::Response,
             body: b"{}".to_vec(),
