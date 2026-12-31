@@ -199,16 +199,24 @@ impl Work {
         let done = round.remaining.is_empty();
         if round.changed && (done || state.dirty || round.since_write >= CHECKPOINT_FILES) {
             if let Err(error) = round.list.publish(&settings.cache, root) {
-                crate::slog_debug!(
-                    "could not keep the document list for {}: {error}",
-                    root.display()
+                tracing::debug!(
+                    root = %root.display(),
+                    %error,
+                    "the list of documents couldn't be saved"
                 );
             }
             round.since_write = 0;
             round.changed = false;
         }
         if done {
-            crate::slog_info!("document fill finished for {}: {} candidates, {} cloud-only, {} over the limit, {} ms", root.display(), round.total, round.cloud, round.excess, round.started.elapsed().as_millis());
+            tracing::info!(
+                root = %root.display(),
+                candidates = round.total,
+                cloud_only = round.cloud,
+                over_limit = round.excess,
+                ms = round.started.elapsed().as_millis() as u64,
+                "the text of documents is ready"
+            );
         } else {
             state.round = Some(round);
         }

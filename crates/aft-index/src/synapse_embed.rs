@@ -3407,6 +3407,50 @@ mod tests {
     }
 
     #[test]
+    fn synapse_without_a_graphics_card_leaves_code_to_afts_own_model() {
+        use super::pause_test_support::*;
+        let recorded =
+            |text: &str| serde_json::from_str::<Value>(text).unwrap()["response"].clone();
+        let downloaded = recorded(include_str!(
+            "../tests/fixtures/synapse/no-graphics-card-v1/models-list.json"
+        ));
+        let catalog = recorded(include_str!(
+            "../tests/fixtures/synapse/no-graphics-card-v1/models-catalog.json"
+        ));
+        let mut before_download = downloaded.clone();
+        before_download["result"]["models"] = json!([]);
+        before_download["result"]["not_downloaded"] = catalog["result"]["models"].clone();
+        for list in [downloaded.clone(), before_download] {
+            with_fake_synapse_catalog(
+                list,
+                Arc::new(std::sync::atomic::AtomicU64::new(START)),
+                START,
+                |_| unreachable!("discovery does not embed"),
+                |mut config, _| {
+                    config.model.clear();
+                    config.synapse_builtin_fallback = true;
+                    assert_eq!(
+                        SynapseEmbeddingClient::from_config(&config).err(),
+                        Some(SynapseEmbeddingError::NoCodeModel)
+                    );
+                },
+            );
+        }
+        with_fake_synapse_catalog(
+            downloaded,
+            Arc::new(std::sync::atomic::AtomicU64::new(START)),
+            START,
+            |_| unreachable!("discovery does not embed"),
+            |mut config, _| {
+                // A person who chose the engine gets what it has.
+                config.model.clear();
+                let client = SynapseEmbeddingClient::from_config(&config).unwrap();
+                assert_eq!(client.metadata().model, "bekko-embedding-a25m-cpu");
+            },
+        );
+    }
+
+    #[test]
     fn synapse_code_model_prefers_an_admitted_alternate_but_preserves_explicit_choices() {
         use super::pause_test_support::*;
         let mut sample = models_list_code_sample(true);
