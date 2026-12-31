@@ -12,7 +12,6 @@ use super::test_support::without_named_task_scope;
 use super::*;
 use crate::bash_background::persistence::{create_task_layout, read_task, write_task};
 use crate::bash_background::TaskIdentity;
-use std::os::unix::process::CommandExt;
 
 const SESSION: &str = "session";
 const HARNESS: &str = "runner";
@@ -37,11 +36,13 @@ struct SavedCommand {
 
 impl SavedCommand {
     fn start(storage: &Path, id: &str) -> Self {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        // AFT starts detached commands in a fresh OS session. A process group
+        // alone can inherit a session outside the runner's PID namespace. With
+        // that session ID hidden, recovery cannot verify the command's leader.
+        crate::bash_background::process::start_new_session(&mut command);
+        let mut child = command.spawn().unwrap();
         let pid = child.id();
         let (exited_tx, exited) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
@@ -95,6 +96,10 @@ fn saved_sign_in_fixture(storage: &Path) -> (SavedCommand, std::fs::File, PathBu
     use crate::bash_background::secret_restart::Helpers;
     use std::os::fd::AsRawFd;
     let command = SavedCommand::start(storage, "bash-00000000000000d2");
+    assert_eq!(
+        unsafe { libc::getsid(command.pid as i32) },
+        command.pid as i32
+    );
     let mut metadata = read_task(&command.paths.json).unwrap();
     metadata.secret_helpers = Some(Helpers::SignIns);
     metadata.detached_output = true;
@@ -153,23 +158,24 @@ fn sign_in_recovery_shutdown_leaves_the_offer_and_saves_no_loss() {
     let storage = tempfile::tempdir().unwrap();
     let (command, _lock, record) = saved_sign_in_fixture(storage.path());
     let registry = BgTaskRegistry::default();
+    let (waiting, arrived) = crossbeam_channel::bounded(1);
     let worker = {
         let registry = registry.clone();
         let id = command.id.clone();
         let storage = storage.path().to_owned();
         std::thread::spawn(move || {
+            super::secret_custody::SECRET_DATABASE_WAIT.set(Some(waiting));
             crate::sandbox_spawn::sign_in_floor::with_eligible_host_for_test(|| {
-                let _ = without_named_task_scope(|| {
+                without_named_task_scope(|| {
                     registry.recover_watch_task(&storage, SESSION, &id, None, None)
-                });
+                })
+                .unwrap();
             })
         })
     };
-    std::thread::sleep(Duration::from_millis(150));
-    assert!(
-        !worker.is_finished(),
-        "the recovery must wait on its unavailable database"
-    );
+    arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the recovery must wait on its unavailable database");
     registry.detach();
     worker.join().unwrap();
     assert!(!record.join("retract").exists());

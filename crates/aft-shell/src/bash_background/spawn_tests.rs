@@ -3,6 +3,9 @@ use super::*;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[path = "restart_preview_tests.rs"]
+mod restart_preview_tests;
+
 static FORKS: AtomicUsize = AtomicUsize::new(0);
 static COUNT_FORKS: AtomicBool = AtomicBool::new(false);
 static COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

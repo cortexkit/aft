@@ -222,6 +222,7 @@ pub fn take_input(
     id: &str,
     current: &program_input::approval::Start,
     registry: &crate::bash_background::BgTaskRegistry,
+    session_dir: &std::path::Path,
 ) -> Result<program_input::Handoff, Reason> {
     let entry = claim(id).ok_or(Reason::Interrupted)?;
     let checked = match &entry.plan {
@@ -239,7 +240,7 @@ pub fn take_input(
         .approval
         .lost
         .expect("input approval has a runtime watch");
-    plan.handoff(entry.approval.material, lost, registry)
+    plan.handoff(entry.approval.material, lost, registry, session_dir)
 }
 
 pub fn input_requested(arguments: &Value) -> bool {

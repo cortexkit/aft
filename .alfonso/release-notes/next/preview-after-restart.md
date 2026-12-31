@@ -1,0 +1,1 @@
+- When AFT updates or restarts, the Fonso can see a finished command’s masked output preview without an extra read when AFT can verify that the mask covered the whole capture.

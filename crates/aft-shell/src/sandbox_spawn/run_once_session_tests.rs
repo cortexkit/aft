@@ -16,6 +16,7 @@ fn linux_run_once_session_launch() {
 
     // Let each fixture supply the daemon environment without writing to the
     // process-wide environment shared by the other tests.
+    let storage = tempfile::tempdir().unwrap();
     for (case, runtime, bus) in [
         (
             "both",
@@ -33,6 +34,7 @@ fn linux_run_once_session_launch() {
                 "linux_run_once_session_launch"
             ))
             .env_clear()
+            .env("AFT_STORAGE_DIR", storage.path().join(case))
             .env(FIXTURE, case);
         for (name, value) in SESSION_KEYS.into_iter().zip([runtime, bus]) {
             if let Some(value) = value {
