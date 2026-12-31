@@ -133,6 +133,22 @@ fn fitting(mut victims: Vec<Victim>, mut room: u64, mut source_room: u64) -> Vec
     victims
 }
 
+/// Keep the first `most` victims, and more only until they free enough to be
+/// worth a cleaning. New segments may rank before the ones `most` was found with.
+fn keep_at_most(victims: &mut Vec<Victim>, most: usize, min_freed: u64) {
+    let mut freed = 0;
+    let kept = victims
+        .iter()
+        .enumerate()
+        .take_while(|(index, victim)| {
+            let keep = *index < most || freed < min_freed;
+            freed += victim.freed();
+            keep
+        })
+        .count();
+    victims.truncate(kept);
+}
+
 #[derive(Debug)]
 pub(super) struct Cleaned {
     pub victims: Vec<SegmentId>,
@@ -150,6 +166,9 @@ pub(super) enum Written {
     Stopped,
     TooLarge,
     Budget,
+    /// The whole budget of a pass went into a replacement that got too large.
+    /// This many victims are left to try with the next pass's budget.
+    TooMany(usize),
 }
 
 fn unix_ms(at: SystemTime) -> u64 {
@@ -174,6 +193,7 @@ pub(super) fn survey(
     snapshot: &Snapshot,
     limits: Limits,
     room: u64,
+    most_victims: usize,
     now: SystemTime,
     stop: &dyn Fn() -> bool,
 ) -> Result<Survey, DataError> {
@@ -247,7 +267,8 @@ pub(super) fn survey(
         return Ok(Survey::Empty(retry_at));
     }
     // Size estimates rank candidates; the writer checks the real costs.
-    let selected = fitting(victims, room, limits.source_batch);
+    let mut selected = fitting(victims, room, limits.source_batch);
+    keep_at_most(&mut selected, most_victims, limits.min_freed);
     if selected.iter().map(Victim::freed).sum::<u64>() < limits.min_freed {
         return Ok(if room < limits.max_written {
             // A fresh pass might fit the candidates. Do not memoize this result.
@@ -292,6 +313,11 @@ enum Replacement {
 }
 
 impl Plan {
+    #[cfg(test)]
+    pub(super) fn victims(&self) -> usize {
+        self.victims.len()
+    }
+
     /// Write what is still read from the segments at `places` into a new one.
     fn write_replacement(
         &self,
@@ -356,6 +382,7 @@ impl Plan {
             if stop() {
                 return Ok(Written::Stopped);
             }
+            let whole_budget = budget.room() == self.max_written;
             let mut chosen = &self.victims[..];
             let (id, victims, removed, allowance) = loop {
                 let removed: u64 = chosen.iter().map(|victim| victim.len).sum();
@@ -366,10 +393,18 @@ impl Plan {
                     (removed.saturating_sub(1) / 2).min(removed.saturating_sub(self.min_freed));
                 let allowance = worthwhile.min(self.max_written).min(budget.room());
                 if allowance < MIN_REPLACEMENT_ROOM {
-                    return Ok(if budget.exhausted() {
-                        Written::Budget
-                    } else {
+                    return Ok(if !budget.exhausted() {
                         Written::TooLarge
+                    } else if whole_budget {
+                        let freed: u64 = chosen.iter().map(Victim::freed).sum();
+                        if freed < self.min_freed {
+                            // Nothing smaller is worth a cleaning.
+                            Written::TooLarge
+                        } else {
+                            Written::TooMany(chosen.len())
+                        }
+                    } else {
+                        Written::Budget
                     });
                 }
                 let places: HashSet<_> = chosen.iter().map(|victim| victim.place).collect();
@@ -453,6 +488,34 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limit_on_victims_still_leaves_enough_to_free() {
+        let kept = |most| {
+            let mut victims = vec![
+                Victim {
+                    place: 0,
+                    len: 20,
+                    live: 0,
+                },
+                Victim {
+                    place: 1,
+                    len: 900,
+                    live: 100,
+                },
+                Victim {
+                    place: 2,
+                    len: 900,
+                    live: 200,
+                },
+            ];
+            keep_at_most(&mut victims, most, 64);
+            victims.len()
+        };
+        assert_eq!(kept(1), 2, "the first one alone frees too little");
+        assert_eq!(kept(2), 2);
+        assert_eq!(kept(usize::MAX), 3);
+    }
 
     #[test]
     fn a_segment_that_does_not_fit_leaves_room_for_smaller_ones() {

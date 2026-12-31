@@ -319,6 +319,9 @@ pub struct StorageUpkeep {
     /// The name of the family the next pass starts at.
     resume_at: Option<String>,
     no_cleaning: HashMap<PathBuf, clean::NoCleaning>,
+    /// How many victims a family's next attempt may take, after a larger one
+    /// used up a whole pass. Otherwise each pass would repeat that attempt.
+    most_victims: HashMap<PathBuf, usize>,
     limits: clean::Limits,
 }
 
@@ -774,6 +777,7 @@ fn visit(
                     report.freed_bytes += bytes;
                     report.removed_families += 1;
                     upkeep.no_cleaning.remove(dir);
+                    upkeep.most_victims.remove(dir);
                 }
                 return Ok(Visit::Done);
             }
@@ -852,7 +856,8 @@ impl StorageUpkeep {
                 surveyed = true;
             }
             let room = pass.budget.room();
-            let plan = match clean::survey(&snapshot, self.limits, room, now, stop) {
+            let most_victims = self.most_victims.get(dir).copied().unwrap_or(usize::MAX);
+            let plan = match clean::survey(&snapshot, self.limits, room, most_victims, now, stop) {
                 Ok(clean::Survey::Ready(plan)) => plan,
                 Ok(clean::Survey::Empty(retry_at)) => {
                     self.remember_cleaning(dir, generation, retry_at);
@@ -873,6 +878,7 @@ impl StorageUpkeep {
             };
             match plan.publish(family, snapshot, layer, &mut pass.budget, deadline, stop) {
                 Ok(clean::Written::Cleaned(cleaned)) => {
+                    self.most_victims.remove(dir);
                     published(&cleaned, started);
                     if !cleaned.may_continue {
                         return Ok(Visit::DiskFull);
@@ -885,6 +891,10 @@ impl StorageUpkeep {
                 Ok(clean::Written::Busy) => return Ok(Visit::Busy),
                 Ok(clean::Written::Stopped) => return Ok(Visit::Stopped),
                 Ok(clean::Written::Budget) => return Ok(Visit::Budget),
+                Ok(clean::Written::TooMany(left)) => {
+                    self.most_victims.insert(dir.to_path_buf(), left);
+                    return Ok(Visit::Budget);
+                }
                 Ok(clean::Written::TooLarge) => {
                     if room < self.limits.max_written {
                         return Ok(Visit::Budget);

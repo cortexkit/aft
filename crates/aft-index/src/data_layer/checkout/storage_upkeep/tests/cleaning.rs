@@ -715,6 +715,7 @@ fn cleaning_stands_down_if_a_publication_wins_or_a_builder_holds_scratch() {
         snapshot,
         fixture.store.upkeep.limits,
         fixture.store.upkeep.limits.max_written,
+        usize::MAX,
         SystemTime::now(),
         &|| false,
     )
@@ -842,6 +843,7 @@ fn cleaning_takes_fewer_segments_when_the_replacement_gets_too_large() {
             &snapshot,
             limits,
             limits.max_written,
+            usize::MAX,
             SystemTime::now(),
             &|| false,
         )
@@ -880,6 +882,62 @@ fn cleaning_takes_fewer_segments_when_the_replacement_gets_too_large() {
 }
 
 #[test]
+fn a_replacement_that_used_up_a_whole_pass_is_tried_smaller_in_the_next_one() {
+    let two_victims = || Fixture::from_projects(180, ["one", "two"]);
+    let mut whole = two_victims();
+    let before = whole.store.family().snapshot().unwrap();
+    assert_eq!(whole.store.pass(SystemTime::now(), &whole.roots).cleaned, 1);
+    let after = whole.store.family().snapshot().unwrap();
+    let written = after
+        .manifest()
+        .segments()
+        .iter()
+        .filter(|entry| before.manifest().segment(entry.id).is_none())
+        .map(|entry| entry.len)
+        .max()
+        .unwrap();
+
+    // The estimates of these segments are too high rather than too low, so the
+    // small budget only comes after the selection.
+    let mut fixture = two_victims();
+    let family = fixture.store.family();
+    let snapshot = family.snapshot().unwrap();
+    let limits = fixture.store.upkeep.limits;
+    let Ok(clean::Survey::Ready(mut plan)) = clean::survey(
+        &snapshot,
+        limits,
+        limits.max_written,
+        usize::MAX,
+        SystemTime::now(),
+        &|| false,
+    ) else {
+        panic!("expected a plan")
+    };
+    plan.max_written = written - 1;
+    let selected = plan.victims();
+    let left = match plan.publish(
+        &family,
+        snapshot,
+        &DataLayer::new(1 << 20, 1),
+        &mut clean::WriteBudget::new(written - 1),
+        Instant::now() + PASS_TIME,
+        &|| false,
+    ) {
+        Ok(clean::Written::TooMany(left)) => left,
+        _ => panic!("the first attempt must use up the budget"),
+    };
+    assert!(0 < left && left < selected, "{left} of {selected}");
+
+    // With room for all of them, the next attempt still keeps to that number.
+    // After it succeeded, the rest follows without a limit.
+    let dir = fixture.store.family_dir();
+    fixture.store.upkeep.most_victims.insert(dir, left);
+    let report = fixture.store.pass(SystemTime::now(), &fixture.roots);
+    assert_eq!(report.cleanings, 2, "{report:?}");
+    assert!(fixture.store.upkeep.most_victims.is_empty());
+}
+
+#[test]
 fn cleaning_recovers_after_writer_exits_with_a_complete_staged_segment() {
     const ENV: &str = "AFT_CLEANING_CRASH_COPY";
     if let Some(dir) = std::env::var_os(ENV) {
@@ -896,6 +954,7 @@ fn cleaning_recovers_after_writer_exits_with_a_complete_staged_segment() {
             &snapshot,
             limits,
             limits.max_written,
+            usize::MAX,
             SystemTime::now(),
             &|| false,
         )
