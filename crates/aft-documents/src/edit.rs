@@ -85,8 +85,8 @@ impl fmt::Display for EditNote {
     }
 }
 
-/// Why no replacement was produced. Variants carry no document text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Why no replacement was produced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EditRefusal {
     ReadOnlyFormat,
     Signed,
@@ -128,6 +128,33 @@ pub enum EditRefusal {
     SheetRows,
     RichCell,
     AmbiguousNumber { first_bits: u64, second_bits: u64 },
+    InvalidFormula(Box<FormulaRefusal>),
+    FormulaShape,
+    DateEntry,
+    TimeEntry,
+    DurationEntry,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormulaRefusal {
+    formula: String,
+    problem: String,
+}
+
+impl fmt::Debug for FormulaRefusal {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The rejected entry goes to the editing caller, not into debug logs.
+        out.debug_struct("FormulaRefusal").finish_non_exhaustive()
+    }
+}
+
+impl EditRefusal {
+    pub(crate) fn invalid_formula(formula: &str, problem: impl Into<String>) -> Self {
+        Self::InvalidFormula(Box::new(FormulaRefusal {
+            formula: formula.into(),
+            problem: problem.into(),
+        }))
+    }
 }
 
 impl fmt::Display for EditRefusal {
@@ -135,14 +162,17 @@ impl fmt::Display for EditRefusal {
         if let Self::AmbiguousNumber {
             first_bits,
             second_bits,
-        } = *self
+        } = self
         {
             return write!(
                 out,
                 "This could mean {} or {}. Enter the number without a thousands separator.",
-                f64::from_bits(first_bits),
-                f64::from_bits(second_bits)
+                f64::from_bits(*first_bits),
+                f64::from_bits(*second_bits)
             );
+        }
+        if let Self::InvalidFormula(detail) = self {
+            return write!(out, "`{}` isn't a formula that Excel can store: {}. Write function names in English and put commas between arguments, e.g. `=SUM(A1,B1)`.", detail.formula, detail.problem);
         }
         out.write_str(match self {
             Self::ReadOnlyFormat => "AFT can read this file, but not change it yet.",
@@ -182,7 +212,11 @@ impl fmt::Display for EditRefusal {
             Self::OutsideSheetPreview => "AFT can't change cells outside the rows and columns shown.",
             Self::SheetRows => "AFT can add rows only at the end and can't remove existing rows.",
             Self::RichCell => "AFT can't keep the different text styles in this cell for that change.",
-            Self::AmbiguousNumber { .. } => unreachable!(),
+            Self::FormulaShape => "This formula fills or reads several cells at once. AFT can't write that kind yet; SUMPRODUCT or one formula per cell works.",
+            Self::DateEntry => "This cell holds a date. Write it like 2027-04-03, or like 2027-04-03 10:30 with a time.",
+            Self::TimeEntry => "This cell holds a time. Write it like 10:30.",
+            Self::DurationEntry => "This cell holds a duration. Write it like 36:15.",
+            Self::AmbiguousNumber { .. } | Self::InvalidFormula(_) => unreachable!(),
         })
     }
 }

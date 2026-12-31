@@ -8,6 +8,45 @@ use crate::EditRefusal;
 pub(super) type CellId = (usize, Point);
 type Target = (usize, Rect);
 
+pub(super) fn table_reference(
+    book: &Book,
+    tails: &[Option<(u32, u32)>],
+    name: Option<&str>,
+    spec: &str,
+    at: CellId,
+) -> Option<Rect> {
+    Environment { book, tails }
+        .table(name, spec, at)
+        .map(|(_, rect)| rect)
+}
+
+pub(super) fn existing_calls(book: &Book) -> Result<BTreeMap<String, String>> {
+    let mut budget = WORK;
+    let mut calls = BTreeMap::new();
+    for tab in &book.tabs {
+        if let Some(sheet) = &tab.sheet {
+            for formula in sheet.formulas.values() {
+                debit(&mut budget, formula.text.len().max(1))?;
+                if let Some(tokens) = tokenize(&formula.text) {
+                    for pair in tokens.windows(2) {
+                        if let [Token::Atom(name), Token::Mark('(')] = pair {
+                            let name_upper = name.to_uppercase();
+                            let canonical = name_upper
+                                .strip_prefix("_XLFN._XLWS.")
+                                .or_else(|| name_upper.strip_prefix("_XLFN."))
+                                .unwrap_or(&name_upper);
+                            calls
+                                .entry(canonical.to_owned())
+                                .or_insert_with(|| (*name).to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(calls)
+}
+
 // Bound both parsing defined names and visiting broad references on files with
 // many formulas. If the editor can't finish the proof, it must not write a file.
 const WORK: usize = 6_000_000;

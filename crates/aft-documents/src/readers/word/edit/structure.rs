@@ -47,7 +47,7 @@ pub(super) fn locations<'a>(
         found: &mut HashMap<Span, Location<'a>>,
     ) {
         for child in node.elements() {
-            let (restriction, mut alternate, mut paragraph) = context;
+            let (restriction, mut alternate, mut paragraph) = context.clone();
             if child.is(Ns::Mc, "AlternateContent") {
                 alternate = positions.get(child);
             }
@@ -69,7 +69,7 @@ pub(super) fn locations<'a>(
                     Location {
                         node: child,
                         parent: node,
-                        restriction,
+                        restriction: restriction.clone(),
                         alternate,
                         paragraph,
                     },
@@ -107,8 +107,8 @@ pub(super) fn patch(
     styles: &Styles,
     patches: &mut Patches,
 ) -> Result<()> {
-    if let Some(reason) = location.restriction {
-        return Err(reason);
+    if let Some(reason) = &location.restriction {
+        return Err(reason.clone());
     }
     let node = location.node;
     let parent = location.parent;

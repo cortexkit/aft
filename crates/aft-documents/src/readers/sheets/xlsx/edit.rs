@@ -1,6 +1,7 @@
 //! Carry a sheet preview edit back to cells, without reserializing the workbook.
 
 mod book;
+mod formula;
 mod preview;
 mod proof;
 mod references;
@@ -69,7 +70,20 @@ pub(crate) fn run(
     }
     let mut old = proof::read(&bytes, &book, true)?;
     let mut plans = Vec::new();
-    let mut tails = Vec::new();
+    let tails = changes
+        .iter()
+        .zip(&book.tabs)
+        .map(|((_, edits), tab)| {
+            if edits.is_empty() {
+                return Ok(None);
+            }
+            append_tail(
+                tab.sheet.as_ref().ok_or(EditRefusal::OutsideSheetPreview)?,
+                edits,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let validator = formula::Validator::new(&book, &tails);
     let mut changed = BTreeSet::new();
     let mut formulas_changed = false;
     let mut new_formulas = 0;
@@ -90,9 +104,9 @@ pub(crate) fn run(
     let shared = rich::shared(&mut package, &book.strings, &need)?;
     let change_count: usize = changes.iter().map(|(_, edits)| edits.len()).sum();
     for (sheet_id, ((name, edits), tab)) in changes.into_iter().zip(&book.tabs).enumerate() {
-        let mut plan = BTreeMap::new();
+        let mut plan = BTreeMap::<Point, WriteCell>::new();
         let mut shown = BTreeMap::new();
-        let mut tail = None;
+        let tail = tails[sheet_id];
         let snapshot = &old[sheet_id];
         if !edits.is_empty() {
             let sheet = tab.sheet.as_ref().ok_or(EditRefusal::OutsideSheetPreview)?;
@@ -100,12 +114,32 @@ pub(crate) fn run(
             checks_left = checks_left
                 .checked_sub(edits.len().saturating_mul(checks))
                 .ok_or(EditRefusal::Limit)?;
-            tail = append_tail(sheet, &edits)?;
             let mut labels = BTreeMap::<usize, BTreeMap<usize, String>>::new();
             for change in edits {
                 let pos = change.pos;
                 let previous = snapshot.cells.get(&pos);
-                let edit = prepare(&book, sheet, snapshot, tail, &change, &shared)?;
+                let prior = if change.append {
+                    let above = (pos.0.checked_sub(1).ok_or(DAMAGED)?, pos.1);
+                    plan.get(&above).map_or_else(
+                        || {
+                            snapshot
+                                .cells
+                                .get(&above)
+                                .and_then(|cell| cell.formula.is_empty().then_some(&cell.value))
+                        },
+                        |cell| cell.formula.is_empty().then_some(&cell.value),
+                    )
+                } else {
+                    previous.and_then(|cell| cell.formula.is_empty().then_some(&cell.value))
+                };
+                let edit = prepare(
+                    &validator,
+                    (sheet_id, sheet),
+                    snapshot,
+                    &change,
+                    &shared,
+                    prior,
+                )?;
                 for (index, table) in sheet.tables.iter().enumerate() {
                     if contains(table.rect, pos)
                         && pos.0 > table.rect.1 .0.saturating_sub(table.total)
@@ -152,22 +186,20 @@ pub(crate) fn run(
                 let grow =
                     tail.and_then(|(before, after)| (table.rect.1 .0 == before).then_some(after));
                 let labels = labels.remove(&index).unwrap_or_default();
-                if grow.is_some() || !labels.is_empty() {
-                    if replacements
+                if (grow.is_some() || !labels.is_empty())
+                    && replacements
                         .insert(
                             table.path.clone(),
                             table.rewrite(&mut package, grow, &labels, limits.unpacked_bytes)?,
                         )
                         .is_some()
-                    {
-                        return Err(DAMAGED);
-                    }
+                {
+                    return Err(DAMAGED);
                 }
             }
         }
         plans.push(plan);
         expected.push(shown);
-        tails.push(tail);
     }
     if changed.is_empty() {
         return Err(EditRefusal::GeneratedText);
@@ -255,16 +287,17 @@ fn append_tail(sheet: &Sheet, edits: &[preview::Change]) -> Result<Option<(u32, 
 }
 
 fn prepare(
-    book: &Book,
-    sheet: &Sheet,
+    validator: &formula::Validator<'_>,
+    (sheet_id, sheet): (usize, &Sheet),
     snapshot: &Snapshot,
-    tail: Option<(u32, u32)>,
     change: &preview::Change,
     shared: &BTreeMap<usize, rich::Rich>,
+    prior: Option<&Value>,
 ) -> Result<WriteCell> {
+    let book = validator.book;
     let pos = change.pos;
     let from = if change.append {
-        tail.ok_or(DAMAGED)?.0
+        validator.tails[sheet_id].ok_or(DAMAGED)?.0
     } else {
         pos.0
     };
@@ -317,20 +350,18 @@ fn prepare(
         "TRUE" => Value::Bool(true),
         "FALSE" => Value::Bool(false),
         text if text.starts_with('=') => {
-            let text = &text[1..];
-            if text.trim().is_empty() || text.starts_with('=') {
-                return Err(EditRefusal::UnsupportedStructure);
-            }
-            if text.encode_utf16().count() > 8192 {
-                return Err(EditRefusal::Limit);
-            }
-            formula = text.into();
+            formula = validator.store(text, (sheet_id, pos))?;
             Value::Empty
         }
         text => match number::input::parse(
             text,
             snapshot.format(style_id.unwrap_or_default()),
             book.epoch,
+            matches!(prior, Some(Value::Number(_))),
+            match prior {
+                Some(Value::Text(text)) => Some(text.as_str()),
+                _ => None,
+            },
         )? {
             Some(value) => Value::Number(value),
             None => Value::Text(text.into()),

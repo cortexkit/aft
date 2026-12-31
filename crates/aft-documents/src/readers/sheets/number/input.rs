@@ -1,25 +1,62 @@
-use super::{affix, date_format, digit_pattern, formatted, locale, percent_count, sections};
+use super::{affix, digit_pattern, formatted, locale, percent_count, sections};
 use crate::EditRefusal;
 
 pub(in crate::readers::sheets) fn parse(
     text: &str,
     style: Option<&str>,
     epoch: bool,
+    prior_number: bool,
+    prior_text: Option<&str>,
 ) -> Result<Option<f64>, EditRefusal> {
+    if style.is_some_and(|code| {
+        sections(code)
+            .next()
+            .is_some_and(|section| section.trim() == "@")
+    }) || prior_text.is_some_and(looks_numeric)
+    {
+        return Ok(None);
+    }
     let style = style.filter(|code| code.len() <= 256);
-    let mut result = plain(text);
-    if let Some(style) = style {
-        if let Some(serial) = iso(text).and_then(|date| serial(date, epoch)) {
-            if sections(style)
-                .next()
-                .and_then(locale)
-                .is_some_and(|(pattern, german)| {
-                    date_format(serial, &pattern, epoch, german).is_some()
+    if let Some((code, kind)) = style.and_then(|code| time_style(code).map(|kind| (code, kind))) {
+        let value = time_entry(text, kind, epoch).or_else(|| {
+            sections(code)
+                .filter_map(locale)
+                .find_map(|(pattern, german)| {
+                    let serial = serial(shown_date(text, &pattern, german)?, epoch)?;
+                    (formatted(serial, code, epoch).as_deref() == Some(text)).then_some(serial)
                 })
-            {
-                return Ok(Some(serial));
-            }
+        });
+        if value.is_none()
+            && text
+                .trim_start()
+                .trim_start_matches(['+', '-'])
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+        {
+            return Err(match kind {
+                TimeStyle::Calendar => EditRefusal::DateEntry,
+                TimeStyle::Clock => EditRefusal::TimeEntry,
+                TimeStyle::Elapsed(_) => EditRefusal::DurationEntry,
+            });
         }
+        return Ok(value);
+    }
+    let mut result = None;
+    if let Some(spelling) = spelling(text) {
+        if spelling.leading_zero
+            || spelling.plus
+            || spelling.significant > 15
+            || spelling.exponent && !prior_number
+        {
+            return Ok(None);
+        }
+        result = scale_number(spelling.body, spelling.scale, spelling.significant);
+        if result.is_none() {
+            return Ok(None);
+        }
+    }
+    if let Some(style) = style {
         for (index, section) in sections(style).enumerate() {
             if index >= 3 {
                 break;
@@ -32,7 +69,6 @@ pub(in crate::readers::sheets) fn parse(
                 text.strip_prefix('-')
                     .filter(|_| index == 0)
                     .and_then(|body| styled(body, &pattern, german, true)),
-                shown_date(text, &pattern, german).and_then(|date| serial(date, epoch)),
             ];
             for candidate in candidates.into_iter().flatten() {
                 if formatted(candidate, style, epoch).as_deref() != Some(text) {
@@ -51,12 +87,80 @@ pub(in crate::readers::sheets) fn parse(
     Ok(result)
 }
 
-fn plain(text: &str) -> Option<f64> {
-    let (spelling, scale) = text
+struct Spelling<'a> {
+    body: &'a str,
+    scale: f64,
+    leading_zero: bool,
+    plus: bool,
+    exponent: bool,
+    significant: usize,
+}
+
+fn spelling(text: &str) -> Option<Spelling<'_>> {
+    let (body, scale) = text
         .strip_suffix('%')
         .map_or((text, 1.0), |value| (value, 100.0));
-    let value = spelling.parse::<f64>().ok()? / scale;
-    value.is_finite().then_some(value)
+    let unsigned = body.strip_prefix(['-', '+']).unwrap_or(body);
+    let (mantissa, exponent) = unsigned
+        .split_once(['e', 'E'])
+        .map_or((unsigned, None), |(left, right)| (left, Some(right)));
+    let (whole, fraction) = mantissa
+        .split_once('.')
+        .map_or((mantissa, None), |(whole, fraction)| {
+            (whole, Some(fraction))
+        });
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    if !whole.is_empty() && !digits(whole)
+        || fraction.is_some_and(|part| !digits(part))
+        || whole.is_empty() && fraction.is_none()
+        || exponent.is_some_and(|part| !digits(part.strip_prefix(['+', '-']).unwrap_or(part)))
+    {
+        return None;
+    }
+    let significant = mantissa
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .skip_while(|byte| *byte == b'0')
+        .count();
+    Some(Spelling {
+        body,
+        scale,
+        leading_zero: whole.len() > 1 && whole.starts_with('0'),
+        plus: body.starts_with('+'),
+        exponent: exponent.is_some(),
+        significant,
+    })
+}
+
+fn looks_numeric(text: &str) -> bool {
+    let text = text.trim();
+    if spelling(text).is_some() {
+        return true;
+    }
+    // Text exported from another spreadsheet may already have grouping or a
+    // decimal comma. Treat it as numeric-looking without interpreting a value.
+    let unsigned = text
+        .strip_prefix(['-', '+'])
+        .unwrap_or(text)
+        .trim_end_matches('%');
+    [(',', '.'), ('.', ',')].into_iter().any(|(group, radix)| {
+        let (whole, frac) = unsigned
+            .split_once(radix)
+            .map_or((unsigned, None), |(a, b)| (a, Some(b)));
+        let digits =
+            |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        let mut chunks = whole.split(group);
+        let head = chunks.next().unwrap_or_default();
+        digits(head)
+            && (!whole.contains(group) || head.len() <= 3)
+            && chunks.all(|part| part.len() == 3 && digits(part))
+            && frac.is_none_or(digits)
+    })
+}
+
+fn scale_number(body: &str, scale: f64, significant: usize) -> Option<f64> {
+    let value = body.parse::<f64>().ok()? / scale;
+    (value.is_normal() || value == 0.0 && significant == 0).then_some(value)
 }
 
 fn styled(text: &str, pattern: &str, german: bool, negative: bool) -> Option<f64> {
@@ -79,10 +183,116 @@ fn styled(text: &str, pattern: &str, german: bool, negative: bool) -> Option<f64
     // positive/negative section before this spelling is accepted.
     let decimal_text = core.replace(group, "").replace(decimal, ".");
     let scale = 100f64.powi(percent_count(prefix)? + percent_count(suffix)?);
-    let candidate = decimal_text.parse::<f64>().ok()? / scale;
-    candidate
-        .is_finite()
-        .then_some(if negative { -candidate } else { candidate })
+    let spelling = spelling(&decimal_text)?;
+    if spelling.leading_zero || spelling.significant > 15 {
+        return None;
+    }
+    let candidate = scale_number(&decimal_text, scale, spelling.significant)?;
+    Some(if negative { -candidate } else { candidate })
+}
+
+#[derive(Clone, Copy)]
+enum TimeStyle {
+    Calendar,
+    Clock,
+    Elapsed(char),
+}
+
+fn time_style(code: &str) -> Option<TimeStyle> {
+    let mut kind = None;
+    for (index, section) in sections(code).enumerate() {
+        if index == 3 {
+            break;
+        }
+        if section.eq_ignore_ascii_case("general") {
+            continue;
+        }
+        let mut chars = section.chars();
+        let mut quoted = false;
+        while let Some(ch) = chars.next() {
+            match ch.to_ascii_lowercase() {
+                '"' => quoted = !quoted,
+                _ if quoted => {}
+                '\\' | '_' | '*' => {
+                    chars.next();
+                }
+                '[' => {
+                    let directive: String = chars
+                        .by_ref()
+                        .map_while(|ch| (ch != ']').then_some(ch.to_ascii_lowercase()))
+                        .collect();
+                    if let Some(unit) = match directive.as_str() {
+                        "h" | "hh" => Some('h'),
+                        "m" | "mm" => Some('m'),
+                        "s" | "ss" => Some('s'),
+                        _ => None,
+                    } {
+                        return Some(TimeStyle::Elapsed(unit));
+                    }
+                }
+                'y' | 'd' => kind = Some(TimeStyle::Calendar),
+                'h' | 's' => {
+                    kind.get_or_insert(TimeStyle::Clock);
+                }
+                'm' if kind.is_none() => {
+                    kind = Some(if section.contains(':') {
+                        TimeStyle::Clock
+                    } else {
+                        TimeStyle::Calendar
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    kind
+}
+
+fn time_entry(text: &str, kind: TimeStyle, epoch: bool) -> Option<f64> {
+    if let TimeStyle::Elapsed(unit) = kind {
+        return clock(text, Some(unit));
+    }
+    if let Some((date, time)) = text.split_once(' ') {
+        return Some(serial(iso(date)?, epoch)? + clock(time, None)?);
+    }
+    if matches!(kind, TimeStyle::Calendar) {
+        if let Some(date) = iso(text) {
+            return serial(date, epoch);
+        }
+    }
+    clock(text, None)
+}
+
+fn clock(text: &str, elapsed: Option<char>) -> Option<f64> {
+    let part = |value: &str, width, max| -> Option<u32> {
+        if value.len() > width || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok().filter(|&value| value <= max)
+    };
+    let (first, rest) = match text.split_once(':') {
+        Some(pair) => pair,
+        None if elapsed == Some('s') => {
+            return Some(f64::from(part(text, 9, 255_611_376)?) / 86400.0)
+        }
+        None => return None,
+    };
+    let (second, third) = rest
+        .split_once(':')
+        .map_or((rest, None), |(m, s)| (m, Some(s)));
+    let second = part(second, 2, 59)?;
+    let seconds = if elapsed == Some('m') && third.is_none() {
+        f64::from(part(first, 9, 4_260_189)? * 60 + second)
+    } else {
+        let hours = if elapsed.is_some() {
+            part(first, 8, 71_003_160)?
+        } else {
+            part(first, 2, 23)?
+        };
+        let seconds = third.map_or(Some(0), |value| part(value, 2, 59))?;
+        f64::from(hours) * 3600.0 + f64::from(second * 60 + seconds)
+    };
+    Some(seconds / 86400.0)
 }
 
 fn iso(text: &str) -> Option<(u32, u32, u32)> {

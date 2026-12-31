@@ -322,7 +322,7 @@ impl<'a> Plan<'a> {
                         offset,
                         len,
                         kind,
-                        blocked,
+                        ref blocked,
                     } => {
                         let relative = if at == piece.display.end {
                             len
@@ -334,7 +334,7 @@ impl<'a> Plan<'a> {
                             offset: offset + relative,
                             len: 0,
                             kind,
-                            blocked,
+                            blocked: blocked.clone(),
                         }
                     }
                     _ => unreachable!(),
@@ -404,7 +404,7 @@ impl<'a> Plan<'a> {
                 let mut area_ids = None;
                 for (span, run) in part.runs {
                     let location = locations.get(&span).ok_or(EditRefusal::ProofStructure)?;
-                    match location.restriction {
+                    match &location.restriction {
                         Some(EditRefusal::AlternateContent) => {
                             let area = location.alternate.ok_or(EditRefusal::AlternateContent)?;
                             let par = location.paragraph.ok_or(EditRefusal::AlternateContent)?;
@@ -423,7 +423,7 @@ impl<'a> Plan<'a> {
                             let id = ids.get(&area).ok_or(EditRefusal::ProofStructure)?;
                             mirrors.entry(*id).or_default().insert(par, target);
                         }
-                        Some(reason) => return Err(reason),
+                        Some(reason) => return Err(reason.clone()),
                         None => {}
                     }
                     content::patch_run(&xml, span, run, &mut patches)?;
@@ -505,8 +505,8 @@ fn anchor<'a>(
 
 fn reason(origin: &Origin) -> EditRefusal {
     match origin {
-        Origin::Run { blocked, .. } => blocked.unwrap_or(EditRefusal::UnsupportedStructure),
-        Origin::Mark(reason) => *reason,
+        Origin::Run { blocked, .. } => blocked.clone().unwrap_or(EditRefusal::UnsupportedStructure),
+        Origin::Mark(reason) => reason.clone(),
         Origin::List { .. } => EditRefusal::ListMark,
         Origin::Note { .. } => EditRefusal::NoteMark,
     }

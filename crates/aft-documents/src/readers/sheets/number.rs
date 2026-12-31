@@ -110,7 +110,10 @@ fn locale(code: &str) -> Option<(String, bool)> {
             if !symbol.is_empty() {
                 write!(pattern, "\"{symbol}\"").ok()?;
             }
-        } else if matches!(directive.to_ascii_lowercase().as_str(), "h" | "m" | "s") {
+        } else if matches!(
+            directive.to_ascii_lowercase().as_str(),
+            "h" | "hh" | "m" | "mm" | "s" | "ss"
+        ) {
             write!(pattern, "[{directive}]").ok()?;
         } else if !matches!(
             directive.to_ascii_lowercase().as_str(),
@@ -275,6 +278,11 @@ fn date_format(n: f64, pattern: &str, epoch: bool, german: bool) -> Option<Strin
             '\\' => out.push(chars.next()?),
             '[' => {
                 let unit = chars.next()?.to_ascii_lowercase();
+                let width = 1 + usize::from(
+                    chars
+                        .next_if(|next| next.eq_ignore_ascii_case(&unit))
+                        .is_some(),
+                );
                 if chars.next()? != ']' {
                     return None;
                 }
@@ -284,7 +292,7 @@ fn date_format(n: f64, pattern: &str, epoch: bool, german: bool) -> Option<Strin
                     's' => 86400.0,
                     _ => return None,
                 };
-                write!(out, "{}", (n * time + 1e-8).floor() as u64).ok()?;
+                write!(out, "{:0width$}", (n * time + 1e-8).floor() as u64).ok()?;
                 prior = unit;
                 has_field = true;
             }
