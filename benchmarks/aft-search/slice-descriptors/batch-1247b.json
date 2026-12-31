@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "The bus announcer empties its queue of display records before it waits. Search routing, candidates, scoring and rendering do not change."
+}
