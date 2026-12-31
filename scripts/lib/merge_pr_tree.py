@@ -10,6 +10,7 @@ import sys
 from urllib.parse import urlencode
 
 from merge_pr_gates import OID, api, check_message, pull, read_with_retries
+from train_result import REQUIRED_CHECKS, not_proven
 
 workflow_runs = import_module("legacy-ci-gate").workflow_runs
 
@@ -198,6 +199,7 @@ class Trial:
         query = urlencode({"head_sha": sha, "branch": self.branch, "event": "push", "per_page": 100})
         runs = workflow_runs(api(f"repos/{self.repo}/actions/runs?{query}", "--paginate", "--slurp"), sha)
         required = json.loads(required_workflows)
+        checks = self.required_test_jobs(sha) if "Tests" in required else []
         passed = set()
         waiting = set()
         for run in runs:
@@ -210,12 +212,28 @@ class Trial:
             elif run["conclusion"] != "success":
                 raise ValueError(f"trial merge workflow {run['name']!r} run {run['id']} concluded {run['conclusion']!r}")
             else:
+                # GitHub can call a workflow successful even when jobs were skipped.
+                if run["name"] == "Tests" and checks:
+                    missing = not_proven(api, self.repo, run["id"], checks)
+                    if missing is not None:
+                        raise ValueError(f"trial merge Tests run {run['id']}: required job {missing!r} did not succeed")
                 passed.add(run["name"])
         waiting.update(set(required) - passed)
         if waiting:
             print(f"merge-pr: waiting for trial merge CI on {sha}: {', '.join(sorted(waiting))}", file=sys.stderr)
             return 8
         return 0
+
+    def required_test_jobs(self, sha):
+        if not self.git("ls-tree", "--name-only", sha, "--", str(REQUIRED_CHECKS)):
+            if self.repo.lower() == "cortexkit/aft":
+                raise ValueError(f"trial merge {sha} is missing {REQUIRED_CHECKS}")
+            return []
+        text = self.git("show", f"{sha}:{REQUIRED_CHECKS}")
+        checks = [name for line in text.splitlines() if (name := line.partition("#")[0].strip())]
+        if not checks:
+            raise ValueError(f"trial merge {sha}: {REQUIRED_CHECKS} names no required jobs")
+        return checks
 
     def remote_ref(self, ref):
         return self.git("ls-remote", "--refs", self.remote, ref).partition("\t")[0]
