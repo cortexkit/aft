@@ -260,7 +260,9 @@ impl PostWrite {
             if info.formatted {
                 output.push_str(&format!("\nFormatted {path}"));
                 if info.format_changed_bytes && file.final_tag.is_some() {
-                    output.push_str("; use the returned tag and line numbers, not the pre-format positions.");
+                    output.push_str(
+                        "; use the returned tag and line numbers, not the pre-format positions.",
+                    );
                 }
             }
         }
