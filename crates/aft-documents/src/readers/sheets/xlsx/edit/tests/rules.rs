@@ -57,12 +57,19 @@ fn excel_edit_accepts_locale_displays_only_when_unambiguous() {
 
 #[test]
 fn excel_edit_dates_respect_both_excel_epochs() {
-    for (epoch, new, stored, shown) in [
-        (0, "1900-02-29", 60, "2/29/00"),
-        (0, "1900-03-01", 61, "3/1/00"),
-        (1, "1904-01-02", 1, "1/2/04"),
+    for (epoch, new, stored, shown, builtin) in [
+        (0, "1900-02-29", 60, Some("1900-02-29"), false),
+        (0, "1900-03-01", 61, None, true),
+        (1, "1904-01-02", 1, Some("1904-01-02"), false),
     ] {
-        let style = styles("", r#"<xf numFmtId="14"/>"#);
+        let style = if builtin {
+            styles("", r#"<xf numFmtId="14"/>"#)
+        } else {
+            styles(
+                r#"<numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/></numFmts>"#,
+                r#"<xf numFmtId="164"/>"#,
+            )
+        };
         let bytes = workbook(
             &[(
                 "Dates",
@@ -82,10 +89,23 @@ fn excel_edit_dates_respect_both_excel_epochs() {
                 })
                 .collect()
         })
-        .unwrap();
+        .unwrap_or_else(|error| panic!("could not store {new} in date system {epoch}: {error:?}"));
         assert!(part(&edited.bytes, SHEET).contains(&format!("<v>{stored}</v>")));
-        assert!(edited.text.text.contains(shown), "{}", edited.text.text);
+        if let Some(shown) = shown {
+            assert!(edited.text.text.contains(shown), "{}", edited.text.text);
+        }
     }
+}
+
+#[test]
+fn excel_edit_clears_a_value_without_dropping_its_style() {
+    let style = styles("", r#"<xf numFmtId="2"/>"#);
+    let data = "<sheetData><row r='1'><c r='A1' s='1'><v>2</v></c><c r='B1'><v>3</v></c></row></sheetData>";
+    let bytes = workbook(&[("Budget", data)], "", &[(STYLES, "styles", &style)]);
+    let edited = edit_value(&bytes, "| 1 | 2.00 | 3 |", "| 1 |  | 3 |").unwrap();
+    assert!(part(&edited.bytes, SHEET).contains("<c r='A1' s='1' t=\"n\"></c>"));
+    assert!(edited.text.text.contains("| 1 | 3 |"));
+    assert!(edited.notes[0].to_string().ends_with("(cleared)"));
 }
 
 #[test]

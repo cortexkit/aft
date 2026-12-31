@@ -132,11 +132,9 @@ pub(crate) fn run(
                     formulas_changed = true;
                 }
                 new_formulas += usize::from(has_formula);
-                let style = book
-                    .styles
-                    .get(edit.style.unwrap_or_default())
-                    .ok_or(DAMAGED)?;
-                let display = edit.value.display(style.format.as_deref(), book.epoch);
+                let display = edit
+                    .value
+                    .display(snapshot.format(edit.style.unwrap_or_default()), book.epoch);
                 let preview = proof::shown(&display, &edit.formula, snapshot.notes.get(&pos));
                 if notes.len() < 10 {
                     notes.push(EditNote::CellChanged {
@@ -329,7 +327,11 @@ fn prepare(
             formula = text.into();
             Value::Empty
         }
-        text => match number::input::parse(text, style.format.as_deref(), book.epoch)? {
+        text => match number::input::parse(
+            text,
+            snapshot.format(style_id.unwrap_or_default()),
+            book.epoch,
+        )? {
             Some(value) => Value::Number(value),
             None => Value::Text(text.into()),
         },

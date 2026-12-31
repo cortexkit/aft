@@ -7,7 +7,7 @@ use crate::{EditRefusal, Limits};
 use super::preview::range;
 use super::sheet::Sheet;
 use super::xml::{attr, flag, one, prefix, set_attr, span, whole};
-use super::{number, Rect, Result, DAMAGED};
+use super::{Rect, Result, DAMAGED};
 
 pub(super) struct Book {
     pub tabs: Vec<Tab>,
@@ -28,7 +28,6 @@ pub(super) struct Tab {
 
 #[derive(Default)]
 pub(super) struct Style {
-    pub format: Option<String>,
     pub unlocked: bool,
 }
 
@@ -221,21 +220,6 @@ fn styles(package: &mut Package<'_>, path: &str) -> Result<Vec<Style>> {
     if !tree.is(Ns::Sheet, "styleSheet") {
         return Err(DAMAGED);
     }
-    let mut codes = BTreeMap::new();
-    if let Some(formats) = one(&tree, "numFmts")? {
-        for format in formats.children(Ns::Sheet, "numFmt") {
-            let id = format
-                .required(Ns::None, "numFmtId")?
-                .parse::<u32>()
-                .map_err(|_| DAMAGED)?;
-            if codes
-                .insert(id, format.required(Ns::None, "formatCode")?)
-                .is_some()
-            {
-                return Err(DAMAGED);
-            }
-        }
-    }
     let mut values = Vec::new();
     let base: Vec<_> = one(&tree, "cellStyleXfs")?
         .into_iter()
@@ -243,7 +227,6 @@ fn styles(package: &mut Package<'_>, path: &str) -> Result<Vec<Style>> {
         .collect();
     if let Some(formats) = one(&tree, "cellXfs")? {
         for xf in formats.children(Ns::Sheet, "xf") {
-            let id = attr(xf, "numFmtId").map_or(Ok(0), |id| id.parse().map_err(|_| DAMAGED))?;
             let inherited = attr(xf, "xfId")
                 .and_then(|id| id.parse::<usize>().ok())
                 .and_then(|id| base.get(id).copied());
@@ -259,11 +242,6 @@ fn styles(package: &mut Package<'_>, path: &str) -> Result<Vec<Style>> {
                 .transpose()?
                 .flatten());
             values.push(Style {
-                format: codes
-                    .get(&id)
-                    .copied()
-                    .or_else(|| number::builtin(id))
-                    .map(str::to_owned),
                 unlocked: protection
                     .is_some_and(|pr| matches!(attr(pr, "locked"), Some("0" | "false"))),
             });

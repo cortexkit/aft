@@ -164,13 +164,7 @@ fn sheet(
             style
                 .number_format
                 .as_ref()
-                .and_then(|fmt| {
-                    if fmt.format_code.eq_ignore_ascii_case("general") {
-                        fmt.format_id.and_then(number::builtin)
-                    } else {
-                        Some(fmt.format_code.as_str())
-                    }
-                })
+                .and_then(|fmt| display_style(fmt.format_id, &fmt.format_code))
                 .map(str::to_owned)
         })
         .collect();
@@ -273,6 +267,14 @@ fn sheet(
         add_note(&mut sheet, &mut merges, pos, note, cells, limit)?;
     }
     Ok(sheet)
+}
+
+fn display_style(id: Option<u32>, code: &str) -> Option<&str> {
+    if code.eq_ignore_ascii_case("general") {
+        id.and_then(number::builtin)
+    } else {
+        Some(code)
+    }
 }
 
 fn add_note(

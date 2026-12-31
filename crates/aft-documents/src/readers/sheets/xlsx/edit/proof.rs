@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use calamine::{DataRef, XlsxFormulaMetadata};
 
 use crate::EditRefusal;
 
-use super::super::{metadata, open_book};
+use super::super::{display_style, metadata, open_book};
 use super::book::Book;
 use super::{number, Point, Result, DAMAGED};
 
@@ -67,9 +68,14 @@ pub(super) struct Witness {
 pub(super) struct Snapshot {
     pub cells: BTreeMap<Point, Witness>,
     pub notes: BTreeMap<Point, metadata::CellNote>,
+    formats: Rc<[Option<String>]>,
 }
 
 impl Snapshot {
+    pub fn format(&self, style: usize) -> Option<&str> {
+        self.formats.get(style).and_then(|code| code.as_deref())
+    }
+
     pub fn set(&mut self, pos: Point, value: Value, formula: String) {
         if value.blank() && formula.is_empty() {
             self.cells.remove(&pos);
@@ -117,12 +123,14 @@ fn read_inner(bytes: &[u8], book: &Book, decorations: bool) -> Result<Vec<Snapsh
         .transpose()
         .map_err(|_| DAMAGED)?;
     let mut output = Vec::new();
+    let mut formats = None::<Rc<[Option<String>]>>;
     let mut budget = super::super::super::MAX_CELLS;
     let mut strings = 0usize;
     for tab in &book.tabs {
         let mut snapshot = Snapshot {
             cells: BTreeMap::new(),
             notes: BTreeMap::new(),
+            formats: Rc::from(Vec::new()),
         };
         if let Some(sheet) = &tab.sheet {
             if let Some(zip) = &mut zip {
@@ -135,6 +143,24 @@ fn read_inner(bytes: &[u8], book: &Book, decorations: bool) -> Result<Vec<Snapsh
             let mut reader = workbook
                 .worksheet_cells_reader(&tab.name)
                 .map_err(|_| DAMAGED)?;
+            if decorations {
+                snapshot.formats = Rc::clone(formats.get_or_insert_with(|| {
+                    reader
+                        .styles()
+                        .iter()
+                        .map(|style| {
+                            style
+                                .number_format
+                                .as_ref()
+                                .and_then(|number| {
+                                    display_style(number.format_id, &number.format_code)
+                                })
+                                .map(str::to_owned)
+                        })
+                        .collect::<Vec<_>>()
+                        .into()
+                }));
+            }
             let mut anchors = HashMap::new();
             while let Some(cell) = reader
                 .next_cell_with_formula_metadata()
@@ -173,9 +199,8 @@ fn read_inner(bytes: &[u8], book: &Book, decorations: bool) -> Result<Vec<Snapsh
                     .get(&pos)
                     .and_then(|cell| cell.style)
                     .unwrap_or_default();
-                let style = book.styles.get(style).ok_or(DAMAGED)?.format.as_deref();
                 let shown_value = if decorations {
-                    number::display(&cell.value, style, book.epoch).into_owned()
+                    number::display(&cell.value, snapshot.format(style), book.epoch).into_owned()
                 } else {
                     String::new()
                 };
