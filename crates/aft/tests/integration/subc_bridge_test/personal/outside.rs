@@ -15,7 +15,11 @@ fn personal_outside_edits_check_each_written_and_resolved_target() {
         "personal_outside_edits_check_each_written_and_resolved_target",
         Duration::from_secs(60),
         |input| async move {
-            set_outside(&input, "ask");
+            std::fs::write(
+                &input.user_config_path,
+                r#"{"file_access":{"outside_project":"ask"},"disabled_tools":[]}"#,
+            )
+            .unwrap();
             let FakeDaemonSession {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
