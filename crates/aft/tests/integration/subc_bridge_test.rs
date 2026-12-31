@@ -5828,7 +5828,7 @@ async fn drive_core_routing_daemon(input: FakeDaemonInput) {
     )
     .await;
     let isolation_pushes =
-        expect_status_pushes_for_tool(&mut stream, 402, "root1-isolation", HashSet::from([1]))
+        expect_status_pushes_for_tool(&mut stream, 402, "root1-isolation", 2, HashSet::from([1]))
             .await;
     assert_eq!(isolation_pushes.len(), 1);
     assert_eq!(push_seq(&isolation_pushes[0]), Some(2));
@@ -6635,7 +6635,7 @@ async fn drive_l3_fanout_daemon(input: FakeDaemonInput) {
     )
     .await;
     let fanout_pushes =
-        expect_status_pushes_for_tool(&mut stream, 70, "root1-fanout", HashSet::from([1])).await;
+        expect_status_pushes_for_tool(&mut stream, 70, "root1-fanout", 1, HashSet::from([1])).await;
     assert_eq!(push_seq(&fanout_pushes[0]), Some(1));
 
     send_connection_goodbye(&mut stream).await;
@@ -6677,9 +6677,14 @@ async fn drive_routebind_nonblocking_daemon(input: FakeDaemonInput) {
         json!({ "marker": "routebind-nonblocking", "seq": 9 }),
     )
     .await;
-    let nonblocking_pushes =
-        expect_status_pushes_for_tool(&mut stream, 90, "routebind-nonblocking", HashSet::from([1]))
-            .await;
+    let nonblocking_pushes = expect_status_pushes_for_tool(
+        &mut stream,
+        90,
+        "routebind-nonblocking",
+        9,
+        HashSet::from([1]),
+    )
+    .await;
     assert_eq!(nonblocking_pushes.len(), 1);
     assert_eq!(push_seq(&nonblocking_pushes[0]), Some(9));
     state.release_slow_configures();
@@ -8099,6 +8104,7 @@ async fn drive_session_scoped_bg_daemon(input: FakeDaemonInput) {
         &mut stream,
         421,
         "root1-multichannel",
+        4,
         HashSet::from([1, 4]),
     )
     .await;
@@ -14041,18 +14047,31 @@ async fn expect_route_bind_ack_without_task_push(
     }
 }
 
+/// Waits for the status that `subc_test_emit_status` sent as call `corr`.
+///
+/// AFT keeps only the newest status of a project. A real one can therefore take
+/// the place of the test's before it goes out, so the test sends its own again.
 async fn expect_status_pushes_for_tool(
     stream: &mut tokio::net::TcpStream,
     corr: u64,
     marker: &str,
+    seq: u64,
     expected_channels: HashSet<u16>,
 ) -> Vec<Value> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut response_seen = false;
+    let mut waiting_for = Some(corr);
+    let mut other_status = false;
     let mut pushes = Vec::new();
     let mut channels = HashSet::new();
 
-    while !response_seen || channels != expected_channels {
+    while waiting_for.is_some() || channels != expected_channels {
+        if waiting_for.is_none() && other_status {
+            other_status = false;
+            let again = corr + 100_000;
+            let status = json!({ "marker": marker, "seq": seq });
+            send_tool_call(stream, 1, again, "subc_test_emit_status", status).await;
+            waiting_for = Some(again);
+        }
         let now = Instant::now();
         assert!(now < deadline, "timed out waiting for push marker {marker}");
         let remaining = deadline.saturating_duration_since(now);
@@ -14066,17 +14085,20 @@ async fn expect_status_pushes_for_tool(
                 assert_eq!(frame.header.corr, 0, "Push frames are server-initiated");
                 let body: Value = serde_json::from_slice(&frame.body).expect("push body");
                 if push_marker(&body) == Some(marker) {
-                    channels.insert(frame.header.channel);
-                    pushes.push(body);
+                    if channels.insert(frame.header.channel) {
+                        pushes.push(body);
+                    }
+                } else if body["type"] == "status_changed" {
+                    other_status = true;
                 }
             }
-            FrameType::Response if frame.header.corr == corr => {
+            FrameType::Response if Some(frame.header.corr) == waiting_for => {
                 let response = tool_response_json(&frame);
                 assert!(
                     response["success"].as_bool().unwrap_or(false),
                     "emit tool response should succeed: {response:?}"
                 );
-                response_seen = true;
+                waiting_for = None;
             }
             other => panic!("unexpected frame while waiting for push marker {marker}: {other:?}"),
         }
