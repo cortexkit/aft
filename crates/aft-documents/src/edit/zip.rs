@@ -5,7 +5,7 @@ mod directory;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Cursor, Write};
 use std::ops::Range;
 
@@ -19,10 +19,19 @@ const DAMAGED: EditRefusal = EditRefusal::Damaged;
 
 pub(crate) fn replace(
     bytes: &[u8],
-    mut parts: BTreeMap<String, Vec<u8>>,
+    parts: BTreeMap<String, Vec<u8>>,
     limit: u64,
 ) -> Result<Vec<u8>> {
-    if parts.is_empty() {
+    replace_and_remove(bytes, parts, BTreeSet::new(), limit)
+}
+
+pub(crate) fn replace_and_remove(
+    bytes: &[u8],
+    mut parts: BTreeMap<String, Vec<u8>>,
+    mut remove: BTreeSet<String>,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    if parts.is_empty() && remove.is_empty() {
         return Ok(bytes.to_vec());
     }
     // Use the reader's interpretation of names, including Unicode extra fields.
@@ -47,12 +56,20 @@ pub(crate) fn replace(
     order.sort_unstable_by_key(|&(offset, _, _)| offset);
     let first = order.first().map_or(directory.start, |item| item.0);
     let mut out = bytes.get(..first).ok_or(DAMAGED)?.to_vec();
+    let mut deleted = HashSet::new();
     for (n, (offset, index, name)) in order.iter().enumerate() {
         let end = order.get(n + 1).map_or(directory.start, |item| item.0);
         let original = bytes.get(*offset..end).ok_or(DAMAGED)?;
         let record = &mut directory.records[*index];
-        record.set_offset(out.len())?;
         let local = Local::read(original, record)?;
+        if remove.remove(name.as_str()) {
+            if parts.contains_key(name.as_str()) {
+                return Err(DAMAGED);
+            }
+            deleted.insert(*index);
+            continue;
+        }
+        record.set_offset(out.len())?;
         if let Some(part) = parts.remove(name.as_str()) {
             let changed = local.rewrite(record, &part)?;
             append(&mut out, &changed, limit)?;
@@ -60,9 +77,15 @@ pub(crate) fn replace(
             append(&mut out, original, limit)?;
         }
     }
-    if !parts.is_empty() {
+    if !parts.is_empty() || !remove.is_empty() {
         return Err(DAMAGED);
     }
+    let mut index = 0;
+    directory.records.retain(|_| {
+        let keep = !deleted.contains(&index);
+        index += 1;
+        keep
+    });
     directory.finish(bytes, &mut out, limit)?;
     Ok(out)
 }

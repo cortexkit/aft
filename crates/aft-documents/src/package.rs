@@ -167,6 +167,10 @@ impl<'a> Package<'a> {
             if name
                 .split('/')
                 .any(|piece| piece.eq_ignore_ascii_case("_xmlsignatures"))
+                || name.rsplit('/').next().is_some_and(|file| {
+                    let file = file.to_ascii_lowercase();
+                    file.starts_with("vbaprojectsignature") && file.ends_with(".bin")
+                })
             {
                 return Err(EditRefusal::Signed);
             }
@@ -185,7 +189,10 @@ impl<'a> Package<'a> {
             if root.children(Ns::PackageRels, "Relationship").any(|rel| {
                 rel.attr(Ns::None, "Type").is_some_and(|kind| {
                     kind.split('/')
-                        .any(|token| token.eq_ignore_ascii_case("digital-signature"))
+                        .any(|token| {
+                            token.eq_ignore_ascii_case("digital-signature")
+                                || token.to_ascii_lowercase().starts_with("vbaprojectsignature")
+                        })
                 })
             }) {
                 return Err(EditRefusal::Signed);

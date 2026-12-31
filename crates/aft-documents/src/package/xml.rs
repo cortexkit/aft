@@ -71,6 +71,7 @@ pub(crate) enum Ns {
     Rel,
     Dc,
     Word,
+    Sheet,
     Presentation,
     Drawing,
     Chart,
@@ -103,6 +104,8 @@ impl Ns {
             b"http://purl.org/dc/elements/1.1/" => Self::Dc,
             b"http://schemas.openxmlformats.org/wordprocessingml/2006/main"
             | b"http://purl.oclc.org/ooxml/wordprocessingml/main" => Self::Word,
+            b"http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            | b"http://purl.oclc.org/ooxml/spreadsheetml/main" => Self::Sheet,
             b"http://schemas.openxmlformats.org/presentationml/2006/main"
             | b"http://purl.oclc.org/ooxml/presentationml/main" => Self::Presentation,
             b"http://schemas.openxmlformats.org/drawingml/2006/main"
