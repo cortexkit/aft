@@ -1656,6 +1656,17 @@ pub struct EditObservation {
 pub mod mutation;
 
 impl EditObservation {
+    /// Retain the identity and bytes read by a caller using a bounded opener.
+    #[doc(hidden)]
+    pub fn from_bytes(mut expected: mutation::Version, bytes: std::sync::Arc<[u8]>) -> Self {
+        expected.set_bytes(bytes);
+        Self {
+            capture: None,
+            version: None,
+            expected,
+        }
+    }
+
     #[doc(hidden)]
     pub fn check(&self, path: &Path) -> Result<(), AftError> {
         self.expected.check(path)
@@ -1740,6 +1751,19 @@ pub fn auto_backup_observed(
     let _locks = mutation::lock_files(&[path]);
     observation.expected.check(path)?;
     observation.expected.require_text(path)?;
+    snapshot_observed_admitted(backup, session, path, description, op_id, observation)
+}
+
+/// Snapshot the compared file as bytes; the caller holds its mutation lock.
+#[doc(hidden)]
+pub fn snapshot_observed_admitted(
+    backup: &dyn BackupSnapshots,
+    session: &str,
+    path: &Path,
+    description: &str,
+    op_id: Option<&str>,
+    observation: &EditObservation,
+) -> Result<Option<String>, AftError> {
     let _phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Backup);
     let started = std::time::Instant::now();
     crate::backup::latency::take();

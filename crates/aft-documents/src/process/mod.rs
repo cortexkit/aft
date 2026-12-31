@@ -62,9 +62,14 @@ impl DocumentReader {
         Key::new(root, format, *content).get()
     }
 
+    /// Keep a verified reading under the key of the file that produced it.
+    pub fn keep(&self, root: &Path, content: ContentKey, text: DocumentText) {
+        Key::new(root, text.format, content).put(&Ok(Arc::new(text)), &mut Default::default());
+    }
+
     #[cfg(feature = "test-support")]
     pub fn keep_for_test(&self, root: &Path, content: ContentKey, text: DocumentText) {
-        Key::new(root, text.format, content).put(&Ok(Arc::new(text)), &mut Default::default());
+        self.keep(root, content, text);
     }
 
     /// Read bytes already opened and hashed by the caller. `None` means the

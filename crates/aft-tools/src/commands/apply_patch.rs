@@ -111,6 +111,7 @@ struct AppliedHunkResult {
     /// Why the file was not formatted. After "file_changed" or "file_deleted",
     /// `after` is what someone else left: their version, or nothing.
     format_skipped_reason: Option<String>,
+    document: Option<Value>,
 }
 
 struct DiffEntry<'a> {
@@ -1023,6 +1024,7 @@ fn apply_add(
         rollback_skipped_reason: None,
         loose_match_notices: Vec::new(),
         format_skipped_reason: written.format_skipped_reason,
+        document: None,
     })
 }
 
@@ -1061,6 +1063,7 @@ fn apply_delete(
         rollback_skipped_reason: None,
         loose_match_notices: Vec::new(),
         format_skipped_reason: None,
+        document: None,
     })
 }
 
@@ -1080,13 +1083,17 @@ fn apply_update(
     admission: &PatchAdmission,
     failure_index: usize,
 ) -> Result<AppliedHunkResult, UpdateFailure> {
-    let (original, observation) =
-        edit::read_edit_source(&resolved.source.abs).map_err(|error| {
-            edit::text_target::refusal(&error).map_or_else(
-                || format!("failed to read file: {error}").into(),
-                UpdateFailure::not_text,
-            )
-        })?;
+    use super::edit_target;
+
+    let path = &resolved.source.abs;
+    let edit_target::Source {
+        text: original,
+        observation,
+        document,
+    } = edit_target::read(ctx, path).map_err(|error| match error {
+        edit_target::ReadError::Io(error) => format!("failed to read file: {error}").into(),
+        edit_target::ReadError::Refused(error) => UpdateFailure::not_text(&error),
+    })?;
     let patched = apply_update_chunks_reporting(
         &original,
         &path_string(&resolved.source.abs),
@@ -1101,7 +1108,75 @@ fn apply_update(
         },
     )?;
 
-    if let Some(dest) = &resolved.move_dest {
+    if let Some(document) = document {
+        if resolved.move_dest.is_some() {
+            return Err(
+                "AFT can patch this document in place. Move the file separately."
+                    .to_string()
+                    .into(),
+            );
+        }
+        let mut details = json!({});
+        let after = if patched.content == original {
+            original.clone()
+        } else {
+            let edited = document
+                .prepare(path, &patched.content)
+                .map_err(|err| UpdateFailure::not_text(&err))?;
+            let mut snapshot_taken = false;
+            let written = edit_target::write_admitted(ctx, path, &observation, &edited, || {
+                if backed_paths.contains(path) {
+                    ctx.backup().lock().expect_content_in_step(
+                        req.session(),
+                        op_id,
+                        path,
+                        &edited.bytes,
+                    );
+                } else {
+                    let label = format!("{}: pre-update backup", req.host_tool_names().patch());
+                    edit::snapshot_observed_admitted(
+                        ctx,
+                        req.session(),
+                        path,
+                        &label,
+                        Some(op_id),
+                        &observation,
+                    )?;
+                    snapshot_taken = true;
+                }
+                Ok(())
+            });
+            match written {
+                Ok(warnings) => {
+                    backed_paths.insert(path.clone());
+                    write_warnings.extend(warnings);
+                }
+                Err(error) => {
+                    if snapshot_taken {
+                        discard_latest_backup(ctx, req, op_id, path);
+                    }
+                    return Err(UpdateFailure::not_text(&error));
+                }
+            }
+            edit_target::attach_notes(&mut details, &edited);
+            edited.text.text
+        };
+        admission.written(path);
+        Ok(AppliedHunkResult {
+            index: 0,
+            kind: "update",
+            file_path: path.clone(),
+            display_path: path.clone(),
+            move_path: None,
+            before: original,
+            after,
+            delete_lines: None,
+            rollback_skipped_reason: None,
+            loose_match_notices: Vec::new(),
+            format_skipped_reason: None,
+            document: Some(details),
+        })
+    } else if let Some(dest) = &resolved.move_dest {
         apply_move_update(
             tool_policy,
             req,
@@ -1144,6 +1219,7 @@ fn apply_update(
             rollback_skipped_reason: written.rollback_skipped_reason,
             loose_match_notices: Vec::new(),
             format_skipped_reason: written.format_skipped_reason,
+            document: None,
         })
     }
     .map(|mut applied| {
@@ -1360,6 +1436,7 @@ fn apply_move_update(
         rollback_skipped_reason: None,
         loose_match_notices: Vec::new(),
         format_skipped_reason: written.format_skipped_reason,
+        document: None,
     })
 }
 
@@ -1581,6 +1658,16 @@ fn metadata_files(
                 value["rolled_back"] = json!(false);
                 value["rollback_skipped_reason"] = json!(reason);
             }
+            let notes: Vec<_> = applied
+                .iter()
+                .filter(|hunk| hunk.display_path == entry.display_path)
+                .filter_map(|hunk| hunk.document.as_ref()?.get("document_notes")?.as_array())
+                .flatten()
+                .cloned()
+                .collect();
+            if !notes.is_empty() {
+                value["document_notes"] = json!(notes);
+            }
             value
         })
         .collect::<Vec<_>>();
@@ -1609,7 +1696,10 @@ fn final_writes<'a>(
         if hunk.move_path.is_some() {
             final_writes.remove(hunk.file_path.as_path());
         }
-        if hunk.kind == "delete" || hunk.format_skipped_reason.as_deref() == Some("file_deleted") {
+        if hunk.document.is_some()
+            || hunk.kind == "delete"
+            || hunk.format_skipped_reason.as_deref() == Some("file_deleted")
+        {
             final_writes.remove(hunk.display_path.as_path());
         } else {
             let path = hunk.display_path.as_path();
@@ -1788,6 +1878,14 @@ fn apply_patch(
                         } else {
                             output_lines.push(format!("Updated {path}"));
                         }
+                        if let Some(notes) = result
+                            .document
+                            .as_ref()
+                            .and_then(|details| details["document_notes"].as_array())
+                        {
+                            output_lines
+                                .extend(notes.iter().filter_map(Value::as_str).map(str::to_owned));
+                        }
                         output_lines.append(&mut result.loose_match_notices);
                         applied.push(result);
                     }
@@ -1884,7 +1982,9 @@ fn apply_patch(
             };
         let paths: Vec<PathBuf> = applied
             .iter()
-            .filter(|hunk| hunk.kind != "delete" && hunk.display_path.is_file())
+            .filter(|hunk| {
+                hunk.document.is_none() && hunk.kind != "delete" && hunk.display_path.is_file()
+            })
             .map(checked_path)
             .collect();
         if let Some(validation) =
@@ -2377,6 +2477,7 @@ mod tests {
                 rollback_skipped_reason: None,
                 loose_match_notices: Vec::new(),
                 format_skipped_reason: None,
+                document: None,
             }];
             let (_, files, _) = metadata_files(&applied, Some(&root), &HashMap::new());
             assert_eq!(files.len(), 1);
@@ -2410,6 +2511,7 @@ mod tests {
                 rollback_skipped_reason: None,
                 loose_match_notices: Vec::new(),
                 format_skipped_reason: None,
+                document: None,
             })
             .collect();
         // The report uses the hunks' own texts instead of copying whole files.

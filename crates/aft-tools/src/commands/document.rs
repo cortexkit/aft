@@ -44,7 +44,7 @@ pub(crate) struct Input {
     pub format: Format,
     pub bytes: Vec<u8>,
     pub size: u64,
-    oversized: bool,
+    pub(super) oversized: bool,
 }
 
 impl Input {
