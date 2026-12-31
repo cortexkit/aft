@@ -92,7 +92,7 @@ async fn bind_route(
         call_mode: declares.call_mode,
     })
     .unwrap();
-    bind["identity"]["project_root"] = json!(root);
+    crate::subc::stamp_bind_workdir_for_test(&mut bind, root);
     daemon.send(FrameType::Request, 0, corr, bind).await;
     let ack = daemon.reply(0, corr).await;
     assert!(

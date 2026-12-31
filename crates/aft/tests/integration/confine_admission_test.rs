@@ -33,7 +33,7 @@ async fn bind_scoped_worker(stream: &mut tokio::net::TcpStream, root: &std::path
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(root);
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, root);
 
         bind
     })
@@ -56,6 +56,54 @@ fn worker_read(root: &std::path::Path, corr: u64) -> Frame {
         .unwrap(),
     )
     .unwrap()
+}
+
+#[test]
+fn confined_worker_only_reads_from_its_stamped_workdir() {
+    run_subc_bridge_test(
+        "confined_worker_only_reads_from_its_stamped_workdir",
+        Duration::from_secs(30),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream,
+                root1,
+                root2,
+                ..
+            } = open_fake_daemon_session(input).await;
+            std::fs::write(root1.join("admitted.txt"), "worker folder\n").unwrap();
+            std::fs::write(root2.join("admitted.txt"), "unrelated folder\n").unwrap();
+            bind_scoped_worker(&mut stream, &root1).await;
+            send_frame(&mut stream, Frame::build(
+                FrameType::Request, control_flags(), WORKER_CHANNEL, 1, 2,
+                serde_json::to_vec(&json!({"op":"tool.catalog", "preset":"worker", "params":{"confine":"root"}})).unwrap(),
+            ).unwrap()).await;
+            let catalog = read_frame_timeout(&mut stream, "confined worker catalog").await;
+            assert_eq!(
+                catalog.header.ty,
+                FrameType::Response,
+                "{}",
+                String::from_utf8_lossy(&catalog.body)
+            );
+
+            send_frame(&mut stream, worker_read(&root2, 3)).await;
+            let outside = read_frame_timeout(&mut stream, "confined worker outside read").await;
+            assert_eq!(outside.header.corr, 3);
+            let refusal = String::from_utf8_lossy(&outside.body);
+            assert!(refusal.contains("path_outside_root"), "{refusal}");
+            assert!(!refusal.contains("unrelated folder"), "{refusal}");
+
+            send_frame(&mut stream, worker_read(&root1, 4)).await;
+            let inside = read_frame_timeout(&mut stream, "confined worker inside read").await;
+            assert_eq!(inside.header.corr, 4);
+            assert!(
+                tool_result_text(&inside).contains("worker folder"),
+                "{}",
+                String::from_utf8_lossy(&inside.body)
+            );
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
 }
 
 /// The bound root's context.

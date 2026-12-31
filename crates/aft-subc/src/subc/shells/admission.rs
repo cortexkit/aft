@@ -393,7 +393,6 @@ mod tests {
                 harness: Some("fed-app:person".into()),
                 admission: ManagementAdmission::ProjectFree {
                     workdir: None,
-                    legacy_root: None,
                     model_only: false,
                     held_updates: false,
                     harness_display: None,

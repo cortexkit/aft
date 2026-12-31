@@ -186,7 +186,7 @@ impl Daemon {
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = json!(root);
+        crate::subc::stamp_bind_workdir_for_test(&mut bind, root);
         self.send(FrameType::Request, 0, corr, bind).await;
         let ack = self.reply(0, corr).await;
         assert!(matches!(

@@ -51,7 +51,7 @@ async fn bind(process: &Process, held: bool, worker: bool) -> Result<Route, Harn
     }
     let mut route = bind_route_stamped_with_kind(
         process,
-        &process.root.join("project"),
+        Some(&process.root.join("project")),
         "runner",
         "custody-session",
         Some(BTreeMap::from([("tool-provider".into(), "v1".into())])),
@@ -474,8 +474,20 @@ async fn scopeless_bind_refuses_opt_in_but_still_serves_discovery() {
     let process = subject.spawn(root.path()).await.unwrap();
     let stamp = subject.plain_stamp();
     let caps = ["reply_custody", "late_results", "call_key"].map(str::to_owned);
-    let error = subject
-        .route_with_consumer_capabilities(&process, &stamp, &caps)
+    let bind = |caps| {
+        bind_route_stamped_with_kind(
+            &process,
+            None,
+            "runner",
+            "scopeless-custody",
+            Some(BTreeMap::from([("tool-provider".into(), "v1".into())])),
+            &stamp,
+            caps,
+            None,
+            subc_protocol::scope::ScopeKind::Head,
+        )
+    };
+    let error = bind(Some(caps.to_vec()))
         .await
         .err()
         .expect("scopeless custody bind must fail")
@@ -484,7 +496,7 @@ async fn scopeless_bind_refuses_opt_in_but_still_serves_discovery() {
         error.contains("reply_custody requires a scoped tool-provider/v1 route"),
         "{error}"
     );
-    let route = subject.route(&process, &stamp).await.unwrap();
+    let route = bind(None).await.unwrap();
     let catalog = catalog_reply(&route, subject.catalog_arguments()).await;
     assert_eq!(catalog["capabilities"]["call_key"], true);
     assert_eq!(catalog["capabilities"]["late_results"], true);

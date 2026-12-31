@@ -17,7 +17,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::management_dispatch::{send_management_response, send_provider_error};
 use super::{
-    harness_forces_untrusted, principal_label, resolve_route_project_root, settings,
+    harness_forces_untrusted, principal_label, resolve_project_folder, settings,
     DispatchPathMetrics, Executor, ManagementAdmission, ManagementIdentity, ProjectRootId,
     Response, ResponseTaskGuard, WriterSender,
 };
@@ -27,6 +27,7 @@ use crate::config_resolve::{resolve_config_for_mode, ConfigMode, ConfigTier};
 use crate::subc_config::ApprovedUser;
 use aft_tools::commands::shell_scan::{Refusal, Request, Shell, BUSY, PROJECT_REQUIRED};
 pub(super) use aft_tools::commands::shell_scan::{FORMAT as CAPABILITY, OPERATION, TIME_LIMIT};
+pub(super) const PROJECT_CAPABILITY: &str = "shell-scan-project/v1";
 
 /// Scans of one caller that run at the same time.
 const TURNS: usize = 2;
@@ -36,6 +37,14 @@ const CONFIG_READ_LIMIT: usize = 1024 * 1024;
 
 const NOT_ADMITTED: &str =
     "shell.scan answers modules and apps on this computer, not remote or mcp callers";
+const PROJECT_FROM_SCOPE: Refusal = Refusal {
+    code: "invalid_params",
+    message: "The route's scope decides the project folder, so shell.scan does not accept project_root on this route.",
+};
+const PROJECT_PARAM_REQUIRED: Refusal = Refusal {
+    code: PROJECT_REQUIRED.code,
+    message: "Without a scope, shell.scan needs a project folder in params.project_root.",
+};
 
 /// Whether a management-route request asks for a scan. A request that also
 /// names an operation another way is not one: such a name would be looked at
@@ -67,19 +76,6 @@ pub(super) fn admits_bind(
         && scope.is_none_or(|stamp| {
             stamp.attributes.flow_id.is_none() && !stamp.scope_ref.starts_with("flow:")
         })
-}
-
-/// The project folder of a management route, as the bind names it. The scope
-/// stamp decides when the route has one. The folder is checked only when a
-/// scan needs it, because that looks at the disk.
-pub(super) fn route_folder(
-    scope: Option<&ScopeStamp>,
-    legacy_root: Option<PathBuf>,
-) -> Option<PathBuf> {
-    match scope {
-        Some(stamp) => stamp.workdir.as_ref().map(PathBuf::from),
-        None => legacy_root,
-    }
 }
 
 fn admit(identity: &ManagementIdentity) -> Result<(), ErrorBody> {
@@ -167,14 +163,15 @@ impl Call {
     fn answer(&self) -> Result<Value, Refusal> {
         let shell = self.request.shell()?;
         let _ = self.shell.set(shell);
-        let root = resolve_route_project_root(Some(&self.folder), None)
+        let root = resolve_project_folder(Some(&self.folder))
             .ok()
             .flatten()
+            .map(|_| self.folder.as_path())
             .filter(|root| root.is_dir())
             .ok_or(PROJECT_REQUIRED)?;
-        let policy = self.policy(&root);
+        let policy = self.policy(root);
         self.request
-            .reply(shell, &root, TIME_LIMIT, |operation, path| {
+            .reply(shell, root, TIME_LIMIT, |operation, path| {
                 policy
                     .capability_floor(operation, GrantKind::File, path)
                     .is_some()
@@ -265,11 +262,24 @@ pub(super) fn spawn(
 ) {
     let admitted = admit(identity);
     let params = body.get("params").cloned().unwrap_or(Value::Null);
-    let call = Request::parse(params).and_then(|request| {
+    let call = if identity.scope.is_some() && params.get("project_root").is_some() {
+        Err(PROJECT_FROM_SCOPE)
+    } else {
+        Request::parse(params)
+    }
+    .and_then(|request| {
+        let folder = if identity.scope.is_some() {
+            identity.folder.clone().ok_or(PROJECT_REQUIRED)?
+        } else {
+            request
+                .project_root()
+                .map(Path::to_path_buf)
+                .ok_or(PROJECT_PARAM_REQUIRED)?
+        };
         Ok(Call {
             request,
             caller: principal_label(&identity.principal),
-            folder: identity.folder.clone().ok_or(PROJECT_REQUIRED)?,
+            folder,
             harness: identity.harness.clone(),
             settings,
             executor: Arc::clone(executor),

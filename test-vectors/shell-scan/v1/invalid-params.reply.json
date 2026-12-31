@@ -3,6 +3,6 @@
   "status": "error",
   "data": {
     "code": "invalid_params",
-    "message": "shell.scan takes command, and optionally cwd (an absolute path) and shell (posix or powershell)"
+    "message": "shell.scan takes command, and optionally project_root and cwd (absolute paths) and shell (posix or powershell)"
   }
 }

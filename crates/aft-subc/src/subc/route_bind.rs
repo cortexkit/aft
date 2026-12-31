@@ -871,16 +871,26 @@ pub(super) async fn handle_control_request(
                 }
             };
             // Refuse an exhausted bind budget before probing project folders.
-            let (legacy_root, bind_project_root) = if remote {
-                (None, None)
-            } else {
-                match bind_folders(&identity, scope.as_ref(), frame, route_id, tool_provider) {
-                    Ok(folders) => folders,
-                    Err(error) => {
-                        return send_route_bind_error_body(tx, frame, &error, metrics).await
+            let workdir = scope.as_ref().and_then(|stamp| stamp.workdir.as_deref());
+            let bind_project_root = if !remote && tool_provider {
+                match resolve_project_folder(workdir.map(Path::new)) {
+                    Ok(folder) => folder,
+                    Err(_) => {
+                        let refusal = project_folder_refusal(
+                            "invalid_workdir",
+                            workdir,
+                            route_id,
+                            frame.header.corr,
+                        );
+                        return send_route_bind_error_body(tx, frame, &refusal, metrics).await;
                     }
                 }
+            } else {
+                None
             };
+            if !remote {
+                aft_base::network_share::use_own_folders(bind_project_root.as_deref());
+            }
             let project_free = tool_provider && bind_project_root.is_none();
             if project_free && reply_custody {
                 let refusal = cortexkit_role_tool_provider::errors::invalid_request(
@@ -968,7 +978,6 @@ pub(super) async fn handle_control_request(
                 } else if project_free {
                     ManagementAdmission::ProjectFree {
                         workdir: scope.as_ref().and_then(|stamp| stamp.workdir.clone()),
-                        legacy_root: legacy_root.clone(),
                         model_only: wire::ToolResponsePolicy::model_only_for_bind(
                             principal_id(&principal).as_deref(),
                             call_mode
@@ -1089,7 +1098,7 @@ pub(super) async fn handle_control_request(
                                 principal,
                                 harness: Some(identity.harness.clone()),
                                 operator_app,
-                                folder: shell_scan::route_folder(scope.as_ref(), legacy_root),
+                                folder: workdir.map(PathBuf::from),
                                 scope,
                                 admission,
                                 lifetime: ManagementRouteLifetime::default(),
@@ -1247,13 +1256,6 @@ pub(super) async fn handle_control_request(
                     }
                 },
             };
-            log_route_project_key_change(
-                &identity,
-                legacy_root.as_deref(),
-                &bind_project_root,
-                route_id,
-            );
-
             // Reconcile RootConfig using the resolved project and the local
             // config tiers, then run it through the executor.
             let request_id = format!("subc-bind-{route_channel}");

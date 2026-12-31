@@ -121,13 +121,7 @@ pub(super) fn classify_tool_bind(
         // and apps use management routes to view shells, not tool routes.
         return Err(admission_refusal());
     } else if remote {
-        return Err(project_folder_refusal(
-            "invalid_workdir",
-            None,
-            None,
-            route,
-            corr,
-        ));
+        return Err(project_folder_refusal("invalid_workdir", None, route, corr));
     }
     Ok(remote)
 }

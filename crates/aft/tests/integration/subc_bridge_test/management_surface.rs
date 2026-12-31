@@ -85,7 +85,6 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
         &mut stream,
         2,
         20,
-        &root2,
         Some(Principal::Reserved {
             module_id: "prefrontal".to_string(),
         }),
@@ -119,7 +118,6 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
         &mut stream,
         12,
         321,
-        &root2,
         Some(Principal::Reserved {
             module_id: "prefrontal".into(),
         }),
@@ -168,14 +166,17 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
     assert_eq!(ownership["summary"]["bound_routes"], 1);
     assert_eq!(
         ownership["summary"]["unscoped"],
-        json!({"routes": 1, "roots": 1})
+        json!({"routes": 0, "roots": 0})
     );
     let route = &ownership["roots"][0]["routes"][0];
     assert_eq!(route["channel"], 1);
     assert_eq!(route["harness"], "runner");
     assert_eq!(route["session_id"], "session-1");
     assert_eq!(route["principal"], "direct");
-    assert_eq!(route["scope"], "none");
+    assert_eq!(
+        route["scope"],
+        json!({"owner":"direct","ref":"session-1","epoch":1})
+    );
     assert!(route["last_tool_call_age_ms"].is_null());
     send_control_request(&mut stream, 330, ModuleControlRequest::HealthCheck {}).await;
     let health = expect_health_check_report(&mut stream, 330).await;
@@ -203,7 +204,6 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
         &mut stream,
         13,
         334,
-        &root2,
         "opencode",
         Some(Principal::Direct),
     )
@@ -225,6 +225,37 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
         digest.get("data").is_some_and(Value::is_object),
         "digest must carry its structured response: {digest:?}"
     );
+
+    #[cfg(unix)]
+    {
+        send_management_request(
+            &mut stream,
+            13,
+            36,
+            json!({"op":"shell.scan", "params":{"command":"ls", "project_root":root2, "shell":"posix"}}),
+        )
+        .await;
+        let scan = read_management_response(&mut stream, 13, 36, "shell.scan").await;
+        assert_eq!(scan["status"], "ok", "{scan}");
+        assert_eq!(
+            scan["data"]["project"],
+            json!(root2.canonicalize().unwrap()),
+            "{scan}"
+        );
+        assert!(!executor.actor_registered(&root2_id), "{scan}");
+        send_management_request(
+            &mut stream,
+            13,
+            37,
+            json!({"op":"shell.scan", "params":{"command":"ls"}}),
+        )
+        .await;
+        let missing = read_management_response(&mut stream, 13, 37, "shell.scan").await;
+        assert_eq!(missing["data"]["code"], "project_required", "{missing}");
+        assert!(missing["data"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("params.project_root")));
+    }
 
     send_management_request(
         &mut stream,
@@ -270,7 +301,6 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
         &mut stream,
         4,
         41,
-        &root2,
         "fed:facade",
         Some(Principal::Direct),
     )
@@ -285,7 +315,7 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
     send_management_request(&mut stream, 1, 33, json!({ "op": "memory.census" })).await;
     expect_error_frame(&mut stream, 1, 33, "unknown_op").await;
 
-    send_management_route_bind(&mut stream, 3, 40, &root2, Some(Principal::Unverified)).await;
+    send_management_route_bind(&mut stream, 3, 40, Some(Principal::Unverified)).await;
     expect_route_bind_error(&mut stream, 40, "route_refused").await;
     assert_eq!(executor.actor_count(), actor_count);
     assert_eq!(state.configure_count(), configure_count);
@@ -317,7 +347,7 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(root1.clone());
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, &root1);
 
         bind
     })
@@ -330,11 +360,11 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
     assert_eq!(ownership["summary"]["bound_roots"], 1);
     assert_eq!(
         ownership["summary"]["scoped"],
-        json!({"routes":1,"roots":1})
+        json!({"routes":2,"roots":1})
     );
     assert_eq!(
         ownership["summary"]["unscoped"],
-        json!({"routes":1,"roots":1})
+        json!({"routes":0,"roots":0})
     );
     assert_eq!(
         ownership["roots"][0]["routes"][1]["scope"],
@@ -354,7 +384,7 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
     );
     assert_eq!(
         detached["data"]["route_ownership"]["summary"]["scoped"]["routes"],
-        0
+        1
     );
     send_route_goodbye(&mut stream, 1, 344).await;
     send_management_request(&mut stream, 2, 345, json!({"op":"memory.census"})).await;
@@ -421,7 +451,7 @@ async fn assert_copy_session_admission_and_broca_namespace(
 ) {
     send_management_request(stream, 2, 346, json!({"op":"agent_data.copy_session"})).await;
     expect_error_frame(stream, 2, 346, "invalid_params").await;
-    send_management_route_bind(stream, 14, 347, root, Some(Principal::Direct)).await;
+    send_management_route_bind(stream, 14, 347, Some(Principal::Direct)).await;
     expect_route_bind_ack(stream, 347).await;
     send_management_request(
         stream,

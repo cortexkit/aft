@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn frame_loop_control_uses_filled_root_when_scope_workdir_is_absent() {
+fn frame_loop_control_attributes_root_only_from_scope_workdir() {
     let stamp = subc_protocol::scope::ScopeStamp::new(
         subc_protocol::Principal::Direct,
         "frame-root",
@@ -9,8 +9,8 @@ fn frame_loop_control_uses_filled_root_when_scope_workdir_is_absent() {
         subc_protocol::scope::ScopeKind::Head,
     );
     for (scope, expected) in [
-        (None, "/legacy-root"),
-        (Some(stamp.clone()), "/legacy-root"),
+        (None, ""),
+        (Some(stamp.clone()), ""),
         (
             Some(stamp.with_workdir(Some("/stamped-root".into()))),
             "/stamped-root",

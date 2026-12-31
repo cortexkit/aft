@@ -36,7 +36,7 @@ const fn refusal(code: &'static str, message: &'static str) -> Refusal {
 
 const INVALID_PARAMS: Refusal = refusal(
     "invalid_params",
-    "shell.scan takes command, and optionally cwd (an absolute path) and shell (posix or powershell)",
+    "shell.scan takes command, and optionally project_root and cwd (absolute paths) and shell (posix or powershell)",
 );
 const COMMAND_TOO_LONG: Refusal =
     refusal("command_too_long", "the command is longer than 65536 bytes");
@@ -64,6 +64,7 @@ enum WantedShell {
 #[serde(deny_unknown_fields)]
 struct Params {
     command: String,
+    project_root: Option<PathBuf>,
     cwd: Option<PathBuf>,
     shell: Option<WantedShell>,
 }
@@ -81,6 +82,10 @@ impl Request {
             return Err(INVALID_PARAMS);
         }
         Ok(Self(params))
+    }
+
+    pub fn project_root(&self) -> Option<&Path> {
+        self.0.project_root.as_deref()
     }
 
     /// The shell to read the command for: the one it names, or the one that

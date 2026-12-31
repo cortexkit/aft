@@ -23,16 +23,18 @@ the command starts.
 
 ### The project
 
-The route decides which project is meant, so the request has no member for it.
-AFT looks in this order:
+When you open the route with a scope, AFT takes the `workdir` the service
+verified for that scope and sent in the bind. Do this if you can. AFT refuses
+a request that also sends `params.project_root` on a scoped route.
 
-1. **The scope of the route.** When you open the route with a scope, AFT takes
-   the `workdir` that the service puts in the scope's stamp. Do this if you can.
-2. **`project_root` in the identity of the route.** AFT reads it only when the
-   route has no scope.
+Otherwise, look for `shell-scan-project/v1` in AFT's manifest. When it is
+present, send `project_root` in the request's `params`. A version without the
+capability reads the folder from the route identity's `project_root` instead
+and refuses the request member.
 
-Both mean the same: the folder that counts as *inside*. It must be an absolute
-path to a folder that exists. Without one, AFT answers `project_required`.
+The project is the folder that counts as *inside*. It must be an absolute
+path to a folder that exists, not `/`. Without one, AFT answers
+`project_required`.
 
 The CortexKit service lets only certain modules open a route with a scope. A
 module that has only a `pre_tool` hook can't, so `project_root` is the right way
@@ -45,7 +47,7 @@ for such a module.
   "op": "shell.scan",
   "params": {
     "command": "tar -cf /home/ada/archive/src.tar src",
-    "cwd": "/home/ada/shop",
+    "project_root": "/home/ada/shop",
     "shell": "posix"
   }
 }
@@ -54,6 +56,7 @@ for such a module.
 | Member | Meaning |
 |---|---|
 | `command` | The line, at most 65,536 bytes. |
+| `project_root` | For routes without a scope, when the manifest declares `shell-scan-project/v1`: the absolute path to the project folder. Omit on scoped routes. |
 | `cwd` | Optional. The folder in which the line starts, as an absolute path. Default: the project folder. It can be outside the project. |
 | `shell` | Optional. `posix` or `powershell`. Default: the shell that AFT's `bash` tool uses on this computer. |
 

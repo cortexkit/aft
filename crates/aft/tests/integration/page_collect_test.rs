@@ -356,7 +356,6 @@ async fn drive_page_collect_daemon(input: FakeDaemonInput) {
         &mut stream,
         CORE_CHANNEL,
         20,
-        &root1,
         Some(Principal::Reserved {
             module_id: "prefrontal".into(),
         }),
@@ -367,7 +366,6 @@ async fn drive_page_collect_daemon(input: FakeDaemonInput) {
         &mut stream,
         OTHER_CHANNEL,
         21,
-        &root1,
         Some(Principal::Reserved {
             module_id: "aft".into(),
         }),

@@ -76,7 +76,7 @@ async fn assert_bind_refused(
         "route_channel": 7,
         "epoch": 1,
         "target": {"kind": "tool_provider", "module_id": "aft"},
-        "identity": {"harness": harness, "session": "chat", "project_root": root.as_path()}
+        "identity": {"harness": harness, "session": "chat"}
     });
     if let Some(principal) = principal {
         bind["principal"] = json!(principal);
@@ -84,6 +84,7 @@ async fn assert_bind_refused(
     if let Some(scope) = scope {
         bind["scope"] = json!(scope);
     }
+    crate::subc::stamp_bind_workdir_for_test(&mut bind, root.as_path());
     let frame = Frame::build(
         FrameType::Request,
         control_flags(),

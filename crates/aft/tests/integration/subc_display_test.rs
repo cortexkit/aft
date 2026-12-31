@@ -324,7 +324,7 @@ async fn run_display_case(switch: Option<&str>, yielded: Option<(&str, bool)>) {
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = json!(project.path());
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, project.path());
         request(&mut stream, 0, 10 + index as u64, bind).await;
         wait_for_ready_root(&mut stream, project.path()).await;
         let call_key = format!("display-lineage:{index}");
@@ -467,7 +467,7 @@ async fn assert_yielded_bash_display(
         call_mode: Some(subc_protocol::call_mode::CallMode::Classic),
     })
     .unwrap();
-    bind["identity"]["project_root"] = json!(root);
+    aft::subc::stamp_bind_workdir_for_test(&mut bind, root);
     request(stream, 0, 10, bind).await;
     wait_for_ready_root(stream, root).await;
 

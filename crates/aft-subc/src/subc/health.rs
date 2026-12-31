@@ -41,8 +41,6 @@ pub(super) mod index_planes;
 use index_planes::data_store_failure_reason;
 pub(super) mod indexing_progress;
 use indexing_progress::indexing_detail;
-#[path = "health/legacy_root.rs"]
-mod legacy_root;
 #[path = "health/reply_tracking.rs"]
 mod reply_tracking;
 mod report;
@@ -895,7 +893,10 @@ impl DispatchPathMetrics {
                 identity, scope, ..
             } = request
             {
-                operation.root = legacy_root::project_root(scope.as_ref(), frame);
+                operation.root = scope
+                    .as_ref()
+                    .and_then(|stamp| stamp.workdir.clone())
+                    .unwrap_or_default();
                 operation.session.clone_from(&identity.session);
             }
         }

@@ -582,7 +582,7 @@ async fn bind_mode(
         call_mode: Some(call_mode),
     })
     .unwrap();
-    bind["identity"]["project_root"] = json!(root);
+    aft::subc::stamp_bind_workdir_for_test(&mut bind, root);
     send_frame(
         stream,
         Frame::build(

@@ -84,12 +84,19 @@ pub(in crate::subc_bridge_test) async fn bind_chat_configured(
     config: Value,
 ) {
     write_bind_project_config(root, &config);
+    let mut body = chat_bind_body(root, channel, harness, kind, session);
+    body["scope"]["project_id"] = json!("ignored-personal-project");
+    send_control_request(stream, corr, body).await;
+    expect_route_bind_ack(stream, corr).await;
+}
+
+fn chat_bind_body(root: &Path, channel: u16, harness: &str, kind: &str, session: &str) -> Value {
     let host = Principal::Reserved {
         module_id: "thalamus-harness".into(),
     };
     let mut stamp = json!({
         "kind":kind, "ref":session, "scope_epoch":1,
-        "owner":host, "owner_authorized":false, "project_id":"ignored-personal-project",
+        "owner":host, "owner_authorized":false,
         "attributes":{"personal":true},
     });
     if kind == "worker" {
@@ -114,21 +121,37 @@ pub(in crate::subc_bridge_test) async fn bind_chat_configured(
         call_mode: None,
     })
     .unwrap();
-    body["identity"]["project_root"] = json!(root);
-    send_frame(
-        stream,
-        Frame::build(
-            FrameType::Request,
-            control_flags(),
-            0,
-            0,
-            corr,
-            serde_json::to_vec(&body).unwrap(),
-        )
-        .unwrap(),
-    )
-    .await;
-    expect_route_bind_ack(stream, corr).await;
+    aft::subc::stamp_bind_workdir_for_test(&mut body, root);
+    body
+}
+
+#[test]
+fn personal_chat_asks_and_reads_from_its_stamped_workdir() {
+    run_subc_bridge_test(
+        "personal_chat_asks_and_reads_from_its_stamped_workdir",
+        Duration::from_secs(30),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream,
+                root1,
+                root2,
+                ..
+            } = open_fake_daemon_session(input).await;
+            std::fs::write(root1.join("story.txt"), "wrong chat\n").unwrap();
+            std::fs::write(root2.join("story.txt"), "stamped chat\n").unwrap();
+            let bind = chat_bind_body(&root2, CH, "opencode", "head", "personal-workdir");
+            send_control_request(&mut stream, 410, bind).await;
+            expect_route_bind_ack(&mut stream, 410).await;
+            send(&mut stream, 411, "read", json!({"path":"story.txt"}), None).await;
+            let (ask, read) = question(&mut stream).await;
+            assert_eq!(read["permission"], "read");
+            assert_eq!(read["patterns"], json!(["story.txt"]));
+            allow(&mut stream, ask).await;
+            assert!(tool_result_text(&terminal(&mut stream, 411).await).contains("stamped chat"));
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
 }
 
 #[test]

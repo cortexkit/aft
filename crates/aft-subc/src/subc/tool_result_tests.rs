@@ -792,7 +792,7 @@ async fn tool_result_ast_search_t6_complete_and_budget_cut_on_negotiated_route()
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(&root);
+        crate::subc::stamp_bind_workdir_for_test(&mut bind, &root);
 
         bind
     };
@@ -825,7 +825,7 @@ async fn tool_result_ast_search_t6_complete_and_budget_cut_on_negotiated_route()
     drop(configured);
     let mut replies = Vec::new();
     for (corr, file) in [(10, "small.js"), (11, "large.js")] {
-        let call = json!({"name":"ast_search", "arguments":{
+        let call = json!({"name":"ast_search", "preset":"head", "arguments":{
             "pattern":"console.log($X)", "lang":"javascript", "paths":[file]
         }});
         write_frame(
@@ -980,7 +980,7 @@ async fn tool_result_oversized_first_search_result_is_visible_saved_and_counted_
         call_mode: None,
     })
     .unwrap();
-    bind["identity"]["project_root"] = json!(&root);
+    crate::subc::stamp_bind_workdir_for_test(&mut bind, &root);
     write_frame(
         &mut daemon,
         &Frame::build(
@@ -1000,7 +1000,8 @@ async fn tool_result_oversized_first_search_result_is_visible_saved_and_counted_
         serde_json::from_slice::<ModuleControlResponse>(&ack.body).unwrap(),
         ModuleControlResponse::RouteBindAck {}
     ));
-    let call = json!({"name":"search", "arguments":{"query":"oversized first result"}});
+    let call =
+        json!({"name":"search", "preset":"head", "arguments":{"query":"oversized first result"}});
     write_frame(
         &mut daemon,
         &Frame::build(
@@ -1057,7 +1058,8 @@ async fn tool_result_oversized_first_search_result_is_visible_saved_and_counted_
         "saved first result is incomplete"
     );
     assert_eq!(cut, format!("[output cut at 50 KB of {:.1} KB; full result saved to {path}; read it with read and a line range]", full.len() as f64 / 1024.0));
-    let read = json!({"name":"read","arguments":{"path":path,"startLine":1,"endLine":1}});
+    let read =
+        json!({"name":"read","preset":"head", "arguments":{"path":path,"startLine":1,"endLine":1}});
     write_frame(
         &mut daemon,
         &Frame::build(
@@ -1329,7 +1331,7 @@ async fn tool_result_capability_is_selected_per_bind_not_per_call() {
                 call_mode: None,
             })
             .unwrap();
-            bind["identity"]["project_root"] = serde_json::json!(&root);
+            crate::subc::stamp_bind_workdir_for_test(&mut bind, &root);
 
             bind
         };
@@ -1360,7 +1362,7 @@ async fn tool_result_capability_is_selected_per_bind_not_per_call() {
         ));
         // Both calls on a route must agree, even when a call claims the opposite capability.
         for spoof in [false, true] {
-            let call = json!({"name":"read", "arguments":{"path":"missing.txt"}, "consumer_capabilities": if spoof { vec![result_body::RESULT_FORMAT] } else { vec![] }});
+            let call = json!({"name":"read", "preset":"head", "arguments":{"path":"missing.txt"}, "consumer_capabilities": if spoof { vec![result_body::RESULT_FORMAT] } else { vec![] }});
             write_frame(
                 &mut daemon,
                 &Frame::build(
@@ -1500,7 +1502,7 @@ async fn tool_result_non_negotiating_routes_keep_legacy_success_and_error_bytes(
                 call_mode: None,
             })
             .unwrap();
-            bind["identity"]["project_root"] = serde_json::json!(&root);
+            crate::subc::stamp_bind_workdir_for_test(&mut bind, &root);
 
             bind
         };
@@ -1538,7 +1540,10 @@ async fn tool_result_non_negotiating_routes_keep_legacy_success_and_error_bytes(
                     channel,
                     1,
                     corr,
-                    serde_json::to_vec(&json!({"name":"read", "arguments":{"path":path}})).unwrap(),
+                    serde_json::to_vec(
+                        &json!({"name":"read", "preset":"head", "arguments":{"path":path}}),
+                    )
+                    .unwrap(),
                 )
                 .unwrap(),
             )
@@ -1700,7 +1705,7 @@ async fn tool_result_ledger_records_before_projection_and_replays_by_route() {
         DecodedFrame {
         parsed_body: Default::default(), confinement: None, launch_restore: None, codemode_policies: None,
         frame: Frame::build(FrameType::Request, control_flags(), 42, 1, corr,
-            serde_json::to_vec(&json!({"name":"read","arguments":{"path":"missing.txt"},"call_key":"retained-result"})).unwrap()).unwrap(),
+            serde_json::to_vec(&json!({"name":"read","preset":"head", "arguments":{"path":"missing.txt"},"call_key":"retained-result"})).unwrap()).unwrap(),
         phase_trace: PhaseTrace::new(Instant::now()),
     }
     };
@@ -1865,7 +1870,7 @@ async fn assert_keyed_projection_replay_is_exact(
         DecodedFrame {
         parsed_body: Default::default(), confinement: None, launch_restore: None, codemode_policies: None,
         frame: Frame::build(FrameType::Request, control_flags(), 42, 1, corr,
-            serde_json::to_vec(&json!({"name":"read","arguments":{"path":"fixture.png"},"call_key":"exact-result"})).unwrap()).unwrap(),
+            serde_json::to_vec(&json!({"name":"read","preset":"head", "arguments":{"path":"fixture.png"},"call_key":"exact-result"})).unwrap()).unwrap(),
         phase_trace: PhaseTrace::new(Instant::now()),
     }
     };

@@ -137,7 +137,7 @@ impl Watching {
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = json!(self.root.as_path());
+        crate::subc::stamp_bind_workdir_for_test(&mut bind, self.root.as_path());
         bind["consumer_capabilities"] = json!(["tool-result/v1", "held-reply/v1", "call-yield/v1"]);
         self.daemon.send(FrameType::Request, 0, corr, bind).await;
         let ack = self.daemon.reply(0, corr).await;

@@ -316,13 +316,20 @@ impl Module {
         module
     }
 
-    async fn bind(&mut self, channel: u16, session: &str, mode: &str, stamp: Value) {
-        self.send(0, 0, u64::from(channel), json!({
-            "op":"route.bind", "route_channel":channel, "epoch":1,
-            "target":{"kind":"tool_provider","module_id":"aft"},
-            "identity":{"harness":"runner", "session":session, "project_root":self.fixture.path().join("project")},
-            "principal":{"kind":"direct"}, "scope":stamp, "call_mode":mode,
-        })).await;
+    async fn bind(&mut self, channel: u16, session: &str, mode: &str, mut stamp: Value) {
+        stamp["workdir"] = json!(self.fixture.path().join("project"));
+        self.send(
+            0,
+            0,
+            u64::from(channel),
+            json!({
+                "op":"route.bind", "route_channel":channel, "epoch":1,
+                "target":{"kind":"tool_provider","module_id":"aft"},
+                "identity":{"harness":"runner", "session":session},
+                "principal":{"kind":"direct"}, "scope":stamp, "call_mode":mode,
+            }),
+        )
+        .await;
         let frame = self.result(0, u64::from(channel)).await;
         assert_eq!(
             frame.header.ty,

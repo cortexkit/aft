@@ -141,3 +141,23 @@ pub fn route_identity_with_harness(
         run_owner: None,
     }))
 }
+/// Stamp the workdir a fake daemon verified. Keep existing scope authority;
+/// when a fixture has no scope, give it an ephemeral scope for a direct caller.
+pub fn stamp_bind_workdir_for_test(
+    bind: &mut serde_json::Value,
+    workdir: impl AsRef<std::path::Path>,
+) {
+    if bind["target"]["kind"] != "tool_provider" {
+        return;
+    }
+    if bind["scope"].is_null() {
+        let session = bind["identity"]["session"].as_str().expect("bind session");
+        bind["scope"] = serde_json::json!(subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Direct,
+            session,
+            1,
+            subc_protocol::scope::ScopeKind::Ephemeral,
+        ));
+    }
+    bind["scope"]["workdir"] = serde_json::json!(workdir.as_ref());
+}
