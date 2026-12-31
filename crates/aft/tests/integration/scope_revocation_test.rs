@@ -1540,7 +1540,9 @@ fn codemode_path_outside_head_root_or_denied_by_head_policy_is_refused() {
                 Some(subc_protocol::call_mode::CallMode::Classic),
                 Some(head_stamp("agent-a")),
                 "head-session",
-                Principal::Direct,
+                Principal::Reserved {
+                    module_id: "thalamus-harness".into(),
+                },
                 false,
                 "opencode",
             )
