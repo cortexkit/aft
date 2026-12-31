@@ -27,6 +27,8 @@ async fn sandbox_escape_stopped_after_start_keeps_its_one_execution_report() {
 
 #[cfg(unix)]
 async fn run_gated(background: bool, stop: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let release_report = Arc::new(tokio::sync::Notify::new());
@@ -37,8 +39,12 @@ async fn run_gated(background: bool, stop: bool) {
     });
     let identity = head(&f);
     let release_command = identity.project_root.join("release-command");
-    let command =
+    let gate =
         aft_base::test_gate::gate_exists(&format!("'{}'", release_command.display()), "sleep 0.01");
+    let script = identity.project_root.join("gated-fixture");
+    std::fs::write(&script, format!("#!/bin/sh\n{gate}\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let command = "./gated-fixture";
     let (mut completed, _touched) = submit_scoped_bash(
         &f,
         &identity,
