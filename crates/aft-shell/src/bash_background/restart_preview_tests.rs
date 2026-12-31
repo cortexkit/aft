@@ -211,3 +211,29 @@ fn restart_capture_preview_is_not_checkpointed_again_by_recovery() {
     fixture.assert_withheld(&last);
     last.shutdown();
 }
+
+#[test]
+fn restart_capture_preview_stays_for_a_command_that_ended_before_the_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let original = BgTaskRegistry::default();
+    register(&original, root.path(), ORIGINAL, '0');
+    let task = spawn(&original, root.path(), "printf 'ended-before\\n'", true);
+    wait_done(&original, &task);
+    let record = original.task(&task).unwrap().paths.json.clone();
+    original.detach();
+    let read = || super::super::super::persistence::read_task(&record).unwrap();
+    assert!(read().detached_output);
+
+    let replacement = BgTaskRegistry::default();
+    replacement.replay_session(root.path(), SESSION).unwrap();
+    let status = replacement
+        .status(&task, SESSION, Some(root.path()), Some(root.path()), 8192)
+        .unwrap();
+    assert!(
+        status.output_preview.contains("ended-before"),
+        "{}",
+        status.output_preview
+    );
+    assert!(!read().outlived_launcher);
+    replacement.shutdown();
+}

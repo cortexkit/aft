@@ -252,7 +252,12 @@ impl BgTaskRegistry {
         }
     }
 
+    /// Only a command that outlived its launcher needs the proof. The ordinary
+    /// rules after a restart hold for a command that had ended before.
     fn requires_recovered_capture_proof(metadata: &PersistedTask) -> bool {
+        if !metadata.outlived_launcher {
+            return false;
+        }
         let secret_launch = metadata.detached_output
             || metadata.secret_helpers.is_some()
             || metadata.execution_mode.as_deref() == Some("host_sudo");
