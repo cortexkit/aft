@@ -1,5 +1,6 @@
 """Wire-level checks for the service used by the shipped AFT smoke tests."""
 
+import base64
 from pathlib import Path
 import re
 import tempfile
@@ -101,6 +102,11 @@ class ShippedAftTests(unittest.TestCase):
         self.assertEqual(watched, dict(op="scope.watch", scopes=[dict(selector, status="live")]))
         self.assertEqual(settings["active"]["project_id"], project_id)
         self.assertEqual(settings["active"]["effective"], {"validate_on_edit": "syntax", "format_on_edit": False})
+        user, project_settings = settings["active"]["layers"]
+        self.assertEqual((user["layer"], project_settings["layer"], project_settings["project_id"]),
+                         ("user", "project", project_id))
+        self.assertEqual(base64.b64decode(user["bytes"]), (self.work / "aft.jsonc").read_bytes())
+        self.assertEqual(base64.b64decode(project_settings["bytes"]), (project / ".cortexkit/aft.jsonc").read_bytes())
         self.assertEqual((config_watch["event"], config_watch["stamped"]), ("resync", False))
 
     def test_unknown_control_request_fails_by_name(self):

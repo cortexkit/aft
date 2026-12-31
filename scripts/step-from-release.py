@@ -240,7 +240,9 @@ class ServiceProgram(CheckedProgram):
             name, arguments = "move", {"path": fields["file"], "destination": fields["destination"]}
         elif command == "bash":
             arguments = dict(fields["params"])
-            name = "powershell" if arguments.pop("shell", None) == "powershell" else "bash"
+            # The service's bash tool selects PowerShell itself on Windows.
+            name = "bash"
+            arguments.pop("shell", None)
             del arguments["permissions_granted"]  # The runner has its own sandbox policy.
         elif command == "bash_status":
             # A capped status preview can omit even the first line. Read the

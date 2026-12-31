@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 from contextlib import ExitStack
+import hashlib
 import hmac
 import json
 import os
@@ -71,9 +73,10 @@ def json_object(raw) -> dict[str, Any]:
 
 def read_settings(path):
     try:
-        text = path.read_text(encoding="utf-8-sig")
+        raw = path.read_bytes()
     except FileNotFoundError:
-        return {}
+        return {}, None
+    text = raw.decode("utf-8-sig")
     # Match strings before comments or trailing commas so their contents survive.
     string = r'"(?:[^"\\]|\\.)*"'
     text = re.sub(f'{string}|//[^\r\n]*|/\\*[\\s\\S]*?\\*/',
@@ -81,9 +84,16 @@ def read_settings(path):
     text = re.sub(f'{string}|,(?=\\s*[}}\\]])',
                   lambda match: match[0] if match[0].startswith('"') else '', text)
     try:
-        return json_object(text.encode())
+        return json_object(text.encode()), raw
     except (ValueError, BrokerError) as error:
         raise BrokerError(f"invalid fixture settings {path}: {error}") from error
+
+
+def settings_layer(layer, path, raw, **attribution):
+    snapshot = dict(module_id="aft", layer=layer, path=str(path), **attribution)
+    if raw is not None:
+        snapshot.update(bytes=base64.b64encode(raw).decode("ascii"), digest=f"sha256:{hashlib.sha256(raw).hexdigest()}")
+    return snapshot
 
 
 def merge_settings(user, project):
@@ -417,7 +427,7 @@ class Broker:
         if body.get("generation") is not None or body.get("attempt") is not None:
             return ERROR, dict(code="config_gated", message="Unstamped settings have no delivery attempts")
         project_id = body.get("project_id")
-        effective = read_settings(self.user_settings)
+        effective, user_raw = read_settings(self.user_settings)
         view = dict(status="unstamped", generation=0, effective=effective, sources={}, layers=[])
         if project_id is None:
             self.startup_step(op)
@@ -427,8 +437,14 @@ class Broker:
                 return ERROR, dict(code="unknown_project", message=f"Unknown fixture project {project_id!r}")
             # The release fixtures have one workspace per project and only use
             # the shared project settings file. The daemon sends the merged view.
-            overrides = read_settings(project / ".cortexkit/aft.jsonc")
-            view.update(project_id=project_id, effective=merge_settings(effective, overrides))
+            path = project / ".cortexkit/aft.jsonc"
+            overrides, project_raw = read_settings(path)
+            # AFT uses the contributing files to keep user Bash settings
+            # separate from project values that have less authority.
+            view.update(project_id=project_id, effective=merge_settings(effective, overrides), layers=[
+                settings_layer("user", self.user_settings, user_raw),
+                settings_layer("project", path, project_raw, project_id=project_id),
+            ])
         return RESPONSE, dict(op=op, active=view)
 
     def find_scope(self, selector):

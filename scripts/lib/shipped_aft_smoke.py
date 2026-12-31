@@ -47,7 +47,7 @@ def shipped(binary, work, env, read_only):
             require(source.read_bytes() == original, "undo did not restore the original bytes")
             windows = os.name == "nt"
             command = "Write-Output shipped-command-ok" if windows else "printf 'shipped-command-ok\\n'"
-            reply = aft.tool(route, "powershell" if windows else "bash", {"command": command, "timeout": 15000})
+            reply = aft.tool(route, "bash", {"command": command, "timeout": 15000})
             result = reply.get("structuredContent", {})
             require(result.get("exit_code") == 0 and "shipped-command-ok" in text(reply), f"wrong command result: {reply!r}")
             reply = aft.tool(route, "search", {"query": NEEDLE, "pattern": NEEDLE})
