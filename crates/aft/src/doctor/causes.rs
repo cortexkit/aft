@@ -99,12 +99,12 @@ pub(super) const DATA_FORMAT_FILE_UNREADABLE: Definition = Definition::new(
 pub(super) const DATA_FORMAT_NEEDS_UPDATE: Definition = Definition::new(
     "data_format_needs_update",
     Group::UPDATE,
-    "Some data needs a newer Agent Foundational Toolkit. Install the newest release.",
+    "Some data needs a newer Agent Foundational Toolkit. Run `ck setup --with aft`.",
 );
 pub(super) const PLUGIN_NEEDS_UPDATE: Definition = Definition::new(
     "plugin_needs_update",
     Group::UPDATE,
-    "This Agent Foundational Toolkit plugin can no longer edit files or run commands. Update the plugin.",
+    "This Agent Foundational Toolkit plugin can no longer edit files or run commands. Run `ck setup --with aft`.",
 )
 .with_values(&[Spec::thing("plugin", "plugin")]);
 pub(super) const SAVED_KEYS_NEED_MEMORY_PROTECTION: Definition = Definition::new("saved_keys_need_memory_protection", Group::PERMISSION, "Saved keys are closed because Linux lets programs read each other’s memory. Turn on memory protection.");

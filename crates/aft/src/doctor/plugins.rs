@@ -43,7 +43,7 @@ fn check_at(
         finding(
             &format!("aft.plugin.{id}.older_schema"),
             Severity::Warning,
-            format!("AFT's plugin in {host} is older than CortexKit's AFT and can no longer edit files or run commands. Update it: npx @cortexkit/aft@latest doctor --fix"),
+            format!("AFT's plugin in {host} is older than CortexKit's AFT and can no longer edit files or run commands. Run `ck setup --with aft`."),
             Vec::new(),
             causes::make(causes::PLUGIN_NEEDS_UPDATE).with_value("plugin", cortexkit_causes::Value::thing(if id == "opencode" { OPENCODE } else { PI })),
         )
@@ -258,8 +258,8 @@ mod tests {
         assert!(findings
             .iter()
             .all(|finding| finding.severity() == Severity::Warning));
-        assert_eq!(findings[0].summary(), "AFT's plugin in OpenCode is older than CortexKit's AFT and can no longer edit files or run commands. Update it: npx @cortexkit/aft@latest doctor --fix");
-        assert_eq!(findings[1].summary(), "AFT's plugin in Pi is older than CortexKit's AFT and can no longer edit files or run commands. Update it: npx @cortexkit/aft@latest doctor --fix");
+        assert_eq!(findings[0].summary(), "AFT's plugin in OpenCode is older than CortexKit's AFT and can no longer edit files or run commands. Run `ck setup --with aft`.");
+        assert_eq!(findings[1].summary(), "AFT's plugin in Pi is older than CortexKit's AFT and can no longer edit files or run commands. Run `ck setup --with aft`.");
 
         write(
             &config,

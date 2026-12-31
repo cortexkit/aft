@@ -312,34 +312,23 @@ mod shared_db_tests {
     }
 
     #[test]
-    fn newer_database_schema_refusal_names_the_update_for_each_mode() {
+    fn newer_database_schema_refusal_names_cortexkit_setup_in_both_modes() {
         for with_floor in [false, true] {
             let (_storage, _root, ctx) = failed_database_context_with_floor(with_floor);
             let supported = crate::db::CURRENT_SCHEMA_VERSION;
+            let expected = serde_json::json!({
+                "code": "database_unavailable",
+                "message": "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Run `ck setup --with aft`.",
+                "retryable": false,
+                "db_version": supported + 1,
+                "supported": supported,
+            });
             let standalone = ctx.database_runtime_refusal("failed", "bash").unwrap();
-            assert_eq!(
-                standalone.data,
-                serde_json::json!({
-                    "code": "database_unavailable",
-                    "message": "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Update the plugin: run npx @cortexkit/aft@latest doctor --fix in a terminal, then restart the coding app.",
-                    "retryable": false,
-                    "db_version": supported + 1,
-                    "supported": supported,
-                })
-            );
+            assert_eq!(standalone.data, expected);
             ctx.app()
                 .set_subc_connection_file(ctx.storage_dir().join("connection.json"));
             let module = ctx.database_runtime_refusal("failed", "edit").unwrap();
-            assert_eq!(
-                module.data,
-                serde_json::json!({
-                    "code": "database_unavailable",
-                    "message": "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Update CortexKit: run ck upgrade in a terminal.",
-                    "retryable": false,
-                    "db_version": supported + 1,
-                    "supported": supported,
-                })
-            );
+            assert_eq!(module.data, expected);
             assert!(ctx.database_runtime_refusal("read", "read").is_none());
         }
     }

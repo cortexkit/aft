@@ -228,6 +228,9 @@ fn health_summary_checks_every_reason_against_the_catalog_and_prioritizes_the_wi
         seen.len() + 6,
         "six additional startup codes"
     );
+    assert!(IndexNeedsUpdate
+        .text()
+        .ends_with("Run `ck setup --with aft`."));
 
     let mut rollup = HealthDiagnosticRollup::unavailable();
     rollup.summary_reasons = vec![
