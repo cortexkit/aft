@@ -94,6 +94,30 @@ printf '%s\n' '[dependencies]' 'base = { workspace = true, optional = true }' \
   >>"$allowed/candidate/Cargo.toml"
 expect_ok 'cross-feature forwarding to an optional, renamed workspace sibling' "$allowed"
 
+# A test-only feature may reach into a dependency that only tests have. The same
+# feature list is refused for an ordinary feature, and for a dependency that the
+# crate itself has as well.
+dev_only="$work/dev-only"
+make_workspace "$dev_only"
+printf '%s\n' '[dev-dependencies]' 'base = { workspace = true }' \
+  '[features]' 'test-settings-protection = ["base/test-support", "base/extra"]' \
+  >>"$dev_only/candidate/Cargo.toml"
+expect_ok 'a test-only feature for a dev-only dependency' "$dev_only"
+
+ordinary="$work/dev-only-ordinary"
+make_workspace "$ordinary"
+printf '%s\n' '[dev-dependencies]' 'base = { workspace = true }' \
+  '[features]' 'handy = ["base/test-support"]' >>"$ordinary/candidate/Cargo.toml"
+expect_fail 'an ordinary feature for a dev-only dependency' "$ordinary" \
+  'ordinary feature handy enables a protected feature: base/test-support'
+
+both="$work/dev-and-normal"
+make_workspace "$both"
+printf '%s\n' '[dependencies]' 'base = { workspace = true }' '[dev-dependencies]' 'base = { workspace = true }' \
+  '[features]' 'test-settings-protection = ["base/extra"]' >>"$both/candidate/Cargo.toml"
+expect_fail 'a test-only feature for a dependency that is not dev-only' "$both" \
+  'test-settings-protection may only forward to a protected workspace feature: base/extra'
+
 bad_manifest() {
   local fixture="$1" diagnostic="$2" directory="$work/$1"
   make_workspace "$directory"

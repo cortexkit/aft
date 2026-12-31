@@ -24,7 +24,8 @@ import subprocess
 import sys
 import tomllib
 
-PROTECTED = {"secret-test-fake", "test-hooks", "test-support", "test-scope-owner", "test-runner-notice-fixtures"}
+PROTECTED = {"secret-test-fake", "test-hooks", "test-support", "test-scope-owner", "test-runner-notice-fixtures",
+             "test-settings-protection"}
 STRICT = PROTECTED - {"test-support"}
 ROOT = Path.cwd()
 errors = []
@@ -42,7 +43,7 @@ def manifests():
             yield Path(directory) / "Cargo.toml"
 
 
-def inspect_features(manifest, features, siblings):
+def inspect_features(manifest, features, siblings, dev_only=frozenset()):
     # Any indirect activation from a default or ordinary feature must cross
     # into the protected set somewhere; reject the edge where it crosses.
     for source, entries in features.items():
@@ -50,6 +51,10 @@ def inspect_features(manifest, features, siblings):
             fail(manifest, f"non-workspace crate declares protected feature {source}")
         for entry in entries:
             dependency, slash, target = entry.partition("/")
+            # Cargo builds a dev-only dependency for tests alone, so a test-only
+            # feature may switch on whatever it needs there.
+            if slash and dependency in dev_only and source in PROTECTED:
+                continue
             if (target if slash else entry) not in PROTECTED:
                 if source in STRICT:
                     fail(manifest, f"{source} may only forward to a protected workspace feature: {entry}")
@@ -93,8 +98,10 @@ try:
             inspect_other_manifest(manifest, tomllib.load(source))
     for manifest, member in sorted(members.items()):
         siblings = {}
+        kinds = {}
         for dependency in member["dependencies"]:
             alias = dependency["rename"] or dependency["name"]
+            kinds.setdefault(alias, set()).add(dependency["kind"])
             if dependency["kind"] != "dev":
                 inspect_dependency(manifest, alias, dependency["features"])
             targets = set()
@@ -105,7 +112,8 @@ try:
                     targets.update(sibling["features"])
             # A forward must be safe for every target-specific spelling of the alias.
             siblings.setdefault(alias, targets).intersection_update(targets)
-        inspect_features(manifest, member["features"], siblings)
+        dev_only = {alias for alias, found in kinds.items() if found == {"dev"}}
+        inspect_features(manifest, member["features"], siblings, dev_only)
 except (OSError, ValueError, subprocess.CalledProcessError) as error:
     sys.exit(f"secret-test-fake guard: cannot inspect workspace manifests: {error}")
 
