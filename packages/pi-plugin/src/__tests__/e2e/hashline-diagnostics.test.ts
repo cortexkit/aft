@@ -43,9 +43,9 @@ maybeDescribe("Pi hashline diagnostics (standalone bridge)", () => {
       await writeFixture(harness, "package.json", "{}\n");
       const initial = await harness.callTool("write", { path, content: "before\n" });
       expect(harness.text(initial)).toContain("test diagnostic error");
-      const read = await harness.callTool("read", { path });
-      const tag = harness.text(read).match(/\[target\.hashline-test#([0-9A-F]{4})\]/)?.[1];
-      expect(tag).toBeDefined();
+      const read = await harness.callTool("read", { path, with_hashline_tag: true });
+      const { hashline_tag: tag } = read.details as { hashline_tag: string };
+      expect(tag).toMatch(/^[0-9A-F]{4}$/);
 
       const reply = await harness.callTool("edit", { patch: `[${path}#${tag}]\nPUT 1:\n+after` });
       const text = harness.text(reply);

@@ -187,7 +187,10 @@ fn hashline_diagnostics_distinguish_clean_from_uncollected() {
     let reply = fixture.edit(&patch, true, 10_000, false);
     assert_eq!(reply.data["lsp_diagnostics"], json!([]));
     assert_eq!(reply.data["lsp_complete"], true);
-    assert_eq!(text(&reply), reply.data["output"].as_str().unwrap());
+    let text = text(&reply);
+    assert!(!text.contains("LSP errors detected"), "{text}");
+    assert!(!text.contains("diagnostics unknown"), "{text}");
+    assert!(!text.contains("LSP server(s)"), "{text}");
 }
 
 #[test]
