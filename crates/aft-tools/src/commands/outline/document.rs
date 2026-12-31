@@ -85,7 +85,7 @@ impl DocumentSummary {
             .as_deref()
             .map(|title| format!(" · {title}"))
             .unwrap_or_default();
-        (format!("{label}  {}{title}", self.summary.label()), false)
+        (format!("{label}  {}{title}\n", self.summary.label()), false)
     }
 }
 
