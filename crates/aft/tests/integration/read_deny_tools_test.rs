@@ -766,13 +766,11 @@ fn read_deny_accepts_a_home_path() {
 /// [`NOT_READERS`] with a reason.
 #[test]
 fn every_agent_tool_is_in_the_read_deny_table() {
-    let schemas: serde_json::Map<String, Value> =
-        serde_json::from_str(include_str!("../../../aft-subc/src/subc_tool_schemas.json")).unwrap();
     let tabled: BTreeSet<&str> = calls("").iter().map(|call| call.tool).collect();
     let others: BTreeSet<&str> = NOT_READERS.iter().map(|(tool, _)| *tool).collect();
     assert!(tabled.is_disjoint(&others));
     let known: BTreeSet<&str> = tabled.union(&others).copied().collect();
-    let catalog: BTreeSet<&str> = schemas.keys().map(String::as_str).collect();
+    let catalog: BTreeSet<&str> = aft::subc::base_tool_definition_names_for_test().collect();
     assert_eq!(catalog, known);
 }
 

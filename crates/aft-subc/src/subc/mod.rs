@@ -258,6 +258,14 @@ pub use self::wire::SubcError;
 pub fn is_tool_call_admitted_for_test(name: &str) -> bool {
     manifest::is_subc_agent_core_tool(name)
 }
+
+/// Base definition names before any host or session filters are applied.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn base_tool_definition_names_for_test() -> impl Iterator<Item = &'static str> {
+    tool_definitions::base_names()
+}
+
 use self::wire::{
     build_error_frame, build_error_frame_with_detail, build_goodbye_frame,
     build_tool_response_frame, build_tool_response_frame_with_limit, decrement_counted_channel,

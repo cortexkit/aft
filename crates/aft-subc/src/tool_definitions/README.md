@@ -31,7 +31,4 @@ The version guard prints the row to record under `definitions` in
 `../subc/tool_provider/shipped_pins.json` after the bump. `schema_pins` maps old
 callers' schema pins to their tool major versions; leave those entries intact.
 
-While the plugins still ship, the five `subc_tool_*.json` files are parity
-fixtures, not daemon inputs. A plugin-side change must agree with the native
-definition. The parity test names the tool, combination and field to update.
 Plugin-only arguments are not part of the native definitions.

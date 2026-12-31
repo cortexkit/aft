@@ -290,7 +290,7 @@ fn slices() -> Vec<Slice> {
             id: "A9-agent-surfaces-and-continuity",
             fence: vec![
                 FenceRule::Prefix("benchmarks/aft-search/engine-fixtures/surface/"),
-                FenceRule::Exact("crates/aft-subc/src/subc_tool_schemas.json"),
+                FenceRule::Exact("crates/aft-subc/src/tool_definitions/search.json"),
                 FenceRule::Exact("crates/aft/tests/engine_surface_contract_test.rs"),
                 FenceRule::Exact("packages/opencode-plugin/src/__tests__/semantic.test.ts"),
                 FenceRule::Exact("packages/opencode-plugin/src/tools/semantic.ts"),
@@ -300,7 +300,7 @@ fn slices() -> Vec<Slice> {
             ],
             landed_paths: vec![
                 "benchmarks/aft-search/engine-fixtures/surface/cases.json",
-                "crates/aft-subc/src/subc_tool_schemas.json",
+                "crates/aft-subc/src/tool_definitions/search.json",
                 "crates/aft/tests/engine_surface_contract_test.rs",
                 "packages/opencode-plugin/src/__tests__/semantic.test.ts",
                 "packages/opencode-plugin/src/tools/semantic.ts",
@@ -462,7 +462,7 @@ fn constraint_paths(root: &Path) -> BTreeSet<String> {
         "crates/aft-index/src/zero_gaps.rs".to_string(),
         "crates/aft-index/src/search_index/path_order_held_rows_for_test.rs".to_string(),
         "crates/aft-db/src/path_filters.rs".to_string(),
-        "crates/aft-subc/src/subc_tool_schemas.json".to_string(),
+        "crates/aft-subc/src/tool_definitions/search.json".to_string(),
         "packages/opencode-plugin/src/__tests__/semantic.test.ts".to_string(),
         "packages/opencode-plugin/src/tools/semantic.ts".to_string(),
         "packages/pi-plugin/src/__tests__/semantic-renderers.test.ts".to_string(),

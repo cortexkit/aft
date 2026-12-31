@@ -1709,22 +1709,15 @@ mod tests {
         property.get(CONSUMER_ONLY_MARKER).and_then(Value::as_bool) == Some(true)
     }
 
-    /// Check the plugin-only arguments against the legacy plugin fixture.
-    fn marked_consumer_only_properties() -> Vec<(String, String)> {
-        let schemas: serde_json::Map<String, Value> =
-            serde_json::from_str(include_str!("../subc_tool_schemas.json")).unwrap();
-        let mut marked = Vec::new();
-        for (tool, schema) in schemas {
-            if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-                for (name, property) in properties {
-                    if is_consumer_only(property) {
-                        marked.push((tool.clone(), name.clone()));
-                    }
-                }
-            }
-        }
-        marked
-    }
+    // Arguments marked consumer-only in the OpenCode and Pi plugin schemas.
+    const CONSUMER_ONLY_PROPERTIES: &[(&str, &str)] = &[
+        ("bash", "foreground_orchestrate"),
+        ("bash", "block_to_completion"),
+        ("bash", "shell"),
+        ("powershell", "foreground_orchestrate"),
+        ("powershell", "block_to_completion"),
+        ("powershell", "shell"),
+    ];
 
     /// Collects every `properties` entry at any depth of a served schema.
     fn collect_properties<'a>(schema: &'a Value, out: &mut Vec<(&'a str, &'a Value)>) {
@@ -1834,18 +1827,6 @@ mod tests {
 
     #[test]
     fn served_catalog_carries_no_consumer_only_property() {
-        let marked = marked_consumer_only_properties();
-        // Guards against a vacuous pass: the plugins' bash flags must still be
-        // marked in the artifact, or there would be nothing to strip.
-        for expected in ["foreground_orchestrate", "block_to_completion", "shell"] {
-            assert!(
-                marked
-                    .iter()
-                    .any(|(tool, name)| tool == "bash" && name == expected),
-                "bash.{expected} must carry {CONSUMER_ONLY_MARKER} in subc_tool_schemas.json"
-            );
-        }
-
         for powershell_available in [true, false] {
             let manifest = build_manifest_for_host(powershell_available);
             let tools = match manifest.provides.first() {
@@ -1853,47 +1834,40 @@ mod tests {
                 _ => panic!("expected ToolProvider"),
             };
             for tool in tools {
-                let mut properties = Vec::new();
-                collect_properties(&tool.schema, &mut properties);
-                for (name, property) in properties {
-                    assert!(
-                        !is_consumer_only(property),
-                        "{}.{name} is marked consumer-only but is served to consumers",
-                        tool.name
-                    );
-                    assert!(
-                        !marked
-                            .iter()
-                            .any(|(marked_tool, marked_name)| marked_tool == &tool.name
-                                && marked_name == name),
-                        "{}.{name} is consumer-only but is served to consumers",
-                        tool.name
-                    );
-                    // Backstop for a consumer flag added without the marker:
-                    // the generator describes these as "Consumer-set".
-                    assert!(
-                        !property
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .is_some_and(|description| description.contains("Consumer-set")),
-                        "{}.{name} describes itself as consumer-set but is served to consumers",
-                        tool.name
-                    );
-                }
-                let required = tool
-                    .schema
-                    .get("required")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for (marked_tool, marked_name) in &marked {
-                    assert!(
-                        !(marked_tool == &tool.name
-                            && required.iter().any(|name| name == marked_name.as_str())),
-                        "{}.{marked_name} is consumer-only but still listed as required",
-                        tool.name
-                    );
-                }
+                assert_no_consumer_only_property(&tool.name, &tool.schema);
+            }
+        }
+        for tool in super::super::tool_provider::versions::current_pin_tools() {
+            assert_no_consumer_only_property(&tool.name, &tool.input_schema);
+        }
+    }
+
+    fn assert_no_consumer_only_property(tool: &str, schema: &Value) {
+        let mut properties = Vec::new();
+        collect_properties(schema, &mut properties);
+        for (name, property) in properties {
+            assert!(
+                !is_consumer_only(property),
+                "{tool}.{name} is marked consumer-only but is served to consumers"
+            );
+            assert!(
+                !CONSUMER_ONLY_PROPERTIES.contains(&(tool, name)),
+                "{tool}.{name} is consumer-only but is served to consumers"
+            );
+            assert!(
+                !property
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .is_some_and(|description| description.contains("Consumer-set")),
+                "{tool}.{name} describes itself as consumer-set but is served to consumers"
+            );
+        }
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for &(marked_tool, marked_name) in CONSUMER_ONLY_PROPERTIES {
+                assert!(
+                    !(marked_tool == tool && required.iter().any(|name| name == marked_name)),
+                    "{tool}.{marked_name} is consumer-only but still listed as required"
+                );
             }
         }
     }

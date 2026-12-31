@@ -8423,13 +8423,16 @@ mod tests {
 
     #[test]
     fn presentation_and_nested_description_edits_do_not_move_schema_pins() {
-        let mut raw: Value =
-            serde_json::from_str(include_str!("../subc_tool_schemas.json")).unwrap();
-        let raw_bash_digest = schema_digest(&raw["bash"]).unwrap();
+        let mut raw = manifest::catalog_tool_schema("bash");
+        let raw_bash_digest = schema_digest(&raw).unwrap();
         let served = tools(&[], true)
             .into_iter()
             .find(|tool| tool.name == "bash")
             .unwrap();
+        assert!(raw["properties"].get("escape_sandbox").is_some());
+        assert!(served.input_schema["properties"]
+            .get("escape_sandbox")
+            .is_none());
         assert_ne!(raw_bash_digest, served.schema_digest);
         let mut changed = served.input_schema.clone();
         changed["properties"]["command"]["description"] = json!("different nested prose");
@@ -8438,8 +8441,8 @@ mod tests {
             structural_schema(&changed),
             structural_schema(&served.input_schema)
         );
-        raw["bash"]["description"] = json!("different top-level prose");
-        assert_eq!(schema_digest(&raw["bash"]).unwrap(), raw_bash_digest);
+        raw["description"] = json!("different top-level prose");
+        assert_eq!(schema_digest(&raw).unwrap(), raw_bash_digest);
         assert!(served.input_schema["properties"]["description"].is_object());
     }
 
