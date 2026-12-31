@@ -48,14 +48,6 @@ impl Term {
                 .nth(required)
                 .map_or(text.len(), |(offset, _)| offset)
         });
-        // Each allowed variation contains either the whole query word or its
-        // minimum shared prefix. This test can skip grading, not word counts.
-        let seeds = AhoCorasick::new(
-            terms
-                .iter()
-                .map(|term| &term.text[..term.common.unwrap_or(term.text.len())]),
-        )
-        .ok();
         Self {
             text: text.to_owned(),
             common,
@@ -104,6 +96,14 @@ impl Query {
             }
             restart[i] = matched + usize::from(phrase[matched] == phrase[i]);
         }
+        // Each allowed variation contains either the whole query word or its
+        // minimum shared prefix. This test can skip grading, not word counts.
+        let seeds = AhoCorasick::new(
+            terms
+                .iter()
+                .map(|term| &term.text[..term.common.unwrap_or(term.text.len())]),
+        )
+        .ok();
         Self {
             terms,
             exact,

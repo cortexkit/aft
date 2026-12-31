@@ -14,6 +14,9 @@ use super::{paging::ValidatedPageRequest, *};
 use crate::commands::grep;
 use crate::context::WorkerSearchTool;
 
+const MAX_HEAD_PASSAGES_PER_FILE: usize = 3;
+const DIVERSE_HEAD_LENGTH: usize = 10;
+
 thread_local! {
     static ACTIVE: RefCell<Option<Arc<Documents>>> = const { RefCell::new(None) };
 }
@@ -36,7 +39,7 @@ pub(super) struct Restore(Option<Arc<Documents>>);
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        ACTIVE.with(|state| state.replace(self.0.take()));
+        ACTIVE.with(|state| state.replace(std::mem::take(&mut self.0)));
     }
 }
 
@@ -510,7 +513,8 @@ impl Documents {
                 }
                 while let Some((index, hit)) = documents.pop_front() {
                     let count = counts.entry(hit.file.as_path()).or_insert(0);
-                    if *count >= 3 && positions.get() < 10 {
+                    if *count >= MAX_HEAD_PASSAGES_PER_FILE && positions.get() < DIVERSE_HEAD_LENGTH
+                    {
                         held.push_back(index);
                     } else {
                         *count += 1;
@@ -518,7 +522,7 @@ impl Documents {
                         break;
                     }
                 }
-                if positions.get() >= 10 {
+                if positions.get() >= DIVERSE_HEAD_LENGTH {
                     for index in held.drain(..) {
                         push(Item::Document(index));
                     }

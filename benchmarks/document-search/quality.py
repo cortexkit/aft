@@ -173,7 +173,8 @@ def evaluate(binary, workdir, dataset, language, limit):
             call("read", file=str(file))
         for i, (_, text, question) in enumerate(questions, 1):
             expected_file, expected_line = known[text]
-            reply = call("semantic_search", query=question, top_k=5)
+            reply = call("tool_call", name="search", session_id="document-search-bench",
+                         arguments={"query": question, "topK": 5})
             if any(reply.get(key) for key in ("documents_pending", "documents_unreadable",
                                                "documents_over_limit", "document_walk_incomplete")):
                 raise RuntimeError(f"Incomplete coverage on {dataset}/{language} item {i}: {reply}")
