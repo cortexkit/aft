@@ -170,7 +170,9 @@ def evaluate(binary, workdir, dataset, language, limit):
     stats = Counter()
     with aft(binary, project, workdir / "storage") as call:
         for file in sorted(project.iterdir()):
-            call("read", file=str(file))
+            reply = call("read", file=str(file))
+            if reply.get("kind") != "document":
+                raise RuntimeError(f"AFT did not extract the generated Word file {file}: {list(reply)}")
         for i, (_, text, question) in enumerate(questions, 1):
             expected_file, expected_line = known[text]
             reply = call("tool_call", name="search", session_id="document-search-bench",
@@ -199,19 +201,24 @@ def evaluate(binary, workdir, dataset, language, limit):
             if i % 200 == 0:
                 print(f"{dataset}/{language}: {i}/{len(questions)} questions", flush=True)
     stats["questions"] = len(questions)
+    if stats["misses_no_rows"] == len(questions):
+        raise RuntimeError(f"Every query returned no document passages for {dataset}/{language}: {project}")
     return stats
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/stage/aft"))
-    parser.add_argument("--workdir", type=Path, default=Path("target/document-search-bench"))
+    parser.add_argument("--workdir", type=Path, default=Path(tempfile.gettempdir()),
+                        help="directory outside Git under which to create temporary corpora")
     parser.add_argument("--limit", type=int, help="evaluate only this many questions per dataset/language for a smoke run")
     parser.add_argument("--language", action="append", choices=list(LANGUAGES))
     parser.add_argument("--dataset", action="append", choices=["XQuAD", "Belebele"])
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     workdir = args.workdir.resolve()
+    if any((parent / ".git").exists() for parent in (workdir, *workdir.parents)):
+        parser.error("--workdir must be outside a Git checkout: search skips documents inside Git")
     workdir.mkdir(parents=True, exist_ok=True)
     totals = defaultdict(Counter)
     for dataset in args.dataset or ("XQuAD", "Belebele"):
