@@ -571,6 +571,7 @@ fn wake_paused_fills(lane: String) {
 struct Work {
     checkout: Arc<Checkout>,
     documents: documents::Fill,
+    document_vectors: document_vectors::Fill,
     runner: Runner,
     missing_sources: parking_lot::Mutex<MissingSources>,
     stopped: AtomicBool,
@@ -1661,6 +1662,7 @@ impl Work {
                 work.start_fill();
                 return;
             }
+            work.probe_document_model(true);
             let round = if work.meaning.empty_before_fill(&work.checkout) {
                 Round::Idle
             } else {
@@ -1694,6 +1696,8 @@ impl Work {
             }
             if more || work.fill_requested.load(Ordering::Acquire) != requested {
                 work.start_fill();
+            } else {
+                work.code_fill_yielded();
             }
         });
     }
@@ -2145,6 +2149,7 @@ impl DataCheckout {
             },
             checkout,
             documents: documents::Fill::default(),
+            document_vectors: document_vectors::Fill::default(),
             building: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
             build_tasks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -3378,7 +3383,10 @@ pub fn memory_figure_walks_for_test() -> usize {
 pub mod publication_fixture;
 
 mod busy_retry;
+#[path = "runtime/document_vectors.rs"]
+mod document_vectors;
 mod documents;
+pub use document_vectors::{DocumentProgress, DocumentSearch};
 mod gap_retry;
 mod own_turn;
 pub(in crate::data_layer) mod pool;

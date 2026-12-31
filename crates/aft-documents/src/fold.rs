@@ -84,7 +84,7 @@ pub fn word_count(value: &str) -> usize {
     count
 }
 
-fn east_asian(ch: char) -> bool {
+pub(crate) fn east_asian(ch: char) -> bool {
     use icu_properties::{props::Script, CodePointMapData};
     matches!(
         CodePointMapData::<Script>::new().get(ch),

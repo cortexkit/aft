@@ -14,6 +14,7 @@ pub(crate) mod dead_code;
 #[doc(hidden)]
 pub use dead_code::stream::{File as DeadCodeFileRows, Rows as DeadCodeRows};
 pub mod dead_code_graph;
+mod document_notes;
 pub mod edit_gate;
 pub mod extract_gate;
 mod fill_waiters;

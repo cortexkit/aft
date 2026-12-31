@@ -211,6 +211,7 @@ pub struct DataStoreReport {
     /// configuration; today's index then reports.
     #[doc(hidden)]
     pub meaning: Option<MeaningReport>,
+    pub document_meaning: Option<super::runtime::DocumentProgress>,
 }
 
 impl DataStoreReport {
@@ -229,6 +230,7 @@ impl DataStoreReport {
             family_dir: None,
             disk_measurement: None,
             meaning: None,
+            document_meaning: None,
         }
     }
 
@@ -276,6 +278,7 @@ impl DataStoreReport {
             error: plane_reason.and_then(|plane| plane.error.clone()),
             pending_edits: self.pending_edits,
             unparsed_files: self.unparsed_files,
+            document_meaning: self.document_meaning,
             failure: self.failure.as_ref().map(|failure| DataStoreFailure {
                 stage: failure.stage,
                 error: failure.error.clone(),
@@ -300,6 +303,8 @@ pub struct DataStoreHealth {
     pub error: Option<String>,
     pub pending_edits: usize,
     pub unparsed_files: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_meaning: Option<super::runtime::DocumentProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<DataStoreFailure>,
 }
@@ -666,6 +671,7 @@ fn report_of_inner(checkout: &DataCheckout, cached_only: bool) -> DataStoreRepor
         report.failure.as_ref(),
     );
     report.disk_measurement = Some(Arc::clone(checkout.disk_measurement()));
+    report.document_meaning = checkout.document_progress();
     report.skipped_folders =
         view.map_or(0, |view| view.current_state().skipped_directories().len());
     if report.skipped_folders > 0 {
@@ -1085,6 +1091,7 @@ fn report_from(
         family_dir,
         disk_measurement: None,
         meaning: None,
+        document_meaning: None,
     }
 }
 

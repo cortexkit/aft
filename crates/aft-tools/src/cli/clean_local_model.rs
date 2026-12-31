@@ -234,6 +234,12 @@ fn clean_root(
     for reason in vectors.kept {
         report.fail("vectors", format!("{}: {reason}", root.display()));
     }
+    if root.join(aft_index::document_plane::DIRECTORY).is_dir() {
+        report.keep(
+            "vectors",
+            "Document vectors use the Local AI Engine or your provider.".into(),
+        );
+    }
 }
 
 #[derive(Deserialize)]

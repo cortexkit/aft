@@ -128,3 +128,52 @@ fn document_inference_does_not_send_through_a_previous_provider_after_tightening
     );
     never_connected(&provider);
 }
+
+#[test]
+fn document_inference_on_device_ranks_only_through_the_text_engine_for_every_backend() {
+    use crate::search_state::rerank::synapse::synapse_fixture::{config, fake_daemon};
+    for backend in [
+        RerankBackendKind::Off,
+        RerankBackendKind::Remote,
+        RerankBackendKind::Onnx,
+        RerankBackendKind::Synapse,
+    ] {
+        let (provider, endpoint) = endpoint();
+        let models = json!({"result":{"models":[
+            {"task":"rerank", "model_id":"code-default", "default_for_task":"rerank", "fingerprint":"code"},
+            {"task":"rerank", "model_id":"chosen-text", "suited_for":["text"], "fingerprint":"text"},
+        ]}});
+        let (_dir, path, daemon) = fake_daemon(
+            vec![
+                Some(models),
+                Some(json!({"result":{"fingerprint":"text", "scores":[0.75]}})),
+            ],
+            true,
+        );
+        let search = SearchConfig {
+            rerank: Some(RerankConfig {
+                backend: Some(backend),
+                endpoint: Some(endpoint),
+                model: Some("code-default".into()),
+                ..RerankConfig::default()
+            }),
+            ..SearchConfig::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let ranker = DocumentRanking::discover(&config(path), &search, deadline).unwrap();
+        let docs = [RerankDoc {
+            text: "passage not for a provider",
+        }];
+        assert_eq!(
+            ranker.score(DocumentMeaning::OnDevice, "question", &docs, deadline),
+            Ok(vec![0.75])
+        );
+        let requests = daemon.join().unwrap();
+        assert_eq!(requests[1]["params"]["model"], "chosen-text");
+        assert_eq!(
+            requests[1]["params"]["candidates"][0],
+            "passage not for a provider"
+        );
+        never_connected(&provider);
+    }
+}

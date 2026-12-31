@@ -193,7 +193,7 @@ impl DocumentList {
     }
 }
 
-fn relative_path(path: &Path) -> bool {
+pub(crate) fn relative_path(path: &Path) -> bool {
     !path.as_os_str().is_empty()
         && path
             .components()

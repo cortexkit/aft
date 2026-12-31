@@ -90,7 +90,6 @@ impl DocumentEmbedding {
                             Unavailable::ModelMissing { download_bytes }
                         }
                         SynapseEmbeddingError::MissingConnectionFile
-                        | SynapseEmbeddingError::InvalidConnectionFile(_)
                         | SynapseEmbeddingError::Off(
                             aft_base::semantic_status::MeaningOff::EngineNotInstalled,
                         ) => Unavailable::EngineMissing,
@@ -98,9 +97,8 @@ impl DocumentEmbedding {
                     })?;
                 let metadata = client.metadata();
                 let key = format!(
-                    "synapse:{}:{}:{}",
+                    "synapse:{}:{}",
                     metadata.model,
-                    client.identity().table_epoch,
                     client.identity().fingerprint
                 );
                 let batch_size = metadata.recommended_rows;
@@ -142,6 +140,10 @@ impl DocumentEmbedding {
 
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    pub(crate) fn uses_provider(&self) -> bool {
+        matches!(self.model, Embedder::Provider(_))
     }
 
     pub fn batch_size(&self) -> usize {
@@ -250,7 +252,11 @@ impl DocumentRanking {
                 .score(query, passages, deadline)
                 .map_err(|error| match error {
                     RerankError::Timeout => Unavailable::Timeout,
-                    RerankError::Refused(reason) if reason == "Synapse rerank request_too_large" => Unavailable::TooLarge,
+                    RerankError::Refused(reason)
+                        if reason == "Synapse rerank request_too_large" =>
+                    {
+                        Unavailable::TooLarge
+                    }
                     _ => Unavailable::Backend,
                 })
         })

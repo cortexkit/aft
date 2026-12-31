@@ -23,6 +23,7 @@ pub mod data_layer;
 pub mod document_inference;
 pub mod document_list;
 mod document_models;
+pub mod document_plane;
 pub mod feature_status;
 pub mod git_index_reader;
 pub mod grammar;

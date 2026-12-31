@@ -50,9 +50,10 @@ struct Round {
 
 impl DataCheckout {
     pub(super) fn configure_documents(&self, ctx: &dyn IndexHost) {
-        if !self.checkout().planes().text
-            || !aft_base::git_probe::repository_absence_confirmed(self.root())
-        {
+        let plain = self.checkout().planes().text
+            && aft_base::git_probe::repository_absence_confirmed(self.root());
+        self.configure_document_vectors(ctx, plain);
+        if !plain {
             let mut state = self.work.documents.state.lock();
             *state = State::default();
             return;
@@ -109,11 +110,13 @@ impl Work {
             };
             if more {
                 work.start_documents();
+            } else {
+                work.start_document_vectors(true);
             }
         });
     }
 
-    fn documents_stopped(&self) -> bool {
+    pub(super) fn documents_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire) || crate::executor::current_job_cancelled()
     }
 

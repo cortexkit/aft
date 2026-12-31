@@ -370,6 +370,14 @@ fn default_semantic_query_instruction() -> String {
 }
 
 impl SemanticBackendConfig {
+    /// Code's producer does not change when the user changes document consent.
+    pub fn for_code(&self) -> Self {
+        Self {
+            documents: DocumentMeaning::default(),
+            ..self.clone()
+        }
+    }
+
     pub fn display_base_url(&self) -> Option<&str> {
         self.base_url_template
             .as_deref()

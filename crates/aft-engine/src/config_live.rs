@@ -1367,6 +1367,15 @@ pub(crate) fn publish_process_settings(config: &Config) {
 /// Call the setters that copy a changed live key into a component that keeps
 /// its own copy.
 fn push_live_setters(ctx: &AppContext, before: &Config, after: &Config) {
+    if before.semantic.documents != after.semantic.documents
+        || before.semantic.api_key != after.semantic.api_key
+        || before.search != after.search
+        || before.sandbox.read_deny != after.sandbox.read_deny
+    {
+        if let Some(checkout) = ctx.data_checkout() {
+            checkout.refresh_document_policy(ctx);
+        }
+    }
     if before.semantic.api_key != after.semantic.api_key {
         if let Some(checkout) = ctx.data_checkout() {
             checkout.configure_meaning(ctx.data_meaning_config().as_ref());
