@@ -1,7 +1,7 @@
 //! Opt-in document search and its merge with the finished text ranking.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,11 +24,11 @@ pub(super) fn active() -> Option<Arc<Documents>> {
 
 pub(super) struct Documents {
     hits: Vec<rank::Hit>,
-    pattern_files: HashSet<PathBuf>,
-    pub(super) prose_files: HashSet<PathBuf>,
-    pub(super) pattern_total: usize,
-    pub(super) pattern_examined: usize,
-    pub(super) pattern_capped: bool,
+    pattern_files: BTreeMap<PathBuf, u32>,
+    prose_files: HashSet<PathBuf>,
+    pattern_total: usize,
+    pattern_examined: usize,
+    pattern_capped: bool,
     report: DocumentReport,
 }
 
@@ -145,6 +145,9 @@ impl Scope {
                 report,
             ))
         });
+        // A text file can have a document extension. The reader's format
+        // check, not the extension, determines whether text search skips it.
+        scope.named &= scope.has_work();
         Ok(scope)
     }
 
@@ -170,21 +173,6 @@ impl Scope {
             }
             if documents.pattern_examined > 0 {
                 response.data["document_pattern_matches"] = json!(documents.pattern_total);
-                if let Some(summary) = response.data["pattern_summary"].as_object_mut() {
-                    add_count(summary, "files_matched", documents.pattern_files.len());
-                    add_count(
-                        summary,
-                        "also_found_by_query",
-                        documents
-                            .pattern_files
-                            .intersection(&documents.prose_files)
-                            .count(),
-                    );
-                    add_count(summary, "files_examined", documents.pattern_examined);
-                    if documents.pattern_capped {
-                        summary.insert("examination_capped".into(), json!(true));
-                    }
-                }
             }
         }
         response
@@ -279,11 +267,6 @@ impl Scope {
     }
 }
 
-fn add_count(summary: &mut serde_json::Map<String, Value>, key: &str, value: usize) {
-    let existing = summary.get(key).and_then(Value::as_u64).unwrap_or_default();
-    summary.insert(key.to_owned(), json!(existing + value as u64));
-}
-
 impl Documents {
     fn new(
         mut hits: Vec<rank::Hit>,
@@ -295,7 +278,10 @@ impl Documents {
         let (lines, pattern_total, pattern_examined) =
             pattern.map(PatternMatches::into_rows).unwrap_or_default();
         let pattern_capped = lines.len() < pattern_total;
-        let pattern_files = lines.iter().map(|line| line.file.clone()).collect();
+        let mut pattern_files = BTreeMap::new();
+        for line in &lines {
+            pattern_files.entry(line.file.clone()).or_insert(line.line);
+        }
         let passages_by_file =
             hits.iter()
                 .fold(HashMap::<&Path, Vec<_>>::new(), |mut ranges, hit| {
@@ -354,12 +340,41 @@ impl Documents {
     pub(super) fn matched_by(&self, path: &Path) -> &'static str {
         match (
             self.prose_files.contains(path),
-            self.pattern_files.contains(path),
+            self.pattern_files.contains_key(path),
         ) {
             (true, true) => "both",
             (true, false) => "query",
             (false, _) => "pattern",
         }
+    }
+
+    pub(super) fn bounded(&self) -> bool {
+        self.pattern_capped
+            || self.report.pending > 0
+            || self.report.excess > 0
+            || self.report.incomplete_walk
+            || !self.report.failed.is_empty()
+    }
+
+    pub(super) fn pattern_summary(&self) -> split_query::PatternSummary {
+        let mut summary = split_query::PatternSummary {
+            files: self.pattern_files.len(),
+            overlap: self
+                .pattern_files
+                .keys()
+                .filter(|file| self.prose_files.contains(*file))
+                .count(),
+            mentions: self
+                .pattern_files
+                .iter()
+                .map(|(path, line)| (path.clone(), *line))
+                .collect(),
+            ..Default::default()
+        };
+        summary.examination.capped = self.bounded();
+        summary.examination.files_examined = self.pattern_examined;
+        summary.examination.candidate_files = self.report.handled_paths.len() + self.report.excess;
+        summary
     }
 
     pub(super) fn result(&self, index: usize) -> HybridResult {
@@ -642,5 +657,66 @@ impl GrepPage {
             total: page.total,
             shown,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document_request(path: &Path) -> (AppContext, RawRequest) {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: path.parent().map(Path::to_path_buf),
+                ..Default::default()
+            },
+        );
+        let req = serde_json::from_value(json!({
+            "id": "document-search", "command": "semantic_search", "path": path, "query": "lease"
+        }))
+        .unwrap();
+        (ctx, req)
+    }
+
+    #[test]
+    fn document_search_never_opens_a_cloud_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::policy_path::policy_path(dir.path());
+        let file = root.join("cloud.docx");
+        std::fs::write(&file, b"PK\x03\x04lease").unwrap();
+        let (ctx, req) = document_request(&file);
+        let _cloud = aft_base::cloud_files::test_support::mark_cloud_only(&file);
+        let opens = crate::project_content::Probe::new(&root);
+        let response = handle_semantic_search(&req, &ctx);
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["cloud_only"]["count"], 1, "{response:?}");
+        assert_eq!(response.data["complete"], false);
+        assert!(!opens.paths().contains(&file));
+    }
+
+    #[test]
+    fn document_search_names_a_document_not_started_before_the_deadline() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::policy_path::policy_path(dir.path());
+        let file = root.join("lease.docx");
+        std::fs::write(&file, b"PK\x03\x04lease").unwrap();
+        let (ctx, req) = document_request(&file);
+        let opens = crate::project_content::Probe::new(&root);
+        let response = aft_base::work_deadline::run_with_late_result(
+            Instant::now() + Duration::from_millis(80),
+            || handle_semantic_search(&req, &ctx),
+            |_| true,
+        )
+        .unwrap();
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["documents_pending"], 1, "{response:?}");
+        assert_eq!(response.data["complete"], false);
+        assert!(response.data["text"]
+            .as_str()
+            .unwrap()
+            .contains("1 document is still being read; ask again in a moment."));
+        assert!(!opens.paths().contains(&file));
     }
 }

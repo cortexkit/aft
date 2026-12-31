@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aft_documents::{fold, passages, DocumentText};
+use aho_corasick::AhoCorasick;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Exact {
@@ -28,6 +29,7 @@ pub struct Query {
     exact: HashMap<String, usize>,
     phrase: Vec<usize>,
     restart: Vec<usize>,
+    seeds: Option<AhoCorasick>,
 }
 
 struct Term {
@@ -46,6 +48,14 @@ impl Term {
                 .nth(required)
                 .map_or(text.len(), |(offset, _)| offset)
         });
+        // Each allowed variation contains either the whole query word or its
+        // minimum shared prefix. This test can skip grading, not word counts.
+        let seeds = AhoCorasick::new(
+            terms
+                .iter()
+                .map(|term| &term.text[..term.common.unwrap_or(term.text.len())]),
+        )
+        .ok();
         Self {
             text: text.to_owned(),
             common,
@@ -99,6 +109,7 @@ impl Query {
             exact,
             phrase,
             restart,
+            seeds,
         }
     }
 
@@ -112,7 +123,7 @@ impl Query {
             return corpus;
         }
         let file_name = path
-            .file_stem()
+            .file_name()
             .and_then(|part| part.to_str())
             .unwrap_or_default();
         let mut file = Terms::new(self);
@@ -135,8 +146,22 @@ impl Query {
             let mut lines = Vec::new();
             for (relative, text) in passage.text.lines().enumerate() {
                 let line = passage.first_line + relative as u32;
+                let folded = fold::text(text);
+                if self
+                    .seeds
+                    .as_ref()
+                    .is_some_and(|seeds| !seeds.is_match(folded.as_bytes()))
+                {
+                    let mut count = 0;
+                    fold::words(&folded, |_| count += 1);
+                    evidence.length += count;
+                    if count > 0 {
+                        position.matched_phrase = 0;
+                    }
+                    continue;
+                }
                 let mut hit = false;
-                fold::words(&fold::text(text), |word| {
+                fold::words(&folded, |word| {
                     let exact = self.exact.get(word).copied();
                     position.word(self, exact, line);
                     hit |= evidence.word(self, word, exact, 1.0);

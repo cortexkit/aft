@@ -1315,7 +1315,10 @@ fn handle_split_search<'a>(
         None,
     );
     disclose_excluded_test_match(ranked.excluded_test_name_match, &mut text);
-    let summary = patterns.summary(&prose_found);
+    let mut summary = patterns.summary(&prose_found);
+    if let Some(documents) = document_lane::active() {
+        summary.merge(documents.pattern_summary());
+    }
     let mut header = vec![summary.line(
         &patterns.pattern,
         display_root.as_deref().unwrap_or(project_root),
@@ -1416,9 +1419,9 @@ fn handle_split_search<'a>(
             "also_found_by_query": summary.overlap,
             "definition_files": definition_sites.len(),
             "definition_sites": definition_sites.into_iter().take(3).collect::<Vec<_>>(),
-            "examination_capped": patterns.examination.capped,
-            "files_examined": patterns.examination.files_examined,
-            "candidate_files": patterns.examination.candidate_files,
+            "examination_capped": summary.examination.capped,
+            "files_examined": summary.examination.files_examined,
+            "candidate_files": summary.examination.candidate_files,
             "alternatives": patterns
                 .alternatives
                 .iter()
@@ -1432,7 +1435,12 @@ fn handle_split_search<'a>(
         }),
     );
     let project_index = external.is_none();
-    trailer::certify_pattern_coverage(ctx, patterns.coverage_complete, project_index, &mut extras);
+    trailer::certify_pattern_coverage(
+        ctx,
+        patterns.coverage_complete && !summary.examination.capped,
+        project_index,
+        &mut extras,
+    );
     disclose_missing_on_disk(ranked.missing_on_disk, &mut text, &mut extras);
     disclose_index_gaps(&ranked.index_disclosures, &mut text, &mut extras);
     let gaps_unrelated = semantic
@@ -1444,7 +1452,7 @@ fn handle_split_search<'a>(
         || semantic_gap.is_some()
         || !lexical_ready
         || !ranked.index_disclosures.is_empty()
-        || patterns.examination.capped;
+        || summary.examination.capped;
     // `status` uses the query-only words for the same lane state (see
     // `split_reply_status`); `complete` is false whenever any input was
     // bounded or a lane did not serve.
@@ -2878,6 +2886,9 @@ const NEAREST_NAME_SOURCE: &str = "nearest_name";
 /// Results whose snippet the engine already chose (a matching line or a
 /// nearest name's line) rather than one read from the symbol range.
 fn snippet_set_by_engine(result: &HybridResult) -> bool {
+    if result.document_place.is_some() {
+        return true;
+    }
     (result.source == "lexical" && matches!(result.kind, SymbolKind::FileSummary))
         || result.source == NEAREST_NAME_SOURCE
 }

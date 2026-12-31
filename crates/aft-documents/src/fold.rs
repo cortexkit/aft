@@ -47,7 +47,22 @@ pub fn text(value: &str) -> Cow<'_, str> {
 /// text. A run containing just one such character yields that character.
 pub fn words<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) {
     if text.is_ascii() {
-        text.unicode_words().for_each(emit);
+        // Whitespace is a word boundary. Most chunks are just one word with
+        // punctuation at an edge; the general iterator handles joins such as
+        // "don't", "3.14", and "example.org".
+        for chunk in text.split_ascii_whitespace() {
+            let core = chunk.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
+            if core
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                if core.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
+                    emit(core);
+                }
+            } else {
+                chunk.unicode_words().for_each(&mut emit);
+            }
+        }
         return;
     }
     let mut start = 0;
@@ -122,5 +137,25 @@ mod tests {
             tokens,
             ["kira'nin", "ενοίκιο", "契約", "約書", "ロー", "ーン", "租"]
         );
+    }
+
+    #[test]
+    fn ascii_chunks_agree_with_unicode_word_boundaries() {
+        let text =
+            "__ ._X_. $45.25, don't 'hello' x_y café www.example.com x:y\x0by -line-in-line-";
+        let text = text.replace("café", "cafe");
+        let mut fast = Vec::new();
+        words(&text, |word| fast.push(word));
+        assert_eq!(fast, text.unicode_words().collect::<Vec<_>>());
+        for separator in 0..=127u8 {
+            let text = format!("{}foo{0}foo{0}", separator as char);
+            let mut fast = Vec::new();
+            words(&text, |word| fast.push(word));
+            assert_eq!(
+                fast,
+                text.unicode_words().collect::<Vec<_>>(),
+                "separator {separator}"
+            );
+        }
     }
 }

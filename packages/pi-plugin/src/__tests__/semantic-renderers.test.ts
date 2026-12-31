@@ -84,6 +84,28 @@ describe("semantic renderer", () => {
     );
   });
 
+  test("document passages show their place and keep the mixed result order", () => {
+    const output = renderToString(
+      renderSemanticResult(
+        makeResult("", {
+          status: "ready",
+          results: [
+            { file: "lease.pdf", lane: "document", place: "page 4", start_line: 212, end_line: 218, snippet: "214: Lease deposit" },
+            { file: "notes.txt", source: "lexical", snippet: "deposit notes" },
+            { file: "lease.pdf", lane: "document", place: "page 7", start_line: 315, end_line: 315 },
+          ],
+        }),
+        { query: "lease deposit" },
+        mockTheme,
+        makeContext({ query: "lease deposit" }),
+      ),
+    );
+    expect(output).toContain("lines 212-218 [page 4]");
+    expect(output).toContain("214: Lease deposit");
+    expect(output.indexOf("notes.txt")).toBeGreaterThan(output.indexOf("[page 4]"));
+    expect(output.indexOf("[page 7]")).toBeGreaterThan(output.indexOf("notes.txt"));
+  });
+
   test("renderSemanticResult shows the generation-change disclosure once", () => {
     const output = renderToString(
       renderSemanticResult(
