@@ -1,0 +1,1 @@
+- With Settings protection on, AFT once again honors approved settings written under older names without rewriting your `aft.jsonc` or asking for approval again.

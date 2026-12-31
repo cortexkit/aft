@@ -3,6 +3,12 @@
 
 use super::*;
 
+#[cfg(feature = "test-settings-protection")]
+#[path = "settings_protection/approved.rs"]
+mod approved;
+#[cfg(feature = "test-settings-protection")]
+pub(super) use approved::approved_old_names_count_without_rewriting;
+
 struct Case {
     /// The person's settings file before AFT starts.
     file: &'static str,
