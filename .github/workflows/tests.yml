@@ -417,7 +417,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          tag="v$(python3 -c 'import tomllib; print(tomllib.load(open("crates/aft/Cargo.toml", "rb"))["package"]["version"])')"
+          # Ubuntu 22.04's Python 3.10 has no tomllib.
+          tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/aft/Cargo.toml | head -1)"
+          [ "$tag" != v ]
           python3 scripts/lib/previous_public_release.py --candidate "$tag" --target linux-x64 "$RUNNER_TEMP/aft-previous"
       - name: Verify compatibility with the product binary
         if: steps.step-from-release.outcome == 'success' && steps.step-from-release.outputs.program != ''

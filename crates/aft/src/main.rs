@@ -15,7 +15,7 @@ mod startup;
 #[cfg(all(test, feature = "stdin-loop"))]
 mod pipe;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "stdin-loop"))]
 mod backup_bookkeeping_dispatch_tests;
 #[cfg(test)]
 mod cause_catalog_tests;
