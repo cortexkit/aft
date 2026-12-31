@@ -61,7 +61,7 @@ heartbeat=$!
 # The filter names the whole module rather than a test-name prefix: every
 # ignored test there needs the real daemon, and a prefix silently skips tests
 # named differently (the runner_notice_real_daemon_* tests).
-selection=(--features wasm-grammars -p agent-file-tools --test rest --features test-hooks,test-scope-owner)
+selection=(--features wasm-grammars -p agent-file-tools --test rest --features test-hooks,test-scope-owner,test-settings-protection)
 rc=0
 # Without stored dependencies the build alone takes up to 14 minutes, so the
 # limit that ends hung tests starts after it.

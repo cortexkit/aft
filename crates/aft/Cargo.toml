@@ -139,6 +139,7 @@ wasm-grammars = ["aft-engine/wasm-grammars", "aft-tools/wasm-grammars"]
 # Offline call-graph measurements only; never enabled by production builds.
 callgraph-shape-census = ["aft-engine/callgraph-shape-census", "aft-base/callgraph-shape-census", "aft-parse/callgraph-shape-census"]
 test-scope-owner = ["aft-subc/test-runner-notice-fixtures"]
+test-settings-protection = ["subc-daemon/test-support", "subc-daemon/dev-desktop-approval"]
 # Explicit opt-in for cross-process timing controls used by integration tests.
 test-timing-hooks = ["aft-engine/test-timing-hooks", "aft-base/test-timing-hooks", "aft-db/test-timing-hooks", "aft-parse/test-timing-hooks", "aft-tools/test-timing-hooks", "aft-subc/test-timing-hooks"]
 # Opt-in integration hooks for native re-exec and deterministic conformance inputs;
@@ -218,13 +219,13 @@ cortexkit-store = "=0.5.15"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 jsonschema = { version = "0.33", default-features = false }
-subc-protocol = "=0.40.30"
+subc-protocol = "=0.40.32"
 subc-transport = "=0.20.7"
-subc-client-rs = "=0.52.48"
+subc-client-rs = "=0.52.50"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
-subc-os = { version = "=0.1.104", features = ["tokio"] }
+subc-os = { version = "=0.1.105", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -284,5 +285,5 @@ rcgen = "0.13"
 zeroize = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
-subc-daemon = "=0.84.1"
+subc-daemon = "=0.84.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

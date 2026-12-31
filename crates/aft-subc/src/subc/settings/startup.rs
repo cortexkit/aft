@@ -409,12 +409,15 @@ pub(super) async fn drive_first_view(
                     }
                 }
             };
+            let translated = approved_names::apply(&mut view, schema);
             let candidate = view.clone();
             let provenance = own_file::history_provenance(file_notice.as_ref());
             let apply_ctx = ctx.clone();
             let overrides = control.metrics.text_overrides.clone();
             let applied = tokio::task::spawn_blocking(move || {
-                let result = apply_initial(&apply_ctx, &candidate, &overrides);
+                let result = translated.and_then(|renamed| {
+                    apply_initial(&apply_ctx, &candidate, &overrides).map(|tier| (tier, renamed))
+                });
                 if matches!(result, Err(Waiting::InvalidSettingsView)) && !history_view_pending(&candidate) {
                     let user = ApprovedUser::new_with_provenance(ConfigTier {
                         tier: "user".into(),
@@ -429,7 +432,7 @@ pub(super) async fn drive_first_view(
             })
             .await
             .unwrap_or(Err(Waiting::ApplyFailed));
-            let tier = match applied {
+            let (tier, renamed) = match applied {
                 Ok(applied) => applied,
                 Err(reason) => {
                     if !local {
@@ -438,13 +441,17 @@ pub(super) async fn drive_first_view(
                     view = recovery
                         .filter(|view| view.status == ConfigStatus::Active)
                         .ok_or(reason)?;
+                    let renamed = approved_names::apply(&mut view, schema)?;
                     file_notice = None;
                     let candidate = view.clone();
                     let ctx = ctx.clone();
                     let overrides = control.metrics.text_overrides.clone();
-                    tokio::task::spawn_blocking(move || apply_initial(&ctx, &candidate, &overrides))
-                        .await
-                        .unwrap_or(Err(Waiting::ApplyFailed))?
+                    let tier = tokio::task::spawn_blocking(move || {
+                        apply_initial(&ctx, &candidate, &overrides)
+                    })
+                    .await
+                    .unwrap_or(Err(Waiting::ApplyFailed))?;
+                    (tier, renamed)
                 }
             };
             tokio::time::timeout(
@@ -465,6 +472,7 @@ pub(super) async fn drive_first_view(
                 .with_user_file(input.user_file.clone(), file_notice)
                 .with_local_file(local),
             );
+            *session.renamed_settings.lock() = renamed;
             let startup_ctx = ctx.clone();
             let user = session.user().clone();
             let pending = history_view_pending(&view);
