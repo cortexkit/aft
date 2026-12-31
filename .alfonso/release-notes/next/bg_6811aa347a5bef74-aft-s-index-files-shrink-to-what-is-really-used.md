@@ -1,0 +1,1 @@
+- AFT frees more index storage between builds and cleans up leftover caches from retired worktrees without interrupting searches.

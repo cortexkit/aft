@@ -1,4 +1,4 @@
-//! Measure one normal hourly cleaning on a standalone copy of a family:
+//! Measure repeated budgeted cleanings on a standalone copy of a family:
 //! `cargo run --release -p aft-index --example clean_index_copy -- /path/to/copies/<family-id>`.
 //! Copy the entire family directory, keeping its name, but not its enclosing
 //! `data` directory. Run `store_census` on the same copy before and after.
@@ -22,7 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let copy = arg.canonicalize()?;
     refuse_live_storage(&arg, &copy)?;
     check_tree(&copy)?;
-    println!("{}", StorageUpkeep::measure_cleaning_on_copy(&copy)?);
+    let done = StorageUpkeep::measure_cleaning_on_copy(&copy, |line| println!("{line}"))?;
+    println!("{done}");
     Ok(())
 }
 
