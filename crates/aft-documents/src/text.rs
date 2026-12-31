@@ -96,6 +96,8 @@ pub enum GapKind {
     Attachment,
     /// Rows that a very long sheet has beyond the ones in the text.
     RowsLeftOut,
+    /// A named file or section could not be read; the rest is still present.
+    UnreadPart,
     /// The text reached its limit here.
     TextCut,
 }
@@ -209,6 +211,10 @@ impl TextBuilder {
 
     pub fn is_full(&self) -> bool {
         self.full
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.limit - self.text.len()
     }
 
     pub(crate) fn cut(&mut self) {
