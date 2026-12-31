@@ -1,15 +1,13 @@
 # Codebase Structure
 
-A directory map. How the pieces work together is in
-[ARCHITECTURE.md](ARCHITECTURE.md). For individual files, search the code:
-it stays current and this document does not list them.
+A directory map. See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces fit together.
 
 ## Top level
 
 ```text
 crates/aft/            `agent-file-tools`: the `aft` binary and library facade, auxiliary binaries, examples, integration tests
 crates/aft-tools/      Native CLI, tool-call pipeline, and command handlers
-crates/aft-subc/       Subc daemon integration and tool catalog assets
+crates/aft-subc/       CortexKit service integration and tool catalogs
 crates/aft-engine/     Runtime composition: project contexts, lifecycle, coordination and compatibility paths
 crates/aft-edit/       Edits, formatting, hashline, patches, backups and checkpoints
 crates/aft-index/      Search, indexes, embeddings, list-envelope surfaces and file watchers
@@ -27,15 +25,12 @@ crates/aft-store/      Index store formats: segments, family lifecycle, text, co
 crates/aft-tokenizer/  Standalone Claude token-counting library
 crates/secret-rules/   Secret placeholder grammar, key location rules, response scrubbing
 crates/aft-fake-lsp/   Fake language server used by LSP tests
-packages/              TypeScript workspace (plugins, bridge, CLI, platform binary packages)
-tests/                 Cross-platform end-to-end suites (docker, macos-e2e, windows-e2e, pi-rpc)
-test-vectors/          Shared contract vectors read by Rust and TypeScript tests
+test-vectors/         Contract fixtures read by Rust tests
 grammars/              Pinned tree-sitter grammar builds (Luau, SystemVerilog, HLSL) and their provenance
 benchmarks/            Search, retrieval, and compression benchmarks
-scripts/               Release, card staging, validation, governed-doc alignment, telemetry
+scripts/               Release, validation, generation, and telemetry
 docs/                  User and design documentation (tools, config, CLI, design notes, investigations)
 licenses/              Third-party license texts and component list for release notices
-spec/                  Feature-config specification material
 spikes/                Throwaway prototypes kept for reference
 assets/                Generated config schema and settings declaration, repository images
 .github/workflows/     CI, release, and PR gate workflows
@@ -44,27 +39,25 @@ assets/                Generated config schema and settings declaration, reposit
 ## `crates/aft/src/`
 
 ```text
-bin/               Auxiliary binaries (hashline schema artifact generator)
 dispatch.rs        Routes each request to its command handler
 lib.rs             Re-exports the tools, daemon, and lower-crate modules at their existing aft:: paths
-main.rs            Process entry point
-pipe/              Standalone NDJSON loop
-startup.rs         Process startup and mode selection
+main.rs            Entry point for the shipped binary and its CLI
+aft_pipe.rs        Entry point for the aft-pipe test program
+pipe/              Test-only NDJSON loop
+startup.rs         Startup code used by both programs
 ```
 
-`crates/aft/tests/` holds the Rust integration suites, compiled as a few test
-binaries (`integration`, `rest`, `engine`, `semantic`, `alert`,
-`list_envelope`, `watcher_integration` and some single-purpose ones listed in
-`crates/aft/Cargo.toml`), plus `crates/aft/tests/fixtures/` and
-`crates/aft/tests/helpers/`. The `aft-test-scope-owner` binary is in
-`crates/aft/tests/helpers/scope_owner.rs`; example targets are in
-`crates/aft/examples/`.
+`crates/aft/tests/` holds the test targets listed in `crates/aft/Cargo.toml`,
+along with their fixtures and helpers. The `aft-test-scope-owner` binary lives
+under `tests/helpers/` within that crate. Examples live under `crates/aft/examples/`.
+Tests that drive standard input use `aft-pipe` with `test-hooks`, which enables
+`stdin-loop`. The release binary does not include that loop.
 
 ## `crates/aft-tools/src/` and `crates/aft-subc/src/`
 
 `aft-tools` (library `aft_tools`) owns `cli/` (native subcommands) and
 `commands/` (protocol command handlers, with `commands/tool_call.rs` as the
-agent tool entry). The pipeline shared by standalone and daemon mode lives in
+agent tool entry). The pipeline shared by the service and stdin tests lives in
 `run_tool_call.rs`, `subc_translate.rs`, `subc_format.rs`,
 `response_finalize.rs`, `bounded_io_command.rs` and `tool_output.rs`.
 `data_layer.rs` adapts the runtime's index layer and exposes the
@@ -72,9 +65,8 @@ agent tool entry). The pipeline shared by standalone and daemon mode lives in
 
 `aft-subc` (library `aft_subc`) owns `subc/`: daemon binds, trust, tool-provider
 registration, remote calls, scopes, code mode, consent, push notifications,
-graceful shutdown, and health checks. It embeds the
-[tool schemas](crates/aft-subc/src/subc_tool_schemas.json) and
-[tool presets](crates/aft-subc/src/subc_tool_presets.json).
+graceful shutdown, and health checks. Catalogs are built from definitions in
+[`tool_definitions/`](crates/aft-subc/src/tool_definitions/).
 `aft-subc` depends on `aft-tools`, not the reverse. See the
 [boundary inventory](crates/aft-tools/BOUNDARY.md) for shared interfaces and test
 fixtures.
@@ -111,32 +103,16 @@ Area implementations and their unit tests live below the engine, in:
 | `crates/aft-github/src/` | `github_read/`, `gh_shim/`, `gh_shim_relay/`, `gh_shim_speech/`, `gh_shim_ticket.rs`, `worker_jail_canary.rs` and the broker client in `gh_shim_worker_broker.rs` |
 | `crates/aft-shell/src/` | `bash_background/`, `bash_rewrite/`, `bash_permissions/`, `bash_db_hints/`, `bash_changed_files/`, `agent_child_env.rs`, `sandbox_spawn/`, `exec_remote/`, `local_secret/`, `output_store/`, `late_result_bus/` and broker provisioning in `gh_shim_worker_broker.rs`. `secret_proxy/` re-exports the proxy from `aft-net` and adds the git adapter |
 
-## `packages/`
-
-```text
-aft-bridge/        Shared by all harnesses: transports (standalone pool, subc), binary resolution and download, ONNX runtime, logging, formatting helpers
-aft-cli/           `npx @cortexkit/aft`: setup, doctor, index, LSP and filter management, harness adapters
-opencode-plugin/   @cortexkit/aft-opencode: V1 plugin and V2 runtime (`src/entry/`), tools, wakes, permissions, TUI
-pi-plugin/         @cortexkit/aft-pi: Pi and OMP plugin, tools, commands, dialogs
-npm/               One npm package per platform carrying the prebuilt `aft` binary
-```
-
-TypeScript packages keep their tests under `packages/*/src/__tests__/`.
-
 ## Naming
 
 Rust command handlers are snake_case files in `crates/aft-tools/src/commands/`;
 Rust tests use the *_test.rs* or *_tests.rs* suffix or live in `crates/aft/tests/`.
-TypeScript tool groups are short capability nouns in `packages/*/src/tools/`;
-tests use the `.test.ts` suffix.
 
 ## Where to add new code
 
 - **Agent tool, argument mapping:** `crates/aft-tools/src/subc_translate.rs`.
 - **Agent tool, rendered text:** `crates/aft-tools/src/subc_format.rs`.
-- **Agent tool, OpenCode adapter:** add it under `packages/opencode-plugin/src/tools/` and register it in `packages/opencode-plugin/src/tool-registration.ts`. Hoisted host-slot tools go in `packages/opencode-plugin/src/tools/hoisted.ts`.
-- **Agent tool, Pi adapter:** add it under `packages/pi-plugin/src/tools/` and register it in `packages/pi-plugin/src/tool-registration.ts`.
-- **Agent tool arguments or descriptions:** edit `crates/aft-subc/src/tool_definitions/<tool>.json` and raise the tool's version in `crates/aft-subc/src/subc/tool_provider/versions.rs`. Run `cargo test -p aft-subc --lib --features test-hooks` and follow the version guard's instructions for `shipped_pins.json`. See the [tool definition README](crates/aft-subc/src/tool_definitions/README.md) for overlays and plugin parity.
+- **Agent tool arguments or descriptions:** edit `crates/aft-subc/src/tool_definitions/<tool>.json` and raise the version in `crates/aft-subc/src/subc/tool_provider/versions.rs`. Follow the [tool definition README](crates/aft-subc/src/tool_definitions/README.md) for overlays, tests, and version pins.
 - **Runner catalog (presets, per-tool tags, capabilities):** `crates/aft-subc/src/subc/tool_provider.rs`; the catalog goldens regenerate with `cargo test -p aft-subc --lib regenerate_tool_provider_catalog -- --ignored`.
 - **Rust command handler:** add it under `crates/aft-tools/src/commands/`, export it from `crates/aft-tools/src/commands/mod.rs`, and add it to the dispatch in `crates/aft/src/dispatch.rs`.
 - **Management operation (no agent tool):** follow the example in `crates/aft-tools/src/commands/health_digest.rs`.
@@ -164,8 +140,6 @@ tests use the `.test.ts` suffix.
 - **Downloaded grammar:** `crates/aft-parse/src/grammar/` (manifest, download, runtime); language selection in `crates/aft-parse/src/parser/grammar_selection.rs`, index integration in `crates/aft-index/src/data_layer/grammar.rs`. Grammar identity also participates in record keys in `crates/aft-index/src/data_layer/content.rs`.
 - **Standing root keys:** `crates/aft-db/src/scoped_key.rs` and `crates/aft-db/src/db/standing_roots.rs`.
 - **Windows path normalization:** `crates/aft-base/src/windows_path.rs`.
-- **Bridge export:** add the module under `packages/aft-bridge/src/` and re-export it from `packages/aft-bridge/src/index.ts`.
-- **CLI command:** add it under `packages/aft-cli/src/commands/` and dispatch it from `packages/aft-cli/src/index.ts`.
-- **Platform binary package:** add a directory under `packages/npm/`.
+- **Native CLI command:** see `crates/aft-tools/src/cli/`.
 - **Rust integration test:** `crates/aft/tests/integration/`.
 - **Benchmark:** add a directory under `benchmarks/`.

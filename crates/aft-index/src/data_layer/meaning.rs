@@ -177,7 +177,7 @@ struct Configured {
 pub(crate) struct Meaning {
     /// Plane replacement and fill failures change memory independently of edits.
     memory_epoch: std::sync::atomic::AtomicU64,
-    /// AFT's storage folder, where the plugin downloads ONNX Runtime.
+    /// AFT's storage folder, which contains managed ONNX Runtime versions.
     storage: PathBuf,
     /// The last bind or query's semantic configuration. A missing backend
     /// means meaning search is off; a missing configuration means the

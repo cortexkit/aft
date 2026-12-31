@@ -18,12 +18,9 @@ use super::RuntimeStorage;
 #[cfg(test)]
 pub(crate) static MANAGED_ORT_PROBE_READS: AtomicUsize = AtomicUsize::new(0);
 
-/// Platform library filename for the plugin-managed ONNX Runtime.
+/// Platform library filename for the managed ONNX Runtime.
 ///
-/// Mirrors `ORT_PLATFORM_MAP` in packages/aft-bridge/src/onnx-runtime.ts. A
-/// layout change on either side must update both — the plugin downloads the
-/// runtime into `<storage_dir>/onnxruntime/<version>/` and this resolver must
-/// find it at the same path.
+/// The installer and resolver share `<storage_dir>/onnxruntime/<version>/`.
 #[cfg(target_os = "linux")]
 pub(crate) const MANAGED_ORT_LIB_NAME: &str = "libonnxruntime.so";
 #[cfg(target_os = "macos")]
@@ -33,9 +30,7 @@ pub(crate) const MANAGED_ORT_LIB_NAME: &str = "onnxruntime.dll";
 
 /// Minimum managed ONNX Runtime minor version this resolver will accept.
 ///
-/// Mirrors the `REQUIRED_ORT_MIN_MINOR` floor in onnx-runtime.ts and the 1.20
-/// floor `pre_validate_onnx_runtime` enforces. A managed install below this
-/// would be handed to ort and rejected there, so the resolver must skip it.
+/// Skip managed installs older than the 1.20 floor enforced at load time.
 const MANAGED_ORT_MIN_MINOR: u32 = 20;
 
 /// Resolve a managed runtime at startup, unless the caller supplied a path.
@@ -59,10 +54,7 @@ pub fn resolve_managed_onnx_runtime(storage_dir: &Path) {
     let Some(lib_path) = path else {
         return;
     };
-    slog_info!(
-        "using plugin-managed ONNX Runtime at {}",
-        lib_path.display()
-    );
+    slog_info!("using managed ONNX Runtime at {}", lib_path.display());
     if supervised {
         *LATE_ONNX_RUNTIME
             .lock()
@@ -78,22 +70,18 @@ pub(crate) fn onnx_runtime_override_configured_with(
     lookup("ORT_DYLIB_PATH").is_some_and(|value| !value.is_empty())
 }
 
-/// Build stage reported while the semantic build waits for the plugin to finish
-/// downloading ONNX Runtime. Status readers (the plugin sidebar, `/aft-status`,
-/// the `aft_search` disclosure) key on this word to say "waiting for the
-/// download" instead of "ONNX Runtime missing".
+/// Build stage reported while the ONNX Runtime installer holds the install lock.
 pub const WAITING_FOR_ONNX_RUNTIME_DOWNLOAD_STAGE: &str = "waiting_for_onnx_runtime_download";
 pub(crate) const WAITING_FOR_RUNTIME: &str = "waiting for the ONNX Runtime download to finish";
 
-/// Lock file the plugin's downloader holds for the whole install
-/// (`ONNX_LOCK_FILE` in packages/aft-bridge/src/onnx-runtime.ts). It lives in
-/// `<storage_dir>/onnxruntime/` and holds the owner's pid on its first line.
+/// The installer holds this lock for the whole install. Its first line is the
+/// owner's PID, and it lives in `<storage_dir>/onnxruntime/`.
 pub(crate) const ONNX_INSTALL_LOCK_FILE: &str = super::LOCK_NAME;
 
-/// The marker written by both downloaders after staging a managed version.
+/// The marker the installer writes after staging a managed version.
 pub const MANAGED_RUNTIME_MARKER: &str = super::publish::INSTALL_META;
 
-/// Run cache maintenance without racing either the native or plugin installer.
+/// Run cache maintenance without racing a managed runtime install.
 /// `None` means the installer lock is held by another process.
 pub fn with_install_lock<T>(base: &Path, work: impl FnOnce() -> T) -> std::io::Result<Option<T>> {
     let Some(_guard) = super::lock::InstallLock::try_claim(&base.join(ONNX_INSTALL_LOCK_FILE))?

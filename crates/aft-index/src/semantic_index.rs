@@ -972,11 +972,7 @@ fn finish_semantic_index_build(
 /// [`crate::data_layer::status::SemanticIndexStatus::mass_refresh_pending`] decides when a
 /// refresh is large enough to report.
 ///
-/// A reader that does not recognise a word has nothing to render but the raw
-/// word itself, which is how `backend_unavailable` reached users as grey
-/// unexplained text. packages/aft-bridge/src/semantic-status.ts checks its own
-/// mapping against this list, so adding a word here without teaching the
-/// readers about it fails that test instead of shipping.
+/// Keep readers in sync with this list so they can explain each status to users.
 ///
 /// `empty` is absent on purpose: it was the loaded index object's entry count
 /// wearing a status word, and it is no longer emitted. Readers still recognise

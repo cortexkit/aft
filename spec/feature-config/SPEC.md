@@ -1,9 +1,17 @@
-# Feature-based config and setup wizard: approved spec
+# Feature-based config and setup wizard: historical spec
+
+This specification describes work started at AFT 0.57.2. Its setup and build
+instructions do not apply to current AFT. See [settings](../../docs/settings.md)
+and the [contributor guide](../../CONTRIBUTING.md) for current behavior.
 Folded spec from campaign ct_00000000-0000-4018-98d8-c19acf5d2ef8 (2026-09-23), with the owner's chair rulings applied. Slice 1 evidence lives beside this file.
 
 ## Intent
 
-A new AFT install should get AFT's main features without editing config. Today it doesn't: `tool_surface: "recommended"` leaves out `aft_callgraph`, and `search_index: false` and `semantic_search: false` leave out `grep`/`glob` hoisting and `aft_search` (verified in `packages/opencode-plugin/src/tool-registration.ts` lines 132-151 and `docs/config.md`). This change replaces surface levels with one rule: **a tool is on unless it is in `disabled_tools`**. The background indexes (trigram, semantic, callgraph) become first-class features that build when turned on, and `aft setup` gains a checkbox wizard that writes the choices and can be rerun to reconfigure. `tool_surface` and `hoist_builtin_tools` are removed outright: AFT either takes over a tool or the tool is disabled; there are no `aft_read`/`aft_write`/`aft_edit` fallback names. The wizard should be built so the future `ck setup` can reuse its feature list rather than reimplement it.
+At the branch point, a default install omitted some features. The recommended
+surface left out call graph, and settings for the search indexes affected
+which search tools appeared. The proposal replaced surface levels with
+`disabled_tools` and gave each index its own setting. It called for a setup
+wizard and a feature list that `ck setup` could reuse.
 
 ## Constraints
 
@@ -49,7 +57,12 @@ Rust resolved `Config` and TS/Zod use `indexes:{trigram:boolean,semantic:boolean
 
 These booleans do not replace index root or backend settings. Resolve user base then user active-harness override. AND applicable explicit project base and project harness index values with user resolution: project may turn an index off, never back on. Each enabled index starts independently even if all consumers are disabled.
 
-Semantic defaults on with the existing local ONNX backend. Resolve config and handle notices before downloads or index work. Existing files omitting index settings receive default-on behavior without rewriting. The one-time cost notice is: `AFT indexes now default on; the local semantic backend may download an ONNX runtime and model and use CPU. Run npx @cortexkit/aft setup to change indexes.semantic.` The notice is shown only when a config file exists; a fresh install with no config file relied on no old default and gets none. Unsupported local platforms without another backend retain configured true but report unavailable with a named cause and no download retry/build-error loop.
+Semantic defaults on with the local ONNX backend. Resolve config and handle
+notices before downloads or index work. Existing files that omit index settings
+get the defaults without a rewrite. A one-time notice explains the new default,
+possible downloads and CPU cost. It appears only when a config file exists.
+An unsupported local platform without another backend reports an unavailable
+cause and does not retry the download or build.
 
 Feature status uses `off|building|ready|unavailable`; ready means usable, not that all optional analyses exist. Tools use ready/off for registration, with runtime prerequisites reported separately. Reporting never starts builds. Setup, doctor and consumers share observed states and causes under the status matrix below. An enabled unobserved index reports unavailable with `unavailable_reason:"runtime_not_observed"`; a resolved-off index reports off regardless of backend support or observation. Index absence must never become an empty all-clear.
 
@@ -186,13 +199,17 @@ For default-sourced semantic indexing on unsupported platforms, default/configur
 
 Keep Search/navigation, Editing, Shell and GitHub groups; separate grep/glob rows. Grouped file/AST rows are presentation only: show mixed selection and preserve individuals unless explicitly toggled. Explain move/rename backup/permissions, symlink-safe delete refusal, and semantic download/CPU costs. The Shell group offers the `bash` tool and its three settings `bash.compress`, `bash.rewrite` and `bash.background` (default on); while `bash` is unchecked the settings read as not applicable and cannot be toggled, and their values are kept. The bash companions (`bash_status`, `bash_write`, `bash_watch`, `bash_kill`) are not rows: setup never writes them to disabled_tools and keeps any existing entry naming them. Bash enabled/host-fallback remain config-only runtime settings. Expose github.read/write default-off choice rows, never github.shim or git.co_author. Checking write checks read; unchecking read unchecks write. Every saved choice is written explicitly: a write choice writes `github.read:true` next to `github.write:true`, and both are written as false when off. Answers that set write true and read false are refused. Preserve an independently explicit read choice unless edited; a hand-written read false with write true still resolves read on, with the `github_write_requires_read` warning, and doctor says so. Partial answers preserve omitted base fields with the same runtime implication.
 
-`npx @cortexkit/aft setup`, reruns and `doctor --reconfigure` render this plan. Answers accept `{"plan_version":1,"selections":{"<feature-id>":true}}`; missing IDs preserve current base choices, not proposed platform adjustments. Unknown IDs/non-booleans fail without writing. Yes on missing file writes platform-adjusted proposed defaults; on existing file preserves explicit choices and fills missing settings with proposed defaults, including `github.read:true` under an explicit write. Omitted unsupported semantic becomes false with interactive save/yes, but partial answers omitting it preserve omission. Yes and answers are mutually exclusive.
+The 0.x setup and reconfigure commands rendered this plan. Answers accept `{"plan_version":1,"selections":{"<feature-id>":true}}`; missing IDs preserve current base choices, not proposed platform adjustments. Unknown IDs/non-booleans fail without writing. Yes on missing file writes platform-adjusted proposed defaults; on existing file preserves explicit choices and fills missing settings with proposed defaults, including `github.read:true` under an explicit write. Omitted unsupported semantic becomes false with interactive save/yes, but partial answers omitting it preserve omission. Yes and answers are mutually exclusive.
 
 Setup writes only `~/.config/cortexkit/aft.jsonc`, atomically preserving comments/unrelated keys. Do not change harness files beyond existing plugin registration. Write the complete desired base disabled list for known tools plus all unrecognized existing entries verbatim, order-insensitively. Always emit disabled_tools, including literal `[]`; omission restores default disables. Interactive/answers/yes warn once per operation about unknown entries. Canonicalize historical tool aliases under migration policy before preservation; already-retired GitHub inputs instead reject and require fix. Checking move removes only that known name, not unknown entries or tier overrides.
 
 ### Cross-language and release obligations
 
-OpenCode V1/V2, Pi and OMP have identical canonical registration sets for identical resolved config. Keep/extend `crates/aft/tests/integration/config_parity_test.rs` without losing baseline fixtures; run the committed baseline guard. Generate tool schemas with `bun scripts/build-tool-schemas.ts` and config schema with `scripts/build-schema.ts`; do not hand-edit artifacts. Removed keys disappear from canonical Rust/Zod schemas, artifacts, resolved snapshots and ordinary config docs; migration references are allowed. Preserve shim binary configuration and canonical bash runtime representation. Release notes enumerate removals, defaults, costs, recurring warnings, shim precedence, already-effective GitHub alias rejection, unconsumed legacy paths and intentional compatibility deltas; do not claim removal of write-implies-read. Packaging asserts the shared concrete versions for newly retired keys and exclusion of the already-retired aliases. Doctor reports every catalog feature's configured/effective/source values, independent derivation reason and unavailable cause.
+The 0.x release used the same registration for identical resolved config.
+The parity test and baseline guard keep the pinned fixtures. Removed keys
+stay out of current schemas and resolved settings. Migration references are
+allowed. Keep `gh_shim.binary_path` and normalize `bash` to an object. Doctor
+reports configured and effective values, source, reason, and unavailable cause.
 
 ## Acceptance sketch
 

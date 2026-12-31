@@ -25,7 +25,7 @@ PINS_FILE = ROOT / "scripts/file-size-pins.json"
 RAW_STRING = re.compile(r'(?:br|cr|r)(#*)"')
 
 # Skip rules (all other source, including standalone tests/benches, counts):
-# - Only crates/ and packages/: these are AFT's compiled workspace source roots.
+# - Check crates/ and any package workspace sources present in the checkout.
 # - Only .rs/.ts/.mts/.mjs/.js: data such as generated schema/fixture JSON is not source.
 # - node_modules/, vendor/, vendored/: third-party dependencies are not hand-written here.
 # - dist/, target/: build outputs must not be counted a second time.

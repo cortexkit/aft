@@ -3,13 +3,12 @@
 //! Mirrors the `BgTaskRegistry` pattern: `Arc`-cloneable handle that the
 //! signal handler thread can use to SIGKILL all child language servers
 //! before the aft process exits. Without this registry, LSP children get
-//! orphaned to PID 1 when aft is SIGTERM'd by its parent (e.g., during
-//! plugin bridge.shutdown() or e2e test cleanup), accumulating across runs.
+//! orphaned to PID 1 when a parent stops AFT with SIGTERM.
 //!
 //! The registry intentionally does NOT do graceful shutdown — that takes
 //! up to 5 seconds per server (shutdown request + exit notification +
 //! poll). Signal handlers must finish quickly. Graceful shutdown still
-//! happens on the natural stdin-closed exit path via `LspManager::shutdown_all`.
+//! uses `LspManager::shutdown_all` on normal exit paths.
 
 use crate::process_spawn::CommandExt as _;
 use std::collections::{BTreeMap, HashMap};

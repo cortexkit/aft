@@ -253,11 +253,8 @@ fn tool_call(
     )
 }
 
-/// The agent-facing tool surface (the `tool_call` translation shared by the
-/// plugin bridge and subc routes) once resolved `issue://369` against the
-/// project root and wrote `<project>/issue:/369`. With github.write off, every
-/// mutating tool that takes a path must refuse a GitHub address and leave the
-/// project exactly as it was.
+/// With github.write off, a mutating tool must refuse a GitHub address.
+/// It must not treat the address as a local path or change the project.
 #[test]
 fn mutating_tools_refuse_github_addresses_without_touching_the_project_when_write_is_off() {
     let fixture = Fixture::new(json!({ "write": false }));
@@ -462,8 +459,8 @@ fn native_mutation_commands_refuse_github_addresses_without_touching_the_project
 }
 
 /// With github.write on, the agent-facing `write` tool posts the comment and
-/// returns its URL instead of writing a local file. `tool_call` is the path the
-/// plugin bridge and every subc route take (both call `prepare_tool_call`).
+/// returns its URL instead of writing a local file. The stdin test and the
+/// service share `prepare_tool_call`.
 #[test]
 fn write_tool_call_posts_comment_and_returns_url_when_write_is_on() {
     let fixture = Fixture::new(json!({ "write": true }));

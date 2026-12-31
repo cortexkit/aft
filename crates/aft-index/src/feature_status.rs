@@ -493,9 +493,7 @@ pub fn semantic_failure_cause(ctx: &dyn IndexHost, message: &str) -> &'static st
 }
 
 /// Whether AFT can provide an ONNX Runtime for the local embedding backend on
-/// the platform this binary was built for. Mirrors the download table in
-/// packages/aft-bridge/src/onnx-runtime.ts (`ORT_PLATFORM_MAP`, with Windows
-/// arm64 served by the x64 runtime); a change there must be mirrored here.
+/// the build platform. Windows ARM64 uses the x64 runtime.
 pub const fn local_semantic_platform_supported() -> bool {
     cfg!(any(
         all(target_os = "macos", target_arch = "aarch64"),

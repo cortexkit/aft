@@ -16,7 +16,6 @@ benchmarks/**/cache/
 *.bench/
 .sisyphus/
 .opencode/dumps/
-.gsd/
 
 # OS files
 .DS_Store

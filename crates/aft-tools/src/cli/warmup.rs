@@ -48,7 +48,7 @@ fn run_with_storage(
             storage_dir.display()
         )));
     }
-    // Resolve the plugin-managed ONNX Runtime before any worker threads spawn.
+    // Resolve the managed ONNX Runtime before any worker threads spawn.
     // This sets the process-global ORT_DYLIB_PATH once at startup so the
     // semantic build's pre_validate_onnx_runtime finds the runtime the plugin
     // already downloaded (issue #128). Must run here, not lazily from a worker

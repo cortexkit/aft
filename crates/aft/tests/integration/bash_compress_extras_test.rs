@@ -460,24 +460,19 @@ fn bun_test_with_failures_preserves_chained_command_output() {
 // returning the first non-flag token. That broke for invocations with
 // a flag-with-value PRECEDING the subcommand:
 //
-//   bun --cwd packages/opencode-plugin test ...
+//   bun --cwd packages/example test ...
 //   npm --prefix packages/foo install ...
 //   pnpm --filter ./packages/foo test ...
 //
-// The detector returned the flag's VALUE (e.g. `packages/opencode-plugin`)
-// as the subcommand, so the per-subcommand path (`bun test` ->
-// `compress_test`) was missed and output fell through to the generic
-// compressor. For `bun test` specifically this dropped failure blocks
-// entirely (only the summary footer survived) and forced agents to
-// rerun with `grep` to find the failing test.
+// Mistaking the directory for `test` sent output to the generic compressor.
+// That could leave only the summary and drop the failing test's details.
 //
 // Each compressor now uses a known-verb whitelist (see the
 // `*_SUBCOMMANDS` const in each compressor module).
 
 #[test]
 fn bun_test_with_cwd_flag_preserves_failure_block() {
-    // The exact shape AFT's CI + local Bun workspace tests use:
-    //   bun --cwd packages/opencode-plugin test src/__tests__/bash.test.ts
+    // Keep an explicit `--cwd` value before `test` to exercise verb detection.
     let output = "bun test v1.3.14 (0d9b296a)\n\
 \n\
 src/__tests__/bash.test.ts:\n\

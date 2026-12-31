@@ -100,13 +100,8 @@ const BUN_SUBCOMMANDS: &[&str] = &[
 
 /// Detect the bun subcommand from a command line.
 ///
-/// Important: previous implementations used `find(!starts_with('-'))`
-/// which broke for `bun --cwd packages/opencode-plugin test` — the
-/// flag's value (`packages/opencode-plugin`) was returned as the
-/// subcommand, causing the bun-test compressor to silently fall
-/// through to the generic compressor and drop per-test failure
-/// blocks. We now match against a whitelist of known bun verbs so
-/// flag values are skipped safely.
+/// Match known verbs so a directory after `--cwd` is not mistaken for a
+/// command. Otherwise the generic compressor can drop per-test failures.
 fn bun_subcommand(command: &str) -> Option<String> {
     command
         .split_whitespace()

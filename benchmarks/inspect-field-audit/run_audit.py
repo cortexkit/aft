@@ -3,7 +3,7 @@
 
 The runner intentionally uses only Python's standard library. It clones each repo
 once, writes a project-level AFT config with semantic indexing disabled, warms
-AFT, calls the standalone NDJSON protocol through `tool_call`, and stores raw
+the index, sends NDJSON `tool_call` requests to `aft-pipe`, and stores raw
 responses under ~/Work/OSS/AFT_TESTS/_results.
 """
 
@@ -51,7 +51,7 @@ class RepoSpec:
 
 
 class NdjsonClient:
-    """Small request/response client for the standalone AFT stdin/stdout API."""
+    """Small request/response client for the aft-pipe test program."""
 
     def __init__(self, aft_bin: Path, repo_root: Path, storage_dir: Path):
         env = os.environ.copy()
@@ -201,8 +201,6 @@ def configure(client: NdjsonClient, repo_dir: Path, storage_dir: Path) -> dict[s
 
 
 def inspect(client: NdjsonClient, timeout_s: float = 240.0) -> dict[str, Any]:
-    # Plugin-facing tool name is aft_inspect; the standalone core tool_call name
-    # is the bare subc name "inspect".
     return client.request(
         "tool_call",
         timeout_s=timeout_s,

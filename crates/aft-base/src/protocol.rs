@@ -41,15 +41,11 @@ pub fn preserve_module_call_error(error: subc_client_rs::CallError) -> subc_clie
 /// Full payload returned by the `status` command and cached by status push frames.
 pub type StatusPayload = serde_json::Value;
 
-/// v0.18 streaming semantics for hoisted bash.
+/// Error code for a request that needs permission before it can proceed.
 ///
-/// Foreground `bash` execution may emit zero or more `progress` frames before
-/// its final `Response`. Each progress frame is NDJSON on stdout with the same
-/// `request_id` as the original request and a `kind` of `stdout` or `stderr`.
-/// The final response remains the existing `{ id, success, ... }` envelope so
-/// older callers can ignore streaming frames. Bash permission prompts surface
-/// through the `permission_required` error code, which carries the permission
-/// ask payload the plugin uses to prompt and retry.
+/// The payload has the details the caller needs to ask and retry. In `aft-pipe`,
+/// foreground bash can also send `progress` frames before its final response.
+/// These carry the original `request_id` and a `kind` of `stdout` or `stderr`.
 pub const ERROR_PERMISSION_REQUIRED: &str = "permission_required";
 
 #[derive(Debug, Clone, Serialize)]

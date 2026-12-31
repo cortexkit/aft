@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Standalone NDJSON timings on a disposable copy of AFT's tracked checkout.
+"""Frozen NDJSON benchmark for a 0.x checkout and its matching binary.
 
 Usage: crate-root-bench.py BINARY CHECKOUT OUTPUT LABEL
 OUTPUT contains the disposable checkout, store, stderr and JSONL observations.
+The probe paths are from the old tree. Do not run it against current AFT.
 """
 import json
 import os

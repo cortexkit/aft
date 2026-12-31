@@ -44,13 +44,13 @@ dialog, including the PowerShell title and exact command text where provided.
 
 Before outside approval, AFT may find a `.git` entry by checking its metadata,
 but it doesn't start Git in the other checkout. A normal repository or linked
-worktree names the same root as the installed OpenCode plugin. A repository
+worktree names the same root as the recorded OpenCode route. A repository
 that depends on `core.worktree` or a bare repository may instead name the
 target's folder.
 
 ## Paths blocked by the sandbox
 
-The OpenCode plugin's `closed.json` records an ordinary `read` question before
+The 0.82.0 sample `closed.json` records an ordinary `read` question before
 the sandbox rejects the path. On a personal route the sandbox rejection comes
 first: nothing about a path denied by the sandbox should be offered for approval.
 The replay checks that there are no questions for this case.
