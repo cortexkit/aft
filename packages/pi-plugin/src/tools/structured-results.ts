@@ -102,6 +102,8 @@ const SearchResult = Type.Object({
   snippet: Type.Optional(Type.String()),
   score: Type.Optional(NullableNumber),
   source: Type.Optional(Type.String()),
+  lane: Type.Optional(Type.String()),
+  place: Type.Optional(Type.String()),
   exact: Type.Optional(Type.Boolean()),
 });
 

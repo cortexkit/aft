@@ -741,6 +741,7 @@ pub(crate) mod tests {
             hybrid_boosted: false,
             exact: false,
             textual_evidence: true,
+            document_place: None,
             fusion_score: 1.0,
             snippet: snippet.to_string(),
         };

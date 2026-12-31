@@ -10,8 +10,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "0943b21d2476c407989fa2b83f6ddf66d9b3567fc9caf7cf7133e9be91870da1",
-      "catalog_digest": "0943b21d2476c407989fa2b83f6ddf66d9b3567fc9caf7cf7133e9be91870da1",
+      "generation": "4a2e26319269f3f0c75e032ae2c52c482e35274d05d6a32b65fcc107c455534f",
+      "catalog_digest": "4a2e26319269f3f0c75e032ae2c52c482e35274d05d6a32b65fcc107c455534f",
       "tools": [
         {
           "remote": true,
@@ -387,7 +387,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nOutside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1258,8 +1258,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "5d5849a84f7402d7613bdb97771bc15deaaa9b477064de9e3016fb3f5de8e2bd",
-      "catalog_digest": "5d5849a84f7402d7613bdb97771bc15deaaa9b477064de9e3016fb3f5de8e2bd",
+      "generation": "cadbd5fd7768b6a85fef91902fb2e602de31d2483d23b30acc12c31e1586e5a4",
+      "catalog_digest": "cadbd5fd7768b6a85fef91902fb2e602de31d2483d23b30acc12c31e1586e5a4",
       "tools": [
         {
           "remote": true,
@@ -1705,7 +1705,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nOutside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2577,8 +2577,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "101cda3e855161d6cb1f431a3c72513fe2b1b960d70bad1248ed814e9baee16f",
-      "catalog_digest": "101cda3e855161d6cb1f431a3c72513fe2b1b960d70bad1248ed814e9baee16f",
+      "generation": "482cf50401fa05d444753793b8a2447800c026823a165f0215ed79ed4cf263e2",
+      "catalog_digest": "482cf50401fa05d444753793b8a2447800c026823a165f0215ed79ed4cf263e2",
       "tools": [
         {
           "read_only": true,
@@ -2729,7 +2729,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nOutside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3052,8 +3052,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "101cda3e855161d6cb1f431a3c72513fe2b1b960d70bad1248ed814e9baee16f",
-      "catalog_digest": "101cda3e855161d6cb1f431a3c72513fe2b1b960d70bad1248ed814e9baee16f",
+      "generation": "482cf50401fa05d444753793b8a2447800c026823a165f0215ed79ed4cf263e2",
+      "catalog_digest": "482cf50401fa05d444753793b8a2447800c026823a165f0215ed79ed4cf263e2",
       "tools": [
         {
           "read_only": true,
@@ -3204,7 +3204,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nOutside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3528,8 +3528,8 @@
     "powershell_available": false,
     "remote_runs": true,
     "reply": {
-      "generation": "afcf97d45162f98d42d010ab08984b170d605523e35083231fcbfb0c5f84ee11",
-      "catalog_digest": "afcf97d45162f98d42d010ab08984b170d605523e35083231fcbfb0c5f84ee11",
+      "generation": "68cb900684533caafbc6fb3cf381887805307dc4ef7fb464f65c00eac2cdd467",
+      "catalog_digest": "68cb900684533caafbc6fb3cf381887805307dc4ef7fb464f65c00eac2cdd467",
       "tools": [
         {
           "remote": true,
@@ -3917,7 +3917,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nOutside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4789,8 +4789,8 @@
     "powershell_available": true,
     "remote_runs": true,
     "reply": {
-      "generation": "52c5127811173a2a8f5ac3223ea6f3caebf40d7e8007d434a3ddd75e9bf54490",
-      "catalog_digest": "52c5127811173a2a8f5ac3223ea6f3caebf40d7e8007d434a3ddd75e9bf54490",
+      "generation": "6353d97ecc6a56b253b56b4f2ea910e433e2d14e7752d8e8935c0fc90b3698e0",
+      "catalog_digest": "6353d97ecc6a56b253b56b4f2ea910e433e2d14e7752d8e8935c0fc90b3698e0",
       "tools": [
         {
           "remote": true,
@@ -5248,7 +5248,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nOutside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6120,8 +6120,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "45a33c918b898fc21f11afb09d889903932852cb6511e343827c61a7aa9153df",
-      "catalog_digest": "45a33c918b898fc21f11afb09d889903932852cb6511e343827c61a7aa9153df",
+      "generation": "ef613ac7774fa13ec0bee22685b66ff086e08fd6558986de36547a7b0b9c01e9",
+      "catalog_digest": "ef613ac7774fa13ec0bee22685b66ff086e08fd6558986de36547a7b0b9c01e9",
       "tools": [
         {
           "remote": true,
@@ -6497,7 +6497,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nOutside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7297,8 +7297,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "1872ce6a81a1aafdc38c8ce795461bf73d4fa888eaa1760d8be124186be10813",
-      "catalog_digest": "1872ce6a81a1aafdc38c8ce795461bf73d4fa888eaa1760d8be124186be10813",
+      "generation": "24159f7af38f55bc5a3293d20e16652e504f629c99d13fbdf52603ab12887570",
+      "catalog_digest": "24159f7af38f55bc5a3293d20e16652e504f629c99d13fbdf52603ab12887570",
       "tools": [
         {
           "remote": true,
@@ -7744,7 +7744,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nOutside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8551,8 +8551,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "2930ae46406985e07dc4562b15ec4605f3292834791644be269fc4c164cef32c",
-      "catalog_digest": "2930ae46406985e07dc4562b15ec4605f3292834791644be269fc4c164cef32c",
+      "generation": "07ad64fa20a02d3e0f2bd0f27428182700f1dec1377bd2f5582378000367fcb1",
+      "catalog_digest": "07ad64fa20a02d3e0f2bd0f27428182700f1dec1377bd2f5582378000367fcb1",
       "tools": [
         {
           "remote": true,
@@ -8809,7 +8809,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nOutside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9671,8 +9671,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "113dedcc69cb65a3d295fe8efb14ed1a139d95764f50672f9db3adbb0ca2d013",
-      "catalog_digest": "113dedcc69cb65a3d295fe8efb14ed1a139d95764f50672f9db3adbb0ca2d013",
+      "generation": "c3172c69ce785d13ebd3d649128c206f57b0362df39ea581b5896de93fcb8b8d",
+      "catalog_digest": "c3172c69ce785d13ebd3d649128c206f57b0362df39ea581b5896de93fcb8b8d",
       "tools": [
         {
           "remote": true,
@@ -10019,7 +10019,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nOutside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10885,8 +10885,8 @@
       "hashline": true
     },
     "reply": {
-      "generation": "9258af2cd6cb996b226e7f30631ee3cb16e03ea1124a38cf40fbb68bf19b8f4c",
-      "catalog_digest": "9258af2cd6cb996b226e7f30631ee3cb16e03ea1124a38cf40fbb68bf19b8f4c",
+      "generation": "d33650e6e804c67b437630630b10391df180dd0b7a3123d154fea54b299127ac",
+      "catalog_digest": "d33650e6e804c67b437630630b10391df180dd0b7a3123d154fea54b299127ac",
       "tools": [
         {
           "remote": true,
@@ -11178,7 +11178,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nOutside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",

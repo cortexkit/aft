@@ -128,6 +128,8 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
         "MAX_DISPLAY_",
         "MAX_CWD_PATHS",
         "REFORMATTED_EXCERPT_MAX_",
+        "*count >= MAX_HEAD_PASSAGES_PER_FILE",
+        "position < request.interval_end()",
     ];
 
     let mut discovered = Vec::new();
@@ -203,6 +205,8 @@ fn surface_matches_file(command: &str, file: &str) -> bool {
         "callgraph" => file == "data_layer/callgraph_store_adapter.rs" || file == "subc_format.rs",
         "search" => {
             file == "commands/semantic_search/mod.rs"
+                || file == "commands/semantic_search/document_lane.rs"
+                || file == "commands/semantic_search/response.rs"
                 || file == "commands/semantic_search/exact_lane.rs"
                 || file == "commands/semantic_search/exact_lane/fallback_files.rs"
                 || file == "search_state/request_files.rs"

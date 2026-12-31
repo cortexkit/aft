@@ -27,6 +27,7 @@ import {
   asString,
   collapsibleResult,
   extractStructuredPayload,
+  formatLineRange,
   groupByFile,
   type RenderContextLike,
   type RenderResultOptionsLike,
@@ -228,8 +229,10 @@ export function buildSemanticSections(args: unknown, payload: unknown, theme: Th
     return sections;
   }
 
-  const grouped = groupByFile(results, (result) => asString(result.file));
-  for (const [file, fileResults] of grouped.entries()) {
+  const grouped = results.some((result) => result.lane === "document")
+    ? results.map((result): [string, typeof results] => [asString(result.file) ?? "?", [result]])
+    : groupByFile(results, (result) => asString(result.file));
+  for (const [file, fileResults] of grouped) {
     const lines = [theme.fg("accent", shortenPath(file))];
     fileResults.forEach((result) => {
       if (asString(result.kind) === "GrepLine") {
@@ -248,6 +251,16 @@ export function buildSemanticSections(args: unknown, payload: unknown, theme: Th
               ? ` ${theme.fg("muted", `[variant: ${asString(result.match_text) ?? "?"}]`)}`
               : "";
         lines.push(`  ↳ ${theme.fg("muted", `line ${location}`)}${marker} ${lineText}`);
+        return;
+      }
+
+      if (result.lane === "document") {
+        const range = formatLineRange(asNumber(result.start_line), asNumber(result.end_line));
+        const place = asString(result.place);
+        const location = `${range ? `lines ${range}` : "document"}${place ? ` [${place}]` : ""}`;
+        lines.push(`  ↳ ${theme.fg("muted", location)}`);
+        const snippet = asString(result.snippet);
+        if (snippet) lines.push(...snippet.split("\n").map((line) => `     ${line}`));
         return;
       }
 
@@ -339,6 +352,7 @@ export function registerSemanticTool(pi: ExtensionAPI, ctx: PluginContext): void
         "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').",
         "When you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.",
         "Use `offset` to continue a ranked result list from a zero-based position.",
+        "Outside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.",
         "When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
       ].join("\n\n"),
       parameters: SearchParams,

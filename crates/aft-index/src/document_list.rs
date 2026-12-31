@@ -42,6 +42,8 @@ pub enum DocumentIdentity {
         /// trigrams answer alone has to say so, too.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         leaves_out_words: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passage_totals: Option<aft_documents::passages::Totals>,
     },
 }
 
@@ -58,6 +60,7 @@ impl DocumentIdentity {
             failure,
             trigrams: None,
             leaves_out_words: false,
+            passage_totals: None,
         }
     }
 
@@ -69,6 +72,7 @@ impl DocumentIdentity {
             failure: Some(reason),
             trigrams: None,
             leaves_out_words: false,
+            passage_totals: None,
         }
     }
 
@@ -80,13 +84,22 @@ impl DocumentIdentity {
         if let Self::Document {
             trigrams,
             leaves_out_words,
+            passage_totals,
             ..
         } = &mut self
         {
-            *trigrams = Some(trigrams::of_text(&text.text));
+            *trigrams = Some(trigrams::of_document(text));
             *leaves_out_words = text.leaves_out_words();
+            *passage_totals = Some(aft_documents::passages::totals(text));
         }
         self
+    }
+
+    pub(crate) fn passage_totals(&self) -> Option<aft_documents::passages::Totals> {
+        match self {
+            Self::Document { passage_totals, .. } => *passage_totals,
+            Self::NotDocument => None,
+        }
     }
 
     pub(crate) fn leaves_out_words(&self) -> bool {
@@ -190,6 +203,112 @@ fn relative_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_search_rejects_0870s_unfolded_filter_and_never_writes_its_header() {
+        use aft_documents::list_storage;
+
+        // Captured with the 0.87.0 writer after indexing a line
+        // containing Kündigung and Straße with its ASCII-only filter.
+        const OLD: &[u8] = include_bytes!("../tests/fixtures/document-list-0.87.0.bin");
+        const OLD_MAGIC: &[u8] = b"AFT Document List 1\n";
+        let frame = OLD.strip_prefix(OLD_MAGIC).unwrap();
+        let newline = frame.iter().position(|&byte| byte == b'\n').unwrap();
+        let root: PathBuf = serde_json::from_slice(&frame[..newline]).unwrap();
+        let payload = &frame[newline + 1 + Digest128::LEN..];
+        let list: DocumentList = serde_json::from_slice(payload).unwrap();
+        assert!(matches!(
+            &list.entries[Path::new("lease.docx")].identity,
+            DocumentIdentity::Document {
+                trigrams: Some(_),
+                passage_totals: None,
+                ..
+            }
+        ));
+
+        let temp = tempfile::tempdir().unwrap();
+        // Publish to get the file name used by both versions for this root.
+        list.publish(temp.path(), &root).unwrap();
+        let path = std::fs::read_dir(temp.path().join("documents/lists"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::write(&path, OLD).unwrap();
+        assert!(list_storage::load(temp.path(), &root).is_none());
+        assert!(DocumentList::load(temp.path(), &root).entries.is_empty());
+
+        list.publish(temp.path(), &root).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"AFT Document List 2\n"));
+        // The 0.87.0 reader checks the old prefix before checking the root or
+        // any entry, so the new list is as unusable to it as an absent list.
+        assert!(!bytes.starts_with(OLD_MAGIC));
+        assert_eq!(DocumentList::load(temp.path(), &root).entries.len(), 1);
+    }
+
+    #[test]
+    fn document_search_filter_preserves_bm25_totals_and_possible_field_hits() {
+        use crate::grep_executor::documents::rank::{Corpus, Query};
+        use aft_documents::{Locator, PartKind, TextBuilder};
+        use std::time::{Duration, Instant};
+
+        let query = Query::new("kündigung deposits");
+        let mut unrelated = TextBuilder::new(1 << 20);
+        unrelated.begin(
+            PartKind::Page,
+            "page 4",
+            None,
+            1,
+            Locator::Page { number: 4 },
+        );
+        unrelated.line("# Invoice total");
+        unrelated.line(&"The date is July. ".repeat(200));
+        let unrelated = unrelated.finish(Format::Word, None);
+        let content = ContentKey::of(b"unrelated");
+        let saved =
+            DocumentIdentity::from_content(Format::Word, content, None).with_text(&unrelated);
+        let base = Path::new("old invoice.docx");
+        let totals = query
+            .absent_totals(base, &saved)
+            .expect("nonmatch can skip saved text");
+        assert!(query
+            .absent_totals(Path::new("Eigenkündigung.docx"), &saved)
+            .is_none());
+        assert!(query
+            .absent_totals(
+                base,
+                &DocumentIdentity::from_content(Format::Word, content, None)
+            )
+            .is_none());
+
+        let mut metadata_hit = unrelated.clone();
+        metadata_hit.parts[0].label = "Deposit accounts".into();
+        assert!(query
+            .absent_totals(
+                base,
+                &DocumentIdentity::from_content(Format::Word, content, None)
+                    .with_text(&metadata_hit)
+            )
+            .is_none());
+
+        let mut hit = TextBuilder::new(1024);
+        hit.line("An Eigenkündigung does affect the deposit.");
+        let hit = hit.finish(Format::Word, None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut full = query.scan(base, &unrelated, deadline);
+        let mut filtered = Corpus::new(&query);
+        filtered.add_absent(totals);
+        let path = Path::new("notes.docx");
+        full.add(query.scan(path, &hit, deadline));
+        filtered.add(query.scan(path, &hit, deadline));
+        let full = full.ranked();
+        let filtered = filtered.ranked();
+        assert_eq!(full.len(), 1);
+        assert_eq!(filtered.len(), full.len());
+        assert_eq!(full[0].score.to_bits(), filtered[0].score.to_bits());
+    }
 
     #[test]
     fn document_list_drops_changed_and_damaged_entries() {
