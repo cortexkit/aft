@@ -1,6 +1,4 @@
-// AFT plugin config for this project.
-// Auto-detection picks up biome.json (TS/JS) and Cargo.toml (Rust) from root.
-// This file makes it explicit and enables post-edit formatting/checking.
+// AFT settings for this project.
 {
   "$schema": "https://raw.githubusercontent.com/cortexkit/aft/master/assets/aft.schema.json",
 
@@ -15,13 +13,7 @@
 
   // Per-language formatter overrides (auto-detected if omitted)
   "formatter": {
-    "typescript": "biome",
     "rust": "rustfmt"
-  },
-
-  // Per-language checker overrides (auto-detected if omitted)
-  "checker": {
-    "typescript": "biome"
   },
 
   // Break-glass: when the AFT bridge/daemon is transport-dead, bash may fall
@@ -34,16 +26,5 @@
   // "auto" manifest-derived default in the user-tier config).
   "git": {
     "co_author": "alfonso-aft <289616620+alfonso-aft@users.noreply.github.com>"
-  },
-
-  "inspect": {
-    "duplicates": {
-      // The OpenCode and Pi plugins are deliberate parity trees (same tool
-      // surface, two harness SDKs). Their mirrored files are architecture,
-      // not accidental duplication — keep them out of the headline count.
-      "expected_mirrors": [
-        { "source": "packages/opencode-plugin/**", "mirror": "packages/pi-plugin/**" }
-      ]
-    }
   }
 }
