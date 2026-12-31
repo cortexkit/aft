@@ -1,0 +1,1 @@
+- Hashline edits now notify language servers and report errors or incomplete diagnostics when post-edit diagnostics are enabled (#2376).

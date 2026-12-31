@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use lsp_types::FileChangeType;
 use serde_json::Value;
 
 use crate::context::AppContext;
 use crate::harness::Harness;
-use crate::hashline::apply::{plan_apply, SectionPlanInput};
+use crate::hashline::apply::{plan_apply, MutationState, SectionPlanInput};
 use crate::hashline::integration::{
     display_files_from_envelope, effective_for_capture, hashline_preflight_from_args,
     render_mutation_response, render_rejection_response, BindingGuard, DisplayFileBytes,
@@ -23,6 +24,7 @@ use crate::hashline::transaction::{
 use crate::protocol::{RawRequest, Response};
 
 use super::github_comments::{is_github_resource_path, load_comment_edit_target};
+use super::patch_diagnostics;
 
 const COMMENT_PATCH_SCOPE: &str = "edit: A patch on a GitHub comment can change only that one comment, and only with PUT and CUT. Put other files in a separate edit.";
 
@@ -44,14 +46,12 @@ impl From<HashlineRejection> for EditFailure {
     }
 }
 
-/// Removes the fields the tool-call pipeline adds to every native request from
-/// the caller's envelope, so the strict `{patch}` validator sees only what the
-/// agent sent. `run_tool_call` re-inserts the trusted worker flag and the
-/// caller's tool names after dropping any agent-supplied copies; without this,
-/// every patch from a worker would be refused for carrying a second key.
+/// Keep native request controls out of the agent's strict `{patch}` arguments.
 fn strip_envelope_fields(arguments: &mut serde_json::Map<String, Value>) {
     arguments.remove(crate::host_tool_names::HOST_TOOL_NAMES_FIELD);
     arguments.remove(crate::protocol::WORKER_SESSION_FIELD);
+    arguments.remove("diagnostics");
+    arguments.remove("wait_ms");
 }
 
 pub fn handle_preflight(req: &RawRequest, ctx: &AppContext) -> Response {
@@ -267,10 +267,58 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                     Value::String(reason.as_str().to_string()),
                 );
             }
+            // A slow server must not hold the binding, file or backup-store locks.
+            if !envelope.preview {
+                if let Some(lsp) = notify_language_servers(ctx, &req.params, &envelope) {
+                    lsp.append_to(&mut payload);
+                }
+            }
             response_from_payload(&req.id, payload)
         }
         Err(EditFailure::Rejection(rejection)) => rejection_response(req, &rejection, ctx),
         Err(EditFailure::Access(response)) => response,
+    }
+}
+
+fn notify_language_servers(
+    ctx: &AppContext,
+    params: &Value,
+    envelope: &TransactionEnvelope,
+) -> Option<patch_diagnostics::PatchDiagnostics> {
+    let wants_diagnostics = patch_diagnostics::wants_diagnostics(params);
+    let mut final_writes = BTreeMap::new();
+    for file in &envelope.files {
+        if file.mutation_state != MutationState::Applied {
+            continue;
+        }
+        let path = file.canonical_path.as_path();
+        // The mutation guard publishes final membership. Config files also
+        // need notifications for changes that keep the same path present.
+        let change = if file.remove_file {
+            final_writes.remove(path);
+            FileChangeType::DELETED
+        } else if file.role == FileRole::MvDestination {
+            FileChangeType::CREATED
+        } else {
+            FileChangeType::CHANGED
+        };
+        ctx.lsp_notify_watched_config_file(path, change);
+        if let Some(content) = file
+            .final_bytes
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+        {
+            final_writes.insert(path, content);
+        }
+    }
+    if wants_diagnostics {
+        ctx.add_pending_tier2_paths(final_writes.keys().map(|path| path.to_path_buf()));
+        patch_diagnostics::collect(ctx, params, final_writes)
+    } else {
+        for (path, content) in final_writes {
+            let _ = ctx.lsp_post_write(path, content, params);
+        }
+        None
     }
 }
 
