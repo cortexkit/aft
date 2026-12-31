@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 mod approved;
 mod bind_cache;
 mod prepared;
-pub use approved::{ApprovedUser, ApprovedUserSnapshot, UserViewProvenance};
+pub use approved::{ApprovedUser, ApprovedUserSnapshot, ProjectBashSettings, UserViewProvenance};
 pub use bind_cache::BindConfigCache;
 pub use prepared::{
     current_prepared_bind_config, read_bounded_config, with_prepared_bind_config,
@@ -157,7 +157,7 @@ fn relocate_user_config(
 }
 
 /// CortexKit project config: `<root>/.cortexkit/aft.jsonc`.
-fn cortexkit_project_config_path(project_root: &Path) -> PathBuf {
+pub fn cortexkit_project_config_path(project_root: &Path) -> PathBuf {
     project_root.join(".cortexkit").join("aft.jsonc")
 }
 

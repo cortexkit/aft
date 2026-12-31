@@ -17,6 +17,7 @@ mod network_shares;
 mod program_input;
 #[cfg(any(unix, windows))]
 pub mod run_once_check;
+mod settings_notices;
 mod settings_watch;
 
 // Foreground bash no longer has a 30s default kill cap. When `params.timeout`
@@ -356,10 +357,9 @@ fn handle_with_preflight(
     } else {
         None
     };
-    // Only locally read project settings use AFT's trust list. In daemon mode
-    // `bash.env` already comes from the daemon's merged, approved view.
     crate::bash_background::enter_runon_phase("request_environment");
-    let project_trusted = !ctx.config_live().daemon_managed() && project_env_trusted(ctx);
+    let project_trusted = project_env_trusted(ctx);
+    let filter_registry = ctx.filter_registry();
     let remote_env_plan = if remote_requested {
         crate::commands::bash_remote_env::plan(ctx.config().as_ref())
     } else {
@@ -420,7 +420,6 @@ fn handle_with_preflight(
     let disclosure = crate::commands::bash_remote_env::Disclosure::build(
         &applied_env,
         &ctx.config().bash.shadowed_project_env(project_trusted),
-        !project_trusted && !ctx.config().bash.project_env.is_empty(),
         &remote_env_plan,
     );
     if has_secrets && crate::bash_background::secrets::env_conflicts(&params.env) {
@@ -1333,12 +1332,17 @@ fn handle_with_preflight(
         if let Some(failure) = host_provider_failure {
             object.insert("_bash_env_provider_failure".into(), json!(failure));
         }
+        let mut lines =
+            settings_notices::for_command(ctx, req.session(), project_trusted, &filter_registry);
         if !disclosure.is_empty()
             && ctx
                 .bash_background()
                 .claim_bash_env_disclosure(req.session())
         {
-            object.insert("_bash_env_keys".to_string(), json!(disclosure));
+            lines.extend(disclosure.lines);
+        }
+        if !lines.is_empty() {
+            object.insert("_bash_env_keys".to_string(), json!({"lines": lines}));
         }
     }
     response
@@ -1509,17 +1513,21 @@ fn validate_pty_dimensions(rows: Option<u16>, cols: Option<u16>) -> Result<(), &
     Ok(())
 }
 
-/// Whether the session's project root is on the filter trust list right now. A
-/// linked worktree inherits its main checkout's trust.
+/// Service approval or prior trust authorizes the project tier. For the trust
+/// list, a linked worktree inherits its main checkout's trust.
 fn project_env_trusted(ctx: &AppContext) -> bool {
-    let Some(root) = ctx.config().project_root.clone() else {
+    let config = ctx.config();
+    if ctx.project_bash_settings_approved(&config) {
+        return true;
+    }
+    let Some(root) = config.project_root.as_ref() else {
         return false;
     };
     let staged = crate::bash_background::task_storage_dir(ctx);
     let storage = ctx.storage_dir();
     crate::compress::trust::is_project_env_trusted_for(
         &storage,
-        &root,
+        root,
         Some(&staged),
         &ctx.project_env_permission(),
     )

@@ -2386,6 +2386,13 @@ fn handle_configure_inner(
         next_config.lsp_user_max_servers = snapshot.resolved().lsp_user_max_servers;
         next_config.lsp_user_worker_rust_analyzers =
             snapshot.resolved().lsp_user_worker_rust_analyzers;
+        let bash = &snapshot.resolved().bash;
+        next_config.bash.project_env.clone_from(&bash.project_env);
+        next_config
+            .bash
+            .project_filter_settings
+            .clone_from(&bash.project_filter_settings);
+        next_config.bash.project_settings_stamped = bash.project_settings_stamped;
     }
     ctx.begin_configure_ack_step("source_tracking");
     if !recovery {

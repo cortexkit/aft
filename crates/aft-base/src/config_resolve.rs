@@ -664,7 +664,7 @@ pub struct RawBashFeatures {
     )]
     pub compress: Option<bool>,
     #[schemars(
-        description = "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off. Default: `trusted_only`."
+        description = "Choose whether to use `bash.filters` and filter files from every project, even without approval or prior trust. This setting has no effect when Bash output compression is off."
     )]
     pub project_filters: Option<ProjectFilters>,
     #[schemars(description = "Let agents run long shell commands in the background.")]
@@ -742,6 +742,12 @@ pub struct RawBashFeatures {
         description = "Set environment variables for every local shell command that agents run."
     )]
     pub env: Option<BTreeMap<String, String>>,
+    #[schemars(
+        description = "Define your own filters for command output. A project can bring its own filters too."
+    )]
+    pub filters: Option<BTreeMap<String, Value>>,
+    #[serde(skip)]
+    pub project_filter_settings: Option<BTreeMap<String, Value>>,
     /// Project-tier `bash.env` values, carried separately so the user-tier map
     /// stays user-only. Only `project_safe_bash` fills this field.
     #[serde(skip)]
@@ -3102,6 +3108,7 @@ fn project_safe_bash(project: Option<RawBashFeatures>) -> Option<RawBashFeatures
         features.linux_scope_max_runtime_secs = None;
         // Project environment entries retain their own tier through resolution.
         features.project_env = features.env.take();
+        features.project_filter_settings = features.filters.take();
         features.runon_env = None;
         features.disclaim_privacy = features.disclaim_privacy.filter(|value| *value);
         features
@@ -3319,6 +3326,11 @@ fn merge_bash_config(
                 powershell_tool: override_features.powershell_tool.or(base.powershell_tool),
                 env: merge_env_maps(base.env, override_features.env),
                 project_env: merge_env_maps(base.project_env, override_features.project_env),
+                filters: merge_env_maps(base.filters, override_features.filters),
+                project_filter_settings: merge_env_maps(
+                    base.project_filter_settings,
+                    override_features.project_filter_settings,
+                ),
                 runon_env: override_features.runon_env.or(base.runon_env),
             })
         }
@@ -3327,10 +3339,10 @@ fn merge_bash_config(
 
 /// Merge two `bash.env` maps by name: the override adds or replaces single
 /// names and never removes a base name.
-fn merge_env_maps(
-    base: Option<BTreeMap<String, String>>,
-    override_map: Option<BTreeMap<String, String>>,
-) -> Option<BTreeMap<String, String>> {
+fn merge_env_maps<T>(
+    base: Option<BTreeMap<String, T>>,
+    override_map: Option<BTreeMap<String, T>>,
+) -> Option<BTreeMap<String, T>> {
     match (base, override_map) {
         (None, None) => None,
         (Some(base), None) => Some(base),
@@ -4495,6 +4507,15 @@ fn resolve_bash_fields(raw: &RawAftConfig, config: &mut Config, warnings: &mut V
     config.bash.powershell_tool = bash.powershell_tool;
     config.bash.env = bash.env;
     config.bash.project_env = bash.project_env;
+    if let Some(raw) = &raw.bash {
+        config.bash.filters = raw.filters.clone().unwrap_or_default();
+        config.bash.project_filter_settings =
+            raw.project_filter_settings.clone().unwrap_or_default();
+    } else {
+        config.bash.filters.clear();
+        config.bash.project_filter_settings.clear();
+    }
+    config.bash.project_settings_stamped = false;
     config.bash.runon_env = bash.runon_env;
     config.experimental_bash_rewrite = bash.rewrite;
     config.experimental_bash_compress = bash.compress;

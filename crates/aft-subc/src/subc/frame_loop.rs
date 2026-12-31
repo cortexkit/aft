@@ -171,7 +171,8 @@ pub(super) async fn run_module_loop_with_task_scopes(
         }
         settings::initialize_task_cleanup(ctx, storage_dir);
     }
-    let approval_watch = settings::ApprovalWatch::start(settings_approval, &shared_app, &control);
+    let approval_watch =
+        settings::ApprovalWatch::start(settings_approval, &shared_app, &control, session.clone());
     let settings_notes = settings::EditNotes::start(&shared_app, &control);
     let settings_worker = session.clone().map(|session| {
         let control = control.clone();

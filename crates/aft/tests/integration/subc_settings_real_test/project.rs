@@ -145,7 +145,7 @@ async fn settings_registry_peer() {
         send(&mut stream, FrameType::Response, frame.header.corr, json!({
             "op":"projects.enumerate", "result": {
                 "projects":[{"projectId":ID,"name":"Fixture project","roots":[project],"implicit":false,"refKind":"local","workspaceId":"settings-fixture-workspace","rootRecords":[root]}],
-                "workspaces":[{"workspaceId":"settings-fixture-workspace","name":"Fixture workspace","root":workspace,"fileId":file_id(&workspace)}],
+                "workspaces":[{"workspaceId":"settings-fixture-workspace","name":"Fixture workspace","root":workspace,"fileId":file_id(&workspace),"approval":{"state":"approved","journalSeq":1}}],
                 "generation":1, "incarnation":"settings-fixture-registry"
             }
         })).await;
@@ -157,17 +157,7 @@ fn configure_fixture(fixture: &Path) {
         fs::create_dir_all(fixture.join(root).join(".cortexkit")).unwrap();
     }
     let registry_bin = fixture.join("registry-fixture");
-    let strip = Command::new("objcopy")
-        .arg("--strip-debug")
-        .arg(std::env::current_exe().unwrap())
-        .arg(&registry_bin)
-        .output()
-        .unwrap();
-    assert!(
-        strip.status.success(),
-        "{}",
-        String::from_utf8_lossy(&strip.stderr)
-    );
+    fixture_binary::strip_fixture_binary(&std::env::current_exe().unwrap(), &registry_bin);
     let daemon_config = fixture.join("config/cortexkit/subc.jsonc");
     let mut config: Value = serde_json::from_slice(&fs::read(&daemon_config).unwrap()).unwrap();
     config["modules"]["entorhinal"] = json!({
@@ -181,6 +171,17 @@ fn configure_fixture(fixture: &Path) {
         r#"{"bash":{"env":{"SETTINGS_WORKSPACE":"from_workspace"}}}"#,
     )
     .unwrap();
+}
+
+fn bash_text(bytes: &[u8]) -> String {
+    let reply: Value = serde_json::from_slice(bytes).unwrap();
+    reply["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected a Bash tool reply: {reply}"))
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[tokio::test]
@@ -290,9 +291,27 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
     }
     fs::write(
         &project_file,
-        r#"{"bash":{"env":{"SETTINGS_PROJECT":"from_project"}}}"#,
+        r#"{"bash":{"env":{"SETTINGS_PROJECT":"from_project"},"filters":{"fixture":{"filter":{"matches":["printf"]},"strip":{"patterns":["^FILTER_NOISE$"]}}}}}"#,
     )
     .unwrap();
+    // Bash preserves the end of the command's output even after filtering.
+    let probe = serde_json::to_vec(&json!({"name":"bash","preset":"head","arguments":{"command":"printf '%s\\n' FILTER_NOISE one two three four five \"$SETTINGS_USER:$SETTINGS_WORKSPACE:${SETTINGS_PROJECT-unset}\"", "compressed":true}})).unwrap();
+    let before = consumer
+        .request(&route, probe.clone(), CallOptions::default())
+        .await
+        .unwrap();
+    let before = bash_text(&before);
+    assert!(
+        before.lines().any(|line| matches!(
+            line.trim(),
+            "from_user::unset" | "from_user:from_workspace:unset"
+        )),
+        "{before}"
+    );
+    assert!(
+        before.lines().any(|line| line.trim() == "FILTER_NOISE"),
+        "{before}"
+    );
     let generation = approve(&mut operator, "config.plan").await;
     let shown = eventually(
         &daemon,
@@ -310,7 +329,6 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
         shown.effective["bash"]["env"],
         json!({"SETTINGS_USER":"from_user","SETTINGS_WORKSPACE":"from_workspace","SETTINGS_PROJECT":"from_project"})
     );
-    let probe = serde_json::to_vec(&json!({"name":"bash","preset":"head","arguments":{"command":"printf '%s:%s:%s' \"$SETTINGS_USER\" \"$SETTINGS_WORKSPACE\" \"$SETTINGS_PROJECT\""}})).unwrap();
     let mut output = String::new();
     // The desktop shows approved settings before the daemon has delivered
     // them to AFT. Check the existing route, not just the desktop view.
@@ -320,8 +338,10 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
                 .request(&route, probe.clone(), CallOptions::default())
                 .await
                 .unwrap();
-            output = String::from_utf8_lossy(&bytes).into_owned();
-            if output.contains("from_user:from_workspace:from_project") {
+            output = bash_text(&bytes);
+            if output.contains("from_user:from_workspace:from_project")
+                && !output.lines().any(|line| line.trim() == "FILTER_NOISE")
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -333,7 +353,7 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
             .supervisor_stderr_tail("aft", Some(50), Some(12000))
             .await;
         panic!(
-            "expected the running AFT route to use the merged environment: {output}; aft={aft:?}"
+            "expected the running AFT route to use the approved environment and filter: {output}; aft={aft:?}"
         );
     }
 }

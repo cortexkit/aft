@@ -415,6 +415,12 @@ fn project_trust_withdrawal_overrides_inherited_worktree_trust() {
         &[],
         &[("BASHENV_TEST_WORKTREE", "from-worktree")],
     );
+    ctx.update_config(|config| {
+        config
+            .bash
+            .project_filter_settings
+            .insert("worktree-filter".into(), json!({}));
+    });
     let command = "printf '%s' \"${BASHENV_TEST_WORKTREE-unset}\"";
     assert_eq!(
         run_output(
@@ -424,12 +430,14 @@ fn project_trust_withdrawal_overrides_inherited_worktree_trust() {
         ),
         "unset"
     );
+    assert!(ctx.filter_registry().lookup("worktree-filter").is_none());
 
     trust(storage.path(), main.path());
     assert_eq!(
         run_output(&ctx, worktree.path(), &request("worktree-trusted", command)),
         "from-worktree"
     );
+    assert!(ctx.filter_registry().lookup("worktree-filter").is_some());
 
     let change = |command| {
         serde_json::from_value(
@@ -444,6 +452,7 @@ fn project_trust_withdrawal_overrides_inherited_worktree_trust() {
     assert!(response.success);
     assert_eq!(response.data["trusted"], false);
     assert!(!project_env_trusted(&ctx));
+    assert!(ctx.filter_registry().lookup("worktree-filter").is_none());
 
     let response = crate::commands::trust_filter_project::handle_trust_filter_project(
         &change("trust_filter_project"),
@@ -620,7 +629,6 @@ fn a_runon_job_receives_only_user_names_listed_in_runon_env() {
     let disclosure = crate::commands::bash_remote_env::Disclosure::build(
         &ctx.config().bash.configured_env(true),
         &[],
-        false,
         &plan,
     );
     let text = disclosure.lines.join("\n");
@@ -684,8 +692,103 @@ fn an_untrusted_project_gets_no_value_and_the_notice_says_why() {
     assert!(response.success, "{:?}", response.data);
     let text = response.data["_bash_env_keys"]["lines"].to_string();
     assert!(
-        text.contains("This project's environment was not applied because the project is not trusted. This version has no command to trust a project yet."),
+        text.contains("This project's \\\"bash.env\\\" isn't used, because AFT can't confirm that Settings protection is on. With it on, it counts as soon as the person approves the project's settings (ck config protect on)."),
         "{text}"
     );
     assert!(!text.contains("from-project"), "{text}");
+}
+
+#[test]
+fn project_settings_trust_tracks_protection_without_rebuilding_the_context() {
+    use aft_base::settings_approval::SettingsApproval;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    struct Protection(AtomicU8);
+    impl SettingsApproval for Protection {
+        fn announced_on(&self) -> bool {
+            self.project_settings_protected() == Some(true)
+        }
+        fn holds_back(&self, _: &str) -> bool {
+            false
+        }
+        fn project_settings_protected(&self) -> Option<bool> {
+            match self.0.load(Ordering::Acquire) {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            }
+        }
+    }
+
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let folder = crate::compress::project_filter_dir(project.path());
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("legacy.toml"), "[filter]\nmatches=['legacy']").unwrap();
+    let ctx = context_with_env(
+        project.path(),
+        storage.path(),
+        &[],
+        &[("BASHENV_TEST_PROJECT", "approved")],
+    );
+    ctx.update_config(|config| {
+        config.bash.project_settings_stamped = true;
+        config
+            .bash
+            .project_filter_settings
+            .insert("settings-fixture".into(), json!({}));
+        config.bash.filters.insert("user-fixture".into(), json!({}));
+    });
+    let protection = Arc::new(Protection(AtomicU8::new(1)));
+    ctx.app().set_settings_approval(Some(protection.clone()));
+    let command = "printf '%s' \"${BASHENV_TEST_PROJECT-unset}\"";
+    let reply = handle(&request("protection-off-notice", command), &ctx);
+    assert!(reply.success, "{reply:?}");
+    let lines = reply.data["_bash_env_keys"]["lines"].as_array().unwrap();
+    assert!(lines.iter().any(|line| line
+        .as_str()
+        .unwrap()
+        .contains("\"bash.env\" and \"bash.filters\" aren't used")));
+    assert!(lines.iter().any(|line| line
+        .as_str()
+        .unwrap()
+        .contains("AFT doesn't use the folder")));
+    assert!(handle(&request("protection-off-again", command), &ctx)
+        .data
+        .get("_bash_env_keys")
+        .is_none());
+
+    let assert_command = |id, env, settings, legacy| {
+        assert_eq!(run_output(&ctx, project.path(), &request(id, command)), env);
+        let filters = ctx.filter_registry();
+        assert_eq!(
+            filters.lookup("settings-fixture").is_some(),
+            settings,
+            "{id}"
+        );
+        assert_eq!(filters.lookup("legacy").is_some(), legacy, "{id}");
+        assert!(filters.lookup("user-fixture").is_some(), "{id}");
+    };
+    assert_command("off", "unset", false, false);
+    protection.0.store(2, Ordering::Release);
+    ctx.update_config(|config| config.bash.project_settings_stamped = false);
+    assert_command("on-with-unstamped-view", "unset", false, false);
+    ctx.update_config(|config| config.bash.project_settings_stamped = true);
+    assert_command("on", "approved", true, false);
+    protection.0.store(1, Ordering::Release);
+    assert_command("off-again", "unset", false, false);
+    protection.0.store(0, Ordering::Release);
+    assert_command("unknown", "unset", false, false);
+
+    protection.0.store(1, Ordering::Release);
+    ctx.update_config(|config| config.bash.project_filters = crate::config::ProjectFilters::Always);
+    assert_command("always", "unset", true, true);
+    assert!(!ctx.filter_registry().project_folder_ignored());
+    ctx.update_config(|config| {
+        config.bash.project_filters = crate::config::ProjectFilters::TrustedOnly
+    });
+    trust(storage.path(), project.path());
+    ctx.reset_filter_registry();
+    assert_command("legacy-trusted", "approved", true, true);
 }

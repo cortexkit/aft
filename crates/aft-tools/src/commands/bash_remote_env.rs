@@ -25,10 +25,6 @@ pub(crate) const APPLIED_NOTICE_PREFIX: &str =
 /// `, `.
 pub(crate) const SHADOWED_PROJECT_NOTICE_PREFIX: &str = "Project value for";
 
-/// Explain why an untrusted project's environment was not applied.
-pub(crate) const PROJECT_UNTRUSTED_NOTICE: &str =
-    "This project's environment was not applied because the project is not trusted. This version has no command to trust a project yet.";
-
 /// What the notice says after the shadowed names.
 pub(crate) const SHADOWED_PROJECT_NOTICE_SUFFIX: &str = "ignored: user value wins.";
 
@@ -99,22 +95,17 @@ pub(crate) struct Disclosure {
 }
 
 impl Disclosure {
-    /// Build the notice from what applied, what the user tier shadowed, whether
-    /// an untrusted project supplied values, and what a runon job does not
+    /// Build the notice from what applied, what the user tier shadowed, and what a runon job does not
     /// receive. Values never appear: only names and their tier.
     pub(crate) fn build(
         applied: &[ConfiguredBashEnv],
         shadowed_project_names: &[String],
-        project_untrusted: bool,
         remote: &RemoteEnvPlan,
     ) -> Self {
         let mut lines = Vec::new();
         let applied_names = format_applied(applied);
         if !applied_names.is_empty() {
             lines.push(format!("{APPLIED_NOTICE_PREFIX} {applied_names}."));
-        }
-        if project_untrusted {
-            lines.push(PROJECT_UNTRUSTED_NOTICE.to_string());
         }
         if !shadowed_project_names.is_empty() {
             lines.push(format!(
@@ -211,13 +202,11 @@ mod tests {
         ];
         let mut plan = RemoteEnvPlan::default();
         plan.withheld = vec!["BUILD_ONLY".to_string()];
-        let disclosure = Disclosure::build(&applied, &["TZ".to_string()], true, &plan);
+        let disclosure = Disclosure::build(&applied, &["TZ".to_string()], &plan);
         assert_eq!(
             disclosure.lines,
             vec![
                 "Applied these environment variables; values are hidden: IBToolNeverDeque (project), TZ (user)."
-                    .to_string(),
-                "This project's environment was not applied because the project is not trusted. This version has no command to trust a project yet."
                     .to_string(),
                 "Project value for TZ ignored: user value wins.".to_string(),
                 "The build server did not receive these environment variables: BUILD_ONLY. If needed, ask the person to approve forwarding their own values; project values cannot be forwarded."
@@ -230,7 +219,7 @@ mod tests {
     fn disclosure_names_what_the_job_does_not_receive() {
         let config = config(&[("TZ", "UTC")], &[("IBToolNeverDeque", "1")], &[]);
         let plan = plan(&config);
-        let disclosure = Disclosure::build(&[], &[], false, &plan);
+        let disclosure = Disclosure::build(&[], &[], &plan);
         let text = disclosure.lines.join("\n");
         assert!(
             text.contains("The build server did not receive these environment variables:"),
@@ -257,7 +246,7 @@ mod tests {
                 tier: crate::bash_env::BashEnvTier::Project,
             },
         ];
-        let disclosure = Disclosure::build(&applied, &[], false, &RemoteEnvPlan::default());
+        let disclosure = Disclosure::build(&applied, &[], &RemoteEnvPlan::default());
         let text = disclosure.lines.join("\n");
         assert!(
             text.contains("IBToolNeverDeque (project), TZ (user)"),
@@ -268,21 +257,16 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_and_shadowed_notes_explain_why_a_value_did_not_apply() {
+    fn shadowed_note_explains_why_a_value_did_not_apply() {
         let applied = vec![ConfiguredBashEnv {
             names: [("USER_ONLY".to_string(), "x".to_string())]
                 .into_iter()
                 .collect(),
             tier: crate::bash_env::BashEnvTier::User,
         }];
-        let disclosure = Disclosure::build(
-            &applied,
-            &["TZ".to_string()],
-            true,
-            &RemoteEnvPlan::default(),
-        );
+        let disclosure =
+            Disclosure::build(&applied, &["TZ".to_string()], &RemoteEnvPlan::default());
         let text = disclosure.lines.join("\n");
-        assert!(text.contains(PROJECT_UNTRUSTED_NOTICE), "{text}");
         assert!(
             text.contains("Project value for TZ ignored: user value wins."),
             "{text}"

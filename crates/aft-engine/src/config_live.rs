@@ -834,11 +834,15 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         .unwrap_or_default();
 
     let installer_read_sequence = aft_base::lsp_install_state::installer_settings_read_sequence();
-    let user_read = sources.approved_user.as_ref().map_or_else(
+    let approved_view = sources
+        .approved_user
+        .as_ref()
+        .map(|settings| settings.snapshot_with_project_bash());
+    let user_read = approved_view.as_ref().map_or_else(
         || read_tier(&sources.user),
-        |approved| {
+        |(tier, _)| {
             TierRead::Use(TierSource {
-                text: Some(approved.snapshot().doc),
+                text: Some(tier.doc.clone()),
                 ..sources.user.clone()
             })
         },
@@ -1019,6 +1023,9 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             );
         }
         if let Some(settings) = &sources.approved_user {
+            if let Some((_, Some(project))) = &approved_view {
+                project.apply(&mut candidate, published.harness.as_ref());
+            }
             settings.restore_head_profile_source(&mut candidate, published.harness.as_ref());
             (
                 candidate.lsp_user_max_servers,
@@ -1614,6 +1621,12 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     // every later command, so an edit or a deletion must take effect without a
     // reconfigure instead of waiting for the next connection.
     live!("bash.project_env", bash.project_env);
+    live!("bash.filters", bash.filters);
+    live!("bash.filters", bash.project_filter_settings);
+    live!(
+        "bash.project_settings_stamped",
+        bash.project_settings_stamped
+    );
     live!("bash.runon_env", bash.runon_env);
     live!(
         "bash.long_running_reminder_enabled",
@@ -1776,6 +1789,9 @@ fn classification_is_exhaustive(config: &Config) {
         powershell_tool: _,
         env: _,
         project_env: _,
+        filters: _,
+        project_filter_settings: _,
+        project_settings_stamped: _,
         runon_env: _,
     } = bash;
     let crate::config::ShellConfig { env_provider: _ } = shell;

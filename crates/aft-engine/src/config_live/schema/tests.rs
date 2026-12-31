@@ -505,7 +505,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    assert_eq!(counts, [15, 78, 33]);
+    assert_eq!(counts, [15, 79, 33]);
 
     for (path, expected) in [
         ("indexes", "simple"),
@@ -1028,7 +1028,7 @@ fn project_filters_declaration_is_advanced_live_and_user_only() {
     let fields = &schema.normalized()["properties"]["bash"]["properties"];
     let setting = &fields["project_filters"];
     assert_eq!(setting["title"], "Project output filters");
-    assert_eq!(setting["description"], "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off.");
+    assert_eq!(setting["description"], "Choose whether AFT uses every project's own output filters, even if you haven't approved that project's settings. This setting has no effect when Bash output compression is off.");
     assert_eq!(setting["default"], "trusted_only");
     assert_eq!(setting["x-ck-level"], "advanced");
     assert_eq!(setting["x-ck-apply"], "live");
@@ -1202,6 +1202,23 @@ fn sandbox_programs_declaration_is_live_user_only_and_guarded() {
                 .is_err(),
             "{value}"
         );
+    }
+}
+
+#[test]
+fn config_settings_bash_filters_have_one_row_pattern_in_both_files() {
+    let schema = validated();
+    let filters = &schema.normalized()["properties"]["bash"]["properties"]["filters"];
+    assert_eq!(filters["patternProperties"].as_object().unwrap().len(), 1);
+    assert!(filters.get("maxProperties").is_none());
+    let settings = json!({"bash":{"filters":{
+        "acme-tool": {"filter":{"matches":["acme-tool"]},"strip":{"patterns":["["]},"cap":{"max_lines":5}},
+        "other": {"shortcircuit":{"when":"^Done$","replacement":"Done"}}
+    }}});
+    for layer in [Layer::User, Layer::Workspace, Layer::Project] {
+        schema
+            .validate_layer(layer, &settings, &ValidationContext::default())
+            .unwrap();
     }
 }
 

@@ -87,6 +87,7 @@ impl Service {
             (true, true),
             &self.ctx.app(),
             &self.control,
+            None,
         );
         let (corr, body) = self.request().await;
         assert_eq!(body, json!({"op": "config.watch", "modules": ["aft"]}));

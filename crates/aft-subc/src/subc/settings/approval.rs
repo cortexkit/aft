@@ -27,6 +27,7 @@ const MODULES: &str = "config.modules";
 
 struct ServiceApproval {
     announced_on: AtomicBool,
+    project_protection: std::sync::atomic::AtomicU8,
     /// A call that outlives the connection must not keep it open.
     control: std::sync::Weak<readiness::DaemonControl>,
     runtime: tokio::runtime::Handle,
@@ -210,6 +211,14 @@ async fn watch_as_client(line: &ApprovalLine, tell: &mut impl FnMut(bool) -> boo
 }
 
 impl SettingsApproval for ServiceApproval {
+    fn project_settings_protected(&self) -> Option<bool> {
+        match self.project_protection.load(Ordering::Acquire) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
     fn announced_on(&self) -> bool {
         self.announced_on.load(Ordering::Acquire)
     }
@@ -238,18 +247,57 @@ impl ServiceApproval {
     }
 
     /// Follow one stream until it ends. Returns whether it told the state.
-    async fn follow(&self, control: &readiness::DaemonControl) -> bool {
+    async fn follow(&self, control: &readiness::DaemonControl, session: Option<&Session>) -> bool {
         let mut told = false;
-        watch(control, |on| {
+        let (refresh, mut resync) = tokio::sync::watch::channel(());
+        let stream = watch(control, |on| {
+            // A tool must not use an old On answer after the stream has
+            // announced a change, even while the next status call is pending.
+            self.project_protection.store(0, Ordering::Release);
             if !told || self.announced_on() != on {
                 let state = if on { "on" } else { "off" };
                 crate::slog_info!("settings approval is {state}");
+                if let Some(session) = session {
+                    session.refresh_project_views();
+                }
             }
             told = true;
             self.announce(Some(on));
+            refresh.send_replace(());
             true
-        })
-        .await;
+        });
+        let status = async {
+            while resync.changed().await.is_ok() {
+                let query = async {
+                    control
+                        .approval_line
+                        .client()
+                        .await?
+                        .config_status()
+                        .await
+                        .ok()
+                };
+                let state = tokio::time::timeout(FILE_TIMEOUT, query)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|status| {
+                        if status.state == "unstamped" {
+                            Some(false)
+                        } else {
+                            status.approval.map(|approval| approval.on)
+                        }
+                    });
+                if !resync.has_changed().unwrap_or(true) {
+                    self.project_protection.store(
+                        state.map_or(0, |on| if on { 2 } else { 1 }),
+                        Ordering::Release,
+                    );
+                }
+            }
+        };
+        tokio::select! { _ = stream => {}, _ = status => {} }
+        self.project_protection.store(0, Ordering::Release);
         self.announce(None);
         told
     }
@@ -270,6 +318,7 @@ impl ApprovalWatch {
         (exists, tells): (bool, bool),
         app: &Arc<App>,
         control: &Arc<readiness::DaemonControl>,
+        session: Option<Arc<Session>>,
     ) -> Self {
         let mut watch = Self {
             app: app.clone(),
@@ -282,6 +331,7 @@ impl ApprovalWatch {
         } else if tells {
             let approval = Arc::new(ServiceApproval {
                 announced_on: AtomicBool::new(false),
+                project_protection: Default::default(),
                 control: Arc::downgrade(control),
                 runtime: tokio::runtime::Handle::current(),
             });
@@ -290,7 +340,7 @@ impl ApprovalWatch {
             watch.task = Some(tokio::spawn(async move {
                 let mut delay = REOPEN_MIN;
                 loop {
-                    if approval.follow(&control).await {
+                    if approval.follow(&control, session.as_deref()).await {
                         delay = REOPEN_MIN;
                     }
                     tokio::time::sleep(delay).await;

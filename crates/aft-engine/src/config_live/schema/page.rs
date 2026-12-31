@@ -64,7 +64,7 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "bash.project_filters",
-        "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off.",
+        "Choose whether AFT uses every project's own output filters, even if you haven't approved that project's settings. This setting has no effect when Bash output compression is off.",
     ),
     (
         "shell.env_provider.kind",

@@ -56,6 +56,9 @@ impl AppContext {
         if !root_changed
             && old.storage_dir == new.storage_dir
             && old.bash.project_filters == new.bash.project_filters
+            && old.bash.filters == new.bash.filters
+            && old.bash.project_filter_settings == new.bash.project_filter_settings
+            && old.bash.project_settings_stamped == new.bash.project_settings_stamped
         {
             return false;
         }
@@ -63,6 +66,7 @@ impl AppContext {
         // config. The trust lookup runs after releasing the config lock.
         let mut paths = self.filter_registry_paths(new);
         paths.project_trust = Some(false);
+        paths.settings.project_legacy_trust = Some(false);
         let _ = self
             .filter_registry
             .reset_for_project(paths, None, Some(Default::default()));
@@ -76,17 +80,30 @@ impl AppContext {
             .unwrap_or_else(|| Arc::new(ProjectLookup::Standalone))
     }
 
+    pub fn project_bash_settings_approved(&self, config: &Config) -> bool {
+        config.bash.project_settings_stamped && self.project_settings_protected() == Some(true)
+    }
+
+    pub fn project_settings_protected(&self) -> Option<bool> {
+        self.app()
+            .settings_approval()
+            .and_then(|approval| approval.project_settings_protected())
+    }
+
     pub(super) fn request_filter_registry_load(&self, eager: bool) {
         let config = self.config_unpinned();
         let registry = &self.filter_registry;
         let storage = config.storage_dir.as_deref();
+        let approved = self.project_bash_settings_approved(&config);
         let reload = registry
             .generation_needing_paths(eager)
+            .or_else(|| registry.generation_after_approval_change(approved))
             .or_else(|| registry.generation_after_trust_change(storage?));
         if let Some(generation) = reload {
-            let paths = self.filter_registry_paths(&config);
+            let mut paths = self.filter_registry_paths(&config);
+            paths.settings.project_approved = approved;
             let Some(lookup) = self.filter_project_lookup(&paths) else {
-                registry.reset(paths, Some(generation));
+                registry.reset_for_local_paths(paths, generation);
                 return;
             };
             let stamp = compress::trust::ChangeStamp::read(&lookup.storage);
@@ -99,7 +116,8 @@ impl AppContext {
         } else if let Some(generation) =
             storage.and_then(|storage| registry.retry_failed_lookup(storage))
         {
-            let paths = self.filter_registry_paths(&config);
+            let mut paths = self.filter_registry_paths(&config);
+            paths.settings.project_approved = approved;
             if let Some(lookup) = self.filter_project_lookup(&paths) {
                 let paths = untrusted_until_answered(paths);
                 lookup.start(registry.clone(), generation, paths);
@@ -119,13 +137,24 @@ impl AppContext {
     }
 
     fn filter_registry_paths(&self, config: &Config) -> compress::FilterRegistryPaths {
+        // Configure publishes the new harness before updating its runtime mirror.
+        let harness = config
+            .harness
+            .clone()
+            .or_else(|| self.harness_opt())
+            .unwrap_or(Harness::Opencode);
         compress::FilterRegistryPaths {
-            // Configure publishes the new harness before updating its runtime mirror.
-            harness: config
-                .harness
-                .clone()
-                .or_else(|| self.harness_opt())
-                .unwrap_or(Harness::Opencode),
+            settings: compress::FilterSettings {
+                user_file: aft_base::subc_config::cortexkit_user_config_path(),
+                user: config.bash.filters.clone(),
+                project: config.bash.project_filter_settings.clone(),
+                staged_storage: config
+                    .storage_dir
+                    .as_ref()
+                    .map(|storage| storage.join(harness.storage_segment())),
+                ..Default::default()
+            },
+            harness,
             storage_dir: config.storage_dir.clone(),
             project_root: config.project_root.clone(),
             project_filters: config.bash.project_filters,
@@ -140,6 +169,7 @@ fn untrusted_until_answered(
 ) -> compress::FilterRegistryPaths {
     if paths.project_filters == ProjectFilters::TrustedOnly {
         paths.project_trust = Some(false);
+        paths.settings.project_legacy_trust = Some(false);
     }
     paths
 }
@@ -169,7 +199,14 @@ impl FilterProjectLookup {
                     &self.root,
                     &project,
                 );
-            registry.finish_project_lookup(generation, paths, project, trusted);
+            let settings_trusted = !paths.settings.project.is_empty()
+                && compress::trust::is_project_env_trusted_for(
+                    &self.storage,
+                    &self.root,
+                    paths.settings.staged_storage.as_deref(),
+                    &project,
+                );
+            registry.finish_project_lookup(generation, paths, project, trusted, settings_trusted);
             if trusted {
                 crate::engram_catalog::refresh_catalog(&self.storage);
             }

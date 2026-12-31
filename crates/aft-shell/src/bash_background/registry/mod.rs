@@ -1547,6 +1547,7 @@ pub(crate) struct RegistryInner {
     /// a bash-family reply finds them without locking every task.
     cancelled_call_tasks: Mutex<HashMap<String, HashSet<String>>>,
     bash_env_disclosed_sessions: Mutex<HashSet<String>>,
+    bash_settings_disclosed_sessions: Mutex<HashSet<(String, String)>>,
 }
 
 #[derive(Default)]
@@ -2468,6 +2469,7 @@ impl BgTaskRegistry {
                 wait_registered_tasks: Mutex::new(HashMap::new()),
                 cancelled_call_tasks: Mutex::new(HashMap::new()),
                 bash_env_disclosed_sessions: Mutex::new(HashSet::new()),
+                bash_settings_disclosed_sessions: Mutex::new(HashSet::new()),
             }),
         };
         census::track(&registry.inner);
@@ -2489,6 +2491,13 @@ impl BgTaskRegistry {
             .bash_env_disclosed_sessions
             .lock()
             .is_ok_and(|mut sessions| sessions.insert(session_id.to_string()))
+    }
+
+    pub fn claim_bash_settings_notice(&self, session: &str, notice: &str) -> bool {
+        self.inner
+            .bash_settings_disclosed_sessions
+            .lock()
+            .is_ok_and(|mut sessions| sessions.insert((session.to_string(), notice.to_string())))
     }
 
     #[doc(hidden)]

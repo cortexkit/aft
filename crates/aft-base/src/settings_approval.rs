@@ -18,6 +18,11 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 /// The service's answer to whether settings approval is on.
 pub trait SettingsApproval: Send + Sync {
+    /// Project protection reported by `config.status` on the local service client connection.
+    fn project_settings_protected(&self) -> Option<bool> {
+        None
+    }
+
     /// What the service last announced. False while nothing is known.
     fn announced_on(&self) -> bool;
 
