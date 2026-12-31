@@ -369,6 +369,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
         push_senders.clone(),
         storage_dir.to_path_buf(),
         connection_file_path.to_path_buf(),
+        Arc::clone(&dispatch_path_metrics),
     );
     // Lets a later `bash.kill_scope` find commands an earlier AFT process
     // started, without reading every saved record during the call.
