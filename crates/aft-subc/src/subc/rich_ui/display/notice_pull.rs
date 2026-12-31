@@ -9,15 +9,72 @@ use crate::subc::rich_ui::notices::PullRecord;
 const WRITE_BUDGET: Duration = Duration::from_millis(50);
 
 pub(in crate::subc) async fn stage_notice(record: PullRecord) {
+    #[cfg(test)]
+    if let Ok(test) = tests::NOTICE_WRITER.try_with(std::sync::Arc::clone) {
+        stage_and_wait(
+            &test.writer,
+            record,
+            &test.views,
+            || true,
+            std::future::pending,
+        )
+        .await;
+        return;
+    }
     if let Some(writer) = SENDER.get() {
-        stage_after_views(
+        stage_and_wait(
             writer,
             record,
             &NOTICE_VIEWS_READY,
-            Duration::from_millis(250),
+            crate::late_result_bus::notice_publication_available,
+            crate::late_result_bus::notice_availability_changed,
         )
         .await;
     }
+}
+
+async fn stage_and_wait<F: std::future::Future<Output = ()>>(
+    writer: &Writer,
+    record: PullRecord,
+    views: &NoticeViewsReady,
+    available: impl Fn() -> bool,
+    availability_changed: impl Fn() -> F,
+) {
+    let id = record.id.clone();
+    let view_budget = if available() {
+        Duration::from_millis(250)
+    } else {
+        Duration::ZERO
+    };
+    stage_after_views(writer, record, views, view_budget).await;
+    wait_for_announcement(writer, &id, available, availability_changed).await;
+}
+
+async fn wait_for_announcement<F: std::future::Future<Output = ()>>(
+    writer: &Writer,
+    id: &str,
+    available: impl Fn() -> bool,
+    availability_changed: impl Fn() -> F,
+) {
+    if !available() {
+        return;
+    }
+    let Some((deadline, progress)) = writer.outbox.lock().reads.notice_wait(id) else {
+        return;
+    };
+    let _ = tokio::time::timeout_at(deadline, async {
+        loop {
+            // Register before checking state, so publication or disconnect
+            // between the check and await cannot leave the sender asleep.
+            let published = progress.notified();
+            let changed = availability_changed();
+            if !available() || !writer.outbox.lock().reads.notice_pending(id) {
+                return;
+            }
+            tokio::select! { _ = published => {}, _ = changed => {} }
+        }
+    })
+    .await;
 }
 
 #[derive(Clone, Default)]
@@ -234,6 +291,8 @@ async fn stage_with_contention(
     outbox.reads.insert(id.clone(), bytes, weight, now);
     outbox.reads.push_finished(&id, now);
     drop(outbox);
+    #[cfg(test)]
+    let _ = tests::NOTICE_WRITER.try_with(|test| test.queued.notify_one());
     crate::late_result_bus::display_committed();
 }
 

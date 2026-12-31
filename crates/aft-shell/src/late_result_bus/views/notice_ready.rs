@@ -80,6 +80,9 @@ impl NoticeViewsReady {
         if status != Publication::Waiting {
             return status == Publication::Published;
         }
+        if budget.is_zero() {
+            return false;
+        }
         // All sends share one startup budget. A missing bus must not delay
         // each notice in a backlog (or prevent the original text from sending).
         let deadline = *self.deadline.get_or_init(|| {

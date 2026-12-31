@@ -1,9 +1,12 @@
 //! Process-local pull copies, independent of ownership during a push attempt.
 //! Announced records also have a protected database fallback in display::store.
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::{sync::Notify, time::Instant as Deadline};
 
 const MIN_READ_WINDOW: Duration = Duration::from_secs(10 * 60);
+const NOTICE_WAIT: Duration = Duration::from_secs(1);
 
 struct ReadEntry {
     arguments: Vec<u8>,
@@ -29,6 +32,8 @@ impl ReadEntry {
 pub(crate) struct ReadCache {
     entries: HashMap<String, ReadEntry>,
     bytes: usize,
+    notice_deadline: Option<Deadline>,
+    notice_progress: Arc<Notify>,
 }
 
 impl ReadCache {
@@ -124,6 +129,27 @@ impl ReadCache {
             .map(|(id, _)| id.clone())
     }
 
+    pub(in crate::subc::rich_ui) fn notice_pending(&self, id: &str) -> bool {
+        self.entries
+            .get(id)
+            .is_some_and(|entry| entry.announced.is_none() && entry.next == entry.admitted)
+    }
+
+    pub(in crate::subc::rich_ui) fn notice_wait(
+        &mut self,
+        id: &str,
+    ) -> Option<(Deadline, Arc<Notify>)> {
+        if !self.notice_pending(id) {
+            return None;
+        }
+        // A stalled publisher gets one budget for the whole queue, including
+        // work picked up after the first group of sender threads times out.
+        let deadline = *self
+            .notice_deadline
+            .get_or_insert_with(|| Deadline::now() + NOTICE_WAIT);
+        Some((deadline, self.notice_progress.clone()))
+    }
+
     pub(crate) fn published(&mut self, id: &str, success: bool, now: Instant) {
         if let Some(entry) = self.entries.get_mut(id) {
             if success {
@@ -131,6 +157,12 @@ impl ReadCache {
             } else {
                 entry.next = now + entry.delay;
                 entry.delay = (entry.delay * 2).min(Duration::from_secs(60));
+            }
+            if crate::subc::rich_ui::notices::is_notice_id(id) {
+                if success {
+                    self.notice_deadline = None;
+                }
+                self.notice_progress.notify_waiters();
             }
         }
     }

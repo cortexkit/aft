@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "properties": {
+    "summary": {"type": "string"},
+    "text": {"type": "string"},
+    "output_cut": {"type": "boolean"}
+  },
+  "required": ["summary", "text", "output_cut"],
+  "additionalProperties": false
+}
