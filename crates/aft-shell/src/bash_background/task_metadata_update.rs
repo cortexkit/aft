@@ -72,7 +72,7 @@ where
 }
 
 impl PersistedTask {
-    pub(super) fn program_door_blocks_restart_preview(&self) -> bool {
+    pub(in crate::bash_background) fn program_door_blocks_restart_preview(&self) -> bool {
         #[cfg(unix)]
         return self
             .program_door_may_have_password
