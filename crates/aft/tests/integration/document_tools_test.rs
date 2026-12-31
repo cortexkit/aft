@@ -184,7 +184,10 @@ fn document_grep_names_five_broken_documents_and_counts_the_rest() {
         .unwrap_or_else(|| panic!("{reply}"));
     for line in &lines[start + 1..start + 6] {
         let (file, reason) = line.split_once(": ").unwrap();
-        assert!(file.starts_with("document-errors/broken-"), "{reply}");
+        // Shown with the separator of the system.
+        let file = std::path::Path::new(file);
+        assert!(file.starts_with("document-errors"), "{reply}");
+        assert_eq!(file.extension(), Some("docx".as_ref()), "{reply}");
         assert_eq!(
             reason,
             "The file is damaged or incomplete, so AFT can't read its text."
