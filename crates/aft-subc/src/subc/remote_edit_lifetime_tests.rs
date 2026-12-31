@@ -262,13 +262,7 @@ async fn cancel_and_revoke_queued_edits(
     root: &ProjectRootId,
     grant: &str,
 ) {
-    let mut operator = bind(
-        91,
-        "cingulate",
-        Value::Null,
-        root.as_path(),
-        "management_surface",
-    );
+    let mut operator = bind(91, "cingulate", Value::Null, "management_surface");
     operator["principal"] = json!({"kind":"reserved", "module_id":"cingulate"});
     reply(peer.call(0, 740, operator).await);
 
