@@ -11,11 +11,43 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DocumentError, DocumentText, Format, GapKind, Limits};
 
+pub(crate) const MAX_AUTHOR_BYTES: usize = 4096;
+
+/// Attribution supplied by the caller when Word's Track Changes is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditAuthor<'a> {
+    pub name: &'a str,
+    /// Word's local wall-clock time, written like `2026-12-31T22:30:00Z`.
+    pub date: &'a str,
+}
+
+impl EditAuthor<'_> {
+    pub(crate) fn fits_transport(self) -> bool {
+        self.name.len().saturating_add(self.date.len()) <= MAX_AUTHOR_BYTES
+    }
+}
+
 /// The complete text shown by the reader, and the complete text wanted in its place.
 #[derive(Clone, Copy)]
 pub struct EditRequest<'a> {
     pub old: &'a str,
     pub new: &'a str,
+    pub author: Option<EditAuthor<'a>>,
+}
+
+impl<'a> EditRequest<'a> {
+    pub fn new(old: &'a str, new: &'a str) -> Self {
+        Self {
+            old,
+            new,
+            author: None,
+        }
+    }
+
+    pub fn with_author(mut self, author: EditAuthor<'a>) -> Self {
+        self.author = Some(author);
+        self
+    }
 }
 
 /// A replacement ready for the caller to save, and its actual reading.
@@ -93,6 +125,9 @@ pub enum EditRefusal {
     Encrypted,
     Protected,
     TrackingOn,
+    TrackingAuthor,
+    TrackedLastInsert,
+    TrackedLastRemove,
     StaleText,
     Damaged,
     Limit,
@@ -180,6 +215,9 @@ impl fmt::Display for EditRefusal {
             Self::Encrypted => "AFT can't change a file that opens with a password.",
             Self::Protected => "This file is protected against changes.",
             Self::TrackingOn => "AFT can't change this file while Track Changes is on.",
+            Self::TrackingAuthor => "A tracked Word change needs an author name and a valid date.",
+            Self::TrackedLastInsert => "With Track Changes on, AFT can't add this at the very end without changing the last paragraph's formatting. Add it before the last paragraph.",
+            Self::TrackedLastRemove => "With Track Changes on, AFT can't remove this at the very end and preserve the preceding paragraph's formatting.",
             Self::StaleText => "The file no longer shows the expected text. Read it again before editing.",
             Self::Damaged => "AFT can't change a file that is damaged or incomplete.",
             Self::Limit => "This file or edit is too large for AFT to change safely.",

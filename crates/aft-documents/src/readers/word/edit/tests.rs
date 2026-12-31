@@ -4,6 +4,7 @@ use super::*;
 use crate::Format;
 
 mod rules;
+mod tracked;
 
 const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -60,10 +61,7 @@ fn document_edit_words_replace_only_their_xml_bytes_and_keep_the_first_runs_form
     );
     let edited = edit(
         bytes.clone(),
-        EditRequest {
-            old: "30 days & more\n",
-            new: "14 days & more\n",
-        },
+        EditRequest::new("30 days & more\n", "14 days & more\n"),
         &Limits::default(),
     )
     .unwrap();
@@ -95,6 +93,10 @@ fn document_edit_words_replace_only_their_xml_bytes_and_keep_the_first_runs_form
 
 #[test]
 fn generated_single_line_edits_are_refused_or_round_trip_to_the_original_text() {
+    generated_edits(false);
+}
+
+fn generated_edits(tracking: bool) {
     let choices = [
         "copper",
         "one two",
@@ -142,15 +144,18 @@ fn generated_single_line_edits_are_refused_or_round_trip_to_the_original_text() 
         }
         let mut new = text.clone();
         new.replace_range(target.unwrap(), replacements[pick(replacements.len())]);
-        let bytes = document(&body, "", &[]);
-        match edit(
-            bytes,
-            EditRequest {
-                old: &text,
-                new: &new,
-            },
-            &limits,
-        ) {
+        let bytes = if tracking {
+            tracked::document(&body, "", &[])
+        } else {
+            document(&body, "", &[])
+        };
+        let request = EditRequest::new(&text, &new);
+        let request = if tracking {
+            request.with_author(tracked::AUTHOR)
+        } else {
+            request
+        };
+        match edit(bytes, request, &limits) {
             Ok(result) => {
                 successes += 1;
                 assert_eq!(
@@ -160,16 +165,15 @@ fn generated_single_line_edits_are_refused_or_round_trip_to_the_original_text() 
                     new,
                     "generated case {seed}"
                 );
-                let back = edit(
-                    result.bytes,
-                    EditRequest {
-                        old: &new,
-                        new: &text,
-                    },
-                    &limits,
-                )
-                .unwrap_or_else(|e| panic!("generated case {seed} could not be reversed: {e}"));
-                assert_eq!(back.text.text, text, "generated case {seed}");
+                if tracking {
+                    tracked::assert_rejects_to(&result.bytes, &text);
+                } else {
+                    let back = edit(result.bytes, EditRequest::new(&new, &text), &limits)
+                        .unwrap_or_else(|e| {
+                            panic!("generated case {seed} could not be reversed: {e}")
+                        });
+                    assert_eq!(back.text.text, text, "generated case {seed}");
+                }
             }
             Err(error) => assert!(
                 !matches!(
@@ -189,10 +193,7 @@ fn generated_single_line_edits_are_refused_or_round_trip_to_the_original_text() 
 #[test]
 fn edit_damaged_stale_read_only_and_small_limits_are_refusals() {
     let limit = Limits::default();
-    let req = EditRequest {
-        old: "old\n",
-        new: "new\n",
-    };
+    let req = EditRequest::new("old\n", "new\n");
     let word = Format::Word;
     assert_eq!(
         crate::edit::run(word, b"PK broken".to_vec(), req, &limit).unwrap_err(),
@@ -290,13 +291,16 @@ fn word_edit_interop_generate() {
         };
         assert_ne!(text, edited);
         fs::write(output.join(before), &bytes).unwrap();
+        let request = EditRequest::new(&text, &edited);
+        let request = if plan["tracked"] == true {
+            request.with_author(tracked::AUTHOR)
+        } else {
+            request
+        };
         let result = crate::DocumentReader::global().edit(
             Format::Word,
             bytes,
-            EditRequest {
-                old: &text,
-                new: &edited,
-            },
+            request,
             Instant::now() + Duration::from_secs(8),
         );
         let result = match result {

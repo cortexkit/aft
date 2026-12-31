@@ -18,7 +18,7 @@ fn excel_edit_preserves_old_excel_as_read_only() {
     let result = crate::edit::run(
         Format::OldExcel,
         vec![],
-        EditRequest { old: "", new: "" },
+        EditRequest::new("", ""),
         &Limits::default(),
     );
     assert_eq!(result.unwrap_err(), EditRefusal::ReadOnlyFormat);

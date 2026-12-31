@@ -2,8 +2,10 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+use crate::edit::MAX_AUTHOR_BYTES;
 use crate::{
-    DocumentError, DocumentText, EditNote, EditRefusal, EditRequest, EditedDocument, Format, Limits,
+    DocumentError, DocumentText, EditAuthor, EditNote, EditRefusal, EditRequest, EditedDocument,
+    Format, Limits,
 };
 
 pub(super) type Answer = Result<DocumentText, DocumentError>;
@@ -27,11 +29,14 @@ struct Header {
     request: Request,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edit: Option<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author: Option<[usize; 2]>,
 }
 
 pub(super) struct EditText {
     pub old: String,
     pub new: String,
+    pub author: Option<(String, String)>,
 }
 
 impl EditText {
@@ -39,6 +44,10 @@ impl EditText {
         EditRequest {
             old: &self.old,
             new: &self.new,
+            author: self
+                .author
+                .as_ref()
+                .map(|(name, date)| EditAuthor { name, date }),
         }
     }
 }
@@ -60,19 +69,27 @@ pub(super) fn write_request(
     edit: Option<&EditText>,
 ) -> io::Result<()> {
     let lengths = edit.map(|text| [text.old.len(), text.new.len()]);
+    let author = edit.and_then(|text| {
+        text.author
+            .as_ref()
+            .map(|(name, date)| [name.len(), date.len()])
+    });
     let header = serde_json::to_vec(&Header {
         request,
         edit: lengths,
+        author,
     })?;
     let [old, new] = lengths.unwrap_or_default();
+    let [name, date] = author.unwrap_or_default();
     if header.len() > MAX_HEADER_BYTES
         || bytes.len() > MAX_FILE_BYTES
         || old > MAX_TEXT_BYTES
         || new > MAX_TEXT_BYTES
+        || name.saturating_add(date) > MAX_AUTHOR_BYTES
     {
         return Err(invalid_frame());
     }
-    let length = 1 + header.len() + bytes.len() + old + new;
+    let length = 1 + header.len() + bytes.len() + old + new + name + date;
     out.write_all(&(length as u32).to_le_bytes())?;
     out.write_all(&[header.len() as u8])?;
     out.write_all(&header)?;
@@ -80,6 +97,10 @@ pub(super) fn write_request(
     if let Some(edit) = edit {
         out.write_all(edit.old.as_bytes())?;
         out.write_all(edit.new.as_bytes())?;
+        if let Some((name, date)) = &edit.author {
+            out.write_all(name.as_bytes())?;
+            out.write_all(date.as_bytes())?;
+        }
     }
     out.flush()
 }
@@ -92,7 +113,9 @@ pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<Incoming>>
     }
     input.read_exact(&mut length[1..])?;
     let length = u32::from_le_bytes(length) as usize;
-    if !(1..=1 + MAX_HEADER_BYTES + MAX_FILE_BYTES + 2 * MAX_TEXT_BYTES).contains(&length) {
+    if !(1..=1 + MAX_HEADER_BYTES + MAX_FILE_BYTES + 2 * MAX_TEXT_BYTES + MAX_AUTHOR_BYTES)
+        .contains(&length)
+    {
         return Err(invalid_frame());
     }
     let mut header_len = [0];
@@ -103,17 +126,26 @@ pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<Incoming>>
         .ok_or_else(invalid_frame)?;
     let mut header = [0; MAX_HEADER_BYTES];
     input.read_exact(&mut header[..header_len])?;
-    let Header { mut request, edit } = serde_json::from_slice(&header[..header_len])?;
+    let Header {
+        mut request,
+        edit,
+        author,
+    } = serde_json::from_slice(&header[..header_len])?;
     let defaults = Limits::default();
     request.limits.file_bytes = request.limits.file_bytes.min(defaults.file_bytes);
     request.limits.unpacked_bytes = request.limits.unpacked_bytes.min(defaults.unpacked_bytes);
     request.limits.text_bytes = request.limits.text_bytes.min(defaults.text_bytes);
     let [old, new] = edit.unwrap_or_default();
-    if old > request.limits.text_bytes || new > request.limits.text_bytes {
+    let [name, date] = author.unwrap_or_default();
+    if old > request.limits.text_bytes
+        || new > request.limits.text_bytes
+        || name.saturating_add(date) > MAX_AUTHOR_BYTES
+        || (edit.is_none() && author.is_some())
+    {
         return Err(invalid_frame());
     }
     let file_len = payload_len
-        .checked_sub(old + new)
+        .checked_sub(old + new + name + date)
         .filter(|len| *len <= MAX_FILE_BYTES)
         .ok_or_else(invalid_frame)?;
     let mut bytes = vec![0; file_len];
@@ -127,6 +159,11 @@ pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<Incoming>>
         Some(EditText {
             old: read_text(old)?,
             new: read_text(new)?,
+            author: if author.is_some() {
+                Some((read_text(name)?, read_text(date)?))
+            } else {
+                None
+            },
         })
     } else {
         None
@@ -265,12 +302,14 @@ mod tests {
         let text = EditText {
             old: "one\0\n".into(),
             new: "iki\n".into(),
+            author: Some(("İpek & Émile".into(), "2026-12-31T22:30:00Z".into())),
         };
         let bytes = b"PK\0\xff";
         let mut frame = Vec::new();
         write_request(&mut frame, request, bytes, Some(&text)).unwrap();
         let frame = read_request(frame.as_slice()).unwrap().unwrap();
         let edit = frame.edit.unwrap();
+        assert_eq!(edit.borrow().author, text.borrow().author);
         assert_eq!((edit.old, edit.new), (text.old, text.new));
         assert_eq!(frame.bytes, bytes);
 

@@ -235,10 +235,7 @@ fn document_edit_worker_crash_and_hang_refuse_without_preventing_the_next_read()
         let result = reader.edit(
             Format::Word,
             marker.as_bytes().to_vec(),
-            EditRequest {
-                old: "old",
-                new: "new",
-            },
+            EditRequest::new("old", "new"),
             deadline(),
         );
         assert_eq!(result.unwrap_err(), EditRefusal::ReaderEnded);

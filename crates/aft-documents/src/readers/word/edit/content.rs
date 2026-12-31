@@ -67,7 +67,7 @@ pub(super) fn patch_run(xml: &[u8], span: Span, run: RunEdit, patches: &mut Patc
     Ok(())
 }
 
-fn preserve_space(opening: &str, start: usize, patches: &mut Patches) -> Result<()> {
+pub(super) fn preserve_space(opening: &str, start: usize, patches: &mut Patches) -> Result<()> {
     // The opening tag keeps its spelling, attribute order and quote style.
     let mut reader = Reader::from_str(opening);
     let Event::Start(tag) = reader.read_event().map_err(|_| EditRefusal::Damaged)? else {
@@ -153,8 +153,8 @@ fn render(
     Ok(out)
 }
 
-struct TextSource {
-    text: String,
+pub(super) struct TextSource {
+    pub text: String,
     segments: Vec<Segment>,
     end: usize,
 }
@@ -166,7 +166,7 @@ struct Segment {
 }
 
 impl TextSource {
-    fn parse(raw: &str) -> Result<Self> {
+    pub(super) fn parse(raw: &str) -> Result<Self> {
         let mut reader = Reader::from_str(raw);
         let mut text = String::new();
         let mut segments = Vec::new();
@@ -217,6 +217,16 @@ impl TextSource {
             segments,
             end: raw.len(),
         })
+    }
+
+    pub(super) fn boundary(&self, at: usize) -> Result<usize> {
+        if !self.text.is_char_boundary(at) {
+            return Err(EditRefusal::ProofStructure);
+        }
+        let next = self.segments.partition_point(|seg| seg.decoded.end <= at);
+        self.segments
+            .get(next)
+            .map_or(Ok(self.end), |seg| seg.offset(at))
     }
 
     fn patch(

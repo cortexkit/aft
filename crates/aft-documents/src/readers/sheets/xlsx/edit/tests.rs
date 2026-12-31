@@ -131,10 +131,7 @@ pub(super) fn edit(bytes: &[u8], change: impl FnOnce(&str) -> String) -> Result<
     crate::edit::run(
         Format::Excel,
         bytes.to_vec(),
-        EditRequest {
-            old: &read.text,
-            new: &new,
-        },
+        EditRequest::new(&read.text, &new),
         &limits,
     )
 }

@@ -33,6 +33,12 @@ pub(crate) struct Span {
     pub end: u32,
 }
 
+impl Span {
+    pub(crate) fn whole(self) -> std::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
+}
+
 pub(crate) struct Positions {
     root: Span,
     children: HashMap<*const Node, Span>,
@@ -147,6 +153,26 @@ pub(crate) enum Content {
 }
 
 impl Node {
+    pub(crate) fn same_properties(&self, other: &Self) -> bool {
+        self.ns == other.ns
+            && self.name == other.name
+            && self.attrs.len() == other.attrs.len()
+            && self
+                .attrs
+                .iter()
+                .all(|(ns, key, value)| other.attr(*ns, key) == Some(value))
+            && self
+                .content
+                .iter()
+                .filter_map(property_text)
+                .eq(other.content.iter().filter_map(property_text))
+            && self.elements().count() == other.elements().count()
+            && self
+                .elements()
+                .zip(other.elements())
+                .all(|(a, b)| a.same_properties(b))
+    }
+
     pub(crate) fn is(&self, ns: Ns, name: &str) -> bool {
         self.ns == ns && self.name == name
     }
@@ -203,6 +229,13 @@ impl Node {
                 Content::Text(value) => text.push_str(value),
             }
         }
+    }
+}
+
+fn property_text(content: &Content) -> Option<&str> {
+    match content {
+        Content::Text(text) if !text.trim().is_empty() => Some(text),
+        _ => None,
     }
 }
 

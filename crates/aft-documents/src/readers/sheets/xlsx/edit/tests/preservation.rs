@@ -154,10 +154,7 @@ fn excel_edit_property_reversible_cells_match_the_requested_values() {
 #[test]
 fn excel_edit_refuses_damaged_and_limited_workbooks() {
     let start = std::time::Instant::now();
-    let empty = EditRequest {
-        old: "",
-        new: "changed",
-    };
+    let empty = EditRequest::new("", "changed");
     assert_eq!(
         crate::edit::run(
             Format::Excel,
