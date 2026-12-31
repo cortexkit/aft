@@ -409,15 +409,13 @@ pub(super) async fn drive_first_view(
                     }
                 }
             };
-            let translated = approved_names::apply(&mut view, schema);
+            let mut renamed = approved_names::apply(&mut view, schema);
             let candidate = view.clone();
             let provenance = own_file::history_provenance(file_notice.as_ref());
             let apply_ctx = ctx.clone();
             let overrides = control.metrics.text_overrides.clone();
             let applied = tokio::task::spawn_blocking(move || {
-                let result = translated.and_then(|renamed| {
-                    apply_initial(&apply_ctx, &candidate, &overrides).map(|tier| (tier, renamed))
-                });
+                let result = apply_initial(&apply_ctx, &candidate, &overrides);
                 if matches!(result, Err(Waiting::InvalidSettingsView)) && !history_view_pending(&candidate) {
                     let user = ApprovedUser::new_with_provenance(ConfigTier {
                         tier: "user".into(),
@@ -432,8 +430,8 @@ pub(super) async fn drive_first_view(
             })
             .await
             .unwrap_or(Err(Waiting::ApplyFailed));
-            let (tier, renamed) = match applied {
-                Ok(applied) => applied,
+            let tier = match applied {
+                Ok(tier) => tier,
                 Err(reason) => {
                     if !local {
                         report(control, &view, Err(reason.as_str())).await?;
@@ -441,17 +439,14 @@ pub(super) async fn drive_first_view(
                     view = recovery
                         .filter(|view| view.status == ConfigStatus::Active)
                         .ok_or(reason)?;
-                    let renamed = approved_names::apply(&mut view, schema)?;
+                    renamed = approved_names::apply(&mut view, schema);
                     file_notice = None;
                     let candidate = view.clone();
                     let ctx = ctx.clone();
                     let overrides = control.metrics.text_overrides.clone();
-                    let tier = tokio::task::spawn_blocking(move || {
-                        apply_initial(&ctx, &candidate, &overrides)
-                    })
-                    .await
-                    .unwrap_or(Err(Waiting::ApplyFailed))?;
-                    (tier, renamed)
+                    tokio::task::spawn_blocking(move || apply_initial(&ctx, &candidate, &overrides))
+                        .await
+                        .unwrap_or(Err(Waiting::ApplyFailed))?
                 }
             };
             tokio::time::timeout(

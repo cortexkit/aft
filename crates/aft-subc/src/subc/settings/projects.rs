@@ -299,7 +299,7 @@ fn project_tier(schema: &Schema, view: &ConfigView) -> Result<ConfigTier, &'stat
     )
     .map_err(|_| "invalid_settings_view")?;
     let mut view = view.clone();
-    approved_names::apply(&mut view, schema).map_err(startup::Waiting::as_str)?;
+    approved_names::apply(&mut view, schema);
     prioritize_layers_over_harnesses(&mut view.effective, &view.sources);
     validate_effective(&view.effective, &view.sources).map_err(|_| "invalid_settings_view")
 }

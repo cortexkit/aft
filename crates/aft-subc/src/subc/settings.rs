@@ -503,15 +503,7 @@ impl Session {
         if superseded(&next, &current) {
             return Ok(());
         }
-        let renamed = match approved_names::apply(&mut next, &self.schema) {
-            Ok(renamed) => renamed,
-            Err(reason) => {
-                report(control, &next, Err(reason.as_str()))
-                    .await
-                    .map_err(startup::Waiting::as_str)?;
-                return Err(reason.as_str());
-            }
-        };
+        let renamed = approved_names::apply(&mut next, &self.schema);
         let user = self.user.clone();
         let process_context = self.process_context.clone();
         let candidate = next.clone();

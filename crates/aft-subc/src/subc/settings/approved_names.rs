@@ -259,10 +259,12 @@ fn rebuild(
     Ok(())
 }
 
-pub(super) fn apply(
-    view: &mut ConfigView,
-    schema: &Schema,
-) -> Result<Vec<String>, startup::Waiting> {
+/// Applies approved settings that are written under an older name, and returns
+/// what the health report says about them.
+///
+/// AFT ran without these settings before it could read them, so a view that
+/// can't be translated is used as it came. An old name must not stop AFT.
+pub(super) fn apply(view: &mut ConfigView, schema: &Schema) -> Vec<String> {
     if !matches!(view.status, ConfigStatus::Active | ConfigStatus::Pending)
         || !view.left_out.iter().any(|row| {
             row.layer == ConfigLayer::User
@@ -270,8 +272,25 @@ pub(super) fn apply(
                 && row.value.is_some()
         })
     {
-        return Ok(Vec::new());
+        return Vec::new();
     }
+    let mut translated = view.clone();
+    match translate(&mut translated, schema) {
+        Ok(notes) => {
+            *view = translated;
+            notes
+        }
+        Err(reason) => {
+            tracing::warn!(
+                reason = reason.as_str(),
+                "AFT could not apply settings written under older names"
+            );
+            vec!["AFT did not use the settings that your file has under older names. All other settings count.".into()]
+        }
+    }
+}
+
+fn translate(view: &mut ConfigView, schema: &Schema) -> Result<Vec<String>, startup::Waiting> {
     let mut layers = approved_layers(view)?;
     let Some(user) = layers.iter_mut().find(|layer| layer.layer == Layer::User) else {
         return Ok(Vec::new());

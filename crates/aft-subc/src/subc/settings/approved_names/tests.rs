@@ -40,7 +40,7 @@ fn approved_names_apply_two_old_names_without_reading_the_file() {
         row("/semantic_search", json!(false)),
         row("/search_index", json!(false)),
     ];
-    let notes = apply(&mut view, &schema).unwrap();
+    let notes = apply(&mut view, &schema);
     assert_eq!(view.effective["indexes"]["semantic"], false);
     assert_eq!(view.effective["indexes"]["trigram"], false);
     assert_eq!(view.effective["memory"], "lean");
@@ -63,7 +63,7 @@ fn approved_names_choose_the_current_name_and_ignore_bad_and_retired_values() {
         row("/bridge", json!({"hang_threshold":25})),
         row("/views", json!({"idle_checkout_hours":9,"enabled":true})),
     ];
-    let notes = apply(&mut view, &schema).unwrap().join("\n");
+    let notes = apply(&mut view, &schema).join("\n");
     assert_eq!(view.effective["indexes"]["semantic"], true);
     assert_eq!(view.effective["indexes"]["trigram"], true);
     assert_eq!(view.effective["idle"]["checkout_hours"], 9);
@@ -115,7 +115,7 @@ fn approved_names_ignore_unapproved_and_non_user_rows_and_rows_without_values() 
         }
         original.left_out = vec![row];
         let mut actual = original.clone();
-        assert!(apply(&mut actual, &schema).unwrap().is_empty());
+        assert!(apply(&mut actual, &schema).is_empty());
         assert_eq!(actual, original);
     }
 }
@@ -140,10 +140,29 @@ fn approved_names_do_not_let_workspace_or_project_lift_the_users_index_limit() {
         view.sources.insert("/indexes/callgraph".into(), layer);
         view.left_out = vec![row("/semantic_search", json!(false))];
 
-        apply(&mut view, &schema).unwrap();
+        apply(&mut view, &schema);
         assert_eq!(view.effective["indexes"]["semantic"], false);
         assert_eq!(view.sources["/indexes/semantic"], Layer::User);
         assert_eq!(view.effective["indexes"]["callgraph"], false);
         assert_eq!(view.sources["/indexes/callgraph"], layer);
     }
+}
+
+#[test]
+fn approved_names_that_cannot_be_translated_leave_the_settings_as_they_came() {
+    let schema = schema();
+    let mut view = view(&schema, 3, json!({"memory":"lean"}));
+    view.layers.push(ConfigLayerSnapshot::file(
+        "aft",
+        ConfigLayer::Workspace,
+        "/workspace/aft.jsonc",
+        Some(b"{".to_vec()),
+    ));
+    view.left_out = vec![row("/semantic_search", json!(false))];
+    let came = view.clone();
+
+    let notes = apply(&mut view, &schema);
+    assert_eq!(view, came);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("under older names"), "{notes:?}");
 }
