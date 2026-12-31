@@ -294,7 +294,8 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
         r#"{"bash":{"env":{"SETTINGS_PROJECT":"from_project"},"filters":{"fixture":{"filter":{"matches":["printf"]},"strip":{"patterns":["^FILTER_NOISE$"]}}}}}"#,
     )
     .unwrap();
-    let probe = serde_json::to_vec(&json!({"name":"bash","preset":"head","arguments":{"command":"printf '%s:%s:%s\\n%s\\n' \"$SETTINGS_USER\" \"$SETTINGS_WORKSPACE\" \"${SETTINGS_PROJECT-unset}\" FILTER_NOISE", "compressed":true}})).unwrap();
+    // Bash preserves the end of the command's output even after filtering.
+    let probe = serde_json::to_vec(&json!({"name":"bash","preset":"head","arguments":{"command":"printf '%s\\n' FILTER_NOISE one two three four five \"$SETTINGS_USER:$SETTINGS_WORKSPACE:${SETTINGS_PROJECT-unset}\"", "compressed":true}})).unwrap();
     let before = consumer
         .request(&route, probe.clone(), CallOptions::default())
         .await
