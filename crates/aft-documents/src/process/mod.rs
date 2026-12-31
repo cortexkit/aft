@@ -26,6 +26,10 @@ pub(crate) use wire::MAX_ANSWER_BYTES;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bytes of documents that may wait for the reader. They belong to callers that
+/// may be gone already, so without a limit a burst of large files would stay in
+/// AFT's memory. It's room for two files of the largest size.
+const MAX_QUEUED_BYTES: usize = 128 << 20;
 
 /// AFT's one reader. A caller's deadline bounds its wait; the extraction may
 /// finish later and publish a result for the next caller.
@@ -33,6 +37,7 @@ pub struct DocumentReader {
     worker: Mutex<Option<Worker>>,
     idle_timeout: Duration,
     document_timeout: Duration,
+    queued_bytes: usize,
 }
 
 impl DocumentReader {
@@ -46,6 +51,7 @@ impl DocumentReader {
             worker: Mutex::new(None),
             idle_timeout,
             document_timeout,
+            queued_bytes: MAX_QUEUED_BYTES,
         }
     }
 
@@ -65,8 +71,9 @@ impl DocumentReader {
         Key::new(root, text.format, content).put(&Ok(Arc::new(text)), &mut Default::default());
     }
 
-    /// Read bytes already opened and hashed by the caller. `None` means the
-    /// request is still in the queue or in the reader, not that it failed.
+    /// Read bytes already opened and hashed by the caller. `None` means that
+    /// the document isn't read yet: it's still in the queue or in the reader, or
+    /// the queue had no room for it until the deadline.
     pub fn read(
         &self,
         root: &Path,
@@ -78,7 +85,7 @@ impl DocumentReader {
         let limits = Limits::default();
         let request = wire::Request { format, limits };
         let key = Key::new(root, format, content);
-        let flight = {
+        let worker = {
             let mut worker = self.worker.lock().unwrap();
             if worker.is_none() {
                 *worker = Some(
@@ -87,21 +94,34 @@ impl DocumentReader {
                 );
             }
             let worker = worker.as_ref().unwrap();
-            let mut pending = worker.pending.lock().unwrap();
-            if let Some(flight) = pending.get(&key) {
+            (Arc::clone(&worker.pending), worker.tx.clone())
+        };
+        let flight = {
+            let (pending, tx) = worker;
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let (mut queue, _) = pending
+                .room
+                .wait_timeout_while(pending.queue.lock().unwrap(), wait, |queue| {
+                    !queue.flights.contains_key(&key)
+                        && !queue.has_room(bytes.len(), self.queued_bytes)
+                })
+                .unwrap();
+            if let Some(flight) = queue.flights.get(&key) {
                 Arc::clone(flight)
+            } else if !queue.has_room(bytes.len(), self.queued_bytes) {
+                return Ok(None);
             } else {
+                let size = bytes.len();
                 let flight = Arc::new(Flight::default());
-                worker
-                    .tx
-                    .send(Job {
-                        key: key.clone(),
-                        request,
-                        bytes,
-                        flight: Arc::clone(&flight),
-                    })
-                    .map_err(|_| ended("document reader supervisor ended"))?;
-                pending.insert(key, Arc::clone(&flight));
+                tx.send(Job {
+                    key: key.clone(),
+                    request,
+                    bytes,
+                    flight: Arc::clone(&flight),
+                })
+                .map_err(|_| ended("document reader supervisor ended"))?;
+                queue.bytes += size;
+                queue.flights.insert(key, Arc::clone(&flight));
                 flight
             }
         };
@@ -149,7 +169,28 @@ struct Job {
     flight: Arc<Flight>,
 }
 
-type Pending = Arc<Mutex<HashMap<Key, Arc<Flight>>>>;
+type Pending = Arc<Waiting>;
+
+#[derive(Default)]
+struct Waiting {
+    queue: Mutex<Queue>,
+    /// The reader took a document out of the queue.
+    room: Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    flights: HashMap<Key, Arc<Flight>>,
+    /// Of the documents that the reader hasn't taken yet.
+    bytes: usize,
+}
+
+impl Queue {
+    /// One document always fits, however large it is.
+    fn has_room(&self, bytes: usize, limit: usize) -> bool {
+        self.bytes == 0 || self.bytes.saturating_add(bytes) <= limit
+    }
+}
 
 struct Worker {
     pending: Pending,
@@ -191,11 +232,15 @@ fn run_queue(rx: mpsc::Receiver<Job>, pending: &Pending, idle: Duration, timeout
             bytes,
             flight,
         } = job;
+        pending.queue.lock().unwrap().bytes -= bytes.len();
+        pending.room.notify_all();
         let answer = key.get().unwrap_or_else(|| {
             read_and_keep(&key, request, bytes, &mut child, timeout, &mut writes)
         });
         flight.publish(answer);
-        pending.lock().unwrap().remove(&key);
+        pending.queue.lock().unwrap().flights.remove(&key);
+        // A caller without room may have waited for this very document.
+        pending.room.notify_all();
     }
 }
 

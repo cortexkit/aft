@@ -451,6 +451,16 @@ fn document_outline_discovery_uses_the_root_list_in_both_folder_views() {
 }
 
 fn xlsx() -> Vec<u8> {
+    xlsx_with_rows(
+        r#"
+            <row r="2"><c r="A2" t="inlineStr"><is><t>red | blue</t></is></c><c r="C2"><v>42</v></c></row>
+            <row r="8"><c r="A8" t="inlineStr"><is><t>south</t></is></c><c r="C8"><v>16</v></c></row>
+        "#,
+    )
+}
+
+fn xlsx_with_rows(rows: &str) -> Vec<u8> {
+    let sheet = format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
     let book = format!(
         r#"<workbook xmlns:r="{R}"><sheets><sheet name="Budget" sheetId="1" r:id="tab" state="hidden"/></sheets></workbook>"#
     );
@@ -464,14 +474,44 @@ fn xlsx() -> Vec<u8> {
         ("_rels/.rels", &root),
         ("xl/workbook.xml", &book),
         ("xl/_rels/workbook.xml.rels", &rels),
-        (
-            "xl/worksheets/sheet1.xml",
-            r#"<worksheet><sheetData>
-            <row r="2"><c r="A2" t="inlineStr"><is><t>red | blue</t></is></c><c r="C2"><v>42</v></c></row>
-            <row r="8"><c r="A8" t="inlineStr"><is><t>south</t></is></c><c r="C8"><v>16</v></c></row>
-        </sheetData></worksheet>"#,
-        ),
+        ("xl/worksheets/sheet1.xml", &sheet),
     ])
+}
+
+/// AFT keeps the first 20,000 rows of a sheet. A search has to say so, also when
+/// the document list alone answers that the kept ones don't have the words.
+#[test]
+fn document_grep_says_when_words_of_a_document_are_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = String::new();
+    for row in 1..=20_001 {
+        let word = if row == 20_001 { "violet" } else { "grey" };
+        rows.push_str(&format!(
+            r#"<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>{word}</t></is></c></row>"#
+        ));
+    }
+    std::fs::write(dir.path().join("long.xlsx"), xlsx_with_rows(&rows)).unwrap();
+    std::fs::write(dir.path().join("short.xlsx"), xlsx()).unwrap();
+    for indexed in [false, true] {
+        let mut aft = AftProcess::spawn();
+        configure_grep(&mut aft, dir.path(), indexed, &[]);
+        for pattern in ["violet", "grey", "violet"] {
+            let reply = grep(&mut aft, pattern, json!({}));
+            let found = if pattern == "grey" { 20_000 } else { 0 };
+            assert_eq!(reply["total_matches"], found, "{pattern}");
+            assert_eq!(reply["complete"], false, "{pattern}");
+            assert_eq!(reply["documents_partly_searched"], 1, "{pattern}");
+            assert!(reply["text"].as_str().unwrap().contains(
+                "long.xlsx has parts without readable text, so a match there isn't listed. \
+                 `read` on it says which."
+            ));
+        }
+    }
+    std::fs::remove_file(dir.path().join("long.xlsx")).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, dir.path(), false, &[]);
+    let reply = grep(&mut aft, "violet", json!({}));
+    assert!(reply.get("documents_partly_searched").is_none(), "{reply}");
 }
 
 #[test]

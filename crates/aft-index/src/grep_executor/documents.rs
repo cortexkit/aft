@@ -20,6 +20,9 @@ pub struct DocumentGrep {
     pub pending: usize,
     pub excess: usize,
     pub failed: Vec<(PathBuf, String)>,
+    /// Searched, but words of them are missing in the text: a scanned page, or
+    /// the rows of a very long sheet.
+    pub partly_searched: Vec<PathBuf>,
     pub incomplete_walk: bool,
     matches: Accumulator,
 }
@@ -112,9 +115,11 @@ pub fn search(
                     .ok()
                     .zip(stamp.as_ref())
                     .and_then(|(relative, stamp)| list.known(relative, stamp));
-                if identity.is_some_and(|identity| !identity.may_match(&required)) {
+                if let Some(identity) = identity.filter(|known| !known.may_match(&required)) {
                     matches.lock().files_searched += 1;
-                    return Lookup::Searched;
+                    return Lookup::Searched {
+                        leaves_out_words: identity.leaves_out_words(),
+                    };
                 }
                 let known = identity.and_then(|identity| source::known(&cache, identity));
                 match known {
@@ -136,6 +141,7 @@ pub fn search(
         pending: 0,
         excess: candidates.excess,
         failed: Vec::new(),
+        partly_searched: Vec::new(),
         incomplete_walk: candidates.incomplete,
         matches: Accumulator::default(),
     };
@@ -162,7 +168,10 @@ pub fn search(
                 result.failed.push((path.clone(), error.to_string()))
             }
             Lookup::Outcome(source::Outcome::Pending) => result.pending += 1,
-            Lookup::Outcome(source::Outcome::Text(_)) | Lookup::Searched => {}
+            Lookup::Searched {
+                leaves_out_words: true,
+            } => result.partly_searched.push(path.clone()),
+            Lookup::Outcome(source::Outcome::Text(_)) | Lookup::Searched { .. } => {}
             Lookup::Error(error) => {
                 if aft_base::cloud_files::is_cloud_only_error(&error) {
                     aft_base::cloud_files::note_omission(&path);
@@ -184,7 +193,7 @@ enum Lookup {
     Cold,
     Error(std::io::Error),
     Outcome(source::Outcome),
-    Searched,
+    Searched { leaves_out_words: bool },
 }
 
 fn looked_up(
@@ -205,7 +214,9 @@ fn looked_up(
             if Instant::now() >= deadline {
                 Lookup::Outcome(source::Outcome::Pending)
             } else {
-                Lookup::Searched
+                Lookup::Searched {
+                    leaves_out_words: text.leaves_out_words(),
+                }
             }
         }
         other => Lookup::Outcome(other),

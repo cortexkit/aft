@@ -445,6 +445,20 @@ fn epub_spine_nav_ncx_fallback_and_xhtml() {
 }
 
 #[test]
+fn epub_blocks_never_run_their_words_together() {
+    let page = xhtml(
+        r#"<dl><dt>Apple</dt><dd>A fruit</dd><dt>Beam</dt><dd>A ray</dd></dl>
+        <table><tr><th>Word</th><th>Meaning</th></tr><tr><td><p>Moon</p><p>round</p></td><td><dl><dt>Sun</dt><dd>warm</dd></dl></td></tr></table>
+        <figure><img src="gone.svg" alt="orbit"/><figcaption>An orbit</figcaption></figure>"#,
+    );
+    let bytes = book(CHAPTER, SPINE, &[("txt/pages/moon rise.xhtml", &page)]);
+    let text = read(Format::Epub, &bytes, &Limits::default()).unwrap().text;
+    assert!(text.contains("Apple\nA fruit\nBeam\nA ray\n"), "{text}");
+    assert!(text.contains("| Moon round | Sun warm |"), "{text}");
+    assert!(text.contains("[picture: orbit]\nAn orbit"), "{text}");
+}
+
+#[test]
 fn epub_font_obfuscation_is_not_content_protection() {
     let manifest = format!(r#"{CHAPTER}<item id="font" href="face.otf" media-type="font/otf"/>"#);
     let doc = xhtml("<p>Readable</p>");
