@@ -117,35 +117,11 @@ fn deleted_root_with_bound_route_is_reclaimed_after_confirmation_and_routes_are_
     assert_eq!(forgotten, vec![root.clone()]);
     assert!(!executor.actor_registered(&root));
 
-    let mut retry_buffer = HashMap::new();
     let mut reclaimed_routes = ReclaimedRoutes::default();
-    let mut session_identity = SessionIdentities::default();
-    let mut push_buffer = PushBuffer::default();
-    let mut bg_subs = HashMap::from([(
-        route,
-        BgSub {
-            corr: 77,
-            ver: PROTOCOL_VERSION,
-            flags: control_flags(),
-            root: root.clone(),
-            session: "deleted-route".to_string(),
-        },
-    )]);
-    let mut bg_sub_by_session = HashMap::from([(
-        (
-            root.clone(),
-            route_identity(&root, "deleted-route").task_identity(),
-        ),
-        HashSet::from([route]),
-    )]);
-    let mut bg_wake_pending =
-        BgWakePending::from([(route, push::BgWakeState::armed(Instant::now()))]);
-    let mut bg_wake_epoch = HashMap::new();
     let mut pending_bash_asks = HashMap::new();
     let active_tool_calls: ActiveToolCalls = Arc::new(StdMutex::new(HashMap::new()));
-    // One call nothing has answered yet, and one whose response task has
-    // already claimed it: only the first is owed a terminal by the purge.
-    for (corr, answering) in [(78, false), (79, true)] {
+    // Only the two unanswered calls are owed terminals by the purge.
+    for (corr, answering) in [(77, false), (78, false), (79, true)] {
         active_tool_calls.lock().expect("active calls").insert(
             (route, corr),
             ActiveToolCall {
@@ -160,7 +136,6 @@ fn deleted_root_with_bound_route_is_reclaimed_after_confirmation_and_routes_are_
             },
         );
     }
-    health::take_bg_observability_logs_for_test();
     let terminals = purge_deleted_root_residents(
         &root,
         &mut routes,
@@ -169,14 +144,7 @@ fn deleted_root_with_bound_route_is_reclaimed_after_confirmation_and_routes_are_
         &mut route_bash_cancels,
         &active_tool_calls,
         executor.as_ref(),
-        &mut retry_buffer,
         &mut reclaimed_routes,
-        &mut session_identity,
-        &mut push_buffer,
-        &mut bg_subs,
-        &mut bg_sub_by_session,
-        &mut bg_wake_pending,
-        &mut bg_wake_epoch,
         &mut pending_bash_asks,
         &metrics,
         &RouteDeliverySessions::default(),
@@ -203,10 +171,7 @@ fn deleted_root_with_bound_route_is_reclaimed_after_confirmation_and_routes_are_
         })
         .collect::<Vec<_>>();
     ended.sort_by_key(|(_, corr)| *corr);
-    assert_eq!(
-        ended,
-        vec![(FrameType::StreamEnd, 77), (FrameType::Error, 78)]
-    );
+    assert_eq!(ended, vec![(FrameType::Error, 77), (FrameType::Error, 78)]);
     let error_frame = terminals
         .iter()
         .find(|frame| frame.header.ty == FrameType::Error)
@@ -214,13 +179,6 @@ fn deleted_root_with_bound_route_is_reclaimed_after_confirmation_and_routes_are_
     let error: Value = serde_json::from_slice(&error_frame.body).expect("error body");
     assert_eq!(error["code"], "outcome_unknown_root_reclaimed");
     assert!(active_tool_calls.lock().expect("active calls").is_empty());
-    assert_eq!(
-        health::take_bg_observability_logs_for_test(),
-        vec![format!(
-            "subc bg subscription: ended root={} session=deleted-route channel=19@3 cause=root-reclaim suppressed=0",
-            root.as_path().display()
-        )]
-    );
 }
 
 /// Invoke the purge with a held call or a permission ask, independently of
@@ -299,14 +257,7 @@ fn reclaim_test_request(pending_permission: bool) -> Vec<Frame> {
         &mut HashMap::new(),
         &active,
         &executor,
-        &mut HashMap::new(),
         &mut ReclaimedRoutes::default(),
-        &mut SessionIdentities::default(),
-        &mut PushBuffer::default(),
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        &mut HashMap::new(),
         &mut asks,
         &DispatchPathMetrics::new(),
         &RouteDeliverySessions::default(),
@@ -944,14 +895,7 @@ fn connection_exit_quiesces_queued_maintenance_and_deleted_root_is_purged() {
         &executor,
         &metrics,
     );
-    let mut session_identity = SessionIdentities::default();
-    let mut push_buffer = PushBuffer::default();
-    let mut bg_subs = HashMap::new();
-    let mut bg_sub_by_session = HashMap::new();
-    let mut bg_wake_pending = BgWakePending::new();
-    let mut bg_wake_epoch = HashMap::new();
     let mut pending_bash_asks = HashMap::new();
-    let mut retry_buffer = HashMap::new();
     let mut reclaimed_routes = ReclaimedRoutes::default();
     for forgotten in &outcome.forgotten_deleted_roots {
         // Nothing was open on the abandoned route, so nothing is owed.
@@ -963,14 +907,7 @@ fn connection_exit_quiesces_queued_maintenance_and_deleted_root_is_purged() {
             &mut route_bash_cancels,
             &active_tool_calls,
             executor.as_ref(),
-            &mut retry_buffer,
             &mut reclaimed_routes,
-            &mut session_identity,
-            &mut push_buffer,
-            &mut bg_subs,
-            &mut bg_sub_by_session,
-            &mut bg_wake_pending,
-            &mut bg_wake_epoch,
             &mut pending_bash_asks,
             &metrics,
             &RouteDeliverySessions::default(),
@@ -1245,10 +1182,6 @@ fn daemon_head_read_and_cancel_do_not_wait_for_worker_analyzer_exit() {
                         &mut HashMap::new(),
                         &mut HashMap::new(),
                         &mut 1,
-                        &mut HashMap::new(),
-                        &mut HashMap::new(),
-                        &mut HashMap::new(),
-                        &mut HashMap::new(),
                         |request, ctx| crate::commands::read::handle_read(&request, ctx),
                         &DeferredResponseSender {
                             entries,

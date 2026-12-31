@@ -316,10 +316,9 @@ fn readers() -> Vec<Reader> {
         }),
         reader("record", |f, id| {
             format!(
-                "{} {:?} {:?} {:?}",
+                "{} {:?} {:?}",
                 serde_json::to_string(&f.registry.notice_metadata(id)).unwrap(),
                 f.registry.task_call_key(id),
-                f.registry.completion_finished_at(id),
                 f.registry.completion_is_delivered(id),
             )
         }),

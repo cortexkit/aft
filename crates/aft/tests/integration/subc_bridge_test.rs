@@ -13,9 +13,7 @@ use aft::executor::{ExecutorConfig, Lane};
 use aft::harness::Harness;
 use aft::parser::TreeSitterProvider;
 use aft::path_identity::ProjectRootId;
-use aft::protocol::{
-    BashCompletedFrame, BashLongRunningFrame, PushFrame, RawRequest, Response, StatusChangedFrame,
-};
+use aft::protocol::{BashCompletedFrame, PushFrame, RawRequest, Response};
 use aft::subc::{
     run_subc_mode, run_subc_mode_for_test, run_subc_mode_for_test_with_health_rollup_probe,
     run_subc_mode_for_test_with_lifecycle_probe, run_subc_mode_for_test_with_response_body_limit,
@@ -697,26 +695,6 @@ fn ctx_project_root(ctx: &AppContext) -> String {
         .unwrap_or_else(|| "<unset>".to_string())
 }
 
-fn emit_test_status(ctx: &AppContext, marker: &str, seq: u64) {
-    if let Some(sender) = ctx.progress_sender_handle() {
-        sender(PushFrame::StatusChanged(StatusChangedFrame {
-            frame_type: "status_changed",
-            session_id: None,
-            snapshot: json!({
-                "marker": marker,
-                "seq": seq,
-                "project_root": ctx_project_root(ctx),
-            }),
-        }));
-    }
-}
-
-fn emit_test_status_burst(ctx: &AppContext, marker: &str, count: u64) {
-    for seq in 0..count {
-        emit_test_status(ctx, marker, seq);
-    }
-}
-
 fn bash_completed_push(task_id: &str, session_id: &str) -> PushFrame {
     let mut frame = BashCompletedFrame::new(
         task_id,
@@ -732,24 +710,6 @@ fn bash_completed_push(task_id: &str, session_id: &str) -> PushFrame {
     );
     frame.live_descendants = Some(Vec::new());
     PushFrame::BashCompleted(frame)
-}
-
-fn bash_long_running_push(task_id: &str, session_id: &str) -> PushFrame {
-    PushFrame::BashLongRunning(BashLongRunningFrame::new(
-        task_id,
-        session_id,
-        format!("sleep {task_id}"),
-        1_000,
-    ))
-}
-
-fn emit_push_frame(ctx: &AppContext, frame: PushFrame) -> bool {
-    if let Some(sender) = ctx.progress_sender_handle() {
-        sender(frame);
-        true
-    } else {
-        false
-    }
 }
 
 fn inspect_dead_code_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
@@ -929,97 +889,26 @@ pub(super) fn bridge_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
                 Err(response) => response,
             }
         }
-        "subc_test_emit_status" => {
-            let marker = req
-                .params
-                .get("marker")
-                .and_then(Value::as_str)
-                .unwrap_or("tool-status");
-            let seq = req.params.get("seq").and_then(Value::as_u64).unwrap_or(0);
-            emit_test_status(ctx, marker, seq);
-            Response::success(
-                req.id,
-                json!({ "emitted": true, "marker": marker, "seq": seq }),
-            )
-        }
-        "subc_test_emit_status_burst" => {
-            let marker = req
-                .params
-                .get("marker")
-                .and_then(Value::as_str)
-                .unwrap_or("tool-status-burst");
-            let count = req.params.get("count").and_then(Value::as_u64).unwrap_or(1);
-            emit_test_status_burst(ctx, marker, count);
-            Response::success(req.id, json!({ "emitted": count, "marker": marker }))
-        }
-        "subc_test_emit_bash_completed" => {
-            let task_id = req
-                .params
-                .get("task_id")
-                .and_then(Value::as_str)
-                .unwrap_or("subc-test-completed")
-                .to_string();
-            let session_id = req
-                .params
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| req.session())
-                .to_string();
-            let emitted = emit_push_frame(ctx, bash_completed_push(&task_id, &session_id));
-            Response::success(
-                req.id,
-                json!({ "emitted": emitted, "task_id": task_id, "session_id": session_id }),
-            )
-        }
-        "subc_test_emit_bash_completed_burst" => {
-            let prefix = req
-                .params
-                .get("prefix")
-                .and_then(Value::as_str)
-                .unwrap_or("subc-test-burst");
-            let count = req.params.get("count").and_then(Value::as_u64).unwrap_or(1);
-            let session_id = req
-                .params
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| req.session())
-                .to_string();
-            let mut emitted = 0;
+        "subc_test_emit_runner_completion_burst" => {
+            let count = req.params["count"].as_u64().expect("runner event count");
+            let owner = aft::bash_background::TaskIdentity {
+                principal: Some("reserved:thalamus-harness".into()),
+                harness: "opencode2".into(),
+                session: req.session().to_owned(),
+            };
+            let sender = ctx
+                .progress_sender_handle()
+                .expect("bound root event sender");
             for index in 0..count {
-                let task_id = format!("{prefix}-{index}");
-                if emit_push_frame(ctx, bash_completed_push(&task_id, &session_id)) {
-                    emitted += 1;
-                }
+                let PushFrame::BashCompleted(mut completion) =
+                    bash_completed_push(&format!("saturation-{index}"), &owner.session)
+                else {
+                    unreachable!()
+                };
+                completion.launching_identity = Some(owner.clone());
+                sender(PushFrame::BashCompleted(completion));
             }
-            Response::success(
-                req.id,
-                json!({ "emitted": emitted, "prefix": prefix, "session_id": session_id }),
-            )
-        }
-        "subc_test_emit_bash_completed_then_long_running" => {
-            let task_id = req
-                .params
-                .get("task_id")
-                .and_then(Value::as_str)
-                .unwrap_or("subc-test-stale-long-running")
-                .to_string();
-            let session_id = req
-                .params
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| req.session())
-                .to_string();
-            let completed = emit_push_frame(ctx, bash_completed_push(&task_id, &session_id));
-            let long_running = emit_push_frame(ctx, bash_long_running_push(&task_id, &session_id));
-            Response::success(
-                req.id,
-                json!({
-                    "completed_emitted": completed,
-                    "long_running_emitted": long_running,
-                    "task_id": task_id,
-                    "session_id": session_id,
-                }),
-            )
+            Response::success(req.id, json!({"emitted": count}))
         }
         "enable_callgraph_store_for_test" => {
             ctx.update_config(|config| config.indexes.callgraph = true);
@@ -2172,16 +2061,6 @@ fn subc_bridge_route_close_preserves_sibling_and_allows_join() {
 }
 
 #[test]
-fn subc_bridge_response_finalizer_status_bar_and_bg_completion_once_per_epoch() {
-    run_subc_bridge_test(
-        "subc_bridge_response_finalizer_status_bar_and_bg_completion_once_per_epoch",
-        Duration::from_secs(60),
-        drive_response_finalizer_daemon,
-        |_, _, _| {},
-    );
-}
-
-#[test]
 fn subc_bridge_status_bar_shows_in_tool_text() {
     run_subc_bridge_test(
         "subc_bridge_status_bar_shows_in_tool_text",
@@ -2202,11 +2081,11 @@ fn subc_bridge_status_bar_survives_busy_diagnostics_without_losing_text() {
 }
 
 #[test]
-fn subc_bridge_module_draining_ends_held_bg_streams_while_tool_call_finishes() {
+fn subc_bridge_module_draining_answers_held_asks_while_tool_call_finishes() {
     run_subc_bridge_test(
-        "subc_bridge_module_draining_ends_held_bg_streams_while_tool_call_finishes",
+        "subc_bridge_module_draining_answers_held_asks_while_tool_call_finishes",
         Duration::from_secs(60),
-        drive_module_draining_ends_bg_streams_daemon,
+        drive_module_draining_answers_held_asks_daemon,
         |_, _, _| {},
     );
 }
@@ -2262,65 +2141,9 @@ fn subc_bridge_deleted_root_reclaim_late_call_is_route_reclaimed() {
             assert_eq!(
                 frames
                     .iter()
-                    .filter(|frame| frame.header.ty == FrameType::StreamEnd)
+                    .filter(|frame| frame.header.ty == FrameType::Error && frame.header.corr == 950)
                     .count(),
                 2
-            );
-            send_connection_goodbye(&mut session.stream).await;
-        },
-        |_, _, _| {},
-    );
-}
-
-#[cfg(all(feature = "test-timing-hooks", debug_assertions))]
-#[test]
-fn subc_bridge_deleted_root_reclaim_ends_streams_while_database_initializes() {
-    struct DatabaseGates {
-        open: std::path::PathBuf,
-        resume: std::path::PathBuf,
-    }
-    impl Drop for DatabaseGates {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.open);
-            let _ = std::fs::remove_file(&self.resume);
-        }
-    }
-    let gate_dir = tempfile::tempdir().unwrap();
-    let gates = DatabaseGates {
-        open: gate_dir.path().join("database-open"),
-        resume: gate_dir.path().join("database-resume"),
-    };
-    std::fs::write(&gates.open, b"hold").unwrap();
-    std::fs::write(&gates.resume, b"hold").unwrap();
-    let open_env = gates.open.clone();
-    let resume_env = gates.resume.clone();
-    run_subc_bridge_test_with_env(
-        "subc_bridge_deleted_root_reclaim_ends_streams_while_database_initializes",
-        Duration::from_secs(120),
-        || {
-            vec![
-                set_test_env("AFT_TEST_DATABASE_OPEN_GATE", open_env.to_str().unwrap()),
-                set_test_env(
-                    "AFT_TEST_BG_EVENTS_DATABASE_RESUME_GATE",
-                    resume_env.to_str().unwrap(),
-                ),
-            ]
-        },
-        move |input| async move {
-            let (mut session, _root, frames, late_error) =
-                reclaim_bound_test_root_with_database_gates(
-                    input,
-                    Some((&gates.open, &gates.resume)),
-                )
-                .await;
-            assert_error_frame(&late_error, 121, 999, "route_reclaimed");
-            assert_eq!(
-                frames
-                    .iter()
-                    .filter(|frame| frame.header.ty == FrameType::StreamEnd)
-                    .count(),
-                2,
-                "both installed subscriptions must end on reclamation"
             );
             send_connection_goodbye(&mut session.stream).await;
         },
@@ -4942,8 +4765,8 @@ async fn drive_bash_lane_nonoccupancy_daemon(input: FakeDaemonInput) {
         &mut stream,
         1,
         109,
-        "subc_test_emit_status",
-        json!({ "marker": "lane-mutating", "seq": 1 }),
+        "write",
+        json!({ "filePath": root1.join("lane-mutating.txt"), "content": "write beside held bash\n" }),
     )
     .await;
     let first = read_frame_timeout(&mut stream, "first lane nonoccupancy response").await;
@@ -4965,7 +4788,10 @@ async fn drive_bash_lane_nonoccupancy_daemon(input: FakeDaemonInput) {
         second.header.corr,
         tool_result_text(&second)
     );
-
+    assert_eq!(
+        std::fs::read_to_string(root1.join("lane-mutating.txt")).unwrap(),
+        "write beside held bash\n"
+    );
     // Release only after both sibling responses. If the bash wait occupied an
     // executor lane, neither response could satisfy this ordering proof.
     drop(_release_guard);
@@ -5781,7 +5607,6 @@ async fn drive_higher_epoch_routebind_replace_daemon(input: FakeDaemonInput) {
     const CHANNEL: u16 = 13;
     const OLD_EPOCH: u32 = 1;
     const NEW_EPOCH: u32 = 2;
-    const BG_CORR: u64 = 1302;
 
     send_route_bind_with_harness_session_principal_and_doc_epoch(
         &mut stream,
@@ -5810,7 +5635,6 @@ async fn drive_higher_epoch_routebind_replace_daemon(input: FakeDaemonInput) {
         tool_response_json(&old_response)["transport_session"],
         "implicit-replace-old"
     );
-    send_bg_events_subscribe(&mut stream, CHANNEL, BG_CORR).await;
 
     send_route_bind_with_harness_session_principal_and_doc_epoch(
         &mut stream,
@@ -5826,11 +5650,10 @@ async fn drive_higher_epoch_routebind_replace_daemon(input: FakeDaemonInput) {
     .await;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut saw_bind_ack = false;
-    let mut saw_old_subscription_end = false;
-    while !(saw_bind_ack && saw_old_subscription_end) {
+    while !saw_bind_ack {
         let frame = read_any_frame_until(&mut stream, deadline, "implicit replacement teardown")
             .await
-            .expect("implicit replacement should ack and end the old subscription");
+            .expect("implicit replacement should acknowledge the new bind");
         assert_ne!(
             frame.header.ty,
             FrameType::Goodbye,
@@ -5843,14 +5666,7 @@ async fn drive_higher_epoch_routebind_replace_daemon(input: FakeDaemonInput) {
                 assert_eq!(ack, ModuleControlResponse::RouteBindAck {});
                 saw_bind_ack = true;
             }
-            FrameType::StreamEnd
-                if frame.header.channel == CHANNEL
-                    && frame.header.epoch == OLD_EPOCH
-                    && frame.header.corr == BG_CORR =>
-            {
-                saw_old_subscription_end = true;
-            }
-            FrameType::StreamData | FrameType::Push => {}
+            FrameType::Push => {}
             other => panic!("unexpected frame during implicit replacement: {other:?}"),
         }
     }
@@ -6794,108 +6610,6 @@ async fn drive_busy_status_counts_daemon(input: FakeDaemonInput) {
     send_connection_goodbye(&mut stream).await;
 }
 
-async fn drive_response_finalizer_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream,
-        root1,
-        state,
-        ..
-    } = open_fake_daemon_session(input).await;
-    bind_route1(&mut stream, &root1).await;
-
-    // When finalizing the response, Tier-2 counts alone must not create a
-    // status bar; keep it absent until diagnostics are reported separately.
-    send_tool_call(
-        &mut stream,
-        1,
-        80,
-        "echo",
-        json!({ "case": "status_bar", "todos": 21 }),
-    )
-    .await;
-    let status_bar_read = read_frame_timeout(&mut stream, "status-bar read response").await;
-    assert_eq!(status_bar_read.header.corr, 80);
-    let status_bar_response = tool_response_json(&status_bar_read);
-    assert!(
-        status_bar_response.get("status_bar").is_none(),
-        "missing diagnostics must omit the status bar rather than invent E0 W0"
-    );
-
-    // A completed bg-bash task for the bound route's BindIdentity.session is
-    // attached to subsequent non-skip responses. The bash_status poll itself is
-    // a skip-list command, so it must not carry status_bar/bg_completions.
-    send_tool_call(
-        &mut stream,
-        1,
-        81,
-        "bash",
-        json!({
-            "params": {
-                "command": "echo subc-bg-completion",
-                "background": true,
-                "timeout": 30_000,
-            },
-        }),
-    )
-    .await;
-    let bash_started = read_frame_timeout(&mut stream, "bash start response").await;
-    assert_eq!(bash_started.header.corr, 81);
-    let bash_started_response = tool_response_json(&bash_started);
-    assert!(
-        bash_started_response["success"].as_bool().unwrap_or(false),
-        "background bash should start: {bash_started_response:?}"
-    );
-    let task_id = bash_started_response["task_id"]
-        .as_str()
-        .expect("bash start task_id")
-        .to_string();
-    wait_for_bash_completion(&mut stream, 1, 82, "session-1", &task_id).await;
-
-    // Terminal status precedes in-band completion enqueue, so settle until the
-    // mirror is actually attached before asserting. Drain is non-destructive
-    // (the mirror persists until an explicit ack), so the subsequent reads still
-    // observe it — that persistence is what corr 120/121 verify.
-    settle_until_bg_completion(&mut stream, 1, 8400, &task_id).await;
-
-    send_tool_call(&mut stream, 1, 120, "echo", json!({ "case": "fast" })).await;
-    let first_after_completion = read_frame_timeout(&mut stream, "first completion read").await;
-    assert_eq!(first_after_completion.header.corr, 120);
-    let first_after_completion_response = tool_response_json(&first_after_completion);
-    assert_bg_completion(&first_after_completion_response, &task_id);
-
-    send_tool_call(&mut stream, 1, 121, "echo", json!({ "case": "fast" })).await;
-    let second_after_completion = read_frame_timeout(&mut stream, "second completion read").await;
-    assert_eq!(second_after_completion.header.corr, 121);
-    let second_after_completion_response = tool_response_json(&second_after_completion);
-    assert_bg_completion(&second_after_completion_response, &task_id);
-
-    // Two same-actor PureRead jobs finish/finalize concurrently. Both should
-    // clone the pending bg completion safely while the unavailable status bar
-    // remains omitted.
-    let finalizer_epoch_base = state.begin_epoch_wave();
-    for corr in 122..124 {
-        send_tool_call(&mut stream, 1, corr, "echo", json!({ "case": "epoch" })).await;
-    }
-    state.wait_until("finalizer epoch reads started", |inner| {
-        inner.epoch_started == finalizer_epoch_base + 2
-    });
-    state.release_epoch_reads();
-    let mut finalizer_corrs = HashSet::new();
-    // Exact response cardinality for two released requests, not a polling budget.
-    for _ in 0..2 {
-        let frame = read_frame_timeout(&mut stream, "concurrent finalizer response").await;
-        assert_eq!(frame.header.ty, FrameType::Response);
-        finalizer_corrs.insert(frame.header.corr);
-        let response = tool_response_json(&frame);
-        assert!(response["success"].as_bool().unwrap_or(false));
-        assert_bg_completion(&response, &task_id);
-    }
-    assert_eq!(finalizer_corrs, HashSet::from([122, 123]));
-
-    send_connection_goodbye(&mut stream).await;
-}
-
-/// Sends the daemon's one-way `module.draining` notice (a channel-0 Push).
 async fn send_module_draining(stream: &mut tokio::net::TcpStream, deadline_in: Duration) {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6923,63 +6637,7 @@ async fn send_module_draining(stream: &mut tokio::net::TcpStream, deadline_in: D
 
 /// Ignores wake nudges on the test-only background-event streams and pushes
 /// for `duration`; a stream end or response during that window is a failure.
-async fn settle_bg_streams(
-    stream: &mut tokio::net::TcpStream,
-    channels: &[u16],
-    corr: u64,
-    duration: Duration,
-    label: &str,
-) {
-    let deadline = Instant::now() + duration;
-    while let Some(frame) = read_any_frame_until(stream, deadline, label).await {
-        let is_nudge = frame.header.ty == FrameType::StreamData
-            && frame.header.corr == corr
-            && channels.contains(&frame.header.channel);
-        if is_nudge || frame.header.ty == FrameType::Push {
-            continue;
-        }
-        panic!("unexpected frame while {label}: {:?}", frame.header);
-    }
-}
-
-/// Collects StreamEnd frames for the test-only background-event streams until all have
-/// ended or `bound` elapses, and returns the channels that ended. Wake nudges and
-/// pushes are ignored; any other frame is a failure.
-async fn collect_bg_stream_ends(
-    stream: &mut tokio::net::TcpStream,
-    channels: &[u16],
-    corr: u64,
-    bound: Duration,
-) -> HashSet<u16> {
-    let deadline = Instant::now() + bound;
-    let mut ended = HashSet::new();
-    while ended.len() < channels.len() {
-        let Some(frame) = read_any_frame_until(stream, deadline, "bg_events StreamEnd").await
-        else {
-            break;
-        };
-        let ours = frame.header.corr == corr && channels.contains(&frame.header.channel);
-        match frame.header.ty {
-            FrameType::StreamEnd if ours => {
-                assert!(frame.body.is_empty(), "StreamEnd body should be empty");
-                ended.insert(frame.header.channel);
-            }
-            FrameType::StreamData if ours => {}
-            FrameType::Push => {}
-            _ => panic!(
-                "unexpected frame while waiting for bg_events StreamEnd: {:?}",
-                frame.header
-            ),
-        }
-    }
-    ended
-}
-
-/// The daemon cannot finish draining a module while any request on it is open,
-/// and a held bg_events subscription is an open request that never settles on
-/// its own. On `module.draining` every held stream must end promptly, while a
-/// real tool call already in flight still runs to completion.
-async fn drive_module_draining_ends_bg_streams_daemon(input: FakeDaemonInput) {
+async fn drive_module_draining_answers_held_asks_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {
         mut stream,
         root1,
@@ -6987,26 +6645,22 @@ async fn drive_module_draining_ends_bg_streams_daemon(input: FakeDaemonInput) {
         ..
     } = open_fake_daemon_session(input).await;
     bind_route1(&mut stream, &root1).await;
-    const BG_CHANNELS: [u16; 3] = [245, 246, 247];
-    const BG_CORR: u64 = 820;
-    // Well under the daemon's 30 s drain ceiling; the ends are expected in ms.
-    const STREAM_END_BOUND: Duration = Duration::from_secs(2);
-    for (index, channel) in BG_CHANNELS.iter().enumerate() {
-        let bind_corr = 810 + index as u64;
-        send_route_bind_with_session(&mut stream, *channel, bind_corr, &root1, "session-1").await;
-        expect_route_bind_ack(&mut stream, bind_corr).await;
+    const ASK_CHANNELS: [u16; 3] = [245, 246, 247];
+    const ASK_CORR: u64 = 820;
+    const TERMINAL_BOUND: Duration = Duration::from_secs(2);
+    let marker = root1.join("drain-ask-must-not-run");
+    for (index, channel) in ASK_CHANNELS.into_iter().enumerate() {
+        bind_untrusted_elicitation_route(&mut stream, channel, 810 + index as u64, &root1).await;
+        send_tool_call(
+            &mut stream,
+            channel,
+            ASK_CORR,
+            "bash",
+            json!({"command": touch_command(&marker)}),
+        )
+        .await;
+        expect_bash_elicitation_request(&mut stream, channel, "touch").await;
     }
-    for channel in BG_CHANNELS {
-        send_bg_events_subscribe(&mut stream, channel, BG_CORR).await;
-    }
-    settle_bg_streams(
-        &mut stream,
-        &BG_CHANNELS,
-        BG_CORR,
-        Duration::from_millis(800),
-        "seeding bg_events subscriptions",
-    )
-    .await;
 
     send_tool_call(
         &mut stream,
@@ -7018,19 +6672,24 @@ async fn drive_module_draining_ends_bg_streams_daemon(input: FakeDaemonInput) {
     .await;
     state.wait_until("in-flight heavy call started", |inner| inner.heavy_started);
 
-    let drain_started = Instant::now();
     send_module_draining(&mut stream, Duration::from_secs(30)).await;
-    let ended = collect_bg_stream_ends(&mut stream, &BG_CHANNELS, BG_CORR, STREAM_END_BOUND).await;
-    let quiesced_after = drain_started.elapsed();
-    assert_eq!(
-        ended,
-        HashSet::from(BG_CHANNELS),
-        "held bg_events streams still open {STREAM_END_BOUND:?} after module.draining"
-    );
-    eprintln!(
-        "module.draining ended {} held bg_events streams in {quiesced_after:?}",
-        BG_CHANNELS.len()
-    );
+    let deadline = Instant::now() + TERMINAL_BOUND;
+    let mut held = HashSet::from(ASK_CHANNELS);
+    while !held.is_empty() {
+        let frame = read_any_frame_until(&mut stream, deadline, "drained permission asks")
+            .await
+            .expect("all permission asks must answer before the drain bound");
+        assert_eq!(
+            (frame.header.ty, frame.header.corr, frame.header.epoch),
+            (FrameType::Response, ASK_CORR, 1)
+        );
+        assert!(
+            held.remove(&frame.header.channel),
+            "unexpected or duplicate terminal: {:?}",
+            frame.header
+        );
+        assert_untrusted_tool_error(&frame, "AFT is restarting", "drained permission ask");
+    }
 
     // The in-flight call was not cut short by the drain notice.
     state.release_heavy();
@@ -7039,11 +6698,27 @@ async fn drive_module_draining_ends_bg_streams_daemon(input: FakeDaemonInput) {
     assert_eq!(heavy.header.corr, 830);
     assert_eq!(tool_response_json(&heavy)["success"], true);
 
-    // A subscription that slips in while the drain is still running is ended
-    // at once instead of holding the drain open again.
-    send_bg_events_subscribe(&mut stream, 245, 840).await;
-    let late = collect_bg_stream_ends(&mut stream, &[245], 840, STREAM_END_BOUND).await;
-    assert_eq!(late, HashSet::from([245]));
+    send_tool_call(
+        &mut stream,
+        ASK_CHANNELS[0],
+        840,
+        "bash",
+        json!({"command": touch_command(&marker)}),
+    )
+    .await;
+    let late = read_any_frame_until(
+        &mut stream,
+        Instant::now() + TERMINAL_BOUND,
+        "permission ask during drain",
+    )
+    .await
+    .expect("late permission request must answer at once");
+    assert_eq!(
+        (late.header.ty, late.header.channel, late.header.corr),
+        (FrameType::Response, ASK_CHANNELS[0], 840)
+    );
+    assert_untrusted_tool_error(&late, "AFT is restarting", "late permission ask");
+    assert!(!marker.exists(), "unapproved commands must not run");
     send_connection_goodbye(&mut stream).await;
 }
 
@@ -7126,14 +6801,9 @@ async fn wait_for_bash_foreground_waits(
     }
 }
 
-/// At the moment of `module.draining` the module holds one of every long-lived
-/// request kind: a `wait: true` bash call, a `block_to_completion` bash call, an
-/// untrusted bash call waiting on the host's permission answer, a bg_events
-/// stream, and a short tool call still running. Every long-lived one must get
-/// its terminal frame well inside the daemon's 30 s drain ceiling; the two bash
-/// commands must keep running as background tasks and still deliver their
-/// completions; the short call must finish normally. The census the module logs
-/// must match exactly what it held.
+/// Drain a foreground wait, a block-to-completion call, and a pending permission
+/// ask without interrupting an unrelated tool call. Both shell tasks must
+/// survive detachment, and the census must agree with the credits on the wire.
 async fn drive_module_draining_releases_every_held_request_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {
         mut stream,
@@ -7149,11 +6819,9 @@ async fn drive_module_draining_releases_every_held_request_daemon(input: FakeDae
     const HEAVY_CHANNEL: u16 = 3;
     // Channel 5 is reserved by the bridge dispatch for a failing configure.
     const BLOCK_CHANNEL: u16 = 6;
-    const BG_CHANNEL: u16 = 245;
     const WAIT_CORR: u64 = 901;
     const ASK_CORR: u64 = 902;
     const BLOCK_CORR: u64 = 903;
-    const BG_CORR: u64 = 904;
     const HEAVY_CORR: u64 = 905;
     // Well under the daemon's 30 s drain ceiling; the answers are expected
     // within one 100 ms bash poll plus frame latency.
@@ -7167,8 +6835,6 @@ async fn drive_module_draining_releases_every_held_request_daemon(input: FakeDae
     expect_route_bind_ack(&mut stream, 30).await;
     send_route_bind_with_session(&mut stream, BLOCK_CHANNEL, 60, &root1, "session-block").await;
     expect_route_bind_ack(&mut stream, 60).await;
-    send_route_bind_with_session(&mut stream, BG_CHANNEL, 245, &root1, "session-1").await;
-    expect_route_bind_ack(&mut stream, 245).await;
 
     // Pending permission ask on the untrusted route.
     let never_touched = root1.join("drain-ask.txt");
@@ -7181,17 +6847,6 @@ async fn drive_module_draining_releases_every_held_request_daemon(input: FakeDae
     )
     .await;
     let (_ask_corr, _) = expect_bash_elicitation_request(&mut stream, ASK_CHANNEL, "touch").await;
-
-    // Held bg_events stream.
-    send_bg_events_subscribe(&mut stream, BG_CHANNEL, BG_CORR).await;
-    settle_bg_streams(
-        &mut stream,
-        &[BG_CHANNEL],
-        BG_CORR,
-        Duration::from_millis(800),
-        "seeding bg_events subscription",
-    )
-    .await;
 
     // Short tool call still in flight.
     send_tool_call(
@@ -7260,26 +6915,24 @@ async fn drive_module_draining_releases_every_held_request_daemon(input: FakeDae
     // Every long-lived request answers within the bound.
     let deadline = drain_started + TERMINAL_BOUND;
     let mut answered: HashMap<u64, Frame> = HashMap::new();
-    let mut stream_ended = false;
-    while answered.len() < 3 || !stream_ended {
+    while answered.len() < 3 {
         let Some(frame) = read_any_frame_until(&mut stream, deadline, "drain terminals").await
         else {
             let open = [WAIT_CORR, ASK_CORR, BLOCK_CORR]
                 .into_iter()
                 .filter(|corr| !answered.contains_key(corr))
                 .collect::<Vec<_>>();
-            panic!(
-                "requests still open {TERMINAL_BOUND:?} after module.draining: corrs {open:?}, bg_events ended: {stream_ended}"
-            );
+            panic!("requests still open {TERMINAL_BOUND:?} after module.draining: corrs {open:?}");
         };
         match frame.header.ty {
             FrameType::Push => {}
-            FrameType::StreamData if frame.header.corr == BG_CORR => {}
-            FrameType::StreamEnd if frame.header.corr == BG_CORR => stream_ended = true,
             FrameType::Response
                 if [WAIT_CORR, ASK_CORR, BLOCK_CORR].contains(&frame.header.corr) =>
             {
-                answered.insert(frame.header.corr, frame);
+                assert!(
+                    answered.insert(frame.header.corr, frame).is_none(),
+                    "duplicate drain terminal"
+                );
             }
             _ => panic!(
                 "unexpected frame while waiting for drain terminals: {:?}",
@@ -7299,13 +6952,12 @@ async fn drive_module_draining_releases_every_held_request_daemon(input: FakeDae
     let expected = vec![
         ("bash:block".to_string(), 1),
         ("bash:wait".to_string(), 1),
-        ("bg_events".to_string(), 1),
         ("permission_ask".to_string(), 1),
         ("tool:semantic_search".to_string(), 1),
     ];
     assert_eq!(counts, expected, "start census: {line}");
-    assert_eq!(held, 5, "start census: {line}");
-    assert!(line.contains("held=5 "), "census line: {line}");
+    assert_eq!(held, 4, "start census: {line}");
+    assert!(line.contains("held=4 "), "census line: {line}");
     for (kind, count) in &expected {
         assert!(
             line.contains(&format!("{kind}={count}")),
@@ -7380,9 +7032,12 @@ async fn drive_module_draining_releases_every_held_request_daemon(input: FakeDae
         json!({ "task_id": task_ids[0] }),
     )
     .await;
-    let status =
-        read_tool_response_allowing_bg_events(&mut stream, 910, BG_CHANNEL, BG_CORR, "status")
-            .await;
+    let status = read_frame_timeout(&mut stream, "detached task status").await;
+    assert_eq!(
+        (status.header.ty, status.header.channel, status.header.corr),
+        (FrameType::Response, WAIT_CHANNEL, 910)
+    );
+    let status = tool_response_json(&status);
     assert_eq!(
         status["status"], "running",
         "detached task status: {status}"
@@ -7391,43 +7046,31 @@ async fn drive_module_draining_releases_every_held_request_daemon(input: FakeDae
 
     // The short in-flight call was not cut short and completes normally.
     state.release_heavy();
-    let heavy = read_tool_response_allowing_bg_events(
-        &mut stream,
-        HEAVY_CORR,
-        BG_CHANNEL,
-        BG_CORR,
-        "in-flight heavy response",
-    )
-    .await;
-    assert_eq!(heavy["success"], true);
+    let heavy = read_frame_timeout(&mut stream, "in-flight heavy response").await;
+    assert_eq!(
+        (heavy.header.ty, heavy.header.channel, heavy.header.corr),
+        (FrameType::Response, HEAVY_CHANNEL, HEAVY_CORR)
+    );
+    assert_eq!(tool_response_json(&heavy)["success"], true);
 
     // With every request answered the module reports the drain quiesced.
     let (held, _, line) =
         next_drain_census(&mut lifecycle_events, "quiesced", Duration::from_secs(3)).await;
     assert_eq!(held, 0, "quiesced census: {line}");
 
-    // The commands ran to completion and their completions are delivered.
+    // Read each detached task through the route that started it.
     std::fs::write(&wait_release, b"release").expect("release wait command");
     std::fs::write(&block_release, b"release").expect("release block command");
     wait_for_file(&wait_done, "wait:true bash completion sentinel").await;
     wait_for_file(&block_done, "block_to_completion bash completion sentinel").await;
-    drain_bg_completions_until(
-        &mut stream,
-        WAIT_CHANNEL,
-        1000,
-        &task_ids[..1],
-        BG_CHANNEL,
-        BG_CORR,
-    )
-    .await;
-    drain_bg_completions_until(
-        &mut stream,
-        BLOCK_CHANNEL,
-        1400,
-        &task_ids[1..],
-        BG_CHANNEL,
-        BG_CORR,
-    )
+    for (channel, corr, task) in [
+        (WAIT_CHANNEL, 1000, &task_ids[0]),
+        (BLOCK_CHANNEL, 1400, &task_ids[1]),
+    ] {
+        let status = wait_for_bash_completion(&mut stream, channel, corr, "", task).await;
+        assert_eq!(status["task_id"], task.as_str());
+        assert_eq!(status["exit_code"], 0);
+    }
     .await;
     send_connection_goodbye(&mut stream).await;
 
@@ -7515,59 +7158,36 @@ async fn pump_daemon_credits(
 async fn reclaim_bound_test_root(
     input: FakeDaemonInput,
 ) -> (FakeDaemonSession, tempfile::TempDir, Vec<Frame>, Frame) {
-    reclaim_bound_test_root_with_database_gates(input, None).await
-}
-
-async fn reclaim_bound_test_root_with_database_gates(
-    input: FakeDaemonInput,
-    database_gates: Option<(&std::path::Path, &std::path::Path)>,
-) -> (FakeDaemonSession, tempfile::TempDir, Vec<Frame>, Frame) {
     let mut session = open_fake_daemon_session(input).await;
     let root_dir = tempfile::tempdir().expect("reclaimed root tempdir");
     let root = root_dir.path();
     let root_id = ProjectRootId::from_path(root).expect("reclaimed root id");
-    for channel in [121, 122, 123] {
-        send_route_bind_with_session(
-            &mut session.stream,
-            channel,
-            u64::from(channel),
-            root,
-            &format!("session-reclaimed-{channel}"),
-        )
+    for channel in [121, 122] {
+        bind_untrusted_elicitation_route(&mut session.stream, channel, u64::from(channel), root)
+            .await;
+    }
+    send_route_bind_with_session(&mut session.stream, 123, 123, root, "session-reclaimed-123")
         .await;
-        expect_route_bind_ack(&mut session.stream, u64::from(channel)).await;
-    }
-    if let Some((open, _)) = database_gates {
-        wait_for_file(&open.with_extension("entered"), "database open gate").await;
-    }
+    expect_route_bind_ack(&mut session.stream, 123).await;
     let mut ledger = DaemonCreditLedger::default();
     for channel in [121, 122] {
-        send_bg_events_subscribe(&mut session.stream, channel, 950).await;
-        ledger.open(channel, 950, "held bg_events on deleted root");
+        send_tool_call(
+            &mut session.stream,
+            channel,
+            950,
+            "bash",
+            json!({"command": touch_command(&root.join("do-not-run"))}),
+        )
+        .await;
+        ledger.open(channel, 950, "permission ask on deleted root");
+        expect_bash_elicitation_request(&mut session.stream, channel, "touch").await;
     }
-    // bg_events installs inline, without waiting for database initialization.
-    // The later control reply fences installation before directory deletion.
-    send_control_request(
-        &mut session.stream,
-        980,
-        ModuleControlRequest::HealthCheck {},
-    )
-    .await;
-    loop {
-        let frame = read_frame_timeout(&mut session.stream, "subscription barrier").await;
-        if frame.header.channel == 0 && frame.header.corr == 980 {
-            assert_eq!(frame.header.ty, FrameType::Response);
-            break;
-        }
-        ledger.observe(&frame);
-    }
-    assert_eq!(ledger.open.len(), 2, "streams must be held before deletion");
+    assert_eq!(
+        ledger.open.len(),
+        2,
+        "both permission asks must be held before deletion"
+    );
     std::fs::remove_dir_all(root).expect("delete bound root");
-    if let Some((open, _)) = database_gates {
-        // Configure maintenance must finish before the root can be reclaimed.
-        // Keep only database-wait continuations paused until after reclamation.
-        std::fs::remove_file(open).expect("release database open");
-    }
     let deadline = Instant::now() + Duration::from_secs(if cfg!(windows) { 30 } else { 15 });
     let mut frames = Vec::new();
     while session.executor.actor_registered(&root_id) {
@@ -7586,12 +7206,8 @@ async fn reclaim_bound_test_root_with_database_gates(
             frames.push(frame);
         }
     }
-    if let Some((_, resume)) = database_gates {
-        std::fs::remove_file(resume).expect("release database continuations");
-    }
     while !ledger.open.is_empty() {
-        let frame =
-            read_frame_timeout(&mut session.stream, "reclaimed subscription terminal").await;
+        let frame = read_frame_timeout(&mut session.stream, "reclaimed permission terminal").await;
         ledger.observe(&frame);
         frames.push(frame);
     }
@@ -7625,24 +7241,14 @@ async fn reclaim_bound_test_root_with_database_gates(
         "duplicate terminals: {:?}",
         ledger.unmatched_terminals
     );
-    eprintln!(
-        "deleted-root frame-loop reproduction: stream ends={}, held terminals={:?}, route GOODBYEs={:?}, old-route refusal={}",
-        frames.iter().filter(|frame| frame.header.ty == FrameType::StreamEnd).count(),
-        frames.iter().filter(|frame| {
-            [121, 122].contains(&frame.header.channel)
-                && frame.header.epoch == 1
-                && frame.header.corr == 950
-                && matches!(frame.header.ty, FrameType::Response | FrameType::Error | FrameType::StreamEnd)
-        }).map(|frame| (
-            frame.header.channel,
-            frame.header.epoch,
-            frame.header.corr,
-            frame.header.ty,
-            String::from_utf8_lossy(&frame.body).into_owned(),
-        )).collect::<Vec<_>>(),
-        frames.iter().filter(|frame| frame.header.ty == FrameType::Goodbye).map(|frame| (frame.header.channel, frame.header.epoch)).collect::<Vec<_>>(),
-        String::from_utf8_lossy(&late_error.body),
-    );
+    for channel in [121, 122] {
+        let terminal = frames
+            .iter()
+            .find(|frame| frame.header.channel == channel && frame.header.corr == 950)
+            .expect("reclaimed permission terminal");
+        assert_error_frame(terminal, channel, 950, "route_reclaimed");
+        assert_eq!(terminal.header.epoch, 1);
+    }
     (session, root_dir, frames, late_error)
 }
 
@@ -7675,8 +7281,8 @@ async fn drive_deleted_root_reclaim_goodbyes_daemon(input: FakeDaemonInput) {
         .unwrap();
     let last_terminal = frames
         .iter()
-        .rposition(|frame| frame.header.ty == FrameType::StreamEnd)
-        .expect("held stream terminal");
+        .rposition(|frame| frame.header.ty == FrameType::Error && frame.header.corr == 950)
+        .expect("held permission terminal");
     assert!(
         last_terminal < first_goodbye,
         "all held terminals must precede route closure"
@@ -7692,7 +7298,7 @@ async fn drive_deleted_root_reclaim_goodbyes_daemon(input: FakeDaemonInput) {
         1000,
         root_dir.path(),
         "runner",
-        "session-reclaimed-121",
+        "elicitation-session-121",
         Some(Principal::Direct),
         minimal_bind_doc(),
     )
@@ -7723,11 +7329,8 @@ async fn drive_deleted_root_reclaim_goodbyes_daemon(input: FakeDaemonInput) {
 /// request's route, so a request the module stops tracking without such a frame
 /// holds the drain open and is invisible to the module's census.
 ///
-/// The mix mirrors a busy module: held bg_events streams on many routes, three of
-/// them on a project root that is deleted and reclaimed while its routes stay
-/// bound at the daemon, two long `wait: true` bash calls, a pending permission
-/// ask, and a tool call the client cancelled. After `module.draining` every
-/// credit must close, each exactly once.
+/// Live and reclaimed routes hold permission asks while two foreground waits
+/// and a cancelled call also own credits. The drain must answer each credit once.
 async fn drive_module_draining_closes_every_daemon_credit_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {
         mut stream,
@@ -7743,9 +7346,9 @@ async fn drive_module_draining_closes_every_daemon_credit_daemon(input: FakeDaem
     const WAIT_CHANNELS: [u16; 2] = [1, 6];
     const ASK_CHANNEL: u16 = 2;
     const CANCEL_CHANNEL: u16 = 3;
-    const LIVE_BG_CHANNELS: [u16; 6] = [101, 102, 103, 104, 105, 106];
-    const RECLAIMED_BG_CHANNELS: [u16; 3] = [121, 122, 123];
-    const BG_CORR: u64 = 950;
+    const LIVE_ASK_CHANNELS: [u16; 6] = [101, 102, 103, 104, 105, 106];
+    const RECLAIMED_ASK_CHANNELS: [u16; 3] = [121, 122, 123];
+    const PARALLEL_ASK_CORR: u64 = 950;
     const ASK_CORR: u64 = 951;
     const CANCEL_CORR: u64 = 952;
     const WAIT_CORRS: [u64; 2] = [953, 954];
@@ -7772,23 +7375,23 @@ async fn drive_module_draining_closes_every_daemon_credit_daemon(input: FakeDaem
     bind_untrusted_elicitation_route(&mut stream, ASK_CHANNEL, 20, &root1).await;
     send_route_bind_with_session(&mut stream, CANCEL_CHANNEL, 30, &root2, "session-cancel").await;
     expect_route_bind_ack(&mut stream, 30).await;
-    for channel in LIVE_BG_CHANNELS {
-        let session = format!("session-live-{channel}");
-        send_route_bind_with_session(&mut stream, channel, u64::from(channel), &root1, &session)
+    for (channels, root) in [
+        (&LIVE_ASK_CHANNELS[..], &root1),
+        (&RECLAIMED_ASK_CHANNELS[..], &reclaimed_root),
+    ] {
+        for &channel in channels {
+            bind_untrusted_elicitation_route(&mut stream, channel, u64::from(channel), root).await;
+            send_tool_call(
+                &mut stream,
+                channel,
+                PARALLEL_ASK_CORR,
+                "bash",
+                json!({"command": touch_command(&root.join("parallel-ask-must-not-run"))}),
+            )
             .await;
-        expect_route_bind_ack(&mut stream, u64::from(channel)).await;
-    }
-    for channel in RECLAIMED_BG_CHANNELS {
-        let session = format!("session-reclaimed-{channel}");
-        send_route_bind_with_session(
-            &mut stream,
-            channel,
-            u64::from(channel),
-            &reclaimed_root,
-            &session,
-        )
-        .await;
-        expect_route_bind_ack(&mut stream, u64::from(channel)).await;
+            ledger.open(channel, PARALLEL_ASK_CORR, "parallel permission ask");
+            expect_bash_elicitation_request(&mut stream, channel, "touch").await;
+        }
     }
 
     // A pending permission ask on the untrusted route.
@@ -7816,17 +7419,7 @@ async fn drive_module_draining_closes_every_daemon_credit_daemon(input: FakeDaem
     .await;
     ledger.open(CANCEL_CHANNEL, CANCEL_CORR, "cancelled tool call");
     state.wait_until("cancelled call started", |inner| inner.heavy_started);
-    send_bg_events_cancel(&mut stream, CANCEL_CHANNEL, CANCEL_CORR).await;
-
-    // Held bg_events streams, on live routes and on the root about to go.
-    for channel in LIVE_BG_CHANNELS {
-        send_bg_events_subscribe(&mut stream, channel, BG_CORR).await;
-        ledger.open(channel, BG_CORR, "bg_events on a live root");
-    }
-    for channel in RECLAIMED_BG_CHANNELS {
-        send_bg_events_subscribe(&mut stream, channel, BG_CORR).await;
-        ledger.open(channel, BG_CORR, "bg_events on a reclaimed root");
-    }
+    send_request_cancel(&mut stream, CANCEL_CHANNEL, CANCEL_CORR).await;
     pump_daemon_credits(
         &mut stream,
         &mut ledger,
@@ -8050,19 +7643,13 @@ async fn drive_module_draining_answers_stuck_bash_wait_daemon(input: FakeDaemonI
     assert_eq!(read.header.ty, FrameType::Response);
     assert_eq!(read.header.corr, READ_CORR);
 
-    // The command was detached, not killed, and its completion is delivered.
+    // The command detaches without losing its terminal status.
     assert!(!done.exists(), "the command should still be running");
     std::fs::write(&release, b"release").expect("release stuck wait command");
     wait_for_file(&done, "detached bash completion sentinel").await;
-    drain_bg_completions_until(
-        &mut stream,
-        WAIT_CHANNEL,
-        1200,
-        std::slice::from_ref(&task_id),
-        250,
-        1199,
-    )
-    .await;
+    let status = wait_for_bash_completion(&mut stream, WAIT_CHANNEL, 1200, "", &task_id).await;
+    assert_eq!(status["task_id"], task_id);
+    assert_eq!(status["exit_code"], 0);
 
     // The wait task's own late answer must not produce a second terminal.
     let late_deadline = Instant::now() + Duration::from_millis(500);
@@ -8086,6 +7673,7 @@ async fn drive_client_cancel_answers_held_bash_wait_daemon(input: FakeDaemonInpu
         mut stream,
         root1,
         lifecycle_events,
+        executor,
         ..
     } = open_fake_daemon_session(input).await;
     let mut lifecycle_events = lifecycle_events.expect("lifecycle probe installed");
@@ -8121,7 +7709,7 @@ async fn drive_client_cancel_answers_held_bash_wait_daemon(input: FakeDaemonInpu
     .await;
 
     let cancelled_at = Instant::now();
-    send_bg_events_cancel(&mut stream, WAIT_CHANNEL, WAIT_CORR).await;
+    send_request_cancel(&mut stream, WAIT_CHANNEL, WAIT_CORR).await;
     let deadline = cancelled_at + TERMINAL_BOUND;
     let answer = loop {
         let Some(frame) =
@@ -8149,51 +7737,24 @@ async fn drive_client_cancel_answers_held_bash_wait_daemon(input: FakeDaemonInpu
     assert!(body.contains("cancelled"), "cancel answer body: {body}");
     assert!(!done.exists(), "the command should still be running");
 
-    // The command ran to completion as a background task, and its completion
-    // is delivered to the session.
+    // Read the cancelled call's task by ID on the same route after it exits.
+    let root = ProjectRootId::from_path(&root1).unwrap();
+    let ctx = executor.actor_context(&root).expect("bound root actor");
+    let task = ctx
+        .bash_background()
+        .list(0)
+        .into_iter()
+        .find(|snapshot| snapshot.info.command.contains("cancel-wait-done"))
+        .expect("cancelled call's registered task");
     std::fs::write(&release, b"release").expect("release cancelled wait command");
     wait_for_file(&done, "cancelled wait's command completion sentinel").await;
-    let mut delivered = None;
-    for attempt in 0_u64..100 {
-        let corr = 1400 + attempt;
-        send_tool_call(
-            &mut stream,
-            WAIT_CHANNEL,
-            corr,
-            "bash_drain_completions",
-            json!({}),
-        )
-        .await;
-        let frame = read_frame_timeout(&mut stream, "drain completions").await;
-        assert_eq!(
-            frame.header.corr, corr,
-            "unexpected frame after cancel: {:?}",
-            frame.header
-        );
-        let response = tool_response_json(&frame);
-        delivered = response["bg_completions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|completion| {
-                completion["command"]
-                    .as_str()
-                    .is_some_and(|command| command.contains("cancel-wait-done"))
-            })
-            .cloned();
-        if delivered.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let delivered = delivered.expect("the cancelled wait's command never delivered a completion");
-    assert_eq!(delivered["exit_code"], 0, "completion: {delivered}");
+    let status =
+        wait_for_bash_completion(&mut stream, WAIT_CHANNEL, 1400, "", &task.info.task_id).await;
+    assert_eq!(status["task_id"], task.info.task_id);
+    assert_eq!(status["exit_code"], 0, "completion: {status}");
     send_connection_goodbye(&mut stream).await;
 }
 
-/// Ending a subscription on drain must not lose a completion that was queued
-/// before it: the completion stays in the registry and a fresh subscription's
-/// drain still returns it.
 fn minimal_bind_doc() -> Value {
     json!({
         "indexes": { "trigram": false, "semantic": false, "callgraph": false },
@@ -10655,23 +10216,7 @@ async fn send_tool_call_epoch(
     .await;
 }
 
-async fn send_bg_events_subscribe(stream: &mut tokio::net::TcpStream, channel: u16, corr: u64) {
-    send_frame(
-        stream,
-        Frame::build(
-            FrameType::Request,
-            Flags::new(false, Priority::Interactive, false),
-            channel,
-            1,
-            corr,
-            serde_json::to_vec(&json!({ "op": "bg_events" })).expect("bg_events body"),
-        )
-        .expect("bg_events subscribe frame"),
-    )
-    .await;
-}
-
-async fn send_bg_events_cancel(stream: &mut tokio::net::TcpStream, channel: u16, corr: u64) {
+async fn send_request_cancel(stream: &mut tokio::net::TcpStream, channel: u16, corr: u64) {
     send_frame(
         stream,
         Frame::build(
@@ -10682,7 +10227,7 @@ async fn send_bg_events_cancel(stream: &mut tokio::net::TcpStream, channel: u16,
             corr,
             Vec::new(),
         )
-        .expect("bg_events cancel frame"),
+        .expect("cancel request frame"),
     )
     .await;
 }
@@ -10770,102 +10315,6 @@ async fn read_any_frame_until(
         Ok(Err(error)) => panic!("read frame for {label}: {error}"),
         Err(_) => None,
     }
-}
-
-fn is_expected_bg_event_stream_data(frame: &Frame, channel: u16, corr: u64) -> bool {
-    if frame.header.ty != FrameType::StreamData {
-        return false;
-    }
-    assert_eq!(
-        frame.header.channel, channel,
-        "unexpected StreamData channel"
-    );
-    assert_eq!(frame.header.corr, corr, "unexpected StreamData corr");
-    let body: Value = serde_json::from_slice(&frame.body).expect("bg_events StreamData body");
-    assert_eq!(body.get("op").and_then(Value::as_str), Some("bg_events"));
-    true
-}
-
-fn assert_no_bg_events_terminal(frame: &Frame, channel: u16, corr: u64, label: &str) {
-    if frame.header.channel == channel
-        && frame.header.corr == corr
-        && matches!(
-            frame.header.ty,
-            FrameType::Response | FrameType::Error | FrameType::StreamEnd
-        )
-    {
-        panic!(
-            "bg_events subscribe ended while waiting for {label}: {:?}",
-            frame.header
-        );
-    }
-}
-
-async fn read_tool_response_allowing_bg_events(
-    stream: &mut tokio::net::TcpStream,
-    corr: u64,
-    bg_channel: u16,
-    bg_corr: u64,
-    label: &str,
-) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let frame = read_any_frame_until(stream, deadline, label)
-            .await
-            .unwrap_or_else(|| panic!("timed out waiting for {label}"));
-        if is_expected_bg_event_stream_data(&frame, bg_channel, bg_corr) {
-            continue;
-        }
-        assert_no_bg_events_terminal(&frame, bg_channel, bg_corr, label);
-        match frame.header.ty {
-            FrameType::Push => {}
-            FrameType::Response if frame.header.corr == corr => return tool_response_json(&frame),
-            other => panic!("unexpected frame while waiting for {label}: {other:?}"),
-        }
-    }
-}
-
-async fn drain_bg_completions_until(
-    stream: &mut tokio::net::TcpStream,
-    channel: u16,
-    first_corr: u64,
-    expected_task_ids: &[String],
-    bg_channel: u16,
-    bg_corr: u64,
-) -> Value {
-    let expected: HashSet<String> = expected_task_ids.iter().cloned().collect();
-    let mut last_response = Value::Null;
-    for attempt in 0_u64..300 {
-        let corr = first_corr + attempt;
-        send_tool_call(stream, channel, corr, "bash_drain_completions", json!({})).await;
-        let response = read_tool_response_allowing_bg_events(
-            stream,
-            corr,
-            bg_channel,
-            bg_corr,
-            "drain bg completions",
-        )
-        .await;
-        let seen: HashSet<String> = response["bg_completions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|completion| {
-                completion
-                    .get("task_id")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-            })
-            .collect();
-        if expected.is_subset(&seen) {
-            return response;
-        }
-        last_response = response;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!(
-        "bg completions never contained expected task ids: {expected:?}; last response: {last_response:?}"
-    );
 }
 
 fn tool_result_body(frame: &Frame) -> Value {
@@ -11111,55 +10560,6 @@ fn assert_untrusted_tool_error(frame: &Frame, message_fragment: &str, label: &st
     );
 }
 
-/// Wait until a finished bg task's completion is actually attached in-band to a
-/// tool response, then return.
-///
-/// `wait_for_bash_completion` returns as soon as `bash_status` reports the task
-/// terminal, but a task's status flips terminal (under the task state lock)
-/// slightly BEFORE its completion is enqueued into the drainable queue: the
-/// enqueue runs after the lock releases and does heavy work (terminal render,
-/// token counting, DB write). So the in-band `bg_completions` mirror on the next
-/// tool response is EVENTUAL, not immediate — the reliable `BashCompleted` push
-/// is the immediate delivery path. A consumer that reads the very next response
-/// after observing terminal status can therefore see the mirror appear one
-/// response later (the window widens on slow/loaded runners). `bash_status` is
-/// excluded from finalizer attachment, so deliverability can only be observed
-/// via a non-status tool call. Poll fast reads until the mirror carries this
-/// task; the deadline is only an outer hang catch.
-async fn settle_until_bg_completion(
-    stream: &mut tokio::net::TcpStream,
-    channel: u16,
-    first_corr: u64,
-    task_id: &str,
-) {
-    let hang_deadline = Instant::now() + Duration::from_secs(30);
-    let mut attempt = 0_u64;
-    loop {
-        assert!(
-            Instant::now() < hang_deadline,
-            "bg completion for {task_id} never became in-band deliverable"
-        );
-        let corr = first_corr + attempt;
-        send_tool_call(stream, channel, corr, "echo", json!({ "case": "fast" })).await;
-        let frame = read_frame_timeout(stream, "bg-completion settle read").await;
-        assert_eq!(frame.header.corr, corr);
-        let response = tool_response_json(&frame);
-        let attached = response
-            .get("bg_completions")
-            .and_then(Value::as_array)
-            .is_some_and(|completions| {
-                completions.iter().any(|completion| {
-                    completion.get("task_id").and_then(Value::as_str) == Some(task_id)
-                })
-            });
-        if attached {
-            return;
-        }
-        attempt = attempt.saturating_add(1);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
 async fn wait_for_bash_completion(
     stream: &mut tokio::net::TcpStream,
     channel: u16,
@@ -11208,27 +10608,6 @@ fn assert_no_finalizer_fields(response: &Value) {
     assert!(
         response.get("bg_completions").is_none(),
         "skip-list response should not carry bg_completions: {response:?}"
-    );
-}
-
-fn assert_bg_completion(response: &Value, task_id: &str) {
-    assert_bg_completion_matching(response, task_id, "subc-bg-completion");
-}
-
-fn assert_bg_completion_matching(response: &Value, task_id: &str, command_contains: &str) {
-    let completions = response["bg_completions"]
-        .as_array()
-        .unwrap_or_else(|| panic!("expected bg_completions on response: {response:?}"));
-    assert!(
-        completions.iter().any(|completion| {
-            completion.get("task_id").and_then(Value::as_str) == Some(task_id)
-                && completion.get("status").and_then(Value::as_str) == Some("completed")
-                && completion
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|command| command.contains(command_contains))
-        }),
-        "expected completion for task {task_id} (command ~ {command_contains}), got {completions:?}"
     );
 }
 

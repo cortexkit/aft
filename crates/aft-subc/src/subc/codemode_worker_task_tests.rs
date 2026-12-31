@@ -250,7 +250,7 @@ fn extend_timeout_on_unstamped_plugin_route_uses_task_scope_not_grant_scope() {
 
 #[tokio::test]
 async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_completes() {
-    let mut f = fixture();
+    let f = fixture();
     let completion_gate = BackgroundCompletionGate::new(f.root.as_path());
     save_catalog(&f, &f.worker);
     let effective = match admit(&f) {
@@ -477,24 +477,6 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
         }
     }
 
-    f.routes.insert(route_key(2, 1), f.worker.clone());
-    f.routes.insert(route_key(3, 1), other_session);
-    f.routes.insert(route_key(4, 1), other_principal);
-    let root_channels = HashMap::from([(f.root.clone(), f.routes.keys().copied().collect())]);
-    let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(8);
-    let result = fan_out_reliable_push_frame(
-        &writer_tx,
-        &DispatchPathMetrics::new(),
-        &f.routes,
-        &root_channels,
-        &SessionIdentities::default(),
-        &mut RetryBuffer::new(),
-        &mut PushBuffer::default(),
-        &f.root,
-        &completion,
-        None,
-    );
-    assert_eq!(result.matched_channels, 0);
     let notice_metadata = f
         .ctx
         .bash_background()
@@ -502,12 +484,13 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
         .expect("notice task must remain registered");
     assert!(
         !notice_metadata.completion_delivered,
-        "task observations or fan-out consumed completion before notice offer"
+        "task observations consumed completion before notice offer"
     );
-    assert!(super::super::runner_notices::enqueue(
-        f.ctx.bash_background().clone(),
-        completion.clone()
-    ));
+    let metrics = DispatchPathMetrics::new();
+    metrics
+        .completion_delivery
+        .keep_registry(f.root.clone(), f.ctx.bash_background());
+    process_reliable_push_frame(&metrics, &f.routes, f.root.clone(), completion);
     let notice = capture
         .receiver
         .recv_timeout(Duration::from_secs(30))
@@ -517,31 +500,5 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
         notice.request["params"]["delivery"],
         json!(["tool_result", "steer"])
     );
-    assert!(
-        writer_rx.try_recv().is_err(),
-        "runner and foreign routes receive no completion frames"
-    );
-    let subs = HashMap::from([
-        (
-            (f.root.clone(), expected.clone()),
-            HashSet::from([route_key(2, 1)]),
-        ),
-        (
-            (f.root.clone(), f.routes[&route_key(4, 1)].task_identity()),
-            HashSet::from([route_key(4, 1)]),
-        ),
-    ]);
-    let mut wakes = HashMap::new();
-    arm_durable_bg_wake(
-        &DispatchPathMetrics::new(),
-        &subs,
-        &mut wakes,
-        &mut HashMap::new(),
-        f.root.clone(),
-        expected.session.clone(),
-        Some(expected),
-    );
-    assert!(wakes.contains_key(&route_key(2, 1)));
-    assert!(!wakes.contains_key(&route_key(4, 1)));
     f.ctx.bash_background().shutdown();
 }

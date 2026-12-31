@@ -1965,40 +1965,6 @@ fn bash_deadline_watchdog_logs_unanswered_calls_until_actual_write() {
 }
 
 #[test]
-fn subscription_streams_do_not_get_unary_deadline_warnings() {
-    use std::cell::RefCell;
-
-    let metrics = super::DispatchPathMetrics::new();
-    let now = super::Instant::now();
-    let request = |corr, body: serde_json::Value| {
-        crate::subc::Frame::build_with_version(
-            crate::subc::PROTOCOL_VERSION,
-            crate::subc::FrameType::Request,
-            crate::subc::control_flags(),
-            24,
-            1,
-            corr,
-            serde_json::to_vec(&body).unwrap(),
-        )
-        .unwrap()
-    };
-    let subscription = request(1187, serde_json::json!({"op": "bg_events"}));
-    let unary = request(1188, serde_json::json!({"name": "configure"}));
-    metrics.tool_received(&subscription, now);
-    metrics.tool_received(&unary, now);
-
-    let lines = RefCell::new(Vec::new());
-    let sink = |line: &str| lines.borrow_mut().push(line.to_string());
-    metrics.warn_unanswered_tools_with(now + super::Duration::from_secs(26), &sink);
-
-    assert_eq!(lines.borrow().len(), 1);
-    assert!(lines.borrow()[0].contains("corr=1188"));
-    assert!(!lines.borrow()[0].contains("corr=1187"));
-    metrics.warn_unanswered_tools_with(now + super::Duration::from_secs(52), &sink);
-    assert_eq!(lines.borrow().len(), 1, "unary calls warn only once");
-}
-
-#[test]
 fn bash_watch_deadline_warning_uses_its_effective_wait_and_grace() {
     use std::cell::RefCell;
 

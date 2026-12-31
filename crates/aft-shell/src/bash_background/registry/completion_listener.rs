@@ -35,19 +35,6 @@ impl BgTaskRegistry {
     }
 
     #[doc(hidden)]
-    pub fn pending_completion_ids(&self) -> HashMap<String, HashSet<String>> {
-        let mut ids: HashMap<String, HashSet<String>> = HashMap::new();
-        if let Ok(completions) = self.inner.completions.lock() {
-            for completion in completions.iter() {
-                ids.entry(completion.session_id.clone())
-                    .or_default()
-                    .insert(completion.task_id.clone());
-            }
-        }
-        ids
-    }
-
-    #[doc(hidden)]
     pub fn pending_ingress_completions(&self, budget: usize) -> Option<Vec<BgCompletion>> {
         let queue = self.inner.completions.try_lock().ok()?;
         Some(

@@ -21,17 +21,7 @@ fn legacy_maintenance_pass(
             .cmp(&last(right))
             .then_with(|| left.as_path().cmp(right.as_path()))
     });
-    admit_maintenance_jobs(
-        order,
-        roots,
-        None,
-        &HashMap::new(),
-        &BgWakePending::new(),
-        budget,
-        binds,
-        limits,
-        tails_in_flight,
-    )
+    admit_maintenance_jobs(order, roots, None, budget, binds, limits, tails_in_flight)
 }
 
 fn current_maintenance_pass(
@@ -40,15 +30,7 @@ fn current_maintenance_pass(
     binds: &HashSet<ProjectRootId>,
     limits: ConfigureTailLimits,
 ) -> (Vec<(ProjectRootId, MaintenanceDrainKind)>, bool) {
-    due_maintenance_jobs_with_tail_limits(
-        roots,
-        None,
-        &HashMap::new(),
-        &BgWakePending::new(),
-        budget,
-        binds,
-        limits,
-    )
+    due_maintenance_jobs_with_tail_limits(roots, None, budget, binds, limits)
 }
 
 fn checkouts(dir: &std::path::Path, count: usize) -> Vec<ProjectRootId> {

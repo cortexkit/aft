@@ -805,141 +805,6 @@ impl BgTaskRegistry {
         }
     }
 
-    pub fn unacked_wake_keys(&self) -> HashSet<String> {
-        let mut keys = self
-            .inner
-            .completions
-            .lock()
-            .map(|completions| {
-                completions
-                    .iter()
-                    .map(|completion| {
-                        format!(
-                            "completion\0{}\0{}",
-                            completion.session_id, completion.task_id
-                        )
-                    })
-                    .collect::<HashSet<_>>()
-            })
-            .unwrap_or_default();
-        let Some((harnesses, pool)) = self.db_seen_harnesses_and_pool() else {
-            return keys;
-        };
-        let Ok(conn) = pool.lock() else {
-            return keys;
-        };
-        for harness in &harnesses {
-            if let Ok(rows) = crate::db::bash_watches::list_bash_pattern_watches(&conn, harness) {
-                keys.extend(rows.into_iter().filter(|row| row.pending_match).map(|row| {
-                    format!(
-                        "match\0{}\0{}\0{}",
-                        row.session_id, row.task_id, row.watch_id
-                    )
-                }));
-            }
-            if let Ok(rows) = list_delivery_gaps(&conn, harness, None) {
-                keys.extend(rows.into_iter().map(|row| {
-                    format!(
-                        "match\0{}\0{}\0{}",
-                        row.session_id, row.task_id, row.watch_id
-                    )
-                }));
-            }
-        }
-        keys
-    }
-
-    pub fn unacked_wake_count_for_session(&self, session_id: Option<&str>) -> usize {
-        let completion_count = self
-            .inner
-            .completions
-            .lock()
-            .map(|completions| {
-                completions
-                    .iter()
-                    .filter(|completion| completion_matches_session(completion, session_id))
-                    .count()
-            })
-            .unwrap_or(1);
-        if let (Some(session_id), Some(identity)) =
-            (session_id, super::super::TaskIdentity::current())
-        {
-            return completion_count.saturating_add(
-                self.pending_pattern_matches_for_caller(session_id, Some(&identity))
-                    .len(),
-            );
-        }
-        // A session's watches live under its own harness; the root-wide count
-        // covers every harness seen on this root.
-        let db = match session_id {
-            Some(session_id) => self
-                .db_harness_and_pool_for_session(session_id)
-                .map(|(harness, pool)| (vec![harness], pool)),
-            None => self.db_seen_harnesses_and_pool(),
-        };
-        let Some((harnesses, pool)) = db else {
-            return completion_count;
-        };
-        let Ok(conn) = pool.lock() else {
-            return completion_count.saturating_add(1);
-        };
-        let pending_matches = harnesses.iter().try_fold(0usize, |total, harness| {
-            let count = match session_id {
-                Some(session_id) => {
-                    crate::db::bash_watches::count_pending_bash_pattern_watches_for_session(
-                        &conn, harness, session_id,
-                    )
-                }
-                None => crate::db::bash_watches::count_pending_bash_pattern_watches(&conn, harness),
-            }?;
-            Ok::<_, rusqlite::Error>(total.saturating_add(count))
-        });
-        completion_count.saturating_add(pending_matches.unwrap_or(1))
-    }
-
-    pub fn has_unacked_wakes_for_session(&self, session_id: &str) -> bool {
-        self.unacked_wake_count_for_session(Some(session_id)) > 0
-    }
-
-    pub fn has_unacked_wakes_for_identity(&self, identity: &super::super::TaskIdentity) -> bool {
-        self.inner.completions.lock().map_or(true, |completions| {
-            completions.iter().any(|completion| {
-                completion.session_id == identity.session
-                    && completion
-                        .launching_identity
-                        .as_ref()
-                        .is_none_or(|owner| owner == identity)
-            })
-        }) || !self
-            .pending_pattern_matches_for_identity(identity)
-            .is_empty()
-    }
-
-    pub fn stuck_pending_watches_for_session(
-        &self,
-        session_id: &str,
-        older_than: Duration,
-    ) -> Vec<(String, String, u64)> {
-        let Some((harness, pool)) = self.db_harness_and_pool_for_session(session_id) else {
-            return Vec::new();
-        };
-        let Ok(conn) = pool.lock() else {
-            return Vec::new();
-        };
-        let now = unix_millis();
-        let minimum_age_ms = older_than.as_millis().min(u128::from(u64::MAX)) as u64;
-        crate::db::bash_watches::list_bash_pattern_watches_for_session(&conn, &harness, session_id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|row| row.pending_match && self.holds_registered_task(&row.task_id))
-            .filter_map(|row| {
-                let created_at = u64::try_from(row.created_at).ok()?;
-                let age_ms = now.saturating_sub(created_at);
-                (age_ms >= minimum_age_ms).then_some((row.task_id, row.watch_id, age_ms))
-            })
-            .collect()
-    }
-
     /// Consume a terminal result returned directly to its originating session,
     /// without treating a running-status poll or a foreign observation as ack.
     pub fn ack_terminal_result_for_session(&self, task_id: &str, session_id: &str) {
@@ -1142,30 +1007,11 @@ impl BgTaskRegistry {
         });
     }
 
-    pub fn runner_completion_delivery_cutover(&self) -> Result<u64, String> {
-        self.inner
-            .runner_completion_delivery_cutover
-            .get()
-            .copied()
-            .ok_or_else(|| "runner completion delivery cutover is not initialized".into())
-    }
-
-    /// Whether the task's result was acknowledged; `None` for an unknown task.
-    /// Unlike [`Self::runner_completion_state`] this never reads a file, so the
-    /// frame loop may ask it for any task.
     pub fn completion_is_delivered(&self, task_id: &str) -> Option<bool> {
         if self.compact_task(task_id).is_some() {
             return Some(true);
         }
         Some(self.runner_completion_state(task_id)?.completion_delivered)
-    }
-
-    pub fn completion_finished_at(&self, task_id: &str) -> Option<u64> {
-        if let Some(entry) = self.compact_task(task_id) {
-            return entry.finished_at;
-        }
-        self.runner_completion_state(task_id)?
-            .completion_finished_at
     }
 
     pub fn runner_completion_state(&self, task_id: &str) -> Option<BashDrainReplyState> {

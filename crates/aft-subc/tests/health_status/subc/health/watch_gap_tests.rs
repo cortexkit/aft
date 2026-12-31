@@ -38,12 +38,11 @@ fn retry_overflow_health_keeps_evictions_separate_and_clears_after_ack() {
     upsert_delivery_gap(&conn, &row).unwrap();
     let (gaps, missing, uncertain) = watch_gap_health_for(&conn);
     assert_eq!((gaps, missing, uncertain), (1, 1, false));
-    let health = aft_subc::testing::health_status::health_from_census(gaps, missing, uncertain, 0);
+    let health = aft_subc::testing::health_status::health_from_census(gaps, missing, uncertain);
     assert_eq!(health["status"], "degraded");
     assert_eq!(health["reason"], "retry_overflow");
     assert_eq!(health["outstanding_watch_gaps"], 1);
     assert_eq!(health["known_missing_occurrences"], 1);
-    assert!(health["evicted_transport_copies_total"].is_u64());
     acknowledge_delivery(
         &conn,
         "opencode",
@@ -56,12 +55,12 @@ fn retry_overflow_health_keeps_evictions_separate_and_clears_after_ack() {
     .unwrap();
     delete_delivery_gap(&conn, "opencode", "session", "task", "watch").unwrap();
     let (gaps, missing, uncertain) = watch_gap_health_for(&conn);
-    let cleared = aft_subc::testing::health_status::health_from_census(gaps, missing, uncertain, 0);
+    let cleared = aft_subc::testing::health_status::health_from_census(gaps, missing, uncertain);
     assert_eq!(cleared["status"], "ok");
     assert!(cleared["reason"].is_null());
     assert_eq!(cleared["outstanding_watch_gaps"], 0);
     assert_eq!(cleared["known_missing_occurrences"], 0);
-    let unconfirmed = aft_subc::testing::health_status::health_from_census(0, 0, true, 1);
+    let unconfirmed = aft_subc::testing::health_status::health_from_census(0, 0, true);
     assert_eq!(unconfirmed["status"], "degraded");
     assert_eq!(unconfirmed["reason"], "watch_gap_persistence_unconfirmed");
 }

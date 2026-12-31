@@ -1528,57 +1528,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frame_loop_answers_ping_while_watch_diagnostic_database_is_locked() {
-        use super::super::*;
-        let (storage, root) = test_support::test_root("watch-diagnostic-disk-lock");
-        let ctx = Arc::new(crate::test_context(
-            Box::new(crate::parser::TreeSitterProvider::new()),
-            crate::config::Config {
-                project_root: Some(root.as_path().into()),
-                storage_dir: Some(storage.path().join("storage")),
-                ..Default::default()
-            },
-        ));
-        ctx.set_harness(crate::harness::Harness::Opencode);
-        let db = Arc::new(crate::db::DbMutex::new(
-            crate::db::open(&storage.path().join("aft.db")).unwrap(),
-        ));
-        ctx.bash_background().set_db_pool(Arc::clone(&db));
-        let executor = Arc::new(Executor::new());
-        assert!(executor.register_actor(root.clone(), ctx));
-        let metrics = Arc::new(DispatchPathMetrics::new());
-        let mut subscriptions = BgSubsBySession::new();
-        subscriptions.insert(
-            (
-                root.clone(),
-                crate::subc::test_support::route_identity(&root, "watch-session").task_identity(),
-            ),
-            HashSet::from([route_key(125, 1)]),
-        );
-        let held = db.lock().unwrap();
-        let mut fixture = FrameLoopFixture::start_with_turn_hook(
-            Arc::new(|| {}),
-            Some(Arc::new(move || {
-                metrics.warn_stuck_pending_watches(&executor, &subscriptions);
-            })),
-        )
-        .await;
-        fixture.send_ping(891).await;
-        // The lock stays held until the read ends, so a frame loop that waits
-        // on it never answers. A generous bound still proves that, without
-        // failing when a loaded runner takes longer than one stall threshold.
-        let reply =
-            tokio::time::timeout(Duration::from_secs(30), read_frame(&mut fixture.daemon)).await;
-        drop(held);
-        fixture.finish();
-        let pong = reply
-            .expect("frame loop waited on the watch diagnostic's SQLite mutex")
-            .unwrap()
-            .unwrap();
-        assert_eq!((pong.header.ty, pong.header.corr), (FrameType::Pong, 891));
-    }
-
-    #[tokio::test]
     async fn stalled_turn_work_snapshot_names_entry_without_waiting_for_loop() {
         let (parked_tx, parked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();

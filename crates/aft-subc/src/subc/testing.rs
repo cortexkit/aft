@@ -278,17 +278,16 @@ pub mod health_status {
         insert_lifecycle_metrics, memory_census_deadline, memory_rollup_metrics,
         ordinary_ready_health_root, pending_bind_breadcrumb, progressing_health_root,
         reduce_health_root_details, refresh_metrics_bytes, render_cold_build_limiter_census,
-        route_bind_deadline_refusal, take_bg_observability_logs_for_test,
-        take_interactive_occupancy_logs_for_test, wait_for_next_rollup,
-        warn_slow_running_interactive_jobs_after, with_data_store_failures, BgEventKind,
+        route_bind_deadline_refusal, take_interactive_occupancy_logs_for_test,
+        wait_for_next_rollup, warn_slow_running_interactive_jobs_after, with_data_store_failures,
         BindAckLatencies, DataStoreFailedRoots, DeferredBashWaitGuard, DeletedTaskRetention,
         DispatchPathMetrics, HealthDiagnosticRollup, HealthRollupCache, HealthRollupWorker,
-        ReapBlockerCensus, RollupWake, UnboundRetention, ALLOCATOR_SLACK_KIND,
-        BG_OBSERVABILITY_INTERVAL, BIND_ACK_WINDOW, EXECUTOR_SCHEDULER_CONTENTION_DETAIL,
-        HEALTH_BUILD_STALL_MS, HEALTH_DATA_STORE_FAILED_DETAIL_BYTES,
-        HEALTH_DATA_STORE_FAILED_NAMED, HEALTH_METRICS_BUDGET_BYTES, HEALTH_PROJECT_BUDGET_BYTES,
-        HEALTH_PROJECT_FIELDS, HEALTH_REPLY_HARD_LIMIT_BYTES, HEALTH_ROOT_DETAIL_CAP,
-        HEALTH_SIZE_WORK, MEMORY_CENSUS_REPLY_MARGIN,
+        ReapBlockerCensus, RollupWake, UnboundRetention, ALLOCATOR_SLACK_KIND, BIND_ACK_WINDOW,
+        EXECUTOR_SCHEDULER_CONTENTION_DETAIL, HEALTH_BUILD_STALL_MS,
+        HEALTH_DATA_STORE_FAILED_DETAIL_BYTES, HEALTH_DATA_STORE_FAILED_NAMED,
+        HEALTH_METRICS_BUDGET_BYTES, HEALTH_PROJECT_BUDGET_BYTES, HEALTH_PROJECT_FIELDS,
+        HEALTH_REPLY_HARD_LIMIT_BYTES, HEALTH_ROOT_DETAIL_CAP, HEALTH_SIZE_WORK,
+        MEMORY_CENSUS_REPLY_MARGIN,
     };
     pub use super::super::health::{
         contention::{root_health_rollup_state, SNAPSHOT_CONTENTION_DEGRADED_AFTER},
@@ -313,8 +312,7 @@ pub mod health_status {
     pub mod push {
         pub use super::super::super::push::{
             drain_lossy_push_batch, drain_lossy_push_batch_with_hook, enqueue_lossy_push_frame,
-            fan_out_lossy_push_frame, process_lossy_push_envelope_batch, CompletedTaskIds,
-            LossyOverflow,
+            process_lossy_push_envelope_batch, LossyOverflow,
         };
         pub use super::super::super::route_test_fixtures::progress_routes;
     }

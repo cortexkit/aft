@@ -1046,7 +1046,7 @@ fn personal_trial_non_allow_replies_and_cancel_never_write() {
             )
             .await;
             let (corr, _) = question(&mut stream).await;
-            send_bg_events_cancel(&mut stream, CH, 431).await;
+            send_request_cancel(&mut stream, CH, 431).await;
             let mut saw_cancel = false;
             let mut saw_terminal = false;
             for _ in 0..2 {

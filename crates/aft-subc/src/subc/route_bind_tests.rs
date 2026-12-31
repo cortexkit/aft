@@ -115,7 +115,6 @@ async fn route_bind_ack_precedes_route_egress_in_writer_queue() {
         made_tool_call: AtomicBool::new(false),
         run_owner: None,
     }));
-    let replay_key = push::ReplayKey::from_identity(&identity);
     let completion = RouteBindCompletion {
         route,
         identity,
@@ -135,7 +134,7 @@ async fn route_bind_ack_precedes_route_egress_in_writer_queue() {
         route,
         PendingBind {
             ack_publication: None,
-            bind_root_id: root,
+            bind_root_id: root.clone(),
             inserted_new_actor: false,
             cancelled: false,
             configure_request_id: "subc-bind-7".to_string(),
@@ -150,10 +149,15 @@ async fn route_bind_ack_precedes_route_egress_in_writer_queue() {
         },
     )]);
     let mut installed_route_epochs = HashMap::from([(route.channel, route.epoch)]);
-    let mut push_buffer = PushBuffer::default();
-    push_buffer
-        .queue(&replay_key)
-        .push_back(completion_frame("b2-replay"));
+    let mut progress =
+        crate::protocol::ProgressFrame::new("post-bind", ProgressKind::Stdout, "running");
+    progress.origin = Some(crate::protocol::ProgressOrigin {
+        channel: route.channel,
+        epoch: route.epoch,
+        corr: 92,
+    });
+    let progress = PushFrame::Progress(progress);
+    let mut roots = RootChannels::default();
     let (writer_tx, mut writer_rx) = mpsc::channel(8);
     let metrics = Arc::new(DispatchPathMetrics::new());
     let executor = Arc::new(Executor::new());
@@ -170,16 +174,13 @@ async fn route_bind_ack_precedes_route_egress_in_writer_queue() {
         false,
         &a0,
         &mut published_routes,
-        &mut RootChannels::default(),
-        &mut SessionIdentities::default(),
-        &mut push_buffer,
+        &mut roots,
         &mut HashMap::new(),
         &mut pending_binds,
         &mut installed_route_epochs,
         &executor,
         &Arc::new(Notify::new()),
         &metrics,
-        None,
         &Arc::default(),
     )
     .await
@@ -191,9 +192,17 @@ async fn route_bind_ack_precedes_route_egress_in_writer_queue() {
     );
 
     let mut ack = writer_rx.recv().await.expect("RouteBindAck");
+    push::process_lossy_push_frame(
+        &writer_tx,
+        &metrics,
+        &published_routes,
+        &roots,
+        root.clone(),
+        progress.clone(),
+    );
     assert!(
         writer_rx.try_recv().is_err(),
-        "route egress must remain buffered"
+        "an unpublished route must not receive progress"
     );
     assert!(ack.begin_ack_write());
     ack.finish_ack_write(true);
@@ -206,16 +215,13 @@ async fn route_bind_ack_precedes_route_egress_in_writer_queue() {
         true,
         &a0,
         &mut published_routes,
-        &mut RootChannels::default(),
-        &mut SessionIdentities::default(),
-        &mut push_buffer,
+        &mut roots,
         &mut HashMap::new(),
         &mut pending_binds,
         &mut installed_route_epochs,
         &executor,
         &Arc::new(Notify::new()),
         &metrics,
-        None,
         &Arc::default(),
     )
     .await
@@ -223,7 +229,16 @@ async fn route_bind_ack_precedes_route_egress_in_writer_queue() {
     assert!(published_routes.contains_key(&route));
     assert_eq!(ack.header.ty, FrameType::Response);
     assert_eq!((ack.header.channel, ack.header.epoch), (0, 0));
-    let route_frame = writer_rx.try_recv().expect("post-ack route frame");
+    push::process_lossy_push_frame(
+        &writer_tx,
+        &metrics,
+        &published_routes,
+        &roots,
+        root,
+        progress,
+    );
+    let route_frame = writer_rx.try_recv().expect("post-ack route progress");
+    assert_eq!(route_frame.header.corr, 92);
     assert_eq!(route_frame.header.ty, FrameType::Push);
     assert_eq!(
         (route_frame.header.channel, route_frame.header.epoch),
@@ -307,15 +322,12 @@ async fn answered_route_bind_is_counted_in_the_bind_ack_window() {
         &A0Egress::new(writer_tx.clone(), mpsc::channel(8).0),
         &mut HashMap::new(),
         &mut RootChannels::default(),
-        &mut SessionIdentities::default(),
-        &mut PushBuffer::default(),
         &mut HashMap::new(),
         &mut pending_binds,
         &mut installed_route_epochs,
         &executor,
         &Arc::new(Notify::new()),
         &metrics,
-        None,
         &Arc::default(),
     )
     .await
@@ -2300,10 +2312,6 @@ fn database_wire_tool_with_dispatch(
             &mut HashMap::new(),
             &mut HashMap::new(),
             &mut 1,
-            &mut HashMap::new(),
-            &mut HashMap::new(),
-            &mut HashMap::new(),
-            &mut HashMap::new(),
             dispatch,
             &deferred_tx,
             false,

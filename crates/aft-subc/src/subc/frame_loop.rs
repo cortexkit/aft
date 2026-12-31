@@ -72,9 +72,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
         .as_ref()
         .map(|hooks| Arc::clone(&hooks.metrics))
         .unwrap_or(dispatch_path_metrics);
-    dispatch_path_metrics
-        .test_legacy_route_edge
-        .store(allow_native_passthrough, Ordering::Relaxed);
     let _progress_lifetime = drain::ProgressLifetimeGuard::new(Arc::clone(&dispatch_path_metrics));
     let step_order = &dispatch_path_metrics.step_order;
     // Lives until this function returns, i.e. for the whole attached session,
@@ -310,26 +307,15 @@ pub(super) async fn run_module_loop_with_task_scopes(
         tool_response_body_limit,
     );
     remote_calls.bash = remote_bash;
-    let mut bg_subs: HashMap<RouteChannel, BgSub> = HashMap::new();
     let shells_service = shells::Service::new(shared_app.clone(), executor.clone());
-    let mut bg_sub_by_session: BgSubsBySession = HashMap::new();
-    let mut bg_wake_pending = BgWakePending::new();
-    // Opened by the daemon's `module.draining` notice (bounded by the drain
-    // deadline). While open, new bg_events subscriptions and permission asks
-    // are answered at once and foreground bash waits detach to the background.
+    // During a daemon drain, permission asks are answered immediately and
+    // foreground bash waits detach to the background.
     let module_drain = drain::ModuleDrainWindow::default();
     let mut drain_progress: Option<drain::DrainProgress> = None;
-    let mut bg_wake_epoch: HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), u64> =
-        HashMap::new();
-    let mut bg_unacked_keys_by_root: HashMap<ProjectRootId, HashSet<String>> = HashMap::new();
     let mut root_channels = RootChannels::default();
     let mut project_folders = project_folders::Projects::default();
     let mut settings_waits = settings::BindWaits::default();
-    let mut session_identity = SessionIdentities::default();
-    let mut push_buffer = PushBuffer::default();
-    let mut retry_buffer: RetryBuffer = HashMap::new();
     let mut reclaimed_routes = ReclaimedRoutes::default();
-    let mut completed_tasks = push::CompletedTaskIds::default();
     let mut live_roots: HashMap<ProjectRootId, RootMeta> = HashMap::new();
     let mut pending_binds: HashMap<RouteChannel, PendingBind> = HashMap::new();
     let mut pending_bash_asks: HashMap<ReverseCorrKey, PendingBashAsk> = HashMap::new();
@@ -448,15 +434,12 @@ pub(super) async fn run_module_loop_with_task_scopes(
             &writer_tx,
             &mut routes,
             &mut root_channels,
-            &mut session_identity,
-            &mut push_buffer,
             &mut live_roots,
             &mut pending_binds,
             &mut installed_route_epochs,
             &executor,
             &shutdown,
             &dispatch_path_metrics,
-            lifecycle_probe.as_ref(),
             &shared_app.route_delivery_sessions,
         )
         .await
@@ -477,30 +460,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
             break Err(error);
         }
         if tokio::time::Instant::now() >= next_drain_at {
-            push::recover_reliable_ingress(
-                &writer_tx,
-                &dispatch_path_metrics,
-                &executor,
-                &routes,
-                &root_channels,
-                &session_identity,
-                &mut retry_buffer,
-                &mut push_buffer,
-                &mut completed_tasks,
-                &bg_sub_by_session,
-                &mut bg_wake_pending,
-                &mut bg_wake_epoch,
-                lifecycle_probe.as_ref(),
-            );
-            dispatch_path_metrics.mark_frame_loop_step("push::emit_bg_event_wakes", "", 0);
-            push::emit_bg_event_wakes(
-                &writer_tx,
-                &dispatch_path_metrics,
-                &bg_subs,
-                &mut bg_wake_pending,
-            );
-            dispatch_path_metrics.mark_frame_loop_step("warn_stuck_pending_watches", "", 0);
-            dispatch_path_metrics.warn_stuck_pending_watches(&executor, &bg_sub_by_session);
+            push::recover_reliable_ingress(&dispatch_path_metrics, &executor);
             dispatch_path_metrics.mark_frame_loop_step("warn_slow_pending_binds", "", 0);
             warn_slow_pending_binds(&mut pending_binds, &executor);
             dispatch_path_metrics.mark_frame_loop_step("warn_slow_running_interactive_jobs", "", 0);
@@ -530,24 +490,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 &mut root_channels,
                 &executor,
             );
-
-            dispatch_path_metrics.mark_frame_loop_step(
-                "push::drain_retry_buffers_for_bound_routes",
-                "",
-                0,
-            );
-            let retried = push::drain_retry_buffers_for_bound_routes(
-                &writer_tx,
-                &dispatch_path_metrics,
-                &routes,
-                &mut retry_buffer,
-            );
-            dispatch_path_metrics.watch_delivery.kick();
-            if retried > 0 {
-                log::debug!(
-                    "subc attach: retried {retried} reliable Push frame(s) after writer backpressure"
-                );
-            }
 
             step_order.send_keepalives(|frame| {
                 matches!(
@@ -588,7 +530,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         &pending_responses,
                         &dispatch_path_metrics,
                         &pending_bash_asks,
-                        &bg_subs,
                         &pending_binds,
                         control_replies.len(),
                         &database_waits,
@@ -614,28 +555,16 @@ pub(super) async fn run_module_loop_with_task_scopes(
             }
         }
 
-        // Merge queued and overflow updates before retrying pending status.
-        // A slow writer must get the newest state, not an older pending copy
-        // followed by the update that was already waiting in the channel.
+        // Coalesce queued and overflow progress updates before writing them.
         dispatch_path_metrics.mark_frame_loop_step("push::drain_lossy_push_batch", "", 0);
         let batch = push::drain_lossy_push_batch(&mut lossy_rx, &lossy_overflow);
         if !batch.is_empty() {
             dispatch_path_metrics.mark_frame_loop_step("push::drain_reliable_push_turn", "", 0);
             let (processed, deferred) = push::drain_reliable_push_turn(
-                &writer_tx,
                 &dispatch_path_metrics,
                 &routes,
-                &root_channels,
-                &session_identity,
-                &mut retry_buffer,
-                &mut push_buffer,
-                &mut completed_tasks,
-                &bg_sub_by_session,
-                &mut bg_wake_pending,
-                &mut bg_wake_epoch,
                 &mut reliable_rx,
                 None,
-                lifecycle_probe.as_ref(),
             );
             if let Some(probe) = lifecycle_probe.as_ref() {
                 probe.reliable_push_batch_drained(processed);
@@ -654,7 +583,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 &dispatch_path_metrics,
                 &routes,
                 &root_channels,
-                &completed_tasks,
                 batch,
             );
         }
@@ -673,7 +601,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 crate::local_secret::authorization::revoke(&ended.stamp);
                 dispatch_path_metrics.mark_frame_loop_step("run_scopes::revoke", "", 0);
                 run_scopes.revoke(&ended.stamp);
-                session_identity.end_scope(&ended.stamp, &mut push_buffer, &dispatch_path_metrics);
                 ledger_edge.scope_ended(&ended.keys);
                 for frame in step_order.end_scope(&ended.stamp) {
                     if let Err(error) = send_reliable_writer_frame(&writer_tx, &dispatch_path_metrics, frame, "scope-ended step call").await {
@@ -708,15 +635,12 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     &mut management_routes,
                     &mut routes,
                     &mut root_channels,
-                    &mut session_identity,
-                    &mut push_buffer,
                     &mut live_roots,
                     &mut pending_binds,
                     &mut installed_route_epochs,
                     &executor,
                     &shutdown,
                     &dispatch_path_metrics,
-                    lifecycle_probe.as_ref(),
                     &shared_app.route_delivery_sessions,
                 )
                 .await
@@ -868,18 +792,12 @@ pub(super) async fn run_module_loop_with_task_scopes(
                             &mut routes,
                             &mut management_routes,
                             &mut root_channels,
-                            &mut bg_subs,
-                            &mut bg_sub_by_session,
-                            &mut bg_wake_pending,
                             &mut pending_bash_asks,
                             &mut live_roots,
                             &mut route_bash_cancels,
                             &active_tool_calls,
                             &mut pending_responses,
                             &mut pending_binds,
-                            &mut retry_buffer,
-                            &mut push_buffer,
-                            &mut session_identity,
                             &shutdown,
                             tool_response_body_limit,
                             lifecycle_probe.as_ref(),
@@ -950,16 +868,10 @@ pub(super) async fn run_module_loop_with_task_scopes(
                             &mut routes,
                             &mut management_routes,
                             &mut root_channels,
-                            &mut bg_subs,
-                            &mut bg_sub_by_session,
-                            &mut bg_wake_pending,
                             &mut pending_bash_asks,
                             &mut route_bash_cancels,
                             &active_tool_calls,
                             &mut pending_responses,
-                            &mut retry_buffer,
-                            &mut push_buffer,
-                            &mut session_identity,
                             &shutdown,
                             &configure_completion_tx,
                             &dispatch_path_metrics,
@@ -1339,10 +1251,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 &mut route_bash_cancels,
                                 &mut pending_bash_asks,
                                 &mut next_bash_ask_corr,
-                                &mut bg_subs,
-                                &mut bg_sub_by_session,
-                                &mut bg_wake_pending,
-                                &mut bg_wake_epoch,
                                 dispatch,
                                 &deferred_response_tx,
                                 allow_native_passthrough,
@@ -1479,22 +1387,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 break Err(error);
                             }
                         }
-                        if bg_subs.get(&channel).is_some_and(|sub| sub.corr == corr) {
-                            if let Err(error) = end_bg_subscription(
-                                &writer_tx,
-                                &dispatch_path_metrics,
-                                &mut bg_subs,
-                                &mut bg_sub_by_session,
-                                &mut bg_wake_pending,
-                                channel,
-                                routes.get(&channel),
-                                "cancel",
-                            )
-                            .await
-                            {
-                                break Err(error);
-                            }
-                        }
                         if let Err(error) = cancel_pending_bash_ask_for_tool_call(
                             &writer_tx,
                             &mut pending_bash_asks,
@@ -1536,7 +1428,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                     &pending_responses,
                                     &dispatch_path_metrics,
                                     &pending_bash_asks,
-                                    &bg_subs,
                                     &pending_binds,
                                     control_replies.len(),
                         &database_waits,
@@ -1585,19 +1476,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                  }
                                  if let Some(error) = admission_error { break Err(error); }
                                   shells_service.drain().await;
-                                  let ended = match end_bg_subscriptions_for_drain(
-                                    &writer_tx,
-                                    &dispatch_path_metrics,
-                                    &mut bg_subs,
-                                    &mut bg_sub_by_session,
-                                    &mut bg_wake_pending,
-                                    &routes,
-                                )
-                                .await
-                                {
-                                    Ok(ended) => ended,
-                                    Err(error) => break Err(error),
-                                };
                                 let asks = pending_bash_asks.len();
                                 if let Err(error) = settle_pending_bash_asks_for_module_drain(
                                     &writer_tx,
@@ -1629,14 +1507,13 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                     Err(error) => break Err(error),
                                 };
                                 log::info!(
-                                    "subc attach: module draining (reason={reason:?}); ended {ended} held bg_events stream(s), answered {asks} permission ask(s) and {deferred} deferred response(s), detaching foreground bash waits so the drain can quiesce"
+                                    "subc attach: module draining (reason={reason:?}); answered {asks} permission ask(s) and {deferred} deferred response(s), detaching foreground bash waits so the drain can quiesce"
                                 );
                                 let census = drain::held_request_census(
                                     &active_tool_calls,
                                     &pending_responses,
                                     &dispatch_path_metrics,
                                     &pending_bash_asks,
-                                    &bg_subs,
                                     &pending_binds,
                                     control_replies.len(),
                         &database_waits,
@@ -1709,20 +1586,10 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 dispatch_path_metrics.mark_frame_loop_step("push::drain_reliable_push_turn", "", 0);
                 // Even a bounded FIFO burst must yield to RouteBind completions.
                 let (processed, deferred) = push::drain_reliable_push_turn(
-                    &writer_tx,
                     &dispatch_path_metrics,
                     &routes,
-                    &root_channels,
-                    &session_identity,
-                    &mut retry_buffer,
-                    &mut push_buffer,
-                    &mut completed_tasks,
-                    &bg_sub_by_session,
-                    &mut bg_wake_pending,
-                    &mut bg_wake_epoch,
                     &mut reliable_rx,
                     Some((root_id, frame)),
-                    lifecycle_probe.as_ref(),
                 );
                 if let Some(probe) = lifecycle_probe.as_ref() {
                     probe.reliable_push_batch_drained(processed);
@@ -1734,23 +1601,12 @@ pub(super) async fn run_module_loop_with_task_scopes(
             Some((order, root_id, frame)) = lossy_rx.recv() => {
                 dispatch_path_metrics.mark_frame_loop_step("push::process_lossy_push_envelope_batch", "", 0);
                 // When both push lanes have work, handle a small reliable slice before lossy work.
-                // That ordering lets completed task ids suppress stale BashLongRunning frames.
                 // The slice stays bounded so reliable bursts cannot monopolize this loop turn.
                 let (processed, deferred) = push::drain_reliable_push_turn(
-                    &writer_tx,
                     &dispatch_path_metrics,
                     &routes,
-                    &root_channels,
-                    &session_identity,
-                    &mut retry_buffer,
-                    &mut push_buffer,
-                    &mut completed_tasks,
-                    &bg_sub_by_session,
-                    &mut bg_wake_pending,
-                    &mut bg_wake_epoch,
                     &mut reliable_rx,
                     None,
-                    lifecycle_probe.as_ref(),
                 );
                 if let Some(probe) = lifecycle_probe.as_ref() {
                     probe.reliable_push_batch_drained(processed);
@@ -1772,7 +1628,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     &dispatch_path_metrics,
                     &routes,
                     &root_channels,
-                    &completed_tasks,
                     batch,
                 );
             }
@@ -1871,31 +1726,16 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         });
                     }
                 }
-                push::clear_stale_bg_wakes_for_empty_sessions(
-                    &root_id,
-                    &completion.empty_bg_sessions,
-                    &bg_sub_by_session,
-                    &mut bg_wake_pending,
-                    &bg_wake_epoch,
-                );
-                if let Some(keys) = completion.unacked_bg_keys {
-                    bg_unacked_keys_by_root.insert(root_id.clone(), keys);
+                if completion.kind == MaintenanceDrainKind::CompletionDrains && response.success {
                     if let Some(ctx) = executor.actor_context(&root_id) {
                         call_yield::schedule_recovery(ctx, dispatch_path_metrics.clone());
                     }
                 }
                 if let Some(ctx) = executor.actor_context(&root_id) {
                     push::recover_registry_completions_after_maintenance(
-                        completion.kind, &writer_tx, &dispatch_path_metrics, ctx.bash_background(),
-                        &routes, &root_channels, &mut push_buffer, &root_id, lifecycle_probe.as_ref(),
+                        completion.kind, &dispatch_path_metrics, ctx.bash_background(), &routes, &root_id,
                     );
                 }
-                record_bg_runtime_from_snapshots(
-                    &dispatch_path_metrics,
-                    bg_subs.len(),
-                    bg_wake_pending.len(),
-                    &bg_unacked_keys_by_root,
-                );
                 if response_is_fatal {
                     if let Some(meta) = live_roots.get_mut(&root_id) {
                         meta.maintenance_poisoned = true;
@@ -1946,8 +1786,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 orphaned_children.request(shared_app.lsp_child_registry());
                 dispatch_path_metrics.mark_frame_loop_step("reap_idle_lsp_servers", "", 0);
                 let now = Instant::now();
-                session_identity.expire();
-                push_buffer.expire(&dispatch_path_metrics);
                 reap_idle_lsp_servers(now, &live_roots, &executor);
                 dispatch_path_metrics.mark_frame_loop_step("reap_idle_roots_with_presence", "", 0);
                 let presence = root_presence.latest();
@@ -1966,7 +1804,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     project_folders.forget(root_id);
                     holds.remove(root_id);
                     dispatch_path_metrics.mark_frame_loop_step("purge_deleted_root_residents", "", 0);
-                    bg_unacked_keys_by_root.remove(root_id);
                     let reclaim_frames = purge_deleted_root_residents(
                         root_id,
                         &mut routes,
@@ -1975,14 +1812,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         &mut route_bash_cancels,
                         &active_tool_calls,
                         executor.as_ref(),
-                        &mut retry_buffer,
                         &mut reclaimed_routes,
-                        &mut session_identity,
-                        &mut push_buffer,
-                        &mut bg_subs,
-                        &mut bg_sub_by_session,
-                        &mut bg_wake_pending,
-                        &mut bg_wake_epoch,
                         &mut pending_bash_asks,
                         &dispatch_path_metrics,
                         &shared_app.route_delivery_sessions,
@@ -2014,21 +1844,11 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     standing: &standing_actor, storage: storage_dir,
                     user_config: user_config_path.as_deref(), settings: session.as_deref(),
                 }, holds, &routes, &mut live_roots, &mut root_channels, &pending_binds);
-                dispatch_path_metrics.mark_frame_loop_step("record_bg_runtime_from_snapshots", "", 0);
-                record_bg_runtime_from_snapshots(
-                    &dispatch_path_metrics,
-                    bg_subs.len(),
-                    bg_wake_pending.len(),
-                    &bg_unacked_keys_by_root,
-                );
                 dispatch_path_metrics.mark_frame_loop_step("submit_due_maintenance_jobs", "", 0);
                 submit_due_maintenance_jobs(
                     &executor,
                     &mut live_roots,
                     &pending_binds,
-                    &bg_sub_by_session,
-                    &bg_wake_pending,
-                    &bg_wake_epoch,
                     &maintenance_tx,
                     &dispatch_path_metrics,
                 );
@@ -2102,7 +1922,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
             &pending_responses,
             &dispatch_path_metrics,
             &pending_bash_asks,
-            &bg_subs,
             &pending_binds,
             control_replies.len(),
             &database_waits,

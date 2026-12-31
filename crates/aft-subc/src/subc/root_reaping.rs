@@ -668,19 +668,12 @@ pub(super) fn purge_deleted_root_residents(
     route_bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
     active_tool_calls: &ActiveToolCalls,
     executor: &Executor,
-    retry_buffer: &mut RetryBuffer,
     reclaimed_routes: &mut ReclaimedRoutes,
-    session_identity: &mut SessionIdentities,
-    push_buffer: &mut PushBuffer,
-    bg_subs: &mut HashMap<RouteChannel, BgSub>,
-    bg_sub_by_session: &mut BgSubsBySession,
-    bg_wake_pending: &mut BgWakePending,
-    bg_wake_epoch: &mut HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), u64>,
     pending_bash_asks: &mut HashMap<ReverseCorrKey, PendingBashAsk>,
     metrics: &DispatchPathMetrics,
     delivery: &RouteDeliverySessions,
 ) -> Vec<Frame> {
-    push::purge_completion_root(metrics, root_id, push_buffer, retry_buffer);
+    metrics.completion_delivery.remove_registry(root_id);
     let mut terminals = Vec::new();
     let mut push_terminal = |built: Result<Frame, SubcError>| match built {
         Ok(frame) => terminals.push(frame),
@@ -691,12 +684,6 @@ pub(super) fn purge_deleted_root_residents(
         routes
             .iter()
             .filter_map(|(route, identity)| (&identity.root == root_id).then_some(*route)),
-    );
-    stale_routes.extend(
-        bg_sub_by_session
-            .iter()
-            .filter(|((root, _), _)| root == root_id)
-            .flat_map(|(_, routes)| routes.iter().copied()),
     );
     stale_routes.extend(
         pending_bash_asks
@@ -725,17 +712,8 @@ pub(super) fn purge_deleted_root_residents(
                 "project root was removed while the tool call was in flight; it may have run partly and must not be re-sent automatically",
             ));
         }
-        retry_buffer.remove(&route);
-        if let Some(sub) = bg_subs.remove(&route) {
-            metrics.record_bg_subscription_ended(&sub.root, &sub.session, route, "root-reclaim");
-            push_terminal(push::build_bg_stream_end(route, &sub));
-        }
-        bg_wake_pending.remove(&route);
     }
     root_channels.remove(root_id);
-    session_identity.remove_root(root_id);
-    push_buffer.retain(|key, _| &key.root != root_id);
-    bg_wake_epoch.retain(|(root, _), _| root != root_id);
     pending_bash_asks.retain(|_, ask| {
         if &ask.root != root_id {
             return true;
@@ -753,7 +731,6 @@ pub(super) fn purge_deleted_root_residents(
         ));
         false
     });
-    bg_sub_by_session.retain(|(root, _), _| root != root_id);
     route_delivery::publish_sessions(delivery, routes);
     route_delivery::sync_all_callgraph_refresh_policies(executor, routes, Some(root_id), None);
 

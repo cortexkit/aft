@@ -92,7 +92,6 @@ pub(crate) use aft_base::pty_render;
 pub(crate) use aft_base::storage_path;
 pub(crate) use aft_base::subc_config;
 pub(crate) use aft_base::task_temp_reads;
-pub(crate) use aft_base::task_watch_lines;
 #[cfg(test)]
 pub(crate) use aft_base::task_watches;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

@@ -232,38 +232,6 @@ fn launch_task_id(reply: &bash::BashDeferredCompletion) -> String {
     response.data["task_id"].as_str().unwrap().to_owned()
 }
 
-/// Deliver `completion` through the reliable push fan-out to `routes`, all
-/// indexed under `root`, and return the channels that received it.
-fn delivered_channels(
-    root: &ProjectRootId,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    completion: &PushFrame,
-) -> Vec<RouteChannel> {
-    let root_channels = HashMap::from([(root.clone(), routes.keys().copied().collect())]);
-    let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(8);
-    fan_out_reliable_push_frame(
-        &writer_tx,
-        &DispatchPathMetrics::new(),
-        routes,
-        &root_channels,
-        &SessionIdentities::default(),
-        &mut RetryBuffer::new(),
-        &mut PushBuffer::default(),
-        root,
-        completion,
-        None,
-    );
-    let mut channels = Vec::new();
-    while let Ok(frame) = writer_rx.try_recv() {
-        assert_eq!(
-            push_frame_task_id(&frame),
-            completion_task(completion).map(str::to_owned)
-        );
-        channels.push(route_key(frame.header.channel, frame.header.epoch));
-    }
-    channels
-}
-
 /// A background launch on a head route of a runner that hosts heads answers at once;
 /// its task survives the call's route closing and its connection dropping,
 /// finishes on its own, and its completion is sent once as a runner notice,
@@ -304,31 +272,13 @@ async fn assert_runner_head_background_hands_back(principal: &str, harness: &str
     assert_eq!(frame.exit_code, Some(0));
     let owner = route_key(1, 1);
     let routes = HashMap::from([(owner, route.clone())]);
-    assert!(delivered_channels(&fixture.root, &routes, &completion).is_empty());
     let capture = super::super::runner_notices::test_endpoint::capture(&task_id, true);
     let metrics = DispatchPathMetrics::new();
     metrics
         .completion_delivery
-        .registries
-        .lock()
-        .unwrap()
-        .insert(fixture.root.clone(), fixture.ctx.bash_background().clone());
-    let (writer, mut output) = mpsc::channel(8);
-    let channels = HashMap::from([(fixture.root.clone(), HashSet::from([owner]))]);
+        .keep_registry(fixture.root.clone(), fixture.ctx.bash_background());
     for _ in 0..2 {
-        process_reliable_push_frame(
-            &writer,
-            &metrics,
-            &routes,
-            &channels,
-            &SessionIdentities::default(),
-            &mut RetryBuffer::new(),
-            &mut PushBuffer::default(),
-            &mut CompletedTaskIds::default(),
-            fixture.root.clone(),
-            completion.clone(),
-            None,
-        );
+        process_reliable_push_frame(&metrics, &routes, fixture.root.clone(), completion.clone());
     }
     let first = capture
         .receiver
@@ -362,7 +312,6 @@ async fn assert_runner_head_background_hands_back(principal: &str, harness: &str
         json!(["tool_result", "steer", "idle_start"])
     );
     assert_eq!(capture.effects.load(Ordering::Relaxed), 1);
-    assert!(output.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -480,7 +429,22 @@ async fn runner_head_completion_skips_same_session_routes_of_other_identities() 
         assert_eq!(routes[&other].session, route.session);
         assert_ne!(routes[&other].task_identity(), route.task_identity());
     }
-    assert!(delivered_channels(&fixture.root, &routes, &completion).is_empty());
+    let capture = super::super::runner_notices::test_endpoint::capture(&task_id, false);
+    let metrics = DispatchPathMetrics::new();
+    metrics
+        .completion_delivery
+        .keep_registry(fixture.root.clone(), fixture.ctx.bash_background());
+    process_reliable_push_frame(&metrics, &routes, fixture.root.clone(), completion);
+    let notice = capture
+        .receiver
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(notice.harness, route.harness);
+    assert_eq!(notice.session, route.session);
+    assert_eq!(
+        notice.request["params"]["send_id"],
+        format!("aft:bash:{task_id}")
+    );
 }
 
 /// A server-owned call that is not a head on a runner that hosts heads keeps

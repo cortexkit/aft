@@ -71,15 +71,12 @@ pub(super) async fn drain_pending_route_bind_completions(
     writer_tx: &WriterSender,
     routes: &mut HashMap<RouteChannel, RouteIdentity>,
     root_channels: &mut RootChannels,
-    session_identity: &mut SessionIdentities,
-    push_buffer: &mut PushBuffer,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     pending_binds: &mut HashMap<RouteChannel, PendingBind>,
     installed_route_epochs: &mut HashMap<u16, u32>,
     executor: &Arc<Executor>,
     shutdown: &Arc<Notify>,
     metrics: &Arc<DispatchPathMetrics>,
-    lifecycle_probe: Option<&SubcTestLifecycleProbe>,
     delivery: &Arc<RouteDeliverySessions>,
 ) -> Result<usize, SubcError> {
     let mut drained = 0;
@@ -95,15 +92,12 @@ pub(super) async fn drain_pending_route_bind_completions(
             management_routes,
             routes,
             root_channels,
-            session_identity,
-            push_buffer,
             live_roots,
             pending_binds,
             installed_route_epochs,
             executor,
             shutdown,
             metrics,
-            lifecycle_probe,
             delivery,
         )
         .await?;
@@ -190,15 +184,12 @@ pub(super) async fn handle_route_bind_completion(
     a0: &A0Egress,
     routes: &mut HashMap<RouteChannel, RouteIdentity>,
     root_channels: &mut RootChannels,
-    session_identity: &mut SessionIdentities,
-    push_buffer: &mut PushBuffer,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     pending_binds: &mut HashMap<RouteChannel, PendingBind>,
     installed_route_epochs: &mut HashMap<u16, u32>,
     executor: &Arc<Executor>,
     shutdown: &Arc<Notify>,
     metrics: &Arc<DispatchPathMetrics>,
-    lifecycle_probe: Option<&SubcTestLifecycleProbe>,
     delivery: &Arc<RouteDeliverySessions>,
 ) -> Result<(), SubcError> {
     let route_id = completion.route;
@@ -376,9 +367,6 @@ pub(super) async fn handle_route_bind_completion(
         return Ok(());
     }
 
-    session_identity.remember(&completion.identity);
-    let replay_key = push::ReplayKey::from_identity(&completion.identity);
-    let bind_trust = completion.identity.trust;
     route_delivery::install_route(
         executor,
         delivery,
@@ -431,37 +419,14 @@ pub(super) async fn handle_route_bind_completion(
     queue_post_bind_configure_and_completion_maintenance(&completion.bind_root_id, live_roots);
     if let Some(ctx) = executor.actor_context(&completion.bind_root_id) {
         push::recover_registry_completions(
-            tx,
             metrics,
             ctx.bash_background(),
             routes,
-            root_channels,
-            push_buffer,
             &completion.bind_root_id,
-            lifecycle_probe,
         );
         if let Some(route) = routes.get(&route_id) {
             runner_notices::route_bound(ctx.bash_background().clone(), route);
         }
-    }
-    let replayed = push::replay_buffered_push_frames(
-        tx,
-        metrics,
-        route_id,
-        push_buffer,
-        &replay_key,
-        bind_trust,
-        lifecycle_probe,
-    );
-    if replayed > 0 {
-        log::debug!(
-            "subc attach: replayed {} buffered Push frame(s) to route {} root {} harness {} session {}",
-            replayed,
-            completion.route,
-            replay_key.root.as_path().display(),
-            replay_key.harness,
-            replay_key.session
-        );
     }
     if let Some(log) = completion.bind_log {
         log.record(route_id, Some(completion.bind_root_id.as_path()), false);
@@ -688,16 +653,10 @@ pub(super) async fn handle_control_request(
     routes: &mut HashMap<RouteChannel, RouteIdentity>,
     management_routes: &mut HashMap<RouteChannel, ManagementIdentity>,
     root_channels: &mut RootChannels,
-    bg_subs: &mut HashMap<RouteChannel, BgSub>,
-    bg_sub_by_session: &mut BgSubsBySession,
-    bg_wake_pending: &mut BgWakePending,
     pending_bash_asks: &mut HashMap<ReverseCorrKey, PendingBashAsk>,
     route_bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
     active_tool_calls: &ActiveToolCalls,
     pending_responses: &mut PendingSubcResponses,
-    retry_buffer: &mut RetryBuffer,
-    push_buffer: &mut PushBuffer,
-    session_identity: &mut SessionIdentities,
     shutdown: &Arc<Notify>,
     control_completion_tx: &mpsc::Sender<ControlCompletion>,
     metrics: &Arc<DispatchPathMetrics>,
@@ -1044,18 +1003,12 @@ pub(super) async fn handle_control_request(
                         routes,
                         management_routes,
                         root_channels,
-                        bg_subs,
-                        bg_sub_by_session,
-                        bg_wake_pending,
                         pending_bash_asks,
                         live_roots,
                         route_bash_cancels,
                         active_tool_calls,
                         pending_responses,
                         pending_binds,
-                        retry_buffer,
-                        push_buffer,
-                        session_identity,
                         shutdown,
                         tool_response_body_limit,
                         lifecycle_probe,
@@ -1207,18 +1160,12 @@ pub(super) async fn handle_control_request(
                     routes,
                     management_routes,
                     root_channels,
-                    bg_subs,
-                    bg_sub_by_session,
-                    bg_wake_pending,
                     pending_bash_asks,
                     live_roots,
                     route_bash_cancels,
                     active_tool_calls,
                     pending_responses,
                     pending_binds,
-                    retry_buffer,
-                    push_buffer,
-                    session_identity,
                     shutdown,
                     tool_response_body_limit,
                     lifecycle_probe,

@@ -952,15 +952,12 @@ mod fixup_tests {
             &mut HashMap::new(),
             &mut HashMap::new(),
             &mut RootChannels::default(),
-            &mut SessionIdentities::default(),
-            &mut PushBuffer::default(),
             &mut HashMap::new(),
             &mut pending,
             &mut installed,
             &Arc::new(Executor::new()),
             &Arc::new(Notify::new()),
             &metrics,
-            None,
             &Arc::default(),
         )
         .await
@@ -1210,11 +1207,10 @@ mod ordering_tests {
     use super::*;
 
     #[tokio::test]
-    async fn actual_ack_write_precedes_cross_lane_push_bg_and_candidate_result() {
+    async fn actual_ack_write_precedes_progress_and_candidate_replies() {
         let (_dir, root) = test_support::test_root("cross-lane-ack-publication");
         let route = route_key(7, 1);
         let identity = test_support::route_identity(&root, "session-1");
-        let replay_key = push::ReplayKey::from_identity(&identity);
         let metrics = Arc::new(DispatchPathMetrics::new());
         let executor = Arc::new(Executor::new());
         let (actual, frames) = mpsc::channel(8);
@@ -1277,13 +1273,6 @@ mod ordering_tests {
         )]);
         let mut routes = HashMap::new();
         let mut roots = RootChannels::default();
-        let mut sessions = SessionIdentities::default();
-        let mut buffered = PushBuffer::default();
-        buffered
-            .queue(&replay_key)
-            .push_back(crate::subc::test_support::completion_frame(
-                "cross-lane-replay",
-            ));
         let mut live = HashMap::new();
         let mut installed = HashMap::from([(7, 1)]);
         let mut management = HashMap::new();
@@ -1295,15 +1284,12 @@ mod ordering_tests {
             &a0,
             &mut routes,
             &mut roots,
-            &mut sessions,
-            &mut buffered,
             &mut live,
             &mut pending,
             &mut installed,
             &executor,
             &shutdown,
             &metrics,
-            None,
             &Arc::default(),
         )
         .await
@@ -1315,11 +1301,6 @@ mod ordering_tests {
         assert!(
             routes.is_empty(),
             "a queued ACK is not publication authority"
-        );
-        assert_eq!(
-            buffered.queues_for_test()[&replay_key].len(),
-            1,
-            "buffer ownership must survive the blocked ACK"
         );
         assert!(completed.try_recv().is_err());
         let mut candidates = bind_candidates::CandidateRequests::default();
@@ -1367,15 +1348,12 @@ mod ordering_tests {
             &mut management,
             &mut routes,
             &mut roots,
-            &mut sessions,
-            &mut buffered,
             &mut live,
             &mut pending,
             &mut installed,
             &executor,
             &shutdown,
             &metrics,
-            None,
             &Arc::default(),
         )
         .await
@@ -1402,20 +1380,39 @@ mod ordering_tests {
         )
         .await
         .unwrap();
-        let subscription = candidates.next_ready().unwrap();
-        assert_eq!(subscription.frame.header.corr, 2);
-        let mut wakes = BgWakePending::from([(route, push::BgWakeState::armed(Instant::now()))]);
-        let subscriptions = HashMap::from([(
-            route,
-            BgSub {
-                corr: 2,
-                ver: PROTOCOL_VERSION,
-                flags: control_flags(),
-                root,
-                session: "session-1".into(),
-            },
-        )]);
-        push::emit_bg_event_wakes(&proxy, &metrics, &subscriptions, &mut wakes);
+        let next = candidates.next_ready().unwrap();
+        assert_eq!(next.frame.header.corr, 2);
+        let mut progress =
+            crate::protocol::ProgressFrame::new("candidate-2", ProgressKind::Stdout, "running");
+        progress.origin = Some(crate::protocol::ProgressOrigin {
+            channel: route.channel,
+            epoch: route.epoch,
+            corr: next.frame.header.corr,
+        });
+        push::process_lossy_push_frame(
+            &proxy,
+            &metrics,
+            &routes,
+            &roots,
+            root,
+            PushFrame::Progress(progress),
+        );
+        send_reliable_writer_frame(
+            &proxy,
+            &metrics,
+            Frame::build(
+                FrameType::Response,
+                control_flags(),
+                7,
+                1,
+                2,
+                b"{}".to_vec(),
+            )
+            .unwrap(),
+            "second candidate result",
+        )
+        .await
+        .unwrap();
         let ack = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut peer))
             .await
             .expect("ACK not written")
@@ -1426,15 +1423,15 @@ mod ordering_tests {
         for _ in 0..3 {
             let frame = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut peer))
                 .await
-                .expect("cross-lane replay not written")
+                .expect("candidate egress not written")
                 .unwrap()
                 .unwrap();
             assert_eq!(frame.header.channel, 7);
             seen.insert((frame.header.ty as u8, frame.header.corr));
         }
-        assert!(seen.contains(&(FrameType::Push as u8, 0)));
+        assert!(seen.contains(&(FrameType::Push as u8, 2)));
         assert!(seen.contains(&(FrameType::Response as u8, 1)));
-        assert!(seen.contains(&(FrameType::StreamData as u8, 2)));
+        assert!(seen.contains(&(FrameType::Response as u8, 2)));
         drop(proxy);
         proxy_task.await.unwrap();
         drop(a0);

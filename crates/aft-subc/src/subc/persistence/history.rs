@@ -55,7 +55,6 @@ fn is_unrelated(command: &str) -> bool {
             | "bash_wake_sessions"
             | "bash_write"
             | "outside_grant_covers"
-            | "bg_events"
             | "ping"
             | "version"
             | "echo"

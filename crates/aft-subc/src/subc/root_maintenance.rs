@@ -123,8 +123,6 @@ pub(super) struct MaintenanceCompletion {
     pub(super) root_id: ProjectRootId,
     pub(super) kind: MaintenanceDrainKind,
     pub(super) response: Response,
-    pub(super) empty_bg_sessions: Vec<(crate::bash_background::TaskIdentity, u64)>,
-    pub(super) unacked_bg_keys: Option<HashSet<String>>,
     pub(super) requeue_kind: Option<MaintenanceDrainKind>,
     pub(super) diagnostics_on_edit: Option<bool>,
     /// A bind the identity retry found ready to replay; the loop submits it
@@ -157,8 +155,6 @@ impl MaintenanceDrainKind {
 
 #[derive(Debug, Default)]
 pub(super) struct MaintenanceJobOutcome {
-    empty_bg_sessions: Vec<(crate::bash_background::TaskIdentity, u64)>,
-    unacked_bg_keys: Option<HashSet<String>>,
     requeue_kind: Option<MaintenanceDrainKind>,
     /// The root's `lsp.diagnostics_on_edit` after a config reload, which the
     /// route loop keeps its own copy of for tool calls.
@@ -219,16 +215,12 @@ impl RootMeta {
 pub(super) fn due_maintenance_jobs(
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     executor: Option<&Executor>,
-    bg_sub_by_session: &BgSubsBySession,
-    bg_wake_pending: &BgWakePending,
     budget: usize,
     pending_bind_roots: &HashSet<ProjectRootId>,
 ) -> (Vec<(ProjectRootId, MaintenanceDrainKind)>, bool) {
     due_maintenance_jobs_with_tail_limits(
         live_roots,
         executor,
-        bg_sub_by_session,
-        bg_wake_pending,
         budget,
         pending_bind_roots,
         ConfigureTailLimits::PRODUCTION,
@@ -238,8 +230,6 @@ pub(super) fn due_maintenance_jobs(
 pub(super) fn due_maintenance_jobs_with_tail_limits(
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     executor: Option<&Executor>,
-    bg_sub_by_session: &BgSubsBySession,
-    bg_wake_pending: &BgWakePending,
     budget: usize,
     pending_bind_roots: &HashSet<ProjectRootId>,
     tail_limits: ConfigureTailLimits,
@@ -262,8 +252,6 @@ pub(super) fn due_maintenance_jobs_with_tail_limits(
         roots.into_iter().map(|(_, root)| root),
         live_roots,
         executor,
-        bg_sub_by_session,
-        bg_wake_pending,
         budget,
         pending_bind_roots,
         tail_limits,
@@ -276,8 +264,6 @@ fn admit_maintenance_jobs(
     roots: impl IntoIterator<Item = ProjectRootId>,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     executor: Option<&Executor>,
-    bg_sub_by_session: &BgSubsBySession,
-    bg_wake_pending: &BgWakePending,
     budget: usize,
     pending_bind_roots: &HashSet<ProjectRootId>,
     tail_limits: ConfigureTailLimits,
@@ -320,13 +306,6 @@ fn admit_maintenance_jobs(
                     }
                     None => None,
                 };
-            let root_has_pending_bg_wake =
-                bg_sub_by_session.iter().any(|((sub_root, _), channels)| {
-                    sub_root == &root_id
-                        && channels
-                            .iter()
-                            .any(|channel| bg_wake_pending.contains_key(channel))
-                });
             let kinds_with_work: Vec<MaintenanceDrainKind> = match executor_actor_context {
                 Some(ctx) => INITIAL_MAINTENANCE_DRAIN_KINDS
                     .into_iter()
@@ -356,10 +335,9 @@ fn admit_maintenance_jobs(
                             // Every CompletionDrains source is visible at this enqueue site:
                             // AppContext probes completion queues, this loop owns bg wakes,
                             // and queued continuations bypass probing via maintenance_pending.
-                            // New drain sources must expose a probe here rather than making
-                            // every subscribed root fail open again.
+                            // Probe each drain source before scheduling work for an idle root.
                             MaintenanceDrainKind::CompletionDrains => {
-                                root_has_pending_bg_wake || ctx.completion_drains_have_work()
+                                ctx.completion_drains_have_work()
                             }
                             MaintenanceDrainKind::ConfigReload => ctx.config_live().reload_due(),
                         }
@@ -417,9 +395,6 @@ pub(super) fn submit_due_maintenance_jobs(
     executor: &Arc<Executor>,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     pending_binds: &HashMap<RouteChannel, PendingBind>,
-    bg_sub_by_session: &BgSubsBySession,
-    bg_wake_pending: &BgWakePending,
-    bg_wake_epoch: &HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), u64>,
     maintenance_tx: &mpsc::Sender<MaintenanceCompletion>,
     metrics: &Arc<DispatchPathMetrics>,
 ) {
@@ -427,8 +402,6 @@ pub(super) fn submit_due_maintenance_jobs(
     let (due_jobs, deferred_jobs) = due_maintenance_jobs(
         live_roots,
         Some(executor),
-        bg_sub_by_session,
-        bg_wake_pending,
         MAINTENANCE_SUBMIT_BUDGET,
         &pending_bind_roots,
     );
@@ -438,34 +411,7 @@ pub(super) fn submit_due_maintenance_jobs(
             .fetch_add(1, Ordering::Relaxed);
     }
     for (root_id, kind) in due_jobs {
-        let bg_sessions_to_check = if kind == MaintenanceDrainKind::CompletionDrains {
-            bg_sub_by_session
-                .iter()
-                .filter_map(|((root, session), _)| {
-                    if root == &root_id {
-                        Some((
-                            session.clone(),
-                            bg_wake_epoch
-                                .get(&(root_id.clone(), session.clone()))
-                                .copied()
-                                .unwrap_or(0),
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        submit_maintenance_job(
-            executor,
-            root_id,
-            kind,
-            bg_sessions_to_check,
-            maintenance_tx,
-            metrics,
-        );
+        submit_maintenance_job(executor, root_id, kind, maintenance_tx, metrics);
     }
 }
 
@@ -494,20 +440,6 @@ pub(super) fn note_maintenance_completion(
     meta.maintenance_jobs_in_flight = meta.maintenance_jobs_in_flight.saturating_sub(1);
     meta.maintenance_pending =
         meta.maintenance_jobs_in_flight > 0 || !meta.maintenance_queued_kinds.is_empty();
-}
-
-pub(super) fn record_bg_runtime_from_snapshots(
-    metrics: &DispatchPathMetrics,
-    subscriptions: usize,
-    wake_pending: usize,
-    unacked_keys_by_root: &HashMap<ProjectRootId, HashSet<String>>,
-) {
-    let unacked_total = unacked_keys_by_root
-        .values()
-        .flatten()
-        .collect::<HashSet<_>>()
-        .len();
-    metrics.record_bg_runtime(subscriptions, wake_pending, unacked_total);
 }
 
 /// The ConfigureTail maintenance job: drain the root's configure tail, then,
@@ -632,7 +564,6 @@ pub(super) fn submit_maintenance_job(
     executor: &Arc<Executor>,
     root_id: ProjectRootId,
     kind: MaintenanceDrainKind,
-    bg_sessions_to_check: Vec<(crate::bash_background::TaskIdentity, u64)>,
     completion_tx: &mpsc::Sender<MaintenanceCompletion>,
     metrics: &Arc<DispatchPathMetrics>,
 ) {
@@ -660,8 +591,6 @@ pub(super) fn submit_maintenance_job(
                     runtime_drain::WATCHER_PATH_DRAIN_BATCH_CAP,
                 );
                 MaintenanceJobOutcome {
-                    empty_bg_sessions: Vec::new(),
-                    unacked_bg_keys: None,
                     requeue_kind: drained.has_more.then_some(kind),
                     diagnostics_on_edit: None,
                     identity_replay: None,
@@ -673,8 +602,6 @@ pub(super) fn submit_maintenance_job(
                     runtime_drain::LSP_EVENT_DRAIN_BATCH_CAP,
                 );
                 MaintenanceJobOutcome {
-                    empty_bg_sessions: Vec::new(),
-                    unacked_bg_keys: None,
                     // Contention has more possible work but no progress. The
                     // next maintenance tick probes again; only a successful
                     // partial batch needs an immediate continuation.
@@ -686,16 +613,7 @@ pub(super) fn submit_maintenance_job(
             MaintenanceDrainKind::ConfigureTail => run_configure_tail_maintenance(ctx),
             MaintenanceDrainKind::CompletionDrains => {
                 runtime_drain::drain_inspect_events_for_generation(ctx, maintenance_generation);
-                let empty_bg_sessions = bg_sessions_to_check
-                    .into_iter()
-                    .filter(|(session, _)| {
-                        !ctx.bash_background()
-                            .has_unacked_wakes_for_identity(session)
-                    })
-                    .collect();
                 MaintenanceJobOutcome {
-                    empty_bg_sessions,
-                    unacked_bg_keys: Some(ctx.bash_background().unacked_wake_keys()),
                     requeue_kind: None,
                     diagnostics_on_edit: None,
                     identity_replay: None,
@@ -766,8 +684,6 @@ pub(super) fn submit_maintenance_job(
                 root_id: completion_root_id,
                 kind,
                 response,
-                empty_bg_sessions: outcome.empty_bg_sessions,
-                unacked_bg_keys: outcome.unacked_bg_keys,
                 requeue_kind: outcome.requeue_kind,
                 diagnostics_on_edit: outcome.diagnostics_on_edit,
                 identity_replay: outcome.identity_replay,

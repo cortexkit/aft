@@ -895,15 +895,12 @@ pub(super) async fn process_route_bind_completion(
     management_routes: &mut HashMap<RouteChannel, ManagementIdentity>,
     routes: &mut HashMap<RouteChannel, RouteIdentity>,
     root_channels: &mut RootChannels,
-    session_identity: &mut SessionIdentities,
-    push_buffer: &mut PushBuffer,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     pending_binds: &mut HashMap<RouteChannel, PendingBind>,
     installed_route_epochs: &mut HashMap<u16, u32>,
     executor: &Arc<Executor>,
     shutdown: &Arc<Notify>,
     metrics: &Arc<DispatchPathMetrics>,
-    lifecycle_probe: Option<&SubcTestLifecycleProbe>,
     delivery: &Arc<RouteDeliverySessions>,
 ) -> Result<(), SubcError> {
     decrement_counted_channel(&metrics.control_completion_queued);
@@ -953,15 +950,12 @@ pub(super) async fn process_route_bind_completion(
         a0,
         routes,
         root_channels,
-        session_identity,
-        push_buffer,
         live_roots,
         pending_binds,
         installed_route_epochs,
         executor,
         shutdown,
         metrics,
-        lifecycle_probe,
         delivery,
     )
     .await

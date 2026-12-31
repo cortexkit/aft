@@ -269,10 +269,6 @@ mod tests {
             &mut HashMap::new(),
             &mut HashMap::new(),
             &mut 1,
-            &mut HashMap::new(),
-            &mut HashMap::new(),
-            &mut HashMap::new(),
-            &mut HashMap::new(),
             |req, ctx| {
                 let mut reply = crate::commands::grep::handle_grep(&req, ctx);
                 if reply.success {

@@ -26,16 +26,6 @@ pub enum SubcLifecycleEvent {
         route_epoch: u32,
         session_id: String,
     },
-    ReliableCompletionRetained {
-        task_id: String,
-        session_id: String,
-    },
-    ReliableCompletionReplayed {
-        route_channel: u16,
-        route_epoch: u32,
-        task_id: String,
-        session_id: String,
-    },
     ReliablePushTurnHeld,
     RouteBindCompletionQueued {
         corr: u64,
@@ -224,31 +214,6 @@ impl SubcTestLifecycleProbe {
                 route_channel: route.channel,
                 route_epoch: route.epoch,
                 corr,
-            });
-    }
-
-    pub(super) fn reliable_completion_retained(&self, task_id: &str, session_id: &str) {
-        let _ = self
-            .events_tx
-            .send(SubcLifecycleEvent::ReliableCompletionRetained {
-                task_id: task_id.to_string(),
-                session_id: session_id.to_string(),
-            });
-    }
-
-    pub(super) fn reliable_completion_replayed(
-        &self,
-        route: RouteChannel,
-        task_id: &str,
-        session_id: &str,
-    ) {
-        let _ = self
-            .events_tx
-            .send(SubcLifecycleEvent::ReliableCompletionReplayed {
-                route_channel: route.channel,
-                route_epoch: route.epoch,
-                task_id: task_id.to_string(),
-                session_id: session_id.to_string(),
             });
     }
 }
