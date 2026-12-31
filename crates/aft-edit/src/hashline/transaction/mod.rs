@@ -14,15 +14,15 @@ use std::path::{Path, PathBuf};
 use aft_base::call_places;
 
 use crate::backup::{new_op_id, BackupStore};
-use crate::edit::guarded::{remove_seen, replace_text_seen, ReplaceError};
+use crate::edit::guarded::{remove_seen, replace_bytes_seen, replace_text_seen, ReplaceError};
 use crate::hashline::apply::{
     commit_registers_if_complete, plan_apply, ApplyPlan, FileClassification, FileResult,
     MutationState, PlannedFile, RegisterStore, SectionPlanInput, StagedRegisters,
 };
 use crate::hashline::scan::Snapshot;
 use crate::hashline::snapshot::{
-    invalidate_removed_source, publish_edit_response_snapshot, AffectedRegion,
-    EditResponseSnapshot, SnapshotStore,
+    invalidate_removed_source, publish_edit_response_snapshot, publish_edit_response_view,
+    AffectedRegion, EditResponseSnapshot, SnapshotStore,
 };
 use crate::hashline::syntax::{
     Baseline, HashlineRejection, MvOperation, Operation, ResolvedOperation,
@@ -460,6 +460,25 @@ pub fn execute_with_deferred_tags(
     ctx: &mut ExecuteContext<'_>,
     defer_tag: &dyn Fn(&Path) -> bool,
 ) -> TransactionEnvelope {
+    execute_with_replacements(plan, ctx, defer_tag, &|_| None)
+}
+
+/// A checked replacement for a file whose editable text differs from its bytes.
+/// The caller prepares every replacement before execution can touch history.
+pub struct BinaryReplacement<'a> {
+    pub original: &'a [u8],
+    pub observed: &'a crate::edit::mutation::Version,
+    pub replacement: &'a [u8],
+    pub text: &'a [u8],
+    pub check_ready: &'a dyn Fn(&Path) -> Result<(), crate::error::AftError>,
+}
+
+pub fn execute_with_replacements<'a>(
+    plan: TransactionPlan,
+    ctx: &mut ExecuteContext<'_>,
+    defer_tag: &dyn Fn(&Path) -> bool,
+    replacement: &dyn Fn(&Path) -> Option<BinaryReplacement<'a>>,
+) -> TransactionEnvelope {
     let TransactionPlan {
         steps,
         staged_registers,
@@ -477,7 +496,15 @@ pub fn execute_with_deferred_tags(
             continue;
         }
 
-        match execute_step(step_index, step, &op_id, &mut journaled, ctx, defer_tag) {
+        match execute_step(
+            step_index,
+            step,
+            &op_id,
+            &mut journaled,
+            ctx,
+            defer_tag,
+            replacement,
+        ) {
             StepExec::Applied(mut outcomes) => files.append(&mut outcomes),
             StepExec::Stopped {
                 mut outcomes,
@@ -645,18 +672,28 @@ enum StepExec {
     },
 }
 
-fn execute_step(
+fn execute_step<'a>(
     step_index: usize,
     step: PlannedStep,
     op_id: &str,
     journaled: &mut bool,
     ctx: &mut ExecuteContext<'_>,
     defer_tag: &dyn Fn(&Path) -> bool,
+    replacement: &dyn Fn(&Path) -> Option<BinaryReplacement<'a>>,
 ) -> StepExec {
     match step {
         PlannedStep::Mutate(file) => {
             let defer_tag = !file.remove_file && defer_tag(&file.canonical_path);
-            execute_mutate(step_index, file, op_id, journaled, ctx, defer_tag)
+            let replacement = replacement(&file.canonical_path);
+            execute_mutate(
+                step_index,
+                file,
+                op_id,
+                journaled,
+                ctx,
+                defer_tag,
+                replacement,
+            )
         }
         PlannedStep::Mv(mv) => {
             let defer_tag = defer_tag(&mv.dest_canonical);
@@ -672,6 +709,7 @@ fn execute_mutate(
     journaled: &mut bool,
     ctx: &mut ExecuteContext<'_>,
     defer_tag: bool,
+    replacement: Option<BinaryReplacement<'_>>,
 ) -> StepExec {
     if fault_is(ctx, ExecuteFault::Backup { step: step_index }) {
         return StepExec::Stopped {
@@ -687,6 +725,28 @@ fn execute_mutate(
         };
     }
 
+    let path = &file.canonical_path;
+    if let Some(replacement) = &replacement {
+        debug_assert!(!file.remove_file && !defer_tag);
+        let readiness = replacement
+            .observed
+            .check(path)
+            .and_then(|()| (replacement.check_ready)(path));
+        if let Err(error) = readiness {
+            file.warnings.push(error.to_string());
+            return StepExec::Stopped {
+                outcomes: vec![failed_outcome(
+                    path,
+                    &file.requested_path,
+                    FileRole::Primary,
+                    FileClassification::FailedBaselineDrift,
+                    false,
+                    file.warnings,
+                )],
+                reason: "hashline_baseline_drift",
+            };
+        }
+    }
     // Journal before any destructive write.
     let mut journal = || {
         journal_existing_or_skip(
@@ -700,7 +760,10 @@ fn execute_mutate(
     let journal_result = if file.remove_file {
         journal()
     } else {
-        crate::backup::with_expected_content(&file.final_bytes, journal)
+        let expected = replacement
+            .as_ref()
+            .map_or(file.final_bytes.as_slice(), |binary| binary.replacement);
+        crate::backup::with_expected_content(expected, journal)
     };
     let backup_id = match journal_result {
         Ok(id) => id,
@@ -746,13 +809,15 @@ fn execute_mutate(
             reason: "hashline_baseline_drift",
         }
     };
-    let path = &file.canonical_path;
     let seen = if !path.exists() {
         crate::edit::mutation::Version::missing(path)
     } else {
         crate::edit::mutation::Version::existing(path, file.baseline_bytes.as_slice().into())
     };
-    if drift_fault || !baseline_matches(path, &file.baseline_bytes) {
+    let original = replacement
+        .as_ref()
+        .map_or(file.baseline_bytes.as_slice(), |binary| binary.original);
+    if drift_fault || !baseline_matches(path, original) {
         return drift(ctx, journaled);
     }
 
@@ -813,8 +878,12 @@ fn execute_mutate(
 
     let written = match ensure_parent_dirs(path)
         .map_err(ReplaceError::Failed)
-        .and_then(|()| replace_text_seen(path, &file.final_bytes, &seen))
-    {
+        .and_then(|()| match &replacement {
+            Some(binary) => replace_bytes_seen(path, binary.replacement, binary.observed, || {
+                (binary.check_ready)(path)
+            }),
+            None => replace_text_seen(path, &file.final_bytes, &seen),
+        }) {
         Ok(write) => Ok(write.warnings),
         Err(ReplaceError::Changed(_)) => return drift(ctx, journaled),
         Err(ReplaceError::Failed(error)) => Err(error),
@@ -857,7 +926,9 @@ fn execute_mutate(
     }
 
     // Authoritative post-barrier bytes.
-    let on_disk = if defer_tag {
+    let on_disk = if let Some(binary) = &replacement {
+        binary.text.to_vec()
+    } else if defer_tag {
         std::mem::take(&mut file.final_bytes)
     } else {
         match call_places::read(&file.canonical_path) {
@@ -897,12 +968,15 @@ fn execute_mutate(
         } else if defer_tag {
             (None, None, classification)
         } else {
-            let published = publish_edit_response_snapshot(
+            let published = publish_edit_response_view(
                 ctx.snapshots,
                 &file.canonical_path,
                 file.requested_path.clone(),
                 &on_disk,
                 &file.affected,
+                replacement
+                    .as_ref()
+                    .map(|binary| *blake3::hash(binary.replacement).as_bytes()),
             );
             tag_from_publish(published, classification)
         };
@@ -1542,6 +1616,7 @@ mod tests {
                 &mut journaled,
                 &mut execution,
                 false,
+                None,
             );
             set_before_last_look(&path, None);
             assert_eq!(fs::read_to_string(&path).unwrap(), "saved meanwhile\n");

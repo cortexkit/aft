@@ -223,12 +223,22 @@ enum PreparedPathRead {
 }
 
 impl PreparedPathRead {
-    fn into_response(self, req: &RawRequest, ctx: &AppContext) -> Response {
+    fn into_response(
+        self,
+        req: &RawRequest,
+        ctx: &AppContext,
+        capture_source: Option<(&Path, &mut Option<CapturedRead>)>,
+    ) -> Response {
         let id = &req.id;
         let (raw_bytes, media) = match self {
             Self::Response(response) => return response,
             Self::Document(input) => {
-                return document::read(req, &crate::root_cache::cache_root(&ctx.config()), input)
+                return document::read_with_capture(
+                    req,
+                    &crate::root_cache::cache_root(&ctx.config()),
+                    input,
+                    capture_source,
+                )
             }
             Self::Floor { fallback, .. } => {
                 return Response::error(id, "denied_floor", fallback);
@@ -1749,7 +1759,8 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut captured_source = None;
     let mut response = handle_read_local(req, ctx, capture_source, &mut captured_source);
     if !response.success
-        || response.data["kind"] == "document"
+        || (response.data["kind"] == "document"
+            && !matches!(captured_source, Some(CapturedRead::Document { .. })))
         || response.data["document_pending"] == true
         || response
             .data
@@ -1775,14 +1786,17 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let Some(file) = req.params.get("file").and_then(Value::as_str) else {
         return response;
     };
-    let path = if let Some(CapturedRead::Source { path, .. }) = &captured_source {
-        path.clone()
-    } else {
-        match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
-            Ok(path) => path.as_path().to_path_buf(),
-            Err(_) => return response,
-        }
-    };
+    let path =
+        if let Some(CapturedRead::Source { path, .. } | CapturedRead::Document { path, .. }) =
+            &captured_source
+        {
+            path.clone()
+        } else {
+            match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
+                Ok(path) => path.as_path().to_path_buf(),
+                Err(_) => return response,
+            }
+        };
     let requested_path = req
         .params
         .get("_hashline_requested_path")
@@ -1828,6 +1842,24 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let reuse = true;
     let reused_source = captured_source.as_ref().filter(|_| reuse);
     let publication = guard.with_binding_mut(|binding| {
+        if let Some(CapturedRead::Document {
+            text, fingerprint, ..
+        }) = &captured_source
+        {
+            return Ok(crate::hashline::snapshot::capture_document(
+                binding.snapshots_mut(),
+                &path,
+                requested_path.clone(),
+                selection,
+                render_options,
+                &text.text,
+                *fingerprint,
+                matches!(
+                    text.format,
+                    aft_documents::Format::Word | aft_documents::Format::Excel
+                ),
+            ));
+        }
         if let Some(CapturedRead::Source { source, .. }) = reused_source {
             return crate::hashline::snapshot::capture_taggable_source_with_options(
                 binding.snapshots_mut(),
@@ -2003,7 +2035,7 @@ fn handle_revision_read(req: &RawRequest, ctx: &AppContext, reference: &str) -> 
         Err(refusal) => return refusal,
     };
     let mut response =
-        handle_read_path(req, &staged, false, &mut None, &mut None).into_response(req, ctx);
+        handle_read_path(req, &staged, false, &mut None, &mut None).into_response(req, ctx, None);
     session.annotate(&mut response);
     response
 }
@@ -2104,6 +2136,11 @@ enum CapturedRead {
     Source {
         path: PathBuf,
         source: crate::hashline::snapshot::ReadSource,
+    },
+    Document {
+        path: PathBuf,
+        text: std::sync::Arc<aft_documents::DocumentText>,
+        fingerprint: [u8; 32],
     },
     ZeroGaps,
 }
@@ -2296,7 +2333,11 @@ fn handle_read_file(
             // Decoding, resizing and base64 encoding are CPU work, not OS access.
             // Run them after the filesystem helper returns so a slow image uses
             // the image-processing timeout rather than the filesystem deadline.
-            let response = response.into_response(req, ctx);
+            let response = response.into_response(
+                req,
+                ctx,
+                capture_source.then_some((&path, captured_source)),
+            );
             if response.data["code"] == "not_found" {
                 return missing::response(req, ctx, &path);
             }

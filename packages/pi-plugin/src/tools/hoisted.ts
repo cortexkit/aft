@@ -26,6 +26,7 @@ import {
   formatEditSummary,
   formatReadFooter as formatSharedReadFooter,
   GREP_DOCUMENTS_DESCRIPTION,
+  DOCUMENT_EDIT_DESCRIPTION,
   hashlineTagSourceSentence,
   isFindReplaceOnlyEdit,
   needsTools,
@@ -441,6 +442,7 @@ const EditParams = Type.Object({
 
 const HASHLINE_EDIT_GRAMMAR = [
   "Apply a hashline patch. Arguments are exactly `{patch}` where `patch` is a non-empty string. Server-owned preview control is outside this schema.",
+  DOCUMENT_EDIT_DESCRIPTION,
   "",
   "Quick reference:",
   "- Header: `[path#TAG]`; TAG is exactly four hexadecimal digits from a current tagged read. Read every addressed row and gap boundary; REM and MV require a whole-file tagged read. Re-read after an edit before chaining: an edit-response tag can retain only changed context.",
@@ -957,6 +959,7 @@ export function registerHoistedTools(
         label: editName,
         description:
           "Edit part of a file via `appendContent`, batch `edits[]`, or symbol plus `content`. `symbol` and `content` are only meaningful together; a call carrying one without the other is incomplete. Every edit is matched against the file as it was before the call, so one edit can't build on another, and edits must not overlap. Put `oldString` and `newString` in an item of `edits[]`. Finds the exact text in `oldString` and replaces it with `newString`; an empty `newString` deletes it. Batch `{ oldString, newString, replaceAll: true }` replaces every match. Provide exactly one mode per call: appendContent, edits[], or symbol plus content (mixing modes is rejected)." +
+          ` ${DOCUMENT_EDIT_DESCRIPTION}` +
           (resolveGithubConfig(ctx.config).write
             ? ' GitHub conversation comments can be edited with `edit("issue://N/comments/K", edits=[{oldString, newString}])` or the equivalent `pr://` path.'
             : ""),
@@ -1145,7 +1148,10 @@ export function buildMutationResult(
   // to a summary-only output.
   let diffText: string | undefined;
   let firstChangedLine: number | undefined;
-  if (
+  if (response.document_edit === true) {
+    const metadata = response.metadata as { diff?: unknown } | undefined;
+    if (typeof metadata?.diff === "string") diffText = metadata.diff;
+  } else if (
     diffObj &&
     !truncated &&
     typeof diffObj.before === "string" &&

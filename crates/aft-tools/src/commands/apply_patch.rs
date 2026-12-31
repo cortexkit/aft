@@ -59,7 +59,15 @@ impl PatchAdmission {
         paths.sort();
         let versions: Vec<_> = paths
             .iter()
-            .map(|path| edit::mutation::Version::read(path))
+            .map(|path| {
+                if aft_documents::Format::from_name(path).is_some() && path.exists() {
+                    // The document path will compare the exact bounded input
+                    // it opened for this hunk, before saving a byte snapshot.
+                    edit::mutation::Version::without_content(path)
+                } else {
+                    edit::mutation::Version::read(path)
+                }
+            })
             .collect();
         for path in &paths {
             edit::mutation::before_check(path);
@@ -793,11 +801,16 @@ fn read_preview_content(
 
 fn build_preview_response(
     req: &RawRequest,
+    ctx: &AppContext,
     resolved: &[ResolvedHunk],
     affected_abs: Vec<String>,
     affected_rel: Vec<String>,
 ) -> Response {
+    use super::edit_target;
+
     let mut virtual_files: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut virtual_documents = HashMap::<PathBuf, edit_target::Document>::new();
+    let mut document_files = Vec::new();
     let mut patches = Vec::new();
     let mut budget = edit::DiffBudget::new(1);
     let filepath = affected_rel
@@ -808,6 +821,9 @@ fn build_preview_response(
     for resolved_hunk in resolved {
         match &resolved_hunk.hunk {
             Hunk::Add { path, contents } => {
+                if let Err(error) = edit_target::check_new_target(&resolved_hunk.source.abs) {
+                    return Response::from_error(&req.id, &error);
+                }
                 let virtual_content =
                     preview_virtual_content(&virtual_files, &resolved_hunk.source.abs);
                 let exists = virtual_content
@@ -844,16 +860,25 @@ fn build_preview_response(
                 chunks,
                 move_path: _,
             } => {
-                let before = match read_preview_content(
-                    &virtual_files,
-                    &resolved_hunk.source.abs,
-                    "update",
-                    path,
-                ) {
-                    Ok(content) => content,
-                    Err(error) => return Response::error(&req.id, "invalid_request", error),
+                let source = &resolved_hunk.source.abs;
+                let mut document = virtual_documents.remove(source);
+                let before = if !virtual_files.contains_key(source)
+                    && aft_documents::Format::from_name(source).is_some()
+                {
+                    match edit_target::read(ctx, source) {
+                        Ok(read) => {
+                            document = read.document;
+                            read.text
+                        }
+                        Err(error) => return error.response(req, path),
+                    }
+                } else {
+                    match read_preview_content(&virtual_files, source, "update", path) {
+                        Ok(content) => content,
+                        Err(error) => return Response::error(&req.id, "invalid_request", error),
+                    }
                 };
-                let after = match apply_update_chunks(
+                let mut after = match apply_update_chunks(
                     &before,
                     &path_string(&resolved_hunk.source.abs),
                     chunks,
@@ -871,6 +896,28 @@ fn build_preview_response(
                     .move_dest
                     .as_ref()
                     .unwrap_or(&resolved_hunk.source);
+                if let Some(document) = document {
+                    if resolved_hunk.move_dest.is_some() {
+                        let error = edit_target::refused(
+                            "AFT can patch this document in place. Move the file separately.",
+                        );
+                        return Response::from_error(&req.id, &error);
+                    }
+                    if before != after {
+                        let edited = match document.prepare(source, &after) {
+                            Ok(edited) => edited,
+                            Err(error) => return Response::from_error(&req.id, &error),
+                        };
+                        after.clone_from(&edited.text.text);
+                        let mut details = json!({"filePath": path_string(source)});
+                        edit_target::attach_report(&mut details, &document, &edited);
+                        document_files.push(details);
+                        virtual_documents
+                            .insert(source.clone(), edit_target::Document::for_preview(edited));
+                    } else {
+                        virtual_documents.insert(source.clone(), document);
+                    }
+                }
                 patches.push(budget.render(&display_slash(&target.abs), &before, &after));
                 if resolved_hunk.move_dest.is_some() {
                     virtual_files.insert(resolved_hunk.source.abs.clone(), None);
@@ -896,6 +943,9 @@ fn build_preview_response(
         "affected_rel_paths": affected_rel,
         "filepath": filepath,
     });
+    if !document_files.is_empty() {
+        result["document_files"] = json!(document_files);
+    }
     budget.finish(&mut result);
     Response::success(&req.id, result)
 }
@@ -982,6 +1032,8 @@ fn apply_add(
     write_warnings: &mut Vec<String>,
     admission: &PatchAdmission,
 ) -> Result<AppliedHunkResult, UpdateFailure> {
+    super::edit_target::check_new_target(&resolved.source.abs)
+        .map_err(|error| UpdateFailure::not_text(&error))?;
     if resolved.source.abs.exists() {
         let file = &resolved.source.abs;
         if let Ok(bytes) = edit::mutation::read_regular(file) {
@@ -1158,7 +1210,7 @@ fn apply_update(
                     return Err(UpdateFailure::not_text(&error));
                 }
             }
-            edit_target::attach_notes(&mut details, &edited);
+            edit_target::attach_report(&mut details, &document, &edited);
             edited.text.text
         };
         admission.written(path);
@@ -1592,6 +1644,15 @@ fn metadata_files(
 ) -> (String, Vec<Value>, edit::DiffBudget) {
     let mut entries = diff_entries(applied);
     let mut budget = edit::DiffBudget::new(2);
+    let mut document_edits = HashMap::<&Path, Vec<&Value>>::new();
+    for hunk in applied {
+        if let Some(details) = &hunk.document {
+            document_edits
+                .entry(&hunk.display_path)
+                .or_default()
+                .push(details);
+        }
+    }
 
     // Carry each created file's syntax result on the last entry that
     // ends at that path, so a file reported by several entries (for example
@@ -1658,15 +1719,8 @@ fn metadata_files(
                 value["rolled_back"] = json!(false);
                 value["rollback_skipped_reason"] = json!(reason);
             }
-            let notes: Vec<_> = applied
-                .iter()
-                .filter(|hunk| hunk.display_path == entry.display_path)
-                .filter_map(|hunk| hunk.document.as_ref()?.get("document_notes")?.as_array())
-                .flatten()
-                .cloned()
-                .collect();
-            if !notes.is_empty() {
-                value["document_notes"] = json!(notes);
+            if let Some(edits) = document_edits.remove(entry.display_path.as_path()) {
+                value["document_edits"] = json!(edits);
             }
             value
         })
@@ -1877,14 +1931,6 @@ fn apply_patch(
                             output_lines.push(format!("Updated and moved {path} → {move_path}"));
                         } else {
                             output_lines.push(format!("Updated {path}"));
-                        }
-                        if let Some(notes) = result
-                            .document
-                            .as_ref()
-                            .and_then(|details| details["document_notes"].as_array())
-                        {
-                            output_lines
-                                .extend(notes.iter().filter_map(Value::as_str).map(str::to_owned));
                         }
                         output_lines.append(&mut result.loose_match_notices);
                         applied.push(result);
@@ -2612,7 +2658,7 @@ pub fn handle_apply_patch(req: &RawRequest, ctx: &AppContext) -> Response {
         if let Err(message) = validate_move_destinations(&resolved) {
             return Response::error(&req.id, "invalid_request", message);
         }
-        return build_preview_response(req, &resolved, affected_abs, affected_rel);
+        return build_preview_response(req, ctx, &resolved, affected_abs, affected_rel);
     }
 
     let mut mutation = Some(crate::runtime_drain::record_leaf_file_mutation(

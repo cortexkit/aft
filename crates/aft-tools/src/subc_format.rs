@@ -537,7 +537,48 @@ fn json_number_value(value: &Value) -> Option<String> {
 fn format_apply_patch(data: &Value) -> String {
     let mut output = format_apply_patch_summary(data);
     append_patch_diagnostics(&mut output, data);
+    if let Some(files) = data.pointer("/metadata/files").and_then(Value::as_array) {
+        for file in files {
+            if let Some(edits) = file["document_edits"].as_array() {
+                append_document_patch(&mut output, file["patch"].as_str());
+                for edit in edits {
+                    append_document_notes(&mut output, edit);
+                }
+            }
+        }
+    }
     output
+}
+
+fn append_document_patch(output: &mut String, patch: Option<&str>) {
+    if let Some(patch) = patch.filter(|patch| !patch.is_empty()) {
+        output.push_str("\n\n");
+        output.push_str(patch.trim_end());
+    }
+}
+
+fn append_document_notes(output: &mut String, data: &Value) {
+    if let Some(places) = data["document_places"].as_array() {
+        for row in places {
+            if let (Some(side), Some(line), Some(place)) = (
+                row["side"].as_str(),
+                row["line"].as_u64(),
+                row["place"].as_str(),
+            ) {
+                use std::fmt::Write as _;
+                let _ = write!(output, "\n{side} line {line}: {place}");
+            }
+        }
+    }
+    if data["document_places_truncated"] == true {
+        output.push_str("\nMore changed line locations aren't shown.");
+    }
+    if let Some(notes) = data["document_notes"].as_array() {
+        for note in notes.iter().filter_map(Value::as_str) {
+            output.push('\n');
+            output.push_str(note);
+        }
+    }
 }
 
 fn append_patch_diagnostics(output: &mut String, data: &Value) {
@@ -1515,6 +1556,23 @@ fn format_edit_response(data: &Value) -> String {
             .unwrap_or_default()
             .to_string();
         append_patch_diagnostics(&mut output, data);
+        if let Some(documents) = data["document_files"].as_array() {
+            for document in documents {
+                let path = document["filePath"].as_str();
+                let patch = data
+                    .pointer("/metadata/files")
+                    .and_then(Value::as_array)
+                    .and_then(|files| {
+                        files.iter().find(|file| {
+                            file["filePath"].as_str() == path
+                                || file["relativePath"].as_str() == path
+                        })
+                    })
+                    .and_then(|file| file["patch"].as_str());
+                append_document_patch(&mut output, patch);
+                append_document_notes(&mut output, document);
+            }
+        }
         return output;
     }
     if data.get("nothing_written").and_then(Value::as_bool) == Some(true) {
@@ -1547,6 +1605,13 @@ fn format_edit_response(data: &Value) -> String {
             result.push_str("\n\nWarning: ");
             result.push_str(warning);
         }
+    }
+    if data["document_edit"] == true {
+        append_document_patch(
+            &mut result,
+            data.pointer("/metadata/diff").and_then(Value::as_str),
+        );
+        append_document_notes(&mut result, data);
     }
     result
 }

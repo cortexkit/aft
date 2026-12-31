@@ -171,6 +171,7 @@ fn capture(
         options,
         bytes,
         write_eligible,
+        None,
     )
 }
 

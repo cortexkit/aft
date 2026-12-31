@@ -1601,6 +1601,7 @@ pub fn capture_taggable_source_with_options(
         options,
         bytes,
         write_eligible,
+        None,
     ))
 }
 
@@ -1621,6 +1622,32 @@ pub fn capture_github_comment(
         options,
         body.as_bytes(),
         true,
+        None,
+    )
+}
+
+/// Publish rows of a document's projection, tied to the exact saved container.
+pub fn capture_document(
+    store: &mut SnapshotStore,
+    path: &Path,
+    requested_path: String,
+    selection: ReadSelection,
+    options: RenderOptions,
+    text: &str,
+    fingerprint: [u8; 32],
+    editable: bool,
+) -> ReadPublication {
+    let write_eligible =
+        editable && fs::metadata(path).is_ok_and(|metadata| is_write_eligible(&metadata));
+    capture_text_bytes(
+        store,
+        path,
+        requested_path,
+        selection,
+        options,
+        text.as_bytes(),
+        write_eligible,
+        Some(fingerprint),
     )
 }
 
@@ -1632,6 +1659,7 @@ fn capture_text_bytes(
     options: RenderOptions,
     bytes: &[u8],
     write_eligible: bool,
+    container_fingerprint: Option<[u8; 32]>,
 ) -> ReadPublication {
     let total_lines = count_lines(bytes);
     let bounds = selection.line_bounds(total_lines);
@@ -1665,6 +1693,9 @@ fn capture_text_bytes(
     // Render from the bytes first: which lines fit the reply decides which of
     // the requested ones need a record.
     let mut snapshot = scan_bytes_without_lines(bytes, selection.scan_request());
+    if let Some(fingerprint) = container_fingerprint {
+        snapshot.bind_container(fingerprint);
+    }
     let rendering = render_tagged_rows(
         selected.clone().map(Row::from),
         bounds.map(|(_, last)| last),
@@ -1808,6 +1839,24 @@ pub fn publish_edit_response_snapshot(
     final_bytes: &[u8],
     affected: &AffectedRegion,
 ) -> EditResponseSnapshot {
+    publish_edit_response_view(
+        store,
+        canonical_path,
+        requested_path,
+        final_bytes,
+        affected,
+        None,
+    )
+}
+
+pub(crate) fn publish_edit_response_view(
+    store: &mut SnapshotStore,
+    canonical_path: impl AsRef<Path>,
+    requested_path: impl Into<String>,
+    final_bytes: &[u8],
+    affected: &AffectedRegion,
+    container_fingerprint: Option<[u8; 32]>,
+) -> EditResponseSnapshot {
     let canonical_path = canonical_path.as_ref();
     let requested_path = requested_path.into();
     if final_bytes.len() as u64 > MAX_FILE_READ_BYTES || is_binary(final_bytes) {
@@ -1825,9 +1874,13 @@ pub fn publish_edit_response_snapshot(
     // Choose the lines first: the scan reads the whole file for the tag, but
     // makes records only of the lines it is asked for.
     let selected = affected_output_lines(count_lines(final_bytes), affected);
-    let selected_snapshot = scan_bytes_with_request(final_bytes, ScanRequest::for_lines(selected))
-        .snapshot
-        .expect("in-memory scans always observe EOF");
+    let mut selected_snapshot =
+        scan_bytes_with_request(final_bytes, ScanRequest::for_lines(selected))
+            .snapshot
+            .expect("in-memory scans always observe EOF");
+    if let Some(fingerprint) = container_fingerprint {
+        selected_snapshot.bind_container(fingerprint);
+    }
     let outcome = store.publish(canonical_path, selected_snapshot);
     if outcome.oversize() {
         return EditResponseSnapshot::unavailable(
@@ -1911,6 +1964,7 @@ fn snapshot_for_lines(snapshot: &Snapshot, lines: &BTreeSet<usize>) -> Snapshot 
     Snapshot {
         tag: snapshot.tag.clone(),
         normalized_bytes: snapshot.normalized_bytes.clone(),
+        container_fingerprint: snapshot.container_fingerprint,
         records,
         retained_lines,
         coverage,

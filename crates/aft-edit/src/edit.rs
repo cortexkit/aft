@@ -712,14 +712,37 @@ mod source_replacement {
         {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        let Some(birth) = copy_creation_date(&current, replacement) else {
+            // Rewriting the original keeps its creation date when this volume
+            // cannot preserve it on a replacement.
+            return false;
+        };
         let Ok(copied) = replacement.metadata() else {
             return false;
         };
+        #[cfg(target_os = "macos")]
+        if copied.created().ok() != Some(birth) {
+            return false;
+        }
         copied.uid() == original.uid()
             && copied.gid() == original.gid()
             && copied.mode() == original.mode()
             && xattrs::snapshot(replacement).is_ok_and(|actual| actual == wanted)
             && xattrs::platform_acls_match(&source, replacement)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn copy_creation_date(
+        original: &Metadata,
+        replacement: &File,
+    ) -> Option<std::time::SystemTime> {
+        use std::os::darwin::fs::FileTimesExt;
+        let birth = original.created().ok()?;
+        replacement
+            .set_times(std::fs::FileTimes::new().set_created(birth))
+            .ok()?;
+        Some(birth)
     }
 
     /// Give the temporary the file's own protected DACL before any content is
@@ -4843,6 +4866,25 @@ mod in_place_write_tests {
             "\u{feff}new\r\n\u{e9}".as_bytes()
         );
         assert_eq!(recovery_entries(dir.path()), Vec::<String>::new());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replacement_keeps_creation_date() {
+        use std::os::darwin::fs::FileTimesExt;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("created.txt");
+        let file = std::fs::File::create(&path).unwrap();
+        let date = UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+        file.set_times(std::fs::FileTimes::new().set_created(date))
+            .unwrap();
+        drop(file);
+
+        let written = atomic_write_source(&path, b"new\n").unwrap();
+        assert_eq!(written.mode, SourceWriteMode::Replaced);
+        assert_eq!(std::fs::metadata(&path).unwrap().created().unwrap(), date);
     }
 
     /// Leave a recovery copy behind exactly as an interrupted in-place write

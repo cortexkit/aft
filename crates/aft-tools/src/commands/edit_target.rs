@@ -120,6 +120,34 @@ pub(super) fn check_new_target(path: &Path) -> Result<(), AftError> {
     Ok(())
 }
 
+pub(super) fn check_plain_operation(path: &Path, bytes: &[u8]) -> Result<(), AftError> {
+    if let Some(format) = Format::detect(path, &bytes[..bytes.len().min(aft_documents::HEAD_BYTES)])
+    {
+        return Err(refused(if matches!(format, Format::Word | Format::Excel) {
+            "Use edit or patch on the text that read shows for this document."
+        } else {
+            "AFT can read this file, but not change it yet."
+        }));
+    }
+    Ok(())
+}
+
+/// A tool that cannot edit documents only needs their identifying header bytes.
+pub(super) fn check_plain_path(path: &Path) -> Result<(), AftError> {
+    if Format::from_name(path).is_none() {
+        return Ok(());
+    }
+    let head = crate::bounded_io::run(path, None, |path| {
+        let opened = Opened::open(&path, true, |_| Ok(()))?;
+        document::head(&mut opened.file())
+    })
+    .map_err(|error| AftError::IoError {
+        path: path.display().to_string(),
+        message: error.to_string(),
+    })?;
+    check_plain_operation(path, &head)
+}
+
 fn check_editable(format: Format, path: &Path) -> Result<(), AftError> {
     if !matches!(format, Format::Word | Format::Excel) {
         return Err(refused(EditRefusal::ReadOnlyFormat));
@@ -127,7 +155,7 @@ fn check_editable(format: Format, path: &Path) -> Result<(), AftError> {
     check_office_lock(format, path)
 }
 
-fn check_office_lock(format: Format, path: &Path) -> Result<(), AftError> {
+pub(super) fn check_office_lock(format: Format, path: &Path) -> Result<(), AftError> {
     if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
         for lock in aft_documents::lock_file_beside(leaf) {
             let program = if lock.to_string_lossy().starts_with(".~lock.") {
@@ -151,8 +179,28 @@ fn check_office_lock(format: Format, path: &Path) -> Result<(), AftError> {
 }
 
 impl Document {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(super) fn for_preview(edited: EditedDocument) -> Self {
+        Self {
+            reading: Arc::new(edited.text),
+            bytes: edited.bytes.into(),
+        }
+    }
+
     pub(super) fn prepare(&self, path: &Path, new: &str) -> Result<EditedDocument, AftError> {
         check_office_lock(self.reading.format, path)?;
+        // The reader ends the last paragraph or table row with a newline,
+        // even when an append body did not include that display separator.
+        let terminated;
+        let new = if !new.is_empty() && !new.ends_with('\n') {
+            terminated = format!("{new}\n");
+            terminated.as_str()
+        } else {
+            new
+        };
         DocumentReader::global()
             .edit(
                 self.reading.format,
@@ -194,19 +242,50 @@ pub(super) fn write_admitted(
             message: error.to_string(),
         },
     })?;
+    keep(ctx, edited);
     mutation.writes_finished();
-    let root = crate::root_cache::cache_root(&ctx.config());
-    DocumentReader::global().keep(&root, ContentKey::of(&edited.bytes), edited.text.clone());
     Ok(write.warnings)
 }
 
-pub(super) fn attach_notes(result: &mut Value, edited: &EditedDocument) {
+pub(super) fn keep(ctx: &AppContext, edited: &EditedDocument) {
+    let root = crate::root_cache::cache_root(&ctx.config());
+    DocumentReader::global().keep(&root, ContentKey::of(&edited.bytes), edited.text.clone());
+}
+
+const DOCUMENT_PLACE_PREVIEW_LIMIT: usize = 24;
+
+pub(super) fn attach_report(result: &mut Value, original: &Document, edited: &EditedDocument) {
+    result["document_edit"] = json!(true);
     if !edited.notes.is_empty() {
         result["document_notes"] = json!(edited
             .notes
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>());
+        result["document_edit_notes"] = json!(edited.notes);
+    }
+    let diff = edit::construct_diff(&original.reading.text, &edited.text.text);
+    let mut places = Vec::new();
+    for row in diff.iter_all_changes() {
+        let (doc, old, line) = match row.tag() {
+            similar::ChangeTag::Delete => (original.reading.as_ref(), true, row.old_index()),
+            similar::ChangeTag::Insert => (&edited.text, false, row.new_index()),
+            similar::ChangeTag::Equal => continue,
+        };
+        let Some(line) = line.and_then(|index| u32::try_from(index + 1).ok()) else {
+            continue;
+        };
+        let Some(part) = doc.part_at(line) else {
+            continue;
+        };
+        if places.len() == DOCUMENT_PLACE_PREVIEW_LIMIT {
+            result["document_places_truncated"] = json!(true);
+            break;
+        }
+        places.push(json!({"line":line,"side":if old {"old"} else {"new"},"place":document::bounded_label(&part.label, 128)}));
+    }
+    if !places.is_empty() {
+        result["document_places"] = json!(places);
     }
 }
 
@@ -270,8 +349,14 @@ pub(super) fn finish(
             result["write_warnings"] = json!(warnings);
         }
         edit::attach_backup_skipped_reason(&mut result, ctx, req.session(), op_id, Some(path));
-        edit::attach_edit_diff(&mut result, &req.params, file, old, &edited.text.text);
+        let mut budget = edit::DiffBudget::new(2);
+        let (patch, info) =
+            edit::response_diff(&req.params, file, old, &edited.text.text, &mut budget);
+        result["metadata"] = json!({"diff":patch});
+        result["diff"] = info;
+        budget.finish(&mut result);
+        edit::report_file(file, None, Some(old), Some(&edited.text.text), "modified");
     }
-    attach_notes(&mut result, &edited);
+    attach_report(&mut result, document, &edited);
     Response::success(&req.id, result)
 }

@@ -514,6 +514,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "An ambiguous edit is a refusal, not a result list: its structured occurrence rows stop at the same eight the error message lists, and the message states the exact match count and how many more were not listed.",
     },
     ExclusionEntry {
+        file: "commands/edit_target.rs",
+        enclosing_item: "attach_report",
+        location_or_primitive: "DOCUMENT_PLACE_PREVIEW_LIMIT",
+        reason: "The document edit reply labels a sample of changed lines with their place. The diff is not cut by this limit and document_places_truncated identifies the shorter location preview.",
+    },
+    ExclusionEntry {
         file: "commands/batch.rs",
         enclosing_item: "resolve_edit_with_offsets",
         location_or_primitive: "take(AMBIGUOUS_OCCURRENCE_LIST_LIMIT)",
