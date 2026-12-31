@@ -133,6 +133,7 @@ fn approved_level(path: &str) -> Level {
         | "semantic"
         | "semantic.api_key"
         | "semantic.backend"
+        | "semantic.documents"
         | "semantic.base_url"
         | "semantic.max_files"
         | "semantic.model"

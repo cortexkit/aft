@@ -224,6 +224,7 @@ export interface SemanticConfig {
   timeout_ms?: number;
   query_timeout_ms?: number;
   query_instruction?: string;
+  documents?: "off" | "on_device" | "provider";
   max_batch_size?: number;
   max_input_tokens?: number;
   max_files?: number;
@@ -791,6 +792,7 @@ const SemanticConfigSchema = z.object({
   timeout_ms: z.number().int().positive().optional(),
   query_timeout_ms: z.number().int().positive().optional(),
   query_instruction: z.string().trim().min(1).optional(),
+  documents: z.enum(["off", "on_device", "provider"]).optional(),
   max_batch_size: z.number().int().positive().optional(),
   max_input_tokens: z.number().int().positive().optional(),
   max_files: z.number().int().positive().optional(),
@@ -1687,6 +1689,9 @@ function mergeSemanticConfig(
   // SECURITY: Only safe fields from project override are merged.
   // Only user config may choose the provider, endpoint, or credential.
   const projectSafe: SemanticConfig = {};
+  const documents = override?.documents;
+  if (documents === "off" || (documents === "on_device" && base?.documents !== "off"))
+    projectSafe.documents = documents;
   if (override?.model !== undefined) projectSafe.model = override.model;
   if (override?.timeout_ms !== undefined) projectSafe.timeout_ms = override.timeout_ms;
   if (override?.max_batch_size !== undefined) projectSafe.max_batch_size = override.max_batch_size;

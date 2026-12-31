@@ -1632,6 +1632,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     // still defers `lsp.disabled`, so do not report the same key as applied.
     next.lsp_install_disabled = candidate.lsp_install_disabled.clone();
     // Semantic search.
+    live!("semantic.documents", semantic.documents);
     live!("semantic.query_timeout_ms", semantic.query_timeout_ms);
     live!("semantic.query_instruction", semantic.query_instruction);
     if published.semantic.base_url == candidate.semantic.base_url

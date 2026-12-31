@@ -281,12 +281,36 @@ impl SemanticBackend {
     }
 }
 
+/// Ordered from least to most permissive so a project can only narrow consent.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentMeaning {
+    Off,
+    #[default]
+    OnDevice,
+    Provider,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SemanticBackendConfig {
     /// Runtime-only local model location selected with the artifact root.
     #[serde(skip)]
     pub local_cache_dir: Option<PathBuf>,
     pub backend: SemanticBackend,
+    #[serde(default)]
+    pub documents: DocumentMeaning,
     /// Only Synapse selected as the default backend can fall back to Fastembed.
     #[serde(skip)]
     pub synapse_builtin_fallback: bool,
@@ -380,6 +404,7 @@ impl Default for SemanticBackendConfig {
         Self {
             local_cache_dir: None,
             backend: SemanticBackend::Fastembed,
+            documents: DocumentMeaning::default(),
             synapse_builtin_fallback: false,
             model: DEFAULT_SEMANTIC_MODEL.to_string(),
             base_url: None,

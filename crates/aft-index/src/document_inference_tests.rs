@@ -1,0 +1,130 @@
+use super::*;
+
+use crate::config::RerankConfig;
+use crate::synapse_embed::pause_test_support::with_fake_synapse_catalog;
+use serde_json::json;
+use std::net::TcpListener;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+
+fn endpoint() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (listener, url)
+}
+
+fn never_connected(listener: &TcpListener) {
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn document_inference_on_device_embeds_only_through_the_engine_for_every_backend() {
+    for backend in [
+        SemanticBackend::Fastembed,
+        SemanticBackend::OpenAiCompatible,
+        SemanticBackend::Ollama,
+        SemanticBackend::Synapse,
+    ] {
+        let (provider, url) = endpoint();
+        let model = |id, purpose| {
+            json!({
+                "model":id,"task":"embed","fingerprint":id,"suited_for":[purpose],
+                "recommended_batch":{"rows":8,"token_budget":3072}, "device_class":"cpu",
+            })
+        };
+        let mut code = model("configured-code", "code");
+        code["default_for_task"] = json!("embed");
+        let mut text = model("text-example", "text");
+        text["query_template"] = json!("Q:{text}");
+        let list = json!({"table_epoch":2,"on_battery":true,"models":[code,text]});
+        with_fake_synapse_catalog(
+            list,
+            Arc::new(AtomicU64::new(0)),
+            0,
+            |_| unreachable!(),
+            |mut config, requests| {
+                config.backend = backend;
+                config.base_url = Some(url);
+                config.model = "configured-code".into();
+                let mut embedder = DocumentEmbedding::discover(&config).unwrap();
+                assert!(embedder.waits_on_battery());
+                assert_eq!(embedder.batch_size(), 8);
+                assert_eq!(
+                    embedder
+                        .batch(config.documents, vec!["private passage".into()])
+                        .unwrap(),
+                    vec![Some(vec![1.0, 0.0])]
+                );
+                embedder
+                    .query(
+                        config.documents,
+                        "a question",
+                        QueryBudget::from_config(&config),
+                    )
+                    .unwrap();
+                let calls = requests.lock().unwrap();
+                assert_eq!(calls[1].1["params"]["model"], "text-example");
+                assert_eq!(calls[1].1["params"]["items"][0]["text"], "private passage");
+                assert_eq!(calls[2].1["params"]["text"], "Q:a question");
+            },
+        );
+        never_connected(&provider);
+    }
+}
+
+#[test]
+fn document_inference_does_not_send_through_a_previous_provider_after_tightening() {
+    let (provider, url) = endpoint();
+    for backend in [SemanticBackend::OpenAiCompatible, SemanticBackend::Ollama] {
+        let config = SemanticBackendConfig {
+            backend,
+            base_url: Some(url.clone()),
+            documents: DocumentMeaning::Provider,
+            ..SemanticBackendConfig::default()
+        };
+        let mut embedding = DocumentEmbedding::discover(&config).unwrap();
+        for (mode, expected) in [
+            (DocumentMeaning::OnDevice, Unavailable::Blocked),
+            (DocumentMeaning::Off, Unavailable::Off),
+        ] {
+            assert_eq!(
+                embedding.batch(mode, vec!["private passage".into()]),
+                Err(expected)
+            );
+        }
+    }
+    let config = SemanticBackendConfig {
+        documents: DocumentMeaning::Provider,
+        ..SemanticBackendConfig::default()
+    };
+    let search = SearchConfig {
+        rerank: Some(RerankConfig {
+            backend: Some(RerankBackendKind::Remote),
+            endpoint: Some(url),
+            model: Some("ranker".into()),
+            ..RerankConfig::default()
+        }),
+        ..SearchConfig::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let ranking = DocumentRanking::discover(&config, &search, deadline).unwrap();
+    assert_eq!(
+        ranking.score(
+            DocumentMeaning::OnDevice,
+            "question",
+            &[RerankDoc {
+                text: "private passage"
+            }],
+            deadline
+        ),
+        Err(Unavailable::Blocked)
+    );
+    assert!(
+        DocumentRanking::discover(&SemanticBackendConfig::default(), &search, deadline).is_none()
+    );
+    never_connected(&provider);
+}

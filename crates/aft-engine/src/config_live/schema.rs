@@ -230,6 +230,7 @@ fn annotate_nested_choices(fields: &mut Value) {
     // keeping the values in the order the editor schema lists them.
     for path in [
         "semantic.backend",
+        "semantic.documents",
         "search.rerank.backend",
         "sandbox.worker_escape_route",
         "file_access.outside_project",

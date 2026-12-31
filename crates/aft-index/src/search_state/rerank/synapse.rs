@@ -69,6 +69,30 @@ impl SynapseReranker {
         under_subc: bool,
         deadline: Instant,
     ) -> Result<Self, DiscoveryError> {
+        Self::discover_for(
+            config,
+            model,
+            required_fingerprint,
+            max_queue_ms,
+            under_subc,
+            deadline,
+            false,
+        )
+    }
+
+    pub(crate) fn for_documents(config: &SemanticBackendConfig, deadline: Instant) -> Option<Self> {
+        Self::discover_for(config, String::new(), None, 100, true, deadline, true).ok()
+    }
+
+    fn discover_for(
+        config: &SemanticBackendConfig,
+        model: String,
+        required_fingerprint: Option<String>,
+        max_queue_ms: u64,
+        under_subc: bool,
+        deadline: Instant,
+        documents: bool,
+    ) -> Result<Self, DiscoveryError> {
         if !under_subc {
             return Err(RerankError::Unavailable(
                 "Synapse reranking is daemon-only; run AFT under subc with Synapse registered"
@@ -102,11 +126,27 @@ impl SynapseReranker {
                         other => transport_error(other).into(),
                     },
                 )?;
-                discover_pin(&response, &model)?
+                if documents {
+                    let rows = model_rows(&response)?;
+                    let row = crate::document_models::select(
+                        rows,
+                        "rerank",
+                        false,
+                        crate::synapse_embed::model_is_servable,
+                    )
+                    .ok_or_else(|| DiscoveryError::Absent(MODEL_REQUIRED.into()))?;
+                    row_fingerprint(row)?
+                } else {
+                    discover_pin(&response, &model)?
+                }
             }
         };
         Ok(Self {
-            requested_model: model,
+            requested_model: if documents {
+                fingerprint.model.clone()
+            } else {
+                model
+            },
             fingerprint,
             max_queue_ms,
             transport: Mutex::new(transport),
@@ -126,12 +166,17 @@ fn reranker_id(entry: &Value) -> Option<&str> {
 /// on a computer without any model.
 pub const MODEL_REQUIRED: &str = "synapse rerank model is required";
 
-fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, DiscoveryError> {
+fn model_rows(response: &Value) -> Result<&[Value], DiscoveryError> {
     let envelope = response.get("result").unwrap_or(response);
-    let entries = envelope
+    envelope
         .get("models")
         .and_then(Value::as_array)
-        .ok_or_else(|| RerankError::Failed("Synapse models.list omitted models".into()))?;
+        .map(Vec::as_slice)
+        .ok_or_else(|| RerankError::Failed("Synapse models.list omitted models".into()).into())
+}
+
+fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, DiscoveryError> {
+    let entries = model_rows(response)?;
     let entry = if model.is_empty() {
         let mut defaults = entries.iter().filter(|entry| {
             entry.get("default_for_task").and_then(Value::as_str) == Some("rerank")
@@ -160,6 +205,10 @@ fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, Disc
                 DiscoveryError::Absent(format!("Synapse does not serve reranker {model}"))
             })?
     };
+    row_fingerprint(entry)
+}
+
+fn row_fingerprint(entry: &Value) -> Result<RerankFingerprint, DiscoveryError> {
     let model = reranker_id(entry)
         .ok_or_else(|| RerankError::Failed("Synapse reranker has no model id".into()))?;
     let revision = entry

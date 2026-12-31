@@ -231,6 +231,16 @@ pub(super) fn normalize_base_url(raw: &str) -> Result<String, String> {
 }
 
 impl SemanticEmbeddingModel {
+    pub(crate) fn embed_document_passages(
+        &mut self,
+        texts: Vec<String>,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        // The vector store keys on the exact text. Do not retry an oversized
+        // document passage with the shortened code-index fallback.
+        let budget = self.build_request_budget(texts.len());
+        self.embed_texts(texts, EmbeddingRequestPolicy::Build(budget))
+    }
+
     /// Match the credential identity without resolving or comparing secret values.
     #[doc(hidden)]
     pub fn uses_api_key_reference(&self, reference: Option<&ApiKeyReference>) -> bool {
