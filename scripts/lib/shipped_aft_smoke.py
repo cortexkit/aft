@@ -96,7 +96,8 @@ def onnx(binary, work, env, runtime):
     # With no override, only AFT can populate this previously empty runtime directory.
     managed = Path(env["AFT_STORAGE_DIR"]) / "onnxruntime"
     with Broker(binary, work, env) as aft:
-        aft.bind(project, "signed-onnx")
+        # Only a main agent's chat starts search by meaning.
+        aft.bind(project, "signed-onnx", personal=True)
         deadline = time.monotonic() + (180 if runtime is None else 120)
         roots = []
         while True:
