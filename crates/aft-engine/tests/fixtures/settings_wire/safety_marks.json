@@ -13,10 +13,10 @@
     "x-ck-bound": "raise_only",
     "x-ck-ordering": ["off", "credentials", "standard", "strict"],
     "x-ck-safety": {
-      "open": { "value": "off", "line": "Main agents' commands run without a sandbox" },
-      "balanced": { "value": "credentials", "line": "Main agents' commands can't read passwords or keys" },
-      "careful": { "value": "credentials", "line": "Main agents' commands can't read passwords or keys" },
-      "locked": { "value": "strict", "line": "Main agents' commands write only in the project and other allowed locations" }
+      "open": { "value": "off", "line": "Fonsos' commands run without a sandbox" },
+      "balanced": { "value": "credentials", "line": "Fonsos' commands can't read passwords or keys" },
+      "careful": { "value": "credentials", "line": "Fonsos' commands can't read passwords or keys" },
+      "locked": { "value": "strict", "line": "Fonsos' commands write only in the project and other allowed locations" }
     }
   },
   "/properties/sandbox/properties/escape": {

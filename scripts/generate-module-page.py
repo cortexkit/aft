@@ -35,7 +35,7 @@ END = "[//]: # (settings:end)"
 # "only" replaces everything under a heading, for settings nobody should use.
 NOTE_KEYS = {"applies", "default", "description", "note", "only", "set_in", "title", "values"}
 # The schema marks settings that wait for a new session only with this sentence.
-NEXT_SESSION = " Applies to sessions that start after the change."
+NEXT_SESSION = " Applies to chats that start after the change."
 APPLIES = {
     "live": "at once",
     "next_session": "to new sessions",

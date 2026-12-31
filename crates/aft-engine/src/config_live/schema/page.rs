@@ -46,7 +46,7 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "sandbox.profile.worker",
-        "Choose how strictly AFT limits shell commands in worker sessions.",
+        "Choose how strictly AFT limits the shell commands of workers.",
     ),
     (
         "sandbox.escape",
@@ -72,7 +72,7 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "bash.memory_limit_mib",
-        "Limit the memory, in MiB, that each local shell command can use.",
+        "Limit the RAM, in MiB, that each local shell command can use.",
     ),
     (
         "lsp.diagnostics_on_edit",
@@ -84,7 +84,7 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "semantic.backend",
-        "Choose the embedding provider for meaning search.",
+        "Choose the embedding provider for search by meaning.",
     ),
     ("search.rerank.backend", "Choose the reranking provider."),
     (
@@ -98,6 +98,74 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "search.rerank.api_key",
         "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+    ),
+    (
+        "memory",
+        "Choose Lean to use less RAM with slower builds, or Balanced. When nothing is chosen, AFT decides by how much RAM this computer has.",
+    ),
+    (
+        "backup",
+        "Set how AFT keeps earlier versions of the files that agents change.",
+    ),
+    (
+        "harnesses",
+        "Override settings for one app only, such as OpenCode or Pi.",
+    ),
+    (
+        "restrict_to_project_root",
+        "An older name for \"Access outside the project\". When on, AFT's file tools refuse every path outside the project.",
+    ),
+    (
+        "bash.subagent_background",
+        "Let workers run shell commands in the background.",
+    ),
+    (
+        "bash.worker_wait_max_ms",
+        "Set the longest time, in milliseconds, that a worker waits on one command before it gets control back.",
+    ),
+    (
+        "lsp.idle_shutdown",
+        "Stop language servers that sit idle, to free RAM.",
+    ),
+    (
+        "lsp.worker_rust_analyzers",
+        "Set the most rust-analyzer processes that workers can run at once.",
+    ),
+    (
+        "idle",
+        "Set how long AFT keeps index data for folders and checkouts that no chat is using.",
+    ),
+    (
+        "idle.root_ttl_minutes",
+        "Free a folder's search indexes from RAM after this many minutes without tool use.",
+    ),
+    (
+        "index",
+        "Keep search indexes for folders that you choose, even when no chat is open in them.",
+    ),
+    (
+        "sandbox.profile",
+        "Choose one sandbox level for Fonsos and one for workers.",
+    ),
+    (
+        "sandbox.profile.head",
+        "Choose how strictly AFT limits a Fonso's shell commands.",
+    ),
+    (
+        "sandbox.close_cortexkit_data",
+        "When on, file tools refuse every path in the CortexKit data folder. An agent can still read its own command output, worker checkouts and the staging folder.",
+    ),
+    (
+        "semantic",
+        "Choose the service that powers search by meaning, and how AFT connects to it.",
+    ),
+    (
+        "semantic.max_files",
+        "Set the most project files that search by meaning indexes.",
+    ),
+    (
+        "remote_exec.default_demand",
+        "Choose the build server that a remote run uses when the agent names none. For Linux, add ,net to request internet access or ,offline to rule it out; otherwise Remote Builds settings decide.",
     ),
 ];
 

@@ -1,0 +1,1 @@
+- The names of AFT's settings use the same words as the rest of CortexKit: Fonso, worker, chat, RAM, search by meaning.
