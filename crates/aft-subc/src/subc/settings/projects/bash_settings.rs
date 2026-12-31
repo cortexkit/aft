@@ -18,6 +18,23 @@ pub(super) fn separate(
             } else {
                 &mut lower
             };
+            // A higher layer's base value wins over an earlier layer's
+            // harness override. Overrides from the same layer still win.
+            if let Some(harnesses) = target.get_mut("harnesses").and_then(Value::as_object_mut) {
+                for block in harnesses.values_mut() {
+                    for key in ["env", "filters"] {
+                        if let (Some(higher), Some(earlier)) = (
+                            bash_map(&layer.value, key),
+                            block
+                                .get_mut("bash")
+                                .and_then(|bash| bash.get_mut(key))
+                                .and_then(Value::as_object_mut),
+                        ) {
+                            earlier.retain(|name, _| !higher.contains_key(name));
+                        }
+                    }
+                }
+            }
             copy_maps(target, &layer.value);
             if let Some(harnesses) = layer.value.get("harnesses").and_then(Value::as_object) {
                 for (name, block) in harnesses {
@@ -60,11 +77,7 @@ fn remove_maps(value: &mut Value) {
 
 fn copy_maps(target: &mut Value, source: &Value) {
     for key in ["env", "filters"] {
-        let Some(entries) = source
-            .get("bash")
-            .and_then(|bash| bash.get(key))
-            .and_then(Value::as_object)
-        else {
+        let Some(entries) = bash_map(source, key) else {
             continue;
         };
         let target = &mut target["bash"][key];
@@ -78,6 +91,10 @@ fn copy_maps(target: &mut Value, source: &Value) {
     }
 }
 
+fn bash_map<'a>(value: &'a Value, key: &str) -> Option<&'a serde_json::Map<String, Value>> {
+    value.get("bash")?.get(key)?.as_object()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,7 +104,10 @@ mod tests {
         let layers = [
             LayerValue::new(
                 Layer::User,
-                json!({"bash":{"env":{"TZ":"user"},"filters":{"shared":{"cap":{"max_lines":5}}}}}),
+                json!({
+                    "bash":{"env":{"TZ":"user"},"filters":{"shared":{"cap":{"max_lines":5}}}},
+                    "harnesses":{"opencode":{"bash":{"env":{"WORKSPACE_ONLY":"user override"}}}}
+                }),
             ),
             LayerValue::new(
                 Layer::Workspace,

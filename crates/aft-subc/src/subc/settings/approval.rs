@@ -251,6 +251,9 @@ impl ServiceApproval {
         let mut told = false;
         let (refresh, mut resync) = tokio::sync::watch::channel(());
         let stream = watch(control, |on| {
+            // A tool must not use an old On answer after the stream has
+            // announced a change, even while the next status call is pending.
+            self.project_protection.store(0, Ordering::Release);
             if !told || self.announced_on() != on {
                 let state = if on { "on" } else { "off" };
                 crate::slog_info!("settings approval is {state}");
@@ -260,9 +263,6 @@ impl ServiceApproval {
             }
             told = true;
             self.announce(Some(on));
-            // Invalidate before asking again so a tool cannot use an old On
-            // answer after the stream has announced a change.
-            self.project_protection.store(0, Ordering::Release);
             refresh.send_replace(());
             true
         });
