@@ -300,7 +300,9 @@ fn encrypted_pdfs_with_an_empty_opening_password_read_but_locked_ones_do_not() {
 fn unreadable_content_array_between_good_pages_is_a_gap() {
     let mut pdf = Pdf::new();
     pdf.text(&one_line("First readable page"), "");
-    let broken = 1_000;
+    // Missing references resolve to the PDF null object, which can be a
+    // harmless empty entry. An existing integer is not a content stream.
+    let broken = pdf.add("42");
     let good = pdf.stream("", one_line("Drawing state went missing").as_bytes());
     pdf.page(&format!("/Contents [{broken} 0 R {good} 0 R]"), "", "");
     pdf.text(&one_line("Last readable page"), "");
