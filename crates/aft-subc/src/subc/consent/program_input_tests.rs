@@ -479,12 +479,29 @@ async fn program_input_refuses_the_replaced_image_on_the_approved_dispatch() {
 struct OrdinaryCard {
     filed: AtomicU64,
     ready: tokio::sync::Notify,
-    approved: AtomicBool,
+    approved: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "test-hooks")]
 impl ConsentTransport for OrdinaryCard {
     fn call(&self, call: ConsentCall) -> ConsentFuture {
+        if call.method == "consent.await" {
+            // Approvals holds this call until there is an answer. A stand-in
+            // that says "pending" at once keeps AFT's wait from ever pausing,
+            // and the test on the same thread doesn't get its turn.
+            let approved = self.approved.clone();
+            let wait = Duration::from_millis(call.params["timeout_ms"].as_u64().unwrap());
+            return Box::pin(async move {
+                let end = tokio::time::Instant::now() + wait;
+                while !approved.load(Ordering::SeqCst) {
+                    if tokio::time::Instant::now() >= end {
+                        return Ok(json!({"state":"pending:user"}));
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(json!({"state":"settled","outcome":"allow_once","answered_by":"user"}))
+            });
+        }
         let response = match call.method {
             "consent.request" => {
                 assert!(call.params["command"]
@@ -495,7 +512,7 @@ impl ConsentTransport for OrdinaryCard {
                 self.ready.notify_one();
                 json!({"elicitation_id":"acc_ordinary_shell_card"})
             }
-            "consent.await" | "consent.get" => {
+            "consent.get" => {
                 if self.approved.load(Ordering::SeqCst) {
                     json!({"state":"settled","outcome":"allow_once","answered_by":"user"})
                 } else {
