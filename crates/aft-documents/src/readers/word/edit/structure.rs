@@ -1,7 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use super::{content, Result};
+use super::{
+    content,
+    revisions::{Names, Revisions},
+    Result,
+};
 use crate::edit::xml::{escape, Patches};
 use crate::package::{Node, Ns, Positions, Span};
 use crate::readers::word::{styles::Styles, Block, W};
@@ -26,12 +30,33 @@ pub(super) struct BlockEdit<'a> {
     pub action: Action<'a>,
 }
 
+pub(super) struct Tracking<'a> {
+    pub names: &'a Names,
+    pub revisions: &'a mut Revisions,
+    pub paragraph_mark: ParagraphMark,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParagraphMark {
+    Insert,
+    Inherited,
+    None,
+}
+
+impl Tracking<'_> {
+    pub(super) fn marked(&mut self, tag: &str, content: Option<&str>) -> Result<String> {
+        self.revisions.mark(self.names, tag, content)
+    }
+}
+
 pub(super) struct Location<'a> {
     pub node: &'a Node,
-    parent: &'a Node,
+    pub parent: &'a Node,
     pub restriction: Option<EditRefusal>,
     pub alternate: Option<Span>,
     pub paragraph: Option<Span>,
+    pub insertion: Option<&'a Node>,
+    pub moved: bool,
 }
 
 pub(super) fn locations<'a>(
@@ -43,17 +68,29 @@ pub(super) fn locations<'a>(
         node: &'a Node,
         positions: &Positions,
         targets: &HashSet<Span>,
-        context: (Option<EditRefusal>, Option<Span>, Option<Span>),
+        context: &Location<'a>,
         found: &mut HashMap<Span, Location<'a>>,
     ) {
         for child in node.elements() {
-            let (restriction, mut alternate, mut paragraph) = context;
+            let Location {
+                restriction,
+                mut alternate,
+                mut paragraph,
+                mut insertion,
+                mut moved,
+                ..
+            } = *context;
             if child.is(Ns::Mc, "AlternateContent") {
                 alternate = positions.get(child);
             }
             if child.is(W, "p") {
                 paragraph = positions.get(child);
             }
+            if child.is(W, "ins") {
+                moved |= insertion.is_some();
+                insertion = Some(child);
+            }
+            moved |= child.is(W, "moveTo");
             let restriction = restriction.or_else(|| {
                 if child.is(Ns::Mc, "AlternateContent") {
                     Some(EditRefusal::AlternateContent)
@@ -63,29 +100,37 @@ pub(super) fn locations<'a>(
                     None
                 }
             });
+            let location = Location {
+                node: child,
+                parent: node,
+                restriction,
+                alternate,
+                paragraph,
+                insertion,
+                moved,
+            };
+            scan(child, positions, targets, &location, found);
             if let Some(span) = positions.get(child).filter(|span| targets.contains(span)) {
-                found.insert(
-                    span,
-                    Location {
-                        node: child,
-                        parent: node,
-                        restriction,
-                        alternate,
-                        paragraph,
-                    },
-                );
+                found.insert(span, location);
             }
-            scan(
-                child,
-                positions,
-                targets,
-                (restriction, alternate, paragraph),
-                found,
-            );
         }
     }
     let mut found = HashMap::new();
-    scan(root, positions, targets, (None, None, None), &mut found);
+    scan(
+        root,
+        positions,
+        targets,
+        &Location {
+            node: root,
+            parent: root,
+            restriction: None,
+            alternate: None,
+            paragraph: None,
+            insertion: None,
+            moved: false,
+        },
+        &mut found,
+    );
     found
 }
 
@@ -106,6 +151,7 @@ pub(super) fn patch(
     edit: BlockEdit<'_>,
     styles: &Styles,
     patches: &mut Patches,
+    tracking: Option<Tracking<'_>>,
 ) -> Result<()> {
     if let Some(reason) = location.restriction {
         return Err(reason);
@@ -148,6 +194,7 @@ pub(super) fn patch(
                     display,
                     heading,
                     list.is_some(),
+                    tracking,
                 )?,
             );
         }
@@ -160,10 +207,13 @@ pub(super) fn patch(
             },
         ) if parent.is(W, "tbl") => {
             let at = span.end as usize;
-            patches.replace(at..at, row(xml, positions, node, styles, display)?);
+            patches.replace(
+                at..at,
+                row(xml, positions, node, styles, display, tracking)?,
+            );
         }
         (Block::Row, Action::FillCell { column, value }) => {
-            fill_cell(xml, positions, node, column, value, patches)?
+            fill_cell(xml, positions, node, column, value, patches, tracking)?
         }
         _ => return Err(EditRefusal::UnsupportedStructure),
     }
@@ -186,7 +236,7 @@ pub(super) fn keeps_a_paragraph(root: &Node, edits: &[BlockEdit<'_>]) -> Result<
     Ok(())
 }
 
-fn removable(node: &Node) -> Result<()> {
+pub(super) fn removable(node: &Node) -> Result<()> {
     for child in node.descendants() {
         if child.is(Ns::Mc, "AlternateContent") {
             return Err(EditRefusal::AlternateContent);
@@ -226,6 +276,7 @@ pub(super) fn heading(text: &str) -> (&str, Option<u8>) {
     (text, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paragraph(
     xml: &str,
     positions: &Positions,
@@ -234,6 +285,7 @@ fn paragraph(
     value: &str,
     heading: Option<u8>,
     list: bool,
+    mut tracking: Option<Tracking<'_>>,
 ) -> Result<String> {
     let prefix = prefix(xml, positions, template)?;
     let previous = styles.paragraph(template).0;
@@ -245,7 +297,43 @@ fn paragraph(
         && (list || previous.num.is_none_or(|num| num == 0));
     let mut result = format!("<{prefix}p>");
     let props = template.child(W, "pPr");
-    if props.is_some() || style_id.is_some() {
+    let keep_final = tracking
+        .as_ref()
+        .is_some_and(|tracking| tracking.paragraph_mark == ParagraphMark::Inherited);
+    let is_tracked = tracking.is_some();
+    let mark = match tracking.as_mut() {
+        Some(tracking) if tracking.paragraph_mark == ParagraphMark::Insert => {
+            tracking.marked("ins", None)?
+        }
+        _ => String::new(),
+    };
+    if keep_final {
+        // A rejecting editor retains the last physical mark. Its properties
+        // must be the old last paragraph's properties as well as the new look.
+        let same_style = match style_id {
+            Some(id) => {
+                props
+                    .and_then(|props| props.child(W, "pStyle"))
+                    .and_then(super::super::styles::val)
+                    == Some(id)
+            }
+            None => keep_style,
+        };
+        if !same_style
+            || props.is_some_and(|props| {
+                props.elements().any(|child| {
+                    child.is(W, "sectPr")
+                        || revision_property(child)
+                        || child.descendants().any(revision_property)
+                })
+            })
+        {
+            return Err(EditRefusal::TrackedLastInsert);
+        }
+        if let Some(props) = props {
+            result.push_str(raw(xml, positions, props)?);
+        }
+    } else if props.is_some() || style_id.is_some() || !mark.is_empty() {
         result.push_str(&format!("<{prefix}pPr>"));
         if let Some(id) = style_id {
             // This identifier comes from the current file, not a built-in
@@ -267,9 +355,21 @@ fn paragraph(
                     _ => true,
                 };
                 if keep {
-                    result.push_str(raw(xml, positions, child)?);
+                    if is_tracked {
+                        let added = if child.is(W, "rPr") {
+                            mark.as_str()
+                        } else {
+                            ""
+                        };
+                        result.push_str(&clean_properties(xml, positions, child, added)?);
+                    } else {
+                        result.push_str(raw(xml, positions, child)?);
+                    }
                 }
             }
+        }
+        if !mark.is_empty() && props.and_then(|props| props.child(W, "rPr")).is_none() {
+            result.push_str(&format!("<{prefix}rPr>{mark}</{prefix}rPr>"));
         }
         result.push_str(&format!("</{prefix}pPr>"));
     }
@@ -280,15 +380,21 @@ fn paragraph(
             })
     });
     if !value.is_empty() {
-        result.push_str(&format!("<{prefix}r>"));
+        let mut run = format!("<{prefix}r>");
         if let Some(props) = visible_run.and_then(|node| node.child(W, "rPr")) {
             // A new run must not inherit the original run's change record.
-            if props.child(W, "rPrChange").is_none() {
-                result.push_str(raw(xml, positions, props)?);
+            if is_tracked {
+                run.push_str(&clean_properties(xml, positions, props, "")?);
+            } else if props.child(W, "rPrChange").is_none() {
+                run.push_str(raw(xml, positions, props)?);
             }
         }
-        result.push_str(&content::elements(prefix, value)?);
-        result.push_str(&format!("</{prefix}r>"));
+        run.push_str(&content::elements(prefix, value)?);
+        run.push_str(&format!("</{prefix}r>"));
+        match tracking.as_mut() {
+            Some(tracking) => result.push_str(&tracking.marked("ins", Some(&run))?),
+            None => result.push_str(&run),
+        }
     }
     result.push_str(&format!("</{prefix}p>"));
     Ok(result)
@@ -300,6 +406,7 @@ fn row(
     template: &Node,
     styles: &Styles,
     display: &str,
+    mut tracking: Option<Tracking<'_>>,
 ) -> Result<String> {
     let pr = prefix(xml, positions, template)?;
     let cells: Vec<_> = cell_ranges(display)?
@@ -308,15 +415,35 @@ fn row(
         .collect();
     let mut column: usize = 0;
     let mut result = format!("<{pr}tr>");
+    let mut mark = tracking
+        .as_mut()
+        .map(|tracking| tracking.marked("ins", None))
+        .transpose()?;
     for node in template.elements() {
         if node.is(W, "trPr") || node.is(W, "tblPrEx") {
-            if node.descendants().any(|node| {
-                node.name.ends_with("Change") || matches!(node.name.as_str(), "ins" | "del")
-            }) {
+            if tracking.is_none()
+                && node.descendants().any(|node| {
+                    node.name.ends_with("Change") || matches!(node.name.as_str(), "ins" | "del")
+                })
+            {
                 return Err(EditRefusal::UnsupportedStructure);
             }
-            result.push_str(raw(xml, positions, node)?);
+            if node.is(W, "trPr") && mark.is_some() {
+                result.push_str(&clean_properties(
+                    xml,
+                    positions,
+                    node,
+                    &mark.take().unwrap_or_default(),
+                )?);
+            } else if tracking.is_some() {
+                result.push_str(&clean_properties(xml, positions, node, "")?);
+            } else {
+                result.push_str(raw(xml, positions, node)?);
+            }
         } else if node.is(W, "tc") {
+            if let Some(mark) = mark.take() {
+                result.push_str(&format!("<{pr}trPr>{mark}</{pr}trPr>"));
+            }
             let props = node.child(W, "tcPr");
             let val = super::super::styles::val;
             let span = props
@@ -351,7 +478,11 @@ fn row(
             }
             result.push_str(&format!("<{pr}tc>"));
             if let Some(props) = props {
-                result.push_str(raw(xml, positions, props)?);
+                if tracking.is_some() {
+                    result.push_str(&clean_properties(xml, positions, props, "")?);
+                } else {
+                    result.push_str(raw(xml, positions, props)?);
+                }
             }
             result.push_str(&paragraph(
                 xml,
@@ -361,6 +492,11 @@ fn row(
                 &cells[column],
                 None,
                 false,
+                tracking.as_mut().map(|tracking| Tracking {
+                    names: tracking.names,
+                    revisions: tracking.revisions,
+                    paragraph_mark: ParagraphMark::None,
+                }),
             )?);
             result.push_str(&format!("</{pr}tc>"));
             column = end;
@@ -411,6 +547,7 @@ fn fill_cell(
     column: usize,
     value: &str,
     patches: &mut Patches,
+    mut tracking: Option<Tracking<'_>>,
 ) -> Result<()> {
     let mut at = 0_usize;
     let val = super::super::styles::val;
@@ -455,6 +592,10 @@ fn fill_cell(
         let pr = prefix(xml, positions, paragraph)?;
         let value = content::elements(pr, &value.replace("\\|", "|"))?;
         let run = format!("<{pr}r>{value}</{pr}r>");
+        let run = match tracking.as_mut() {
+            Some(tracking) => tracking.marked("ins", Some(&run))?,
+            None => run,
+        };
         if range.close == range.end {
             if !raw(xml, positions, paragraph)?.ends_with("/>") {
                 return Err(EditRefusal::Damaged);
@@ -472,7 +613,52 @@ fn fill_cell(
     Err(EditRefusal::TableColumns)
 }
 
-fn prefix<'a>(xml: &'a str, positions: &Positions, node: &Node) -> Result<&'a str> {
+fn revision_property(child: &Node) -> bool {
+    child.ns == W
+        && (child.name.ends_with("Change")
+            || matches!(
+                child.name.as_str(),
+                "ins" | "del" | "moveFrom" | "moveTo" | "cellIns" | "cellDel" | "cellMerge"
+            ))
+}
+
+fn clean_properties(xml: &str, positions: &Positions, node: &Node, added: &str) -> Result<String> {
+    let span = positions.get(node).ok_or(EditRefusal::Damaged)?;
+    let text = raw(xml, positions, node)?;
+    let mut patches = Patches::default();
+    fn remove_history(
+        node: &Node,
+        positions: &Positions,
+        start: u32,
+        patches: &mut Patches,
+    ) -> Result<()> {
+        for child in node.elements() {
+            if revision_property(child) {
+                let child = positions.get(child).ok_or(EditRefusal::Damaged)?;
+                patches.replace(
+                    (child.start - start) as usize..(child.end - start) as usize,
+                    String::new(),
+                );
+            } else {
+                remove_history(child, positions, start, patches)?;
+            }
+        }
+        Ok(())
+    }
+    remove_history(node, positions, span.start, &mut patches)?;
+    if !added.is_empty() {
+        let end = (span.close - span.start) as usize;
+        if span.close == span.end {
+            let prefix = prefix(xml, positions, node)?;
+            patches.replace(end - 2..end, format!(">{added}</{prefix}{}>", node.name));
+        } else {
+            patches.replace(end..end, added.to_owned());
+        }
+    }
+    String::from_utf8(patches.apply(text.as_bytes(), u64::MAX)?).map_err(|_| EditRefusal::Damaged)
+}
+
+pub(super) fn prefix<'a>(xml: &'a str, positions: &Positions, node: &Node) -> Result<&'a str> {
     let opened = raw(xml, positions, node)?
         .strip_prefix('<')
         .ok_or(EditRefusal::Damaged)?;
@@ -485,7 +671,7 @@ fn prefix<'a>(xml: &'a str, positions: &Positions, node: &Node) -> Result<&'a st
         .map_or("", |(prefix, _)| &name[..prefix.len() + 1]))
 }
 
-fn raw<'a>(xml: &'a str, positions: &Positions, node: &Node) -> Result<&'a str> {
+pub(super) fn raw<'a>(xml: &'a str, positions: &Positions, node: &Node) -> Result<&'a str> {
     let span = positions.get(node).ok_or(EditRefusal::Damaged)?;
     xml.get(span.start as usize..span.end as usize)
         .ok_or(EditRefusal::Damaged)

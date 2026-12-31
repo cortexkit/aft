@@ -390,30 +390,40 @@ impl<'a, 'notes> Inline<'a, 'notes> {
     }
 
     fn note_blocks(&mut self, node: &Node, line: &mut Line, between: &mut bool) -> Result<()> {
-        for child in node.elements() {
+        for block in super::paragraphs::blocks(node) {
             if line.is_cut() {
                 break;
             }
+            let child = match block {
+                super::paragraphs::Block::Other(child) => child,
+                super::paragraphs::Block::Paragraph(group) => {
+                    let mut paragraph = Line::positioned(line.remaining(), line.recording());
+                    for child in group.nodes() {
+                        self.children(child, &mut paragraph)?;
+                    }
+                    if paragraph.is_cut() {
+                        line.append(&paragraph);
+                    } else if !paragraph.text().trim().is_empty() {
+                        if *between {
+                            line.push("<br>");
+                        }
+                        *between = true;
+                        if line.recording() {
+                            let start =
+                                paragraph.text().len() - paragraph.text().trim_start().len();
+                            line.append_slice(&paragraph, start..paragraph.text().trim_end().len());
+                        } else {
+                            line.push(paragraph.text().trim());
+                        }
+                    }
+                    for child in group.nodes() {
+                        self.note_boxes(child, line, between)?;
+                    }
+                    continue;
+                }
+            };
             if deleted(child) {
                 self.count_deleted();
-            } else if child.is(W, "p") {
-                let mut paragraph = Line::positioned(line.remaining(), line.recording());
-                self.children(child, &mut paragraph)?;
-                if paragraph.is_cut() {
-                    line.append(&paragraph);
-                } else if !paragraph.text().trim().is_empty() {
-                    if *between {
-                        line.push("<br>");
-                    }
-                    *between = true;
-                    if line.recording() {
-                        let start = paragraph.text().len() - paragraph.text().trim_start().len();
-                        line.append_slice(&paragraph, start..paragraph.text().trim_end().len());
-                    } else {
-                        line.push(paragraph.text().trim());
-                    }
-                }
-                self.note_boxes(child, line, between)?;
             } else if child.is(Ns::Mc, "AlternateContent") {
                 if let Some(choice) = branch(child) {
                     self.note_blocks(choice, line, between)?;

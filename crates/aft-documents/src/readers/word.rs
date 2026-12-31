@@ -1,6 +1,7 @@
 mod edit;
 mod inline;
 mod numbering;
+mod paragraphs;
 mod styles;
 
 use std::collections::{HashMap, HashSet};
@@ -342,6 +343,11 @@ fn deleted(node: &Node) -> bool {
     node.ns == W && matches!(node.name.as_str(), "del" | "moveFrom")
 }
 
+fn deleted_row(row: &Node) -> bool {
+    row.child(W, "trPr")
+        .is_some_and(|props| props.child(W, "del").is_some())
+}
+
 fn branch(node: &Node) -> Option<&Node> {
     node.child(Ns::Mc, "Choice")
         .or_else(|| node.child(Ns::Mc, "Fallback"))
@@ -459,23 +465,30 @@ impl<'a, 'notes> Render<'a, 'notes> {
     }
 
     fn blocks(&mut self, root: &Node) -> Result<()> {
-        for child in root.elements() {
+        for block in paragraphs::blocks(root) {
             if self.out.is_full() {
                 break;
             }
+            let child = match block {
+                paragraphs::Block::Other(child) => child,
+                paragraphs::Block::Paragraph(group) => {
+                    let (line, heading) = self.paragraph(&group, self.options.limit)?;
+                    if let Some(heading) = heading {
+                        self.begin(heading);
+                    }
+                    if line.text().trim().is_empty() && !line.is_cut() {
+                        self.out.space();
+                    } else {
+                        self.emit_at(line, group.single(), Block::Paragraph)?;
+                    }
+                    for paragraph in group.nodes() {
+                        self.text_boxes(paragraph, None)?;
+                    }
+                    continue;
+                }
+            };
             if deleted(child) {
                 self.inline.count_deleted();
-            } else if child.is(W, "p") {
-                let (line, heading) = self.paragraph(child, self.options.limit)?;
-                if let Some(heading) = heading {
-                    self.begin(heading);
-                }
-                if line.text().trim().is_empty() && !line.is_cut() {
-                    self.out.space();
-                } else {
-                    self.emit(line, child, Block::Paragraph)?;
-                }
-                self.text_boxes(child, None)?;
             } else if child.is(W, "tbl") {
                 self.table(child)?;
             } else if child.is(Ns::Mc, "AlternateContent") {
@@ -489,15 +502,13 @@ impl<'a, 'notes> Render<'a, 'notes> {
         Ok(())
     }
 
-    fn emit(&mut self, line: Line, node: &Node, block: Block) -> Result<bool> {
+    fn emit_at(&mut self, line: Line, node: Option<&Node>, block: Block) -> Result<bool> {
         match self.places.as_deref_mut() {
             Some(places) => places.emit(
                 self.out,
                 line,
                 self.source.entry,
-                self.source
-                    .positions
-                    .and_then(|positions| positions.get(node)),
+                node.and_then(|node| self.source.positions?.get(node)),
                 block,
             ),
             None => Ok(line.emit(self.out)),
@@ -517,10 +528,17 @@ impl<'a, 'notes> Render<'a, 'notes> {
         );
     }
 
-    fn paragraph(&mut self, node: &Node, limit: usize) -> Result<(Line, Option<Heading>)> {
+    fn paragraph(
+        &mut self,
+        group: &paragraphs::Paragraph<'_>,
+        limit: usize,
+    ) -> Result<(Line, Option<Heading>)> {
+        let node = group.last();
         let (props, style) = self.options.styles.paragraph(node);
         let mut text = Line::positioned(limit, self.places.is_some());
-        self.inline.children(node, &mut text)?;
+        for paragraph in group.nodes() {
+            self.inline.children(paragraph, &mut text)?;
+        }
         let mut line = Line::positioned(limit, self.places.is_some());
         let heading = props
             .outline
@@ -565,7 +583,9 @@ impl<'a, 'notes> Render<'a, 'notes> {
             if self.out.is_full() {
                 break;
             }
-            if node.is(W, "tr") {
+            if node.is(W, "tr") && deleted_row(node) {
+                self.inline.count_deleted();
+            } else if node.is(W, "tr") {
                 let mut pending = Cell::new(self.options.limit, self.places.is_some());
                 pending.line.push_mark("|", EditRefusal::TableColumns);
                 let mut columns = 0;
@@ -573,7 +593,7 @@ impl<'a, 'notes> Render<'a, 'notes> {
                 for heading in pending.headings {
                     self.begin(heading);
                 }
-                if !self.emit(pending.line, node, Block::Row)? {
+                if !self.emit_at(pending.line, Some(node), Block::Row)? {
                     break;
                 }
                 if *first {
@@ -654,22 +674,29 @@ impl<'a, 'notes> Render<'a, 'notes> {
     }
 
     fn cell(&mut self, root: &Node, pending: &mut Cell) -> Result<()> {
-        for child in root.elements() {
+        for block in paragraphs::blocks(root) {
             if pending.line.is_cut() {
                 break;
             }
+            let child = match block {
+                paragraphs::Block::Other(child) => child,
+                paragraphs::Block::Paragraph(group) => {
+                    if !pending.line.text().is_empty() {
+                        pending
+                            .line
+                            .push_mark("<br>", EditRefusal::LastCellParagraph);
+                    }
+                    let (line, heading) = self.paragraph(&group, pending.line.remaining())?;
+                    pending.line.append(&line);
+                    pending.headings.extend(heading);
+                    for paragraph in group.nodes() {
+                        self.text_boxes(paragraph, Some(pending))?;
+                    }
+                    continue;
+                }
+            };
             if deleted(child) {
                 self.inline.count_deleted();
-            } else if child.is(W, "p") {
-                if !pending.line.text().is_empty() {
-                    pending
-                        .line
-                        .push_mark("<br>", EditRefusal::LastCellParagraph);
-                }
-                let (line, heading) = self.paragraph(child, pending.line.remaining())?;
-                pending.line.append(&line);
-                pending.headings.extend(heading);
-                self.text_boxes(child, Some(pending))?;
             } else if child.is(W, "tbl") {
                 pending.line.push(" [nested table: ");
                 self.flatten_table(child, pending)?;
@@ -686,7 +713,11 @@ impl<'a, 'notes> Render<'a, 'notes> {
     }
 
     fn flatten_table(&mut self, table: &Node, pending: &mut Cell) -> Result<()> {
-        for (index, row) in table.children(W, "tr").enumerate() {
+        for (index, row) in table
+            .children(W, "tr")
+            .filter(|row| !deleted_row(row))
+            .enumerate()
+        {
             if pending.line.is_cut() {
                 break;
             }
