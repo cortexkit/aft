@@ -367,11 +367,17 @@ fn edit_in_child(job: EditJob, child: &mut Option<transport::Reader>, timeout: D
             Err(EditRefusal::ReaderEnded)
         }
     };
-    if let Err(
-        kind @ (EditRefusal::ProofRead | EditRefusal::ProofText | EditRefusal::ProofStructure),
-    ) = &answer
-    {
-        aft_base::slog_warn!("document edit proof failed: {kind:?}");
+    let failed_proof = match &answer {
+        Err(EditRefusal::ProofRead) => Some("proof_read"),
+        Err(EditRefusal::ProofText) => Some("proof_text"),
+        Err(EditRefusal::ProofStructure) => Some("proof_structure"),
+        _ => None,
+    };
+    if let Some(reason) = failed_proof {
+        tracing::warn!(
+            reason,
+            "a changed document didn't read back as intended, so it wasn't written"
+        );
     }
     let _ = job.answer.send(answer);
 }
