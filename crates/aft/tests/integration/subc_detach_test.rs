@@ -2078,6 +2078,7 @@ fn subc_034_project_unscoped_legacy_root_is_ignored() {
             let mut bind = scope_project_bind_034(project);
             bind.as_object_mut().unwrap().remove("scope");
             bind["identity"]["project_root"] = json!(project);
+            bind["identity"]["project_id"] = json!("old-identity");
             bind
         },
         None,

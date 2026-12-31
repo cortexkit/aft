@@ -226,6 +226,37 @@ async fn drive_management_surface_daemon(input: FakeDaemonInput) {
         "digest must carry its structured response: {digest:?}"
     );
 
+    #[cfg(unix)]
+    {
+        send_management_request(
+            &mut stream,
+            13,
+            36,
+            json!({"op":"shell.scan", "params":{"command":"ls", "project_root":root2, "shell":"posix"}}),
+        )
+        .await;
+        let scan = read_management_response(&mut stream, 13, 36, "shell.scan").await;
+        assert_eq!(scan["status"], "ok", "{scan}");
+        assert_eq!(
+            scan["data"]["project"],
+            json!(root2.canonicalize().unwrap()),
+            "{scan}"
+        );
+        assert!(!executor.actor_registered(&root2_id), "{scan}");
+        send_management_request(
+            &mut stream,
+            13,
+            37,
+            json!({"op":"shell.scan", "params":{"command":"ls"}}),
+        )
+        .await;
+        let missing = read_management_response(&mut stream, 13, 37, "shell.scan").await;
+        assert_eq!(missing["data"]["code"], "project_required", "{missing}");
+        assert!(missing["data"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("params.project_root")));
+    }
+
     send_management_request(
         &mut stream,
         2,

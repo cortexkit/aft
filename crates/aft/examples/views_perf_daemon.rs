@@ -8,10 +8,10 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, BufRead, Write},
-    path::PathBuf,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+use subc_protocol::scope::{ScopeKind, ScopeStamp};
 use subc_protocol::session::ModuleControlRequest;
 use subc_protocol::{
     BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget, PROTOCOL_VERSION,
@@ -24,26 +24,27 @@ use subc_transport::{
 use tokio::net::{TcpListener, TcpStream};
 
 fn runner_bind(channel: u16, root: &str) -> Value {
-    let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
+    let session = format!("views-perf-{channel}");
+    let scope = ScopeStamp::new(Principal::Direct, &session, 1, ScopeKind::Ephemeral)
+        .with_workdir(Some(root.into()));
+    serde_json::to_value(ModuleControlRequest::RouteBind {
         route_channel: channel,
         epoch: 1,
         target: RouteTarget::ToolProvider {
             module_id: "aft".into(),
         },
-        identity: BindIdentity::new("runner", format!("views-perf-{channel}")),
+        identity: BindIdentity::new("runner", session),
         consumer_capabilities: None,
         principal: Some(Principal::Reserved {
             // The benchmark reads structured results, not just model text.
             module_id: "llm-runner".into(),
         }),
         admission_facts: Default::default(),
-        scope: None,
+        scope: Some(scope),
         role_versions: None,
         call_mode: None,
     })
-    .unwrap();
-    aft::subc::stamp_bind_workdir_for_test(&mut bind, PathBuf::from(root));
-    bind
+    .unwrap()
 }
 
 // Blocking stdin on a current-thread runtime also blocks the socket reader.
@@ -81,7 +82,9 @@ async fn pipeline(stream: TcpStream) {
         let channel = command["channel"].as_u64().unwrap_or(0) as u16;
         let body = match command["op"].as_str().expect("operation") {
             "bind" => runner_bind(channel, command["root"].as_str().unwrap()),
-            "tool" => json!({"name":command["name"], "arguments":command["arguments"]}),
+            "tool" => {
+                json!({"name":command["name"], "preset":"head", "arguments":command["arguments"]})
+            }
             "health" => serde_json::to_value(ModuleControlRequest::HealthCheck {}).unwrap(),
             other => panic!("unsupported pipelined operation {other}"),
         };
@@ -242,7 +245,7 @@ async fn main() {
             for request in command["requests"].as_array().expect("batch requests") {
                 corr = request["corr"].as_u64().unwrap_or(corr + 1);
                 let channel = request["channel"].as_u64().unwrap_or(1) as u16;
-                let body = json!({"name":request["name"], "arguments":request["arguments"]});
+                let body = json!({"name":request["name"], "preset":"head", "arguments":request["arguments"]});
                 pending.insert(corr, (request["id"].clone(), Instant::now()));
                 write_frame(
                     &mut stream,
@@ -278,7 +281,9 @@ async fn main() {
         let body = match command["op"].as_str().unwrap() {
             "bind" => runner_bind(channel, command["root"].as_str().unwrap()),
             "health" => serde_json::to_value(ModuleControlRequest::HealthCheck {}).unwrap(),
-            "tool" => json!({"name":command["name"],"arguments":command["arguments"]}),
+            "tool" => {
+                json!({"name":command["name"],"preset":"head","arguments":command["arguments"]})
+            }
             "unbind" => {
                 write_frame(
                     &mut stream,

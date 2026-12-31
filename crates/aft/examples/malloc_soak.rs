@@ -10,6 +10,7 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+use subc_protocol::scope::{ScopeKind, ScopeStamp};
 use subc_protocol::session::ModuleControlRequest;
 use subc_protocol::{
     BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget, PROTOCOL_VERSION,
@@ -29,8 +30,17 @@ impl Drop for ChildGuard {
     }
 }
 
-async fn request(stream: &mut TcpStream, channel: u16, corr: &mut u64, body: Value, out: &Path) {
+async fn request(
+    stream: &mut TcpStream,
+    channel: u16,
+    corr: &mut u64,
+    mut body: Value,
+    out: &Path,
+) {
     *corr += 1;
+    if body.get("name").is_some() {
+        body["preset"] = json!("head");
+    }
     let frame = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -99,27 +109,26 @@ async fn bind(
     } else {
         ("aft", Principal::Direct)
     };
+    let session = format!("malloc-soak-{channel}");
+    let scope = matches!(target, RouteTarget::ToolProvider { .. }).then(|| {
+        ScopeStamp::new(Principal::Direct, &session, 1, ScopeKind::Ephemeral)
+            .with_workdir(Some(root.to_string_lossy().into_owned()))
+    });
     request(
         stream,
         0,
         corr,
-        serde_json::to_value({
-            let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
-                route_channel: channel,
-                epoch: 1,
-                target,
-                identity: BindIdentity::new(harness, format!("malloc-soak-{channel}")),
-                consumer_capabilities: None,
-                principal: Some(principal),
-                admission_facts: Default::default(),
-                scope: None,
-                role_versions: None,
-                call_mode: None,
-            })
-            .unwrap();
-            aft::subc::stamp_bind_workdir_for_test(&mut bind, root.to_path_buf());
-
-            bind
+        serde_json::to_value(ModuleControlRequest::RouteBind {
+            route_channel: channel,
+            epoch: 1,
+            target,
+            identity: BindIdentity::new(harness, session),
+            consumer_capabilities: None,
+            principal: Some(principal),
+            admission_facts: Default::default(),
+            scope,
+            role_versions: None,
+            call_mode: None,
         })
         .unwrap(),
         out,
