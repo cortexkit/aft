@@ -659,6 +659,7 @@ pub mod pause_test_support {
                     assert_eq!(route_body["op"], "route.open");
                     assert!(route_body["identity"].get("project_root").is_none());
                     respond(&mut stream, &route, json!({"op":"route.open","route_channel":7,"route_epoch":1})).await;
+                    let mut listed = Value::Null;
                     while has_next_frame_byte(&stream).await {
                         let request = subc_transport::read_frame(&mut stream).await.unwrap().expect("complete Synapse request after its first byte");
                         let value: Value = serde_json::from_slice(&request.body).unwrap();
@@ -669,9 +670,10 @@ pub mod pause_test_support {
                         drop(requests);
                         let params = &value["params"];
                         let reply = if value["method"] == MODELS_LIST_OPERATION {
-                            models_list()
+                            listed = models_list();
+                            listed.clone()
                         } else if value["method"] == MODELS_CATALOG_OPERATION {
-                            runnable_embedders(&models_list())
+                            runnable_embedders(&listed)
                         } else if now < ready_at {
                             refusal(now)
                         } else {
@@ -700,7 +702,8 @@ pub mod pause_test_support {
     }
 
     /// The catalog's answer beside this list: the installed embedders, and the
-    /// ones under `not_downloaded`, which a real list doesn't have.
+    /// ones under `not_downloaded`, which a real list doesn't have. Without any,
+    /// it answers like an engine that has no catalog.
     fn runnable_embedders(list: &Value) -> Value {
         let rows = |member: &str| {
             let result = list.get("result").unwrap_or(list);
@@ -712,6 +715,9 @@ pub mod pause_test_support {
             .iter_mut()
             .for_each(|row| row["install_state"] = json!("installed"));
         models.extend(rows("not_downloaded"));
+        if models.is_empty() {
+            return json!({});
+        }
         json!({ "models": models })
     }
 
