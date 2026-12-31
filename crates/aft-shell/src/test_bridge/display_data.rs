@@ -51,7 +51,7 @@ pub mod late_result_bus {
         }
 
         pub async fn publish_one(publisher: &(impl ReadyPublisher + Sync), hooks: Option<&Hooks>) {
-            late_result_bus::display::publish_one(publisher, hooks).await
+            late_result_bus::display::publish_one(publisher, hooks).await;
         }
     }
 

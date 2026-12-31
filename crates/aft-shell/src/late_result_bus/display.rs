@@ -280,23 +280,52 @@ impl ReadyPublisher for BusClient {
     }
 }
 
-pub(crate) async fn publish_one(publisher: &(impl ReadyPublisher + Sync), hooks: Option<&Hooks>) {
+/// How many records are announced before the bus loop turns to its other work.
+const ROUND: usize = 32;
+
+/// Announce the records that are due, at most [`ROUND`]. `true` means that more
+/// may be waiting, so the caller must not wait for a signal first: signals given
+/// while a record is announced count as one, however many records they stand for.
+pub(crate) async fn publish_due(
+    publisher: &(impl ReadyPublisher + Sync),
+    hooks: Option<&Hooks>,
+) -> bool {
+    for _ in 0..ROUND {
+        if !publish_one(publisher, hooks).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// `false` when nothing was due, or when announcing failed: then every other
+/// record would likely fail, too, each after its full time limit.
+pub(crate) async fn publish_one(
+    publisher: &(impl ReadyPublisher + Sync),
+    hooks: Option<&Hooks>,
+) -> bool {
     let Some(hooks) = hooks else {
-        return;
+        return false;
     };
     let Some((id, pull_bytes)) = (hooks.take_due_read)() else {
-        if notice_reader().ok().flatten().is_some() {
-            match (hooks.publish_awaited)(Box::new(|id| {
-                Box::pin(async move { publisher.ready(&id, body(&id)?).await })
-            }))
-            .await
-            {
-                Ok(Some(id)) => completed(hooks, &id, Ok(())),
-                Ok(None) => {}
-                Err(error) => completed(hooks, "", Err(error)),
-            }
+        if notice_reader().ok().flatten().is_none() {
+            return false;
         }
-        return;
+        return match (hooks.publish_awaited)(Box::new(|id| {
+            Box::pin(async move { publisher.ready(&id, body(&id)?).await })
+        }))
+        .await
+        {
+            Ok(Some(id)) => {
+                completed(hooks, &id, Ok(()));
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                completed(hooks, "", Err(error));
+                false
+            }
+        };
     };
     let result = announce(
         Some(hooks),
@@ -306,6 +335,7 @@ pub(crate) async fn publish_one(publisher: &(impl ReadyPublisher + Sync), hooks:
     )
     .await;
     completed(hooks, &id, result);
+    result.is_ok()
 }
 
 fn completed(hooks: &Hooks, id: &str, result: Result<(), &'static str>) {
@@ -332,6 +362,7 @@ fn completed(hooks: &Hooks, id: &str, result: Result<(), &'static str>) {
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+    use std::sync::Mutex;
 
     #[test]
     fn catalog_state_gates_display_reader_and_notice_capability() {
@@ -505,5 +536,65 @@ mod tests {
         assert_eq!(vector["event"]["headers"]["Nats-Msg-Id"], "record:1");
         assert!(body("bad id").is_err());
         assert!(serde_json::to_vec(&super::super::health()).unwrap().len() < 12 * 1024);
+    }
+
+    static QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    static HOOKS: Hooks = Hooks {
+        take_due_read: || {
+            let id = QUEUE.lock().unwrap().first()?.clone();
+            Some((id, Vec::new()))
+        },
+        mark_read_published: |id, _| QUEUE.lock().unwrap().retain(|queued| queued != id),
+        publish_awaited: |_| Box::pin(async { Ok(None) }),
+        announce: |_, _, publish| publish,
+        bus_snapshot: || &[],
+        observe_catalog: |_| None,
+    };
+
+    #[derive(Default)]
+    struct Bus {
+        announced: Mutex<Vec<String>>,
+        down: bool,
+    }
+
+    impl ReadyPublisher for Bus {
+        async fn ready(&self, id: &str, _: Vec<u8>) -> Result<(), &'static str> {
+            self.announced.lock().unwrap().push(id.to_owned());
+            if self.down {
+                return Err("bus_down");
+            }
+            Ok(())
+        }
+    }
+
+    fn queue(records: usize) -> Vec<String> {
+        let ids: Vec<_> = (0..records).map(|n| format!("{n:064x}")).collect();
+        QUEUE.lock().unwrap().clone_from(&ids);
+        ids
+    }
+
+    #[tokio::test]
+    async fn one_signal_announces_every_record_that_is_due() {
+        let bus = Bus::default();
+        let ids = queue(5);
+        assert!(!publish_due(&bus, Some(&HOOKS)).await);
+        assert_eq!(*bus.announced.lock().unwrap(), ids);
+
+        // A long queue leaves room for late results, and says that it isn't done.
+        let bus = Bus::default();
+        queue(ROUND + 1);
+        assert!(publish_due(&bus, Some(&HOOKS)).await);
+        assert_eq!(bus.announced.lock().unwrap().len(), ROUND);
+        assert!(!publish_due(&bus, Some(&HOOKS)).await);
+        assert!(QUEUE.lock().unwrap().is_empty());
+
+        let bus = Bus {
+            down: true,
+            ..Default::default()
+        };
+        queue(3);
+        assert!(!publish_due(&bus, Some(&HOOKS)).await);
+        assert_eq!(bus.announced.lock().unwrap().len(), 1);
     }
 }
