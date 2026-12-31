@@ -166,20 +166,65 @@ fn decodable(text: &str) -> bool {
 fn shows_something(bytes: &[u8]) -> Result<bool, Error> {
     let operators = parse_content_stream(bytes).map_err(|_| Error::Unreadable)?;
     let has_text = |text: &[u8]| text.iter().any(|byte| !byte.is_ascii_whitespace());
+    let mut stack = Vec::new();
+    let (mut white_fill, mut white_stroke) = (false, false);
     Ok(operators.iter().any(|op| match op {
+        // A producer can paint a white paper background on a blank page.
+        Operator::SaveState => {
+            stack.push((white_fill, white_stroke));
+            false
+        }
+        Operator::RestoreState => {
+            if let Some(colors) = stack.pop() {
+                (white_fill, white_stroke) = colors;
+            }
+            false
+        }
+        Operator::SetFillGray { gray } => {
+            white_fill = *gray == 1.0;
+            false
+        }
+        Operator::SetStrokeGray { gray } => {
+            white_stroke = *gray == 1.0;
+            false
+        }
+        Operator::SetFillRgb { r, g, b } => {
+            white_fill = [*r, *g, *b] == [1.0; 3];
+            false
+        }
+        Operator::SetStrokeRgb { r, g, b } => {
+            white_stroke = [*r, *g, *b] == [1.0; 3];
+            false
+        }
+        Operator::SetFillCmyk { c, m, y, k } => {
+            white_fill = [*c, *m, *y, *k] == [0.0; 4];
+            false
+        }
+        Operator::SetStrokeCmyk { c, m, y, k } => {
+            white_stroke = [*c, *m, *y, *k] == [0.0; 4];
+            false
+        }
+        Operator::SetFillColorSpace { .. }
+        | Operator::SetFillColor { .. }
+        | Operator::SetFillColorN { .. } => {
+            white_fill = false;
+            false
+        }
+        Operator::SetStrokeColorSpace { .. }
+        | Operator::SetStrokeColor { .. }
+        | Operator::SetStrokeColorN { .. } => {
+            white_stroke = false;
+            false
+        }
         // Check the paint instructions, not just whether the page declares an
         // image resource or contains graphics setup commands such as q/Q.
-        Operator::Do { .. }
-        | Operator::InlineImage { .. }
-        | Operator::PaintShading { .. }
-        | Operator::Stroke
-        | Operator::CloseAndStroke
-        | Operator::Fill
-        | Operator::FillEvenOdd
-        | Operator::FillStroke
+        Operator::Do { .. } | Operator::InlineImage { .. } | Operator::PaintShading { .. } => true,
+        Operator::Stroke | Operator::CloseAndStroke => !white_stroke,
+        Operator::Fill | Operator::FillEvenOdd => !white_fill,
+        Operator::FillStroke
         | Operator::FillStrokeEvenOdd
         | Operator::CloseFillStroke
-        | Operator::CloseFillStrokeEvenOdd => true,
+        | Operator::CloseFillStrokeEvenOdd => !white_fill || !white_stroke,
         Operator::Tj { text } | Operator::Quote { text } | Operator::DoubleQuote { text, .. } => {
             has_text(text)
         }

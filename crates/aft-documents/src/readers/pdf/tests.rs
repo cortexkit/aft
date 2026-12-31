@@ -246,7 +246,10 @@ fn pictures_drawings_and_undecodable_letters_are_not_blank_pages() {
     let instructions = pdf.stream("", b"q 100 0 0 100 0 0 cm /Im Do Q");
     let images = format!("/XObject << /Im {image} 0 R >>");
     pdf.page(&format!("/Contents {instructions} 0 R"), &images, "");
-    let graphics_setup = pdf.stream("", b"% No paint\nq 1 0 0 1 0 0 cm Q");
+    let graphics_setup = pdf.stream(
+        "",
+        b"% Paper background only\nq 1 1 1 rg 0 0 612 792 re f Q",
+    );
     pdf.page(&format!("/Contents {graphics_setup} 0 R"), &images, "");
     let drawing = pdf.stream("", b"20 20 100 100 re f");
     pdf.page(&format!("/Contents {drawing} 0 R"), "", "");
