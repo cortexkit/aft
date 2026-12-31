@@ -764,6 +764,11 @@ async fn sandbox_escape_always_requires_verified_presence_to_save_or_run() {
         assert_eq!(result.success, verified, "{result:?}");
         if !verified {
             assert_eq!(result.data["code"], "access_declined");
+        } else {
+            assert_eq!(
+                super::execution::wait_for_report(&f.fake).await,
+                [json!({"elicitation_id":"el_1", "execution":"executed"})]
+            );
         }
         assert_eq!(saved_count(), usize::from(verified));
     }

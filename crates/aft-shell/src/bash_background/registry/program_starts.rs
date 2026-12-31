@@ -336,7 +336,7 @@ impl BgTaskRegistry {
         mut start: PreparedStart,
         connection: &Connection,
         omitted: &OmittedNames,
-        audit: StartAudit,
+        mut audit: StartAudit,
         permission: impl FnOnce() -> io::Result<P>,
     ) -> io::Result<()> {
         let owner = result_owner().ok_or(io::ErrorKind::NotFound)?;
@@ -476,15 +476,24 @@ impl BgTaskRegistry {
         }
         let registry = self.clone();
         let task = task.clone();
-        staged.reap(move |status| {
-            let outcome = receipt.outcome().unwrap_or(StartOutcome::OutcomeUnknown);
-            registry.save_door_result(&task, &number, outcome, None);
-            audit.settle(&program, outcome);
-            if status.is_some() {
-                forget(control.path(), &number);
-                let _ = control.remove_file(&name);
-            }
-        });
+        let report = audit.report.take();
+        let start_receipt = receipt.clone();
+        staged.reap(
+            move || {
+                if let Some(report) = report {
+                    report.finish(start_receipt.wait_for_outcome());
+                }
+            },
+            move |status| {
+                let outcome = receipt.outcome().unwrap_or(StartOutcome::OutcomeUnknown);
+                registry.save_door_result(&task, &number, outcome, None);
+                audit.settle(&program, outcome);
+                if status.is_some() {
+                    forget(control.path(), &number);
+                    let _ = control.remove_file(&name);
+                }
+            },
+        );
         Ok(())
     }
 

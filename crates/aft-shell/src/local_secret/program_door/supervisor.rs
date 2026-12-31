@@ -230,9 +230,15 @@ impl Staged {
         self.control.write_all(&reply)
     }
 
-    pub(crate) fn reap(mut self, ended: impl FnOnce(Option<ExitStatus>) + Send + 'static) {
+    pub(crate) fn reap(
+        mut self,
+        observe_start: impl FnOnce() + Send + 'static,
+        ended: impl FnOnce(Option<ExitStatus>) + Send + 'static,
+    ) {
         let mut child = self.child.take().unwrap();
+        drop(self);
         std::thread::spawn(move || {
+            observe_start();
             ended(child.wait().ok());
         });
     }
@@ -246,6 +252,19 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
+    pub(crate) fn wait_for_outcome(&self) -> StartOutcome {
+        loop {
+            if let Some(outcome) = self.outcome() {
+                return outcome;
+            }
+            // Readers only peek at the byte, so they cannot drain readiness
+            // between the check and an unlocked wait.
+            if wait_readable(&self.socket).is_err() {
+                return StartOutcome::OutcomeUnknown;
+            }
+        }
+    }
+
     pub(crate) fn outcome(&self) -> Option<StartOutcome> {
         let mut outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
         if outcome.is_some() {
@@ -260,7 +279,7 @@ impl Receipt {
                     self.socket.as_raw_fd(),
                     (&mut byte as *mut u8).cast(),
                     1,
-                    libc::MSG_DONTWAIT,
+                    libc::MSG_DONTWAIT | libc::MSG_PEEK,
                 )
             };
             *outcome = match (n, byte) {
@@ -310,9 +329,7 @@ fn supervise_from_stdin() -> io::Result<()> {
         match super::super::ancillary::receive(control.as_raw_fd(), &mut marker) {
             Ok(received) => break received,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                wait_for_bootstrap(&control)?
-            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => wait_readable(&control)?,
             Err(error) => return Err(error),
         }
     };
@@ -352,14 +369,13 @@ fn supervise_from_stdin() -> io::Result<()> {
     )
 }
 
-fn wait_for_bootstrap(control: &UnixStream) -> io::Result<()> {
+fn wait_readable(control: &UnixStream) -> io::Result<()> {
     let mut event = libc::pollfd {
         fd: control.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: event is one writable pollfd; closing the parent's socket also
-    // wakes the wait, so a failed handoff cannot leave a waiting supervisor.
+    // SAFETY: event is one writable pollfd. Either data or peer closure wakes the wait.
     if unsafe { libc::poll(&mut event, 1, -1) } < 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {

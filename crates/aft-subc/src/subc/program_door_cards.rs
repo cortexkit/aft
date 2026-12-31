@@ -319,7 +319,7 @@ impl QueuedDoorCards {
             .await
             .is_err()
         {
-            tracing::warn!("Approvals was not told how a started program ended");
+            tracing::warn!("Approvals was not told whether the allowed program started");
         }
     }
 }

@@ -125,6 +125,7 @@ mod slot_limit_tests;
 pub struct SpawnReceipt {
     changed_files_deadline: std::sync::OnceLock<crate::bash_changed_files::SharedCallDeadline>,
     launch_reply: Option<registry::launch_reply::LaunchReply>,
+    on_started: Option<Box<dyn Fn() + Send + Sync>>,
     state: std::sync::Mutex<SpawnReceiptState>,
     deadline: std::time::Instant,
     reply_clock: crate::blocking_wait::ReplyBudget,
@@ -397,6 +398,7 @@ impl SpawnReceipt {
         Self {
             state: std::sync::Mutex::new(SpawnReceiptState::Pending),
             launch_reply: None,
+            on_started: None,
             changed_files_deadline: std::sync::OnceLock::new(),
             deadline,
             reply_clock: crate::blocking_wait::ReplyBudget::new(startup_started_at, None),
@@ -421,6 +423,13 @@ impl SpawnReceipt {
         self.launch_reply = Some(registry::launch_reply::LaunchReply::new(
             track_explicit_runon,
         ));
+        self
+    }
+
+    /// Install a nonblocking observer of actual execution, not startup commitment.
+    #[doc(hidden)]
+    pub fn with_start_observer(mut self, observer: Option<Box<dyn Fn() + Send + Sync>>) -> Self {
+        self.on_started = observer;
         self
     }
 
@@ -659,6 +668,15 @@ pub fn commit_spawn_receipt_inline() -> Result<(), String> {
         Some(receipt) => receipt.commit(SpawnReceiptState::CommittedInline),
         None => Ok(()),
     })
+}
+
+#[doc(hidden)]
+pub fn note_command_started() {
+    CURRENT_SPAWN_RECEIPT.with(|slot| {
+        if let Some(observer) = slot.borrow().as_ref().and_then(|r| r.on_started.as_ref()) {
+            observer();
+        }
+    });
 }
 
 #[cfg(test)]
