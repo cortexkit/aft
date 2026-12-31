@@ -1537,7 +1537,14 @@ mod tests {
                 })),
             );
             let mut journaled = false;
-            let outcome = execute_mutate(0, plan, "last-moment", &mut journaled, &mut execution);
+            let outcome = execute_mutate(
+                0,
+                plan,
+                "last-moment",
+                &mut journaled,
+                &mut execution,
+                false,
+            );
             set_before_last_look(&path, None);
             assert_eq!(fs::read_to_string(&path).unwrap(), "saved meanwhile\n");
             assert!(matches!(
