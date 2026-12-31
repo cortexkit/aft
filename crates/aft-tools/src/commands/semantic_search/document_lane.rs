@@ -738,14 +738,7 @@ mod tests {
             pattern_total: 0,
             pattern_examined: 0,
             pattern_capped: false,
-            report: DocumentReport {
-                handled_paths: HashSet::new(),
-                pending: 0,
-                excess: 0,
-                failed: Vec::new(),
-                partly_searched: Vec::new(),
-                incomplete_walk: false,
-            },
+            report: DocumentReport::default(),
         };
         let order = |documents: &Documents| -> Vec<(String, u32)> {
             let request =
