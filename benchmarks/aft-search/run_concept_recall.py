@@ -267,8 +267,7 @@ def capture(args: argparse.Namespace) -> int:
     if corpus_pack.get("model_id") != MODEL_ID:
         raise InputFault("corpus_vector_model_mismatch:embedding_pack:model_id")
     binary = Path(args.binary).resolve()
-    if not binary.is_file():
-        raise InputFault(f"aft_binary_missing:{binary}")
+    ensure_binary(binary)
     template = str(corpus_pack["embed_template_version"])
     queries = {str(fixture["query"]) for fixture in fixtures}
     embedder = MiniLmEmbedder()

@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import bench_rerank
+from measurement_binary import DEFAULT_BINARY, ensure_binary
 from run import AftClient, AftProtocolError, binary_sha256, binary_version, git_rev, normalize_result_path
 from search_quality_lib import sha256_file
 from setup_corpus import parse_corpus_toml
@@ -24,7 +24,7 @@ JsonObject = Dict[str, Any]
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default=os.environ.get("AFT_BINARY_PATH", "../../target/release/aft"), help="Path to the aft binary to measure.")
+    parser.add_argument("--binary", default=DEFAULT_BINARY, help="Path to the aft-pipe binary to measure.")
     parser.add_argument("--corpus", default="corpus/corpus.toml", help="Pinned corpus manifest path.")
     parser.add_argument("--fixtures", default="exact-recall-fixtures.json", help="Exact-recall fixture JSON path.")
     parser.add_argument("--baseline", default="exact-recall-baseline.json", help="Minimum passing metrics.")
@@ -245,8 +245,7 @@ def run(argv: Sequence[str]) -> int:
     if args.check_corpus:
         print(f"corpus_check:ok:{clone_root}")
         return 0
-    if not binary.is_file():
-        raise FileNotFoundError(f"aft_binary_missing:{binary}")
+    ensure_binary(binary)
 
     repo_names = [str(repo["name"]) for repo in repos]
     sample_count, fixtures = load_fixtures(fixtures_path, repo_names)

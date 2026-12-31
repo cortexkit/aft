@@ -3,7 +3,7 @@ set -euo pipefail
 
 MODE="${AFT_SEARCH_MODE:-in-tree}"
 OUT="${AFT_SEARCH_OUT:-results/aft-search-docker.json}"
-BINARY="${AFT_BINARY:-/workspace/target/release/aft}"
+BINARY="${AFT_BINARY:-/workspace/target/release/aft-pipe}"
 PROJECT_ROOT="${AFT_PROJECT_ROOT:-/workspace}"
 READY_TIMEOUT="${AFT_READY_TIMEOUT:-300}"
 

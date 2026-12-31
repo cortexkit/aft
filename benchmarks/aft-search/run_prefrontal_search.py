@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from metrics import evaluate_retrieval, file_path_relevance, line_overlap_relevance
+from measurement_binary import DEFAULT_BINARY, ensure_binary
 from run import AftClient, AftProtocolError, binary_sha256, binary_version, git_rev, normalize_result_path
 from run_exact_recall import CorpusMissing, validate_corpus
 from search_quality_lib import PAGE_SIZE
@@ -54,7 +55,7 @@ PRIVATE_EXTRA_ROWS = ROOT / ".cortexkit/internal-docs/investigations/identifier-
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--binary", default=os.environ.get("AFT_BINARY_PATH", str(ROOT / "target/release/aft")))
+    parser.add_argument("--binary", default=DEFAULT_BINARY)
     parser.add_argument("--corpus", default=str(HERE / "corpus/prefrontal.toml"))
     parser.add_argument("--fixtures", default=str(HERE / "prefrontal-search-fixtures.json"))
     parser.add_argument("--extra-fixtures", default=str(PRIVATE_EXTRA_ROWS), help="Optional ignored local rows; their presence or absence is reported explicitly.")
@@ -250,8 +251,7 @@ def evaluate_task(client: AftClient, task: Mapping[str, Any], repo_path: Path, t
 
 def run(args: argparse.Namespace) -> int:
     binary = Path(args.binary).resolve()
-    if not binary.is_file():
-        raise FileNotFoundError(f"aft_binary_missing:{binary}")
+    ensure_binary(binary)
     if not 1 <= args.top_k <= PAGE_SIZE:
         raise ValueError(f"--top-k must be within 1..{PAGE_SIZE}, the product's topK maximum")
     corpus_path = Path(args.corpus).resolve()

@@ -58,6 +58,7 @@ BINARY_FIXTURE_CHECKS: dict[str, Callable[[str, Mapping[str, Any]], bool]] = {
     "profile-grammar": lambda _profile, _capability: True,
     "paging": lambda profile, capability: profile != "paged" or capability.get("probe_pages_differ") is True,
 }
+SEARCH_PARAMS_PATH = "crates/aft-subc/src/tool_definitions/search.json"
 RANKING_FENCE_PREFIXES = (
     "crates/aft/src/commands/semantic_search.rs",
     "crates/aft/src/commands/semantic_search/",
@@ -112,11 +113,9 @@ RANKING_FENCE_PREFIXES = (
     "crates/aft-parse/src/parser.rs",
     "crates/aft-parse/src/parser/file_language.rs",
     "crates/aft-base/src/lang_id.rs",
-    # Only the plugin files that shape an aft_search request or its rendering
-    # are ranking surface; the rest of each plugin (bash, read, edit, wakes)
-    # cannot move a search score and must not demand a ranking descriptor.
-    "packages/pi-plugin/src/tools/semantic.ts",
-    "packages/pi-plugin/src/__tests__/semantic",
+    SEARCH_PARAMS_PATH,
+    # Changes to the OpenCode search adapter can change its search requests;
+    # unrelated host tools do not require a ranking descriptor.
     "packages/opencode-plugin/src/tools/semantic.ts",
     "packages/opencode-plugin/src/__tests__/semantic",
     "benchmarks/aft-search/engine-fixtures/",
@@ -716,7 +715,6 @@ def validate_scored_population(manifest: Mapping[str, Any], score: Mapping[str, 
             raise InputFault(f"invalid_stop_fields:{expected_id}:pages_fetched")
 
 
-SEARCH_PARAMS_PATH = "packages/pi-plugin/src/tools/semantic.ts"
 SCHEMA_DESCRIPTION_CHANGE = "schema_description_change"
 
 
@@ -767,45 +765,23 @@ def search_params_block(raw: bytes) -> str:
     return text[start:end]
 
 
-_SCHEMA_TOKEN = re.compile(r'''//[^\n]*|/\*[\s\S]*?\*/|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[A-Za-z_$][\w$]*|\S''')
-_PRIMITIVE_PARAMS = {"String", "Integer", "Number", "Boolean"}
+def search_params_schema(document: Any) -> dict[str, Any]:
+    schema = document.get("schema", document) if isinstance(document, dict) else None
+    if not isinstance(schema, dict) or not isinstance(schema.get("properties"), dict):
+        raise InputFault("capability_schema_invalid")
+    return schema
 
 
-def _search_params_without_description_values(block: str) -> tuple[str, ...]:
-    """Split at the static description values of TypeBox parameter options."""
-    tokens = [match for match in _SCHEMA_TOKEN.finditer(block) if not match[0].startswith(("//", "/*"))]
-    nesting: list[tuple[str, str | None]] = []
-    pieces = []
-    start = 0
-    for index, token in enumerate(tokens):
-        text = token[0]
-        if text in ("(", "{", "["):
-            previous = [match[0] for match in tokens[max(0, index - 3):index]]
-            call = previous[2] if text == "(" and previous[:2] == ["Type", "."] else None
-            nesting.append((text, call))
-        elif text in (")", "}", "]"):
-            if not nesting or nesting.pop()[0] != {")": "(", "}": "{", "]": "["}[text]:
-                raise InputFault("schema_description_change:invalid_search_params_nesting")
-        elif text == "description" and nesting[:2] == [("(", "Object"), ("{", None)]:
-            # Only a direct primitive parameter's option object counts, with
-            # or without Type.Optional. A description key nested in a default
-            # object or enum value is data and must compare verbatim.
-            options = nesting[2:]
-            if options[:1] == [("(", "Optional")]:
-                options = options[1:]
-            if len(options) != 2 or options[0][0] != "(" or options[0][1] not in _PRIMITIVE_PARAMS or options[1] != ("{", None):
-                continue
-            if index < 1 or index + 3 >= len(tokens) or tokens[index - 1][0] not in ("{", ","):
-                continue
-            colon, value, end = tokens[index + 1:index + 4]
-            if colon[0] == ":" and value[0][0] in ("'", '"') and len(value[0]) >= 2 and end[0] in (",", "}"):
-                pieces.append(block[start:value.start()])
-                start = value.end()
-    # search_params_block omits the final closing parenthesis.
-    if nesting != [("(", "Object")]:
-        raise InputFault("schema_description_change:invalid_search_params_nesting")
-    pieces.append(block[start:])
-    return tuple(pieces)
+def _mask_parameter_descriptions(schema: dict[str, Any]) -> None:
+    # Preserve the presence of the description and all nested values. A
+    # description key inside a default object or enum value is data.
+    for param in schema["properties"].values():
+        if (
+            isinstance(param, dict)
+            and param.get("type") in ("string", "integer", "number", "boolean")
+            and isinstance(param.get("description"), str)
+        ):
+            param["description"] = ""
 
 
 def validate_schema_description_change(descriptor: Mapping[str, Any]) -> Mapping[str, str] | None:
@@ -834,19 +810,27 @@ def check_schema_description_change(descriptor: Mapping[str, Any], reference: Ma
     capability = reference.get("capability")
     if not isinstance(capability, Mapping) or capability.get("schema_sha256") != transition["before"] or capability.get("schema_path") != SEARCH_PARAMS_PATH:
         raise InputFault("schema_description_change:before_does_not_match_frozen_reference")
-    if blobs is None or blobs[0] is None or blobs[1] is None:
+    base_blob, head_blob = blobs or (None, None)
+    if base_blob is None or head_blob is None:
         raise InputFault("schema_description_change:committed_search_params_unavailable")
     try:
-        before, after = search_params_block(blobs[0]), search_params_block(blobs[1])
-    except (InputFault, UnicodeError) as error:
+        before, after = (
+            json.loads(blob, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant)
+            for blob in (base_blob, head_blob)
+        )
+        before_schema, after_schema = search_params_schema(before), search_params_schema(after)
+        before_bytes, after_bytes = canonical_json(before_schema), canonical_json(after_schema)
+    except (InputFault, ValueError, UnicodeError, RecursionError) as error:
         raise InputFault("schema_description_change:invalid_search_params_block") from error
-    if before == after:
+    if before_bytes == after_bytes:
         raise InputFault("schema_description_change:search_params_unchanged")
-    if hashlib.sha256(before.encode()).hexdigest() != transition["before"]:
+    if sha256_bytes(before_bytes) != transition["before"]:
         raise InputFault("schema_description_change:before_does_not_match_base_schema")
-    if hashlib.sha256(after.encode()).hexdigest() != transition["after"]:
+    if sha256_bytes(after_bytes) != transition["after"]:
         raise InputFault("schema_description_change:after_does_not_match_shipped_schema")
-    if _search_params_without_description_values(before) != _search_params_without_description_values(after):
+    _mask_parameter_descriptions(before_schema)
+    _mask_parameter_descriptions(after_schema)
+    if canonical_json(before) != canonical_json(after):
         raise InputFault("schema_description_change:non_description_change_in_search_params")
     return transition
 

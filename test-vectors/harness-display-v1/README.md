@@ -4,6 +4,9 @@ These frozen AFT 0.82.0 recordings pin what OpenCode and Pi receive from tool
 replies. Each `opencode/<tool>/*.json` or `pi/<tool>/*.json` file pairs a reply
 with the display data for one case. Pi cases also pin structured output and,
 where recorded, terminal updates.
+The recorded JSON is the version at commit
+`62c317e7e647cc8a3f1f9e1f5355f3f60a0702ad`. There is no live recorder for the
+Pi data.
 [`harness_display_matches_plugin_vectors`](../../crates/aft-tools/src/harness_display/tests.rs)
 checks those projections.
 

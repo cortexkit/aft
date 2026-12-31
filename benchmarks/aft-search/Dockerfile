@@ -3,6 +3,7 @@ FROM rust:1.95-bookworm
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     ca-certificates \
+    cmake \
     curl \
     unzip \
     git \
@@ -31,7 +32,7 @@ ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib"
 WORKDIR /workspace
 COPY . /workspace
 
-RUN cargo build --release -p agent-file-tools
+RUN cargo build --release -p agent-file-tools --bin aft-pipe --features wasm-grammars,stdin-loop
 
 WORKDIR /workspace/benchmarks/aft-search
 RUN chmod +x scripts/run-docker.sh 2>/dev/null || true

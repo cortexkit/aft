@@ -5,12 +5,12 @@ clock values include host scheduling and must not be presented as release
 latencies. Work counts are the primary evidence.
 
 ```bash
-CARGO_BUILD_RUSTC_WRAPPER= RUSTC_WRAPPER= cargo build -p agent-file-tools --bin aft -j 2
-python3 benchmarks/aft-search/run_hot_path.py --binary target/debug/aft \
+CARGO_BUILD_RUSTC_WRAPPER= RUSTC_WRAPPER= cargo build -p agent-file-tools --bin aft-pipe --features wasm-grammars,stdin-loop -j 2
+python3 benchmarks/aft-search/run_hot_path.py --binary target/debug/aft-pipe \
   --corpus "$PWD" \
   --revision 840f9a0d3e28699bc5a4b37d49464cd7c86e833d \
   --out benchmarks/aft-search/.bench/hot-path-before.json
-python3 benchmarks/aft-search/run_hot_path.py --binary target/debug/aft \
+python3 benchmarks/aft-search/run_hot_path.py --binary target/debug/aft-pipe \
   --corpus "$HOME/Work/OSS/opencode" --revision 5716f8ba60e79ec60ec485b6e5291c0b0bc1f252 \
   --out benchmarks/aft-search/.bench/hot-path-opencode-before.json
 bash benchmarks/aft-search/run_hot_path_counts.sh "$PWD" --revision 840f9a0d3
@@ -55,11 +55,11 @@ The independent ranking gates must use the actual dev binary:
 
 ```bash
 export AFT_SEARCH_BENCH_RPC_TIMEOUT=600
-AFT_BINARY_PATH="$PWD/target/debug/aft" scripts/telemetry/cost-gate.sh \
+AFT_BINARY_PATH="$PWD/target/debug/aft-pipe" scripts/telemetry/cost-gate.sh \
   --search-quality --mode record-reference --dry-run
-python3 benchmarks/aft-search/run_exact_recall.py --binary "$PWD/target/debug/aft" \
+python3 benchmarks/aft-search/run_exact_recall.py --binary "$PWD/target/debug/aft-pipe" \
   --out benchmarks/aft-search/.bench/hot-path-exact.json
-AFT_BINARY_PATH="$PWD/target/debug/aft" python3 benchmarks/aft-search/run_concept_recall.py \
+AFT_BINARY_PATH="$PWD/target/debug/aft-pipe" python3 benchmarks/aft-search/run_concept_recall.py \
   --output benchmarks/aft-search/.bench/hot-path-concept.json
 ```
 

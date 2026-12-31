@@ -1,16 +1,5 @@
 {
-  "aft_search_registered": true,
-  "disabled_tools": [
-    "aft_delete",
-    "aft_move"
-  ],
-  "experimental_bash_background": true,
-  "experimental_bash_compress": true,
-  "experimental_bash_rewrite": true,
-  "indexes": {
-    "callgraph": true,
-    "semantic": true,
-    "trigram": true
-  },
-  "restrict_to_project_root": false
+  "rejected": [
+    "project.jsonc has blocked bash.env key AFT_PARITY_PROJECT_ENV; environment startup hooks, lookup roots, interpreter injectors, Git redirection, AFT controls, sandbox controls and credentials cannot be configured by a project; set it in user config if you need it"
+  ]
 }

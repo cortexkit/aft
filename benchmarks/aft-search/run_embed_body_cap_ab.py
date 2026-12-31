@@ -21,6 +21,7 @@ from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from setup_corpus import parse_corpus_toml
 from metrics import evaluate_retrieval, file_path_relevance
+from measurement_binary import DEFAULT_BINARY, ensure_binary
 from run import AftClient, AftProtocolError, normalize_result_path
 from run_exact_recall import (
     aggregate as aggregate_exact,
@@ -28,7 +29,7 @@ from run_exact_recall import (
     load_fixtures as load_exact_fixtures,
     validate_corpus,
 )
-from run_real_query import load_capability, load_inputs, runtime_evidence_tree, score_manifest_rows
+from run_real_query import DEFAULT_SCHEMA, load_capability, load_inputs, runtime_evidence_tree, score_manifest_rows
 from search_quality_lib import PAGE_SIZE, aggregate_real_query
 
 HERE = Path(__file__).resolve().parent
@@ -575,7 +576,7 @@ def probe_usage(base_url: str, model: str, timeout_seconds: float) -> JsonObject
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default=str(ROOT / "target/release/aft"))
+    parser.add_argument("--binary", default=DEFAULT_BINARY)
     parser.add_argument("--base-url", default="http://localhost:1234/v1")
     parser.add_argument("--model", default="text-embedding-qwen3-embedding-0.6b")
     parser.add_argument("--timeout-ms", type=int, default=60000)
@@ -584,7 +585,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--exact-fixtures", default=str(HERE / "exact-recall-fixtures.json"))
     parser.add_argument("--corpus", default=str(HERE / "corpus/corpus.toml"))
     parser.add_argument("--real-manifest", default=str(HERE / "real-query-manifest.json"))
-    parser.add_argument("--schema", default=str(ROOT / "packages/pi-plugin/src/tools/semantic.ts"))
+    parser.add_argument("--schema", default=str(DEFAULT_SCHEMA))
     parser.add_argument("--output", default=str(HERE / ".bench/embed-body-cap-ab/results.json"))
     parser.add_argument("--arms", nargs="+", choices=[arm.name for arm in arm_definitions()])
     return parser.parse_args()
@@ -593,8 +594,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     binary = Path(args.binary).resolve()
-    if not binary.is_file():
-        raise FileNotFoundError(f"aft binary not found: {binary}")
+    ensure_binary(binary)
     output_path = Path(args.output).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     selected = set(args.arms or [arm.name for arm in arm_definitions()])

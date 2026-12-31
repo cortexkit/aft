@@ -5,6 +5,7 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from run_real_query import load_capability
+import measurement_binary
+from run_real_query import DEFAULT_SCHEMA, load_capability, parser as real_query_parser
 from run_search_quality import parser as quality_runner_parser, run as quality_runner_run, selected_profile
 from search_quality import (
     diff_paths,
@@ -35,6 +37,7 @@ from search_quality_lib import (
     UNREACHABLE_SPLIT_ROWS_FIELD,
     apply_unreachable_split_rows,
     aggregate_real_query,
+    canonical_json,
     derive_slice_class,
     included_manifest_ids,
     real_query_behavior_diff,
@@ -45,7 +48,7 @@ from search_quality_lib import (
     evaluate_predicate,
     mean_metrics,
     row_metrics,
-    search_params_block,
+    search_params_schema,
     total_gate,
     validate_included_row_mechanisms,
     validate_manifest_maintenance_scores,
@@ -57,19 +60,16 @@ from search_quality_lib import (
 
 
 class SchemaDescriptionChangeTests(unittest.TestCase):
-    before = b'''const SearchParams = Type.Object(
-  {
-    path: Type.Optional(Type.String({ description: "old folder description" })),
-    size: Type.Integer({ default: 10, enum: [5, 10] }),
-    data: Type.String({ default: { description: "default value" } }),
-  },
-);
-'''
+    before = b'''{"schema": {"type": "object", "required": ["size"], "properties": {
+    "path": {"type": "string", "description": "old folder description"},
+    "size": {"type": "integer", "default": 10, "enum": [5, 10]},
+    "data": {"type": "object", "default": {"description": "default value"}}
+}}, "parts": ["System text"]}'''
     after = before.replace(b"old folder description", b"new folder description: } default: true")
 
     @staticmethod
     def digest(source: bytes) -> str:
-        return hashlib.sha256(search_params_block(source).encode()).hexdigest()
+        return hashlib.sha256(canonical_json(search_params_schema(json.loads(source)))).hexdigest()
 
     def setUp(self) -> None:
         self.manifest, self.reference, self.score = synthetic_documents()
@@ -119,12 +119,13 @@ class SchemaDescriptionChangeTests(unittest.TestCase):
 
     def test_rejects_non_description_changes_even_with_matching_digests(self) -> None:
         for old, new in (
-            (b"path:", b"folder:"),
-            (b"Type.String({ description", b"Type.Boolean({ description"),
-            (b"Type.Optional(Type.String({ description", b"Type.Required(Type.String({ description"),
-            (b"default: 10", b"default: 5"),
-            (b"enum: [5, 10]", b"enum: [1, 10]"),
+            (b'"path":', b'"folder":'),
+            (b'"type": "string"', b'"type": "boolean"'),
+            (b'"required": ["size"]', b'"required": ["size", "path"]'),
+            (b'"default": 10', b'"default": 5'),
+            (b'"enum": [5, 10]', b'"enum": [1, 10]'),
             (b'"default value"', b'"different default value"'),
+            (b'"System text"', b'"Different system text"'),
         ):
             with self.subTest(old=old):
                 after = self.after.replace(old, new)
@@ -608,6 +609,55 @@ class ProfileSelectionTests(unittest.TestCase):
         self.assertEqual(profile, "single_page")
         validate_profile_score({"profile": profile, "capability": capability, "rows": []})
 
+    def test_rust_search_definition_matches_reference_paging(self) -> None:
+        args = quality_runner_parser().parse_args([])
+        self.assertEqual(Path(args.schema), DEFAULT_SCHEMA)
+        self.assertEqual(selected_profile(args), "paged")
+        self.assertEqual(
+            load_capability(DEFAULT_SCHEMA),
+            {
+                "schema_path": SEARCH_PARAMS_PATH,
+                "schema_sha256": json.loads(Path(args.reference).read_text())["capability"]["schema_sha256"],
+                "offset_declared": True,
+                "offset_bounds": {"minimum": 0, "maximum": 100_000},
+            },
+        )
+
+
+class MeasurementBinaryTests(unittest.TestCase):
+    def test_quality_and_real_query_default_to_the_same_pipe(self) -> None:
+        expected = os.environ.get("AFT_BINARY_PATH") or str(
+            measurement_binary.aft_pipe.binary_path(measurement_binary.ROOT)
+        )
+        self.assertEqual(quality_runner_parser().parse_args([]).binary, expected)
+        self.assertEqual(real_query_parser().parse_args([]).binary, expected)
+        if not os.environ.get("AFT_BINARY_PATH"):
+            self.assertIn(Path(expected).name, {"aft-pipe", "aft-pipe.exe"})
+
+    def test_build_only_the_missing_default_pipe(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(measurement_binary, "ROOT", root):
+                path = measurement_binary.aft_pipe.binary_path(root)
+
+                def build(_command, **_kwargs):
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes(b"fixture")
+                    path.chmod(0o755)
+
+                with mock.patch.object(measurement_binary.aft_pipe.subprocess, "run", side_effect=build) as cargo:
+                    with self.assertRaisesRegex(InputFault, r"aft-pipe measurement binary is not executable"):
+                        measurement_binary.ensure_binary(root / "missing-old-aft")
+                    cargo.assert_not_called()
+                    measurement_binary.ensure_binary(path)
+                    measurement_binary.ensure_binary(path)
+                    cargo.assert_called_once()
+                    command = cargo.call_args.args[0]
+                    self.assertIn("release", command)
+                    self.assertEqual(command[command.index("--bin") + 1], "aft-pipe")
+                    self.assertIn("stdin-loop", command[-1].split(","))
+                    self.assertNotIn("test-hooks", command[-1].split(","))
+
 
 class CheckoutReplayTests(unittest.TestCase):
     def test_real_query_replay_has_no_obsolete_views_option(self) -> None:
@@ -1048,12 +1098,12 @@ class EngineUnwiredGateTests(unittest.TestCase):
     def test_engine_unwired_accepts_byte_equal_ranking_results(self) -> None:
         self.assertEqual(self.gate(self.score).exit_code, 0)
 
-    def test_plugin_paths_outside_the_search_tools_are_non_ranking(self) -> None:
+    def test_search_definition_and_active_search_adapter_are_fenced(self) -> None:
         from search_quality_lib import derive_slice_class
 
         self.assertEqual(
             derive_slice_class(
-                ["packages/opencode-plugin/src/tools/bash_watch.ts", "packages/pi-plugin/src/tools/bash.ts"]
+                ["packages/opencode-plugin/src/tools/bash_watch.ts"]
             ),
             "non_ranking",
         )
@@ -1061,7 +1111,7 @@ class EngineUnwiredGateTests(unittest.TestCase):
             derive_slice_class(["packages/opencode-plugin/src/tools/semantic.ts"]), "ranking"
         )
         self.assertEqual(
-            derive_slice_class(["packages/pi-plugin/src/__tests__/semantic.test.ts"]), "ranking"
+            derive_slice_class([SEARCH_PARAMS_PATH]), "ranking"
         )
 
     def test_search_router_paths_are_ranking(self) -> None:

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from metrics import average_dicts, evaluate_retrieval, file_path_relevance, line_overlap_relevance
+from measurement_binary import DEFAULT_BINARY, ensure_binary
 from run import AftClient, AftProtocolError, binary_sha256, binary_version, git_rev, normalize_result_path, percentile, round_float
 from setup_corpus import CORPUS_MANIFEST, parse_corpus_toml
 
@@ -39,7 +40,7 @@ JsonObject = Dict[str, Any]
 
 def parse_args(argv: List[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default="../../target/release/aft", help="Path to the aft binary to measure.")
+    parser.add_argument("--binary", default=DEFAULT_BINARY, help="Path to the aft-pipe binary to measure.")
     parser.add_argument("--corpus", default="corpus/corpus.toml", help="Corpus manifest path.")
     parser.add_argument("--fixtures", default="external-fixtures.json", help="Vera task fixture JSON path.")
     parser.add_argument("--results-dir", default="results", help="Directory for timestamped result JSON.")
@@ -273,8 +274,7 @@ def main(argv: List[str]) -> int:
         out_path = results_dir / f"aft-vera-suite-{stamp}.json"
 
     binary = Path(args.binary)
-    if not binary.exists():
-        raise FileNotFoundError(f"aft binary not found: {binary}")
+    ensure_binary(binary)
 
     attribution, tasks = load_external_tasks(fixtures_path)
     _corpus, repos, repo_paths = repo_paths_from_manifest(corpus_path)

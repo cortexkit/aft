@@ -1,23 +1,17 @@
 {
-  "aft_search_registered": true,
-  "bash": {
-    "enabled": true
-  },
-  "disabled_tools": [
-    "aft_delete",
-    "aft_move"
-  ],
-  "experimental_bash_background": true,
-  "experimental_bash_compress": true,
-  "experimental_bash_rewrite": true,
+  "hashline_enabled": false,
   "file_access": {
     "outside_project": "ask_to_change"
   },
   "indexes": {
-    "callgraph": true,
+    "trigram": true,
     "semantic": true,
-    "trigram": true
+    "callgraph": true
   },
+  "aft_search_registered": true,
+  "experimental_bash_rewrite": true,
+  "experimental_bash_compress": true,
+  "experimental_bash_background": true,
   "inspect": {
     "duplicates": {
       "expected_mirrors": [
@@ -28,19 +22,26 @@
       ]
     }
   },
-  "lsp_idle_shutdown": false,
   "lsp_servers": [
     {
-      "args": [],
-      "disabled": false,
       "id": "rust",
+      "extensions": [],
+      "binary": "",
+      "args": [],
+      "root_markers": [
+        ".git"
+      ],
+      "env": {},
       "initialization_options": {
         "checkOnSave": true,
         "value": null
       },
-      "root_markers": [
-        ".git"
-      ]
+      "disabled": false
     }
+  ],
+  "lsp_idle_shutdown": false,
+  "disabled_tools": [
+    "aft_delete",
+    "aft_move"
   ]
 }

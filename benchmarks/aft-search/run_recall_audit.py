@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from metrics import line_overlap_relevance
+from measurement_binary import DEFAULT_BINARY, ensure_binary
 from run import AftClient, AftProtocolError, binary_sha256, binary_version, normalize_result_path
 from run_exact_recall import CorpusMissing, validate_corpus
 from run_prefrontal_search import check_ground_truth, ensure_local_model_env
@@ -83,7 +84,7 @@ TOP_FIVE = 5
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--binary", default=os.environ.get("AFT_BINARY_PATH", str(ROOT / "target/release/aft")))
+    parser.add_argument("--binary", default=DEFAULT_BINARY)
     parser.add_argument("--sources", default=",".join(SOURCES), help="Comma-separated subset of: " + ", ".join(SOURCES))
     parser.add_argument("--real-query-backend", choices=("pack", "local", "both"), default="pack")
     parser.add_argument("--manifest", default=str(HERE / "real-query-manifest.json"))
@@ -425,8 +426,7 @@ def run_pack_group(binary: Path, root: Path, pack: Mapping[str, Any], cases: Seq
 
 def run(args: argparse.Namespace) -> int:
     binary = Path(args.binary).resolve()
-    if not binary.is_file():
-        raise FileNotFoundError(f"aft_binary_missing:{binary}")
+    ensure_binary(binary)
     if not 1 <= args.top_k <= PAGE_SIZE:
         raise ValueError(f"--top-k must be within 1..{PAGE_SIZE}, the product's topK maximum")
     sources = [item.strip() for item in args.sources.split(",") if item.strip()]

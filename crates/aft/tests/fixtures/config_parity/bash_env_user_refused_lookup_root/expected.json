@@ -1,5 +1,5 @@
 {
   "rejected": [
-    "invalid_security_config:bash"
+    "user.jsonc has blocked bash.env key XDG_CONFIG_HOME; environment startup hooks, lookup roots, interpreter injectors, Git redirection, AFT controls, sandbox controls and credentials cannot be configured"
   ]
 }

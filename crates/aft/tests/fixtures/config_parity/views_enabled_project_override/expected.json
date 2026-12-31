@@ -1,5 +1,5 @@
 {
   "rejected": [
-    "removed_config_key:views.enabled; run npx @cortexkit/aft doctor --fix"
+    "removed_config_key:views.enabled; run ck doctor"
   ]
 }

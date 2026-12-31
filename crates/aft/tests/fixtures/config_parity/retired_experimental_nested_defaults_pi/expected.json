@@ -1,20 +1,21 @@
 {
-  "aft_search_registered": true,
-  "bash_long_running_reminder_enabled": false,
-  "disabled_tools": [
-    "aft_delete",
-    "aft_move"
-  ],
-  "experimental_bash_background": false,
-  "experimental_bash_compress": true,
-  "experimental_bash_rewrite": false,
-  "experimental_lsp_ty": true,
+  "hashline_enabled": false,
   "file_access": {
     "outside_project": "ask_to_change"
   },
   "indexes": {
-    "callgraph": true,
+    "trigram": true,
     "semantic": true,
-    "trigram": true
-  }
+    "callgraph": true
+  },
+  "aft_search_registered": true,
+  "experimental_bash_rewrite": false,
+  "experimental_bash_compress": true,
+  "experimental_bash_background": false,
+  "bash_long_running_reminder_enabled": false,
+  "experimental_lsp_ty": true,
+  "disabled_tools": [
+    "aft_delete",
+    "aft_move"
+  ]
 }

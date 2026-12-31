@@ -23,7 +23,7 @@ from provision_evidence import provision
 from run_exact_recall import CorpusMissing, validate_corpus
 import bench_rerank
 import run_real_query
-from run_real_query import ROOT, NdjsonClient, assemble_score, attach_pinned_git_metadata, load_capability, load_inputs, parser as real_query_parser, score_manifest_rows, probe_pattern_capability
+from run_real_query import DEFAULT_SCHEMA, ROOT, NdjsonClient, assemble_score, attach_pinned_git_metadata, load_capability, load_inputs, parser as real_query_parser, score_manifest_rows, probe_pattern_capability
 from run_real_query import building_views_lexical_ready, full_views_coverage, make_readiness_request
 from search_quality_lib import (
     BINARY_FIXTURE_CHECKS,
@@ -563,6 +563,7 @@ class RealQueryRunnerTests(unittest.TestCase):
             document = manifest()
             manifest_path.write_bytes(canonical_json(document))
             binary.write_bytes(b"fake-aft-binary")
+            binary.chmod(0o755)
             exact.write_bytes(canonical_json(exact_report()))
             concept.write_bytes(canonical_json(concept_report()))
             args = real_query_parser().parse_args([
@@ -674,13 +675,11 @@ class RealQueryRunnerTests(unittest.TestCase):
             validate_profile_score(score)
 
     def test_page_size_matches_product_search_schema_maximum(self) -> None:
-        root = Path(__file__).resolve().parents[2]
-        schema_path = root / "crates/aft-subc/src/subc_tool_schemas.json"
-        maximum = json.loads(schema_path.read_text())["search"]["properties"]["topK"]["maximum"]
+        maximum = json.loads(DEFAULT_SCHEMA.read_text())["schema"]["properties"]["topK"]["maximum"]
         self.assertEqual(
             PAGE_SIZE,
             maximum,
-            f"{schema_path.relative_to(root)} search.topK.maximum: {maximum}",
+            f"{DEFAULT_SCHEMA.relative_to(ROOT)} search.topK.maximum: {maximum}",
         )
 
     def test_invariance_plans_never_exceed_page_size(self) -> None:
