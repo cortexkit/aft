@@ -223,6 +223,9 @@ if '/actions/runs?' in endpoint and 'event=push' in endpoint:
     if s.get('trial_pending') and s['trial_polls'] == 1:
         runs[-1].update(status='in_progress', conclusion=None)
     answer([{'total_count': len(runs), 'workflow_runs': runs}])
+if re.search(r'/actions/runs/\d+/jobs\?per_page=40&page=1$', endpoint):
+    jobs = s.get('trial_jobs', {'Landing policy': 'success'})
+    answer({'jobs': [{'name': name, 'conclusion': result} for name, result in jobs.items()]})
 if '/actions/runs?' in endpoint:
     sha = head()
     assert endpoint == f'repos/example/repo/actions/runs?head_sha={sha}&per_page=100', a
@@ -1227,6 +1230,35 @@ with pathlib.Path(os.environ['PR_TEST_STATE']).with_suffix('.calls').open('a') a
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("trial merge workflow 'Tests' run 1 concluded 'failure'", result.stderr)
         self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assert_cleaned()
+
+    def test_trial_refuses_green_workflow_with_missing_or_unsuccessful_required_job(self):
+        for result in (None, "skipped", "failure"):
+            with self.subTest(result=result):
+                self.write_state(trial_jobs={} if result is None else {"Landing policy": result})
+                merge = self.merge()
+                self.assertNotEqual(merge.returncode, 0)
+                self.assertIn("trial merge Tests run 1: required job 'Landing policy' did not succeed", merge.stderr)
+                self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+                self.assert_cleaned()
+
+    def test_trial_required_check_list_changes_need_maintainer_acknowledgement(self):
+        checks = ".github/required-checks.txt"
+        (self.repo / checks).write_text("Unit / Unit tests (Linux)\n")
+        self.git("add", checks)
+        self.git("commit", "-qm", "Change required checks\n\n" + COAUTHOR)
+        self.git("push", "-q", "origin", "HEAD:refs/pull/7/head", "HEAD:refs/heads/land/delivery")
+        self.write_state(files=[{"filename": checks}], source_repo="fork/repo",
+                         trial_jobs={"Unit / Unit tests (Linux)": "success"})
+        merge = self.merge()
+        self.assertNotEqual(merge.returncode, 0)
+        self.assertIn("--ack-github-changes", merge.stderr)
+        self.assertEqual(self.remote_ref("refs/heads/main"), self.base)
+        self.assert_cleaned()
+
+        merge = self.merge("--ack-github-changes", "Pat: checked the required names")
+        self.assertEqual(merge.returncode, 0, merge.stderr)
+        self.assertEqual(self.remote_ref("refs/heads/main"), json.loads(self.state_path.read_text())["trial_sha"])
         self.assert_cleaned()
 
     def test_running_findings_check_times_out_before_trial_push(self):
