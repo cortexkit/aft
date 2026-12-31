@@ -1520,6 +1520,38 @@ test_skew_log_query_fallback() {
   fi
 }
 
+test_skew_log_lockfile() {
+  local dir
+  dir="$(new_fixture skew-log)"
+  add_train_commit "$dir/work" "skew-log"
+  echo "Build and test (macOS)|9004" > "$dir/ci-state/failed_job"
+  echo "failure" > "$dir/ci-state/conclusion"
+  printf 'Build\nTest\n' > "$dir/ci-state/job_steps"
+  printf 'compile ok\nunit tests ok\n\033[31merror: Cargo.lock has drifted from the committed manifests; run cargo update -w\033[0m\n' > "$dir/ci-state/log_tail"
+  run_train "$dir" skew-log
+  expect_rc 1 "a log-tail skew red exits 1"
+  expect_out "red is a version/lock skew, not contention: this terminates in a lockfile bump commit, not a retry" \
+    "Cargo.lock drift in the failing log's tail is classed as skew"
+  if grep -Fq -- 'api --allow-escape-sequences repos/example/repo/actions/jobs/9004/logs' \
+    "$dir/ci-state/gh-calls"; then
+    ok "ANSI-colored job logs are read through gh api with escape sequences allowed"
+  else
+    fail "ANSI-colored job logs are read through gh api with escape sequences allowed"
+  fi
+
+  dir="$(new_fixture skew-log-retired-lockfile)"
+  add_train_commit "$dir/work" skew-log-retired-lockfile
+  echo "Build and test (macOS)|9008" > "$dir/ci-state/failed_job"
+  echo "failure" > "$dir/ci-state/conclusion"
+  printf 'Build\nTest\n' > "$dir/ci-state/job_steps"
+  printf 'error: bun.lock is out of date\n' > "$dir/ci-state/log_tail"
+  run_train "$dir" skew-log-retired-lockfile
+  expect_rc 1 "a retired lockfile error exits 1"
+  expect_no_out "skew check skipped" "the retired lockfile error is read from the log"
+  expect_no_out "version/lock skew" "drift of the retired root lockfile is not classed as skew"
+  expect_out "Build and test (macOS)" "the ordinary failure still names the job"
+}
+
 test_gh_query_retry() {
   local dir query_count
 
@@ -1734,11 +1766,12 @@ case "${TRAIN_PUSH_TEST_CASE:-}" in
   required-check-missing) test_required_check_missing_times_out ;;
   protection-unreadable) test_protection_unreadable_falls_back ;;
   skew-log-fallback) test_skew_log_query_fallback ;;
+  skew-log-lockfile) test_skew_log_lockfile ;;
   gh-retry) test_gh_query_retry ;;
   race-lock) test_race_lock ;;
   stacked) run_stack_tests ;;
 esac
-if [[ "${TRAIN_PUSH_TEST_CASE:-}" == stack* ]] || [[ "${TRAIN_PUSH_TEST_CASE:-}" == fetch-* ]] || [ "${TRAIN_PUSH_TEST_CASE:-}" = ci-conclusion ] || [[ "${TRAIN_PUSH_TEST_CASE:-}" == queued-* ]] || [[ "${TRAIN_PUSH_TEST_CASE:-}" == required-check-* ]] || [ "${TRAIN_PUSH_TEST_CASE:-}" = protection-unreadable ] || [ "${TRAIN_PUSH_TEST_CASE:-}" = skew-log-fallback ] || [ "${TRAIN_PUSH_TEST_CASE:-}" = gh-retry ] || [ "${TRAIN_PUSH_TEST_CASE:-}" = race-lock ]; then
+if [[ "${TRAIN_PUSH_TEST_CASE:-}" == stack* ]] || [[ "${TRAIN_PUSH_TEST_CASE:-}" == fetch-* ]] || [ "${TRAIN_PUSH_TEST_CASE:-}" = ci-conclusion ] || [[ "${TRAIN_PUSH_TEST_CASE:-}" == queued-* ]] || [[ "${TRAIN_PUSH_TEST_CASE:-}" == required-check-* ]] || [ "${TRAIN_PUSH_TEST_CASE:-}" = protection-unreadable ] || [ "${TRAIN_PUSH_TEST_CASE:-}" = skew-log-fallback ] || [ "${TRAIN_PUSH_TEST_CASE:-}" = skew-log-lockfile ] || [ "${TRAIN_PUSH_TEST_CASE:-}" = gh-retry ] || [ "${TRAIN_PUSH_TEST_CASE:-}" = race-lock ]; then
   [ "$failures" = 0 ] || exit 1
   if [ "${TRAIN_PUSH_TEST_CASE:-}" = race-lock ]; then
     echo "train-push.test.sh: race-lock case passed ($checks checks)"
@@ -1746,6 +1779,8 @@ if [[ "${TRAIN_PUSH_TEST_CASE:-}" == stack* ]] || [[ "${TRAIN_PUSH_TEST_CASE:-}"
     echo "train-push.test.sh: queued cases passed ($checks checks)"
   elif [[ "${TRAIN_PUSH_TEST_CASE:-}" == required-check-* ]] || [ "${TRAIN_PUSH_TEST_CASE:-}" = protection-unreadable ]; then
     echo "train-push.test.sh: required-check case passed ($checks checks)"
+  elif [[ "${TRAIN_PUSH_TEST_CASE:-}" == skew-log-* ]]; then
+    echo "train-push.test.sh: skew-log case passed ($checks checks)"
   else
     echo "train-push.test.sh: stacked cases passed ($checks checks)"
   fi
@@ -2079,23 +2114,7 @@ expect_out "red is a version/lock skew, not contention: this terminates in a loc
   "a failing step name matching the skew pattern is classed as skew"
 expect_out "Build and test (macOS)" "step-skew red still names the job"
 
-# --- red that is skew by LOG TAIL: a lock check that is one phase in a step --
-dir="$(new_fixture skew-log)"
-add_train_commit "$dir/work" "skew-log"
-echo "Build and test (macOS)|9004" > "$dir/ci-state/failed_job"
-echo "failure" > "$dir/ci-state/conclusion"
-printf 'Build\nTest\n' > "$dir/ci-state/job_steps"
-printf 'compile ok\nunit tests ok\n\033[31merror: Cargo.lock has drifted from the committed manifests; run cargo update -w\033[0m\n' > "$dir/ci-state/log_tail"
-run_train "$dir" skew-log
-expect_rc 1 "a log-tail skew red exits 1"
-expect_out "red is a version/lock skew, not contention: this terminates in a lockfile bump commit, not a retry" \
-  "a lockfile drift line in the failing log's tail is classed as skew"
-if grep -Fq -- 'api --allow-escape-sequences repos/example/repo/actions/jobs/9004/logs' \
-  "$dir/ci-state/gh-calls"; then
-  ok "ANSI-colored job logs are read through gh api with escape sequences allowed"
-else
-  fail "ANSI-colored job logs are read through gh api with escape sequences allowed"
-fi
+test_skew_log_lockfile
 
 # --- red that is a plain test failure: never classed as skew ----------------
 dir="$(new_fixture skew-not)"

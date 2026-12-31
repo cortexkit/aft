@@ -59,8 +59,7 @@ FAIL on macOS and is deliberately ALLOWED on Linux.
   # the S6 escalation round-trip (should PROMPT with the exact command, then run on host):
   #   ask the agent to run:  bash({ command: "id", sandbox: "host" })
 
-Also confirm the POSITIVE half (the product bet): a normal build in this repo
-(cargo build / bun test) runs with ZERO denials and ZERO prompts.
+Also confirm that cargo build runs with no denials or prompts.
 
 When done: scripts/sandbox-canary.sh verify
 EOF
