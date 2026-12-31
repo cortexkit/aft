@@ -1562,7 +1562,7 @@
           "x-ck-level": "simple"
         },
         "project_filters": {
-          "description": "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off.",
+          "description": "Choose whether Bash uses bash.filters and filter files from every project, even without approval or prior trust. This setting has no effect when Bash output compression is off.",
           "type": "string",
           "default": "trusted_only",
           "title": "Project output filters",
@@ -1581,15 +1581,15 @@
             },
             "balanced": {
               "value": "trusted_only",
-              "line": "A project's output filters run after you trust it"
+              "line": "Project filter settings need approval or trust; filter files need prior trust"
             },
             "careful": {
               "value": "trusted_only",
-              "line": "A project's output filters run after you trust it"
+              "line": "Project filter settings need approval or trust; filter files need prior trust"
             },
             "locked": {
               "value": "trusted_only",
-              "line": "A project's output filters run after you trust it"
+              "line": "Project filter settings need approval or trust; filter files need prior trust"
             }
           },
           "x-ck-apply": "live",
@@ -1881,6 +1881,313 @@
               "x-ck-apply": "live",
               "x-ck-required": false,
               "description": "Set environment variables for every local shell command that agents run."
+            }
+          },
+          "x-ck-level": "advanced"
+        },
+        "filters": {
+          "description": "Define your own filters for command output. A project can bring its own filters too.",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "title": "Command output filters",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-required": false,
+          "patternProperties": {
+            "^.+$": {
+              "type": "object",
+              "properties": {
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "matches": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "x-ck-layers": [
+                          "user",
+                          "workspace",
+                          "project"
+                        ],
+                        "x-ck-apply": "live",
+                        "x-ck-required": false,
+                        "description": "Define your own filters for command output. A project can bring its own filters too."
+                      },
+                      "title": "Commands to match",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Define your own filters for command output. A project can bring its own filters too."
+                    },
+                    "description": {
+                      "type": "string",
+                      "title": "Description",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Define your own filters for command output. A project can bring its own filters too."
+                    }
+                  },
+                  "title": "Filter details",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "unevaluatedProperties": false
+                },
+                "strip": {
+                  "type": "object",
+                  "properties": {
+                    "patterns": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "x-ck-layers": [
+                          "user",
+                          "workspace",
+                          "project"
+                        ],
+                        "x-ck-apply": "live",
+                        "x-ck-required": false,
+                        "description": "Define your own filters for command output. A project can bring its own filters too."
+                      },
+                      "title": "Patterns to remove",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Define your own filters for command output. A project can bring its own filters too."
+                    }
+                  },
+                  "title": "Text to remove",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "unevaluatedProperties": false
+                },
+                "truncate": {
+                  "type": "object",
+                  "properties": {
+                    "line_max": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "title": "Maximum characters per line",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Define your own filters for command output. A project can bring its own filters too."
+                    }
+                  },
+                  "title": "Long lines",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "unevaluatedProperties": false
+                },
+                "cap": {
+                  "type": "object",
+                  "properties": {
+                    "max_lines": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "title": "Maximum lines",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Define your own filters for command output. A project can bring its own filters too."
+                    },
+                    "keep": {
+                      "type": "string",
+                      "title": "Which lines to keep",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Define your own filters for command output. A project can bring its own filters too."
+                    }
+                  },
+                  "title": "Line limit",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "unevaluatedProperties": false
+                },
+                "class_cap": {
+                  "type": "object",
+                  "properties": {
+                    "class": {
+                      "type": "string",
+                      "title": "Category",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Define your own filters for command output. A project can bring its own filters too."
+                    },
+                    "max": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "title": "Maximum lines in the category",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Define your own filters for command output. A project can bring its own filters too."
+                    },
+                    "patterns": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "x-ck-layers": [
+                          "user",
+                          "workspace",
+                          "project"
+                        ],
+                        "x-ck-apply": "live",
+                        "x-ck-required": false,
+                        "description": "Define your own filters for command output. A project can bring its own filters too."
+                      },
+                      "title": "Category patterns",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Define your own filters for command output. A project can bring its own filters too."
+                    }
+                  },
+                  "title": "Line limit by category",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "unevaluatedProperties": false
+                },
+                "shortcircuit": {
+                  "type": "object",
+                  "properties": {
+                    "when": {
+                      "type": "string",
+                      "title": "When to replace output",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Define your own filters for command output. A project can bring its own filters too."
+                    },
+                    "replacement": {
+                      "type": "string",
+                      "title": "Replacement text",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Define your own filters for command output. A project can bring its own filters too."
+                    }
+                  },
+                  "title": "Replace matching output",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "unevaluatedProperties": false
+                },
+                "ansi": {
+                  "type": "object",
+                  "properties": {
+                    "strip": {
+                      "type": "boolean",
+                      "title": "Remove terminal formatting",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Define your own filters for command output. A project can bring its own filters too."
+                    }
+                  },
+                  "title": "Terminal formatting",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "unevaluatedProperties": false
+                }
+              },
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "unevaluatedProperties": false
             }
           },
           "x-ck-level": "advanced"
@@ -3674,6 +3981,312 @@
                       "x-ck-apply": "live",
                       "x-ck-required": false,
                       "description": "Set environment variables for every local shell command that agents run."
+                    }
+                  }
+                },
+                "filters": {
+                  "description": "Define your own filters for command output. A project can bring its own filters too.",
+                  "type": "object",
+                  "unevaluatedProperties": false,
+                  "title": "Command output filters",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "patternProperties": {
+                    "^.+$": {
+                      "type": "object",
+                      "properties": {
+                        "filter": {
+                          "type": "object",
+                          "properties": {
+                            "matches": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "x-ck-layers": [
+                                  "user",
+                                  "workspace",
+                                  "project"
+                                ],
+                                "x-ck-apply": "live",
+                                "x-ck-required": false,
+                                "description": "Define your own filters for command output. A project can bring its own filters too."
+                              },
+                              "title": "Commands to match",
+                              "x-ck-layers": [
+                                "user",
+                                "workspace",
+                                "project"
+                              ],
+                              "x-ck-apply": "live",
+                              "x-ck-required": false,
+                              "description": "Define your own filters for command output. A project can bring its own filters too."
+                            },
+                            "description": {
+                              "type": "string",
+                              "title": "Description",
+                              "x-ck-layers": [
+                                "user",
+                                "workspace",
+                                "project"
+                              ],
+                              "x-ck-apply": "live",
+                              "x-ck-required": false,
+                              "description": "Define your own filters for command output. A project can bring its own filters too."
+                            }
+                          },
+                          "title": "Filter details",
+                          "x-ck-layers": [
+                            "user",
+                            "workspace",
+                            "project"
+                          ],
+                          "x-ck-apply": "live",
+                          "x-ck-required": false,
+                          "unevaluatedProperties": false
+                        },
+                        "strip": {
+                          "type": "object",
+                          "properties": {
+                            "patterns": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "x-ck-layers": [
+                                  "user",
+                                  "workspace",
+                                  "project"
+                                ],
+                                "x-ck-apply": "live",
+                                "x-ck-required": false,
+                                "description": "Define your own filters for command output. A project can bring its own filters too."
+                              },
+                              "title": "Patterns to remove",
+                              "x-ck-layers": [
+                                "user",
+                                "workspace",
+                                "project"
+                              ],
+                              "x-ck-apply": "live",
+                              "x-ck-required": false,
+                              "description": "Define your own filters for command output. A project can bring its own filters too."
+                            }
+                          },
+                          "title": "Text to remove",
+                          "x-ck-layers": [
+                            "user",
+                            "workspace",
+                            "project"
+                          ],
+                          "x-ck-apply": "live",
+                          "x-ck-required": false,
+                          "unevaluatedProperties": false
+                        },
+                        "truncate": {
+                          "type": "object",
+                          "properties": {
+                            "line_max": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "title": "Maximum characters per line",
+                              "x-ck-layers": [
+                                "user",
+                                "workspace",
+                                "project"
+                              ],
+                              "x-ck-apply": "live",
+                              "x-ck-required": false,
+                              "description": "Define your own filters for command output. A project can bring its own filters too."
+                            }
+                          },
+                          "title": "Long lines",
+                          "x-ck-layers": [
+                            "user",
+                            "workspace",
+                            "project"
+                          ],
+                          "x-ck-apply": "live",
+                          "x-ck-required": false,
+                          "unevaluatedProperties": false
+                        },
+                        "cap": {
+                          "type": "object",
+                          "properties": {
+                            "max_lines": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "title": "Maximum lines",
+                              "x-ck-layers": [
+                                "user",
+                                "workspace",
+                                "project"
+                              ],
+                              "x-ck-apply": "live",
+                              "x-ck-required": false,
+                              "description": "Define your own filters for command output. A project can bring its own filters too."
+                            },
+                            "keep": {
+                              "type": "string",
+                              "title": "Which lines to keep",
+                              "x-ck-layers": [
+                                "user",
+                                "workspace",
+                                "project"
+                              ],
+                              "x-ck-apply": "live",
+                              "x-ck-required": false,
+                              "description": "Define your own filters for command output. A project can bring its own filters too."
+                            }
+                          },
+                          "title": "Line limit",
+                          "x-ck-layers": [
+                            "user",
+                            "workspace",
+                            "project"
+                          ],
+                          "x-ck-apply": "live",
+                          "x-ck-required": false,
+                          "unevaluatedProperties": false
+                        },
+                        "class_cap": {
+                          "type": "object",
+                          "properties": {
+                            "class": {
+                              "type": "string",
+                              "title": "Category",
+                              "x-ck-layers": [
+                                "user",
+                                "workspace",
+                                "project"
+                              ],
+                              "x-ck-apply": "live",
+                              "x-ck-required": false,
+                              "description": "Define your own filters for command output. A project can bring its own filters too."
+                            },
+                            "max": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "title": "Maximum lines in the category",
+                              "x-ck-layers": [
+                                "user",
+                                "workspace",
+                                "project"
+                              ],
+                              "x-ck-apply": "live",
+                              "x-ck-required": false,
+                              "description": "Define your own filters for command output. A project can bring its own filters too."
+                            },
+                            "patterns": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "x-ck-layers": [
+                                  "user",
+                                  "workspace",
+                                  "project"
+                                ],
+                                "x-ck-apply": "live",
+                                "x-ck-required": false,
+                                "description": "Define your own filters for command output. A project can bring its own filters too."
+                              },
+                              "title": "Category patterns",
+                              "x-ck-layers": [
+                                "user",
+                                "workspace",
+                                "project"
+                              ],
+                              "x-ck-apply": "live",
+                              "x-ck-required": false,
+                              "description": "Define your own filters for command output. A project can bring its own filters too."
+                            }
+                          },
+                          "title": "Line limit by category",
+                          "x-ck-layers": [
+                            "user",
+                            "workspace",
+                            "project"
+                          ],
+                          "x-ck-apply": "live",
+                          "x-ck-required": false,
+                          "unevaluatedProperties": false
+                        },
+                        "shortcircuit": {
+                          "type": "object",
+                          "properties": {
+                            "when": {
+                              "type": "string",
+                              "title": "When to replace output",
+                              "x-ck-layers": [
+                                "user",
+                                "workspace",
+                                "project"
+                              ],
+                              "x-ck-apply": "live",
+                              "x-ck-required": false,
+                              "description": "Define your own filters for command output. A project can bring its own filters too."
+                            },
+                            "replacement": {
+                              "type": "string",
+                              "title": "Replacement text",
+                              "x-ck-layers": [
+                                "user",
+                                "workspace",
+                                "project"
+                              ],
+                              "x-ck-apply": "live",
+                              "x-ck-required": false,
+                              "description": "Define your own filters for command output. A project can bring its own filters too."
+                            }
+                          },
+                          "title": "Replace matching output",
+                          "x-ck-layers": [
+                            "user",
+                            "workspace",
+                            "project"
+                          ],
+                          "x-ck-apply": "live",
+                          "x-ck-required": false,
+                          "unevaluatedProperties": false
+                        },
+                        "ansi": {
+                          "type": "object",
+                          "properties": {
+                            "strip": {
+                              "type": "boolean",
+                              "title": "Remove terminal formatting",
+                              "x-ck-layers": [
+                                "user",
+                                "workspace",
+                                "project"
+                              ],
+                              "x-ck-apply": "live",
+                              "x-ck-required": false,
+                              "description": "Define your own filters for command output. A project can bring its own filters too."
+                            }
+                          },
+                          "title": "Terminal formatting",
+                          "x-ck-layers": [
+                            "user",
+                            "workspace",
+                            "project"
+                          ],
+                          "x-ck-apply": "live",
+                          "x-ck-required": false,
+                          "unevaluatedProperties": false
+                        }
+                      },
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "unevaluatedProperties": false
                     }
                   }
                 },

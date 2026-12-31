@@ -610,7 +610,7 @@
           "type": "boolean"
         },
         "project_filters": {
-          "description": "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off. Default: `trusted_only`.",
+          "description": "Choose whether to use `bash.filters` and filter files from every project, even without approval or prior trust. This setting has no effect when Bash output compression is off.",
           "type": "string",
           "enum": [
             "always",
@@ -716,6 +716,15 @@
           "type": "object",
           "additionalProperties": {
             "type": "string"
+          }
+        },
+        "filters": {
+          "description": "Define your own filters for command output. A project can bring its own filters too.",
+          "type": "object",
+          "additionalProperties": {
+            "not": {
+              "type": "null"
+            }
           }
         },
         "runon_env": {
@@ -1716,6 +1725,15 @@
                 "type": "object",
                 "additionalProperties": {
                   "type": "string"
+                }
+              },
+              "filters": {
+                "description": "Define your own filters for command output. A project can bring its own filters too.",
+                "type": "object",
+                "additionalProperties": {
+                  "not": {
+                    "type": "null"
+                  }
                 }
               }
             },

@@ -1509,7 +1509,11 @@ async fn settings_two_routes_share_the_project_view_and_unknown_falls_back() {
                 let (corr, get) = next(&mut written).await;
                 let id = get["project_id"].as_str().unwrap();
                 if id == "registered" {
-                    let mut view = ConfigView::new(4, json!({"format_on_edit":false,"harnesses":{"pi":{"revision_reads":false}},"lsp":{"max_servers":2},"bash":{"env":{"A":"user-or-workspace","B":"project"}}}), Default::default(), vec![], ConfigStatus::Active);
+                    let layers = vec![
+                        ConfigLayerSnapshot::file("aft", ConfigLayer::User, "user/aft.jsonc", Some(br#"{"bash":{"env":{"A":"user"}}}"#.to_vec())),
+                        ConfigLayerSnapshot::file("aft", ConfigLayer::Project, "project/.cortexkit/aft.jsonc", Some(br#"{"bash":{"env":{"B":"project"}}}"#.to_vec())),
+                    ];
+                    let mut view = ConfigView::new(4, json!({"format_on_edit":false,"harnesses":{"pi":{"revision_reads":false}},"lsp":{"max_servers":2},"bash":{"env":{"A":"user","B":"project"}}}), Default::default(), layers, ConfigStatus::Active);
                     view.project_id = Some(id.into());
                     assert!(replies.resolve(frame(FrameType::Response, corr, json!(ConfigGetReply::new(Some(view), None)))));
                 } else {
@@ -1527,7 +1531,11 @@ async fn settings_two_routes_share_the_project_view_and_unknown_falls_back() {
         let resolved = |view| crate::subc_config::PreparedBindConfig::read_with_approved(None, Some(view), root.path(), &harness).unwrap();
         assert!(!resolved(&first_route.settings).resolved().format_on_edit);
         assert!(!resolved(&second_route.settings).resolved().revision_reads);
-        assert_eq!(resolved(&second_route.settings).resolved().bash.env["B"], "project");
+        let bound = resolved(&second_route.settings);
+        let bash = &bound.resolved().bash;
+        assert_eq!(bash.env["A"], "user");
+        assert!(!bash.env.contains_key("B"));
+        assert_eq!(bash.project_env["B"], "project");
         assert_eq!(resolved(&first_route.settings).resolved().lsp_max_servers, 2);
         assert_eq!(resolved(&first_route.settings).resolved().lsp_user_max_servers, Some(6));
         assert!(resolved(&missing.settings).resolved().format_on_edit);
@@ -1541,14 +1549,15 @@ async fn settings_two_routes_share_the_project_view_and_unknown_falls_back() {
         assert!(session.intercept(&frame(FrameType::Push, 0, json!(change)), &writer, &metrics).await.unwrap());
         let (corr, get) = next(&mut written).await;
         assert_eq!(get["project_id"], "registered");
-        let mut pending = ConfigView::new(5, json!({"format_on_edit":true,"bash":{"env":{"B":"updated"}}}), Default::default(), vec![], ConfigStatus::Pending);
+        let layers = vec![ConfigLayerSnapshot::file("aft", ConfigLayer::Project, "project/.cortexkit/aft.jsonc", Some(br#"{"bash":{"env":{"B":"updated"}}}"#.to_vec()))];
+        let mut pending = ConfigView::new(5, json!({"format_on_edit":true,"bash":{"env":{"B":"updated"}}}), Default::default(), layers, ConfigStatus::Pending);
         pending.project_id = Some("registered".into());
         pending.attempt = Some(11);
         assert!(replies.resolve(frame(FrameType::Response, corr, json!(ConfigGetReply::new(None, Some(pending))))));
         let (corr, applied) = next(&mut written).await;
         assert_eq!(applied["project_id"], "registered");
         assert_eq!(applied["result"], "ack");
-        assert_eq!(resolved(&second_route.settings).resolved().bash.env["B"], "updated");
+        assert_eq!(resolved(&second_route.settings).resolved().bash.project_env["B"], "updated");
         assert!(!resolved(&missing.settings).resolved().bash.env.contains_key("B"));
         assert!(replies.resolve(frame(FrameType::Response, corr, json!(ConfigAppliedReply::new()))));
         watch.abort();
