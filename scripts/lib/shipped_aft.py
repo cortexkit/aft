@@ -203,7 +203,8 @@ class Broker:
             if self.offline:
                 # Only the one socket back to the test peer is allowed. The
                 # Luau request must load the stored grammar, not download it.
-                profile = f'(version 1) (allow default) (deny network*) (allow network-outbound (remote ip "{host}:{port}"))'
+                # Seatbelt knows no address here, only `*` or `localhost`.
+                profile = f'(version 1) (allow default) (deny network*) (allow network-outbound (remote ip "localhost:{port}"))'
                 argv = ["sandbox-exec", "-p", profile, *argv]
             with self.log_path.open("xb") as log:
                 env = {**self.env, "SUBC_MODULE_ID": "aft", "SUBC_LAUNCH_NONCE": nonce}

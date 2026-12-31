@@ -1531,15 +1531,11 @@ fn each_line_terminal_rate_exemption_is_one_summary_line() {
 
 #[test]
 fn each_line_terminal_summary_frame_fixture() {
-    // Host integration tests consume the checked-in native emitter frame
-    // (packages/opencode-plugin/src/__tests__/fixtures/each-line-terminal-frame.json),
-    // not a reconstruction that could hide a disagreement in durable identity.
-    // Spawning cargo from a host test hangs offline builders, so the frame
-    // lives in the file and this test pins it: if the emitter changes,
-    // update the fixture to the new live frame printed below.
+    // The frame as hosts have read it since 0.x. If the emitter changes on
+    // purpose, update the file to the live frame that the failure prints.
     let live = serde_json::to_value(&each_line_terminal_frame()).unwrap();
     let pinned: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../fixtures/opencode/each-line-terminal-frame.json"
+        "../../../tests/fixtures/each-line-terminal-frame.json"
     ))
     .unwrap();
     assert_eq!(live, pinned);
