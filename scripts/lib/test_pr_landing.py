@@ -495,7 +495,7 @@ class PRFixture(unittest.TestCase):
                         AFT_GIT_CO_AUTHOR="alfonso-aft <289616620+alfonso-aft@users.noreply.github.com>")
         Path(self.env["HOME"]).mkdir()
         for file in ("merge-pr.sh", "land-pr.sh", "landing-policy.py", "merge-queue-search.py",
-                     "release.sh", "release-ci-gate.sh", "lib/land_pr.py", "lib/landing_policy.py",
+                     "release.sh", "release-ci-gate.sh", "version-sync.mjs", "check-release-notes.mjs", "lib/land_pr.py", "lib/landing_policy.py",
                      "lib/release_queue.py", "lib/release_retry.py", "lib/operator-gh.sh",
                      "lib/legacy-ci-gate.py", "lib/train_result.py", "lib/merge_pr_gates.py", "lib/merge_pr_tree.py"):
             dest = self.repo / "scripts" / file
@@ -524,10 +524,8 @@ class PRFixture(unittest.TestCase):
         self.git("config", "tag.gpgsign", "false")
         self.git("config", "core.hooksPath", "/dev/null")
         (self.repo / ".gitignore").write_text("__pycache__/\n*.pyc\ntarget/\n")
-        for package in ("aft-bridge", "opencode-plugin", "pi-plugin"):
-            path = self.repo / "packages" / package / "package.json"
-            path.parent.mkdir(parents=True)
-            path.write_text(json.dumps({"version": "1.0.0"}))
+        (self.repo / "Cargo.toml").write_text("[workspace]\nmembers = " + json.dumps(
+            [f"crates/{crate}" for crate in CARGO_RELEASE_FIXTURES]) + "\n")
         for crate, name in CARGO_RELEASE_FIXTURES.items():
             path = self.repo / "crates" / crate / "Cargo.toml"
             path.parent.mkdir(parents=True)
@@ -555,24 +553,20 @@ class PRFixture(unittest.TestCase):
         executable.chmod(0o755)
         node = bin_dir / "node"
         node.write_text(f"#!{sys.executable}\n" + r'''
-import json, os, pathlib, re, sys
+import os, pathlib, re, sys
 args = sys.argv[1:]
 if args[0] == 'scripts/check-release-notes.mjs':
     sys.exit(0)
 assert args[0] == 'scripts/version-sync.mjs', args
-for path in pathlib.Path('packages').glob('*/package.json'):
-    value = json.loads(path.read_text()); value['version'] = args[1]
-    path.write_text(json.dumps(value))
 for path in pathlib.Path('crates').glob('*/Cargo.toml'):
     path.write_text(re.sub(r'(?m)^version = "[^"]*"', f'version = "{args[1]}"', path.read_text()))
 if os.environ.get('PR_TEST_SYNC_EXTRA'):
     pathlib.Path('fix-one').write_text('changed by the version bump\n')
 ''')
         node.chmod(0o755)
-        for tool in ('bun', 'cargo'):
-            path = bin_dir / tool
-            path.write_text('#!/usr/bin/env bash\nexit "${PR_TEST_TOOL_EXIT:-0}"\n')
-            path.chmod(0o755)
+        cargo = bin_dir / "cargo"
+        cargo.write_text('#!/usr/bin/env bash\nexit "${PR_TEST_TOOL_EXIT:-0}"\n')
+        cargo.chmod(0o755)
         self.env["PATH"] = str(bin_dir) + os.pathsep + self.env["PATH"]
         self.env["AFT_GH_SHIMS_DIR"] = str(bin_dir)
 
@@ -2205,12 +2199,10 @@ class ReleaseQueueTests(PRFixture):
         helper = self.repo / "scripts/lib/release_queue.py"
         subprocess.run([sys.executable, str(helper), "start", "1.0.1"], cwd=self.repo,
                        env=self.env, check=True, capture_output=True)
-        for package in ("aft-bridge", "opencode-plugin", "pi-plugin"):
-            (self.repo / "packages" / package / "package.json").write_text(json.dumps({"version": "1.0.1"}))
         for crate, name in CARGO_RELEASE_FIXTURES.items():
             path = self.repo / "crates" / crate / "Cargo.toml"
             path.write_text(f'[package]\nname = "{name}"\nversion = "1.0.1"\n')
-        self.git("add", "packages", "crates")
+        self.git("add", "crates")
         self.git("commit", "-qm", "release: v1.0.1\n\n" + COAUTHOR)
         subprocess.run([sys.executable, str(helper), "checkpoint", "1.0.1"], cwd=self.repo,
                        env=self.env, check=True, capture_output=True)
@@ -2301,12 +2293,16 @@ class ReleaseQueueTests(PRFixture):
         oid = self.merge_queued_release()
         self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main"), self.base)
 
-        # Stop at setup to check the merge was already saved by preflight.
-        result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
-        self.assertIn("returned non-zero exit status 42", result.stderr)
+        # Refuse the tag until a tested run exists, but keep the recovered merge.
+        self.write_state(no_tested_run=True)
+        result = self.run_script("release.sh", "1.0.1")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("no manual run was made on this source", result.stderr)
+        self.assertEqual(self.git("tag", "--list", "v1.0.1"), "")
         self.assertEqual(json.loads(path.read_text())["merge_oid"], oid)
-        self.assertEqual([call["args"][:2] for call in self.calls()], [["api", "graphql"]])
+        self.assertEqual(self.calls()[0]["args"][:2], ["api", "graphql"])
 
+        self.write_state(no_tested_run=False)
         result = self.run_script("release.sh", "1.0.1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.git("rev-list", "-n", "1", "v1.0.1"), oid)
@@ -2317,11 +2313,14 @@ class ReleaseQueueTests(PRFixture):
         path = self.queue_release(number=False)
         oid = self.merge_queued_release()
 
-        result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+        self.write_state(no_tested_run=True)
+        result = self.run_script("release.sh", "1.0.1")
 
-        self.assertIn("returned non-zero exit status 42", result.stderr)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("no manual run was made on this source", result.stderr)
+        self.assertEqual(self.git("tag", "--list", "v1.0.1"), "")
         self.assertEqual(json.loads(path.read_text())["merge_oid"], oid)
-        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(sum(call["args"][:2] == ["api", "graphql"] for call in self.calls()), 1)
 
     def test_release_refuses_stale_saved_base_when_queued_pr_is_unmerged(self) -> None:
         path = self.queue_release()
@@ -2396,6 +2395,31 @@ class ReleaseQueueTests(PRFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("[DRY RUN]", result.stdout)
         self.assertEqual([call["args"] for call in self.calls()], [["--status"], ["--status"]])
+
+    def test_new_prerelease_dry_run_uses_only_node_and_cargo_manifests(self) -> None:
+        self.git("checkout", "-q", "main")
+        self.write_state(branch="main", rung="R3")
+        version = "1.0.0-rc.1"
+        notes = self.repo / f".alfonso/release-notes/v{version}.md"
+        notes.parent.mkdir(parents=True)
+        notes.write_text("# AFT 1.0.0-rc.1\n\nRelease candidate.\n")
+        self.git("add", ".alfonso")
+        self.git("commit", "-qm", "Draft release notes")
+        self.advance_origin_main()
+        head = self.git("rev-parse", "HEAD")
+        bin_dir = self.repo.parent / "bin"
+        (bin_dir / "node").unlink()
+        for tool in ("bun", "npm"):
+            program = bin_dir / tool
+            program.write_text('#!/bin/sh\necho "Unexpected package manager: $0" >&2\nexit 99\n')
+            program.chmod(0o755)
+        result = self.run_script("release.sh", version, "--dry")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"version: 1.0.0 → {version}", result.stdout)
+        self.assertIn("Would open the release PR", result.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("tag", "--list", f"v{version}"), "")
 
     def test_release_tags_final_merge_oid_and_resumes_same_pr(self) -> None:
         self.prepare()

@@ -3,17 +3,14 @@
 /**
  * version-sync.mjs
  *
- * Synchronizes version across all AFT packages from a single source of truth.
+ * Synchronizes the Cargo workspace's published crate versions and path pins.
  *
  * Usage:
  *   node scripts/version-sync.mjs 0.2.0           # set version to 0.2.0
  *   node scripts/version-sync.mjs --from-tag       # read from GITHUB_REF_NAME (e.g. v0.2.0)
  *   node scripts/version-sync.mjs 0.2.0 --dry-run  # preview changes without writing
  *
- * Updates the platform package manifests, bridge, OpenCode plugin, Pi plugin,
- * CLI, the publishable Cargo manifests, and the workspace versions in bun.lock.
- * Plugin optional dependencies and bridge dependency versions are synchronized
- * along with each package's version.
+ * Use --check to refuse a version mismatch without altering any manifests.
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
@@ -23,28 +20,22 @@ import { fileURLToPath } from "node:url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, "..");
 
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[\w.]+)?(?:\+[\w.]+)?$/;
-
-const PLATFORM_DIRS = [
-  "darwin-arm64",
-  "darwin-x64",
-  "linux-arm64",
-  "linux-x64",
-  "win32-arm64",
-  "win32-x64",
-];
+const SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 function parseArgs(argv) {
   const args = argv.slice(2);
   let version = null;
   let fromTag = false;
   let dryRun = false;
+  let check = false;
 
   for (const arg of args) {
     if (arg === "--from-tag") {
       fromTag = true;
     } else if (arg === "--dry-run") {
       dryRun = true;
+    } else if (arg === "--check") {
+      check = true;
     } else if (!version && !arg.startsWith("-")) {
       version = arg;
     } else {
@@ -55,8 +46,8 @@ function parseArgs(argv) {
 
   if (fromTag) {
     const ref = process.env.GITHUB_REF_NAME;
-    if (!ref) {
-      console.error("--from-tag requires GITHUB_REF_NAME environment variable");
+    if (!ref?.startsWith("v") || version) {
+      console.error("--from-tag requires a v-prefixed GITHUB_REF_NAME and no explicit version");
       process.exit(1);
     }
     // Strip leading 'v' from tag (e.g. v0.2.0 → 0.2.0)
@@ -65,81 +56,19 @@ function parseArgs(argv) {
 
   if (!version) {
     console.error(
-      "Usage: version-sync.mjs <version> [--dry-run]\n" +
-        "       version-sync.mjs --from-tag [--dry-run]",
+      "Usage: version-sync.mjs <version> [--dry-run | --check]\n" +
+        "       version-sync.mjs --from-tag [--dry-run | --check]",
     );
     process.exit(1);
   }
 
-  if (!SEMVER_RE.test(version)) {
+  const parsed = SEMVER_RE.exec(version);
+  if (!parsed || parsed[1]?.split(".").some((id) => /^0\d+$/.test(id))) {
     console.error(`Invalid semver version: '${version}'`);
     process.exit(1);
   }
 
-  return { version, dryRun };
-}
-
-function updateJsonFile(filePath, version, updates, dryRun) {
-  const content = readFileSync(filePath, "utf-8");
-  const pkg = JSON.parse(content);
-  const changes = [];
-
-  if (pkg.version !== version) {
-    changes.push(`  version: ${pkg.version} → ${version}`);
-    pkg.version = version;
-  }
-
-  // Update optionalDependencies versions if requested
-  if (updates?.optionalDependencies && pkg.optionalDependencies) {
-    for (const [dep, oldVer] of Object.entries(pkg.optionalDependencies)) {
-      if (oldVer !== version) {
-        changes.push(`  optionalDependencies["${dep}"]: ${oldVer} → ${version}`);
-        pkg.optionalDependencies[dep] = version;
-      }
-    }
-  }
-
-  // Update internal @cortexkit/aft-* dependencies (e.g. aft-bridge in plugins)
-  if (updates?.internalDeps && pkg.dependencies) {
-    for (const [dep, oldVer] of Object.entries(pkg.dependencies)) {
-      if (dep.startsWith("@cortexkit/aft-") && oldVer !== version) {
-        changes.push(`  dependencies["${dep}"]: ${oldVer} → ${version}`);
-        pkg.dependencies[dep] = version;
-      }
-    }
-  }
-
-  if (changes.length === 0) {
-    return { path: filePath, changes: ["  (already at target version)"] };
-  }
-
-  if (!dryRun) {
-    writeFileSync(filePath, `${JSON.stringify(pkg, null, 2)}\n`, "utf-8");
-  }
-
-  return { path: filePath, changes };
-}
-
-// An old version in bun.lock goes unnoticed until the new packages are on npm.
-// Then `bun install --frozen-lockfile` finds them and refuses the lockfile.
-function syncBunLock(version, dryRun) {
-  const path = join(root, "bun.lock");
-  const content = readFileSync(path, "utf-8");
-  const changes = [];
-  const raise = (label) => (line, prefix, old, end) => {
-    if (old === version) return line;
-    changes.push(`  ${label}: ${old} → ${version}`);
-    return `${prefix}${version}${end}`;
-  };
-  const updated = content
-    .replace(
-      /("name": "@cortexkit\/aft(?:-bridge|-opencode|-pi)?",\r?\n\s*"version": ")([^"]+)(")/g,
-      raise("workspace version"),
-    )
-    .replace(/("@cortexkit\/aft-[\w-]+": ")(\d[^"]*)(")/g, raise("dependency"));
-  if (changes.length === 0) return { path, changes: ["  (already at target version)"] };
-  if (!dryRun) writeFileSync(path, updated, "utf-8");
-  return { path, changes };
+  return { version, dryRun, check };
 }
 
 function readCargoManifest(path) {
@@ -164,7 +93,7 @@ function syncCargoWorkspace(version, dryRun) {
   return [workspace, ...manifests].flatMap(({ path, tables, publishable }) => {
     const changes = [];
     const updated = tables.map((table) => {
-      if (publishable && /^\[package\]/.test(table)) {
+      if ((publishable && /^\[package\]/.test(table)) || /^\[workspace\.package\]/.test(table)) {
         return table.replace(/^(version[ \t]*=[ \t]*)"([^"]+)"/m, (line, prefix, old) => {
           if (old === version) return line;
           changes.push(`  version: ${old} → ${version}`);
@@ -203,48 +132,11 @@ function syncCargoWorkspace(version, dryRun) {
 
 // --- Main ---
 
-const { version, dryRun } = parseArgs(process.argv);
+const { version, dryRun, check } = parseArgs(process.argv);
+const prefix = check ? "[CHECK] " : dryRun ? "[DRY RUN] " : "";
+console.log(`${prefix}${check ? "Checking" : "Syncing"} version ${version}\n`);
 
-console.log(`${dryRun ? "[DRY RUN] " : ""}Syncing version to ${version}\n`);
-
-const results = [];
-
-// 1-5: Platform packages
-for (const dir of PLATFORM_DIRS) {
-  const filePath = join(root, "packages", "npm", dir, "package.json");
-  results.push(updateJsonFile(filePath, version, {}, dryRun));
-}
-
-// 6: @cortexkit/aft-bridge (shared transport)
-const bridgePath = join(root, "packages", "aft-bridge", "package.json");
-results.push(updateJsonFile(bridgePath, version, {}, dryRun));
-
-// 7: @cortexkit/aft-opencode
-const corePath = join(root, "packages", "opencode-plugin", "package.json");
-results.push(
-  updateJsonFile(corePath, version, { optionalDependencies: true, internalDeps: true }, dryRun),
-);
-
-// 8: @cortexkit/aft-pi
-const piPath = join(root, "packages", "pi-plugin", "package.json");
-results.push(
-  updateJsonFile(piPath, version, { optionalDependencies: true, internalDeps: true }, dryRun),
-);
-
-// 9: @cortexkit/aft (unified CLI)
-// internalDeps: true rewrites `@cortexkit/aft-bridge: "workspace:*"` → the
-// real semver at publish time. Bun resolves workspace:* in local dev but
-// `npm publish` does not, so without this rewrite the published tarball
-// leaks the protocol literally and `npx @cortexkit/aft@<version>` fails
-// with EUNSUPPORTEDPROTOCOL on install. See note for v0.28.0 → v0.28.1
-// regression: aft-bridge wasn't a runtime dep of the CLI before #46 added
-// doctor --fix's ensureBinary() call, so this gap stayed latent until that
-// commit shipped.
-const cliPath = join(root, "packages", "aft-cli", "package.json");
-results.push(updateJsonFile(cliPath, version, { internalDeps: true }, dryRun));
-
-results.push(...syncCargoWorkspace(version, dryRun));
-results.push(syncBunLock(version, dryRun));
+const results = syncCargoWorkspace(version, dryRun || check);
 
 // Report
 let updateCount = 0;
@@ -257,6 +149,8 @@ for (const { path, changes } of results) {
   }
 }
 
-console.log(
-  `\n${dryRun ? "[DRY RUN] " : ""}${updateCount} update(s) across ${results.length} files.`,
-);
+console.log(`\n${prefix}${updateCount} update(s) across ${results.length} files.`);
+if (check && updateCount > 0) {
+  console.error(`Cargo versions do not match ${version}`);
+  process.exitCode = 1;
+}

@@ -75,7 +75,7 @@ jobs:
             if (( 10#$hour < 1 || 10#$hour >= 6 )); then
               allowed=false
               printf 'Mac mini builds skipped: scheduled run started at %sZ, outside 01:00-06:00 UTC. %s\n' "$started_at" \
-                'macOS signing, macOS E2E and the full packaging rehearsal (installer ZIPs, crates.io dry run, crate size checks, Linux glibc audit, and npm dry run) are also skipped.' >> "$GITHUB_STEP_SUMMARY"
+                'macOS signing, macOS E2E and the full packaging rehearsal (installer ZIPs, crates.io dry run, crate size checks and Linux glibc audit) are also skipped.' >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
           printf 'allowed=%s\n' "$allowed" >> "$GITHUB_OUTPUT"
@@ -107,35 +107,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: scripts/release-ci-gate.sh "$GITHUB_SHA"
 
-  # Every published JS package must build before anything is published.
-  # tests.yml builds the packages a test needs but never builds all of them,
-  # so this is not a rerun.
-  build-js-packages:
-    name: Build JS packages
-    runs-on: ubuntu-latest
-    # v0.62.0/v0.63.3/v0.63.4: 0.4-0.5 min; 5 min includes cold setup.
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-
-      - name: Install workspace dependencies
-        run: bun install --frozen-lockfile
-
-      # Workspace consumers import the bridge's dist/, so it builds first.
-      - name: Build all JS packages
-        run: |
-          bun run --cwd packages/aft-bridge build
-          bun run --filter '*' build
-
   # Which run built and tested the files that this run publishes. The script
   # accepts only a successful manual run of this workflow on the same source, and
   # stops unless there is exactly one.
@@ -158,6 +129,16 @@ jobs:
         with:
           fetch-depth: 0
 
+      - uses: actions/setup-node@v5
+        if: github.event_name == 'push'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Require Cargo versions to match the tag
+        if: github.event_name == 'push'
+        run: node scripts/version-sync.mjs --from-tag --check
+
       - name: Take the version to publish
         id: version
         run: |
@@ -165,7 +146,8 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             tag=$GITHUB_REF_NAME
           else
-            tag="v$(node -p 'require("./packages/aft-bridge/package.json").version')"
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/aft/Cargo.toml", "rb"))["package"]["version"])')
+            tag="v$version"
           fi
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
@@ -184,7 +166,7 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     if: >-
-      !cancelled() && needs.tested-run.result == 'success' && needs.build-js-packages.result == 'success' &&
+      !cancelled() && needs.tested-run.result == 'success' &&
       ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.gate.result == 'success') ||
       (github.event_name == 'workflow_dispatch' && inputs.rehearse_publishing))
     runs-on: ubuntu-latest
@@ -197,14 +179,13 @@ jobs:
     needs:
       - gate
       - tested-run
-      - build-js-packages
     steps:
       - uses: actions/checkout@v5
 
-      - uses: ./.github/actions/setup-bun
+      - uses: actions/setup-node@v5
         with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
+          node-version: '24'
+          package-manager-cache: false
 
       - uses: dtolnay/rust-toolchain@1.100.1
 
@@ -263,11 +244,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-unknown-linux-gnu
@@ -275,10 +251,6 @@ jobs:
       - name: Record build provenance
         shell: bash
         run: bash scripts/ci-build-provenance.sh
-
-      - name: Sync versions from tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/version-sync.mjs --from-tag
 
       # Prebuilt binary via binstall — `cargo install cross` compiled it from
       # source for 2-3 minutes on every release.
@@ -357,20 +329,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-
       - uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Record build provenance
         shell: bash
         run: bash scripts/ci-build-provenance.sh
-
-      - name: Sync versions from tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/version-sync.mjs --from-tag
 
       - name: Install cross
         uses: taiki-e/install-action@ab6895351a88b908e96a4697860d4ffea5e57dbe # v2.87.27
@@ -440,16 +403,6 @@ jobs:
       - uses: ./.github/actions/native-ci-state
         with:
           rust-target: aarch64-pc-windows-msvc
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-          package-manager-cache: false
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
-
       - uses: ./.github/actions/windows-ci-defender
 
       - uses: ./.github/actions/windows-ci-pagefile
@@ -473,11 +426,6 @@ jobs:
       - name: Record build provenance
         shell: bash
         run: bash scripts/ci-build-provenance.sh
-
-      - name: Sync versions from tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/version-sync.mjs --from-tag
-        shell: pwsh
 
       - name: Verify MSVC ARM64 tools
         shell: pwsh
@@ -622,16 +570,6 @@ jobs:
       - uses: ./.github/actions/native-ci-state
         with:
           rust-target: x86_64-pc-windows-msvc
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-          package-manager-cache: false
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
-
       - uses: ./.github/actions/windows-ci-defender
 
       - uses: ./.github/actions/windows-ci-pagefile
@@ -653,11 +591,6 @@ jobs:
       - name: Record build provenance
         shell: bash
         run: bash scripts/ci-build-provenance.sh
-
-      - name: Sync versions from tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/version-sync.mjs --from-tag
-        shell: pwsh
 
       # AFT carries this program in itself (the feature built-in-windows-launcher),
       # so it is built first.
@@ -1245,27 +1178,24 @@ jobs:
         # AFT deliberately does not keep undo backups for files in system temp.
         run: python scripts/step-from-release.py "$OLD_PROGRAM" "$RUNNER_TEMP/aft-candidate/${{ matrix.program }}" target/step-from-public-release
 
-  # Consume the same built/tested bytes as npm publishing, but never use registry
-  # credentials or upload externally. The main-CI gate is only for tag releases.
+  # Rehearse Cargo packaging and audit the tested Linux builds without publishing.
   # Its trial version works on a source that is already released, too; the input
   # rehearse_publishing rehearses the publishing jobs themselves, as a tag runs them.
   # A complete candidate requires all six binaries, so let skipped Mac mini
   # builds skip the packaging rehearsal rather than run incomplete checks.
   rehearse-publish:
-    name: Rehearse crates.io and npm packaging
+    name: Rehearse release packaging
     if: >-
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       needs.build-macos.outputs.darwin_arm64_hold_granted == 'true' &&
       needs.build-macos.outputs.darwin_x64_hold_granted == 'true'
     runs-on: ubuntu-latest
-    # No rehearsal timing yet: v0.63.4 Linux builds peaked at 27.2 min and
-    # v0.62.0 npm took 5.8. Allow over twice their sum for package verification.
+    # Cargo verifies every packaged crate, including a clean release build.
     timeout-minutes: 75
     permissions:
       contents: read
       actions: read
     needs:
-      - build-js-packages
       - build-macos
       - build-linux-arm64
       - build-linux-x64
@@ -1286,14 +1216,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
-      # Publishing uses the newest npm, too. Its output changes between major
-      # versions, so an older one here would hide that.
-      - name: Use the same npm as publishing
-        run: npm install -g npm@latest
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
+          package-manager-cache: false
 
       # A released main version would make Cargo reject the dry run as already
       # published. Relabel only this checkout, not the built/tested binaries.
@@ -1302,9 +1225,15 @@ jobs:
       # version of the same minor, and test the siblings against old code.
       - name: Set an unpublished rehearsal version
         run: |
-          # Node, not the shell, expands the JavaScript template expression.
-          # shellcheck disable=SC2016
-          version=$(node -p 'const [major, minor] = require("./packages/aft-bridge/package.json").version.split("-")[0].split(".").map(Number); `${major}.${minor + 1}.0-rehearsal.${process.env.GITHUB_RUN_NUMBER}.${process.env.GITHUB_RUN_ATTEMPT}`')
+          version=$(python3 - <<'PY'
+          import os
+          import tomllib
+
+          with open("crates/aft/Cargo.toml", "rb") as manifest:
+              major, minor, _ = tomllib.load(manifest)["package"]["version"].split(".", 2)
+          print(f"{major}.{int(minor) + 1}.0-rehearsal.{os.environ['GITHUB_RUN_NUMBER']}.{os.environ['GITHUB_RUN_ATTEMPT']}")
+          PY
+          )
           node scripts/version-sync.mjs "$version"
           # A fresh runner has no registry index for offline lockfile refresh.
           cargo update -w
@@ -1366,338 +1295,25 @@ jobs:
               print(f"{crate.relative_to(crate_dir)}: requires aft-engine {pin}")
           PY
 
-      - name: Download darwin-arm64 binary
-        uses: actions/download-artifact@v4
-        with:
-          name: tested-darwin-arm64-${{ github.sha }}
-          path: ${{ runner.temp }}/tested-darwin-arm64
-      - name: Download darwin-x64 binary
-        uses: actions/download-artifact@v4
-        with:
-          name: signed-darwin-x64-${{ github.sha }}
-          path: ${{ runner.temp }}/signed-darwin-x64
-      - name: Download linux-arm64 binary
-        uses: actions/download-artifact@v4
-        with:
-          name: linux-arm64
-          path: packages/npm/linux-arm64/bin
-      - name: Download linux-x64 binary
+      - name: Download Linux x64 binary
         uses: actions/download-artifact@v4
         with:
           name: tested-linux-x64-${{ github.sha }}
           path: ${{ runner.temp }}/tested-linux-x64
-      - name: Download win32-x64 binary
+      - name: Download Linux ARM64 binary
         uses: actions/download-artifact@v4
         with:
-          name: tested-win32-x64-${{ github.sha }}
-          path: ${{ runner.temp }}/tested-win32-x64
-      - name: Download win32-arm64 binary
-        uses: actions/download-artifact@v4
-        with:
-          name: win32-arm64
-          path: packages/npm/win32-arm64/bin
-      - name: Download installer assets for their notices
-        uses: actions/download-artifact@v4
-        with:
-          name: installer-assets
-          path: ${{ runner.temp }}/installer-assets
-      - name: Verify tested macOS binary for npm
-        run: python3 scripts/native-release-artifact.py unpack-published --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary packages/npm/darwin-arm64/bin/aft
-      - name: Verify signed macOS x64 binary for npm
-        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-apple-darwin --archive "$RUNNER_TEMP/signed-darwin-x64/release.tar" --binary packages/npm/darwin-x64/bin/aft
-      - name: Verify tested Windows binary for npm
-        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-pc-windows-msvc --archive "$RUNNER_TEMP/tested-win32-x64/release.tar" --binary packages/npm/win32-x64/bin/aft.exe
-      - name: Verify tested Linux binary for npm
-        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/tested-linux-x64/release.tar" --binary packages/npm/linux-x64/bin/aft
-
-      # Both binaries came from this run's cross@0.2.5 release builds.
-      # readelf is architecture-independent; do not execute ARM64 on this host.
-      - name: Audit Linux glibc floor
-        run: python3 scripts/check-glibc-floor.py packages/npm/linux-x64/bin/aft packages/npm/linux-arm64/bin/aft
-
-      - name: Add notices and license to the platform packages
-        run: python3 scripts/stage-npm-notices.py "$RUNNER_TEMP/installer-assets"
-
-      - name: Prepare npm packages
-        run: |
-          chmod +x packages/npm/{darwin-arm64,darwin-x64,linux-arm64,linux-x64}/bin/aft
-          node scripts/validate-packages.mjs --check-platform-packs
-          bun install
-          bun run --cwd packages/aft-bridge build
-          bun run --filter '*' build
-
-      # The rehearsal version has no release notes file yet, so this leaves
-      # that version out. A tag run (publish-npm below) fails instead.
-      - name: Generate Pi extension changelog
-        run: node scripts/build-pi-changelog.mjs --allow-missing-version
-
-      - name: Rehearse every npm package
-        run: |
-          # The Windows packages were dry-packed during validation above.
-          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
-            npm pack --dry-run "./packages/npm/$platform"
-          done
-          for package in aft-bridge opencode-plugin pi-plugin aft-cli; do
-            npm pack --dry-run "./packages/$package"
-          done
-
-  # npm publish runs AFTER github-release so that checksums.sha256 is already
-  # available on the GitHub release page when ensureBinary() runs during
-  # @cortexkit/aft-opencode@latest install.
-  publish-npm:
-    name: Publish to npm
-    if: >-
-      !cancelled() && needs.tested-run.result == 'success' && needs.build-js-packages.result == 'success' &&
-      needs.github-release.result == 'success' &&
-      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.gate.result == 'success') ||
-      (github.event_name == 'workflow_dispatch' && inputs.rehearse_publishing))
-    runs-on: ubuntu-latest
-    # v0.62.0 took 5.8 min, but v0.63.4 spent 30-60 s per package in npm's
-    # publish and provenance steps across ten packages. Leave room for that, and
-    # for a slow machine that compiles the edit schema's generator.
-    timeout-minutes: 75
-    needs:
-      - gate
-      - tested-run
-      - build-js-packages
-      - github-release
-    permissions:
-      contents: read
-      id-token: write
-      actions: read
-    env:
-      # The program records the commit it was built from: the tested one, whose
-      # files equal the tag's.
-      TESTED_COMMIT: ${{ needs.tested-run.outputs.commit }}
-      RELEASE_TAG: ${{ needs.tested-run.outputs.tag }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          # The v0.49 release gate proves the surface-manifest source commit is
-          # an ancestor of the candidate; a shallow (depth-1) clone makes
-          # merge-base fail for every historical commit and the gate
-          # fail-closed on a healthy release.
-          fetch-depth: 0
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-
-      - name: Ensure latest npm (for trusted publishing)
-        run: npm install -g npm@latest
-
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-
-      - name: Download darwin-arm64 binary
-        uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ needs.tested-run.outputs.run_id }}
-          github-token: ${{ github.token }}
-          name: tested-darwin-arm64-${{ needs.tested-run.outputs.commit }}
-          path: ${{ runner.temp }}/tested-darwin-arm64
-
-      - name: Download darwin-x64 binary
-        uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ needs.tested-run.outputs.run_id }}
-          github-token: ${{ github.token }}
-          name: signed-darwin-x64-${{ needs.tested-run.outputs.commit }}
-          path: ${{ runner.temp }}/signed-darwin-x64
-
-      - name: Download linux-arm64 binary
-        uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ needs.tested-run.outputs.run_id }}
-          github-token: ${{ github.token }}
           name: linux-arm64
-          path: packages/npm/linux-arm64/bin
+          path: artifacts/linux-arm64
 
-      - name: Download linux-x64 binary
-        uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ needs.tested-run.outputs.run_id }}
-          github-token: ${{ github.token }}
-          name: tested-linux-x64-${{ needs.tested-run.outputs.commit }}
-          path: ${{ runner.temp }}/tested-linux-x64
+      - name: Verify tested Linux binary for the glibc audit
+        run: python3 scripts/native-release-artifact.py unpack-published --commit "$GITHUB_SHA" --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/tested-linux-x64/release.tar" --binary artifacts/linux-x64/aft
 
-      - name: Download win32-x64 binary
-        uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ needs.tested-run.outputs.run_id }}
-          github-token: ${{ github.token }}
-          name: tested-win32-x64-${{ needs.tested-run.outputs.commit }}
-          path: ${{ runner.temp }}/tested-win32-x64
+      # readelf can inspect ARM64 without executing it on the x64 host.
+      - name: Audit Linux glibc floor
+        run: python3 scripts/check-glibc-floor.py artifacts/linux-x64/aft artifacts/linux-arm64/aft
 
-      - name: Download win32-arm64 binary
-        uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ needs.tested-run.outputs.run_id }}
-          github-token: ${{ github.token }}
-          name: win32-arm64
-          path: packages/npm/win32-arm64/bin
-
-      - name: Download installer assets for their notices
-        uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ needs.tested-run.outputs.run_id }}
-          github-token: ${{ github.token }}
-          name: installer-assets
-          path: ${{ runner.temp }}/installer-assets
-
-      - name: Verify tested macOS binary for npm
-        run: python3 scripts/native-release-artifact.py unpack-published --commit "$TESTED_COMMIT" --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary packages/npm/darwin-arm64/bin/aft
-      - name: Verify signed macOS x64 binary for npm
-        run: python3 scripts/native-release-artifact.py unpack-published --commit "$TESTED_COMMIT" --target x86_64-apple-darwin --archive "$RUNNER_TEMP/signed-darwin-x64/release.tar" --binary packages/npm/darwin-x64/bin/aft
-      - name: Verify tested Windows binary for npm
-        run: python3 scripts/native-release-artifact.py unpack-published --commit "$TESTED_COMMIT" --target x86_64-pc-windows-msvc --archive "$RUNNER_TEMP/tested-win32-x64/release.tar" --binary packages/npm/win32-x64/bin/aft.exe
-      - name: Verify tested Linux binary for npm
-        run: python3 scripts/native-release-artifact.py unpack-published --commit "$TESTED_COMMIT" --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/tested-linux-x64/release.tar" --binary packages/npm/linux-x64/bin/aft
-
-      - name: Add notices and license to the platform packages
-        run: python3 scripts/stage-npm-notices.py "$RUNNER_TEMP/installer-assets"
-
-      - name: Set binary permissions
-        run: |
-          chmod +x packages/npm/darwin-arm64/bin/aft
-          chmod +x packages/npm/darwin-x64/bin/aft
-          chmod +x packages/npm/linux-arm64/bin/aft
-          chmod +x packages/npm/linux-x64/bin/aft
-
-      - name: Sync versions from tag
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/version-sync.mjs --from-tag
-
-      # Pi shows this file under "Extension Updates" after an upgrade. It is
-      # generated here, never committed, and packed into the tarball below.
-      - name: Generate Pi extension changelog
-        run: node scripts/build-pi-changelog.mjs
-
-      - name: Validate packages
-        run: node scripts/validate-packages.mjs --check-platform-packs
-
-      - name: Install workspace dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Build aft-bridge
-        run: bun run build
-        working-directory: packages/aft-bridge
-
-      - name: Build OpenCode plugin
-        run: bun run build
-        working-directory: packages/opencode-plugin
-
-      - name: Build Pi plugin
-        run: bun run build
-        working-directory: packages/pi-plugin
-
-      - name: Build CLI
-        run: bun run build
-        working-directory: packages/aft-cli
-
-      - name: Rehearse publishing every npm package
-        if: github.event_name == 'workflow_dispatch' && inputs.rehearse_publishing
-        run: |
-          for pkg in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-arm64 win32-x64; do
-            npm publish --dry-run --access public --provenance "packages/npm/$pkg"
-          done
-          for pkg in aft-bridge opencode-plugin pi-plugin aft-cli; do
-            (cd "packages/$pkg"; npm publish --dry-run --access public --provenance)
-          done
-
-      # Uses npm Trusted Publishing (OIDC) — configured per-package on npmjs.com
-      - name: Publish platform packages
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-
-          publish_or_skip() {
-            local pkg_dir="$1"
-            local pkg_name
-            local version
-            pkg_name=$(node -p "require('./${pkg_dir}/package.json').name")
-            version=$(node -p "require('./${pkg_dir}/package.json').version")
-
-            if npm view "${pkg_name}@${version}" version >/dev/null 2>&1; then
-              echo "::notice::${pkg_name}@${version} already published; skipping"
-              return 0
-            fi
-
-            npm publish --access public --provenance "$pkg_dir"
-          }
-
-          for pkg in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-arm64 win32-x64; do
-            publish_or_skip "packages/npm/$pkg"
-          done
-
-      # aft-bridge MUST publish before the plugins, because @cortexkit/aft-opencode
-      # and @cortexkit/aft-pi depend on it. Plugins publish from local builds, so
-      # there's no install-time race here, but consumers installing @latest will
-      # need aft-bridge resolvable on npm.
-      #
-      # Tolerate `already published` so a re-run of the same tag (or the
-      # initial bootstrap publish that claims the package name with a
-      # token before Trusted Publishing is configured) doesn't fail the
-      # whole release. Mirrors the crates.io publish step above.
-      - name: Publish @cortexkit/aft-bridge
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${VERSION}" version >/dev/null 2>&1; then
-            echo "::notice::${PKG_NAME}@${VERSION} already published; skipping"
-            exit 0
-          fi
-          npm publish --access public --provenance
-        working-directory: packages/aft-bridge
-
-      - name: Publish @cortexkit/aft-opencode
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${VERSION}" version >/dev/null 2>&1; then
-            echo "::notice::${PKG_NAME}@${VERSION} already published; skipping"
-            exit 0
-          fi
-          npm publish --access public --provenance
-        working-directory: packages/opencode-plugin
-
-      - name: Publish @cortexkit/aft-pi
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${VERSION}" version >/dev/null 2>&1; then
-            echo "::notice::${PKG_NAME}@${VERSION} already published; skipping"
-            exit 0
-          fi
-          npm publish --access public --provenance
-        working-directory: packages/pi-plugin
-
-      - name: Publish @cortexkit/aft (unified CLI)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${VERSION}" version >/dev/null 2>&1; then
-            echo "::notice::${PKG_NAME}@${VERSION} already published; skipping"
-            exit 0
-          fi
-          npm publish --access public --provenance
-        working-directory: packages/aft-cli
-
-  # Build the ZIPs that `ck setup` and `ck upgrade` install, from the same signed
-  # and tested bytes as everything else. The installer-assets artifact of a
-  # manual run is a complete test package. Nothing is published here; a tag's
-  # release job publishes this artifact unchanged.
+  # A tag publishes these installer assets unchanged from its tested run.
   installer-assets:
     name: Build installer assets
     # A complete set needs both macOS programs, so a nightly run without them
@@ -1785,20 +1401,6 @@ jobs:
             cp "artifacts/win32-$arch/aft-mxc-launch.exe" "release-assets/aft-mxc-launch-win32-$arch.exe"
           done
           chmod +x release-assets/aft-*
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '24'
-      - name: Pack and verify direct downloads
-        run: node scripts/direct-downloads.mjs pack release-assets direct-downloads
-      - name: Save tested direct downloads
-        uses: actions/upload-artifact@v4
-        with:
-          name: direct-downloads
-          path: direct-downloads/*.gz
-          compression-level: 0
-          retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
-          if-no-files-found: error
 
       - name: Install the shipped Rust versions for notices
         env:
@@ -1892,8 +1494,7 @@ jobs:
       # Bare-program ZIPs carry THIRD-PARTY-NOTICES.md at the root; with
       # AFT_MACOS_APP, both macOS ZIPs hold only the app folder, with notices
       # inside it. Each <name>.zip.sha256 holds the shasum -a 256 line for the
-      # whole ZIP. The release still publishes the bare aft-* binary assets
-      # for existing consumers (npm resolver, binary downloader, fleet staging).
+      # whole ZIP.
       - name: Package alpha distribution zips
         run: |
           mkdir installer-assets
@@ -1912,8 +1513,7 @@ jobs:
             rm -rf "zip-stage-$target"
             shasum -a 256 "ck-aft-$target.zip" > "ck-aft-$target.zip.sha256"
           done
-          # The installer spells Windows targets windows-<arch>; the bare-binary
-          # assets keep their historical win32-<arch> names.
+          # The installer spells Windows targets windows-<arch>.
           for arch in arm64 x64; do
             mkdir -p "zip-stage-windows-$arch"
             cp "../release-assets/aft-win32-$arch.exe" "zip-stage-windows-$arch/ck-aft.exe"
@@ -2019,24 +1619,18 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  # GitHub release must complete before npm publish so that checksums.sha256
-  # is available when freshly-installed @cortexkit/aft-opencode@latest triggers
-  # ensureBinary().  crates.io publish is also gated so that a failed crate
-  # publish blocks the release — no point shipping binaries if the Rust crate
-  # isn't available yet.
   github-release:
     name: Create GitHub Release
     if: >-
-      !cancelled() && needs.tested-run.result == 'success' && needs.build-js-packages.result == 'success' &&
+      !cancelled() && needs.tested-run.result == 'success' &&
       ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.gate.result == 'success') ||
       (github.event_name == 'workflow_dispatch' && inputs.rehearse_publishing))
     runs-on: ubuntu-latest
-    # About 1.1 GB goes up one asset at a time. Leave time for upload retries.
+    # Assets go up one at a time. Leave time for retries.
     timeout-minutes: 60
     needs:
       - gate
       - tested-run
-      - build-js-packages
     permissions:
       contents: write
       actions: read
@@ -2076,20 +1670,6 @@ jobs:
           github-token: ${{ github.token }}
           name: signed-darwin-x64-${{ needs.tested-run.outputs.commit }}
           path: ${{ runner.temp }}/signed-darwin-x64
-      - name: Download Linux ARM64 binary
-        uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ needs.tested-run.outputs.run_id }}
-          github-token: ${{ github.token }}
-          name: linux-arm64
-          path: artifacts/linux-arm64
-      - name: Download Windows ARM64 binary
-        uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ needs.tested-run.outputs.run_id }}
-          github-token: ${{ github.token }}
-          name: win32-arm64
-          path: artifacts/win32-arm64
       - name: Download Linux debug symbols
         uses: actions/download-artifact@v4
         with:
@@ -2108,49 +1688,20 @@ jobs:
           merge-multiple: true
 
       - name: Verify tested macOS binary for release
-        run: python3 scripts/native-release-artifact.py unpack-published --commit "$TESTED_COMMIT" --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary release-assets/aft-darwin-arm64 --dsym release-assets/aft-darwin-arm64-dsym.zip
+        run: python3 scripts/native-release-artifact.py unpack-published --commit "$TESTED_COMMIT" --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary artifacts/darwin-arm64/aft --dsym release-assets/aft-darwin-arm64-dsym.zip
       - name: Verify signed macOS x64 binary for release
-        run: python3 scripts/native-release-artifact.py unpack-published --commit "$TESTED_COMMIT" --target x86_64-apple-darwin --archive "$RUNNER_TEMP/signed-darwin-x64/release.tar" --binary release-assets/aft-darwin-x64 --dsym release-assets/aft-darwin-x64-dsym.zip
+        run: python3 scripts/native-release-artifact.py unpack-published --commit "$TESTED_COMMIT" --target x86_64-apple-darwin --archive "$RUNNER_TEMP/signed-darwin-x64/release.tar" --binary artifacts/darwin-x64/aft --dsym release-assets/aft-darwin-x64-dsym.zip
       - name: Verify tested Windows binary for release
         run: python3 scripts/native-release-artifact.py unpack-published --commit "$TESTED_COMMIT" --target x86_64-pc-windows-msvc --archive "$RUNNER_TEMP/tested-win32-x64/release.tar" --binary artifacts/win32-x64/aft.exe
       - name: Verify tested Linux binary for release
-        run: python3 scripts/native-release-artifact.py unpack-published --commit "$TESTED_COMMIT" --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/tested-linux-x64/release.tar" --binary release-assets/aft-linux-x64
+        run: python3 scripts/native-release-artifact.py unpack-published --commit "$TESTED_COMMIT" --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/tested-linux-x64/release.tar" --binary artifacts/linux-x64/aft
 
       # The verified macOS bundles above also delivered their split debug info
       # as aft-<target>-dsym.zip, so a deployed binary's thread-stack samples
       # symbolicate by name instead of returning nameless offsets.
-      - name: Prepare release assets
-        run: |
-          mkdir -p release-assets
-          cp artifacts/linux-arm64/aft release-assets/aft-linux-arm64
-          for arch in arm64 x64; do
-            cp "artifacts/win32-$arch/aft.exe" "release-assets/aft-win32-$arch.exe"
-            cp "artifacts/win32-$arch/aft-mxc-launch.exe" "release-assets/aft-mxc-launch-win32-$arch.exe"
-          done
-          chmod +x release-assets/aft-*
-
-      - name: Download tested direct downloads
-        uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ needs.tested-run.outputs.run_id }}
-          github-token: ${{ github.token }}
-          name: direct-downloads
-          path: release-assets
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '24'
-      - name: Verify direct downloads against tested programs
-        run: node scripts/direct-downloads.mjs check release-assets release-assets
-
-      - name: Generate checksums
-        run: |
-          cd release-assets
-          sha256sum aft-* > checksums.sha256
-          cat checksums.sha256
-
       # Publish the tested installer ZIPs (including both macOS apps),
       # module-aft.md, causes-aft.json, their checksums, release-manifest.json,
-      # and the bare binaries' notices. Don't regenerate these files here.
+      # and the platform notices. Don't regenerate these files here.
       - name: Download installer assets
         uses: actions/download-artifact@v4
         with:
@@ -2160,7 +1711,25 @@ jobs:
           path: release-assets
 
       - name: Check the version of the tested files
-        run: python3 scripts/release-installer-assets.py check-version release-assets/release-manifest.json --tag "$RELEASE_TAG" --program release-assets/aft-linux-x64
+        run: python3 scripts/release-installer-assets.py check-version release-assets/release-manifest.json --tag "$RELEASE_TAG" --program artifacts/linux-x64/aft
+
+      - name: Verify the tested release assets
+        run: |
+          cd release-assets
+          expected=(release-manifest.json module-aft.md{,.sha256} causes-aft.json{,.sha256})
+          for target in {darwin,linux,windows}-{arm64,x64}; do
+            expected+=(ck-aft-"$target".zip{,.sha256})
+            expected+=(THIRD-PARTY-NOTICES-"${target/windows-/win32-}".md)
+          done
+          expected+=(aft-darwin-{arm64,x64}-dsym.zip aft-linux-{arm64,x64}-debug.zip aft-windows-{arm64,x64}-pdb.zip)
+          diff -u <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort) <(printf '%s\n' * | LC_ALL=C sort)
+          sha256sum --check --quiet ./*.sha256
+
+      - uses: actions/setup-node@v5
+        if: github.event_name == 'workflow_dispatch' && inputs.rehearse_publishing
+        with:
+          node-version: '24'
+          package-manager-cache: false
 
       - name: Verify curated release notes exist
         run: |
@@ -2178,7 +1747,6 @@ jobs:
         run: |
           node scripts/check-release-notes.mjs ".alfonso/release-notes/${RELEASE_TAG}.md"
           cd release-assets
-          sha256sum --check --quiet ./*.sha256
           printf 'A tag would publish %s with these files:\n' "$RELEASE_TAG"
           ls -l
 
@@ -2255,7 +1823,9 @@ jobs:
             done
           done
 
-          gh release edit "$TAG" --draft=false
+          prerelease=false
+          if [[ "${TAG%%+*}" == *-* ]]; then prerelease=true; fi
+          gh release edit "$TAG" --draft=false --prerelease="$prerelease"
           echo "published $TAG with $actual assets"
 
   # Announce on Discord after the GitHub release is created.
@@ -2275,16 +1845,10 @@ jobs:
     runs-on: ubuntu-latest
     # v0.62.0: 0.2 min; a 5-minute minimum leaves room for webhook delays.
     timeout-minutes: 5
-    # MUST wait for BOTH github-release AND publish-npm. Without `publish-npm`
-    # the announcement can fire while npm packages are still uploading,
-    # leaving users who click the release link unable to install the
-    # versions Discord just announced.
     needs:
       - gate
       - tested-run
-      - build-js-packages
       - github-release
-      - publish-npm
     if: success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     continue-on-error: true
     steps:

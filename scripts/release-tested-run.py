@@ -45,6 +45,11 @@ REQUIRED_TEST_STEPS = {
     "Shipped E2E (Windows x64)": ("Verify shipped binary provenance", *SHIPPED_STEPS),
     "Shipped E2E (macOS ARM64)": ("Verify signed binary provenance", "Verify signature and warm tested binary",
                                  "Verify hardened ONNX and Pulley loads", *SHIPPED_STEPS),
+    "Build installer assets": ("Package alpha distribution zips", "Assemble and verify installer release assets",
+                               "Upload installer assets"),
+    "Rehearse release packaging": ("Set an unpublished rehearsal version", "Rehearse crates.io publishing",
+                                   "Materialize crate archives for inspection", "Check packaged crate sizes",
+                                   "Audit Linux glibc floor"),
 }
 # Files that only check or describe publishing, or fetch files between the jobs of
 # a test run. They aren't part of any program or package, so a fix in them doesn't
@@ -57,7 +62,6 @@ PUBLISHING_ONLY = {
     "scripts/lib/test_native_release_workflow.py",
     "scripts/lib/test_release_tested_run.py",
     "scripts/release-tested-run.py",
-    "scripts/validate-packages.mjs",
 }
 # Every pull request has to add its note for the search gate here. Only that gate
 # reads them.
@@ -71,10 +75,8 @@ class Refused(Exception):
 def needed_artifacts(commit: str) -> list[str]:
     return [
         "installer-assets",
-        "direct-downloads",
         f"tested-darwin-arm64-{commit}", f"signed-darwin-x64-{commit}",
         f"tested-win32-x64-{commit}", f"tested-linux-x64-{commit}",
-        "linux-arm64", "win32-arm64",
         "linux-arm64-debug", "linux-x64-debug", "windows-arm64-pdb", "windows-x64-pdb",
     ]
 

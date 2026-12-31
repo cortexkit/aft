@@ -27,7 +27,7 @@ jobs:
       RETRY_TAG: ${{ inputs.tag }}
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
     steps:
-      # Keep retry tooling separate: old release tags do not contain this helper.
+      # Use the tools on the selected branch. Run this from 0.x for a 0.x tag.
       - uses: actions/checkout@v5
         with:
           path: automation
@@ -51,10 +51,10 @@ jobs:
           ref: refs/tags/${{ inputs.tag }}
           path: release-source
 
-      - uses: ./automation/.github/actions/setup-bun
+      - uses: actions/setup-node@v5
         with:
-          bun-version-file: automation/.bun-version
-          token: ${{ github.token }}
+          node-version: '24'
+          package-manager-cache: false
 
       - uses: dtolnay/rust-toolchain@1.100.1
         with:

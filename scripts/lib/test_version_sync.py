@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Every file that names AFT's version names the same one."""
 
-import json
-import re
+import os
 import subprocess
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -12,25 +12,28 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class VersionSyncTest(unittest.TestCase):
     def test_no_file_waits_for_a_version_change(self):
-        version = json.loads((ROOT / "packages/aft-cli/package.json").read_text())["version"]
+        version = tomllib.loads((ROOT / "crates/aft/Cargo.toml").read_text())["package"]["version"]
         out = subprocess.run(
-            ["node", "scripts/version-sync.mjs", version, "--dry-run"],
+            ["node", "scripts/version-sync.mjs", "--from-tag", "--check"],
             cwd=ROOT, check=True, capture_output=True, text=True,
+            env={**os.environ, "GITHUB_REF_NAME": f"v{version}"},
         ).stdout
-        self.assertIn("bun.lock:", out)
+        self.assertIn(f"{Path('crates/aft/Cargo.toml')}:", out)
         self.assertRegex(out, r"\b0 update\(s\)", out)
 
-    def test_an_old_version_in_the_lockfile_is_found(self):
-        lock = (ROOT / "bun.lock").read_text()
-        count = len(re.findall(r'"name": "@cortexkit/aft(?:-bridge|-opencode|-pi)?",\s*"version"', lock))
-        count += len(re.findall(r'"@cortexkit/aft-[\w-]+": "\d', lock))
-        out = subprocess.run(
-            ["node", "scripts/version-sync.mjs", "999.0.0", "--dry-run"],
-            cwd=ROOT, check=True, capture_output=True, text=True,
-        ).stdout
-        listed = out.split("bun.lock:\n", 1)[1].split("\n\n", 1)[0].splitlines()
-        self.assertEqual(len([line for line in listed if "999.0.0" in line]), count)
-        self.assertGreater(count, 10)
+    def test_wrong_and_malformed_tags_are_refused_without_writing(self):
+        manifest = ROOT / "crates/aft/Cargo.toml"
+        before = manifest.read_bytes()
+        for tag, reason in (("v999.0.0-rc.1", "Cargo versions do not match"),
+                            ("v1.0.0-rc..1", "Invalid semver"), ("main", "v-prefixed")):
+            with self.subTest(tag=tag):
+                result = subprocess.run(
+                    ["node", "scripts/version-sync.mjs", "--from-tag", "--check"], cwd=ROOT,
+                    capture_output=True, text=True, env={**os.environ, "GITHUB_REF_NAME": tag},
+                )
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(manifest.read_bytes(), before)
 
 
 if __name__ == "__main__":

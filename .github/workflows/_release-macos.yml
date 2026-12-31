@@ -44,8 +44,7 @@ jobs:
     # GitHub's free 7 GB runner swaps on the shipped-profile library compile,
     # which peaks near 12 GB, and needed close to its 360-minute maximum. The
     # rented Mac used before downloads GitHub artifacts and caches at about
-    # 80 KB/s, too slow for these jobs. The Mac mini has no Rust or Bun on its
-    # PATH, so every job installs its toolchains.
+    # 80 KB/s, too slow for these jobs. The Mac mini jobs install their own toolchains.
     runs-on: [self-hosted, mac-mini]
     # Allow 90 minutes for the fleet VM scheduler to grant exclusive use.
     timeout-minutes: 245

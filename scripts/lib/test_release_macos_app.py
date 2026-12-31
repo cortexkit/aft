@@ -285,35 +285,6 @@ class InstallerAssetTests(unittest.TestCase):
                 self.assert_refused(f"ck-aft-{target}.zip: {reason}" if reason != "must be executable" else reason,
                                     "--macos-app", "true")
 
-    def test_the_npm_package_gets_the_same_notices_from_both_forms(self) -> None:
-        packages = self.work / "checkout/packages/npm"
-        for platform in ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64"):
-            (packages / platform).mkdir(parents=True)
-        script = self.work / "checkout/scripts/stage-npm-notices.py"
-        script.parent.mkdir()
-        shutil.copy(ROOT / "scripts/stage-npm-notices.py", script)
-        (self.work / "checkout/LICENSE").write_text("license")
-
-        def stage() -> subprocess.CompletedProcess:
-            return subprocess.run([sys.executable, script, self.assets], capture_output=True, text=True)
-
-        for form in ("bare", "app"):
-            with self.subTest(form=form):
-                for target in MAC_TARGETS:
-                    if form == "app":
-                        self.write_zip(target, self.app(target))
-                    (packages / target / NOTICE).unlink(missing_ok=True)
-                result = stage()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                for target in MAC_TARGETS:
-                    self.assertEqual((packages / target / NOTICE).read_bytes(), f"{target} notices".encode())
-        for target in MAC_TARGETS:
-            self.write_zip(target, [*self.app(target), (NOTICE, b"other notices", 0o100644)])
-            result = stage()
-            self.assertEqual(result.returncode, 1, result)
-            self.assertIn(f"ck-aft-{target}.zip has more than one THIRD-PARTY-NOTICES.md", result.stderr)
-            self.write_zip(target, self.app(target))
-
 
 @unittest.skipIf(os.name == "nt", "the scripts run on macOS and Linux")
 class ScriptTests(unittest.TestCase):

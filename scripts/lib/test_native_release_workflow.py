@@ -20,7 +20,6 @@ import time
 import tomllib
 import unittest
 from unittest import mock
-from zipfile import ZipFile
 
 from release_retry import VERSION_FILE_NAMES
 
@@ -36,13 +35,12 @@ COVERED = {
     "win32-x64": ("x86_64-pc-windows-msvc", "scripts/lib/shipped_aft_smoke.py shipped", "target/x86_64-pc-windows-msvc/release/aft.exe"),
     "linux-x64": ("x86_64-unknown-linux-gnu", "scripts/lib/shipped_aft_smoke.py shipped",  "target/x86_64-unknown-linux-gnu/release/aft"),
 }
-PLATFORMS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
 TAG_PUBLISH_GUARD = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
 RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-compress", "aft-net", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
 REHEARSAL_VERSION = "0.63.5-rehearsal.1.1"
 BUILD_GUARD = "github.event_name != 'push' && !inputs.rehearse_publishing"
 REHEARSE_PUBLISHING = "github.event_name == 'workflow_dispatch' && inputs.rehearse_publishing"
-PUBLISH_JOBS = ("publish-crates", "github-release", "publish-npm")
+PUBLISH_JOBS = ("publish-crates", "github-release")
 TESTED_COMMIT = "${{ needs.tested-run.outputs.commit }}"
 FROM_TESTED_RUN = {"run-id": "${{ needs.tested-run.outputs.run_id }}", "github-token": "${{ github.token }}"}
 
@@ -55,11 +53,10 @@ def needed_artifacts(commit):
     return script.needed_artifacts(commit)
 
 
-def publish_job_condition(name):
+def publish_job_condition():
     """A tag needs the CI gate; a rehearsal of publishing has none. Both need the tested build."""
-    release = "needs.github-release.result == 'success' && " if name == "publish-npm" else ""
-    return ("!cancelled() && needs.tested-run.result == 'success' && needs.build-js-packages.result == 'success' && "
-            f"{release}(({TAG_PUBLISH_GUARD} && needs.gate.result == 'success') || ({REHEARSE_PUBLISHING}))")
+    return ("!cancelled() && needs.tested-run.result == 'success' && "
+            f"(({TAG_PUBLISH_GUARD} && needs.gate.result == 'success') || ({REHEARSE_PUBLISHING}))")
 
 
 def holds(condition, *, event, ref="refs/heads/main", rehearse=False, results=None):
@@ -551,7 +548,9 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     pattern = r"\bpython(?:3)?\s" if tool == "python3" else r"\bnode\s"
                     uses = [i for i, step in enumerate(steps) if re.search(pattern, step.get("run", ""))]
                     if not uses:
-                        self.assertTrue(tool == "python3" or name == "e2e-win32-x64")
+                        if tool == "node":
+                            self.assertIn(name, windows)
+                            self.assertNotIn(action, [step.get("uses") for step in steps])
                         continue
                     setup = next(i for i, step in enumerate(steps) if step.get("uses") == action)
                     self.assertLess(setup, uses[0])
@@ -563,7 +562,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                         else:
                             self.assertEqual(steps[setup]["if"], "runner.environment == 'github-hosted'")
                 native = next(i for i, step in enumerate(steps) if step.get("uses") == "./.github/actions/native-ci-state")
-                tool = "python" if name == "e2e-win32-x64" else "node"
+                tool = "python" if name in windows else "node"
                 first_use = next(i for i, step in enumerate(steps) if re.search(rf"\b{tool}\s", step.get("run", "")))
                 self.assertLess(native, first_use)
                 if name.startswith("build-darwin-"):
@@ -805,7 +804,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 # none of them may fail without failing the run.
                 self.assertIn("tested-run", jobs[name]["needs"])
                 self.assertIn("gate", jobs[name]["needs"])
-                self.assertEqual(jobs[name]["if"], publish_job_condition(name))
+                self.assertEqual(jobs[name]["if"], publish_job_condition())
         run_tests = set(jobs["installer-assets"]["needs"])
         self.assertTrue({f"e2e-{platform}" for platform in COVERED} <= run_tests)
         # The files that publishing needs include the installer assets, which only
@@ -869,7 +868,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(steps[upload_index]["with"]["path"], f"${{{{ runner.temp }}}}/{stage}-{platform}/release.tar")
                 download = next(step for step in steps if step.get("uses") == "actions/download-artifact@v4")
                 self.assertEqual(download["with"]["path"] + "/release.tar", steps[upload_index]["with"]["path"])
-                for publish in ("publish-npm", "github-release", "installer-assets"):
+                for publish in ("github-release", "installer-assets"):
                     job = jobs[publish]
                     commit = "${{ github.sha }}" if publish == "installer-assets" else TESTED_COMMIT
                     tested_download = next(step for step in job["steps"] if step.get("uses") == "actions/download-artifact@v4" and step.get("with", {}).get("name") == f"tested-{platform}-{commit}")
@@ -878,95 +877,12 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     verification = next(step for step in job["steps"] if "unpack-published" in step.get("run", "") and f"tested-{platform}/release.tar" in step["run"])
                     self.assertNotIn("if", verification)
                     self.assertNotIn("continue-on-error", verification)
-                    expected_destination = f"packages/npm/{platform}/bin/aft" if publish == "publish-npm" else f"release-assets/aft-{platform}"
-                    if publish != "publish-npm" and platform == "win32-x64":
+                    expected_destination = (f"artifacts/{platform}/aft" if publish == "github-release"
+                                            else f"release-assets/aft-{platform}")
+                    if platform == "win32-x64":
                         expected_destination = "artifacts/win32-x64/aft.exe"
                     self.assertIn(expected_destination, verification["run"])
                     self.assertNotIn("cargo build", commands(job))
-
-    @unittest.skipUnless(shutil.which("npm") and os.name != "nt", "requires release host npm")
-    def test_npm_gate_requires_binaries_notices_and_license_in_each_platform_pack(self):
-        jobs = self.workflow("release.yml")["jobs"]
-        validate = "node scripts/validate-packages.mjs --check-platform-packs"
-        for job in ("rehearse-publish", "publish-npm"):
-            self.assertIn(validate, commands(jobs[job]))
-
-        scratch = ROOT / "target/scratch"
-        scratch.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="platform-npm-pack-", dir=scratch) as temp:
-            root = Path(temp)
-            manifests = [ROOT / "packages/npm" / platform / "package.json" for platform in PLATFORMS]
-            manifests.extend(ROOT / "packages" / package / "package.json" for package in (
-                "aft-bridge", "aft-cli", "opencode-plugin", "pi-plugin",
-            ))
-            for source in [ROOT / "LICENSE", *(ROOT / "scripts" / name for name in ("validate-packages.mjs", "stage-npm-notices.py")), *manifests]:
-                destination = root / source.relative_to(ROOT)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source, destination)
-            (root / "assets").mkdir()
-            for platform in PLATFORMS:
-                bin_dir = root / "packages/npm" / platform / "bin"
-                bin_dir.mkdir()
-                windows = platform.startswith("win32-")
-                (bin_dir / ("aft.exe" if windows else "aft")).write_bytes(b"fixture binary")
-                if windows:
-                    (bin_dir / "aft-mxc-launch.exe").write_bytes(b"fixture launcher")
-                with ZipFile(root / "assets" / f"ck-aft-{platform.replace('win32', 'windows')}.zip", "w") as archive:
-                    archive.writestr("THIRD-PARTY-NOTICES.md", f"notices for {platform}")
-
-            result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 1, result)
-            for platform in PLATFORMS:
-                for name in ("LICENSE", "THIRD-PARTY-NOTICES.md"):
-                    self.assertIn(f"[@cortexkit/aft-{platform}] npm pack is missing nonempty {name}", result.stderr)
-
-            subprocess.run([sys.executable, "scripts/stage-npm-notices.py", "assets"], cwd=root, check=True, capture_output=True)
-            for platform in PLATFORMS:
-                package = root / "packages/npm" / platform
-                self.assertEqual((package / "THIRD-PARTY-NOTICES.md").read_text(), f"notices for {platform}")
-                self.assertEqual((package / "LICENSE").read_bytes(), (ROOT / "LICENSE").read_bytes())
-            result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            # npm 11 prints a list, npm 12 an object keyed by package name. The
-            # stand-in turns this host's form into the other one.
-            stand_in = root / "stand-in/npm"
-            stand_in.parent.mkdir()
-            stand_in.write_text(f"#!{sys.executable}\n" + """import json, subprocess, sys
-packs = json.loads(subprocess.check_output([""" + repr(shutil.which("npm")) + """, *sys.argv[1:]]))
-print(json.dumps({pack["name"]: pack for pack in packs} if isinstance(packs, list) else list(packs.values())))
-""")
-            stand_in.chmod(0o755)
-            other_form = {**os.environ, "PATH": f"{stand_in.parent}{os.pathsep}{os.environ['PATH']}"}
-            result = subprocess.run(validate.split(), cwd=root, env=other_form, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            (root / "packages/npm/win32-arm64/bin/aft-mxc-launch.exe").unlink()
-            result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 1, result)
-            self.assertIn("[@cortexkit/aft-win32-arm64] npm pack is missing nonempty bin/aft-mxc-launch.exe", result.stderr)
-
-            with ZipFile(root / "assets/ck-aft-linux-x64.zip", "w") as archive:
-                archive.writestr("ck-aft", "a ZIP without notices")
-            result = subprocess.run([sys.executable, "scripts/stage-npm-notices.py", "assets"], cwd=root, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 1, result)
-            self.assertIn("ck-aft-linux-x64.zip has no THIRD-PARTY-NOTICES.md", result.stderr)
-
-    def test_npm_jobs_add_the_installer_notices_before_validating_the_packages(self):
-        jobs = self.workflow("release.yml")["jobs"]
-        for job in ("rehearse-publish", "publish-npm"):
-            with self.subTest(job=job):
-                steps = jobs[job]["steps"]
-                names = [step.get("name") for step in steps]
-                download = steps[names.index("Download installer assets for their notices")]
-                source = {} if job == "rehearse-publish" else FROM_TESTED_RUN
-                self.assertEqual(download["with"], {**source, "name": "installer-assets", "path": "${{ runner.temp }}/installer-assets"})
-                stage = names.index("Add notices and license to the platform packages")
-                self.assertEqual(steps[stage]["run"], 'python3 scripts/stage-npm-notices.py "$RUNNER_TEMP/installer-assets"')
-                validate = next(i for i, step in enumerate(steps) if "--check-platform-packs" in step.get("run", ""))
-                self.assertLess(names.index("Download installer assets for their notices"), stage)
-                self.assertLess(stage, validate)
-                for step in (steps[stage], steps[validate]):
-                    self.assertNotIn("if", step)
-                    self.assertNotIn("continue-on-error", step)
 
     def test_every_path_dependency_of_a_published_crate_is_published_first(self):
         # crates.io refuses a crate whose dependencies it can't resolve, and it
@@ -1030,13 +946,6 @@ print(json.dumps({pack["name"]: pack for pack in packs} if isinstance(packs, lis
             fixture = Path(temporary)
             (fixture / "scripts").mkdir()
             shutil.copy2(ROOT / "scripts/version-sync.mjs", fixture / "scripts/version-sync.mjs")
-            packages = ["aft-bridge", "opencode-plugin", "pi-plugin", "aft-cli"]
-            packages += [f"npm/{platform}" for platform in ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64")]
-            for package in packages:
-                manifest = fixture / "packages" / package / "package.json"
-                manifest.parent.mkdir(parents=True)
-                manifest.write_text(json.dumps({"version": "0.65.0"}))
-            shutil.copy2(ROOT / "bun.lock", fixture / "bun.lock")
             workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
             manifests = [fixture / "Cargo.toml", *(fixture / member / "Cargo.toml" for member in workspace["members"])]
             for manifest in manifests:
@@ -1140,7 +1049,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertEqual(self.macos["jobs"]["build-darwin-arm64"]["permissions"], {"contents": "read", "actions": "read"})
         self.assertNotIn("permissions", self.macos["jobs"]["build-darwin-x64"])
 
-    def test_build_provenance_is_recorded_before_version_sync(self):
+    def test_build_provenance_is_recorded_before_build_or_tag_sync(self):
         steps_by_build = {
             name: self.jobs[name]["steps"]
             for name in ("build-linux-arm64", "build-linux-x64", "build-win32-arm64", "build-win32-x64")
@@ -1152,7 +1061,14 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
             with self.subTest(build=name):
                 names = [step.get("name") for step in steps]
                 self.assertEqual(names.count("Record build provenance"), 1)
-                self.assertLess(names.index("Record build provenance"), names.index("Sync versions from tag"))
+                provenance = names.index("Record build provenance")
+                builds = [i for i, step in enumerate(steps) if re.search(r"\b(?:cargo|cross) build\b", step.get("run", ""))]
+                self.assertTrue(builds, name)
+                self.assertLess(provenance, min(builds))
+                if name.startswith("build-darwin-"):
+                    self.assertLess(provenance, names.index("Sync versions from tag"))
+                else:
+                    self.assertNotIn("version-sync.mjs", commands({"steps": steps}))
 
     def test_reusable_macos_builds_forward_both_toolchains_and_holds(self):
         outputs = self.macos["on"]["workflow_call"]["outputs"]
@@ -1224,17 +1140,13 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                     with self.subTest(job=name, step=step.get("name")):
                         # The step's own condition: a mistake in the job's can't publish.
                         self.assertEqual(step.get("if"), TAG_PUBLISH_GUARD)
-                        expected = f"success() && {TAG_PUBLISH_GUARD}" if name == "discord-announce" else publish_job_condition(name)
+                        expected = f"success() && {TAG_PUBLISH_GUARD}" if name == "discord-announce" else publish_job_condition()
                         self.assertEqual(job.get("if"), expected)
                 elif name in (*PUBLISH_JOBS, "discord-announce"):
                     # Nothing else in these jobs holds a key that could publish.
                     self.assertNotIn("secrets.", json.dumps(step))
         self.assertEqual(external_jobs, {*PUBLISH_JOBS, "discord-announce"})
-        self.assertEqual(external_steps, [
-            "Publish to crates.io", "Publish platform packages", "Publish @cortexkit/aft-bridge",
-            "Publish @cortexkit/aft-opencode", "Publish @cortexkit/aft-pi", "Publish @cortexkit/aft (unified CLI)",
-            "Create GitHub Release", "Post to Discord",
-        ])
+        self.assertEqual(external_steps, ["Publish to crates.io", "Create GitHub Release", "Post to Discord"])
         tag = "refs/tags/v1.2.3"
         self.assertTrue(holds(TAG_PUBLISH_GUARD, event="push", ref=tag))
         for ref in ("refs/heads/main", tag):
@@ -1243,22 +1155,22 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertFalse(holds(TAG_PUBLISH_GUARD, event="schedule"))
 
     def test_a_tag_and_a_rehearsal_of_publishing_build_nothing(self):
-        publishing = {"tested-run", "build-js-packages", *PUBLISH_JOBS}
+        publishing = {"tested-run", *PUBLISH_JOBS}
         tag = {"event": "push", "ref": "refs/tags/v1.2.3"}
         self.assertEqual(jobs_that_run(self.jobs, **tag), publishing | {"gate", "discord-announce"})
         self.assertEqual(jobs_that_run(self.jobs, event="workflow_dispatch", rehearse=True), publishing)
-        building = set(self.jobs) - publishing - {"gate", "discord-announce"} | {"build-js-packages"}
+        building = set(self.jobs) - publishing - {"gate", "discord-announce"}
         self.assertIn("rehearse-publish", building)
         for event in ("workflow_dispatch", "schedule"):
             self.assertEqual(jobs_that_run(self.jobs, event=event), building, event)
         self.assertEqual(self.workflow["on"]["workflow_dispatch"]["inputs"]["rehearse_publishing"]["default"], "false")
         self.assertNotIn("cancel-failed-tag-builds", self.jobs)
         # Each of these must stop every publication.
-        for failed in ("gate", "tested-run", "build-js-packages"):
+        for failed in ("gate", "tested-run"):
             with self.subTest(failed=failed):
                 self.assertFalse(jobs_that_run(self.jobs, failed={failed}, **tag) & {*PUBLISH_JOBS, "discord-announce"})
-        self.assertNotIn("publish-npm", jobs_that_run(self.jobs, failed={"github-release"}, **tag))
-        self.assertLessEqual({"github-release", "publish-npm"}, jobs_that_run(self.jobs, failed={"publish-crates"}, **tag))
+        self.assertNotIn("discord-announce", jobs_that_run(self.jobs, failed={"github-release"}, **tag))
+        self.assertIn("github-release", jobs_that_run(self.jobs, failed={"publish-crates"}, **tag))
 
     def test_publishing_takes_every_file_from_the_tested_run(self):
         finder = self.jobs["tested-run"]
@@ -1272,7 +1184,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
             "tag": "${{ steps.version.outputs.tag }}",
         })
         published = set()
-        for name in ("github-release", "publish-npm"):
+        for name in ("github-release",):
             job = self.jobs[name]
             self.assertEqual(job["permissions"]["actions"], "read")
             self.assertEqual(job["env"], {"TESTED_COMMIT": TESTED_COMMIT, "RELEASE_TAG": "${{ needs.tested-run.outputs.tag }}"})
@@ -1285,7 +1197,6 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                         published.add(artifact.replace(TESTED_COMMIT, "COMMIT"))
                     if "unpack-published" in step.get("run", ""):
                         self.assertIn('unpack-published --commit "$TESTED_COMMIT" --target', step["run"])
-        self.assertEqual(self.jobs["publish-npm"]["permissions"]["id-token"], "write")
         # The script asks for exactly the files that these jobs download.
         needed = needed_artifacts("COMMIT")
         for artifact in published:
@@ -1319,23 +1230,11 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
     def test_publishing_rehearsal_runs_the_release_steps_with_dry_runs(self):
         dry = {step["name"]: step for name in PUBLISH_JOBS for step in self.jobs[name]["steps"]
                if step.get("name", "").startswith("Rehearse ")}
-        self.assertEqual(set(dry), {"Rehearse crates.io publishing", "Rehearse publishing every npm package", "Rehearse the GitHub release"})
+        self.assertEqual(set(dry), {"Rehearse crates.io publishing", "Rehearse the GitHub release"})
         for name, step in dry.items():
             self.assertEqual(step["if"], REHEARSE_PUBLISHING, name)
         self.assertEqual(dry["Rehearse crates.io publishing"]["run"],
                          "cargo publish --dry-run --locked " + " ".join(f"-p {name}" for name in RELEASE_CRATES))
-        # Run the actual loops, with a shell function in npm's place.
-        with tempfile.TemporaryDirectory() as folder:
-            packages = ("aft-bridge", "opencode-plugin", "pi-plugin", "aft-cli")
-            for package in packages:
-                (Path(folder) / "packages" / package).mkdir(parents=True)
-            result = subprocess.run(["bash", "-e", "-c", 'npm() { echo "${PWD##*/packages/}|$*"; };\n' + dry["Rehearse publishing every npm package"]["run"]],
-                                    cwd=folder, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        flags = "publish --dry-run --access public --provenance"
-        calls = [line.split("|")[1] for line in result.stdout.splitlines()]
-        self.assertCountEqual(calls[:6], [f"{flags} packages/npm/{platform}" for platform in PLATFORMS])
-        self.assertEqual(result.stdout.splitlines()[6:], [f"{package}|{flags}" for package in packages])
         # Every other step of these jobs runs in a rehearsal as on a tag, apart from
         # the version sync, which has no tag to read.
         for name in PUBLISH_JOBS:
@@ -1376,7 +1275,8 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
     def test_crates_dry_run_selects_all_siblings_together_and_verifies_them(self):
         steps = self.rehearsal["steps"]
         sync = next(step["run"] for step in steps if step.get("name") == "Set an unpublished rehearsal version")
-        self.assertIn("-rehearsal.${process.env.GITHUB_RUN_NUMBER}.${process.env.GITHUB_RUN_ATTEMPT}", sync)
+        self.assertIn('tomllib.load(manifest)["package"]["version"]', sync)
+        self.assertIn('-rehearsal.{os.environ[\'GITHUB_RUN_NUMBER\']}.{os.environ[\'GITHUB_RUN_ATTEMPT\']}', sync)
         self.assertIn('node scripts/version-sync.mjs "$version"', sync)
         self.assertIn("cargo update -w", sync)
         self.assertNotIn("--offline", sync)
@@ -1395,29 +1295,6 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         names = [step.get("name") for step in steps]
         self.assertLess(names.index("Rehearse crates.io publishing"), names.index("Materialize crate archives for inspection"))
         self.assertLess(names.index("Materialize crate archives for inspection"), names.index("Check packaged crate sizes"))
-
-    def test_npm_rehearsal_prepares_the_same_ten_packages_and_tested_binaries(self):
-        published = self.jobs["publish-npm"]
-        def transfers(job):
-            return [{key: value.replace(TESTED_COMMIT, "${{ github.sha }}") for key, value in step["with"].items() if key not in FROM_TESTED_RUN}
-                    for step in job["steps"] if step.get("uses") == "actions/download-artifact@v4"]
-        self.assertEqual(transfers(self.rehearsal), transfers(published))
-        for step_name in ("Verify tested macOS binary for npm", "Verify signed macOS x64 binary for npm",
-                          "Verify tested Windows binary for npm", "Verify tested Linux binary for npm"):
-            real = next(step["run"] for step in published["steps"] if step.get("name") == step_name)
-            dry = next(step["run"] for step in self.rehearsal["steps"] if step.get("name") == step_name)
-            self.assertEqual(dry, real.replace('--commit "$TESTED_COMMIT" ', ""))
-        run = commands(self.rehearsal)
-        self.assertIn("bun run --cwd packages/aft-bridge build", run)
-        self.assertIn("bun run --filter '*' build", run)
-        self.assertIn("node scripts/validate-packages.mjs --check-platform-packs", run)
-        pack = next(step["run"] for step in self.rehearsal["steps"] if step.get("name") == "Rehearse every npm package")
-        expected = [f"./packages/npm/{platform}" for platform in PLATFORMS if not platform.startswith("win32-")]
-        expected += [f"./packages/{package}" for package in ("aft-bridge", "opencode-plugin", "pi-plugin", "aft-cli")]
-        # Execute the actual loops with a shell function instead of calling npm.
-        result = subprocess.run(["bash", "-e", "-c", 'npm() { printf "%s %s %s\\n" "$1" "$2" "$3"; };\n' + pack], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [f"pack --dry-run {package}" for package in expected])
 
     def test_rehearsal_requires_verified_installer_archives(self):
         self.assertIn("installer-assets", self.rehearsal["needs"])
@@ -1440,7 +1317,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         steps = {step.get("name"): step.get("run") for step in self.rehearsal["steps"]}
         self.assertEqual(
             steps["Audit Linux glibc floor"],
-            "python3 scripts/check-glibc-floor.py packages/npm/linux-x64/bin/aft packages/npm/linux-arm64/bin/aft",
+            "python3 scripts/check-glibc-floor.py artifacts/linux-x64/aft artifacts/linux-arm64/aft",
         )
 
     def test_glibc_audit_reuses_the_normal_linux_tests_binary(self):

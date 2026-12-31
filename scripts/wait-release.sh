@@ -10,8 +10,8 @@
 #     (failure, cancelled, timed_out, action_required) the script cancels
 #     the remaining run, waits for terminal state, and exits 1 with the
 #     failing job name, instead of waiting for the other parallel jobs.
-#   - A crates.io failure never cancels GitHub or npm publication. Wait for
-#     their outcomes and still exit 1 if crates.io failed; the run stays red.
+#   - A crates.io failure never cancels GitHub publication. Wait for its
+#     outcome and still exit 1 if crates.io failed; the run stays red.
 #   - Allowlist of failure-tolerant jobs is fixed in JOB_FAILURE_ALLOWLIST
 #     below — only contains the Discord announcement step, which is
 #     intentionally continue-on-error and isn't allowed to roll back a real
@@ -29,8 +29,7 @@
 set -euo pipefail
 
 TAG=""
-# Full release span = CI gate + finding the tested build + crates.io, GitHub and
-# npm. The GitHub upload may take 60 minutes and npm, which waits for it, 30.
+# The GitHub upload may take 60 minutes after the CI gate and tested-run check.
 MAX_WAIT="${MAX_WAIT_SECONDS:-5400}"
 REPO="cortexkit/aft"
 INTERVAL=5
@@ -156,7 +155,7 @@ is_allowlisted_job() {
 }
 
 # Returns 0 when a failure requires cancelling the other publication jobs.
-# crates.io remains a terminal failure, but must not prevent GitHub/npm shipping.
+# crates.io remains a terminal failure, but must not prevent GitHub publication.
 # Outputs "<name>\t<conclusion>" on stdout for the first matching job.
 find_failed_job() {
   local jobs_json="$1"
@@ -180,15 +179,30 @@ find_failed_job() {
   return 1
 }
 
+required_job_failures() {
+  jq -r --argjson ignore_crates "${2:-false}" '
+    .jobs as $jobs
+    | ["CI gate (tests.yml green on this commit)", "Find the tested build", "Create GitHub Release"]
+      + (if $ignore_crates then [] else ["Publish to crates.io"] end)
+    | .[] as $name
+    | [$jobs[] | select(.name == $name)] as $matches
+    | if ($matches | length) == 0 then "\($name): missing"
+      elif ($matches | length) > 1 then "\($name): duplicate"
+      elif $matches[0].status != "completed" or $matches[0].conclusion != "success"
+      then "\($name): \($matches[0].conclusion // $matches[0].status)"
+      else empty end
+  ' <<< "$1"
+}
+
 crates_only_failure() {
-  echo "$1" | jq -e '
+  local failures
+  failures=$(required_job_failures "$1" true) || return 1
+  [[ -z "$failures" ]] && jq -e '
     any(.jobs[]; .name == "Publish to crates.io" and .status == "completed"
       and (.conclusion as $c | ["failure", "cancelled", "timed_out", "action_required"] | index($c)))
-    and any(.jobs[]; .name == "Create GitHub Release" and .conclusion == "success")
-    and any(.jobs[]; .name == "Publish to npm" and .conclusion == "success")
     and all(.jobs[]; .conclusion == "success" or .conclusion == "skipped"
       or .name == "Publish to crates.io" or .name == "Announce on Discord")
-  ' >/dev/null
+  ' <<< "$1" >/dev/null
 }
 
 print_job_transitions() {
@@ -287,12 +301,17 @@ while true; do
 
   if [ "$STATUS" = "completed" ]; then
     if [ "$CONCLUSION" = "success" ]; then
+      MISSING=$(required_job_failures "$RUN_VIEW_JSON")
+      if [[ -n "$MISSING" ]]; then
+        printf '❌ Release workflow did not pass every required job (run %s):\n%s\n' "$RUN_ID" "$MISSING"
+        exit 1
+      fi
       echo "✅ Release workflow succeeded (run ${RUN_ID})"
       echo "   https://github.com/${REPO}/actions/runs/${RUN_ID}"
       exit 0
     else
       if crates_only_failure "$RUN_VIEW_JSON"; then
-        echo "❌ crates.io publication failed; GitHub release and npm published successfully (run ${RUN_ID})."
+        echo "❌ crates.io publication failed; GitHub release published successfully (run ${RUN_ID})."
         echo "   The release run remains red. Retry only crates.io for the same tag:"
         echo "   gh workflow run crates-retry.yml --ref main -f tag=${TAG}"
       else
