@@ -10,6 +10,7 @@ use aft_net::secret_proxy::tests::{Server as HttpsServer, TestUpstream, K1};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,7 +42,13 @@ struct Setup {
     command: String,
     ssh_agent: Option<PathBuf>,
     https: Option<std::net::SocketAddr>,
+    #[cfg(target_os = "macos")]
+    other_git: Option<macos_git::OtherGit>,
 }
+
+#[cfg(target_os = "macos")]
+#[path = "sign_in_restart_macos_git.rs"]
+mod macos_git;
 
 #[test]
 fn local_sign_in_restart_git_orderly() {
@@ -79,9 +86,21 @@ fn local_sign_in_restart_ssh_open_reports_loss() {
 }
 
 fn git(restart: Restart) {
+    git_case(
+        restart,
+        #[cfg(target_os = "macos")]
+        None,
+    );
+}
+
+fn git_case(restart: Restart, #[cfg(target_os = "macos")] other_git: Option<macos_git::OtherGit>) {
     let root = root();
     if !ready(root.path(), restart) {
         return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(other_git) = &other_git {
+        other_git.prepare(root.path());
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -103,6 +122,8 @@ fn git(restart: Restart) {
         ),
         ssh_agent: None,
         https: Some(server.address),
+        #[cfg(target_os = "macos")]
+        other_git,
     };
     run_matrix_case(root.path(), restart, config, || {
         logins.load(Ordering::Acquire)
@@ -141,6 +162,8 @@ fn ssh(restart: Restart) {
         ),
         ssh_agent: Some(upstream.socket.clone()),
         https: None,
+        #[cfg(target_os = "macos")]
+        other_git: None,
     };
     run_matrix_case(root.path(), restart, config, || server.logins());
 }
@@ -196,7 +219,11 @@ fn root() -> tempfile::TempDir {
     let workspace =
         Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../target/scratch");
     fs::create_dir_all(&workspace).unwrap();
-    let root = tempfile::tempdir_in(workspace.canonicalize().unwrap()).unwrap();
+    // Fixture trust is given only to a folder that nobody else can open.
+    let root = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(workspace.canonicalize().unwrap())
+        .unwrap();
     for folder in ["home/.ssh", "project", "storage"] {
         fs::create_dir_all(root.path().join(folder)).unwrap();
     }
@@ -209,22 +236,26 @@ struct Owner {
 }
 
 impl Owner {
-    fn start(root: &Path, phase: &str) -> Self {
+    fn start(
+        root: &Path,
+        phase: &str,
+        #[cfg(target_os = "macos")] other_git: Option<&macos_git::OtherGit>,
+    ) -> Self {
         let log = root.join(format!("{phase}.log"));
         let output = fs::File::create(&log).unwrap();
         let mut owner = Command::new(std::env::current_exe().unwrap());
         #[cfg(target_os = "macos")]
         {
-            // In the sandbox, AFT gives a sign-in only to a Git that the user
-            // can't replace. Homebrew's belongs to the user, and Xcode's lies
-            // below a folder that every administrator may write to. Apple's
-            // `/usr/bin/git` only looks up one of them, which takes seconds
-            // while the sandbox keeps it from saving what it found.
+            // PATH is inherited from the fixture owner, not set by the command.
             const TOOLS: &str = "/Library/Developer/CommandLineTools/usr/bin";
             assert!(Path::new(TOOLS).join("git").is_file(), "no Git in {TOOLS}");
             owner
                 .env("AFT_TEST_RAW_PATH", "1")
-                .env("PATH", format!("{TOOLS}:/usr/bin:/bin:/usr/sbin:/sbin"));
+                .env("PATH", format!("{TOOLS}:/usr/bin:/bin:/usr/sbin:/sbin"))
+                .env_remove("DEVELOPER_DIR");
+            if let Some(other_git) = other_git {
+                owner.envs(other_git.owner_env(root));
+            }
         }
         let process = owner
             .args(["--exact", OWNER_TEST, "--nocapture"])
@@ -295,10 +326,19 @@ impl Drop for Owner {
 fn run_matrix_case(root: &Path, restart: Restart, setup: Setup, logins: impl Fn() -> usize) {
     let expecting_continuity = !setup.open;
     fs::write(root.join("setup.json"), serde_json::to_vec(&setup).unwrap()).unwrap();
-    let mut original = Owner::start(root, "launch");
+    let mut original = Owner::start(
+        root,
+        "launch",
+        #[cfg(target_os = "macos")]
+        setup.other_git.as_ref(),
+    );
     original.wait_for("the first two real logins", || {
         (root.join("project/ready-to-restart").is_file() && logins() == BEFORE).then_some(())
     });
+    #[cfg(target_os = "macos")]
+    if let Some(other_git) = &setup.other_git {
+        other_git.before_restart(root);
+    }
     if setup.open_card {
         fs::write(root.join("project/arm-card"), b"go").unwrap();
         original.wait_for("an unanswered card on the old connection", || {
@@ -316,7 +356,12 @@ fn run_matrix_case(root: &Path, restart: Restart, setup: Setup, logins: impl Fn(
     fs::write(root.join("project/go"), b"go").unwrap();
     // At least the first post-restart request starts without an accepting AFT.
     std::thread::sleep(Duration::from_millis(250));
-    let mut replacement = Owner::start(root, "adopt");
+    let mut replacement = Owner::start(
+        root,
+        "adopt",
+        #[cfg(target_os = "macos")]
+        setup.other_git.as_ref(),
+    );
     replacement.wait_for("the replacement to replay the same shell", || {
         fs::read_to_string(root.join("replayed"))
             .ok()
@@ -358,6 +403,10 @@ fn run_matrix_case(root: &Path, restart: Restart, setup: Setup, logins: impl Fn(
         assert_eq!(attempts[BEFORE..], ["failed"; AFTER]);
         assert_eq!(logins(), BEFORE);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(other_git) = &setup.other_git {
+        other_git.check(root);
+    }
 }
 
 fn ready(root: &Path, restart: Restart) -> bool {
@@ -368,6 +417,12 @@ fn ready(root: &Path, restart: Restart) -> bool {
         return true;
     }
     if !births_visible(root) {
+        assert_ne!(
+            std::env::var_os("AFT_TEST_REQUIRE_PEER_BIRTH").as_deref(),
+            Some(std::ffi::OsStr::new("1")),
+            "the confined sign-in fixture needs visible process births"
+        );
+        eprintln!("skipped: the confined sign-in fixture needs visible process births");
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -404,7 +459,12 @@ fn fixture_program(path: &Path) -> bool {
 }
 
 fn births_visible(root: &Path) -> bool {
-    let mut probe = Owner::start(root, "probe");
+    let mut probe = Owner::start(
+        root,
+        "probe",
+        #[cfg(target_os = "macos")]
+        None,
+    );
     probe.wait_for("the hardened process probe", || {
         root.join("probe-ready").is_file().then_some(())
     });
@@ -455,11 +515,17 @@ fn restart_owner_fixture() {
     aft_engine::sandbox_spawn::sign_in_floor::publish_user_roles(Some(!setup.open));
     ctx.update_config(|config| {
         crate::local_secret::setting::enable_for_test(config);
+        config.git.co_author = "off".into();
         config.sandbox.profile.head = if setup.open {
             SandboxMode::Off
         } else {
             SandboxMode::Strict
         };
+        #[cfg(target_os = "macos")]
+        if let Some(other_git) = &setup.other_git {
+            config.sandbox.profile.head = SandboxMode::Standard;
+            other_git.configure_provider(&root, config);
+        }
         if let Some(agent) = &setup.ssh_agent {
             config
                 .bash
@@ -477,12 +543,24 @@ fn restart_owner_fixture() {
         phase: phase.clone(),
         cards: Cards::default(),
         card_root: setup.open_card.then(|| root.clone()),
+        #[cfg(target_os = "macos")]
+        replace_caller: setup
+            .other_git
+            .as_ref()
+            .and_then(|git| git.replacement_paths(&root)),
     });
     let vault = Arc::new(crate::local_secret::statement::fake::StrictVault::default());
+    let helper = Some(Arc::new(GitHelper) as Arc<dyn CredentialHelper>);
+    #[cfg(target_os = "macos")]
+    let helper = if setup.other_git.is_some() {
+        None
+    } else {
+        helper
+    };
     let sources = test_sources::TestSources {
         consent: consent.clone(),
         vault: vault.clone(),
-        helper: Arc::new(GitHelper),
+        helper,
         lost: lost.clone(),
         https: setup.https.map(|address| test_https(&root, address)),
     };
@@ -494,7 +572,7 @@ fn restart_owner_fixture() {
         known_hosts_plan: None,
         client: None,
     };
-    test_sources::with_sources(sources, || {
+    let run = || {
         with_ssh_test_setup(ssh_setup, || {
             if phase == "launch" {
                 let command = loop_command(&setup.command, setup.open_card);
@@ -574,7 +652,13 @@ fn restart_owner_fixture() {
                 registry.detach();
             }
         })
-    });
+    };
+    let run = || test_sources::with_sources(sources, run);
+    #[cfg(target_os = "macos")]
+    if matches!(setup.other_git, Some(macos_git::OtherGit::FakeHomebrew)) {
+        return test_sources::with_git_caller_fixture(&root, run);
+    }
+    run();
 }
 
 fn test_https(root: &Path, address: std::net::SocketAddr) -> test_sources::TestHttps {
@@ -615,6 +699,8 @@ struct RestartCards {
     phase: String,
     cards: Cards,
     card_root: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    replace_caller: Option<(PathBuf, PathBuf)>,
 }
 
 impl Consent for RestartCards {
@@ -635,6 +721,14 @@ impl Consent for RestartCards {
                 .strip_prefix(&self.phase)
                 .and_then(|id| id.strip_prefix('-'))
                 .unwrap();
+            #[cfg(target_os = "macos")]
+            if self.phase == "launch" {
+                if let Some((replacement, caller)) = &self.replace_caller {
+                    if replacement.exists() {
+                        fs::rename(replacement, caller).unwrap();
+                    }
+                }
+            }
             if let Some(root) = &self.card_root {
                 if self.phase == "launch" && root.join("project/arm-card").is_file() {
                     fs::write(root.join("card-open"), id).unwrap();

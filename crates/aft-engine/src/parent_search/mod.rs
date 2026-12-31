@@ -1287,6 +1287,44 @@ impl crate::data_layer::parent_session::ParentView for ParentSession {
     }
 }
 
+/// True when every named place of a parent folder session lies apart from all
+/// repositories that the walk found: none holds it, and none is below it. The
+/// children have no answer for such a place, so the command reads it as a
+/// session in one repository would.
+///
+/// False while a repository can still turn up there: before the first walk
+/// ends, after a walk that stopped at its limit, and at a path that changed
+/// since the last walk. The parent folder itself is never such a place.
+#[doc(hidden)]
+pub fn outside_every_repository<'a>(
+    ctx: &crate::context::AppContext,
+    named: impl IntoIterator<Item = &'a Path>,
+) -> bool {
+    let Some(session) = session_for(ctx) else {
+        return false;
+    };
+    let coverage = session.coverage();
+    let Some(found) = coverage
+        .discovery
+        .as_deref()
+        .filter(|found| !found.entry_limit_reached)
+    else {
+        return false;
+    };
+    let mut named = named.into_iter().peekable();
+    named.peek().is_some()
+        && named.all(|path| {
+            let path = crate::bounded_io::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            !session.root().starts_with(&path)
+                && found
+                    .children
+                    .iter()
+                    .chain(&found.skipped)
+                    .chain(&coverage.unchecked)
+                    .all(|other| !path.starts_with(other) && !other.starts_with(&path))
+        })
+}
+
 #[doc(hidden)]
 pub fn grep_fan_out(
     ctx: &crate::context::AppContext,

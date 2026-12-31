@@ -251,15 +251,16 @@ jobs:
         shell: bash
         env:
           AFT_TEST_REQUIRE_PEER_BIRTH: '1'
+          AFT_TEST_REQUIRE_OTHER_GITS: '1'
         run: |
           cargo build -p agent-file-tools --bin aft
           log="$RUNNER_TEMP/sign-in-restart.log"
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
             cargo test -p aft-subc --lib -- local_sign_in_restart --test-threads=1 --nocapture | tee "$log"
-          # Git and SSH, each after an orderly restart, a kill and without a sandbox,
-          # and one kill while a card is open. A skipped case must not count.
-          grep -Eq '^test result: ok\. 7 passed; 0 failed; 0 ignored;' "$log"
-          ! grep -q '^skipped: ' "$log"
+          # Also exercise Homebrew, Xcode and a caller replaced while a card is open.
+          # A skipped case must not count.
+          grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored;' "$log"
+          ! grep -Eq '(^|[[:space:]])skipped: ' "$log"
       - name: Ask before a listed program starts, with the program as it ships
         shell: bash
         env:

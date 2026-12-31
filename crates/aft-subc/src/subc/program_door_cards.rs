@@ -282,7 +282,9 @@ impl QueuedDoorCards {
             // Hold the queue through withdrawal, including retries, so a failed
             // transport cannot leave this card open next to the following one.
             loop {
-                let outcome = cards.withdraw(&record.elicitation_id).await;
+                let outcome = cards
+                    .withdraw(&record.elicitation_id, slot.person_stopped())
+                    .await;
                 if outcome == Withdrawal::Replied || now_ms() >= record.expires_at_ms {
                     let id = record.elicitation_id.clone();
                     let _ = on_db(self.db.clone(), move |conn| cards::settle(conn, &id)).await;
@@ -323,14 +325,12 @@ impl QueuedDoorCards {
 }
 
 impl DoorCards<'_> {
-    async fn withdraw(&self, id: &str) -> Withdrawal {
+    async fn withdraw(&self, id: &str, person_stopped: bool) -> Withdrawal {
+        let params =
+            super::person_stop::params(self.transport, id, person_stopped, UNARY_TIMEOUT).await;
         match self
             .transport
-            .call(self.call(
-                "consent.withdraw",
-                json!({"elicitation_id": id}),
-                UNARY_TIMEOUT,
-            ))
+            .call(self.call("consent.withdraw", params, UNARY_TIMEOUT))
             .await
         {
             Ok(_) | Err(ConsentError::Refused { .. } | ConsentError::ScopeGone(_)) => {

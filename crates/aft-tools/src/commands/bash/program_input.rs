@@ -126,10 +126,14 @@ fn handle(
             Err(reason) => refuse(reason),
         };
     };
-    let handoff = match password_approval::take_input(grant, &start, ctx.bash_background()) {
-        Ok(handoff) => handoff,
-        Err(reason) => return refuse(reason),
-    };
+    let task_storage = crate::bash_background::task_storage_dir(ctx);
+    let session_dir =
+        crate::bash_background::persistence::session_tasks_dir(&task_storage, req.session());
+    let handoff =
+        match password_approval::take_input(grant, &start, ctx.bash_background(), &session_dir) {
+            Ok(handoff) => handoff,
+            Err(reason) => return refuse(reason),
+        };
     let workdir = program_input::workdir(&handoff);
     let (response, failure) = program_input::with_handoff(handoff, || {
         launch::spawn(

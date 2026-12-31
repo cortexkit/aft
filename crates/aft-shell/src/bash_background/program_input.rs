@@ -276,7 +276,7 @@ pub(super) fn spawn_image(
         let (lock, probe) =
             super::detached_output::create(paths).map_err(|error| error.to_string())?;
         let ([stdout, stderr], process) = masks
-            .capture(output, lock, probe)
+            .capture(&paths.task_id, output, lock, probe)
             .map_err(|error| error.to_string())?;
         input::notice_pipe(stderr.try_clone().map_err(|error| error.to_string())?);
         *reader = Some(process);

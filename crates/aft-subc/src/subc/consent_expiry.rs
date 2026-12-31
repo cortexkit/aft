@@ -8,6 +8,7 @@ use crate::db::access_grants::ScopeKey;
 use crate::db::DbMutex;
 use aft_base::awake_time::{process_elapsed, RETURN_GRACE};
 use rusqlite::{params, Connection};
+#[cfg(test)]
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -608,12 +609,12 @@ pub fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
 
 pub(super) async fn withdraw_on_own_route(
     transport: Arc<SubcConsentTransport>,
-    id: String,
+    params: serde_json::Value,
     timeout: Duration,
 ) -> Result<serde_json::Value, ConsentError> {
     use subc_client_rs::{CallError, CallOptions};
     use subc_protocol::RouteTarget;
-    let body = super::encode("consent.withdraw", &json!({"elicitation_id": id}))?;
+    let body = super::encode("consent.withdraw", &params)?;
     let consumer = transport.consumer().await?;
     // The authenticated AFT principal owns the card. Unlike a new request,
     // withdrawal needs no live asker scope or original bind session.

@@ -54,6 +54,8 @@ impl Drop for SecretLaunchGuard<'_> {
 #[cfg(test)]
 thread_local! {
     pub(super) static AFTER_PROXY_REGISTRATION: std::cell::RefCell<Option<Box<dyn FnOnce(&crate::bash_background::secrets::SharedRuntime)>>> = const { std::cell::RefCell::new(None) };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) static SECRET_DATABASE_WAIT: std::cell::Cell<Option<crossbeam_channel::Sender<()>>> = const { std::cell::Cell::new(None) };
 }
 
 impl BgTaskRegistry {
@@ -345,6 +347,12 @@ impl BgTaskRegistry {
             if remaining.is_zero() || self.inner.shutdown.load(Ordering::Acquire) {
                 return None;
             }
+            #[cfg(test)]
+            SECRET_DATABASE_WAIT.with(|slot| {
+                if let Some(waiting) = slot.take() {
+                    let _ = waiting.send(());
+                }
+            });
             std::thread::sleep(remaining.min(Duration::from_millis(25)));
         }
     }
@@ -431,12 +439,32 @@ impl BgTaskRegistry {
         request_id: &str,
         value: &[u8],
     ) -> Result<String, crate::local_secret::refusal::Refusal<'static>> {
+        self.register_local_secret_mask_in(session_id, lifetime, request_id, value, None)
+    }
+
+    pub fn register_local_secret_mask_in(
+        &self,
+        session_id: &str,
+        lifetime: &subc_protocol::scope::ScopeStamp,
+        request_id: &str,
+        value: &[u8],
+        session_dir: Option<&Path>,
+    ) -> Result<String, crate::local_secret::refusal::Refusal<'static>> {
         if !self.inner.local_secret_scrubbing.load(Ordering::Acquire) {
             return Err(crate::local_secret::refusal::Refusal::SecretNotMaskable);
         }
-        self.inner
-            .local_secret_masks
-            .register(session_id, lifetime, request_id, value)
+        #[cfg(unix)]
+        let revoke = super::super::detached_output::revoke_session_previews;
+        #[cfg(not(unix))]
+        let revoke = |_: &Path| Ok(());
+        self.inner.local_secret_masks.register_before_release(
+            session_id,
+            lifetime,
+            request_id,
+            value,
+            session_dir,
+            revoke,
+        )
     }
 
     pub fn end_local_secret_session(&self, session_id: &str) {
@@ -698,6 +726,25 @@ impl BgTaskRegistry {
             return Err("injected failure after proxy registration".into());
         }
         Ok(())
+    }
+
+    pub(super) fn note_person_stop(&self, task_id: &str) {
+        if let Some(task) = self.task(task_id) {
+            task.person_stopped.store(true, Ordering::Release);
+        }
+        let runtime = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(task_id)
+            .cloned();
+        if let Some(runtime) = runtime {
+            runtime
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .note_person_stop();
+        }
     }
 
     pub(crate) fn stop_secret_proxy(&self, task_id: &str) {

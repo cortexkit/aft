@@ -204,10 +204,18 @@ impl Fixture {
     }
 
     pub(super) async fn withdraw(&mut self, corr: u64, key: &str) -> Value {
+        self.withdraw_for(corr, key, None).await
+    }
+
+    async fn withdraw_for(&mut self, corr: u64, key: &str, reason: Option<Value>) -> Value {
+        let mut arguments = json!({"call_key":key});
+        if let Some(reason) = reason {
+            arguments["reason"] = reason;
+        }
         self.call(
             ROUTE.channel,
             corr,
-            json!({"name":"tool.withdraw", "arguments":{"call_key":key}}),
+            json!({"name":"tool.withdraw", "arguments":arguments}),
         )
         .await
     }
@@ -306,9 +314,16 @@ struct Cards {
     withdrawn: mpsc::UnboundedSender<Value>,
     answer: watch::Receiver<Option<Value>>,
     panic_withdrawal: Option<Arc<Notify>>,
+    recording: Option<Value>,
+    capability: bool,
 }
 
 impl consent::ConsentTransport for Cards {
+    fn supports_person_stopped(&self, _: Duration) -> consent::presence::CapabilityFuture {
+        let capability = self.capability;
+        Box::pin(async move { capability })
+    }
+
     fn call(&self, call: ConsentCall) -> ConsentFuture {
         match call.method {
             "consent.request" => {
@@ -318,7 +333,11 @@ impl consent::ConsentTransport for Cards {
                     "acc_wire"
                 };
                 self.opened.send(call.params).unwrap();
-                Box::pin(async move { Ok(json!({"elicitation_id":id})) })
+                let reply = self.recording.as_ref().map_or_else(
+                    || json!({"elicitation_id":id}),
+                    |case| case["filing"]["reply"]["result"].clone(),
+                );
+                Box::pin(async move { Ok(reply) })
             }
             "consent.await" => {
                 let mut answer = self.answer.clone();
@@ -332,6 +351,10 @@ impl consent::ConsentTransport for Cards {
                 })
             }
             "consent.withdraw" => {
+                let reply = self.recording.as_ref().map_or_else(
+                    || json!({}),
+                    |case| case["withdraw"]["reply"]["result"].clone(),
+                );
                 self.withdrawn.send(call.params).unwrap();
                 let panic_withdrawal = self.panic_withdrawal.clone();
                 Box::pin(async move {
@@ -339,7 +362,7 @@ impl consent::ConsentTransport for Cards {
                         gate.notified().await;
                         panic!("card transport panicked during withdrawal");
                     }
-                    Ok(json!({}))
+                    Ok(reply)
                 })
             }
             "consent.report_execution" => Box::pin(async { Ok(json!({})) }),
@@ -361,6 +384,14 @@ impl Person {
     }
 
     async fn with_panic_on_withdrawal(panic_withdrawal: Option<Arc<Notify>>) -> Self {
+        Self::install(panic_withdrawal, None, false).await
+    }
+
+    async fn install(
+        panic_withdrawal: Option<Arc<Notify>>,
+        recording: Option<Value>,
+        capability: bool,
+    ) -> Self {
         let guard = consent::TestTransportGuard::lock().await;
         let (opened, cards) = mpsc::unbounded_channel();
         let (withdrawn, withdrawals) = mpsc::unbounded_channel();
@@ -370,6 +401,8 @@ impl Person {
             withdrawn,
             answer: replies,
             panic_withdrawal,
+            recording,
+            capability,
         }));
         Self {
             _guard: guard,
@@ -397,12 +430,22 @@ impl Person {
     }
 
     async fn withdrawn(&mut self, id: &str) {
-        let request = tokio::time::timeout(Duration::from_secs(2), self.withdrawn.recv())
+        assert_eq!(self.withdrawal().await, json!({"elicitation_id":id}));
+    }
+
+    async fn withdrawal(&mut self) -> Value {
+        tokio::time::timeout(Duration::from_secs(2), self.withdrawn.recv())
             .await
             .expect("tool.withdraw did not take the permission card away")
-            .unwrap();
-        assert_eq!(request["elicitation_id"], id);
+            .unwrap()
     }
+}
+
+fn recordings() -> Value {
+    serde_json::from_str(include_str!(
+        "../../tests/consent/fixtures/consent-person-stopped-v1-pretag/cases.json"
+    ))
+    .unwrap()
 }
 
 fn escape(command: &str) -> Value {
@@ -428,6 +471,39 @@ async fn consent_withdraw_held_head_escape_takes_card_away_and_ignores_late_yes(
     f.assert_withdrawn_without_result(10, "escape").await;
     assert!(!f.root.as_path().join("late-start").exists());
     f.stop().await;
+}
+
+#[tokio::test]
+async fn consent_withdraw_replays_recorded_sandbox_stop_only_for_capable_approvals() {
+    let all = recordings();
+    let case = &all["command_outside_the_sandbox"];
+    let recorded = &case["withdraw"]["request"]["params"];
+    for (name, reason, capable, tagged) in [
+        ("person", Some(json!("person_stopped")), true, true),
+        ("old-approvals", Some(json!("person_stopped")), false, false),
+        ("no-reason", None, true, false),
+        ("unknown-reason", Some(json!("future_reason")), true, false),
+        ("non-word", Some(json!(42)), true, false),
+    ] {
+        let mut person = Person::install(None, Some(case.clone()), capable).await;
+        let mut f = Fixture::start(name, "strict").await;
+        f.bash(10, "escape", escape("touch late-start")).await;
+        f.held(10, "escape").await;
+        person.card().await;
+        assert_eq!(
+            f.withdraw_for(11, "escape", reason).await["answer"],
+            "withdrawn"
+        );
+        let expected = if tagged {
+            recorded.clone()
+        } else {
+            json!({"elicitation_id":recorded["elicitation_id"]})
+        };
+        assert_eq!(person.withdrawal().await, expected, "{name}");
+        f.assert_withdrawn_without_result(10, "escape").await;
+        assert!(!f.root.as_path().join("late-start").exists());
+        f.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -461,7 +537,22 @@ async fn consent_withdraw_held_head_escape_retires_the_call_even_if_card_transpo
 
 #[tokio::test]
 async fn consent_withdraw_held_head_file_card_takes_it_away_and_ignores_late_yes() {
-    let mut person = Person::new().await;
+    check_file_withdraw(false).await;
+}
+
+#[tokio::test]
+async fn consent_withdraw_replays_recorded_file_stop_without_closing_another_calls_card() {
+    check_file_withdraw(true).await;
+}
+
+async fn check_file_withdraw(shared: bool) {
+    let all = recordings();
+    let case = &all["file_question"];
+    let mut person = if shared {
+        Person::install(None, Some(case.clone()), true).await
+    } else {
+        Person::new().await
+    };
     let mut f = Fixture::start("file", "off").await;
     f.executor
         .actor_context(&f.root)
@@ -483,19 +574,42 @@ async fn consent_withdraw_held_head_file_card_takes_it_away_and_ignores_late_yes
         .tempdir_in(parent)
         .unwrap();
     std::fs::create_dir(checkout.path().join(".git")).unwrap();
-    f.bash(
-        10,
-        "file",
-        json!({"command":"printf ran > result.txt", "description":"Return a fixture file",
-        "workdir":checkout.path(), "runon":"linux", "return_paths":["result.txt"], "wait":true}),
-    )
-    .await;
+    let args = json!({"command":"printf ran > result.txt", "description":"Return a fixture file",
+        "workdir":checkout.path(), "runon":"linux", "return_paths":["result.txt"], "wait":true});
+    f.bash(10, "file", args.clone()).await;
     f.held(10, "file").await;
     let card = person.card().await;
     assert_eq!(card["operation"], "write", "{card}");
-    let answer = f.withdraw(11, "file").await;
-    assert_eq!(answer["answer"], "withdrawn", "{answer}");
-    person.withdrawn("acc_wire").await;
+    if shared {
+        f.bash(12, "other-file", args).await;
+        f.held(12, "other-file").await;
+        let other = person.card().await;
+        assert_eq!(other["call_key"], card["call_key"]);
+        let reason = Some(json!("person_stopped"));
+        assert_eq!(
+            f.withdraw_for(11, "file", reason.clone()).await["answer"],
+            "withdrawn"
+        );
+        f.assert_withdrawn_without_result(10, "file").await;
+        assert!(matches!(
+            person.withdrawn.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(f.row("other-file").state, State::Prepared);
+        assert_eq!(
+            f.withdraw_for(13, "other-file", reason).await["answer"],
+            "withdrawn"
+        );
+        assert_eq!(
+            person.withdrawal().await,
+            case["withdraw"]["request"]["params"]
+        );
+        f.assert_withdrawn_without_result(12, "other-file").await;
+    } else {
+        let answer = f.withdraw(11, "file").await;
+        assert_eq!(answer["answer"], "withdrawn", "{answer}");
+        person.withdrawn("acc_wire").await;
+    }
     person.approve(&card);
     f.assert_withdrawn_without_result(10, "file").await;
     assert!(!checkout.path().join("result.txt").exists());

@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "In a folder of repositories, grep and glob read a named folder outside all of them; sign-ins with other Gits on a Mac; the reason on a card that a stop closed; newer shared libraries. Search routing, candidates, scoring and rendering do not change."
+}

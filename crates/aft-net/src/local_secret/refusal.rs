@@ -244,6 +244,10 @@ pub enum Refusal<'a> {
     SecretCallerUnverified {
         program: Program,
     },
+    GitInstallationUntrusted {
+        path: &'a str,
+    },
+    GitSourceUnavailable,
     /// The command itself started the program that asked, but AFT answers only a process
     /// that is the one named here. `ssh-add` gets this, and so does an ssh from another
     /// installation than the one AFT verified. It says nothing about which program uses
@@ -449,6 +453,12 @@ impl Refusal<'_> {
             Self::SecretNotMaskable => ("secret_not_maskable", "AFT could not hide this secret in the command's output, so nothing was sent."),
             Self::SecretCardLost => ("secret_card_lost", "The approval card closed before an answer (AFT stopped or lost its connection); run the command again."),
             Self::SecretCallerUnverified { .. } => ("secret_caller_unverified", "{program} asked for a secret from outside this command's process session, so nothing was sent."),
+            Self::GitInstallationUntrusted { .. } => ("git_installation_untrusted", if cfg!(target_os = "macos") {
+                "AFT doesn't give a sign-in to this Git ({path}). Use the Git from Apple, Homebrew or Xcode."
+            } else {
+                "AFT doesn't give a sign-in to this Git ({path}). Use the Git that your system installed."
+            }),
+            Self::GitSourceUnavailable => ("git_source_unavailable", "AFT found no Git that it may run itself to fetch your login. Install Apple's Command Line Tools with \"xcode-select --install\", then run the command again."),
             Self::SecretProgramNotServed { .. } => ("secret_caller_unverified", "{program} asked for a secret from outside this command's process session, so nothing was sent."),
             Self::SecretCommandTooLong => ("secret_command_too_long", "The command is too long to show on an approval card (over 2,048 bytes); the command did not run."),
             Self::SecretRequestInvalid { .. } => ("secret_request_invalid", "AFT could not build a valid approval request ({reason}); nothing was sent."),
@@ -528,6 +538,9 @@ impl Refusal<'_> {
             Self::SudoNotAvailableHere { reason } => template.replace("{reason}", reason.as_str()),
             Self::SudoShapeRefused { reason } => template.replace("{reason}", reason.as_str()),
             Self::SudoBinaryUntrusted { path } => template.replace("{path}", path),
+            Self::GitInstallationUntrusted { path } => {
+                template.replace("{path}", &escape_env_name(path))
+            }
             Self::SudoSelfAccount { account } => {
                 template.replace("{account}", &escape_env_name(account))
             }
@@ -547,6 +560,7 @@ impl Refusal<'_> {
             | Self::SecretNotDelivered
             | Self::SecretNotMaskable
             | Self::SecretCardLost
+            | Self::GitSourceUnavailable
             | Self::SecretCommandTooLong
             | Self::SshTooOld
             | Self::SshForwardedRefused
@@ -735,6 +749,26 @@ mod tests {
         },
         "secret_caller_unverified",
         "git asked for a secret from outside this command's process session, so nothing was sent."
+    );
+    #[cfg(target_os = "macos")]
+    golden!(
+        git_installation_untrusted_macos,
+        Refusal::GitInstallationUntrusted { path: "/my/bin/git" },
+        "git_installation_untrusted",
+        "AFT doesn't give a sign-in to this Git (/my/bin/git). Use the Git from Apple, Homebrew or Xcode."
+    );
+    #[cfg(target_os = "linux")]
+    golden!(
+        git_installation_untrusted_linux,
+        Refusal::GitInstallationUntrusted { path: "/my/bin/git" },
+        "git_installation_untrusted",
+        "AFT doesn't give a sign-in to this Git (/my/bin/git). Use the Git that your system installed."
+    );
+    golden!(
+        git_source_unavailable,
+        Refusal::GitSourceUnavailable,
+        "git_source_unavailable",
+        "AFT found no Git that it may run itself to fetch your login. Install Apple's Command Line Tools with \"xcode-select --install\", then run the command again."
     );
     golden!(
         secret_program_not_served,

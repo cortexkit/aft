@@ -125,39 +125,44 @@ pub(crate) fn prepare_local(
         );
         context.approval_waits.clone()
     });
-    let installation = resolve_remote_https(plan, env, workdir);
-    let (git, remote_https) =
-        installation.map_or((None, None), |(git, remote)| (Some(git), Some(remote)));
+    let (caller_git, remote_https, rejected_git) = match resolve_remote_https(plan, env, workdir) {
+        Ok((caller_git, remote)) => (Some(caller_git), Some(remote), None),
+        Err(rejected) => (None, None, rejected),
+    };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let git_policy = git.as_ref().zip(remote_https.as_ref()).map(|(git, https)| {
-        super::secret_handover::GitPolicy {
-            git: super::secret_handover::Image::capture(git),
-            https: super::secret_handover::Image::capture(https),
-        }
+    let git_policy = caller_git
+        .as_ref()
+        .zip(remote_https.as_ref())
+        .map(|(caller_git, https)| super::secret_handover::GitPolicy {
+            caller_git: super::secret_handover::Image::capture(caller_git),
+            caller_https: super::secret_handover::Image::capture(https),
+        });
+    let source_git = caller_git.as_ref().and_then(|caller_git| {
+        crate::secret_proxy::git_helper::SourceGit::select(caller_git, git_trust_plan(plan))
     });
     #[cfg(any(test, feature = "test-support"))]
     let test_sources = test_sources::current();
     #[cfg(any(test, feature = "test-support"))]
     let test_git_sources = test_sources.as_ref().and_then(|setup| {
+        caller_git.as_ref()?;
         let (context, db) = GIT_CONTEXT.with(|slot| slot.borrow().clone())?;
         crate::secret_proxy::GitSources::with_test_sources(
             context,
             db,
             call.scopes.lifetime.stamp(),
-            git.clone()?,
-            git_trust_plan(plan),
+            source_git.clone(),
             setup,
         )
     });
     let sources = GIT_CONTEXT
         .with(|slot| slot.borrow().clone())
         .and_then(|(context, db)| {
+            caller_git.as_ref()?;
             crate::secret_proxy::GitSources::production(
                 context,
                 db,
                 call.scopes.lifetime.stamp(),
-                git?,
-                git_trust_plan(plan),
+                source_git,
             )
         });
     #[cfg(any(test, feature = "test-support"))]
@@ -183,9 +188,11 @@ pub(crate) fn prepare_local(
         && remote_https
             .as_ref()
             .is_some_and(|helper| is_git_for_windows_helper(helper.path()));
-    let delivery = crate::secret_proxy::LocalDelivery::new(remote_https).with_sources(
-        sources.map(|sources| Arc::new(sources) as Arc<dyn crate::secret_proxy::GitApproval>),
-    );
+    let delivery = crate::secret_proxy::LocalDelivery::new(remote_https)
+        .with_rejected_git(rejected_git)
+        .with_sources(
+            sources.map(|sources| Arc::new(sources) as Arc<dyn crate::secret_proxy::GitApproval>),
+        );
     #[cfg(any(test, feature = "test-support"))]
     let proxy = match test_sources.and_then(|setup| setup.https) {
         Some(upstream) => {
@@ -249,14 +256,17 @@ fn resolve_remote_https(
     plan: &SpawnPlan,
     env: &HashMap<String, String>,
     workdir: &Path,
-) -> Option<(
-    crate::local_secret::trusted_binary::TrustedBinary,
-    crate::local_secret::trusted_binary::TrustedBinary,
-)> {
+) -> Result<
+    (
+        crate::local_secret::trusted_binary::TrustedBinary,
+        crate::local_secret::trusted_binary::TrustedBinary,
+    ),
+    Option<PathBuf>,
+> {
     use crate::local_secret::{refusal::Program, trusted_binary};
     #[cfg(target_os = "linux")]
     if !git_caller_verifiable(plan) {
-        return None;
+        return Err(None);
     }
     let path = env
         .iter()
@@ -273,7 +283,7 @@ fn resolve_remote_https(
     let (helper_name, git_name) = ("git-remote-https.exe", "git.exe");
     // First Git, then its own helper: a refused first match never selects a
     // different installation or an unrelated remote helper on PATH.
-    let git = trusted_binary::resolve_for_plan(
+    let caller_git = trusted_binary::resolve_for_plan_with_candidate(
         std::ffi::OsStr::new(git_name),
         &path,
         workdir,
@@ -281,18 +291,43 @@ fn resolve_remote_https(
         plan,
         Program::Git,
     )
-    .ok()?;
-    if let Some(directory) = crate::secret_proxy::git_exec::exec_path(&git, plan) {
-        if let Ok(helper) = trusted_binary::verify_path_for_plan(
-            &directory.join(helper_name),
-            uid,
-            plan,
-            Program::Git,
-        ) {
-            return Some((git, helper));
+    .map_err(|(path, _)| if cfg!(windows) { None } else { path })?;
+    let developer_dir =
+        if cfg!(target_os = "macos") && caller_git.path() == Path::new("/usr/bin/git") {
+            env.get("DEVELOPER_DIR")
+                .map(std::ffi::OsString::from)
+                .or_else(|| {
+                    // A sandboxed command starts from a clean environment, so
+                    // it doesn't see the choice that AFT itself runs with.
+                    (plan.local_secret_without_sandbox()
+                        && !crate::shell_env_provider::removals(env)
+                            .iter()
+                            .any(|name| name == "DEVELOPER_DIR"))
+                    .then(|| std::env::var_os("DEVELOPER_DIR"))
+                    .flatten()
+                })
+        } else {
+            None
+        };
+    let mut rejected_helper = None;
+    if let Some(directory) =
+        crate::secret_proxy::git_exec::exec_path(&caller_git, plan, developer_dir.as_deref())
+    {
+        let candidate = directory.join(helper_name);
+        if let Ok(helper) =
+            trusted_binary::verify_path_for_plan(&candidate, uid, plan, Program::Git)
+        {
+            return Ok((caller_git, helper));
+        }
+        if !cfg!(windows) && candidate.is_file() {
+            rejected_helper = Some(candidate);
         }
     }
-    let prefix = git.path().parent()?.parent()?;
+    let prefix = caller_git
+        .path()
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| rejected_helper.clone())?;
     GIT_HELPER_DIRECTORIES
         .into_iter()
         .find_map(|directory| {
@@ -304,7 +339,8 @@ fn resolve_remote_https(
             )
             .ok()
         })
-        .map(|helper| (git, helper))
+        .map(|helper| (caller_git, helper))
+        .ok_or(rejected_helper)
 }
 
 /// Where Git keeps its remote helpers below its installation folder. Git for
@@ -633,6 +669,12 @@ impl Runtime {
     #[cfg(target_os = "linux")]
     pub(crate) fn ssh_listener(&self) -> Option<&crate::local_secret::helper::Listener> {
         Some(self.ssh.as_ref()?.listener())
+    }
+
+    pub(crate) fn note_person_stop(&self) {
+        if let Some(waits) = &self.approval_waits {
+            waits.note_person_stop();
+        }
     }
 
     pub(crate) fn stop(&mut self) {
@@ -1162,7 +1204,10 @@ mod local_launch_tests {
         if let SpawnPlan::Launcher { profile, .. } = &mut plan {
             profile.mode = crate::config::SandboxMode::Standard;
         }
-        assert!(resolve_remote_https(&plan, &env, directory.path()).is_none());
+        assert_eq!(
+            resolve_remote_https(&plan, &env, directory.path()),
+            Err(None)
+        );
         assert!(!marker.exists());
         assert!(!git_caller_verifiable(&SpawnPlan::Unenforced {
             mode: crate::config::SandboxMode::Standard,
@@ -1207,7 +1252,10 @@ mod local_launch_tests {
             PathBuf::from(&env["PATH"]).join("git-remote-https"),
         )
         .unwrap();
-        assert!(resolve_remote_https(&SpawnPlan::Unsandboxed, &env, directory.path()).is_none());
+        assert_eq!(
+            resolve_remote_https(&SpawnPlan::Unsandboxed, &env, directory.path()),
+            Err(Some(PathBuf::from(&env["PATH"]).join("git")))
+        );
         assert!(!marker.exists(), "untrusted Git executed before refusal");
     }
 
@@ -1222,13 +1270,13 @@ mod local_launch_tests {
             .unwrap();
         env.insert("PATH".into(), format!("relative:{}", env["PATH"]));
         assert!(
-            resolve_remote_https(&probe_plan(directory.path()), &env, directory.path()).is_some()
+            resolve_remote_https(&probe_plan(directory.path()), &env, directory.path()).is_ok()
         );
     }
 
     #[test]
-    fn local_proxy_git_exec_path_hanging_probe_is_bounded_and_its_failure_is_cached() {
-        let (directory, env, _, marker) = fake_git(true);
+    fn local_proxy_git_exec_path_hanging_probe_is_bounded_and_asked_again_later() {
+        let (directory, env, exec, marker) = fake_git(true);
         let plan = probe_plan(directory.path());
         let path = PathBuf::from(env.get("PATH").unwrap()).join("git");
         let binary = crate::local_secret::trusted_binary::verify_path_for_plan(
@@ -1238,14 +1286,29 @@ mod local_launch_tests {
             crate::local_secret::refusal::Program::Git,
         )
         .unwrap();
-        let start = std::time::Instant::now();
-        assert!(crate::secret_proxy::git_exec::exec_path(&binary, &plan).is_none());
+        use crate::secret_proxy::git_exec::{exec_path_within, Limits};
+        use std::time::{Duration, Instant};
+        let limits = |retry_failure_after| Limits {
+            probe: Duration::from_secs(2),
+            retry_failure_after,
+        };
+        let later = limits(Duration::from_secs(3600));
+        let start = Instant::now();
+        assert!(exec_path_within(&binary, &plan, None, &later).is_none());
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(6),
+            start.elapsed() < Duration::from_secs(6),
             "the 2s probe bound was not enforced"
         );
-        assert!(crate::secret_proxy::git_exec::exec_path(&binary, &plan).is_none());
-        assert_eq!(std::fs::read_to_string(marker).unwrap(), "call\n");
+        assert!(exec_path_within(&binary, &plan, None, &later).is_none());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "call\n");
+
+        // The same file answers now, as after a slow first start.
+        let script = std::fs::read_to_string(&path).unwrap();
+        let answer = format!("printf '%s\\n' '{}'", exec.display());
+        std::fs::write(&path, script.replace("exec /bin/sleep 30", &answer)).unwrap();
+        let now = limits(Duration::ZERO);
+        assert_eq!(exec_path_within(&binary, &plan, None, &now), Some(exec));
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "call\ncall\n");
         drop(directory);
     }
 

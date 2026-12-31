@@ -1377,6 +1377,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         // question and end its request with `not_started`.
                         let route = route_key(frame.header.channel, frame.header.epoch);
                         let corr = frame.header.corr;
+                        if frame.body == consent::person_stop::PERSON_STOPPED.as_bytes() {
+                            consent::person_stop::note_waiter(&executor, route, corr);
+                        }
                         let ask = pending_bash_asks
                             .iter()
                             .find(|(_, ask)| ask.route == route && ask.tool_corr == corr)

@@ -142,6 +142,18 @@ impl Sessions {
         request_id: &str,
         value: &[u8],
     ) -> Result<String, Refusal<'static>> {
+        self.register_before_release(session_id, scope, request_id, value, None, |_| Ok(()))
+    }
+
+    pub(crate) fn register_before_release(
+        &self,
+        session_id: &str,
+        scope: &subc_protocol::scope::ScopeStamp,
+        request_id: &str,
+        value: &[u8],
+        session_dir: Option<&std::path::Path>,
+        revoke: impl FnOnce(&std::path::Path) -> io::Result<()>,
+    ) -> Result<String, Refusal<'static>> {
         let refused = || Refusal::SecretNotMaskable;
         if !matches!(
             scope.kind,
@@ -182,10 +194,20 @@ impl Sessions {
             updates.push(updated);
         }
         #[cfg(unix)]
-        owner
-            .detached
-            .register(request_id, value)
-            .map_err(|_| refused())?;
+        {
+            // A shutdown checkpoint must not get between invalidation and
+            // the installation of the value in the readers we still own.
+            owner
+                .detached
+                .revoke_restart_previews(session_dir, revoke)
+                .map_err(|_| refused())?;
+            owner
+                .detached
+                .register(request_id, value)
+                .map_err(|_| refused())?;
+        }
+        #[cfg(not(unix))]
+        let _ = (session_dir, revoke);
         for (sink, updated) in guards.iter_mut().zip(updates) {
             if updated.is_suppressed() {
                 if let Some(id) = &sink.task_id {
@@ -433,6 +455,8 @@ fn valid_mask_id(id: &str) -> bool {
 
 #[cfg(unix)]
 mod detached;
+#[cfg(all(unix, test))]
+pub(crate) use detached::LAST_READER_PID;
 #[cfg(unix)]
 pub(crate) use detached::{LaunchMasks, ReaderProcess};
 

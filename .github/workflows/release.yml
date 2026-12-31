@@ -251,8 +251,8 @@ jobs:
     name: Build Linux ARM64
     if: github.event_name != 'push' && !inputs.rehearse_publishing
     runs-on: ubuntu-latest
-    # v0.62.0/v0.63.3/v0.63.4: 19.9/19.9/27.2 min; over twice the peak.
-    timeout-minutes: 60
+    # 37 to 49 minutes since 0.81.0; once more than 60 on a slow machine.
+    timeout-minutes: 120
     env:
       # The build container's fixed folders. Its Cargo home and toolchain are
       # already /cargo and /rust, the names that the other platforms' builds
@@ -345,8 +345,8 @@ jobs:
     name: Build Linux x64
     if: github.event_name != 'push' && !inputs.rehearse_publishing
     runs-on: ubuntu-latest
-    # v0.62.0/v0.63.3/v0.63.4: 16.0/25.4/22.1 min; over twice the peak.
-    timeout-minutes: 60
+    # 37 to 49 minutes since 0.81.0; once more than 60 on a slow machine.
+    timeout-minutes: 120
     env:
       # The build container's fixed folders. Its Cargo home and toolchain are
       # already /cargo and /rust, the names that the other platforms' builds

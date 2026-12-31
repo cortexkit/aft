@@ -37,7 +37,7 @@ const STOPS: [(&str, BgTaskStatus, Stop); 7] = [
         registry.kill_for_run_end(id, SESSION).unwrap();
     }),
     ("a withdrawn call", BgTaskStatus::Killed, |registry, id| {
-        registry.kill_withdrawn(id).unwrap();
+        registry.kill_withdrawn(id, false).unwrap();
     }),
     ("the output limit", BgTaskStatus::Failed, |registry, id| {
         registry.kill_for_output(&registry.task_for_test(id).unwrap());

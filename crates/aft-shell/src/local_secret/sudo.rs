@@ -686,6 +686,7 @@ mod execution {
 
     pub(crate) struct StartIo<'a> {
         pub workdir: &'a Path,
+        pub session_dir: &'a Path,
         pub directory: Option<File>,
         pub stdin: Option<File>,
         pub stdout: File,
@@ -761,6 +762,7 @@ mod execution {
     pub(crate) fn spawn(
         command: &str,
         workdir: &Path,
+        session_dir: &Path,
         stdout: File,
         stderr_output: File,
         give_way: bool,
@@ -777,6 +779,7 @@ mod execution {
             handoff,
             StartIo {
                 workdir,
+                session_dir,
                 directory: None,
                 stdin: None,
                 stdout,
@@ -1013,11 +1016,13 @@ mod execution {
         let log = handoff.approved.card_log();
         #[cfg(test)]
         let follow_capture = crate::logging::capture_follower();
+        let session_dir = io.session_dir.to_owned();
         std::thread::spawn(move || {
             #[cfg(test)]
             follow_capture();
             let refusal = monitor(
                 handoff,
+                &session_dir,
                 marker,
                 input,
                 error,
@@ -1046,6 +1051,7 @@ mod execution {
 
     fn monitor(
         handoff: Handoff,
+        session_dir: &Path,
         marker: String,
         input: File,
         error: File,
@@ -1191,11 +1197,12 @@ mod execution {
                                 registry
                                     .as_ref()
                                     .expect("mask registration precedes drain")
-                                    .register_local_secret_mask(
+                                    .register_local_secret_mask_in(
                                         &handoff.session,
                                         &handoff.mask_scope,
                                         &marker,
                                         password.expose(),
+                                        Some(session_dir),
                                     )?;
                             }
                             if capture.draining() {
@@ -1747,14 +1754,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let out = std::fs::File::create(root.path().join("out")).unwrap();
         let err = std::fs::File::create(root.path().join("err")).unwrap();
-        assert!(spawn("normal bash", root.path(), out, err, true)
-            .unwrap()
-            .is_none());
+        assert!(
+            spawn("normal bash", root.path(), root.path(), out, err, true)
+                .unwrap()
+                .is_none()
+        );
         let (launch, _, _owner) = handoff(b"tiny", argv);
         let out = std::fs::File::create(root.path().join("out")).unwrap();
         let err = std::fs::File::create(root.path().join("err")).unwrap();
         let result = with_handoff(launch, || {
-            spawn("different argv", root.path(), out, err, true)
+            spawn("different argv", root.path(), root.path(), out, err, true)
         })
         .unwrap();
         assert_eq!(result.unwrap_err().code(), "sudo_not_started");
@@ -2106,7 +2115,9 @@ assert sys.stdin.buffer.read() == b''
         let out = std::fs::File::create(root.path().join("out")).unwrap();
         let err = std::fs::File::create(root.path().join("err")).unwrap();
         let mut child = execution::with_test_process(executable, observer, || {
-            with_handoff(launch, || spawn(&text, root.path(), out, err, true))
+            with_handoff(launch, || {
+                spawn(&text, root.path(), root.path(), out, err, true)
+            })
         })
         .unwrap()
         .unwrap()
@@ -2154,7 +2165,9 @@ assert sys.stdin.buffer.read() == b''
             let out = std::fs::File::create(root.path().join("out")).unwrap();
             let err = std::fs::File::create(root.path().join("err")).unwrap();
             let mut child = execution::with_test_process(executable, observer, || {
-                with_handoff(launch, || spawn(&text, root.path(), out, err, give_way))
+                with_handoff(launch, || {
+                    spawn(&text, root.path(), root.path(), out, err, give_way)
+                })
             })
             .unwrap()
             .unwrap()
@@ -2210,6 +2223,7 @@ os.write(1, b'root custody accepted\n')
             with_handoff(launch, || {
                 spawn(
                     &text,
+                    root.path(),
                     root.path(),
                     std::fs::File::create(root.path().join("out")).unwrap(),
                     std::fs::File::create(root.path().join("err")).unwrap(),
@@ -2359,7 +2373,9 @@ os.write(1, b'command ran\n')
             let observer: Arc<dyn ProcessObserver> =
                 Arc::new(FakeObserver(Mutex::new(Some(observation()))));
             let mut child = execution::with_test_process(executable, observer, || {
-                with_handoff(launch, || spawn(&text, root.path(), out, err, true))
+                with_handoff(launch, || {
+                    spawn(&text, root.path(), root.path(), out, err, true)
+                })
             })
             .unwrap()
             .unwrap()
@@ -2443,7 +2459,7 @@ mod real_sudo_proof {
         };
         let out_path = root.join(format!("{name}.stdout"));
         let err_path = root.join(format!("{name}.stderr"));
-        let mut child = with_handoff(launch, || spawn(&text, root,
+        let mut child = with_handoff(launch, || spawn(&text, root, root,
             std::fs::File::create(&out_path).unwrap(), std::fs::File::create(&err_path).unwrap(), true))
             .unwrap_or_else(|error| panic!("{name}: pre-spawn refusal={error:?}; status=not_spawned writes=0 raw_stderr_total=0"))
             .unwrap_or_else(|error| panic!("{name}: spawn refusal={error:?}; status=not_spawned writes=0 raw_stderr_total=0"))

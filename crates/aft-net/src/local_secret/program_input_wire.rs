@@ -385,6 +385,10 @@ fn rule_code(reason: &str) -> &'static str {
 }
 
 #[cfg(test)]
+#[path = "program_input_recordings.rs"]
+mod recordings;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

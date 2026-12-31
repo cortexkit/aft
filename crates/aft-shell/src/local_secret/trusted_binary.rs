@@ -7,15 +7,14 @@ use aft_net::local_secret::trusted_binary::{verify_path_with_test_trust_anchor, 
 pub use aft_net::local_secret::trusted_binary::{FileIdentity, TrustedBinary};
 use aft_net::local_secret::{
     refusal::{Program, Refusal},
-    trusted_binary::{resolve_with, unverified, verify_path_with_policy},
+    trusted_binary::{resolve_with_candidate, unverified, verify_path_with_policy},
 };
 use std::ffi::OsStr;
-use std::path::Path;
-#[cfg(all(unix, any(test, feature = "test-support")))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(crate) fn trust_user_owned_homebrew_without_sandbox() -> bool {
-    // No filesystem sandbox can be escaped; a replaced Git/SSH may misuse an approved remote operation, still bound to its host/path or SSH target.
+    // Without a filesystem sandbox, a replaced caller may misuse only the
+    // approved operation, still bound to its host/path or SSH target.
     true
 }
 
@@ -32,8 +31,105 @@ pub(crate) fn verify_path_for_plan(
     plan: &crate::sandbox_spawn::SpawnPlan,
     program: Program,
 ) -> Result<TrustedBinary, Refusal<'static>> {
+    let protected = verify_path_for_plan_inner(path, invoking_uid, plan, program, true);
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    if protected.is_err() && macos_git_caller_exception_enabled(plan, program) {
+        use aft_net::local_secret::trusted_binary::GitCallerInstallations;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(result) = MACOS_GIT_FIXTURE.with(|slot| {
+            let fixture = slot.borrow();
+            let (root, anchor) = fixture.as_ref()?;
+            path.starts_with(root).then(|| {
+                anchor.verify_git_caller_installation(
+                    path,
+                    invoking_uid,
+                    &GitCallerInstallations {
+                        homebrew_cellars: &[
+                            &root.join("homebrew/Cellar/git"),
+                            &root.join("usr/local/Cellar/git"),
+                        ],
+                        applications: &root.join("Applications"),
+                    },
+                )
+            })
+        }) {
+            return result;
+        }
+        #[cfg(target_os = "macos")]
+        return aft_net::local_secret::trusted_binary::verify_git_caller_installation(
+            path,
+            invoking_uid,
+            &GitCallerInstallations {
+                homebrew_cellars: &[
+                    Path::new("/opt/homebrew/Cellar/git"),
+                    Path::new("/usr/local/Cellar/git"),
+                ],
+                applications: Path::new("/Applications"),
+            },
+        );
+    }
+    protected
+}
+
+#[cfg(any(all(target_os = "macos", feature = "test-support"), all(test, unix)))]
+thread_local! {
+    static MACOS_GIT_FIXTURE: std::cell::RefCell<Option<(PathBuf, TestTrustAnchor)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(all(target_os = "macos", feature = "test-support"), all(test, unix)))]
+#[doc(hidden)]
+pub fn with_git_caller_fixture<R>(root: &Path, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(PathBuf, TestTrustAnchor)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MACOS_GIT_FIXTURE.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let root = root.canonicalize().unwrap();
+    let anchor = TestTrustAnchor::new(&root).unwrap();
+    let _restore = Restore(MACOS_GIT_FIXTURE.with(|slot| slot.replace(Some((root, anchor)))));
+    run()
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn macos_git_caller_exception_enabled(
+    plan: &crate::sandbox_spawn::SpawnPlan,
+    program: Program,
+) -> bool {
+    use crate::{config::SandboxMode, sandbox_spawn::SpawnPlan};
+    program == Program::Git
+        && (plan.local_secret_without_sandbox()
+            || matches!(plan.policy(), SpawnPlan::Launcher { profile, .. }
+            if matches!(profile.mode, SandboxMode::Credentials | SandboxMode::Standard)))
+}
+
+pub(crate) fn verify_source_git(
+    path: &Path,
+    invoking_uid: u32,
+    plan: &crate::sandbox_spawn::SpawnPlan,
+) -> Result<TrustedBinary, Refusal<'static>> {
+    if plan.local_secret_without_sandbox() {
+        return verify_path_for_plan(path, invoking_uid, plan, Program::Git);
+    }
+    let image = verify_path_for_plan_inner(path, invoking_uid, plan, Program::Git, false)?;
+    // The system stub dispatches into the selected developer directory, which
+    // need not be protected from the calling command.
+    if cfg!(target_os = "macos") && image.path() == Path::new("/usr/bin/git") {
+        return Err(unverified(Program::Git));
+    }
+    Ok(image)
+}
+
+fn verify_path_for_plan_inner(
+    path: &Path,
+    invoking_uid: u32,
+    plan: &crate::sandbox_spawn::SpawnPlan,
+    program: Program,
+    allow_caller_exceptions: bool,
+) -> Result<TrustedBinary, Refusal<'static>> {
     let strict = plan.local_secret_strict_trust();
-    let homebrew = matches!(program, Program::Git | Program::Ssh)
+    let homebrew = allow_caller_exceptions
+        && (program == Program::Ssh || program == Program::Git && !cfg!(target_os = "macos"))
         && path.canonicalize().ok().is_some_and(|path| {
             homebrew_exception(&path, plan, trust_user_owned_homebrew_without_sandbox())
         });
@@ -84,10 +180,22 @@ pub(crate) fn resolve_for_plan(
     plan: &crate::sandbox_spawn::SpawnPlan,
     program: Program,
 ) -> Result<TrustedBinary, Refusal<'static>> {
+    resolve_for_plan_with_candidate(name, path, cwd, invoking_uid, plan, program)
+        .map_err(|(_, refusal)| refusal)
+}
+
+pub(crate) fn resolve_for_plan_with_candidate(
+    name: &OsStr,
+    path: &OsStr,
+    cwd: &Path,
+    invoking_uid: u32,
+    plan: &crate::sandbox_spawn::SpawnPlan,
+    program: Program,
+) -> Result<TrustedBinary, (Option<PathBuf>, Refusal<'static>)> {
     let path = std::env::join_paths(std::env::split_paths(path).filter(|path| path.is_absolute()))
-        .map_err(|_| unverified(program))?;
+        .map_err(|_| (None, unverified(program)))?;
     // Preserve first-match refusal: admission failure must not select another Git.
-    resolve_with(
+    resolve_with_candidate(
         name,
         &path,
         cwd,
@@ -180,6 +288,85 @@ mod tests {
     fn uid() -> u32 {
         unsafe { libc::geteuid() }
     }
+
+    #[test]
+    fn macos_git_caller_trust_is_limited_to_the_installations_and_plans() {
+        use crate::{config::SandboxMode, sandbox_spawn::SpawnPlan};
+        use std::{fs, os::unix::fs::symlink};
+
+        let directory = fixture();
+        let root = directory.path().canonicalize().unwrap();
+        let mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let executable = |relative: &str| {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            mode(&path, 0o775);
+            path
+        };
+        let cellar = root.join("homebrew/Cellar");
+        let git = executable("homebrew/Cellar/git/2.52/bin/git");
+        let helper = executable("homebrew/Cellar/git/2.52/libexec/git-core/git-remote-https");
+        let intel = executable("usr/local/Cellar/git/2.52/bin/git");
+        let xcode = executable("Applications/Xcode_26.1.app/Contents/Developer/usr/bin/git");
+        let other_bundle = executable("Applications/NotXcode.app/Contents/Developer/usr/bin/git");
+        let other_prefix = executable("homebrew-evil/Cellar/git/2.52/bin/git");
+        let other_formula = executable("homebrew/Cellar/git-evil/2.52/bin/git");
+        let bin = root.join("homebrew/bin");
+        fs::create_dir(&bin).unwrap();
+        mode(&bin, 0o775);
+        mode(&cellar, 0o775);
+        mode(&root.join("Applications"), 0o775);
+        let link = bin.join("git");
+        let outside = bin.join("outside");
+        symlink(&git, &link).unwrap();
+        symlink(&xcode, &outside).unwrap();
+        let credentials = plan_for_test(SandboxMode::Credentials, &root);
+        let standard = plan_for_test(SandboxMode::Standard, &root);
+        let off = plan_for_test(SandboxMode::Off, &root);
+        let strict = readonly_test_plan(&root);
+
+        with_git_caller_fixture(&root, || {
+            for plan in [&credentials, &standard, &off, &SpawnPlan::Unsandboxed] {
+                for path in [&link, &helper, &intel, &xcode] {
+                    assert!(
+                        verify_path_for_plan(path, uid(), plan, Program::Git).is_ok(),
+                        "{path:?} {plan:?}"
+                    );
+                    assert!(
+                        verify_path_for_plan(path, uid(), plan, Program::Ssh).is_err(),
+                        "{path:?} {plan:?}"
+                    );
+                }
+                for path in [&other_bundle, &other_prefix, &other_formula, &outside] {
+                    assert!(
+                        verify_path_for_plan(path, uid(), plan, Program::Git).is_err(),
+                        "{path:?} {plan:?}"
+                    );
+                }
+            }
+            for path in [&git, &cellar, &bin] {
+                mode(path, 0o777);
+                assert!(
+                    verify_path_for_plan(&link, uid(), &standard, Program::Git).is_err(),
+                    "world-writable {path:?}"
+                );
+                mode(path, 0o775);
+            }
+            if uid() != 0 {
+                assert!(verify_path_for_plan(&link, uid() + 1, &standard, Program::Git).is_err());
+            }
+            assert!(verify_path_for_plan(&link, uid(), &strict, Program::Git).is_err());
+            for path in [&git, &cellar, &bin] {
+                mode(path, 0o755);
+            }
+            assert!(verify_path_for_plan(&link, uid(), &strict, Program::Git).is_ok());
+            assert!(verify_source_git(&link, uid(), &standard).is_err());
+        });
+    }
+
     #[test]
     fn local_secret_trust_requires_complete_strict_policy_or_a_protected_installation() {
         use crate::sandbox_spawn::SpawnPlan;

@@ -118,6 +118,29 @@ fn a_refused_limit_counts_as_the_strictest_one() {
     assert_eq!(config.sandbox.profile.head, SandboxMode::Credentials);
 }
 
+/// In a served view: a setting of the file that the service left out.
+const LEFT_OUT: &str = "<left out>";
+
+/// The view with these settings, without the ones that are [`LEFT_OUT`].
+fn served_view(mut effective: Value, status: ConfigStatus) -> ConfigView {
+    let mut left_out = Vec::new();
+    effective.as_object_mut().unwrap().retain(|name, value| {
+        let used = value != LEFT_OUT;
+        if !used {
+            left_out.push(subc_protocol::config::ConfigLeftOut::new(
+                format!("/{name}"),
+                subc_protocol::config::ConfigLayer::User,
+                subc_protocol::config::left_out_codes::UNKNOWN,
+                "This version doesn't know this setting, so it isn't used.",
+            ));
+        }
+        used
+    });
+    let mut view = ConfigView::new(0, effective, Default::default(), vec![], status);
+    view.left_out = left_out;
+    view
+}
+
 /// A service that answers `config.get` from `views` in order, `None` standing
 /// for a refused file.
 async fn start(
@@ -221,13 +244,7 @@ async fn start_with(
                         FrameType::Response,
                         corr,
                         json!(ConfigGetReply::new(
-                            Some(ConfigView::new(
-                                0,
-                                effective,
-                                Default::default(),
-                                vec![],
-                                ConfigStatus::Unstamped
-                            )),
+                            Some(served_view(effective, ConfigStatus::Unstamped)),
                             None,
                         )),
                     ),
@@ -327,6 +344,65 @@ async fn old_names_are_rewritten_and_the_service_is_asked_again() {
         ]
     );
     assert_eq!(asked[4], "config.get");
+}
+
+/// A newer service doesn't refuse the file for an old name. It uses the rest,
+/// and the setting would silently have its standard value.
+#[tokio::test]
+async fn old_names_that_the_service_leaves_out_are_rewritten() {
+    let (dir, path) = file(r#"{"semantic_search": false, "format_on_edit": true}"#);
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let _storage = crate::test_env::without_storage_override();
+    std::env::set_var("AFT_STORAGE_DIR", &data);
+    let views = vec![
+        Some(json!({"format_on_edit": true, "semantic_search": LEFT_OUT})),
+        Some(json!({"format_on_edit": true, "indexes": {"semantic": false}})),
+    ];
+    let (session, ctx, asked) = start(&path, Some(false), views).await;
+    assert!(ctx.config_unpinned().format_on_edit);
+    assert!(!ctx.config_unpinned().indexes.semantic);
+    assert_eq!(health(&session), None);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("semantic_search") && text.contains("indexes"),
+        "{text}"
+    );
+    assert_eq!(asked[..3], ["config.declare", "config.get", "config.get"]);
+}
+
+#[tokio::test]
+async fn a_setting_that_the_service_leaves_out_is_named() {
+    let text = r#"{"my_note": 1, "format_on_edit": true}"#;
+    let (_dir, path) = file(text);
+    let views = vec![Some(json!({"format_on_edit": true, "my_note": LEFT_OUT}))];
+    let (session, ctx, _) = start(&path, Some(false), views).await;
+    assert!(ctx.config_unpinned().format_on_edit);
+    assert!(health(&session).unwrap().contains(": my_note."));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
+/// An old name counts without a rewrite, too: in a write-protected folder, or
+/// when somebody writes it while AFT runs. With approval on, AFT takes the view
+/// and leaves the file alone.
+#[tokio::test]
+async fn a_left_out_old_name_counts_only_while_approval_is_off() {
+    let text = r#"{"semantic_search": false, "format_on_edit": true}"#;
+    let (_dir, path) = file(text);
+    let file = path.to_str().unwrap();
+    let served = json!({"format_on_edit": true, "semantic_search": LEFT_OUT});
+
+    let approved = served_view(served.clone(), ConfigStatus::Active);
+    assert!(!renamed_left_out(&approved, file).await);
+    let unapproved = served_view(served, ConfigStatus::Unstamped);
+    for (view, semantic) in [(approved, true), (unapproved, false)] {
+        let (view, notice) = usable(view, file, &schema()).await;
+        let (_, config) = resolve_user(&view).ok().unwrap();
+        assert_eq!(config.indexes.semantic, semantic);
+        assert!(config.format_on_edit);
+        assert!(notice.is_none());
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 }
 
 #[tokio::test]

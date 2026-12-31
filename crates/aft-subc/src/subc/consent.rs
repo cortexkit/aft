@@ -67,6 +67,7 @@ pub(super) mod expiry;
 mod folder_choice;
 #[cfg(unix)]
 pub(super) mod password;
+pub(crate) mod person_stop;
 #[path = "card_presence.rs"]
 pub(super) mod presence;
 #[path = "sandbox_escape.rs"]
@@ -349,6 +350,10 @@ pub trait ConsentTransport: Send + Sync {
         Box::pin(async { false })
     }
 
+    fn supports_person_stopped(&self, _timeout: Duration) -> presence::CapabilityFuture {
+        Box::pin(async { false })
+    }
+
     /// Whether Cingulate itself decides which everyday cards need a check.
     fn owns_card_check_setting(&self, _timeout: Duration) -> presence::CapabilityFuture {
         Box::pin(async { false })
@@ -386,6 +391,10 @@ pub trait ConsentTransport: Send + Sync {
                 "no idle withdrawal transport".into(),
             ))
         })
+    }
+
+    fn withdraw_idle_person_stopped(&self, id: String, timeout: Duration) -> ConsentFuture {
+        self.withdraw_idle(id, timeout)
     }
 }
 
@@ -1050,6 +1059,18 @@ impl ConsentTransport for SharedSubcConsent {
         })
     }
 
+    fn supports_person_stopped(&self, timeout: Duration) -> presence::CapabilityFuture {
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            tokio::time::timeout(timeout, transport.cingulate())
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                .is_some_and(person_stop::advertised)
+        })
+    }
+
     fn call_with_receipt(&self, call: ConsentCall, receipt: ConsentReceipt) -> ConsentFuture {
         Box::pin(Arc::clone(&self.0).send_with_receipt(call, Some(receipt)))
     }
@@ -1068,12 +1089,29 @@ impl ConsentTransport for SharedSubcConsent {
     }
 
     fn withdraw_idle(&self, id: String, timeout: Duration) -> ConsentFuture {
+        self.withdraw_idle_with_reason(id, timeout, false)
+    }
+
+    fn withdraw_idle_person_stopped(&self, id: String, timeout: Duration) -> ConsentFuture {
+        self.withdraw_idle_with_reason(id, timeout, true)
+    }
+}
+
+impl SharedSubcConsent {
+    fn withdraw_idle_with_reason(
+        &self,
+        id: String,
+        timeout: Duration,
+        person_stopped: bool,
+    ) -> ConsentFuture {
+        let this = Self(Arc::clone(&self.0));
         let transport = Arc::clone(&self.0);
         Box::pin(async move {
+            let params = person_stop::params(&this, &id, person_stopped, timeout).await;
             transport
                 .on_own_runtime(expiry::withdraw_on_own_route(
                     Arc::clone(&transport),
-                    id,
+                    params,
                     timeout,
                 ))
                 .await
@@ -1677,6 +1715,10 @@ pub struct SettlementFlight {
     pub key: AskKey,
     member: Arc<()>,
     group: Arc<SettlementGroup>,
+    route: RouteChannel,
+    corr: u64,
+    person_stopped: AtomicBool,
+    executor: std::sync::Weak<Executor>,
 }
 
 /// Members retain the result while they overlap, even after its publisher exits.
@@ -1703,6 +1745,10 @@ impl SettlementOwner {
                 args_hash: args_hash(&call.identity, &call.tool, &call.arguments),
             },
             member: Arc::new(()),
+            route: call.route,
+            corr: call.corr,
+            person_stopped: AtomicBool::new(false),
+            executor: Arc::downgrade(&call.executor),
             group: Arc::new(SettlementGroup {
                 owner: StdMutex::new(None),
                 settled: AtomicBool::new(false),
@@ -3055,16 +3101,26 @@ async fn stop_wait(
     elicitation: &str,
     reason: WaitStop,
     retry: &AtomicBool,
+    flight: &SettlementFlight,
 ) -> Hold {
     match reason {
         WaitStop::Signal(Stop::Detach) => Hold::Abandoned,
         WaitStop::Signal(Stop::Withdraw) => {
+            if person_stop::waiting_elsewhere(flight) {
+                return Hold::Abandoned;
+            }
             // If an answer is claimed as the call stops, leave it available
             // for a retry, except for an escape whose token ends with the call.
             if !sandbox_escape::is_escape(&prep.grant) {
                 retry.store(true, Ordering::SeqCst);
             }
-            withdraw(call, prep, elicitation).await;
+            withdraw_card(
+                call,
+                prep,
+                elicitation,
+                flight.person_stopped.load(Ordering::Acquire),
+            )
+            .await;
             Hold::Abandoned
         }
         WaitStop::Signal(Stop::RunEnded) => {
@@ -3137,17 +3193,28 @@ fn consent_call(
 /// Take the card back because its call ended. The person may have answered it
 /// just before; that answer is kept for a repeat of the call, or saved.
 async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
+    withdraw_card(call, prep, elicitation, false).await;
+}
+
+async fn withdraw_card(call: &HeldCall, prep: &Prepared, elicitation: &str, person_stopped: bool) {
     let offer = sandbox_escape::refuse_for_withdrawal(call, &prep.grant);
     let mut reply = Err(ConsentError::Unavailable(
         "no consent transport is connected".into(),
     ));
     if let Some(transport) = transport() {
+        let params = person_stop::params(
+            transport.as_ref(),
+            elicitation,
+            person_stopped,
+            UNARY_TIMEOUT,
+        )
+        .await;
         reply = transport
             .call(consent_call(
                 call,
                 prep,
                 "consent.withdraw",
-                json!({"elicitation_id": elicitation}),
+                params,
                 UNARY_TIMEOUT,
             ))
             .await;
@@ -3195,6 +3262,11 @@ async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
     if sandbox_escape::is_escape(&prep.grant) {
         if let Ok(record) = &reply {
             sandbox_escape::save_withdrawn(call, prep, elicitation, offer, record).await;
+        }
+        if person_stopped && reply.is_err() && call.ledger_key.is_some() {
+            // The ledger marked this card before waking the live waiter. Keep
+            // its row so the sweep can retry a withdrawal Approvals did not answer.
+            return;
         }
         discard(call, prep).await;
     } else {
@@ -3535,7 +3607,7 @@ pub async fn hold(
                 reply = &mut awaited => break Some(reply),
                 _ = tokio::time::sleep(SIGNAL_POLL) => {
                     if let Some(reason) = wait_stop(call, route_hold, settled_received.load(Ordering::SeqCst)) {
-                        return stop_wait(call, &prep, &elicitation, reason, &retry_after_deadline).await;
+                        return stop_wait(call, &prep, &elicitation, reason, &retry_after_deadline, flight).await;
                     }
                     if Instant::now() >= deadline {
                         let received_settlement = settled_received.load(Ordering::SeqCst);
@@ -3579,13 +3651,13 @@ pub async fn hold(
                 biased;
                 _ = tokio::time::sleep_until(deadline.into()) => {
                     if let Some(reason) = wait_stop(call, route_hold, false) {
-                        return stop_wait(call, &prep, &elicitation, reason, &retry_after_deadline).await;
+                        return stop_wait(call, &prep, &elicitation, reason, &retry_after_deadline, flight).await;
                     }
                     break;
                 }
                 stop = backoff.pause(|| wait_stop(call, route_hold, false)) => {
                     if let Some(reason) = stop {
-                        return stop_wait(call, &prep, &elicitation, reason, &retry_after_deadline).await;
+                        return stop_wait(call, &prep, &elicitation, reason, &retry_after_deadline, flight).await;
                     }
                 }
             }

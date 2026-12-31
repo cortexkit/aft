@@ -208,7 +208,7 @@ impl SealedTextConsent {
     pub async fn withdraw(&self, elicitation_id: &str) -> crate::local_secret::cards::Withdrawal {
         let stamp =
             crate::local_secret::cards::AuthorizationStamp::from(self.context.scope.stamp());
-        self.withdraw_in_scope(&stamp, elicitation_id).await
+        self.withdraw_in_scope(&stamp, elicitation_id, false).await
     }
 
     /// Startup recovery must use the recorded authorization, never the new
@@ -217,7 +217,15 @@ impl SealedTextConsent {
         &self,
         card: &crate::local_secret::cards::PendingCard,
     ) -> crate::local_secret::cards::Withdrawal {
-        self.withdraw_in_scope(&card.scope, &card.elicitation_id)
+        self.withdraw_in_scope(&card.scope, &card.elicitation_id, false)
+            .await
+    }
+
+    pub(crate) async fn withdraw_person_stopped(
+        &self,
+        card: &crate::local_secret::cards::PendingCard,
+    ) -> crate::local_secret::cards::Withdrawal {
+        self.withdraw_in_scope(&card.scope, &card.elicitation_id, true)
             .await
     }
 
@@ -225,13 +233,21 @@ impl SealedTextConsent {
         &self,
         stamp: &crate::local_secret::cards::AuthorizationStamp,
         elicitation_id: &str,
+        person_stopped: bool,
     ) -> crate::local_secret::cards::Withdrawal {
         use crate::local_secret::cards::Withdrawal;
+        let params = super::person_stop::params(
+            self.transport.as_ref(),
+            elicitation_id,
+            person_stopped,
+            SECRET_CONSENT_TIMEOUT,
+        )
+        .await;
         match self
             .call_in_scope(
                 stamp.selector(),
                 "consent.withdraw",
-                crate::local_secret::sealed_text::release_params(elicitation_id),
+                params,
                 SECRET_CONSENT_TIMEOUT,
             )
             .await

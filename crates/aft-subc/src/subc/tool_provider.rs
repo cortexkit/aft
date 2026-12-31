@@ -2051,6 +2051,7 @@ enum Custody {
         /// The scope's owner named no carrier and is treated as the carrier;
         /// finding no record of its own is then a refusal, not `unknown_call`.
         owner_as_carrier: bool,
+        person_stopped: bool,
         /// A call under this key that still waits for its turn in its step.
         waiter: Option<super::step_order::LedgerCall>,
     },
@@ -2091,8 +2092,10 @@ fn custody_request(
     let arguments = || body.get("arguments").cloned().unwrap_or_else(|| json!({}));
     match op {
         "tool.withdraw" => {
+            let mut body = body.clone();
+            super::person_stop::ignore_unknown_reason(&mut body);
             let request: cortexkit_role_tool_provider::call::ToolCallRequest =
-                serde_json::from_value(body.clone())
+                serde_json::from_value(body)
                     .map_err(|error| errors::invalid_request("arguments", error.to_string()))?;
             let arguments = parse_withdraw_request(&request)?;
             let caller = route_principal(identity);
@@ -2108,6 +2111,7 @@ fn custody_request(
                     CarrierResolution::OwnerAsCarrier(owner) => (owner, true),
                 };
             Ok(Custody::Withdraw {
+                person_stopped: arguments.is_person_stop(),
                 key: crate::db::call_ledger::Key {
                     carrier,
                     call_key: arguments.call_key,
@@ -2136,6 +2140,7 @@ struct WithdrawKill {
     key: crate::db::call_ledger::Key,
     task: String,
     body: Vec<u8>,
+    person_stopped: bool,
 }
 
 /// The refusal for a withdraw whose running call is not yet confirmed
@@ -2179,7 +2184,10 @@ fn kill_withdrawn_call(
     if ctx.bash_background().holds_task(&kill.task) {
         // The ledger lock must not be held here: killing persists the task's
         // terminal state through the same `aft.db` connection.
-        if let Err(error) = ctx.bash_background().kill_withdrawn(&kill.task) {
+        if let Err(error) = ctx
+            .bash_background()
+            .kill_withdrawn(&kill.task, kill.person_stopped)
+        {
             log::warn!("withdrawn call task {} was not killed: {error}", kill.task);
             return Err(withdraw_not_confirmed());
         }
@@ -2244,6 +2252,7 @@ fn run_custody(
         Custody::Withdraw {
             key,
             owner_as_carrier,
+            person_stopped,
             waiter,
         } => {
             let found = {
@@ -2260,6 +2269,7 @@ fn run_custody(
                         digest: &call.digest,
                         scope: call.scope.as_ref(),
                     }),
+                    person_stopped,
                 )
                 .map_err(|error| unavailable(error.to_string()))?;
                 *new_step_record = inserted;
@@ -2289,7 +2299,12 @@ fn run_custody(
                             kill_elsewhere: None,
                         });
                     };
-                    let kill = WithdrawKill { key, task, body };
+                    let kill = WithdrawKill {
+                        key,
+                        task,
+                        body,
+                        person_stopped,
+                    };
                     // A codemode program's shell calls run on its head's root,
                     // which may differ from the root its own route is bound
                     // to; their tasks are then in the head root's registry.
@@ -3224,6 +3239,13 @@ impl LedgerEdge {
         let custodian = route_principal(&identity);
         let stamp = identity.scope.as_ref().map(ledger_scope);
         let mut claims = Vec::new();
+        let person_stopped = matches!(
+            &custody,
+            Custody::Withdraw {
+                person_stopped: true,
+                ..
+            }
+        );
         if let Custody::Withdraw { key, waiter, .. } = &mut custody {
             if !self.has_live_key(key, None, &metrics.step_order) {
                 claims = metrics
@@ -3343,7 +3365,7 @@ impl LedgerEdge {
                         }
                     }
                     if let Some(key) = reply.withdrawn_key {
-                        edge.end_withdrawn_held_calls(&key, "withdrawn");
+                        edge.end_withdrawn_held_calls(&key, "withdrawn", person_stopped);
                     }
                     let body =
                         match tool_dispatch::harness_display::replay_policy(&executor, &identity)
@@ -3797,7 +3819,12 @@ impl LedgerEdge {
     /// withdrawn call. The frame loop removes the call's pending question
     /// and answers the request `not_started`; a request whose question is not
     /// filed yet is marked, and answered when the frame loop reaches it.
-    fn end_withdrawn_held_calls(&self, key: &crate::db::call_ledger::Key, reason: &'static str) {
+    fn end_withdrawn_held_calls(
+        &self,
+        key: &crate::db::call_ledger::Key,
+        reason: &'static str,
+        person_stopped: bool,
+    ) {
         let requests: Vec<_> = self
             .calls
             .lock()
@@ -3819,7 +3846,11 @@ impl LedgerEdge {
                 route.channel,
                 route.epoch,
                 corr,
-                Vec::new(),
+                if person_stopped {
+                    super::person_stop::PERSON_STOPPED.as_bytes().to_vec()
+                } else {
+                    Vec::new()
+                },
             ) {
                 Ok(frame) => {
                     let _ = self.ready.send(super::DecodedFrame {
@@ -3842,7 +3873,7 @@ impl LedgerEdge {
     /// scope_ended: the scope ended, not the caller's decision to withdraw.
     pub(super) fn scope_ended(&self, keys: &[crate::db::call_ledger::Key]) {
         for key in keys {
-            self.end_withdrawn_held_calls(key, "scope_ended");
+            self.end_withdrawn_held_calls(key, "scope_ended", false);
         }
     }
 
@@ -12734,7 +12765,16 @@ mod ledger_terminal_tests {
             panic!("a running linked call must name its task to kill");
         };
         assert!(!ctx.bash_background().holds_task(&task));
-        (dir, ctx, WithdrawKill { key, task, body })
+        (
+            dir,
+            ctx,
+            WithdrawKill {
+                key,
+                task,
+                body,
+                person_stopped: false,
+            },
+        )
     }
 
     #[cfg(unix)]
@@ -12998,6 +13038,7 @@ mod ledger_terminal_tests {
             key: key.clone(),
             task: kill_task,
             body,
+            person_stopped: false,
         };
         assert!(!ctx.bash_background().holds_task(task));
         let refused = kill_withdrawn_call(&ctx, &kill).expect_err("no registry holds the task");
