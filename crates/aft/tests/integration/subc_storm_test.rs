@@ -1171,9 +1171,9 @@ fn subc_storm_slow_config_read_does_not_delay_bind_ack() {
 }
 
 #[test]
-fn subc_storm_detach_rebind_replays_completion_and_preserves_bash_task() {
+fn subc_storm_detach_rebind_preserves_bash_task_for_watch() {
     subc_bridge_test::run_subc_bridge_test_with_dispatch_and_lifecycle_probe(
-        "subc_storm_detach_rebind_replays_completion_and_preserves_bash_task",
+        "subc_storm_detach_rebind_preserves_bash_task_for_watch",
         Duration::from_secs(120),
         drive_detach_rebind_daemon,
         |_, _, _| {},
@@ -1734,10 +1734,6 @@ async fn drive_slow_config_read_daemon(input: FakeDaemonInput) {
 }
 
 async fn drive_detach_rebind_daemon(input: FakeDaemonInput) {
-    // The lifecycle probe enables the route-detach delay only for this test
-    // scenario. It makes an eager rebind race ahead of recording a completion
-    // for replay, so the awaited events verify ordering without transport timing.
-    let _detach_delay = EnvGuard::set("AFT_TEST_SUBC_ROUTE_DETACH_DELAY_MS", "200");
     let session = subc_bridge_test::open_fake_daemon_session(input).await;
     let root = session.root1.clone();
     let gate = tempfile::tempdir().expect("detach/rebind bash gate");
@@ -1747,15 +1743,12 @@ async fn drive_detach_rebind_daemon(input: FakeDaemonInput) {
         &release.0,
         "storm-task-done",
     );
-    let state = Arc::clone(&session.state);
-    let executor = Arc::clone(&session.executor);
     let mut lifecycle_events = session
         .lifecycle_events
         .expect("detach/rebind lifecycle probe installed");
     let (tx, mut rx) = start_io(session.stream);
     let mut corr = 3_000_u64;
     const SESSION: &str = "restart-session";
-    const RELIABLE_TASK: &str = "restart-reliable-completion";
 
     send_bind(
         &tx,
@@ -1778,31 +1771,12 @@ async fn drive_detach_rebind_daemon(input: FakeDaemonInput) {
     let launch = expect_tool_response_or_watchdog(&mut rx, corr).await;
     let task_id = launch["task_id"].as_str().expect("task_id").to_string();
 
-    corr += 1;
-    send_tool(
-        &tx,
-        1,
-        corr,
-        "subc_test_defer_bash_completed",
-        json!({ "task_id": RELIABLE_TASK, "session_id": SESSION }),
-    );
-    expect_tool_response_or_watchdog(&mut rx, corr).await;
     send_route_goodbye(&tx, 1, corr + 10);
     expect_lifecycle_event(
         &mut lifecycle_events,
         SubcLifecycleEvent::RouteDetached {
             route_channel: 1,
             route_epoch: 1,
-            session_id: SESSION.to_string(),
-        },
-    )
-    .await;
-
-    state.release_deferred_pushes();
-    expect_lifecycle_event(
-        &mut lifecycle_events,
-        SubcLifecycleEvent::ReliableCompletionRetained {
-            task_id: RELIABLE_TASK.to_string(),
             session_id: SESSION.to_string(),
         },
     )
@@ -1818,20 +1792,21 @@ async fn drive_detach_rebind_daemon(input: FakeDaemonInput) {
         storm_project_config(false, false, false, 0),
     );
     expect_ack_or_watchdog(&mut rx, corr).await;
-    expect_lifecycle_event(
-        &mut lifecycle_events,
-        SubcLifecycleEvent::ReliableCompletionReplayed {
-            route_channel: 2,
-            route_epoch: 1,
-            task_id: RELIABLE_TASK.to_string(),
-            session_id: SESSION.to_string(),
-        },
-    )
-    .await;
 
-    // Keep the command alive through detach and rebind, then let it finish.
+    // Keep the command gated until the new route can watch the same task.
     drop(release);
-    wait_for_registered_bash_task(&executor, &root, &task_id, SESSION).await;
+    corr += 1;
+    send_tool(&tx, 2, corr, "bash_watch", json!({ "taskId": task_id }));
+    let completed = expect_tool_response_or_watchdog(&mut rx, corr).await;
+    assert_eq!(completed["status"], "completed", "{completed:?}");
+    assert_eq!(completed["exit_code"], 0, "{completed:?}");
+    assert!(
+        completed["output_preview"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("storm-task-done"),
+        "{completed:?}"
+    );
     send_goodbye_and_wait(&tx).await;
 }
 
@@ -3039,49 +3014,6 @@ pub(super) async fn expect_tool_response_or_watchdog(
             );
             return body.get("structuredContent").cloned().unwrap_or(body);
         }
-    }
-}
-
-async fn wait_for_registered_bash_task(
-    executor: &Executor,
-    root: &Path,
-    task_id: &str,
-    session_id: &str,
-) {
-    let root_id = ProjectRootId::from_path(root).expect("bound restart root id");
-    loop {
-        let ctx = executor
-            .actor_context(&root_id)
-            .expect("rebound route retains its actor context");
-        let storage_dir = ctx.config().storage_dir.clone();
-        let snapshot = ctx
-            .bash_background()
-            .status(
-                task_id,
-                session_id,
-                Some(root),
-                storage_dir.as_deref(),
-                2_048,
-            )
-            .expect("background task remains registered after rebind");
-        if snapshot.info.status.is_terminal() {
-            assert_eq!(
-                snapshot.info.status,
-                aft::bash_background::BgTaskStatus::Completed,
-                "detached background task should complete successfully: {snapshot:?}"
-            );
-            assert_eq!(
-                snapshot.exit_code,
-                Some(0),
-                "detached background task should preserve its successful exit: {snapshot:?}"
-            );
-            assert!(
-                snapshot.output_preview.contains("storm-task-done"),
-                "{snapshot:?}"
-            );
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 

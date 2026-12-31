@@ -71,8 +71,8 @@ fn personal_ask_to_change_pi_keeps_reads_free_but_asks_for_mixed_move() {
         "personal_ask_to_change_pi_keeps_reads_free_but_asks_for_mixed_move",
         Duration::from_secs(60),
         |input| async move {
-            let parent = input.root1.parent().unwrap();
-            let config = parent.join("outside-gh-config");
+            let fixture = tempfile::tempdir_in(input.root1.parent().unwrap()).unwrap();
+            let config = fixture.path().join("outside-gh-config");
             std::fs::create_dir(&config).unwrap();
             let closed_login = config.join("hosts.yml");
             std::fs::write(&closed_login, "closed login marker").unwrap();
@@ -88,7 +88,7 @@ fn personal_ask_to_change_pi_keeps_reads_free_but_asks_for_mixed_move() {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
             bind_personal(&mut stream, &root1, CH, 410, "pi").await;
-            let outside = root1.parent().unwrap().join("approved-content.txt");
+            let outside = fixture.path().join("approved-content.txt");
             let marker = "ordinary outside file";
             std::fs::write(&outside, marker).unwrap();
             send(&mut stream, 411, "read", json!({"path":outside}), None).await;
@@ -154,11 +154,8 @@ fn personal_ask_to_change_deferred_search_and_inspect_cover_inside_and_outside()
             {
                 let channel = CH + index as u16;
                 let corr = 430 + index as u64 * 10;
-                let outside = root
-                    .parent()
-                    .unwrap()
-                    .join(format!("cold-outside-{harness}"));
-                std::fs::create_dir(&outside).unwrap();
+                let fixture = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+                let outside = fixture.path();
                 let local = root.join("inside.rs");
                 let external = outside.join("outside.rs");
                 for path in [&local, &external] {

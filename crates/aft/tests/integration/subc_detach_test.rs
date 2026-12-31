@@ -401,12 +401,11 @@ fn subc_foreign_harness_cannot_observe_or_recover_task() {
             &mut stream,
             ROUTE_CHANNEL,
             40,
-            "bash_notify",
-            json!({ "task_id": task_id, "pattern": "sentinel-stopped" }),
+            "bash_watch",
+            json!({ "taskId": task_id, "pattern": "sentinel-stopped" }),
         )
         .await;
-        let refused_watch =
-            read_tool_response(&mut stream, 40, "foreign async watch refusal").await;
+        let refused_watch = read_tool_response(&mut stream, 40, "foreign watch refusal").await;
         let text = frame_body(&refused_watch);
         assert!(
             tool_result_is_error(&refused_watch)
@@ -442,43 +441,32 @@ fn subc_foreign_harness_cannot_observe_or_recover_task() {
     });
 }
 
-/// The supervisor respawns a module only on a non-zero exit; exit 0 means
-/// "stopped on request" and leaves the module down with no respawn. So the
-/// two ways a daemon connection can end must map to different exit codes:
-/// a channel-0 Goodbye is a stop request (0), a bare EOF is a connection loss
-/// (3). Both arms run the real binary; the second is the control that keeps
-/// the codes provably distinct.
 #[test]
-fn standalone_and_index_take_storage_lease_before_cache_access() {
-    for index in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = temp.path().join("storage");
-        std::fs::create_dir_all(storage.join("retention")).unwrap();
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(storage.join("retention/daemon-use.lock"))
-            .unwrap();
-        lock.try_lock().unwrap();
-        let mut command = Command::new(crate::test_helpers::aft_binary::source_binary());
-        if index {
-            command.arg("index");
-        }
-        let output = command
-            .env("AFT_STORAGE_DIR", &storage)
-            .env("XDG_CONFIG_HOME", temp.path().join("config"))
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("cannot acquire storage lease"),
-            "{output:?}"
-        );
-        assert!(!storage.join("logs").exists());
-    }
+fn index_takes_storage_lease_before_cache_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("storage");
+    std::fs::create_dir_all(storage.join("retention")).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(storage.join("retention/daemon-use.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let output = Command::new(crate::test_helpers::aft_binary::source_binary())
+        .arg("index")
+        .env("AFT_STORAGE_DIR", &storage)
+        .env("XDG_CONFIG_HOME", temp.path().join("config"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot acquire storage lease"),
+        "{output:?}"
+    );
+    assert!(!storage.join("logs").exists());
 }
 
 #[test]
@@ -510,8 +498,19 @@ fn subc_process_storage_lease_covers_configure_loop_and_exit_tail() {
         lock.try_lock().unwrap();
         let listener = write_connection_file(conn.path()).await;
         let conn_path = conn.path().join("subc-connection.json");
-        let mut blocked = ModuleProcess::spawn(&conn_path, config.path(), data.path());
+        let blocked_stderr = data.path().join("storage-busy.stderr");
+        let mut blocked = ModuleProcess::spawn_with_stderr(
+            &conn_path,
+            config.path(),
+            data.path(),
+            Some(&blocked_stderr),
+        );
         assert!(!blocked.wait_for_exit("storage-busy startup").success());
+        let diagnostic = std::fs::read_to_string(blocked_stderr).unwrap();
+        assert!(
+            diagnostic.contains("cannot acquire storage lease"),
+            "{diagnostic}"
+        );
         assert!(
             !storage.join("logs").exists(),
             "binary initialized logging before taking its storage lease"
