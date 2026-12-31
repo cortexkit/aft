@@ -675,6 +675,15 @@ impl<'a> WholeLines<'a> {
             ..Self::indexed(content)
         }
     }
+
+    pub(crate) fn line_at(&self, line: u32) -> Option<&'a [u8]> {
+        // The match already asked for its line, so the line table is built.
+        let starts = self.line_starts.as_ref()?;
+        let index = line.checked_sub(1)? as usize;
+        let start = *starts.get(index)?;
+        let end = starts.get(index + 1).copied().unwrap_or(self.content.len());
+        Some(&self.content[start..end])
+    }
 }
 
 impl ScanLines for WholeLines<'_> {

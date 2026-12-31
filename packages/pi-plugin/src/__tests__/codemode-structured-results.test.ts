@@ -417,6 +417,22 @@ describe("grep and aft_search structured results", () => {
     expect(result.content).toEqual([{ type: "text", text: grepReply.text }]);
   });
 
+  test("a nested document grep preserves its place separately from the line", async () => {
+    const match = {
+      file: "Budget.xlsx",
+      line: 14,
+      column: 8,
+      line_text: "| 12 | Rent |",
+      match_text: "Rent",
+      place: "Budget!B12",
+    };
+    const text = "Budget.xlsx:14: | 12 | Rent | [Budget!B12]";
+    const { tools } = hoisted(() => ({ ...grepReply, matches: [match], text }), { grep: true });
+    const result = await run(tools.get("grep")!, { pattern: "Rent" }, NESTED);
+    expect(result.structuredContent?.matches).toEqual([match]);
+    expect(result.content).toEqual([{ type: "text", text }]);
+  });
+
   test("a byte-capped grep page and its continuation visit each matching line once", async () => {
     const clipped = {
       ...fullMatch,

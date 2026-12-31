@@ -1,0 +1,179 @@
+//! A checkout's disposable map from path stamps to document cache keys. An
+//! entry never grants read access: callers must check the original path first.
+
+mod disk;
+pub mod source;
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
+
+use aft_base::native_stat::NativeStat;
+use aft_documents::{DocumentError, Format};
+use aft_store::{ContentKey, Digest128};
+use serde::{Deserialize, Serialize};
+
+pub const MAX_DOCUMENTS: usize = 20_000;
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct DocumentList {
+    entries: BTreeMap<PathBuf, Entry>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Entry {
+    stamp: NativeStat,
+    observed_ns: u128,
+    identity: DocumentIdentity,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub enum DocumentIdentity {
+    NotDocument,
+    Document {
+        format: Format,
+        version: u32,
+        content: Option<[u8; Digest128::LEN]>,
+        failure: Option<DocumentError>,
+    },
+}
+
+impl DocumentIdentity {
+    pub fn from_content(
+        format: Format,
+        content: ContentKey,
+        failure: Option<DocumentError>,
+    ) -> Self {
+        Self::Document {
+            format,
+            version: format.version(),
+            content: Some(*content.digest().as_bytes()),
+            failure,
+        }
+    }
+
+    pub fn refuse(format: Format, reason: DocumentError) -> Self {
+        Self::Document {
+            format,
+            version: format.version(),
+            content: None,
+            failure: Some(reason),
+        }
+    }
+
+    pub fn content_key(bytes: [u8; Digest128::LEN]) -> ContentKey {
+        ContentKey::from_digest(Digest128::from_bytes(bytes))
+    }
+}
+
+impl DocumentList {
+    /// Missing, damaged and older lists all start with no trusted stamps.
+    pub fn load(cache: &Path, root: &Path) -> Self {
+        disk::load(cache, root).unwrap_or_default()
+    }
+
+    pub fn publish(&self, cache: &Path, root: &Path) -> std::io::Result<()> {
+        disk::publish(self, cache, root)
+    }
+
+    pub fn known(&self, relative: &Path, current: &NativeStat) -> Option<&DocumentIdentity> {
+        let entry = self.entries.get(relative)?;
+        if let DocumentIdentity::Document {
+            format, version, ..
+        } = entry.identity
+        {
+            if version != format.version() {
+                return None;
+            }
+        }
+        entry
+            .stamp
+            .reusable(current, entry.observed_ns)
+            .then_some(&entry.identity)
+    }
+
+    /// Record the path stamp of the opened file, not a fresh stat of the name
+    /// after extraction. The caller must discard the entry if the file changed
+    /// during the read.
+    pub fn insert(&mut self, relative: PathBuf, stamp: NativeStat, identity: DocumentIdentity) {
+        if relative_path(&relative)
+            && (self.entries.len() < MAX_DOCUMENTS || self.entries.contains_key(&relative))
+        {
+            self.entries.insert(
+                relative,
+                Entry {
+                    stamp,
+                    observed_ns: SystemTime::UNIX_EPOCH
+                        .elapsed()
+                        .unwrap_or_default()
+                        .as_nanos(),
+                    identity,
+                },
+            );
+        }
+    }
+
+    pub fn remove(&mut self, relative: &Path) -> bool {
+        self.entries.remove(relative).is_some()
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|path, _| keep(path));
+        self.entries.len() != before
+    }
+}
+
+fn relative_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_list_drops_changed_and_damaged_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let cache = temp.path().join("cache");
+        std::fs::create_dir(&root).unwrap();
+        let relative = Path::new("notes.docx");
+        let file = root.join(relative);
+        std::fs::write(&file, b"before").unwrap();
+        let stamp = NativeStat::read(&file).unwrap();
+        let content = ContentKey::of(b"before");
+        let mut list = DocumentList::default();
+        list.insert(
+            relative.to_owned(),
+            stamp.clone(),
+            DocumentIdentity::from_content(Format::Word, content, None),
+        );
+        list.publish(&cache, &root).unwrap();
+        let restored = DocumentList::load(&cache, &root);
+        assert_eq!(restored.entries.len(), 1);
+        if stamp.reuse_supported {
+            assert!(
+                matches!(restored.known(relative, &stamp), Some(DocumentIdentity::Document { content: Some(key), .. }) if DocumentIdentity::content_key(*key) == content)
+            );
+        }
+        aft_base::file_identity::replace_keeping_times(&file, b"after!");
+        let replaced = NativeStat::read(&file).unwrap();
+        assert!(restored.known(relative, &replaced).is_none());
+
+        let list_file = std::fs::read_dir(cache.join("documents/lists"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut bytes = std::fs::read(&list_file).unwrap();
+        let last = bytes.last_mut().unwrap();
+        *last ^= 1;
+        std::fs::write(&list_file, bytes).unwrap();
+        assert!(DocumentList::load(&cache, &root).entries.is_empty());
+    }
+}

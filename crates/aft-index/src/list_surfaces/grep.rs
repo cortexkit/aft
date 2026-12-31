@@ -190,7 +190,8 @@ pub fn build_grep_envelope(data: &Value) -> Option<ListEnvelope> {
     let truncated = data
         .get("truncated")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || data["documents_over_limit"].as_u64().unwrap_or(0) > 0;
     let walk_truncated = data
         .get("walk_truncated")
         .and_then(Value::as_bool)
@@ -200,7 +201,9 @@ pub fn build_grep_envelope(data: &Value) -> Option<ListEnvelope> {
         || data
             .get("scan_deadline_reached")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(false)
+        || data["documents_pending"].as_u64().unwrap_or(0) > 0
+        || data["document_walk_incomplete"].as_bool().unwrap_or(false);
     let skipped_foreign_mounts = data
         .get("skipped_foreign_mounts")
         .and_then(Value::as_u64)

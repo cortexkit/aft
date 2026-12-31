@@ -31,7 +31,7 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("delete", ToolVersion::new(1, 1, 0)),
     ("edit", ToolVersion::new(1, 1, 1)),
     ("glob", ToolVersion::new(1, 1, 0)),
-    ("grep", ToolVersion::new(1, 1, 0)),
+    ("grep", ToolVersion::new(1, 2, 0)),
     ("inspect", ToolVersion::new(1, 3, 0)),
     ("move", ToolVersion::new(1, 1, 0)),
     ("outline", ToolVersion::new(1, 3, 0)),

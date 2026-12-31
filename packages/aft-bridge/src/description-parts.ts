@@ -10,6 +10,9 @@ export type DescriptionPart =
 /** Maps a stock tool key to its offered spelling, or undefined if not offered. */
 export type DescriptionNames = (tool: string) => string | undefined;
 
+export const GREP_DOCUMENTS_DESCRIPTION =
+  " Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.";
+
 export function toolName(tool: string, article = false): DescriptionPart {
   return article ? { tool, article } : { tool };
 }

@@ -840,6 +840,8 @@ pub struct GrepMatch {
     /// Byte length of the whole matched text when the scan kept only what the
     /// grep tool prints of it.
     pub match_full_bytes: Option<usize>,
+    /// Where this line stands in an extracted document, not its raw file bytes.
+    pub place: Option<String>,
 }
 
 impl GrepMatch {
@@ -858,6 +860,7 @@ impl GrepMatch {
             line_text,
             match_text,
             match_full_bytes: None,
+            place: None,
         }
     }
 }
@@ -2065,6 +2068,7 @@ impl SearchIndexSnapshot {
                 line_text: matched.line_text,
                 match_text: matched.match_text,
                 match_full_bytes: matched.match_full_bytes,
+                place: None,
             })
             .collect();
 

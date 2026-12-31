@@ -193,6 +193,7 @@ fn is_entry(name: &str, shard: &str) -> bool {
 }
 
 fn trim(root: &PinnedDir, budget: u64) -> io::Result<()> {
+    crate::list_storage::remove_missing_roots(root);
     let mut total = 0u64;
     let mut entries = Vec::new();
     for shard in root.list_names()? {

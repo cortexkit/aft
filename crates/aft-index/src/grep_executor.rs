@@ -14,6 +14,7 @@ pub(crate) const NO_FILES_IN_SCOPE_NOTE: &str =
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 
+pub mod documents;
 #[doc(hidden)]
 pub mod git_exclude;
 pub(crate) mod merge;
@@ -3850,6 +3851,7 @@ impl FallbackScan {
             line_text,
             match_text,
             match_full_bytes,
+            place: None,
         });
         MatchVisit::Recorded { next_line_start }
     }

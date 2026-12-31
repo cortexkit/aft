@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
   type DescriptionParts,
+  GREP_DOCUMENTS_DESCRIPTION,
   needsTools,
   reachesNetworkShare,
   renderDescription,
@@ -163,6 +164,7 @@ export const GREP_DESCRIPTION_PARTS: DescriptionParts = [
   "Search file contents using regular expressions. Returns matching lines with file paths and line numbers",
   needsTools("read", [" (no surrounding context lines — use `", toolName("read"), "` for that)"]),
   ". Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+  GREP_DOCUMENTS_DESCRIPTION,
 ];
 
 export function searchTools(ctx: PluginContext): Record<string, ToolDefinition> {

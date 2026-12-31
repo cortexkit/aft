@@ -53,6 +53,7 @@ const GrepMatch = Type.Object({
   line_text: Type.String(),
   line_window: Type.Optional(Type.String()),
   match_text: Type.String(),
+  place: Type.Optional(Type.String()),
   line_truncated: Type.Optional(Type.Boolean()),
   match_truncated: Type.Optional(Type.Boolean()),
 });

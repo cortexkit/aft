@@ -1,0 +1,162 @@
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use aft_base::native_stat::NativeStat;
+use aft_documents::{DocumentError, DocumentReader, DocumentText, Format, Limits, HEAD_BYTES};
+use aft_store::ContentKey;
+
+use super::DocumentIdentity;
+
+/// A checked source and the evidence of the file that was opened, not of a
+/// later lookup by name. No content is read by this stage.
+pub struct OpenDocument {
+    file: File,
+    pub stamp: Option<NativeStat>,
+    size: u64,
+}
+
+impl OpenDocument {
+    pub fn from_open_file(file: File, path: &Path) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        aft_base::cloud_files::require_local_metadata(path, &metadata)?;
+        Ok(Self {
+            stamp: NativeStat::read_open_file(&file, path).ok(),
+            size: metadata.len(),
+            file,
+        })
+    }
+
+    /// Open an already resolved, admitted search candidate without hydrating
+    /// cloud-only files. The foreground and background both use this last
+    /// content gate in addition to their own path admission.
+    pub fn open_search(path: &Path, deadline: Instant) -> io::Result<Self> {
+        aft_base::cloud_files::require_local(path)?;
+        aft_base::bounded_io::run(path, Some(deadline), |path| {
+            let file = aft_base::project_content::open(&path)?;
+            Self::from_open_file(file, &path)
+        })
+    }
+
+    pub fn prepare(mut self, path: &Path, cache: &Path, deadline: Instant) -> io::Result<Prepared> {
+        let cache = cache.to_path_buf();
+        aft_base::bounded_io::run(path, Some(deadline), move |path| {
+            let mut bytes = Vec::new();
+            (&mut self.file)
+                .take(HEAD_BYTES as u64)
+                .read_to_end(&mut bytes)?;
+            let Some(format) = Format::detect(&path, &bytes) else {
+                return Ok(Prepared::NotDocument);
+            };
+            let limit = Limits::default().file_bytes;
+            if self.size > limit {
+                return Ok(Prepared::Refused(
+                    format,
+                    DocumentError::FileTooLarge { limit },
+                ));
+            }
+            (&mut self.file)
+                .take(self.size.saturating_sub(bytes.len() as u64))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != self.size
+                || self.stamp.as_ref().is_some_and(|stamp| {
+                    NativeStat::read_open_file(&self.file, &path).as_ref().ok() != Some(stamp)
+                })
+            {
+                return Err(io::Error::other("document changed while it was read"));
+            }
+            let content = ContentKey::of(&bytes);
+            let known = DocumentReader::global().known(&cache, format, &content);
+            Ok(Prepared::Document {
+                format,
+                content,
+                bytes,
+                known,
+            })
+        })
+    }
+}
+
+pub enum Prepared {
+    NotDocument,
+    Refused(Format, DocumentError),
+    Document {
+        format: Format,
+        content: ContentKey,
+        bytes: Vec<u8>,
+        known: Option<Result<Arc<DocumentText>, DocumentError>>,
+    },
+}
+
+impl Prepared {
+    /// Run at most one extraction at a time in each caller. At the deadline the
+    /// reader may finish the one in progress and publish its text to the cache.
+    pub fn extract(self, cache: &Path, deadline: Instant) -> (DocumentIdentity, Outcome) {
+        match self {
+            Self::NotDocument => (DocumentIdentity::NotDocument, Outcome::NotDocument),
+            Self::Refused(format, reason) => (
+                DocumentIdentity::refuse(format, reason.clone()),
+                Outcome::Failed(reason),
+            ),
+            Self::Document {
+                format,
+                content,
+                bytes,
+                known,
+            } => {
+                let result = if let Some(known) = known {
+                    known.map(Some)
+                } else if Instant::now() >= deadline {
+                    Ok(None)
+                } else {
+                    DocumentReader::global().read(cache, format, content, bytes, deadline)
+                };
+                (
+                    DocumentIdentity::from_content(format, content, result.as_ref().err().cloned()),
+                    match result {
+                        Ok(Some(text)) => Outcome::Text(text),
+                        Ok(None) => Outcome::Pending,
+                        Err(error) => Outcome::Failed(error),
+                    },
+                )
+            }
+        }
+    }
+}
+
+pub enum Outcome {
+    NotDocument,
+    Text(Arc<DocumentText>),
+    Pending,
+    Failed(DocumentError),
+}
+
+/// The caller has just admitted and opened the original file. Only now can
+/// its unchanged stamp stand in for reading and hashing the bytes again.
+pub fn known(cache: &Path, identity: &DocumentIdentity) -> Option<Outcome> {
+    match identity {
+        DocumentIdentity::NotDocument => Some(Outcome::NotDocument),
+        DocumentIdentity::Document {
+            format,
+            content,
+            failure,
+            ..
+        } => {
+            if let Some(reason) = failure {
+                return Some(Outcome::Failed(reason.clone()));
+            }
+            let key = DocumentIdentity::content_key((*content)?);
+            DocumentReader::global()
+                .known(cache, *format, &key)
+                .map(|result| match result {
+                    Ok(text) => Outcome::Text(text),
+                    Err(error) => Outcome::Failed(error),
+                })
+        }
+    }
+}

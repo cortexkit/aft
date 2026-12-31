@@ -2218,7 +2218,10 @@ fn format_grep(data: &Value) -> String {
                         .or_else(|| m.get("text"))
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    format!("{file}:{line}: {text}")
+                    match m["place"].as_str() {
+                        Some(place) => format!("{file}:{line}: {text} [{place}]"),
+                        None => format!("{file}:{line}: {text}"),
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("\n");

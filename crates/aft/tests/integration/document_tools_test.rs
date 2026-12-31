@@ -1,9 +1,14 @@
 use std::io::{Cursor, Write};
+use std::path::Path;
 
 use serde_json::json;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 use super::helpers::AftProcess;
+
+#[cfg(target_os = "linux")]
+#[path = "document_grep_measure.rs"]
+mod measure;
 
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -42,16 +47,157 @@ fn office(kind: &str, main: &str, entries: &[(&str, &str)]) -> Vec<u8> {
 }
 
 fn word() -> Vec<u8> {
+    word_with_body("A violet compass.")
+}
+
+fn word_with_body(body: &str) -> Vec<u8> {
     office(
         "wordprocessingml.document",
         &format!(
             r#"<w:document xmlns:w="{W}"><w:body>
         <w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Field notes</w:t></w:r></w:p>
-        <w:p><w:r><w:t>A violet compass.</w:t></w:r></w:p>
+        <w:p><w:r><w:t>{body}</w:t></w:r></w:p>
         </w:body></w:document>"#
         ),
         &[],
     )
+}
+
+fn configure_grep(aft: &mut AftProcess, root: &Path, indexed: bool, deny: &[&Path]) {
+    let response = aft.send(&json!({
+        "id": "doc-grep-configure", "command": "configure", "harness": "opencode", "project_root": root,
+        "config": crate::test_helpers::user_config(json!({
+            "indexes": {"trigram": indexed, "semantic": false, "callgraph": false},
+            "sandbox": { "read_deny": deny },
+        })),
+    }).to_string());
+    assert_eq!(response["success"], true, "{response}");
+}
+
+fn grep(aft: &mut AftProcess, pattern: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut request = json!({"id":"doc-grep", "command":"grep", "pattern":pattern});
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let response = aft.send(&request.to_string());
+    assert_eq!(response["success"], true, "{response}");
+    response
+}
+
+#[test]
+fn document_grep_before_index_is_ready_and_after_change_move_and_delete() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("notes.docx");
+    let moved = root.path().join("changed.docx");
+    std::fs::write(&file, word_with_body("fu\u{308}r violet compass")).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root.path(), false, &[]);
+    for pattern in ["für", "fu\u{308}r"] {
+        let reply = grep(&mut aft, pattern, json!({}));
+        assert_eq!(reply["total_matches"], 1, "{reply}");
+        assert_eq!(reply["matches"][0]["place"], "Field notes", "{reply}");
+        assert!(reply["text"]
+            .as_str()
+            .unwrap()
+            .contains("für violet compass [Field notes]"));
+    }
+    std::fs::write(&file, word_with_body("silver astrolabe")).unwrap();
+    assert_eq!(grep(&mut aft, "compass", json!({}))["total_matches"], 0);
+    std::fs::rename(&file, &moved).unwrap();
+    let reply = grep(&mut aft, "astrolabe", json!({}));
+    assert_eq!(reply["total_matches"], 1, "{reply}");
+    assert!(reply["matches"][0]["file"]
+        .as_str()
+        .unwrap()
+        .ends_with("changed.docx"));
+    std::fs::remove_file(&moved).unwrap();
+    assert_eq!(grep(&mut aft, "astrolabe", json!({}))["total_matches"], 0);
+}
+
+#[test]
+fn document_grep_in_git_requires_a_named_extension_and_verifies_pdf_magic() {
+    let root = tempfile::tempdir().unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(root.path())
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let word_path = root.path().join("notes.docx");
+    std::fs::write(&word_path, word()).unwrap();
+    std::fs::write(root.path().join("fake.pdf"), "not a document at all\n").unwrap();
+    let pdf = root.path().join("real.pdf");
+    std::fs::write(&pdf, b"%PDF-1.7\nsynthetic PDF marker only\n").unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root.path(), false, &[]);
+    for extra in [json!({}), json!({"include":"*"})] {
+        let response = grep(&mut aft, "violet", extra);
+        assert_eq!(response["total_matches"], 0, "{response}");
+        assert!(response.get("documents_unreadable").is_none());
+    }
+    for extra in [
+        json!({"include":"*.{docx,pptx}"}),
+        json!({"path":word_path}),
+    ] {
+        let response = grep(&mut aft, "violet", extra);
+        assert_eq!(response["matches"][0]["place"], "Field notes", "{response}");
+    }
+    let response = grep(&mut aft, "document", json!({"include":"*.pdf"}));
+    assert_eq!(response["total_matches"], 1, "{response}");
+    assert!(response["matches"][0]["file"]
+        .as_str()
+        .unwrap()
+        .ends_with("fake.pdf"));
+    assert!(response["matches"][0].get("place").is_none());
+    assert_eq!(response["documents_unreadable"], 1, "{response}");
+    assert!(
+        response["text"].as_str().unwrap().contains("real.pdf:"),
+        "{response}"
+    );
+}
+
+#[test]
+fn document_grep_never_uses_saved_text_after_its_path_is_denied() {
+    let root = tempfile::tempdir().unwrap();
+    let closed = root.path().join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    let document = closed.join("notes.docx");
+    std::fs::write(&document, word()).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root.path(), false, &[]);
+    assert_eq!(grep(&mut aft, "violet", json!({}))["total_matches"], 1);
+    assert!(std::fs::read_dir(aft.cache_dir().join("documents"))
+        .unwrap()
+        .any(|entry| { entry.unwrap().file_name().as_encoded_bytes().len() == 2 }));
+    configure_grep(&mut aft, root.path(), false, &[&closed]);
+    let response = grep(&mut aft, "violet", json!({}));
+    assert_eq!(response["total_matches"], 0, "{response}");
+    assert!(!response["text"]
+        .as_str()
+        .unwrap()
+        .contains("violet compass"));
+}
+
+#[test]
+fn document_grep_finds_places_in_spreadsheets_and_mail() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("budget.ods"),
+        include_bytes!("../../../aft-documents/tests/files/calc.ods"),
+    )
+    .unwrap();
+    std::fs::write(root.path().join("mail.eml"), b"From: reader@example.org\r\nTo: team@example.org\r\nSubject: Field report\r\n\r\nA red sextant.\r\n").unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root.path(), false, &[]);
+    let mail = grep(&mut aft, "red sextant", json!({}));
+    assert_eq!(mail["total_matches"], 1, "{mail}");
+    assert!(mail["matches"][0]["place"].is_string(), "{mail}");
+    let sheet = grep(&mut aft, "Budget", json!({"include":"*.ods"}));
+    // “Budget” names the sheet; its generated marker isn't searchable.
+    assert_eq!(sheet["total_matches"], 0, "{sheet}");
+    let cell = grep(&mut aft, r"1\.234,56 €", json!({"include":"*.ods"}));
+    assert_eq!(cell["matches"][0]["place"], "Budget!B2", "{cell}");
 }
 
 fn slides() -> Vec<u8> {
