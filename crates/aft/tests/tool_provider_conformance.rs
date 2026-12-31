@@ -1057,8 +1057,9 @@ impl Harness for Subject {
         prepare_provider_project(root)?;
         // Replies use the resolved scope workdir, not the spelling on the wire.
         let project = aft::path_identity::ProjectRootId::from_path(&root.join("project"))
-            .map_err(harness_error)?;
-        *self.project.lock().unwrap() = Some(project.into_path_buf());
+            .map_err(harness_error)?
+            .into_path_buf();
+        *self.project.lock().unwrap() = Some(project.clone());
         *self.served_tools.lock().unwrap() = None;
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -1085,7 +1086,7 @@ impl Harness for Subject {
         let mut command = provider_command(root, &connection_path)?;
         #[cfg(feature = "test-hooks")]
         {
-            command.env("AFT_TEST_CONFORMANCE_READ_GATE", root.join("project"));
+            command.env("AFT_TEST_CONFORMANCE_READ_GATE", &project);
             yield_fixture::configure(&mut command, root)?;
             #[cfg(unix)]
             reply_custody::configure(&mut command, root);
