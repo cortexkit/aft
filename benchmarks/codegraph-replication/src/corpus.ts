@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import type { CorpusFile, EvalTestCase } from "./types";
 import { HARNESS_DIR } from "./util";
@@ -24,7 +24,7 @@ export function resolveCorpusPath(corpus: string): string {
   return resolve(corpus);
 }
 
-export function loadCorpus(corpus: string): LoadedCorpus {
+export function loadCorpus(corpus: string, codebase: string): LoadedCorpus {
   const corpusPath = resolveCorpusPath(corpus);
   if (!existsSync(corpusPath)) {
     const names = Object.keys(NAMED_CORPORA).join(", ");
@@ -40,14 +40,31 @@ export function loadCorpus(corpus: string): LoadedCorpus {
     };
   }
 
-  const cases = parsed.cases ?? parsed.testCases ?? [];
+  const cases = normalizeCases(parsed.cases ?? parsed.testCases ?? [], corpusPath);
+  const name = parsed.name ?? corpusNameFromPath(corpus, corpusPath);
+  if (parsed.frozenCodebaseRevision) {
+    for (const testCase of cases) {
+      if (testCase.skip) continue;
+      const files = [
+        ...(testCase.expectedFiles ?? []),
+        ...(testCase.groundTruth ?? []).map(({ file }) => file),
+        testCase.options?.file,
+      ];
+      const missing = files.some(
+        (file) => typeof file === "string" && !statSync(resolve(codebase, file), { throwIfNoEntry: false })?.isFile(),
+      );
+      if (missing) {
+        throw new Error(`Corpus ${name} needs an older source tree: check out ${parsed.frozenCodebaseRevision} and pass it with --codebase.`);
+      }
+    }
+  }
   return {
-    name: parsed.name ?? corpusNameFromPath(corpus, corpusPath),
+    name,
     path: corpusPath,
     description: parsed.description,
     source: parsed.source,
     attribution: parsed.attribution,
-    cases: normalizeCases(cases, corpusPath),
+    cases,
   };
 }
 

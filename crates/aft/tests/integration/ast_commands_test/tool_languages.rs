@@ -20,6 +20,53 @@ fn tool_call(aft: &mut AftProcess, name: &str, arguments: Value) -> Value {
 }
 
 #[test]
+fn ast_tool_languages_in_manifest_match_native_dispatch() {
+    use subc_protocol::manifest::ProviderRole;
+
+    const PUBLISHED_LANGUAGES: &str = concat!(
+        "typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, ",
+        "csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, ",
+        "perl, pascal, r, groovy, objc, nix, systemverilog",
+    );
+    let project = setup_project(&[("sample.c", C)]);
+    let mut aft = AftProcess::spawn();
+    configure(&mut aft, project.path());
+    let reply = tool_call(
+        &mut aft,
+        "ast_search",
+        json!({"pattern": C_PATTERN, "lang": "not-a-language", "paths": ["sample.c"]}),
+    );
+    assert_eq!(reply["code"], "invalid_request", "{reply:#}");
+    let (_, languages) = reply["message"]
+        .as_str()
+        .and_then(|message| message.split_once("Supported: "))
+        .expect("the native reply names the supported languages");
+    assert_eq!(languages, PUBLISHED_LANGUAGES);
+    let expected = json!(PUBLISHED_LANGUAGES.split(", ").collect::<Vec<_>>());
+
+    let manifest = aft_subc::subc::manifest::build_manifest();
+    let tools = manifest
+        .provides
+        .iter()
+        .find_map(|role| match role {
+            ProviderRole::ToolProvider { tools, .. } => Some(tools),
+            _ => None,
+        })
+        .expect("manifest advertises a tool provider");
+    for name in ["ast_search", "ast_replace"] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("manifest is missing {name}"));
+        assert_eq!(
+            tool.schema["properties"]["lang"]["enum"], expected,
+            "{name}"
+        );
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn ast_tool_languages_find_patterns() {
     let cases = [
         ("c", "sample.c", C, C_PATTERN, "$NAME", "add"),

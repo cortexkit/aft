@@ -2,6 +2,7 @@
   "name": "aft",
   "description": "Supplemental AFT-native cases for tool-surface coverage beyond CodeGraph's searchNodes/findRelevantContext corpus.",
   "source": "opencode-aft local symbols",
+  "frozenCodebaseRevision": "ba0bfd8843548bb95cf1bb514d31a33887393f8b",
   "cases": [
     {
       "id": "aft-outline-bridge-file",

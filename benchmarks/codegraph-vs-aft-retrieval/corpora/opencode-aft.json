@@ -1,5 +1,6 @@
 {
   "name": "opencode-aft",
+  "frozenCodebaseRevision": "9af0f06fe480948a3688175b00373ade27f98fd7",
   "description": "AFT vs CodeGraph retrieval corpus over this opencode-aft checkout. Cases mix exact symbol lookup and natural-language context retrieval without an LLM.",
   "target": {
     "name": "opencode-aft",

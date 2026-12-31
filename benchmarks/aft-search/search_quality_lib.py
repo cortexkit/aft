@@ -114,10 +114,6 @@ RANKING_FENCE_PREFIXES = (
     "crates/aft-parse/src/parser/file_language.rs",
     "crates/aft-base/src/lang_id.rs",
     SEARCH_PARAMS_PATH,
-    # Changes to the OpenCode search adapter can change its search requests;
-    # unrelated host tools do not require a ranking descriptor.
-    "packages/opencode-plugin/src/tools/semantic.ts",
-    "packages/opencode-plugin/src/__tests__/semantic",
     "benchmarks/aft-search/engine-fixtures/",
 )
 TOOL_SCHEMA_PATHS = (

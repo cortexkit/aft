@@ -37,7 +37,9 @@ bun run src/cli.ts --driver codegraph --corpus opencode-aft --codebase ../..
 
 ## Corpora
 
-- `corpora/opencode-aft.json` (default): symbol and context cases over this checkout.
+- `corpora/opencode-aft.json` (default): frozen symbol and context cases for
+  `9af0f06fe480948a3688175b00373ade27f98fd7`. Pass that source tree as `--codebase`;
+  the current checkout lacks files that the corpus expects.
 - `corpora/ripgrep.json`: optional pinned `BurntSushi/ripgrep` corpus cloned on demand.
 - `corpora/elasticsearch.json`: optional pinned `elastic/elasticsearch` corpus cloned on demand.
 

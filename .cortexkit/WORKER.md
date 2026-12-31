@@ -44,27 +44,13 @@ Unit tests live in the crate that owns the code: `aft-engine`, `aft-tools`,
 Mandatory when you touch them:
 - A list-cutting site (`.take(`, `truncate(`, a cap): register it, then run `cargo test --features test-hooks -p agent-file-tools --test list_envelope`.
 - A new file under the search engine: register its owner, then run `cargo test --features test-hooks -p agent-file-tools --test engine`.
-- An agent tool argument: regenerate with `bun run --cwd packages/opencode-plugin build:tool-schemas`. The committed `crates/aft-subc/src/subc_tool_schemas.json` must match byte for byte.
-- Config keys or the resolver: run `bun scripts/capture-config-parity.ts` (zero diff), then `cargo test --features test-hooks -p agent-file-tools --test integration config_parity`.
+- An agent tool argument: edit the Rust tool definition and run `cargo test -p aft-subc --lib -- served_catalog_carries_no_consumer_only_property` and `cargo test -p aft-subc --lib -- published_catalogs_and_system_text_use_current_vocabulary`.
+- Config keys or the resolver: run `cargo test --features test-hooks -p agent-file-tools --test integration config_parity`. If outcomes change intentionally, run `cargo test --features test-hooks -p agent-file-tools --test integration config_parity_record_resolved_outcomes -- --ignored` and review the diff.
 - Search ranking or routing files (the `RANKING_FENCE_PREFIXES` in `benchmarks/aft-search/search_quality_lib.py`): say so in your report. The train needs a search-quality descriptor, and ranking changes need benchmark evidence.
-
-## TypeScript (`packages/*`)
-
-Build the bridge first whenever you change it: `bun run --cwd packages/aft-bridge build`. The plugins import its `dist/`. A stale `dist/` gives "export not found" or "property does not exist" errors that look like your bug.
-
-| Gate | Command | Proof it ran |
-|---|---|---|
-| Lint (Biome 2.x) | `bun run lint` at the repo root | `Checked N files`. Show `./node_modules/.bin/biome --version`. |
-| Typecheck | `bun run --cwd packages/<pkg> typecheck` | Exit 0. Name the package. |
-| Unit tests | `bun run --cwd packages/<pkg> test:unit` | `N pass` / `0 fail` with N > 0. |
-| End-to-end tests | `bun run --cwd packages/opencode-plugin test:e2e` (and pi-plugin) | Same as above. They spawn `target/debug/aft`. |
-
-New test files go under `src/__tests__/`. A guard fails the suite on any test file elsewhere.
 
 ## Do not
 - **Pipe a gated command** (`cmd | tail`, `cmd | grep`). The pipe's exit code hides the failure. Run it bare, or save output to a file and read the file.
-- **Run TypeScript end-to-end suites while cargo is building** the same checkout. Cargo rewrites `target/debug/aft` mid-run and every bridge test fails with "Bridge shutting down".
-- **Run the plugin end-to-end or permission suites from a worktree under `/tmp`.** The temp-directory permission exemption makes their assertions wrong.
+- **Run permission suites from a worktree under `/tmp`.** The temp-directory permission exemption makes their assertions wrong.
 - **Generate synthetic CPU load** (busy loops, stress tools). To test timing under load, use the injected-delay test hooks (`test-timing-hooks`) or a narrower deadline.
 - **Run `aft_inspect` on Rust files while your own build or tests are compiling.** Its rust-analyzer check can hold the target lock.
 - **Send a `read` in the same step as the bash command whose effect it checks** (for example a `git checkout --` revert). Parallel calls race, and the read can finish first and show the old file. Read in the next step.

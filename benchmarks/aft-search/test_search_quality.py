@@ -1098,17 +1098,12 @@ class EngineUnwiredGateTests(unittest.TestCase):
     def test_engine_unwired_accepts_byte_equal_ranking_results(self) -> None:
         self.assertEqual(self.gate(self.score).exit_code, 0)
 
-    def test_search_definition_and_active_search_adapter_are_fenced(self) -> None:
+    def test_search_definition_is_fenced_but_unrelated_tools_are_not(self) -> None:
         from search_quality_lib import derive_slice_class
 
         self.assertEqual(
-            derive_slice_class(
-                ["packages/opencode-plugin/src/tools/bash_watch.ts"]
-            ),
+            derive_slice_class(["crates/aft-tools/src/commands/bash_watch.rs"]),
             "non_ranking",
-        )
-        self.assertEqual(
-            derive_slice_class(["packages/opencode-plugin/src/tools/semantic.ts"]), "ranking"
         )
         self.assertEqual(
             derive_slice_class([SEARCH_PARAMS_PATH]), "ranking"
