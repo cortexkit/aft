@@ -89,7 +89,11 @@ fn confined_worker_only_reads_from_its_stamped_workdir() {
             let outside = read_frame_timeout(&mut stream, "confined worker outside read").await;
             assert_eq!(outside.header.corr, 3);
             let refusal = String::from_utf8_lossy(&outside.body);
-            assert!(refusal.contains("path_outside_root"), "{refusal}");
+            let reply: Value = serde_json::from_slice(&outside.body).unwrap();
+            assert_eq!(
+                reply["structuredContent"]["code"], "path_outside_confined_root",
+                "{refusal}"
+            );
             assert!(!refusal.contains("unrelated folder"), "{refusal}");
 
             send_frame(&mut stream, worker_read(&root1, 4)).await;
