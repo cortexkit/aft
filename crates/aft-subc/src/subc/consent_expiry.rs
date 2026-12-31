@@ -8,6 +8,7 @@ use crate::db::access_grants::ScopeKey;
 use crate::db::DbMutex;
 use aft_base::awake_time::{process_elapsed, RETURN_GRACE};
 use rusqlite::{params, Connection};
+#[cfg(test)]
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;

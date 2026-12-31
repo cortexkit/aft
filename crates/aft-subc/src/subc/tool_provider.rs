@@ -12811,7 +12811,16 @@ mod ledger_terminal_tests {
             panic!("a running linked call must name its task to kill");
         };
         assert!(!ctx.bash_background().holds_task(&task));
-        (dir, ctx, WithdrawKill { key, task, body })
+        (
+            dir,
+            ctx,
+            WithdrawKill {
+                key,
+                task,
+                body,
+                person_stopped: false,
+            },
+        )
     }
 
     #[cfg(unix)]
@@ -13075,6 +13084,7 @@ mod ledger_terminal_tests {
             key: key.clone(),
             task: kill_task,
             body,
+            person_stopped: false,
         };
         assert!(!ctx.bash_background().holds_task(task));
         let refused = kill_withdrawn_call(&ctx, &kill).expect_err("no registry holds the task");
