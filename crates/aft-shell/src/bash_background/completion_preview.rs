@@ -252,10 +252,10 @@ impl BgTaskRegistry {
         }
     }
 
-    /// Only a command that outlived its launcher needs the proof. The ordinary
-    /// rules after a restart hold for a command that had ended before.
+    /// A command that ended under its launcher needs no proof: the ordinary
+    /// rules after a restart hold for it.
     fn requires_recovered_capture_proof(metadata: &PersistedTask) -> bool {
-        if !metadata.outlived_launcher {
+        if metadata.launcher_saw_end {
             return false;
         }
         let secret_launch = metadata.detached_output

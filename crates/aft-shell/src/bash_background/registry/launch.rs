@@ -958,6 +958,7 @@ impl BgTaskRegistry {
             #[cfg(target_os = "linux")]
             control_rollback: Mutex::new(project_controls),
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
+            launched_here: AtomicBool::new(true),
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             shell_output: Default::default(),
             db_harness: metadata.harness.clone(),
@@ -1582,6 +1583,7 @@ impl BgTaskRegistry {
             #[cfg(target_os = "linux")]
             control_rollback: Mutex::new(project_controls),
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
+            launched_here: AtomicBool::new(true),
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             shell_output: Default::default(),
             db_harness: metadata.harness.clone(),

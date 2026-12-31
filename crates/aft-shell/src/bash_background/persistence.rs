@@ -698,10 +698,11 @@ pub struct PersistedTask {
     pub output_incomplete: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) detached_output: bool,
-    /// Another AFT process took this command over while it was still running.
-    /// Secrets approved after that could not reach the reader of its output.
+    /// The command ended under the AFT process that launched it, so every secret
+    /// known until its end had reached the reader that masks its output. Absent
+    /// when another process took it over, or in a record of an older version.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) outlived_launcher: bool,
+    pub(super) launcher_saw_end: bool,
     /// Who started the task and the key they gave the call. Absent on records
     /// written before AFT recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -946,7 +947,7 @@ impl PersistedTask {
             command_not_started: false,
             output_incomplete: false,
             detached_output: false,
-            outlived_launcher: false,
+            launcher_saw_end: false,
             call_key,
             schema_pin: super::current_schema_pin(),
             display: crate::bash_background::frames::current_task(),
@@ -1198,7 +1199,7 @@ impl From<BashTaskRow> for PersistedTask {
             command_not_started: false,
             output_incomplete: false,
             detached_output: false,
-            outlived_launcher: false,
+            launcher_saw_end: false,
             call_key: None,
             schema_pin: None,
             display: None,

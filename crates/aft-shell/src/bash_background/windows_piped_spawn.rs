@@ -505,6 +505,7 @@ impl BgTaskRegistry {
             changed_files: crate::bash_changed_files::current(),
             settings_watch,
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
+            launched_here: AtomicBool::new(true),
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             shell_output: Default::default(),
             db_harness: metadata.harness.clone(),

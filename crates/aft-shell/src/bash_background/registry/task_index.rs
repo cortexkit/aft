@@ -822,6 +822,7 @@ impl BgTaskRegistry {
                     .map(super::super::control_rollback::PendingCapture::Recovered),
             ),
             completion_secrets: Mutex::new(None),
+            launched_here: AtomicBool::new(false),
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             shell_output: Default::default(),
             db_harness: metadata.harness.clone(),

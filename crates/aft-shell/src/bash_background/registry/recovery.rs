@@ -1281,9 +1281,6 @@ impl BgTaskRegistry {
         if replay_liveness::has_live_launch_owner(&metadata) {
             return Ok(());
         }
-        if !metadata.is_terminal() {
-            metadata.outlived_launcher = true;
-        }
         #[cfg(unix)]
         if metadata.detached_output && metadata.session_id == session_id {
             self.inner.local_secret_masks.claim_restart_preview(
