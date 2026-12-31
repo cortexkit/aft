@@ -3,7 +3,7 @@ use subc_protocol::{Flags, Frame, FrameType, Priority};
 
 const RUN: &str = "AFT_TEST_APPROVED_OLD_NAMES";
 const MARKER: &str = "private-marker-not-a-boolean";
-const APPROVED: &str = r#"{"memory":"lean","semantic_search":false,"search_index":false,"callgraph_store":"private-marker-not-a-boolean"}"#;
+const APPROVED: &str = r#"{"memory":"lean","disabled_tools":[],"indexes":{"callgraph":false},"semantic_search":false,"search_index":false,"callgraph_store":"private-marker-not-a-boolean"}"#;
 const UNAPPROVED: &str = r#"{"memory":"balanced","semantic_search":true,"search_index":true}"#;
 
 pub(in crate::tool_provider_subc_e2e) async fn approved_old_names_count_without_rewriting() {
