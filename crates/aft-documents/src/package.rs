@@ -97,6 +97,23 @@ impl<'a> Package<'a> {
         self.zip.index_for_name(name).is_some()
     }
 
+    pub(crate) fn xml_part_names(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for name in self.zip.file_names() {
+            let name = name.map_err(zip_error)?;
+            if name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xml"))
+                || self.types.get(&name).is_some_and(|kind| {
+                    kind.ends_with("+xml") || matches!(kind, "application/xml" | "text/xml")
+                })
+            {
+                names.push(name.into_owned());
+            }
+        }
+        Ok(names)
+    }
+
     pub(crate) fn xml(&mut self, name: &str) -> Result<Tree> {
         self.xml_inner(name, false)
     }

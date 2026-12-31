@@ -1,9 +1,12 @@
 mod alternate;
 mod content;
 mod proof;
+mod revisions;
 mod structure;
 #[cfg(test)]
 mod tests;
+mod tracked_blocks;
+mod tracked_runs;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -14,6 +17,7 @@ use crate::package::{Origin, Package, RunKind, Span, UnreadParts};
 use crate::{EditRefusal, EditRequest, EditedDocument, Limits};
 
 use proof::Expected;
+use revisions::{Names, Revisions};
 use structure::{Action, BlockEdit};
 
 type Result<T> = std::result::Result<T, EditRefusal>;
@@ -23,7 +27,11 @@ pub(crate) fn edit(
     request: EditRequest<'_>,
     limits: &Limits,
 ) -> Result<EditedDocument> {
-    guard(&bytes, limits)?;
+    let author = if guard(&bytes, limits)? {
+        Some(request.author.ok_or(EditRefusal::TrackingOn)?)
+    } else {
+        None
+    };
     let mut places = Places::default();
     let old = read_inner(&bytes, limits, Some(&mut places))?;
     check_text(&old)?;
@@ -39,8 +47,13 @@ pub(crate) fn edit(
     }
     let old_lines: Vec<_> = request.old.split_terminator('\n').collect();
     let new_lines: Vec<_> = request.new.split_terminator('\n').collect();
-    let (plan, expected) = Plan::build(&old_lines, &new_lines, &places)?;
-    let bytes = zip::replace(&bytes, plan.parts(&bytes, limits)?, limits.file_bytes)?;
+    let (plan, expected) = Plan::build(&old_lines, &new_lines, &places, author.is_some())?;
+    let mut revisions = author
+        .map(|author| Revisions::scan(&bytes, limits, author))
+        .transpose()?;
+    let parts = plan.parts(&bytes, limits, revisions.as_mut())?;
+    let changed: Vec<_> = parts.keys().cloned().collect();
+    let bytes = zip::replace(&bytes, parts, limits.file_bytes)?;
     let mut actual = Places::default();
     let text = crate::edit::readback(read_inner(&bytes, limits, Some(&mut actual)))?;
     let rendered: Vec<_> = text.text.split_terminator('\n').collect();
@@ -50,10 +63,13 @@ pub(crate) fn edit(
     let notes = proof::compare(
         &new_lines, &rendered, &expected, &old_lines, &places, &actual,
     )?;
+    if let Some(revisions) = revisions {
+        revisions::prove_rejected(&bytes, &changed, revisions.ids(), request.old, limits)?;
+    }
     Ok(EditedDocument { bytes, text, notes })
 }
 
-fn guard(bytes: &[u8], limits: &Limits) -> Result<()> {
+fn guard(bytes: &[u8], limits: &Limits) -> Result<bool> {
     let mut package = Package::open(bytes, limits)?;
     package.ensure_unsigned()?;
     let (main, _) = package.office_main(WORD_TYPES, &mut UnreadParts::default())?;
@@ -74,14 +90,11 @@ fn guard(bytes: &[u8], limits: &Limits) -> Result<()> {
         {
             return Err(EditRefusal::Protected);
         }
-        if settings
+        return Ok(settings
             .descendants()
-            .any(|node| node.is(W, "trackRevisions") && on(node.attr(W, "val"), true))
-        {
-            return Err(EditRefusal::TrackingOn);
-        }
+            .any(|node| node.is(W, "trackRevisions") && on(node.attr(W, "val"), true)));
     }
-    Ok(())
+    Ok(false)
 }
 
 fn on(value: Option<&str>, default: bool) -> bool {
@@ -89,7 +102,7 @@ fn on(value: Option<&str>, default: bool) -> bool {
 }
 
 #[derive(Default)]
-struct Plan<'a>(BTreeMap<&'a str, PartPlan<'a>>);
+struct Plan<'a>(BTreeMap<&'a str, PartPlan<'a>>, bool);
 
 #[derive(Default)]
 struct PartPlan<'a> {
@@ -109,8 +122,9 @@ impl<'a> Plan<'a> {
         old: &[&'a str],
         new: &[&'a str],
         places: &'a Places,
+        tracked: bool,
     ) -> Result<(Self, Vec<Expected<'a>>)> {
-        let mut plan = Self::default();
+        let mut plan = Self(BTreeMap::new(), tracked);
         let edits = proof::alignment(old, new, places)?;
         let structural = edits.iter().any(|hunk| hunk.old.len() != hunk.new.len());
         let mut expected = Vec::with_capacity(new.len());
@@ -304,11 +318,12 @@ impl<'a> Plan<'a> {
                     .filter(|piece| piece.display.start == at)
             });
         for piece in left.into_iter().chain(right) {
-            if let Origin::Run {
-                kind: RunKind::Text,
-                ..
-            } = piece.origin
-            {
+            if let Origin::Run { kind, .. } = piece.origin {
+                if kind != RunKind::Text
+                    && (!self.1 || (piece.display.start != at && piece.display.end != at))
+                {
+                    continue;
+                }
                 if piece.display.start < at && at < piece.display.end {
                     if let Origin::Run { len, .. } = piece.origin {
                         if len != piece.display.len() {
@@ -377,7 +392,12 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    fn parts(self, bytes: &[u8], limits: &Limits) -> Result<BTreeMap<String, Vec<u8>>> {
+    fn parts(
+        self,
+        bytes: &[u8],
+        limits: &Limits,
+        mut revisions: Option<&mut Revisions>,
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut package = Package::open(bytes, limits)?;
         let mut unread = UnreadParts::default();
         let (main, _) = package.office_main(WORD_TYPES, &mut unread)?;
@@ -400,6 +420,33 @@ impl<'a> Plan<'a> {
                 let locations = structure::locations(&tree, positions, &wanted);
                 structure::keeps_a_paragraph(&tree, &part.blocks)?;
                 let mut patches = Patches::default();
+                if let Some(revisions) = revisions.as_deref_mut() {
+                    let names = Names::read(source)?;
+                    tracked_runs::patch(
+                        source,
+                        positions,
+                        &locations,
+                        part.runs,
+                        &names,
+                        revisions,
+                        limits.unpacked_bytes,
+                        &mut patches,
+                    )?;
+                    tracked_blocks::patch(
+                        source,
+                        positions,
+                        &locations,
+                        part.blocks,
+                        &styles,
+                        &names,
+                        revisions,
+                        &mut patches,
+                    )?;
+                    return Ok((
+                        entry.to_owned(),
+                        patches.apply(&xml, limits.unpacked_bytes)?,
+                    ));
+                }
                 let mut mirrors: BTreeMap<_, HashMap<_, _>> = BTreeMap::new();
                 let mut area_ids = None;
                 for (span, run) in part.runs {
@@ -432,7 +479,15 @@ impl<'a> Plan<'a> {
                     let location = locations
                         .get(&edit.span)
                         .ok_or(EditRefusal::ProofStructure)?;
-                    structure::patch(source, positions, location, edit, &styles, &mut patches)?;
+                    structure::patch(
+                        source,
+                        positions,
+                        location,
+                        edit,
+                        &styles,
+                        &mut patches,
+                        None,
+                    )?;
                 }
                 let proofs = if mirrors.is_empty() {
                     Vec::new()

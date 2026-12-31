@@ -19,7 +19,8 @@ use aft_store::ContentKey;
 
 use crate::cache::{Cached, Key, Writes};
 use crate::{
-    DocumentError, DocumentText, EditRefusal, EditRequest, EditedDocument, Format, Limits,
+    DocumentError, DocumentText, EditAuthor, EditRefusal, EditRequest, EditedDocument, Format,
+    Limits,
 };
 
 #[cfg(unix)]
@@ -131,7 +132,19 @@ impl DocumentReader {
         if Instant::now() >= deadline {
             return Ok(None);
         }
-        let size = bytes.len() + request.old.len() + request.new.len();
+        // The child's Word settings decide whether attribution matters. Pass an
+        // invalid author in bounded space rather than rejecting a direct edit.
+        let author = request.author.map(|author| {
+            if author.fits_transport() {
+                author
+            } else {
+                EditAuthor { name: "", date: "" }
+            }
+        });
+        let size = bytes.len()
+            + request.old.len()
+            + request.new.len()
+            + author.map_or(0, |author| author.name.len() + author.date.len());
         let (pending, jobs) = self.worker()?;
         let (tx, rx) = mpsc::channel();
         {
@@ -145,6 +158,7 @@ impl DocumentReader {
                 edit: wire::EditText {
                     old: request.old.into(),
                     new: request.new.into(),
+                    author: author.map(|author| (author.name.into(), author.date.into())),
                 },
                 deadline,
                 answer: tx,

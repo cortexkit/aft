@@ -11,14 +11,7 @@ fn attempt(
     let old = crate::read(Format::Word, &bytes, &limits).unwrap().text;
     let new = change(&old);
     assert_ne!(old, new, "fixture did not show the words to change");
-    edit(
-        bytes,
-        EditRequest {
-            old: &old,
-            new: &new,
-        },
-        &limits,
-    )
+    edit(bytes, EditRequest::new(&old, &new), &limits)
 }
 
 #[test]
@@ -161,10 +154,7 @@ fn edit_inserts_and_deletes_paragraphs_and_uses_localized_heading_styles() {
     let requested = result.text.text.replace("remove\n", "");
     let result = edit(
         result.bytes,
-        EditRequest {
-            old: &result.text.text,
-            new: &requested,
-        },
+        EditRequest::new(&result.text.text, &requested),
         &Limits::default(),
     )
     .unwrap();
