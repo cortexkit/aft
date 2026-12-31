@@ -47,7 +47,9 @@ fn excel_edit_validates_the_whole_formula_grammar() {
         ("=VLOOKUP(A1,B1:B2)", "the wrong number of arguments"),
         ("=COUNTIFS(A1:A3,2,B1:B3)", "the wrong number of arguments"),
     ] {
-        let refusal = enter(&bytes, input).unwrap_err();
+        let Err(refusal) = enter(&bytes, input) else {
+            panic!("{input}: the edit was accepted");
+        };
         assert!(
             matches!(refusal, EditRefusal::InvalidFormula(_)),
             "{input}: {refusal:?}"
