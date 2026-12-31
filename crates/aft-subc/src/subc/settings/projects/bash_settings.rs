@@ -38,7 +38,9 @@ pub(super) fn separate(
             copy_maps(target, &layer.value);
             if let Some(harnesses) = layer.value.get("harnesses").and_then(Value::as_object) {
                 for (name, block) in harnesses {
-                    copy_maps(&mut target["harnesses"][name], block);
+                    if bash_map(block, "env").is_some() || bash_map(block, "filters").is_some() {
+                        copy_maps(&mut target["harnesses"][name], block);
+                    }
                 }
             }
         }
@@ -117,7 +119,10 @@ mod tests {
                 Layer::Project,
                 json!({
                     "bash":{"env":{"TZ":"project"},"filters":{"shared":{"cap":{"max_lines":1}}}},
-                    "harnesses":{"opencode":{"bash":{"env":{"PROJECT_ONLY":"project"}}}}
+                    "harnesses":{
+                        "opencode":{"bash":{"env":{"PROJECT_ONLY":"project"}}},
+                        "pi":{"format_on_edit":false}
+                    }
                 }),
             ),
         ];
