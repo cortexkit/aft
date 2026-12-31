@@ -123,6 +123,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             || crate::edit::full_validation_requested(&config, &req.params)
     };
     let result = guard.with_binding_mut(|binding| -> Result<_, EditFailure> {
+        let mut baselines = BTreeMap::<PathBuf, Baseline>::new();
         let resolved = resolve_patch_sections(binding.snapshots_mut(), &patch, |requested| {
             // Deleting a file or moving it away always needs the usual permission.
             let _usual = patch
@@ -132,23 +133,42 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                     section.header.requested_path == requested && removal_action(section).is_some()
                 })
                 .then(aft_base::settings_approval::usual_permission);
-            resolve_write_path(req, ctx, &root, requested)
+            let path = resolve_write_path(req, ctx, &root, requested)?;
+            if !baselines.contains_key(&path) {
+                if let Ok(bytes) = crate::edit::mutation::read_regular(&path) {
+                    baselines.insert(path.clone(), Baseline::from_bytes(bytes));
+                }
+            }
+            let writes_text = patch.sections.iter().any(|section| {
+                section.header.requested_path == requested && removal_action(section).is_none()
+            });
+            if let Some(baseline) = baselines.get(&path).filter(|_| writes_text) {
+                crate::edit::text_target::require_text(&path, &baseline.bytes)
+                    .map_err(|error| EditFailure::Access(Response::from_error(&req.id, &error)))?;
+            }
+            Ok::<_, EditFailure>(path)
         })?;
 
         for section in &patch.sections {
             refuse_symlink_removal(&root, section)?;
         }
 
-        let mut baselines = BTreeMap::<PathBuf, Baseline>::new();
         for section in &resolved {
             if !baselines.contains_key(&section.canonical_path) {
-                let bytes =
-                    aft_base::call_places::read(&section.canonical_path).map_err(|error| {
+                let bytes = crate::edit::mutation::read_regular(&section.canonical_path).map_err(
+                    |error| {
                         HashlineRejection::untaggable_path(format!(
                             "failed to load {}: {error}",
                             section.canonical_path.display()
                         ))
-                    })?;
+                    },
+                )?;
+                if removal_action(&patch.sections[section.section_index]).is_none() {
+                    crate::edit::text_target::require_text(&section.canonical_path, &bytes)
+                        .map_err(|error| {
+                            EditFailure::Access(Response::from_error(&req.id, &error))
+                        })?;
+                }
                 baselines.insert(section.canonical_path.clone(), Baseline::from_bytes(bytes));
             }
         }

@@ -87,7 +87,10 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     let (source, observation) = match edit::read_edit_source(&path) {
         Ok(s) => s,
         Err(e) => {
-            return Response::error(&req.id, "file_not_found", format!("{}: {}", file, e));
+            return edit::text_target::refusal(&e).map_or_else(
+                || Response::error(&req.id, "file_not_found", format!("{}: {}", file, e)),
+                |error| Response::from_error(&req.id, error),
+            );
         }
     };
 
