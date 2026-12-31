@@ -294,6 +294,7 @@ pub struct DaemonControl {
     pub(super) writer: WriterSender,
     pub metrics: Arc<DispatchPathMetrics>,
     pub(super) speech: std::sync::OnceLock<super::speech_startup::Readiness>,
+    pub(super) approval_line: super::settings::ApprovalLine,
     negotiated_ver: u8,
     /// The provider roles from the HELLO manifest. `catalog.update` replaces
     /// the module's roles, so the flip must resend exactly these.
@@ -398,6 +399,7 @@ impl DaemonControl {
             writer,
             metrics,
             speech: std::sync::OnceLock::new(),
+            approval_line: Default::default(),
             negotiated_ver,
             provides: parking_lot::RwLock::new(provides),
             pending,

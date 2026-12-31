@@ -6,6 +6,9 @@ use super::*;
 use aft_base::settings_approval::{self, SettingsApproval};
 use subc_control::config::{ConfigWatchEvent, ConfigWatchResponse};
 
+mod line;
+pub(in crate::subc) use line::ApprovalLine;
+
 /// Longest wait for the answer to one question. A file tool waits for it.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 /// Usual wait for the answer about a settings file that the service refuses.
@@ -64,7 +67,53 @@ impl ModulesReply {
 }
 
 async fn modules(control: &readiness::DaemonControl) -> Option<ModulesReply> {
-    control.config_request(&json!({"op": MODULES})).await.ok()
+    let line = &control.approval_line;
+    if !line.own_refused() {
+        match control.config_request(&json!({"op": MODULES})).await {
+            Err(readiness::ControlError::Refused { code, .. })
+                if line.refused_as_stranger(&code) => {}
+            reply => return reply.ok(),
+        }
+    }
+    let reply = line.client().await?.config_modules().await.ok()?;
+    Some(ModulesReply {
+        op: MODULES.into(),
+        stamped: reply.stamped,
+        modules: reply
+            .modules
+            .into_iter()
+            .map(|row| ModuleRow {
+                module_id: row.module_id,
+                gated: row.gated,
+                project_id: row.project_id,
+            })
+            .collect(),
+    })
+}
+
+async fn project_status(
+    control: &readiness::DaemonControl,
+) -> Option<subc_control::config::ConfigStatus> {
+    #[derive(serde::Deserialize)]
+    struct StatusReply {
+        op: String,
+        status: subc_control::config::ConfigStatus,
+    }
+    let line = &control.approval_line;
+    if !line.own_refused() {
+        let request = subc_control::config::ConfigControlRequest::Status {};
+        match control.config_request::<_, StatusReply>(&request).await {
+            Err(readiness::ControlError::Refused { code, .. })
+                if line.refused_as_stranger(&code) => {}
+            reply => {
+                return reply
+                    .ok()
+                    .filter(|reply| reply.op == "config.status")
+                    .map(|reply| reply.status)
+            }
+        }
+    }
+    line.client().await?.config_status().await.ok()
 }
 
 /// Whether settings approval is on, or `None` when the service doesn't say.
@@ -115,26 +164,61 @@ pub(super) async fn is_on_at_start(
 /// Follow one `config.watch` stream until it ends or `tell` returns false.
 /// `tell` gets the state each time that the service says it.
 async fn watch(control: &readiness::DaemonControl, mut tell: impl FnMut(bool) -> bool) {
+    let line = &control.approval_line;
+    if !line.own_refused() {
+        if !watch_own(control, &mut tell).await {
+            return;
+        }
+    }
+    let Some(client) = line.client().await else {
+        return;
+    };
+    let Ok(mut stream) = client.config_watch(Some(vec!["aft".into()])).await else {
+        return;
+    };
+    while let Ok(Some(event)) = stream.next().await {
+        if !tell_state(event.event, &mut tell) {
+            return;
+        }
+    }
+}
+
+fn tell_state(event: ConfigWatchEvent, tell: &mut impl FnMut(bool) -> bool) -> bool {
+    match event {
+        ConfigWatchEvent::Resync { stamped, .. } => tell(stamped),
+        _ => true,
+    }
+}
+
+// Reopen on the local socket only if this stream was refused for its identity.
+async fn watch_own(
+    control: &readiness::DaemonControl,
+    tell: &mut impl FnMut(bool) -> bool,
+) -> bool {
     let request = subc_control::config::ConfigControlRequest::Watch {
         modules: Some(vec!["aft".into()]),
         projects: None,
     };
     let Ok(mut stream) = control.standing_stream(&request, WATCH).await else {
-        return;
+        return false;
     };
     while let Some(frame) = stream.frames.recv().await {
-        if frame.header.ty != FrameType::StreamData {
-            return;
-        }
-        let Ok(event) = serde_json::from_slice::<ConfigWatchResponse>(&frame.body) else {
-            return;
-        };
-        if let ConfigWatchEvent::Resync { stamped, .. } = event.event {
-            if !tell(stamped) {
-                return;
+        if frame.header.ty == FrameType::Error {
+            if let Ok(refusal) = serde_json::from_slice::<ErrorBody>(&frame.body) {
+                return control.approval_line.refused_as_stranger(&refusal.code);
             }
         }
+        if frame.header.ty != FrameType::StreamData {
+            return false;
+        }
+        let Ok(event) = serde_json::from_slice::<ConfigWatchResponse>(&frame.body) else {
+            return false;
+        };
+        if !tell_state(event.event, tell) {
+            return false;
+        }
     }
+    false
 }
 
 impl SettingsApproval for ServiceApproval {
@@ -195,20 +279,12 @@ impl ServiceApproval {
         });
         let status = async {
             while resync.changed().await.is_ok() {
-                #[derive(serde::Deserialize)]
-                struct StatusReply {
-                    op: String,
-                    status: subc_control::config::ConfigStatus,
-                }
-                let request = subc_control::config::ConfigControlRequest::Status {};
-                let query = control.config_request::<_, StatusReply>(&request);
+                let query = project_status(control);
                 let state = tokio::time::timeout(FILE_TIMEOUT, query)
                     .await
                     .ok()
-                    .and_then(Result::ok)
-                    .filter(|reply| reply.op == "config.status")
-                    .and_then(|reply| {
-                        let status = reply.status;
+                    .flatten()
+                    .and_then(|status| {
                         if status.state == "unstamped" {
                             Some(false)
                         } else {
@@ -234,6 +310,7 @@ impl ServiceApproval {
 /// state, so every settings file needs the usual permission again.
 pub(in crate::subc) struct ApprovalWatch {
     app: Arc<App>,
+    control: std::sync::Weak<readiness::DaemonControl>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -250,6 +327,7 @@ impl ApprovalWatch {
             runtime: tokio::runtime::Handle::current(),
         });
         app.set_settings_approval(Some(approval.clone()));
+        let weak_control = Arc::downgrade(control);
         let control = control.clone();
         let task = tokio::spawn(async move {
             let mut delay = REOPEN_MIN;
@@ -263,6 +341,7 @@ impl ApprovalWatch {
         });
         Self {
             app: app.clone(),
+            control: weak_control,
             task,
         }
     }
@@ -272,6 +351,9 @@ impl Drop for ApprovalWatch {
     fn drop(&mut self) {
         self.task.abort();
         self.app.set_settings_approval(None);
+        if let Some(control) = self.control.upgrade() {
+            control.approval_line.end();
+        }
         settings_approval::note_service_state(None);
     }
 }

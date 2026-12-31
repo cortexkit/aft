@@ -219,10 +219,7 @@ async fn settings_approval_question_at_the_start_ends_in_time() {
 async fn settings_approval_stays_unknown_after_a_refusal_or_incomplete_reply() {
     let (mut service, control) = Service::connect();
     for (kind, body) in [
-        (
-            FrameType::Error,
-            json!(ErrorBody::new("owner_required", "refused")),
-        ),
+        (FrameType::Error, json!(ErrorBody::new("busy", "refused"))),
         (
             FrameType::Response,
             json!({"op":"config.modules","modules":[]}),
@@ -241,6 +238,20 @@ async fn settings_approval_stays_unknown_after_a_refusal_or_incomplete_reply() {
         assert!(service.question().await.answer(kind, body));
         assert_eq!(asked.await.unwrap(), None);
     }
+}
+
+#[tokio::test]
+async fn settings_approval_owner_refusal_without_local_identity_stays_unknown() {
+    let (mut service, control) = Service::connect();
+    let asking = control.clone();
+    let asked = tokio::spawn(async move { is_on(&asking).await });
+    assert!(service.question().await.answer(
+        FrameType::Error,
+        json!(ErrorBody::new("owner_required", "refused")),
+    ));
+    assert_eq!(asked.await.unwrap(), None);
+    assert!(control.approval_line.own_refused());
+    assert_eq!(is_on(&control).await, None);
 }
 
 #[tokio::test]

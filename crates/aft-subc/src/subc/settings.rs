@@ -18,7 +18,7 @@ mod review;
 mod startup;
 #[cfg(test)]
 mod tests;
-pub(super) use approval::ApprovalWatch;
+pub(super) use approval::{ApprovalLine, ApprovalWatch};
 pub(super) use edit_notes::{record as record_settings_edits, EditNotes};
 pub(super) use projects::{BindWaits, Project, ProjectBind};
 pub(super) type BindSettings<'a> = (&'a Session, Option<ProjectBind>);

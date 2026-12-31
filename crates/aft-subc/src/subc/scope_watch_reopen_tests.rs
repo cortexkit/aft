@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test(start_paused = true)]
 async fn daemon_edge_all_watch_replacements_wait_for_retirement() {
-    let (control, pending, mut frames) = control(&["scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scopes: HashMap<_, _> = (0..4096)
         .map(stamp)
         .map(|scope| (stamp_key(&scope), scope))
@@ -58,7 +58,7 @@ async fn daemon_edge_all_watch_replacements_wait_for_retirement() {
 #[tokio::test(start_paused = true)]
 async fn scope_watch_route_binds_and_live_reopens_make_zero_describes() {
     let (_dir, root) = test_support::test_root("scope-watch-bind-count");
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scopes = Arc::new(StdMutex::new(
         (0..25)
             .map(|index| {
@@ -124,7 +124,7 @@ async fn scope_watch_route_binds_and_live_reopens_make_zero_describes() {
 #[tokio::test(start_paused = true)]
 async fn scope_watch_handoff_deadline_survives_churn_and_failure_drops_coverage() {
     for fail in [false, true] {
-        let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+        let (control, pending, mut frames) = control();
         let scope = stamp(0);
         let mut scopes = HashMap::from([(stamp_key(&scope), scope)]);
         let mut watches = scope_watch::Watches::new(control.metrics.clone());
@@ -167,7 +167,7 @@ async fn scope_watch_handoff_deadline_survives_churn_and_failure_drops_coverage(
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_end_during_handoff_is_confirmed_once_from_replacement_snapshot() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scope = stamp(0);
     let scopes = Arc::new(StdMutex::new(vec![scope.clone()]));
     let source = scopes.clone();
@@ -246,7 +246,7 @@ struct Daemon {
 }
 impl Daemon {
     fn new(scopes: impl IntoIterator<Item = usize>) -> Self {
-        let (control, pending, frames) = control(&["scope.watch"]);
+        let (control, pending, frames) = control();
         Self {
             watches: scope_watch::Watches::new(control.metrics.clone()),
             control,
@@ -569,7 +569,7 @@ async fn full_watch_slots_join_small_watches_and_keep_every_scope_covered() {
 /// goes missing. It is confirmed by a describe after the scope returns.
 #[tokio::test(start_paused = true)]
 async fn an_end_pushed_while_a_scope_is_away_is_confirmed_after_it_returns() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let hints = Arc::new(TestHints::default());
     let scopes = Arc::new(StdMutex::new(vec![stamp(0), stamp(1)]));
     let source = scopes.clone();

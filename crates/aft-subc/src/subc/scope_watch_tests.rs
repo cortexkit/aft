@@ -82,7 +82,7 @@ async fn scope_watch_end_kills_only_after_confirmation_and_live_rebind_kills_not
     ctx.set_db(db.clone());
     let executor = Arc::new(Executor::new());
     assert!(executor.register_actor(root.clone(), ctx.clone()));
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let runs = Arc::new(run_scope::RunScopes::new(control.clone()));
     let relay = crate::gh_shim_relay::GhRelay::new(dir.path().join("unused-connection.json"));
     let speech = crate::gh_shim_speech::service::start(
@@ -266,7 +266,7 @@ async fn startup_speech_end_failure_recovers_durable_grant_and_held_call_cleanup
     ctx.set_db(db.clone());
     let executor = Arc::new(Executor::new());
     assert!(executor.register_actor(root.clone(), ctx.clone()));
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let (startup, speech) = speech_startup::readiness(&control);
     let runs = Arc::new(run_scope::RunScopes::new(control.clone()));
     let (describes, mut ended, worker) =
@@ -419,7 +419,7 @@ async fn scope_watch_grant_and_held_mutations_update_selectors_without_census_ti
     ctx.set_db(db.clone());
     let executor = Arc::new(Executor::new());
     assert!(executor.register_actor(root.clone(), ctx));
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let runs = Arc::new(run_scope::RunScopes::new(control.clone()));
     let (_handle, _ended, worker) = start(control, executor, runs);
     turns().await;
@@ -514,7 +514,7 @@ async fn scope_watch_shell_terminal_notification_removes_selector_without_end_pr
     )));
     let executor = Arc::new(Executor::new());
     executor.register_actor(root.clone(), ctx.clone());
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let runs = Arc::new(run_scope::RunScopes::new(control.clone()));
     let (_handle, mut ended, worker) = start(control, executor, runs);
     turns().await;
@@ -670,8 +670,7 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
         );
         (watch, hold_sweep)
     };
-    let (first_control, first_pending, mut first_frames) =
-        control(&["scope.describe", "scope.watch"]);
+    let (first_control, first_pending, mut first_frames) = control();
     let ((_first_handle, _first_ended, first_worker), _hold_first_sweep) =
         start_handoff_watch(first_control);
     let watch = opening_watch(&first_pending, &mut first_frames).await;
@@ -706,8 +705,7 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
     );
     first_worker.abort();
     let _ = first_worker.await;
-    let (second_control, second_pending, mut second_frames) =
-        control(&["scope.describe", "scope.watch"]);
+    let (second_control, second_pending, mut second_frames) = control();
     let ((second_handle, mut second_ended, second_worker), _hold_second_sweep) =
         start_handoff_watch(second_control);
     let rearm = opening_watch(&second_pending, &mut second_frames).await;
@@ -995,9 +993,7 @@ async fn cancellation(
         );
     }
 }
-fn control(
-    ops: &[&str],
-) -> (
+fn control() -> (
     Arc<readiness::DaemonControl>,
     readiness::PendingControlReplies,
     mpsc::Receiver<WriterFrame>,
@@ -1019,7 +1015,7 @@ fn control(
 async fn steady_scope_observations_do_not_rebuild_verification_schedule() {
     use std::sync::atomic::Ordering;
 
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scopes: Vec<_> = (0..2_000).map(stamp).collect();
     let (handle, _ended, worker) = start_with_scope_source(
         control,
@@ -1051,7 +1047,7 @@ async fn steady_scope_observations_do_not_rebuild_verification_schedule() {
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_healthy_does_not_poll_and_live_rearm_needs_no_confirmation() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scopes = vec![stamp(0), stamp(1), stamp(2)];
     let source = scopes.clone();
     let (_handle, mut ended, worker) = start_with_scope_source(
@@ -1146,7 +1142,7 @@ async fn scope_watch_healthy_does_not_poll_and_live_rearm_needs_no_confirmation(
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_refusal_retains_polling_and_never_proves_end() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scope = stamp(0);
     let source = scope.clone();
     let (_handle, mut ended, worker) = start_with_scope_source(
@@ -1212,7 +1208,7 @@ async fn scope_watch_refusal_retains_polling_and_never_proves_end() {
 #[tokio::test(start_paused = true)]
 async fn scope_watch_indeterminate_confirmation_holds_state_and_falls_back() {
     for case in ["not_synced", "not_live_unsynced", "error", "timeout"] {
-        let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+        let (control, pending, mut frames) = control();
         let scope = stamp(0);
         let source = scope.clone();
         let (_handle, mut ended, worker) = start_with_scope_source(
@@ -1279,7 +1275,7 @@ async fn scope_watch_indeterminate_confirmation_holds_state_and_falls_back() {
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_retained_epochs_share_one_describe_for_a_real_end() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let first = stamp(0);
     let mut second = first.clone();
     second.scope_epoch = 2;
@@ -1343,7 +1339,7 @@ async fn scope_watch_retained_epochs_share_one_describe_for_a_real_end() {
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_five_minute_backstop_repairs_unnotified_membership() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let scopes = Arc::new(StdMutex::new(vec![stamp(0)]));
     let source = scopes.clone();
     let (_handle, _ended, worker) = start_with_scope_source_and_notifier(
@@ -1384,7 +1380,7 @@ async fn scope_watch_five_minute_backstop_repairs_unnotified_membership() {
 
 #[tokio::test(start_paused = true)]
 async fn scope_watch_partitions_more_than_256_and_keeps_overflow_polled() {
-    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (control, pending, mut frames) = control();
     let mut scopes: HashMap<_, _> = (0..4100)
         .map(|index| {
             let scope = stamp(index);

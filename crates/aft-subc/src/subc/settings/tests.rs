@@ -644,8 +644,7 @@ async fn readiness_leaves_settings_unready_until_catalog_update_succeeds() {
         readiness::SpawnRole::PlainStart,
         tokio::time::Instant::now(),
         Some(session.clone()),
-    )
-    .unwrap();
+    );
 
     tokio::time::timeout(Duration::from_secs(10), async {
         let expected = serde_json::to_value(
