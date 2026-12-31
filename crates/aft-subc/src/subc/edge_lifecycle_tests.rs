@@ -1539,8 +1539,11 @@ async fn retired_shell_does_not_block_pong_or_unrelated_bind() {
     let (other, _) = test_support::test_root("unrelated-bind");
     let ctx = test_support::test_ctx();
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch).await;
-    daemon.bind(root.as_path(), 1).await;
-    daemon.bind(root.as_path(), 2).await;
+    for channel in [1, 2] {
+        daemon
+            .bind_with_scope(root.as_path(), channel, true, "edge-lifecycle", None)
+            .await;
+    }
     ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(30))
         .await;
     assert!(
@@ -1550,7 +1553,7 @@ async fn retired_shell_does_not_block_pong_or_unrelated_bind() {
     let started = project.path().join("started");
     let stop = project.path().join("stop");
     daemon.send(FrameType::Request, 1, 10, json!({
-         "name":"bash", "call_key":"detaching-shell", "arguments":{
+         "name":"bash", "preset":"head", "call_key":"detaching-shell", "arguments":{
              "description":"Wait for the background fixture",
             "command":format!("printf x > '{}'; for i in $(seq 1 200); do [ -e '{}' ] && break; sleep 0.05; done", started.display(), stop.display()),
         },

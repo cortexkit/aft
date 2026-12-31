@@ -2787,11 +2787,21 @@ async fn drive_undecodable_control_request_daemon(input: FakeDaemonInput) {
 
 #[test]
 fn subc_bridge_health_check_reports_pending_route_bind() {
-    run_subc_bridge_test(
+    run_subc_bridge_test_inner(
         "subc_bridge_health_check_reports_pending_route_bind",
         Duration::from_secs(30),
-        drive_pending_bind_health_daemon,
+        Vec::new,
+        readiness::drive_pending_bind_health_daemon,
         |_, _, _| {},
+        false,
+        None,
+        bridge_dispatch,
+        bridge_executor_config(),
+        None,
+        None,
+        // The frame loop supplies pending binds, not the periodic rollup.
+        // Keep an unrelated census from using this reply's byte budget.
+        Some(SubcTestHealthRollupProbe::new()),
     );
 }
 
@@ -9779,53 +9789,6 @@ async fn drive_module_hello_health_manifest_daemon(input: FakeDaemonInput) {
         assert_ne!(tool.name, "health.digest");
         assert_ne!(tool.name, "memory.census");
     }
-    send_connection_goodbye(&mut stream).await;
-}
-
-async fn drive_pending_bind_health_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream,
-        slow_root,
-        state,
-        ..
-    } = open_fake_daemon_session(input).await;
-
-    let started_before = state.begin_slow_configure_wave();
-    send_route_bind_with_doc(
-        &mut stream,
-        11,
-        110,
-        &slow_root,
-        json!({
-            "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-            "inspect": { "enabled": false },
-            "subc_test_slow_configure": true,
-        }),
-    )
-    .await;
-    service_peer::serve_project_config(&mut stream).await;
-    state.wait_until("pending bind configure started", |inner| {
-        inner.slow_configure_started > started_before
-    });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    send_control_request(&mut stream, 111, ModuleControlRequest::HealthCheck {}).await;
-    let report = expect_health_check_report(&mut stream, 111).await;
-    let metrics = report.metrics.expect("health check metrics");
-    let pending_binds = metrics
-        .pointer("/dispatch_path/pending_binds")
-        .expect("dispatch_path pending_binds metrics");
-    assert_eq!(pending_binds.get("count").and_then(Value::as_u64), Some(1));
-    assert!(
-        pending_binds
-            .get("oldest_age_ms")
-            .and_then(Value::as_u64)
-            .is_some_and(|age| age > 0),
-        "pending bind should report a non-zero age: {pending_binds:?}"
-    );
-
-    state.release_slow_configures();
-    expect_route_bind_ack(&mut stream, 110).await;
     send_connection_goodbye(&mut stream).await;
 }
 

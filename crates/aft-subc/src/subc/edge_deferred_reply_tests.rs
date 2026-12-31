@@ -285,14 +285,15 @@ async fn slow_disk_reply_does_not_stop_another_sessions_calls() {
         assert_inspect_results(&slow.finish().await, &[10]);
         return;
     }
-    // The first turn of the frame loop meets the resolved reply.
+    // The first turn of the frame loop meets the resolved reply. Use the
+    // reader preset so the competing read doesn't need a head's saved edit mode.
     for corr in 20..23 {
         slow.daemon
             .send(
                 FrameType::Request,
                 2,
                 corr,
-                json!({"name":"read", "arguments":{"path":"README.md"}}),
+                json!({"name":"read", "preset":"reader", "arguments":{"path":"README.md"}}),
             )
             .await;
         loop {
