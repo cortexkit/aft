@@ -2149,10 +2149,12 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
     // daemon determination before the run can discard the remaining consent.
     note_route_closed(route_key(41, 1));
     describes.goodbye(stamp.clone());
-    let query = tokio::time::timeout(Duration::from_secs(30), controls.recv())
-        .await
-        .expect("parked consent work must trigger scope.describe without a shell task")
-        .unwrap();
+    let query = tokio::time::timeout(
+        Duration::from_secs(30),
+        aft_subc::testing::scope_describe::next_fixture_describe(&mut controls, &pending),
+    )
+    .await
+    .expect("parked consent work must trigger scope.describe without a shell task");
     let body: Value = serde_json::from_slice(&query.body).unwrap();
     assert_eq!(body["op"], "scope.describe");
     assert_eq!(body["ref"], stamp.scope_ref);
@@ -2178,10 +2180,13 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
     // A retry crosses the same run admission seam as a real incoming frame.
     // It must be refused before it can reach the tool or claim an approval.
     assert!(scopes.defer(request(8), &f.worker, &ready).is_ok());
-    let refusal = tokio::time::timeout(Duration::from_secs(30), controls.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let refusal = tokio::time::timeout(
+        Duration::from_secs(30),
+        aft_subc::testing::scope_describe::next_fixture_describe(&mut controls, &pending),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refusal.header.corr, 8);
     assert_eq!(refusal.header.ty, FrameType::Error);
     let body: Value = serde_json::from_slice(&refusal.body).unwrap();
     assert_eq!(body["code"], "run_scope_revoked");

@@ -1,6 +1,23 @@
-//! Catalogs per project and harness across rebinds and a module restart.
+//! Catalogs across project binds and module restarts with a new user view.
 
 use super::*;
+
+fn write_user_config(state: &Path, opencode_disabled: &[&str]) {
+    let config = state.join("config/cortexkit");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("aft.jsonc"),
+        json!({
+            "disabled_tools": [],
+            "harnesses": {
+                "runner": {"disabled_tools": ["aft_outline"]},
+                "opencode": {"disabled_tools": opencode_disabled},
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
 
 async fn bind_catalog_route(
     process: &Process,
@@ -31,21 +48,18 @@ async fn bind_catalog_route(
 async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
+    write_user_config(&state, &["aft_search"]);
     let process = Subject::head().spawn(&state).await.unwrap();
-    std::fs::create_dir_all(state.join("config/cortexkit")).unwrap();
-    std::fs::write(state.join("config/cortexkit/aft.jsonc"), serde_json::to_vec(&json!({"disabled_tools": [], "harnesses": {"runner": {"disabled_tools": ["aft_outline"]}, "opencode": {"disabled_tools": ["aft_search"]}}})).unwrap()).unwrap();
     let p1 = state.join("project");
     let p2 = state.join("project2");
-    std::fs::create_dir_all(p2.join(".cortexkit")).unwrap();
-    let project_config = |disabled: Vec<&str>| {
-        serde_json::to_vec(&json!({"disabled_tools": disabled, "indexes": {"callgraph": false, "trigram": false, "semantic": false}})).unwrap()
-    };
-    std::fs::write(p1.join(".cortexkit/aft.jsonc"), project_config(vec![])).unwrap();
-    std::fs::write(
-        p2.join(".cortexkit/aft.jsonc"),
-        project_config(vec!["aft_inspect"]),
-    )
-    .unwrap();
+    for project in [&p1, &p2] {
+        std::fs::create_dir_all(project.join(".cortexkit")).unwrap();
+        std::fs::write(
+            project.join(".cortexkit/aft.jsonc"),
+            r#"{"indexes":{"callgraph":false,"trigram":false,"semantic":false}}"#,
+        )
+        .unwrap();
+    }
     let fixtures: Value =
         serde_json::from_str(include_str!("../fixtures/tool_provider_catalog.json")).unwrap();
     let platform = catalog_platform::CatalogPlatform::native();
@@ -65,38 +79,35 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
         let expected = platform.expected(&name, linux);
         assert!(
             serde_json::to_vec(reply).unwrap() == serde_json::to_vec(&expected).unwrap(),
-            "{}/{name} full bytes differ",
-            std::env::consts::OS
+            "{}/{name} full bytes differ: {}",
+            std::env::consts::OS,
+            legacy_mismatch_diagnostic(&expected, reply).unwrap_or_else(|| "member order".into())
         );
     };
     let request = json!({"system_text":{"preset":"broca","params":{"worker":false}}});
-    // Runner routes never apply `disabled_tools`, so every runner catalog
-    // lists all tools whatever the user, harness and project files disable.
+    // Runner routes never apply disabled_tools. OpenCode uses the same user
+    // view for both projects until the service starts a new module.
     let all_tools = "all_tools_worker_false";
     let mut routes = vec![];
-    for (root, harness, fixture) in [
-        (&p1, "runner", all_tools),
-        (&p1, "opencode", "p1_opencode"),
-        (&p2, "runner", all_tools),
-        (&p2, "opencode", "p2_opencode"),
+    for (root, harness, session, fixture) in [
+        (&p1, "runner", "p1-runner", all_tools),
+        (&p1, "opencode", "p1-opencode", "p1_opencode"),
+        (&p2, "runner", "p2-runner", all_tools),
+        (&p2, "opencode", "p2-opencode", "p1_opencode"),
     ] {
-        let route = bind_catalog_route(&process, root, harness, fixture)
+        let route = bind_catalog_route(&process, root, harness, session)
             .await
             .unwrap();
         let reply = catalog_reply(&route, request.clone()).await;
         check_reply(fixture, &reply);
         routes.push((route, reply));
     }
-    std::fs::write(
-        p1.join(".cortexkit/aft.jsonc"),
-        project_config(vec!["aft_zoom"]),
-    )
-    .unwrap();
-    for (route, reply) in &routes {
-        assert_eq!(&catalog_reply(route, request.clone()).await, reply);
-    }
-    for (harness, fixture) in [("runner", all_tools), ("opencode", "p1_opencode_rebound")] {
-        let route = bind_catalog_route(&process, &p1, harness, fixture)
+    write_user_config(&state, &["aft_search", "aft_inspect"]);
+    for (harness, session, fixture) in [
+        ("runner", "runner-rebind", all_tools),
+        ("opencode", "opencode-rebind", "p1_opencode"),
+    ] {
+        let route = bind_catalog_route(&process, &p1, harness, session)
             .await
             .unwrap();
         let reply = catalog_reply(&route, request.clone()).await;
@@ -105,16 +116,38 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
     for (route, reply) in &routes {
         assert_eq!(&catalog_reply(route, request.clone()).await, reply);
     }
-    std::fs::write(p1.join(".cortexkit/aft.jsonc"), project_config(vec![])).unwrap();
-    let restored = bind_route(&process, &p1, "runner", "restored")
+    drop(routes);
+    drop(process);
+
+    let process = Subject::head().restart(&state).await.unwrap();
+    let route = bind_catalog_route(&process, &p2, "opencode", "p2-after-restart")
         .await
         .unwrap();
-    assert_eq!(catalog_reply(&restored, request.clone()).await, routes[0].1);
-    drop(routes);
-    drop(restored);
+    check_reply("p2_opencode", &catalog_reply(&route, request.clone()).await);
+    drop(route);
     drop(process);
+
+    write_user_config(&state, &["aft_search", "aft_zoom"]);
+    let process = Subject::head().restart(&state).await.unwrap();
+    let route = bind_catalog_route(&process, &p1, "opencode", "p1-after-restart")
+        .await
+        .unwrap();
+    check_reply(
+        "p1_opencode_rebound",
+        &catalog_reply(&route, request.clone()).await,
+    );
+    drop(route);
+    drop(process);
+
+    write_user_config(&state, &["aft_search"]);
     let restarted = Subject::head().restart(&state).await.unwrap();
-    std::fs::write(p1.join(".cortexkit/aft.jsonc"), project_config(vec![])).unwrap();
+    let restored = bind_catalog_route(&restarted, &p1, "opencode", "restored")
+        .await
+        .unwrap();
+    check_reply(
+        "p1_opencode",
+        &catalog_reply(&restored, request.clone()).await,
+    );
     let route = bind_route(&restarted, &p1, "runner", "restart")
         .await
         .unwrap();

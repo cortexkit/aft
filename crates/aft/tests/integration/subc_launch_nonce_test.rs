@@ -11,7 +11,7 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use aft_subc::testing::{finish_service_startup, supported_service_ack};
+use aft_subc::testing::supported_service_ack;
 use serde_json::{json, Value};
 use subc_os::launch_nonce::{LaunchNonceHandoff, LAUNCH_NONCE_FD_ENV};
 use subc_protocol::{
@@ -164,7 +164,7 @@ fn subc_module_reads_the_pipe_nonce_and_no_child_inherits_it() {
             spawn_module_with_pipe_nonce(&conn_path, config_home.path(), data_home.path());
         let (mut stream, frame) = accept_module_hello(&listener).await;
         acknowledge(&mut stream, &frame, &supported_service_ack()).await;
-        finish_service_startup(&mut stream, &frame).await;
+        crate::test_helpers::service_peer::finish_startup(&mut stream, &frame, &[]).await;
         let hello: ModuleHelloBody = serde_json::from_slice(&frame.body).expect("hello body");
 
         assert_eq!(

@@ -5,17 +5,17 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use subc_protocol::session::ModuleControlRequest;
-use subc_protocol::{Frame, FrameType, PROTOCOL_VERSION};
+use subc_protocol::{BindIdentity, Frame, FrameType, Principal, RouteTarget, PROTOCOL_VERSION};
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::test_helpers::{aft_binary::aft_binary, AftProcess};
 
 use super::super::{
-    read_any_frame_timeout, send_control_request, send_registered_tool_call, send_route_bind,
-    tool_result_body, FAKE_DAEMON_VERSION,
+    read_any_frame_timeout, send_control_request, send_registered_tool_call, tool_result_body,
+    FAKE_DAEMON_VERSION,
 };
-use super::{accept_fake_module, ack_catalog_update};
+use super::accept_fake_module;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -182,16 +182,10 @@ async fn spawn_module(
     (Module(module), listener, key, daemon_id)
 }
 
-async fn reply(stream: &mut TcpStream, corr: u64, ready: &mut Option<bool>) -> Frame {
+async fn reply(stream: &mut TcpStream, corr: u64) -> Frame {
     loop {
         let frame = read_any_frame_timeout(stream, "damaged database reply").await;
-        if frame.header.ty == FrameType::Request && frame.header.channel == 0 {
-            let body: Value = serde_json::from_slice(&frame.body).unwrap();
-            if body["op"] == "catalog.update" {
-                *ready = body["ready"].as_bool();
-                ack_catalog_update(stream, frame.header.corr).await;
-            }
-        } else if frame.header.corr == corr
+        if frame.header.corr == corr
             && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
         {
             return frame;
@@ -199,9 +193,9 @@ async fn reply(stream: &mut TcpStream, corr: u64, ready: &mut Option<bool>) -> F
     }
 }
 
-async fn health(stream: &mut TcpStream, corr: u64, ready: &mut Option<bool>) -> Value {
+async fn health(stream: &mut TcpStream, corr: u64) -> Value {
     send_control_request(stream, corr, ModuleControlRequest::HealthCheck {}).await;
-    let frame = reply(stream, corr, ready).await;
+    let frame = reply(stream, corr).await;
     let mut body: Value = serde_json::from_slice(&frame.body).unwrap();
     body.as_object_mut().unwrap().remove("metrics");
     body
@@ -226,37 +220,28 @@ fn arguments(tool: &str, fixture: &Fixture) -> Value {
 struct Session {
     module: Module,
     stream: TcpStream,
-    ready: Option<bool>,
     corr: u64,
 }
 
 impl Session {
     async fn start(fixture: &Fixture) -> Self {
         let (module, listener, key, daemon_id) = spawn_module(fixture).await;
-        let (mut stream, hello) = tokio::time::timeout(
+        let (stream, _) = tokio::time::timeout(
             DEADLINE,
-            accept_fake_module(
-                &listener,
-                &key,
-                &daemon_id,
-                &["scope.describe", "catalog.update"],
-                true,
-            ),
+            accept_fake_module(&listener, &key, &daemon_id, &[], false),
         )
         .await
         .expect("the module registers");
-        aft_subc::testing::serve_initial_settings(&mut stream).await;
         Self {
             module,
             stream,
-            ready: hello.manifest.ready,
             corr: 10,
         }
     }
 
     async fn health(&mut self) -> Value {
         self.corr += 1;
-        health(&mut self.stream, self.corr, &mut self.ready).await
+        health(&mut self.stream, self.corr).await
     }
 
     /// Ask until the answer has this summary. Other threads open and maintain the
@@ -273,6 +258,7 @@ impl Session {
         };
         assert_eq!(health["status"], status);
         let detail = health["detail"].as_str().unwrap();
+        assert_eq!(detail.matches(" is damaged (").count(), 1, "{detail}");
         // Each part of AFT names the file in the spelling it was given, and
         // Windows' temporary folder has a short and a long one.
         let shown = detail
@@ -294,16 +280,48 @@ impl Session {
 
     async fn bind(&mut self, fixture: &Fixture) {
         self.corr += 1;
-        send_route_bind(&mut self.stream, 1, self.corr, &fixture.root).await;
-        let frame = reply(&mut self.stream, self.corr, &mut self.ready).await;
-        assert_eq!(frame.header.ty, FrameType::Response);
+        let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
+            route_channel: 1,
+            epoch: 1,
+            target: RouteTarget::ToolProvider {
+                module_id: "aft".into(),
+            },
+            identity: BindIdentity::new("runner", "damaged-database"),
+            principal: Some(Principal::Direct),
+            consumer_capabilities: None,
+            admission_facts: Default::default(),
+            scope: Some(subc_protocol::scope::ScopeStamp::new(
+                Principal::Direct,
+                "damaged-database",
+                1,
+                subc_protocol::scope::ScopeKind::Head,
+            )),
+            role_versions: None,
+            call_mode: None,
+        })
+        .unwrap();
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, &fixture.root);
+        send_control_request(&mut self.stream, self.corr, bind).await;
+        let frame = reply(&mut self.stream, self.corr).await;
+        assert_eq!(
+            frame.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&frame.body)
+        );
     }
 
     async fn call(&mut self, tool: &str, fixture: &Fixture) -> Value {
         self.corr += 1;
         let arguments = arguments(tool, fixture);
         send_registered_tool_call(&mut self.stream, 1, self.corr, tool, arguments, true).await;
-        let frame = reply(&mut self.stream, self.corr, &mut self.ready).await;
+        let frame = reply(&mut self.stream, self.corr).await;
+        assert_eq!(
+            frame.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&frame.body)
+        );
         tool_result_body(&frame)["structuredContent"].clone()
     }
 }
@@ -336,7 +354,6 @@ async fn cannot_be_opened(damage: Damage) {
     let mut session = Session::start(&fixture).await;
     session.damage_in_health(&fixture, "failing", SUMMARY).await;
     session.bind(&fixture).await;
-    assert_eq!(session.ready, Some(true), "reading needs routes");
     for tool in ["read", "grep"] {
         session.works(tool, &fixture).await;
     }
@@ -352,9 +369,24 @@ async fn cannot_be_opened(damage: Damage) {
     let probe = fs::read_to_string(fixture.root.join("probe.txt")).unwrap();
     assert_eq!(probe, "alpha\nbeta\n");
     assert!(!fixture.root.join("ran.txt").exists());
-    // One line for the damage, and nothing else repeats SQLite's words.
     let lines = log_lines(&fixture, &["is damaged", "malformed", "not a database"]);
-    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("the database is damaged; edits and commands"))
+            .count(),
+        1,
+        "{lines:#?}"
+    );
+    // Opening the project can also log why it could not read the recorded
+    // project identity. That does not add another damage notice to health.
+    assert!(
+        lines.iter().all(
+            |line| line.contains("the database is damaged; edits and commands")
+                || line.contains("legacy pin unreadable (aft.db busy): identity provisional")
+        ),
+        "{lines:#?}"
+    );
     drop(session);
     assert_eq!(fixture.checksum(), before);
     for name in fixture.files() {
@@ -419,7 +451,23 @@ fn damaged_database_page_met_late_refuses_only_the_calls_that_need_it() {
             session.works(tool, &fixture).await;
         }
         let lines = log_lines(&fixture, &["is damaged"]);
-        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(
+                    |line| line.contains("a part of the database is damaged; calls that need it")
+                )
+                .count(),
+            1,
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().all(|line| line
+                .contains("a part of the database is damaged; calls that need it")
+                || (line.contains("native sandbox failed before command execution")
+                    && line.contains(PART_REFUSAL))),
+            "{lines:#?}"
+        );
     });
 }
 

@@ -131,7 +131,7 @@ pub(super) fn spawn_aft(dirs: &Dirs) -> ModuleProcess {
     }
 }
 
-pub(super) async fn accept(daemon: &mut Daemon, ops: &[&str]) -> tokio::net::TcpStream {
+pub(super) async fn accept(daemon: &mut Daemon, manual_ops: &[&str]) -> tokio::net::TcpStream {
     let (mut stream, hello) = tokio::time::timeout(Duration::from_secs(30), daemon.modules.recv())
         .await
         .expect("AFT never connected")
@@ -144,17 +144,12 @@ pub(super) async fn accept(daemon: &mut Daemon, ops: &[&str]) -> tokio::net::Tcp
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&{
-                let mut ack = aft_subc::testing::supported_service_ack();
-                ack.subc_ops.extend(ops.iter().map(|op| (*op).into()));
-                ack
-            })
-            .unwrap(),
+            serde_json::to_vec(&aft_subc::testing::supported_service_ack()).unwrap(),
         )
         .unwrap(),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+    service_peer::finish_startup(&mut stream, &hello, manual_ops).await;
     stream
 }
 

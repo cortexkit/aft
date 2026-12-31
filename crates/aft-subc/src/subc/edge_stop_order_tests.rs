@@ -289,9 +289,12 @@ async fn stop_session_returns_a_result_acknowledged_after_its_key_was_looked_up(
 #[tokio::test]
 async fn stopping_a_shell_does_not_start_the_edit_behind_it() {
     let mut s = Stop::new("stop-shell-step").await;
-    s.bind(1, "ledger-owner").await;
+    s.daemon
+        .bind_with_scope(s.root.as_path(), 1, true, "ledger-owner", None)
+        .await;
+    s.database_ready().await;
     let shell = step_body(
-        json!({"name":"bash", "arguments":{"command":"touch started; sleep 60"}}),
+        json!({"name":"bash", "preset":"head", "arguments":{"command":"touch started; sleep 60"}}),
         &CallStep::new("msg", 0, vec![], vec![]),
     )
     .unwrap();
@@ -305,7 +308,11 @@ async fn stopping_a_shell_does_not_start_the_edit_behind_it() {
     .await
     .expect("shell started");
     s.daemon
-        .send(FrameType::Request, 1, 21, Stop::edit(None))
+        .send(FrameType::Request, 1, 21, {
+            let mut edit = Stop::edit(None);
+            edit["preset"] = json!("head");
+            edit
+        })
         .await;
     s.stop(1, 22).await;
     let [_, edit, stopped] = s.replies([(1, 20), (1, 21), (1, 22)]).await;

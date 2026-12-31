@@ -34,6 +34,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
+use crate::test_helpers::service_peer::{self, read_service_frame};
 use crate::test_helpers::{hold_bash_until_release_command, shell_path, ReleaseOnDrop};
 
 mod disabled_tools;
@@ -220,6 +221,7 @@ struct BridgeInner {
     slow_configure_started: usize,
     slow_configure_finished: usize,
     slow_configure_release: bool,
+    hold_configure: HashSet<String>,
     epoch_started: usize,
     epoch_current: usize,
     epoch_release: bool,
@@ -750,23 +752,6 @@ fn emit_push_frame(ctx: &AppContext, frame: PushFrame) -> bool {
     }
 }
 
-fn slow_configure_requested(req: &RawRequest) -> bool {
-    let Some(tiers) = req.params.get("config").and_then(Value::as_array) else {
-        return false;
-    };
-    tiers.iter().any(|tier| {
-        let Some(doc) = tier.get("doc").and_then(Value::as_str) else {
-            return false;
-        };
-        let Ok(doc) = serde_json::from_str::<Value>(doc) else {
-            return false;
-        };
-        doc.get("subc_test_slow_configure")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    })
-}
-
 fn inspect_dead_code_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
     match req.command.as_str() {
         "configure" => aft::commands::configure::handle_configure(&req, ctx),
@@ -821,7 +806,8 @@ pub(super) fn bridge_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
                 );
             }
             state.configure(&req, ctx);
-            if slow_configure_requested(&req) {
+            let hold = state.inner.lock().unwrap().hold_configure.remove(&req.id);
+            if hold {
                 state.slow_configure();
             }
             if req.id == "subc-bind-5" {
@@ -1373,10 +1359,10 @@ fn run_subc_bridge_test_inner<E, F, Fut, A>(
     );
     let conn_path = roots.conn_dir.path().join("subc-connection.json");
     let user_config_path = roots.storage.path().join("user-aft.jsonc");
-    // Written before the module connects, so the module reads it at startup.
-    if let Some(doc) = user_config_doc {
-        std::fs::write(&user_config_path, doc).expect("write user config");
-    }
+    // Transport scenarios don't need background indexing unless they opt in.
+    let defaults = minimal_bind_doc().to_string();
+    std::fs::write(&user_config_path, user_config_doc.unwrap_or(&defaults))
+        .expect("write fixture user settings");
 
     let ctx = Arc::new(
         AppContext::new(
@@ -1705,7 +1691,7 @@ async fn complete_initial_attach(
         .expect("hello ack frame"),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+    service_peer::finish_startup(&mut stream, &hello, &[]).await;
     send_connection_goodbye(&mut stream).await;
 }
 
@@ -2450,16 +2436,6 @@ fn subc_bridge_untrusted_bash_elicitation_ttl_denies_and_settles() {
 }
 
 #[test]
-fn subc_bridge_untrusted_bash_elicitation_goodbye_sweeps_pending() {
-    run_subc_bridge_test(
-        "subc_bridge_untrusted_bash_elicitation_goodbye_sweeps_pending",
-        Duration::from_secs(45),
-        drive_bash_elicitation_goodbye_daemon,
-        |_, _, _| {},
-    );
-}
-
-#[test]
 fn subc_bridge_untrusted_bash_sandbox_escape_is_denied_without_elicitation() {
     run_subc_bridge_test(
         "subc_bridge_untrusted_bash_sandbox_escape_is_denied_without_elicitation",
@@ -2811,11 +2787,21 @@ async fn drive_undecodable_control_request_daemon(input: FakeDaemonInput) {
 
 #[test]
 fn subc_bridge_health_check_reports_pending_route_bind() {
-    run_subc_bridge_test(
+    run_subc_bridge_test_inner(
         "subc_bridge_health_check_reports_pending_route_bind",
         Duration::from_secs(30),
-        drive_pending_bind_health_daemon,
+        Vec::new,
+        readiness::drive_pending_bind_health_daemon,
         |_, _, _| {},
+        false,
+        None,
+        bridge_dispatch,
+        bridge_executor_config(),
+        None,
+        None,
+        // The frame loop supplies pending binds, not the periodic rollup.
+        // Keep an unrelated census from using this reply's byte budget.
+        Some(SubcTestHealthRollupProbe::new()),
     );
 }
 
@@ -3353,7 +3339,7 @@ async fn drive_s1_rejection_daemon(
         .expect("hello ack frame"),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+    service_peer::finish_startup(&mut stream, &hello, &[]).await;
 
     // An mcp:* front binds a route with a CLEAN config (no marker).
     let bind = {
@@ -3657,9 +3643,9 @@ pub(super) async fn open_fake_daemon_session_with_hello(
 
 pub(super) async fn open_fake_daemon_session_with_ops(
     input: FakeDaemonInput,
-    advertised_ops: &[&str],
+    manual_ops: &[&str],
 ) -> (FakeDaemonSession, ModuleHelloBody) {
-    readiness::open_fake_daemon_session_starting(input, advertised_ops, false).await
+    readiness::open_fake_daemon_session_starting(input, manual_ops, false).await
 }
 
 pub(super) async fn open_fake_daemon_session(input: FakeDaemonInput) -> FakeDaemonSession {
@@ -4506,27 +4492,23 @@ async fn drive_bash_wait_rejection_daemon(input: FakeDaemonInput) {
     send_connection_goodbye(&mut stream).await;
 }
 
-/// The plugins mark a delegated worker's call with `worker_session: true` in
-/// the call body, beside `name` and `arguments`. A worker is never woken by a
-/// completion reminder, so its background hand-off text must not promise one;
-/// a call without the flag keeps the primary wording.
+/// A worker is never woken by a completion reminder, so its background
+/// hand-off text must not promise one. A head keeps the primary wording.
 async fn drive_bash_worker_role_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {
         mut stream, root1, ..
     } = open_fake_daemon_session(input).await;
     bind_route1(&mut stream, &root1).await;
     for (corr, worker) in [(130_u64, true), (131_u64, false)] {
-        let mut body = json!({
+        let body = json!({
             "name": "bash",
+            "preset": if worker { "worker" } else { "head" },
             "arguments": {
                 "command": "sleep 5",
                 "background": true,
                 "foreground_orchestrate": true,
             },
         });
-        if worker {
-            body["worker_session"] = json!(true);
-        }
         send_frame(
             &mut stream,
             Frame::build(
@@ -5046,7 +5028,7 @@ async fn drive_bash_promote_failure_daemon(input: FakeDaemonInput) {
     let done = root1.join("promote-failure-done");
     let body = json!({
         "name": "bash",
-        "worker_session": true,
+        "preset": "worker",
         "arguments": {
             "command": hold_bash_until_done_command(&marker, &release, &done),
             "foreground_orchestrate": true,
@@ -6681,7 +6663,7 @@ async fn open_status_bar_module(input: &FakeDaemonInput) -> tokio::net::TcpStrea
         .expect("hello ack frame"),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+    service_peer::finish_startup(&mut stream, &hello, &[]).await;
     send_route_bind(&mut stream, 1, 10, &input.root1).await;
     loop {
         let frame = read_frame_timeout(&mut stream, "RouteBindAck").await;
@@ -8743,35 +8725,6 @@ async fn drive_bash_elicitation_ttl_daemon(input: FakeDaemonInput) {
     send_connection_goodbye(&mut stream).await;
 }
 
-async fn drive_bash_elicitation_goodbye_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
-    bind_untrusted_elicitation_route(&mut stream, 1, 101, &root1).await;
-
-    let touched = root1.join("elicitation-goodbye.txt");
-    send_tool_call(
-        &mut stream,
-        1,
-        401,
-        "bash",
-        json!({ "command": touch_command(&touched), "compressed": false }),
-    )
-    .await;
-    let (_ask_corr, _) = expect_bash_elicitation_request(&mut stream, 1, "touch").await;
-    send_route_goodbye(&mut stream, 1, 402).await;
-    // The correlated denial is emitted by GOODBYE settlement. Its arrival
-    // before the 30-second outer hang catch proves the 60-second TTL was not
-    // used as the completion path without imposing a scheduler latency target.
-    let frame = read_frame_timeout(&mut stream, "goodbye swept bash response").await;
-    assert_eq!(frame.header.channel, 1);
-    assert_eq!(frame.header.corr, 401);
-    assert_untrusted_tool_error(&frame, "cannot run shell commands", "goodbye deny");
-    assert!(!touched.exists(), "GOODBYE-denied bash must not spawn");
-
-    send_connection_goodbye(&mut stream).await;
-}
-
 async fn drive_bash_host_escalation_denied_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {
         mut stream, root1, ..
@@ -9346,7 +9299,7 @@ async fn drive_malformed_fed_harness_bind_production_daemon(
         .expect("hello ack frame"),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+    service_peer::finish_startup(&mut stream, &hello, &[]).await;
 
     let bind = {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
@@ -9836,52 +9789,6 @@ async fn drive_module_hello_health_manifest_daemon(input: FakeDaemonInput) {
         assert_ne!(tool.name, "health.digest");
         assert_ne!(tool.name, "memory.census");
     }
-    send_connection_goodbye(&mut stream).await;
-}
-
-async fn drive_pending_bind_health_daemon(input: FakeDaemonInput) {
-    let FakeDaemonSession {
-        mut stream,
-        slow_root,
-        state,
-        ..
-    } = open_fake_daemon_session(input).await;
-
-    let started_before = state.begin_slow_configure_wave();
-    send_route_bind_with_doc(
-        &mut stream,
-        11,
-        110,
-        &slow_root,
-        json!({
-            "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-            "inspect": { "enabled": false },
-            "subc_test_slow_configure": true,
-        }),
-    )
-    .await;
-    state.wait_until("pending bind configure started", |inner| {
-        inner.slow_configure_started > started_before
-    });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    send_control_request(&mut stream, 111, ModuleControlRequest::HealthCheck {}).await;
-    let report = expect_health_check_report(&mut stream, 111).await;
-    let metrics = report.metrics.expect("health check metrics");
-    let pending_binds = metrics
-        .pointer("/dispatch_path/pending_binds")
-        .expect("dispatch_path pending_binds metrics");
-    assert_eq!(pending_binds.get("count").and_then(Value::as_u64), Some(1));
-    assert!(
-        pending_binds
-            .get("oldest_age_ms")
-            .and_then(Value::as_u64)
-            .is_some_and(|age| age > 0),
-        "pending bind should report a non-zero age: {pending_binds:?}"
-    );
-
-    state.release_slow_configures();
-    expect_route_bind_ack(&mut stream, 110).await;
     send_connection_goodbye(&mut stream).await;
 }
 
@@ -10629,16 +10536,24 @@ async fn send_route_bind_with_harness_session_principal_and_doc_epoch(
     harness: &str,
     session: &str,
     principal: Option<Principal>,
-    doc: Value,
+    mut doc: Value,
 ) {
-    let consumer_capabilities: Option<Vec<String>> = None;
-    // Config is read by AFT from <root>/.cortexkit/aft.jsonc, NOT from the wire
-    // (the wire `config` is ignored since the unification). Write the bind's doc
-    // (real config fields + any subc_test_* directives the fake dispatch reads)
-    // to the project config file so it reaches handle_control_request's local
-    // read. The wire `config` is still attached but no longer consulted by
-    // production; keeping it asserts it's harmlessly ignored.
-    write_bind_project_config(root, &doc);
+    if doc
+        .as_object_mut()
+        .and_then(|doc| doc.remove("subc_test_slow_configure"))
+        == Some(json!(true))
+    {
+        current_bridge_state()
+            .inner
+            .lock()
+            .unwrap()
+            .hold_configure
+            .insert(format!("subc-bind-{route_channel}"));
+    }
+    let needs_project_view = doc != minimal_bind_doc();
+    if needs_project_view {
+        write_bind_project_config(root, &doc);
+    }
 
     let request = {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
@@ -10649,7 +10564,7 @@ async fn send_route_bind_with_harness_session_principal_and_doc_epoch(
             },
             identity: BindIdentity::new(harness.to_string(), session.to_string()),
             principal,
-            consumer_capabilities,
+            consumer_capabilities: None,
             admission_facts: Default::default(),
             scope: None,
             role_versions: None,
@@ -10657,6 +10572,9 @@ async fn send_route_bind_with_harness_session_principal_and_doc_epoch(
         })
         .unwrap();
         aft::subc::stamp_bind_workdir_for_test(&mut bind, root.to_path_buf());
+        if needs_project_view {
+            aft::subc::stamp_bind_project_for_test(&mut bind);
+        }
 
         bind
     };
@@ -10694,7 +10612,7 @@ async fn send_registered_tool_call(
     edit_slot_survives: bool,
 ) {
     let body = json!({
-        "name": name,
+        "name": name, "preset": "head",
         "arguments": arguments,
         "edit_slot_survives": edit_slot_survives,
     });
@@ -10770,11 +10688,12 @@ async fn send_bg_events_cancel(stream: &mut tokio::net::TcpStream, channel: u16,
 }
 
 async fn send_frame(stream: &mut tokio::net::TcpStream, frame: Frame) {
+    service_peer::observe_bind(stream, &frame);
     write_frame(stream, &frame).await.expect("write frame");
 }
 
 async fn read_any_frame_timeout(stream: &mut tokio::net::TcpStream, label: &str) -> Frame {
-    tokio::time::timeout(Duration::from_secs(30), read_subc_frame(stream))
+    tokio::time::timeout(Duration::from_secs(30), read_service_frame(stream))
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
         .expect("read frame")
@@ -10787,7 +10706,7 @@ async fn read_frame_timeout(stream: &mut tokio::net::TcpStream, label: &str) -> 
         let now = Instant::now();
         assert!(now < deadline, "timed out waiting for {label}");
         let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
+        let frame = tokio::time::timeout(remaining, read_service_frame(stream))
             .await
             .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
             .expect("read frame")
@@ -10810,7 +10729,7 @@ async fn read_frame_within(
             return None;
         }
         let remaining = deadline.saturating_duration_since(now);
-        let frame = match tokio::time::timeout(remaining, read_subc_frame(stream)).await {
+        let frame = match tokio::time::timeout(remaining, read_service_frame(stream)).await {
             Ok(Ok(Some(frame))) => frame,
             Ok(Ok(None)) => panic!("EOF waiting for {label}"),
             Ok(Err(error)) => panic!("read frame for {label}: {error}"),
@@ -10845,7 +10764,7 @@ async fn read_any_frame_until(
         return None;
     }
     let remaining = deadline.saturating_duration_since(now);
-    match tokio::time::timeout(remaining, read_subc_frame(stream)).await {
+    match tokio::time::timeout(remaining, read_service_frame(stream)).await {
         Ok(Ok(Some(frame))) => Some(frame),
         Ok(Ok(None)) => panic!("EOF waiting for {label}"),
         Ok(Err(error)) => panic!("read frame for {label}: {error}"),

@@ -184,7 +184,7 @@ pub mod run_scope {
 
 pub mod scope_describe {
     pub use super::super::scope_describe::{
-        accept_confirmed_end, stamp_key, start, start_for_speech,
+        accept_confirmed_end, next_fixture_describe, stamp_key, start, start_for_speech,
     };
 }
 

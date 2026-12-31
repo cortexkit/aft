@@ -133,9 +133,9 @@ async fn audit_confirm_scope_end(f: &Fixture, run: &RouteIdentity) {
     });
     let (describes, mut ended, worker) = scope_describe::start(control, f.executor.clone(), scopes);
     describes.goodbye(run.scope.clone().unwrap());
-    let request = tokio::time::timeout(Duration::from_secs(30), frames.recv())
+    let request = tokio::time::timeout(Duration::from_secs(30),
+        scope_describe::next_fixture_describe(&mut frames, &pending))
         .await
-        .unwrap()
         .unwrap();
     let answer = ModuleControlResponseToModule::ScopeDescribe {
         status: subc_protocol::scope::ScopeStatus::Ended,

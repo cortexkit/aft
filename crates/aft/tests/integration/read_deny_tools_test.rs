@@ -566,10 +566,13 @@ fn run_counts(caller: &mut dyn Caller) {
     }
 }
 
-fn run_table(caller: &mut dyn Caller, root: &Path) {
+fn run_table(caller: &mut dyn Caller, root: &Path, user_settings_only: bool) {
     let (changing, calls): (Vec<Call>, Vec<Call>) =
         calls("").into_iter().partition(|call| call.changes);
-    let forms = forms(root);
+    let mut forms = forms(root);
+    if user_settings_only {
+        forms.retain(|form| !form.project_tier);
+    }
     // From a cold start, so the first answers come before an index is ready.
     caller.set(Some(&forms[0]));
     run_denied(caller, root, &forms[0], &calls);
@@ -698,7 +701,7 @@ fn project() -> (tempfile::TempDir, PathBuf) {
 #[test]
 fn read_deny_holds_for_every_reading_tool_standalone() {
     let (dir, root) = project();
-    run_table(&mut Standalone::new(dir.path(), &root, true), &root);
+    run_table(&mut Standalone::new(dir.path(), &root, true), &root, false);
 }
 
 /// The text tools then walk the folder instead of asking the index.
@@ -778,7 +781,7 @@ fn every_agent_tool_is_in_the_read_deny_table() {
 mod daemon {
     use super::*;
     use crate::subc_detach_test::{
-        accept_module, frame_body, read_tool_response, send_route_bind, send_tool_call,
+        accept_module, frame_body, read_tool_response, send_head_route_bind, send_tool_call,
         write_connection_file, ModuleListener, ModuleProcess,
     };
     use tokio::net::TcpStream;
@@ -803,22 +806,19 @@ mod daemon {
         fn set(&mut self, form: Option<&Form>) {
             self.module = None;
             let mut user = json!({
-                "storage_dir": self.data_home.join("aft"),
                 "indexes": {"trigram": true, "semantic": false, "callgraph": true},
                 "disabled_tools": [],
             });
-            let mut project = json!({});
             if let Some(form) = form {
-                let tier = if form.project_tier {
-                    &mut project
-                } else {
-                    &mut user
-                };
-                tier["sandbox"] = json!({"read_deny": form.paths});
+                assert!(
+                    !form.project_tier,
+                    "the service only accepts user read denies"
+                );
+                user["sandbox"] = json!({"read_deny": form.paths});
             }
             for (path, doc) in [
                 (self.config_home.join("cortexkit/aft.jsonc"), user),
-                (self.root.join(".cortexkit/aft.jsonc"), project),
+                (self.root.join(".cortexkit/aft.jsonc"), json!({})),
             ] {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, doc.to_string()).unwrap();
@@ -833,7 +833,7 @@ mod daemon {
                     &self.data_home,
                 );
                 let mut stream = accept_module(&listener).await;
-                send_route_bind(&mut stream, &self.root, 1, "opencode", 1).await;
+                send_head_route_bind(&mut stream, &self.root).await;
                 (process, listener, stream)
             }));
         }
@@ -870,6 +870,6 @@ mod daemon {
             module: None,
             sent: 0,
         };
-        run_table(&mut caller, &root);
+        run_table(&mut caller, &root, true);
     }
 }

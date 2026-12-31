@@ -1286,6 +1286,42 @@ async fn revoke(executor: Arc<Executor>, stamp: &ScopeStamp) -> ScopeRevokeResul
     ScopeRevokeResult { keys, complete }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+fn fixture_describe(
+    frame: crate::subc::wire::WriterFrame,
+    pending: &readiness::PendingControlReplies,
+) -> Option<crate::subc::wire::WriterFrame> {
+    if frame.header.ty == FrameType::Cancel && frame.header.channel == 0 {
+        // An epoch change cancels the previous scope-watch stream.
+        return None;
+    }
+    if let Some(reply) = crate::service_startup::ServiceResponder::default()
+        .with_scope_watch_exhausted()
+        .response(&frame, &["scope.describe"])
+    {
+        pending.resolve(reply);
+        None
+    } else {
+        Some(frame)
+    }
+}
+
+/// Let describe-driven tests answer the query they are testing. Refuse watch
+/// slots so the module uses its polling path even if it sends a watch first.
+/// Tool replies still pass through after the describe has been answered.
+#[cfg(any(test, feature = "test-hooks"))]
+pub async fn next_fixture_describe(
+    frames: &mut mpsc::Receiver<crate::subc::wire::WriterFrame>,
+    pending: &readiness::PendingControlReplies,
+) -> crate::subc::wire::WriterFrame {
+    loop {
+        let frame = frames.recv().await.expect("scope control stream closed");
+        if let Some(query) = fixture_describe(frame, pending) {
+            return query;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1565,6 +1601,18 @@ mod tests {
         assert!(!ledger::begin_approved(&conn, &key).unwrap());
     }
 
+    fn try_fixture_describe(
+        frames: &mut mpsc::Receiver<crate::subc::wire::WriterFrame>,
+        pending: &readiness::PendingControlReplies,
+    ) -> Option<crate::subc::wire::WriterFrame> {
+        while let Ok(frame) = frames.try_recv() {
+            if let Some(frame) = fixture_describe(frame, pending) {
+                return Some(frame);
+            }
+        }
+        None
+    }
+
     #[tokio::test]
     async fn confirmed_head_end_tombstones_policy_for_later_epochs() {
         use crate::db::access_grants::{self as store, ScopeKey};
@@ -1619,10 +1667,15 @@ mod tests {
                 std::future::ready(vec![live.clone()])
             });
         scopes.goodbye(stamp.clone());
-        let request = tokio::time::timeout(Duration::from_secs(30), frames.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let request = tokio::time::timeout(
+            Duration::from_secs(30),
+            next_fixture_describe(&mut frames, &pending),
+        )
+        .await
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["op"], "scope.describe");
+        assert_eq!(body["ref"], stamp.scope_ref);
         let answer = ModuleControlResponseToModule::ScopeDescribe {
             status: subc_protocol::scope::ScopeStatus::Ended,
             scope_epoch: Some(10),
@@ -1703,7 +1756,10 @@ mod tests {
         // Finish a Goodbye query shortly before the connection's periodic tick.
         tokio::time::advance(Duration::from_millis(400)).await;
         scopes.goodbye(stamp.clone());
-        let first = frames.recv().await.unwrap();
+        let first = next_fixture_describe(&mut frames, &pending).await;
+        let body: serde_json::Value = serde_json::from_slice(&first.body).unwrap();
+        assert_eq!(body["op"], "scope.describe");
+        assert_eq!(body["ref"], stamp.scope_ref);
         let answer = ModuleControlResponseToModule::ScopeDescribe {
             status: subc_protocol::scope::ScopeStatus::Live,
             scope_epoch: Some(2),
@@ -1737,7 +1793,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(
-            frames.try_recv().is_err(),
+            try_fixture_describe(&mut frames, &pending).is_none(),
             "scope.describe repeated before the interval"
         );
         assert!(
@@ -1747,7 +1803,7 @@ mod tests {
         // The task's route closed, but Live did not end its scope.
         // A later timer must keep checking for an actual scope end.
         tokio::time::advance(Duration::from_millis(1)).await;
-        let repeated = frames.recv().await.unwrap();
+        let repeated = next_fixture_describe(&mut frames, &pending).await;
         assert_eq!(tokio::time::Instant::now(), answered_at + interval);
         assert_eq!(
             tokio::time::Instant::now(),
@@ -1771,7 +1827,7 @@ mod tests {
             after - before
         );
         assert!(
-            frames.try_recv().is_err(),
+            try_fixture_describe(&mut frames, &pending).is_none(),
             "one due deadline queues one poll"
         );
         assert!(

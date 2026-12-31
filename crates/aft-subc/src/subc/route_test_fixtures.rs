@@ -161,3 +161,12 @@ pub fn stamp_bind_workdir_for_test(
     }
     bind["scope"]["workdir"] = serde_json::json!(workdir.as_ref());
 }
+
+/// Assign a stable fixture project ID after stamping its workdir. Fixtures
+/// that serve project settings use this ID to match config.get to the bind.
+pub fn stamp_bind_project_for_test(bind: &mut serde_json::Value) {
+    let workdir = bind["scope"]["workdir"]
+        .as_str()
+        .expect("stamp the fixture workdir before its project ID");
+    bind["scope"]["project_id"] = serde_json::json!(workdir);
+}

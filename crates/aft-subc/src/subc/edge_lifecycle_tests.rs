@@ -19,6 +19,15 @@ struct Daemon {
     consumer_capabilities: Option<Vec<String>>,
 }
 
+fn classic_head(session: &str) -> subc_protocol::scope::ScopeStamp {
+    subc_protocol::scope::ScopeStamp::new(
+        Principal::Direct,
+        session,
+        1,
+        subc_protocol::scope::ScopeKind::Head,
+    )
+}
+
 impl Daemon {
     async fn start(root: &Path, ctx: &Arc<AppContext>, ops: &[&str], dispatch: DispatchFn) -> Self {
         Self::start_with_ack(root, ctx, json!({"subc_ops": ops}), dispatch, false).await
@@ -157,8 +166,16 @@ impl Daemon {
     }
 
     async fn bind_session(&mut self, root: &Path, channel: u16, provider_v1: bool, session: &str) {
-        self.bind_with_scope(root, channel, provider_v1, session, None)
-            .await;
+        // Bind a head session, not a worker session. A worker policy read
+        // could run before the ledger or dispatch gate the test is exercising.
+        self.bind_with_scope(
+            root,
+            channel,
+            provider_v1,
+            session,
+            Some(classic_head(session)),
+        )
+        .await;
     }
 
     async fn bind_with_scope(
@@ -758,7 +775,15 @@ async fn step_order_expired_key_that_is_still_stored_is_answered_without_running
         check(&conn);
     };
     with_conn(&|conn| {
-        ledger::admit(conn, &key, &digest, None, ledger::State::DispatchStarted).unwrap();
+        let scope = tool_provider::ledger_scope(&classic_head("edge-lifecycle"));
+        ledger::admit(
+            conn,
+            &key,
+            &digest,
+            Some(&scope),
+            ledger::State::DispatchStarted,
+        )
+        .unwrap();
         let old = ledger::RecordedFrame {
             ty: FrameType::Response,
             body: b"{}".to_vec(),
@@ -1514,8 +1539,11 @@ async fn retired_shell_does_not_block_pong_or_unrelated_bind() {
     let (other, _) = test_support::test_root("unrelated-bind");
     let ctx = test_support::test_ctx();
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch).await;
-    daemon.bind(root.as_path(), 1).await;
-    daemon.bind(root.as_path(), 2).await;
+    for channel in [1, 2] {
+        daemon
+            .bind_with_scope(root.as_path(), channel, true, "edge-lifecycle", None)
+            .await;
+    }
     ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(30))
         .await;
     assert!(
@@ -1525,7 +1553,7 @@ async fn retired_shell_does_not_block_pong_or_unrelated_bind() {
     let started = project.path().join("started");
     let stop = project.path().join("stop");
     daemon.send(FrameType::Request, 1, 10, json!({
-         "name":"bash", "call_key":"detaching-shell", "arguments":{
+         "name":"bash", "preset":"head", "call_key":"detaching-shell", "arguments":{
              "description":"Wait for the background fixture",
             "command":format!("printf x > '{}'; for i in $(seq 1 200); do [ -e '{}' ] && break; sleep 0.05; done", started.display(), stop.display()),
         },

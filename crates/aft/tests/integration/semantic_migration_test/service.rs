@@ -15,8 +15,8 @@ use tokio::net::TcpStream as Bus;
 use super::*;
 use crate::standalone_search_deferred_test::read_http_request;
 use crate::subc_detach_test::{
-    control_flags, read_any_frame_timeout, send_connection_goodbye, send_frame, send_route_bind,
-    send_tool_call, write_raw_connection_file_with_version,
+    control_flags, read_any_frame_timeout, send_connection_goodbye, send_frame,
+    send_head_route_bind, send_tool_call, write_raw_connection_file_with_version,
 };
 
 const QUERY: &str = "where do credentials get renewed before they expire";
@@ -132,7 +132,7 @@ impl Module {
             }
         });
         if !custom_settings {
-            aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+            crate::test_helpers::service_peer::finish_startup(&mut stream, &hello, &[]).await;
         }
         Self {
             child: child.0.take().unwrap(),
@@ -143,7 +143,7 @@ impl Module {
     }
 
     async fn bind(&mut self, fixture: &Fixture) {
-        send_route_bind(&mut self.stream, &fixture.root, 1, "opencode", 1).await;
+        send_head_route_bind(&mut self.stream, &fixture.root).await;
     }
 
     async fn reply(&mut self, corr: u64) -> (FrameType, Value) {
@@ -467,9 +467,17 @@ async fn refuse_user_settings(module: &mut Module, fixture: &Fixture, stamped: b
     let mut declared = false;
     let mut refused = false;
     let mut approval_answered = false;
+    let mut service =
+        aft_subc::testing::ServiceResponder::default().with_settings_approval(stamped);
     tokio::time::timeout(DEADLINE, async {
         loop {
             let request = read_any_frame_timeout(&mut module.stream, "settings startup").await;
+            if let Some(reply) = service.response(&request, &[
+                "config.declare", "config.get", "config.modules", "catalog.update",
+            ]) {
+                send_frame(&mut module.stream, reply).await;
+                continue;
+            }
             assert_eq!(request.header.ty, FrameType::Request);
             let body: Value = serde_json::from_slice(&request.body).unwrap();
             let op = body["op"].as_str().unwrap();
@@ -496,6 +504,7 @@ async fn refuse_user_settings(module: &mut Module, fixture: &Fixture, stamped: b
             if op == "catalog.update" && body["ready"] == true { break; }
         }
         assert!(approval_answered);
+        crate::test_helpers::service_peer::register(&module.stream, service, &[]);
         loop {
             let health = module.health().await;
             if health["metrics"].get("root_count").is_some() {

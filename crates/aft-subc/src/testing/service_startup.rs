@@ -1,13 +1,16 @@
 use std::time::Duration;
 
-use serde_json::{json, Value};
-use subc_client_rs::config::{ConfigGetReply, ConfigStatus, ConfigView};
+use serde_json::Value;
 use subc_protocol::{Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, PROTOCOL_VERSION};
 use subc_transport::{read_frame, write_frame};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[path = "../subc/service_requirements/advertisement.rs"]
 mod advertisement;
+#[path = "service_startup/responder.rs"]
+mod responder;
+
+pub use responder::ServiceResponder;
 
 pub fn supported_service_ack() -> ModuleHelloAckBody {
     ModuleHelloAckBody {
@@ -27,29 +30,20 @@ pub fn supported_service_ack() -> ModuleHelloAckBody {
 }
 
 pub async fn serve_initial_settings(io: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
-    let (declare, body) = request(io, "config.declare").await;
-    let path = body["user_file"]
-        .as_str()
-        .expect("declared user settings path");
-    let effective = match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&aft_base::jsonc::strip_jsonc(&text))
-            .expect("the fixture user settings must be valid JSONC"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(error) => panic!("reading fixture settings {path}: {error}"),
-    };
-    reply(io, &declare, json!({"op":"config.declare"})).await;
-    let (get, _) = request(io, "config.get").await;
-    let view = ConfigView::new(
-        0,
-        effective,
-        Default::default(),
-        vec![],
-        ConfigStatus::Unstamped,
-    );
-    reply(io, &get, json!(ConfigGetReply::new(Some(view), None))).await;
-    let (catalog, body) = request(io, "catalog.update").await;
+    initial_settings(io, &mut ServiceResponder::default()).await;
+}
+
+async fn initial_settings(
+    io: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    service: &mut ServiceResponder,
+) {
+    let (declare, _) = request(io, service, "config.declare").await;
+    reply(io, service.response(&declare, &[]).unwrap()).await;
+    let (get, _) = request(io, service, "config.get").await;
+    reply(io, service.response(&get, &[]).unwrap()).await;
+    let (catalog, body) = request(io, service, "catalog.update").await;
     assert_eq!(body["ready"], false);
-    reply(io, &catalog, json!({"op":"catalog.update"})).await;
+    reply(io, service.response(&catalog, &[]).unwrap()).await;
 }
 
 /// Complete the startup of a fixture that sent an ACK for a supported service.
@@ -58,6 +52,15 @@ pub async fn finish_service_startup(
     io: &mut (impl AsyncRead + AsyncWrite + Unpin),
     hello: &Frame,
 ) -> u64 {
+    finish_service_startup_with(io, hello, &mut ServiceResponder::default()).await
+}
+
+/// Complete startup and retain the same responder for the rest of the connection.
+pub async fn finish_service_startup_with(
+    io: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    hello: &Frame,
+    service: &mut ServiceResponder,
+) -> u64 {
     let hello: ModuleHelloBody = serde_json::from_slice(&hello.body).expect("module HELLO");
     let managed = hello
         .control_ops
@@ -65,11 +68,11 @@ pub async fn finish_service_startup(
         .flatten()
         .any(|op| op == "config.review");
     if managed {
-        serve_initial_settings(io).await;
+        initial_settings(io, service).await;
     }
-    let (ready, body) = request(io, "catalog.update").await;
+    let (ready, body) = request(io, service, "catalog.update").await;
     assert_eq!(body["ready"], true);
-    reply(io, &ready, json!({"op":"catalog.update"})).await;
+    reply(io, service.response(&ready, &[]).unwrap()).await;
     if managed {
         // The readiness task runs separately from the reader. A health check
         // on the regular handler confirms that the ACK opened the settings gate.
@@ -100,6 +103,9 @@ pub async fn finish_service_startup(
                         }
                         break;
                     }
+                    if let Some(response) = service.response(&frame, &[]) {
+                        reply(io, response).await;
+                    }
                 }
             }
         })
@@ -109,7 +115,11 @@ pub async fn finish_service_startup(
     ready.header.corr
 }
 
-async fn request(io: &mut (impl AsyncRead + Unpin), op: &str) -> (Frame, Value) {
+async fn request(
+    io: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    service: &mut ServiceResponder,
+    op: &str,
+) -> (Frame, Value) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let frame = read_frame(io)
@@ -122,25 +132,17 @@ async fn request(io: &mut (impl AsyncRead + Unpin), op: &str) -> (Frame, Value) 
                     return (frame, body);
                 }
             }
+            if let Some(response) = service.response(&frame, &[]) {
+                reply(io, response).await;
+            }
         }
     })
     .await
     .unwrap_or_else(|_| panic!("module did not send {op}"))
 }
 
-async fn reply(io: &mut (impl AsyncWrite + Unpin), request: &Frame, body: Value) {
-    let header = &request.header;
-    let frame = Frame::build_with_version(
-        header.ver,
-        FrameType::Response,
-        header.flags,
-        header.channel,
-        header.epoch,
-        header.corr,
-        serde_json::to_vec(&body).unwrap(),
-    )
-    .unwrap();
+async fn reply(io: &mut (impl AsyncWrite + Unpin), frame: Frame) {
     write_frame(io, &frame)
         .await
-        .expect("service startup reply");
+        .expect("fixture service reply");
 }

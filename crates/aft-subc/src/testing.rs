@@ -3,7 +3,8 @@
 pub use crate::subc::testing::*;
 
 pub use crate::service_startup::{
-    finish_service_startup, serve_initial_settings, supported_service_ack,
+    finish_service_startup, finish_service_startup_with, serve_initial_settings,
+    supported_service_ack, ServiceResponder,
 };
 
 pub mod git_test_support {

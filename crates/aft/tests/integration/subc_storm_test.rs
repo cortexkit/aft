@@ -515,23 +515,16 @@ fn watcher_pending_response(req: &RawRequest, ctx: &AppContext) -> Response {
     )
 }
 
+static CONFIGURE_DELAYS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<(String, String), Duration>>,
+> = std::sync::LazyLock::new(Default::default);
+
 fn configure_sleep_delay(req: &RawRequest) -> Option<Duration> {
-    let tiers = req.params.get("config")?.as_array()?;
-    for tier in tiers {
-        let Some(doc) = tier.get("doc").and_then(Value::as_str) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(doc) else {
-            continue;
-        };
-        if let Some(delay_ms) = value
-            .get("subc_test_configure_sleep_ms")
-            .and_then(Value::as_u64)
-        {
-            return Some(Duration::from_millis(delay_ms));
-        }
-    }
-    None
+    let root = req.params.get("project_root")?.as_str()?;
+    CONFIGURE_DELAYS
+        .lock()
+        .unwrap()
+        .remove(&(root.into(), req.id.clone()))
 }
 
 #[test]
@@ -2240,9 +2233,15 @@ pub(super) fn start_io(
 ) -> (mpsc::UnboundedSender<Frame>, mpsc::UnboundedReceiver<Frame>) {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Frame>();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<Frame>();
+    let replies = out_tx.downgrade();
+    let peer = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::test_helpers::service_peer::take(&stream),
+    ));
+    let writer_peer = peer.clone();
     let (mut read_half, mut write_half) = stream.into_split();
     tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
+            writer_peer.lock().unwrap().observe_bind(&frame);
             if write_frame(&mut write_half, &frame).await.is_err() {
                 break;
             }
@@ -2252,6 +2251,16 @@ pub(super) fn start_io(
         loop {
             match read_frame(&mut read_half).await {
                 Ok(Some(frame)) => {
+                    if peer.lock().unwrap().cancel_watch(&frame) {
+                        continue;
+                    }
+                    let reply = peer.lock().unwrap().response(&frame);
+                    if let Some(reply) = reply {
+                        if !replies.upgrade().is_some_and(|tx| tx.send(reply).is_ok()) {
+                            break;
+                        }
+                        continue;
+                    }
                     if in_tx.send(frame).is_err() {
                         break;
                     }
@@ -2323,9 +2332,22 @@ fn send_bind_with_scope(
     corr: u64,
     root: &Path,
     session: &str,
-    doc: Value,
+    mut doc: Value,
     scope: Option<ScopeStamp>,
 ) {
+    if let Some(delay) = doc
+        .as_object_mut()
+        .and_then(|doc| doc.remove("subc_test_configure_sleep_ms"))
+        .and_then(|delay| delay.as_u64())
+    {
+        CONFIGURE_DELAYS.lock().unwrap().insert(
+            (
+                root.to_string_lossy().into_owned(),
+                format!("subc-bind-{channel}"),
+            ),
+            Duration::from_millis(delay),
+        );
+    }
     super::subc_bridge_test::write_bind_project_config(root, &doc);
     let request = {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
@@ -2344,6 +2366,7 @@ fn send_bind_with_scope(
         })
         .unwrap();
         aft::subc::stamp_bind_workdir_for_test(&mut bind, root.to_path_buf());
+        aft::subc::stamp_bind_project_for_test(&mut bind);
 
         bind
     };

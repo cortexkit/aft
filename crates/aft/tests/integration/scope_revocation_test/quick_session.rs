@@ -58,7 +58,7 @@ impl Wire<'_> {
 
     /// Unlike `read_frame_timeout`, this returns pushes too.
     async fn next(&mut self, label: &str) -> Frame {
-        tokio::time::timeout(Duration::from_secs(30), read_subc_frame(self.stream))
+        tokio::time::timeout(Duration::from_secs(30), read_service_frame(self.stream))
             .await
             .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
             .expect("read frame")
