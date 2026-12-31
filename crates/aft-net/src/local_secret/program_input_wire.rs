@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn an_answer_without_a_card_says_whether_an_app_could_show_it() {
         let recorded: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/program-input-unfiled-v1-pretag/unfiled.json"
+            "../../tests/fixtures/secret/program-input-v1/unfiled.json"
         ))
         .unwrap();
         let read = |answer: &serde_json::Value| decode_answer(answer.to_string().as_bytes());

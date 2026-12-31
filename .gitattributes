@@ -154,4 +154,3 @@ causes-aft.json -text
 crates/aft-subc/tests/consent/fixtures/folder-choice-v1/** -text
 crates/aft-subc/tests/consent/fixtures/consent-person-stopped-v1-pretag/** -text
 crates/aft-net/tests/fixtures/secret/program-input-v1/** -text
-crates/aft-net/tests/fixtures/program-input-unfiled-v1-pretag/** -text

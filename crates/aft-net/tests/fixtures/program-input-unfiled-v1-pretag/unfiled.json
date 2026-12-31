@@ -1,4 +1,0 @@
-{
-  "approvals_unavailable": {"status":"approval_required"},
-  "no_app_can_show": {"status":"approval_required","reason":"no_app_can_show"}
-}
