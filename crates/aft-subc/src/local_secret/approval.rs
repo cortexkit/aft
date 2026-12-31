@@ -3360,6 +3360,58 @@ mod tests {
         assert!(!*receiver.borrow());
     }
 
+    #[tokio::test]
+    async fn stopped_git_task_withdraws_its_own_sign_in_card_with_a_reason() {
+        struct Approvals(Mutex<Vec<Value>>);
+        impl crate::subc::ConsentTransport for Approvals {
+            fn supports_person_stopped(&self, _: Duration) -> crate::subc::CapabilityFuture {
+                Box::pin(async { true })
+            }
+
+            fn call(&self, call: crate::subc::ConsentCall) -> crate::subc::ConsentFuture {
+                assert_eq!(call.method, "consent.withdraw");
+                self.0.lock().unwrap().push(call.params);
+                Box::pin(async { Ok(json!({"state":"withdrawn"})) })
+            }
+        }
+
+        let transport = Arc::new(Approvals(Mutex::default()));
+        let mut context = context();
+        let waits = aft_net::local_secret::approval_wait::ApprovalWaits::default();
+        context.approval_waits = Some(waits.clone());
+        let adapter = ProductionConsent {
+            runtime: tokio::runtime::Handle::current(),
+            typed: crate::subc::SealedTextConsent::with_test_transport(
+                crate::subc::SealedTextConsentContext {
+                    scope: SecretScope::from_stamp(&context.stamp),
+                    project_root: context.project_root.clone(),
+                    session: context.session.clone(),
+                },
+                transport.clone(),
+            ),
+            transport: transport.clone(),
+            context,
+            ready: tokio::sync::watch::channel(true).1,
+            lost: tokio::sync::watch::channel(false).0,
+        };
+        let card = HeldCard {
+            pending: PendingCard {
+                elicitation_id: "el_git".into(),
+                scope: AuthorizationStamp::from(&adapter.context.stamp),
+                expires_at_ms: now_ms() + 600_000,
+            },
+            recorded: true,
+            vault: None,
+            sudo_queue: None,
+        };
+        waits.note_person_stop();
+        assert_eq!(card.withdraw(&adapter).await, Withdrawal::Replied);
+        assert_eq!(
+            *transport.0.lock().unwrap(),
+            [json!({"elicitation_id":"el_git", "reason":"person_stopped"})]
+        );
+    }
+
     #[test]
     fn cingulate_tagged_filing_requests_pass_the_fake_validator() {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -3938,7 +3990,14 @@ impl Consent for ProductionConsent {
         card: &'a PendingCard,
     ) -> Pin<Box<dyn Future<Output = Withdrawal> + Send + 'a>> {
         Box::pin(async move {
-            if card.scope == AuthorizationStamp::from(&self.context.stamp) {
+            if self
+                .context
+                .approval_waits
+                .as_ref()
+                .is_some_and(|waits| waits.person_stopped())
+            {
+                self.typed.withdraw_person_stopped(card).await
+            } else if card.scope == AuthorizationStamp::from(&self.context.stamp) {
                 self.typed.withdraw(&card.elicitation_id).await
             } else {
                 self.typed.withdraw_recorded(card).await

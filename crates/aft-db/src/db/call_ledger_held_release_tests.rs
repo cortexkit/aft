@@ -210,7 +210,16 @@ fn withdraw_of_a_waiting_call_records_it_under_its_own_epoch() {
     for (case, route, permitted) in scope_cases() {
         let conn = database();
         let ask = |waiter| {
-            withdraw_with_waiter(&conn, &call, Some(&route), now_ms(), usize::MAX, waiter).unwrap()
+            withdraw_with_waiter(
+                &conn,
+                &call,
+                Some(&route),
+                now_ms(),
+                usize::MAX,
+                waiter,
+                false,
+            )
+            .unwrap()
         };
         let (answer, inserted) = ask(waiting(Some(&recorded)));
         assert_eq!(inserted, permitted, "{case}");
@@ -244,7 +253,8 @@ fn withdraw_of_a_waiting_call_records_it_under_its_own_epoch() {
     let conn = database();
     for (route, made_under) in [(None, Some(&recorded)), (Some(&recorded), None)] {
         let waiter = waiting(made_under);
-        let refused = withdraw_with_waiter(&conn, &call, route, now_ms(), usize::MAX, waiter);
+        let refused =
+            withdraw_with_waiter(&conn, &call, route, now_ms(), usize::MAX, waiter, false);
         assert_eq!(refused.unwrap(), (Withdrawal::NotPermitted, false));
         assert!(get(&conn, &call).unwrap().is_none());
     }

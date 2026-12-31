@@ -1,11 +1,13 @@
 //! Observes filed local-secret cards for command reporting, not authorization.
 
 use super::refusal::Program;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]
 pub struct ApprovalWaits {
     open: Arc<Mutex<Vec<Arc<i64>>>>,
+    person_stopped: Arc<AtomicBool>,
     on_ssh_filed: Option<Arc<dyn Fn() + Send + Sync>>,
     on_sudo_filed: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -16,6 +18,14 @@ pub struct ApprovalWait {
 }
 
 impl ApprovalWaits {
+    pub fn note_person_stop(&self) {
+        self.person_stopped.store(true, Ordering::Release);
+    }
+
+    pub fn person_stopped(&self) -> bool {
+        self.person_stopped.load(Ordering::Acquire)
+    }
+
     pub fn observing_sudo_filings(on_sudo_filed: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
             on_sudo_filed: Some(Arc::new(on_sudo_filed)),

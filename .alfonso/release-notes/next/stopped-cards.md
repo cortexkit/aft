@@ -1,0 +1,1 @@
+- Approvals can now say “You stopped this” on an AFT approval card closed when you stop an agent or run. A card still needed by another call stays open.

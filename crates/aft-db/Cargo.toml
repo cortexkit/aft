@@ -32,7 +32,7 @@ globset = "0.4"
 ignore = "0.4"
 sha2 = { version = "0.10", features = ["compress"] }
 subc-protocol = "=0.40.30"
-cortexkit-role-tool-provider = "=0.15.49"
+cortexkit-role-tool-provider = "=0.15.50"
 tempfile = { version = "3", optional = true }
 
 [target.'cfg(windows)'.dependencies]

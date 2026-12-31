@@ -102,6 +102,7 @@ pub struct BgTask {
     pub(super) remote_cancel_notify: tokio::sync::Notify,
     /// Wakes the remote output loop when the task's cancel or stop state changes.
     pub(super) remote_control: remote::stream_wait::ControlChanges,
+    pub(super) person_stopped: AtomicBool,
     pub(super) local_capture_command: std::sync::OnceLock<runon_capture::LocalCommand>,
     pub(super) runon_copy_overlaps: Mutex<runon_capture::Overlaps>,
     pub(super) staged_probe: Mutex<Option<std::sync::mpsc::Receiver<bool>>>,
@@ -124,6 +125,11 @@ pub struct BgTask {
 }
 
 impl BgTask {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn person_stopped(&self) -> bool {
+        self.person_stopped.load(Ordering::Acquire)
+    }
+
     pub(super) fn set_completion_secrets(
         &self,
         metadata: &mut PersistedTask,

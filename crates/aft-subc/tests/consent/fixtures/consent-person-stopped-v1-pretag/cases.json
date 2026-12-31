@@ -1,0 +1,1764 @@
+{
+  "command_outside_the_sandbox": {
+    "consent_answered_notices": [],
+    "desktop_get": {
+      "reply": {
+        "result": {
+          "answeredAtMs": 10000,
+          "createdAtMs": 10000,
+          "default": "decline",
+          "elicitationId": "el_4",
+          "expiresAtMs": 610000,
+          "facts": [],
+          "kind": "sandbox_escape",
+          "lateExecution": "notify_only",
+          "materialDamage": false,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "run_once",
+              "label": "Run once"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Don't run"
+            }
+          ],
+          "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "sandboxEscape": {
+            "background": true,
+            "call_key": "example-command",
+            "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+            "cwd": "/example/orchard",
+            "escapes_level": "standard",
+            "expires_in_ms": 600000,
+            "reason": "Show the inventory report in the example folder.",
+            "shell": "/example/bin/sh"
+          },
+          "scope": {},
+          "state": "withdrawn",
+          "subject": {
+            "agentId": "agent-lark",
+            "headAgentId": "agent-lark",
+            "label": "agent-lark"
+          },
+          "target": {
+            "kind": "sandbox_escape",
+            "label": "Shell command"
+          },
+          "title": "Run one command outside the sandbox?",
+          "urgency": "normal",
+          "withdrawnReason": "person_stopped",
+          "words": {
+            "options": {
+              "decline": {
+                "label": {
+                  "code": "do_not_run",
+                  "module": "cingulate"
+                }
+              },
+              "run_once": {
+                "label": {
+                  "code": "run_once",
+                  "module": "cingulate"
+                }
+              }
+            },
+            "prompt": {
+              "code": "runs_outside_sandbox_level",
+              "module": "cingulate",
+              "values": {
+                "level": "standard"
+              }
+            },
+            "target": {
+              "label": {
+                "code": "shell_command",
+                "module": "cingulate"
+              }
+            },
+            "title": {
+              "code": "run_one_command_outside_sandbox",
+              "module": "cingulate"
+            }
+          }
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "el_4"
+        }
+      }
+    },
+    "filing": {
+      "reply": {
+        "result": {
+          "elicitation_id": "el_4"
+        }
+      },
+      "request": {
+        "method": "consent.request",
+        "params": {
+          "kind": "sandbox_escape",
+          "sandbox_escape": {
+            "background": true,
+            "call_key": "example-command",
+            "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+            "cwd": "/example/orchard",
+            "escapes_level": "standard",
+            "expires_in_ms": 600000,
+            "reason": "Show the inventory report in the example folder.",
+            "shell": "/example/bin/sh"
+          }
+        }
+      }
+    },
+    "later_answer": {
+      "reply": {
+        "result": {
+          "code": "conflict",
+          "elicitation": {
+            "answeredAtMs": 10000,
+            "createdAtMs": 10000,
+            "default": "decline",
+            "elicitationId": "el_4",
+            "expiresAtMs": 610000,
+            "facts": [],
+            "kind": "sandbox_escape",
+            "lateExecution": "notify_only",
+            "materialDamage": false,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "run_once",
+                "label": "Run once"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Don't run"
+              }
+            ],
+            "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
+            "requesterLabel": "reserved:aft",
+            "requesterName": "Agent Foundational Toolkit",
+            "requirePresence": false,
+            "sandboxEscape": {
+              "background": true,
+              "call_key": "example-command",
+              "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+              "cwd": "/example/orchard",
+              "escapes_level": "standard",
+              "expires_in_ms": 600000,
+              "reason": "Show the inventory report in the example folder.",
+              "shell": "/example/bin/sh"
+            },
+            "scope": {},
+            "state": "withdrawn",
+            "subject": {
+              "agentId": "agent-lark",
+              "headAgentId": "agent-lark",
+              "label": "agent-lark"
+            },
+            "target": {
+              "kind": "sandbox_escape",
+              "label": "Shell command"
+            },
+            "title": "Run one command outside the sandbox?",
+            "urgency": "normal",
+            "withdrawnReason": "person_stopped",
+            "words": {
+              "options": {
+                "decline": {
+                  "label": {
+                    "code": "do_not_run",
+                    "module": "cingulate"
+                  }
+                },
+                "run_once": {
+                  "label": {
+                    "code": "run_once",
+                    "module": "cingulate"
+                  }
+                }
+              },
+              "prompt": {
+                "code": "runs_outside_sandbox_level",
+                "module": "cingulate",
+                "values": {
+                  "level": "standard"
+                }
+              },
+              "target": {
+                "label": {
+                  "code": "shell_command",
+                  "module": "cingulate"
+                }
+              },
+              "title": {
+                "code": "run_one_command_outside_sandbox",
+                "module": "cingulate"
+              }
+            }
+          },
+          "ok": false
+        }
+      },
+      "request": {
+        "method": "consent.answer",
+        "params": {
+          "choiceId": "allow_once",
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "el_4"
+        }
+      }
+    },
+    "paired_app_get": {
+      "reply": {
+        "result": {
+          "answeredAtMs": 10000,
+          "createdAtMs": 10000,
+          "default": "decline",
+          "elicitationId": "el_4",
+          "expiresAtMs": 610000,
+          "facts": [],
+          "kind": "sandbox_escape",
+          "lateExecution": "notify_only",
+          "materialDamage": false,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "run_once",
+              "label": "Run once"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Don't run"
+            }
+          ],
+          "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "requirePresence": false,
+          "sandboxEscape": {
+            "background": true,
+            "call_key": "example-command",
+            "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+            "cwd": "/example/orchard",
+            "escapes_level": "standard",
+            "expires_in_ms": 600000,
+            "reason": "Show the inventory report in the example folder.",
+            "shell": "/example/bin/sh"
+          },
+          "scope": {},
+          "state": "withdrawn",
+          "subject": {
+            "agentId": "agent-lark",
+            "headAgentId": "agent-lark",
+            "label": "agent-lark"
+          },
+          "target": {
+            "kind": "sandbox_escape",
+            "label": "Shell command"
+          },
+          "title": "Run one command outside the sandbox?",
+          "urgency": "normal",
+          "withdrawnReason": "person_stopped",
+          "words": {
+            "options": {
+              "decline": {
+                "label": {
+                  "code": "do_not_run",
+                  "module": "cingulate"
+                }
+              },
+              "run_once": {
+                "label": {
+                  "code": "run_once",
+                  "module": "cingulate"
+                }
+              }
+            },
+            "prompt": {
+              "code": "runs_outside_sandbox_level",
+              "module": "cingulate",
+              "values": {
+                "level": "standard"
+              }
+            },
+            "target": {
+              "label": {
+                "code": "shell_command",
+                "module": "cingulate"
+              }
+            },
+            "title": {
+              "code": "run_one_command_outside_sandbox",
+              "module": "cingulate"
+            }
+          }
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "el_4"
+        }
+      }
+    },
+    "phone_get": {
+      "reply": {
+        "result": {
+          "answeredAtMs": 10000,
+          "createdAtMs": 10000,
+          "default": "decline",
+          "elicitationId": "el_4",
+          "expiresAtMs": 610000,
+          "facts": [],
+          "kind": "sandbox_escape",
+          "lateExecution": "notify_only",
+          "materialDamage": false,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "run_once",
+              "label": "Run once"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Don't run"
+            }
+          ],
+          "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "requirePresence": false,
+          "sandboxEscape": {
+            "background": true,
+            "call_key": "example-command",
+            "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+            "cwd": "/example/orchard",
+            "escapes_level": "standard",
+            "expires_in_ms": 600000,
+            "reason": "Show the inventory report in the example folder.",
+            "shell": "/example/bin/sh"
+          },
+          "scope": {},
+          "state": "withdrawn",
+          "subject": {
+            "agentId": "agent-lark",
+            "headAgentId": "agent-lark",
+            "label": "agent-lark"
+          },
+          "target": {
+            "kind": "sandbox_escape",
+            "label": "Shell command"
+          },
+          "title": "Run one command outside the sandbox?",
+          "urgency": "normal",
+          "withdrawnReason": "person_stopped",
+          "words": {
+            "options": {
+              "decline": {
+                "label": {
+                  "code": "do_not_run",
+                  "module": "cingulate"
+                }
+              },
+              "run_once": {
+                "label": {
+                  "code": "run_once",
+                  "module": "cingulate"
+                }
+              }
+            },
+            "prompt": {
+              "code": "runs_outside_sandbox_level",
+              "module": "cingulate",
+              "values": {
+                "level": "standard"
+              }
+            },
+            "target": {
+              "label": {
+                "code": "shell_command",
+                "module": "cingulate"
+              }
+            },
+            "title": {
+              "code": "run_one_command_outside_sandbox",
+              "module": "cingulate"
+            }
+          }
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "el_4"
+        }
+      }
+    },
+    "requester_get": {
+      "reply": {
+        "result": {
+          "answered_at_ms": 10000,
+          "created_at_ms": 10000,
+          "default": "decline",
+          "elicitation_id": "el_4",
+          "expires_at_ms": 610000,
+          "facts": [],
+          "kind": "sandbox_escape",
+          "late_execution": "notify_only",
+          "material_damage": false,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "run_once",
+              "label": "Run once"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Don't run"
+            }
+          ],
+          "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
+          "requester_label": "reserved:aft",
+          "sandbox_escape": {
+            "background": true,
+            "call_key": "example-command",
+            "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+            "cwd": "/example/orchard",
+            "escapes_level": "standard",
+            "expires_in_ms": 600000,
+            "reason": "Show the inventory report in the example folder.",
+            "shell": "/example/bin/sh"
+          },
+          "scope": {},
+          "state": "withdrawn",
+          "subject": {
+            "agent_id": "agent-lark",
+            "head_agent_id": "agent-lark",
+            "label": "agent-lark"
+          },
+          "target": {
+            "kind": "sandbox_escape",
+            "label": "Shell command"
+          },
+          "title": "Run one command outside the sandbox?",
+          "urgency": "normal",
+          "withdrawn_reason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "elicitation_id": "el_4"
+        }
+      }
+    },
+    "withdraw": {
+      "reply": {
+        "result": {
+          "answered_at_ms": 10000,
+          "created_at_ms": 10000,
+          "default": "decline",
+          "elicitation_id": "el_4",
+          "expires_at_ms": 610000,
+          "facts": [],
+          "kind": "sandbox_escape",
+          "late_execution": "notify_only",
+          "material_damage": false,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "run_once",
+              "label": "Run once"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Don't run"
+            }
+          ],
+          "prompt": "Runs outside the “Standard” sandbox, with full access to your logins and files.",
+          "requester_label": "reserved:aft",
+          "sandbox_escape": {
+            "background": true,
+            "call_key": "example-command",
+            "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+            "cwd": "/example/orchard",
+            "escapes_level": "standard",
+            "expires_in_ms": 600000,
+            "reason": "Show the inventory report in the example folder.",
+            "shell": "/example/bin/sh"
+          },
+          "scope": {},
+          "state": "withdrawn",
+          "subject": {
+            "agent_id": "agent-lark",
+            "head_agent_id": "agent-lark",
+            "label": "agent-lark"
+          },
+          "target": {
+            "kind": "sandbox_escape",
+            "label": "Shell command"
+          },
+          "title": "Run one command outside the sandbox?",
+          "urgency": "normal",
+          "withdrawn_reason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.withdraw",
+        "params": {
+          "elicitation_id": "el_4",
+          "reason": "person_stopped"
+        }
+      }
+    }
+  },
+  "file_question": {
+    "consent_answered_notices": [],
+    "desktop_get": {
+      "reply": {
+        "result": {
+          "answeredAtMs": 10000,
+          "argsHash": "example-hash",
+          "asker": {
+            "agent_id": "agent-lark",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "callKey": "example-write",
+          "code": "access_withdrawn",
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "acc_3",
+          "facts": [
+            {
+              "label": "Folder",
+              "value": "/Users/alice/Work/orchard"
+            },
+            {
+              "label": "Reason",
+              "value": "Update the orchard inventory."
+            }
+          ],
+          "kind": "tool_permission",
+          "operation": "write",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "Always allow changes to everything in /Users/alice/Work/orchard"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "outcome": "access_withdrawn",
+          "paths": [
+            "/Users/alice/Work/orchard/inventory.txt"
+          ],
+          "pattern": "/Users/alice/Work/orchard/**",
+          "prompt": "A Fonso wants to change inventory.txt",
+          "reason": "Update the orchard inventory.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "state": "withdrawn",
+          "subject": {
+            "agentId": "agent-lark",
+            "headAgentId": "agent-lark",
+            "label": "agent-lark"
+          },
+          "title": "Fonso permission",
+          "tool": "write",
+          "withdrawnReason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "acc_3"
+        }
+      }
+    },
+    "filing": {
+      "reply": {
+        "result": {
+          "elicitation_id": "acc_3"
+        }
+      },
+      "request": {
+        "method": "consent.request",
+        "params": {
+          "args_hash": "example-hash",
+          "call_key": "example-write",
+          "kind": "tool_permission",
+          "operation": "write",
+          "paths": [
+            "/Users/alice/Work/orchard/inventory.txt"
+          ],
+          "pattern": "/Users/alice/Work/orchard/**",
+          "reason": "Update the orchard inventory.",
+          "tool": "write"
+        }
+      }
+    },
+    "later_answer": {
+      "reply": {
+        "result": {
+          "code": "conflict",
+          "elicitation": {
+            "answeredAtMs": 10000,
+            "argsHash": "example-hash",
+            "asker": {
+              "agent_id": "agent-lark",
+              "scope_epoch": 7,
+              "scope_ref": "sc_head_alf"
+            },
+            "callKey": "example-write",
+            "code": "access_withdrawn",
+            "createdAtMs": 10000,
+            "default": "deny",
+            "elicitationId": "acc_3",
+            "facts": [
+              {
+                "label": "Folder",
+                "value": "/Users/alice/Work/orchard"
+              },
+              {
+                "label": "Reason",
+                "value": "Update the orchard inventory."
+              }
+            ],
+            "kind": "tool_permission",
+            "operation": "write",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "allow_once",
+                "label": "Allow once"
+              },
+              {
+                "effect": "grant",
+                "id": "allow_scope",
+                "label": "Always allow changes to everything in /Users/alice/Work/orchard"
+              },
+              {
+                "effect": "decline",
+                "id": "deny",
+                "label": "Don't allow"
+              }
+            ],
+            "outcome": "access_withdrawn",
+            "paths": [
+              "/Users/alice/Work/orchard/inventory.txt"
+            ],
+            "pattern": "/Users/alice/Work/orchard/**",
+            "prompt": "A Fonso wants to change inventory.txt",
+            "reason": "Update the orchard inventory.",
+            "requesterLabel": "reserved:aft",
+            "requesterName": "Agent Foundational Toolkit",
+            "state": "withdrawn",
+            "subject": {
+              "agentId": "agent-lark",
+              "headAgentId": "agent-lark",
+              "label": "agent-lark"
+            },
+            "title": "Fonso permission",
+            "tool": "write",
+            "withdrawnReason": "person_stopped"
+          },
+          "ok": false
+        }
+      },
+      "request": {
+        "method": "consent.answer",
+        "params": {
+          "choiceId": "allow_once",
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "acc_3"
+        }
+      }
+    },
+    "paired_app_get": {
+      "reply": {
+        "result": {
+          "answeredAtMs": 10000,
+          "argsHash": "example-hash",
+          "asker": {
+            "agent_id": "agent-lark",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "callKey": "example-write",
+          "code": "access_withdrawn",
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "acc_3",
+          "facts": [
+            {
+              "label": "Folder",
+              "value": "/Users/alice/Work/orchard"
+            },
+            {
+              "label": "Reason",
+              "value": "Update the orchard inventory."
+            }
+          ],
+          "kind": "tool_permission",
+          "operation": "write",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "Always allow changes to everything in /Users/alice/Work/orchard"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "outcome": "access_withdrawn",
+          "paths": [
+            "/Users/alice/Work/orchard/inventory.txt"
+          ],
+          "pattern": "/Users/alice/Work/orchard/**",
+          "prompt": "A Fonso wants to change inventory.txt",
+          "reason": "Update the orchard inventory.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "state": "withdrawn",
+          "subject": {
+            "agentId": "agent-lark",
+            "headAgentId": "agent-lark",
+            "label": "agent-lark"
+          },
+          "title": "Fonso permission",
+          "tool": "write",
+          "withdrawnReason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "acc_3"
+        }
+      }
+    },
+    "phone_get": {
+      "reply": {
+        "result": {
+          "answeredAtMs": 10000,
+          "argsHash": "example-hash",
+          "asker": {
+            "agent_id": "agent-lark",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "callKey": "example-write",
+          "code": "access_withdrawn",
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "acc_3",
+          "facts": [
+            {
+              "label": "Folder",
+              "value": "/Users/alice/Work/orchard"
+            },
+            {
+              "label": "Reason",
+              "value": "Update the orchard inventory."
+            }
+          ],
+          "kind": "tool_permission",
+          "operation": "write",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "Always allow changes to everything in /Users/alice/Work/orchard"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "outcome": "access_withdrawn",
+          "paths": [
+            "/Users/alice/Work/orchard/inventory.txt"
+          ],
+          "pattern": "/Users/alice/Work/orchard/**",
+          "prompt": "A Fonso wants to change inventory.txt",
+          "reason": "Update the orchard inventory.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "state": "withdrawn",
+          "subject": {
+            "agentId": "agent-lark",
+            "headAgentId": "agent-lark",
+            "label": "agent-lark"
+          },
+          "title": "Fonso permission",
+          "tool": "write",
+          "withdrawnReason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "acc_3"
+        }
+      }
+    },
+    "requester_get": {
+      "reply": {
+        "result": {
+          "answered_at_ms": 10000,
+          "args_hash": "example-hash",
+          "asker": {
+            "agent_id": "agent-lark",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "call_key": "example-write",
+          "code": "access_withdrawn",
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "acc_3",
+          "kind": "tool_permission",
+          "operation": "write",
+          "options": [],
+          "outcome": "access_withdrawn",
+          "paths": [
+            "/Users/alice/Work/orchard/inventory.txt"
+          ],
+          "pattern": "/Users/alice/Work/orchard/**",
+          "reason": "Update the orchard inventory.",
+          "requester_label": "reserved:aft",
+          "state": "refused:access_withdrawn",
+          "tool": "write",
+          "withdrawn_reason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "elicitation_id": "acc_3"
+        }
+      }
+    },
+    "withdraw": {
+      "reply": {
+        "result": {
+          "answered_at_ms": 10000,
+          "args_hash": "example-hash",
+          "asker": {
+            "agent_id": "agent-lark",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "call_key": "example-write",
+          "code": "access_withdrawn",
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "acc_3",
+          "kind": "tool_permission",
+          "operation": "write",
+          "options": [],
+          "outcome": "access_withdrawn",
+          "paths": [
+            "/Users/alice/Work/orchard/inventory.txt"
+          ],
+          "pattern": "/Users/alice/Work/orchard/**",
+          "reason": "Update the orchard inventory.",
+          "requester_label": "reserved:aft",
+          "state": "refused:access_withdrawn",
+          "tool": "write",
+          "withdrawn_reason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.withdraw",
+        "params": {
+          "elicitation_id": "acc_3",
+          "reason": "person_stopped"
+        }
+      }
+    }
+  },
+  "ordinary_card": {
+    "consent_answered_notices": [],
+    "desktop_get": {
+      "reply": {
+        "result": {
+          "answeredAtMs": 10000,
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "el_1",
+          "expiresAtMs": 70000,
+          "expiresInMs": 60000,
+          "facts": [],
+          "kind": "consent",
+          "lateExecution": "execute",
+          "materialDamage": true,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requesterLabel": "reserved:cerebellum",
+          "requesterName": "Browser and Computer Use",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "withdrawn",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal",
+          "withdrawnReason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "el_1"
+        }
+      }
+    },
+    "filing": {
+      "reply": {
+        "result": {
+          "elicitation_id": "el_1"
+        }
+      },
+      "request": {
+        "method": "consent.request",
+        "params": {
+          "default": "deny",
+          "expires_in_ms": 60000,
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal"
+        }
+      }
+    },
+    "later_answer": {
+      "reply": {
+        "result": {
+          "code": "conflict",
+          "elicitation": {
+            "answeredAtMs": 10000,
+            "createdAtMs": 10000,
+            "default": "deny",
+            "elicitationId": "el_1",
+            "expiresAtMs": 70000,
+            "expiresInMs": 60000,
+            "facts": [],
+            "kind": "consent",
+            "lateExecution": "execute",
+            "materialDamage": true,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "allow_once",
+                "label": "Allow once"
+              },
+              {
+                "effect": "decline",
+                "id": "deny",
+                "label": "Not now"
+              }
+            ],
+            "prompt": "Allow interaction with this app?",
+            "requesterLabel": "reserved:cerebellum",
+            "requesterName": "Browser and Computer Use",
+            "scope": {
+              "app": "com.apple.TextEdit"
+            },
+            "state": "withdrawn",
+            "subject": {
+              "agentId": "agent-alf",
+              "headAgentId": "agent-alf",
+              "label": "ALF"
+            },
+            "target": {
+              "kind": "app",
+              "label": "TextEdit"
+            },
+            "title": "Allow app access",
+            "urgency": "normal",
+            "withdrawnReason": "person_stopped"
+          },
+          "ok": false
+        }
+      },
+      "request": {
+        "method": "consent.answer",
+        "params": {
+          "choiceId": "allow_once",
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "el_1"
+        }
+      }
+    },
+    "paired_app_get": {
+      "reply": {
+        "result": {
+          "answeredAtMs": 10000,
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "el_1",
+          "expiresAtMs": 70000,
+          "expiresInMs": 60000,
+          "facts": [],
+          "kind": "consent",
+          "lateExecution": "execute",
+          "materialDamage": true,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requesterLabel": "reserved:cerebellum",
+          "requesterName": "Browser and Computer Use",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "withdrawn",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal",
+          "withdrawnReason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "el_1"
+        }
+      }
+    },
+    "phone_get": {
+      "reply": {
+        "result": {
+          "answeredAtMs": 10000,
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "el_1",
+          "expiresAtMs": 70000,
+          "expiresInMs": 60000,
+          "facts": [],
+          "kind": "consent",
+          "lateExecution": "execute",
+          "materialDamage": true,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requesterLabel": "reserved:cerebellum",
+          "requesterName": "Browser and Computer Use",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "withdrawn",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal",
+          "withdrawnReason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "el_1"
+        }
+      }
+    },
+    "requester_get": {
+      "reply": {
+        "result": {
+          "answered_at_ms": 10000,
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "el_1",
+          "expires_at_ms": 70000,
+          "expires_in_ms": 60000,
+          "facts": [],
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requester_label": "reserved:cerebellum",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "withdrawn",
+          "subject": {
+            "agent_id": "agent-alf",
+            "head_agent_id": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal",
+          "withdrawn_reason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "elicitation_id": "el_1"
+        }
+      }
+    },
+    "withdraw": {
+      "reply": {
+        "result": {
+          "answered_at_ms": 10000,
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "el_1",
+          "expires_at_ms": 70000,
+          "expires_in_ms": 60000,
+          "facts": [],
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requester_label": "reserved:cerebellum",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "withdrawn",
+          "subject": {
+            "agent_id": "agent-alf",
+            "head_agent_id": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal",
+          "withdrawn_reason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.withdraw",
+        "params": {
+          "elicitation_id": "el_1",
+          "reason": "person_stopped"
+        }
+      }
+    }
+  },
+  "ordinary_card_after_detach": {
+    "consent_answered_notices": [],
+    "desktop_get": {
+      "reply": {
+        "result": {
+          "answeredAtMs": 10000,
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "el_2",
+          "expiresAtMs": 70000,
+          "expiresInMs": 60000,
+          "facts": [],
+          "kind": "consent",
+          "lateExecution": "execute",
+          "materialDamage": true,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requesterLabel": "reserved:cerebellum",
+          "requesterName": "Browser and Computer Use",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "withdrawn",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal",
+          "withdrawnReason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "el_2"
+        }
+      }
+    },
+    "detach": {
+      "reply": {
+        "result": {
+          "created_at_ms": 10000,
+          "default": "deny",
+          "detached": true,
+          "elicitation_id": "el_2",
+          "expires_at_ms": 70000,
+          "expires_in_ms": 60000,
+          "facts": [],
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requester_label": "reserved:cerebellum",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "pending",
+          "subject": {
+            "agent_id": "agent-alf",
+            "head_agent_id": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal"
+        }
+      },
+      "request": {
+        "method": "consent.detach",
+        "params": {
+          "elicitation_id": "el_2"
+        }
+      }
+    },
+    "filing": {
+      "reply": {
+        "result": {
+          "elicitation_id": "el_2"
+        }
+      },
+      "request": {
+        "method": "consent.request",
+        "params": {
+          "default": "deny",
+          "expires_in_ms": 60000,
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal"
+        }
+      }
+    },
+    "later_answer": {
+      "reply": {
+        "result": {
+          "code": "conflict",
+          "elicitation": {
+            "answeredAtMs": 10000,
+            "createdAtMs": 10000,
+            "default": "deny",
+            "elicitationId": "el_2",
+            "expiresAtMs": 70000,
+            "expiresInMs": 60000,
+            "facts": [],
+            "kind": "consent",
+            "lateExecution": "execute",
+            "materialDamage": true,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "allow_once",
+                "label": "Allow once"
+              },
+              {
+                "effect": "decline",
+                "id": "deny",
+                "label": "Not now"
+              }
+            ],
+            "prompt": "Allow interaction with this app?",
+            "requesterLabel": "reserved:cerebellum",
+            "requesterName": "Browser and Computer Use",
+            "scope": {
+              "app": "com.apple.TextEdit"
+            },
+            "state": "withdrawn",
+            "subject": {
+              "agentId": "agent-alf",
+              "headAgentId": "agent-alf",
+              "label": "ALF"
+            },
+            "target": {
+              "kind": "app",
+              "label": "TextEdit"
+            },
+            "title": "Allow app access",
+            "urgency": "normal",
+            "withdrawnReason": "person_stopped"
+          },
+          "ok": false
+        }
+      },
+      "request": {
+        "method": "consent.answer",
+        "params": {
+          "choiceId": "allow_once",
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "el_2"
+        }
+      }
+    },
+    "paired_app_get": {
+      "reply": {
+        "result": {
+          "answeredAtMs": 10000,
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "el_2",
+          "expiresAtMs": 70000,
+          "expiresInMs": 60000,
+          "facts": [],
+          "kind": "consent",
+          "lateExecution": "execute",
+          "materialDamage": true,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requesterLabel": "reserved:cerebellum",
+          "requesterName": "Browser and Computer Use",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "withdrawn",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal",
+          "withdrawnReason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "el_2"
+        }
+      }
+    },
+    "phone_get": {
+      "reply": {
+        "result": {
+          "answeredAtMs": 10000,
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "el_2",
+          "expiresAtMs": 70000,
+          "expiresInMs": 60000,
+          "facts": [],
+          "kind": "consent",
+          "lateExecution": "execute",
+          "materialDamage": true,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requesterLabel": "reserved:cerebellum",
+          "requesterName": "Browser and Computer Use",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "withdrawn",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal",
+          "withdrawnReason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "clientFeatures": [
+            "sandbox-escape-approval"
+          ],
+          "elicitationId": "el_2"
+        }
+      }
+    },
+    "requester_get": {
+      "reply": {
+        "result": {
+          "answered_at_ms": 10000,
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "el_2",
+          "expires_at_ms": 70000,
+          "expires_in_ms": 60000,
+          "facts": [],
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requester_label": "reserved:cerebellum",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "withdrawn",
+          "subject": {
+            "agent_id": "agent-alf",
+            "head_agent_id": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal",
+          "withdrawn_reason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "elicitation_id": "el_2"
+        }
+      }
+    },
+    "withdraw": {
+      "reply": {
+        "result": {
+          "answered_at_ms": 10000,
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "el_2",
+          "expires_at_ms": 70000,
+          "expires_in_ms": 60000,
+          "facts": [],
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requester_label": "reserved:cerebellum",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "withdrawn",
+          "subject": {
+            "agent_id": "agent-alf",
+            "head_agent_id": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal",
+          "withdrawn_reason": "person_stopped"
+        }
+      },
+      "request": {
+        "method": "consent.withdraw",
+        "params": {
+          "elicitation_id": "el_2",
+          "reason": "person_stopped"
+        }
+      }
+    }
+  }
+}

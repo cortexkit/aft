@@ -538,6 +538,7 @@ impl BgTaskRegistry {
             descendant_sample_saved: std::sync::Condvar::new(),
             remote_cancel_notify: tokio::sync::Notify::new(),
             remote_control: Default::default(),
+            person_stopped: Default::default(),
             local_capture_command,
             runon_copy_overlaps: Mutex::default(),
             staged_probe: Mutex::default(),

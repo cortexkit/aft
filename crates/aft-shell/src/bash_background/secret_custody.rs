@@ -700,6 +700,25 @@ impl BgTaskRegistry {
         Ok(())
     }
 
+    pub(super) fn note_person_stop(&self, task_id: &str) {
+        if let Some(task) = self.task(task_id) {
+            task.person_stopped.store(true, Ordering::Release);
+        }
+        let runtime = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(task_id)
+            .cloned();
+        if let Some(runtime) = runtime {
+            runtime
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .note_person_stop();
+        }
+    }
+
     pub(crate) fn stop_secret_proxy(&self, task_id: &str) {
         // Save the lines before the proxy leaves the registry, so a reader that
         // already sees the ended command never misses them. If another thread
