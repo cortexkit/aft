@@ -119,18 +119,42 @@ impl TextBuilder {
         }
     }
 
-    /// The next line begins a new part.
-    pub fn begin(&mut self, kind: PartKind, label: impl Into<String>, level: u8, locator: Locator) {
+    /// Begin a new part. Every part but a heading gets a line of its own that names
+    /// it, such as `── page 4 ──`; `detail` follows the label there. A heading's
+    /// line is written by the reader, as Markdown.
+    pub fn begin(
+        &mut self,
+        kind: PartKind,
+        label: impl Into<String>,
+        detail: Option<&str>,
+        level: u8,
+        locator: Locator,
+    ) {
         if self.full {
             return;
+        }
+        let label = label.into();
+        if kind != PartKind::Heading {
+            self.space();
         }
         self.parts.push(Part {
             first_line: self.lines + 1,
             kind,
-            label: label.into(),
+            label: label.clone(),
             level,
             locator,
         });
+        if kind != PartKind::Heading {
+            let shown = if kind == PartKind::Sheet {
+                format!("sheet {label}")
+            } else {
+                label
+            };
+            match detail {
+                Some(detail) => self.line(&format!("── {shown}: {detail} ──")),
+                None => self.line(&format!("── {shown} ──")),
+            };
+        }
     }
 
     /// Add one line. Line ends inside `line` become spaces, so that a paragraph,
@@ -212,39 +236,45 @@ mod tests {
     #[test]
     fn parts_begin_at_their_line() {
         let mut text = TextBuilder::new(1000);
-        text.begin(PartKind::Page, "page 1", 1, page(1));
+        text.begin(PartKind::Page, "page 1", None, 1, page(1));
         text.line("one\ntwo");
-        text.space();
-        text.space();
-        text.begin(PartKind::Page, "page 2", 1, page(2));
+        text.begin(PartKind::Page, "page 2", Some("Terms"), 1, page(2));
         text.line("three");
         text.space();
+        text.space();
         let text = text.finish(Format::Pdf, Some(" ".into()));
-        assert_eq!(text.text, "one two\n\nthree\n");
+        assert_eq!(
+            text.text,
+            "── page 1 ──\none two\n\n── page 2: Terms ──\nthree\n"
+        );
         assert_eq!(text.title, None);
         let label = |line| text.part_at(line).map(|part| part.label.as_str());
         assert_eq!(label(1), Some("page 1"));
-        assert_eq!(label(2), Some("page 1"));
-        assert_eq!(label(3), Some("page 2"));
+        assert_eq!(label(3), Some("page 1"));
+        assert_eq!(label(4), Some("page 2"));
         assert_eq!(label(0), None);
     }
 
     #[test]
     fn a_full_text_stops_and_names_the_place_once() {
+        let heading = |index| Locator::Paragraph {
+            entry: "word/document.xml".into(),
+            index,
+        };
         let mut text = TextBuilder::new(8);
-        text.begin(PartKind::Page, "page 1", 1, page(1));
+        text.begin(PartKind::Heading, "1234", None, 1, heading(0));
         assert!(text.line("1234"));
         assert!(!text.line("5678"));
-        text.begin(PartKind::Page, "page 2", 1, page(2));
+        text.begin(PartKind::Heading, "x", None, 1, heading(1));
         assert!(!text.line("x"));
-        let text = text.finish(Format::Pdf, None);
+        let text = text.finish(Format::Word, None);
         assert_eq!(text.text, "1234\n");
         assert_eq!(text.parts.len(), 1);
         assert_eq!(
             text.gaps,
             [Gap {
                 kind: GapKind::TextCut,
-                place: Some("page 1".into()),
+                place: Some("1234".into()),
                 count: 1
             }]
         );
@@ -256,6 +286,7 @@ mod tests {
         text.begin(
             PartKind::Sheet,
             "Budget",
+            Some("A2:B2"),
             1,
             Locator::Sheet {
                 name: "Budget".into(),
@@ -268,6 +299,7 @@ mod tests {
         text.gap(GapKind::Chart, Some("Budget".into()), 2);
         let text = text.finish(Format::Excel, None);
         assert_eq!(text.gaps[0].count, 3);
+        assert!(text.text.starts_with("── sheet Budget: A2:B2 ──\n"));
         let json = serde_json::to_string(&text).unwrap();
         assert_eq!(serde_json::from_str::<DocumentText>(&json).unwrap(), text);
     }
