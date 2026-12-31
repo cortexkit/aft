@@ -9488,6 +9488,7 @@ async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
         mut stream,
         root1,
         root2,
+        executor,
         ..
     } = open_fake_daemon_session(input).await;
     let trusted_outside = root2.join("trusted-cross-bind-outside.txt");
@@ -9517,6 +9518,12 @@ async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
     // The personal route can ask the user to approve an outside write. The
     // MCP route shares the actor but must stay inside the project.
     personal::bind(&mut stream, &root1).await;
+    let root_id = ProjectRootId::from_path(&root1).expect("cross-bind root");
+    let context = executor.actor_context(&root_id).expect("cross-bind actor");
+    context
+        .wait_for_database_settled(Instant::now() + Duration::from_secs(30))
+        .await;
+    assert!(context.db().is_some(), "personal writes need a call ledger");
     let trusted_write = personal::approved_tool(
         &mut stream,
         303,

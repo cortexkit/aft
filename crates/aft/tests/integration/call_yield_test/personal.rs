@@ -2,7 +2,7 @@ use super::*;
 
 const CHANNEL: u16 = 1;
 
-async fn bind_personal(
+pub(crate) async fn bind_personal(
     stream: &mut tokio::net::TcpStream,
     root: &Path,
     channel: u16,
@@ -116,6 +116,30 @@ async fn wait_for_shell_start(
             allow_shell(stream, channel, frame.header.corr).await;
         }
     }
+}
+
+pub(crate) async fn hand_back_personal_bash(
+    stream: &mut tokio::net::TcpStream,
+    channel: u16,
+    corr: u64,
+    key: &str,
+    arguments: Value,
+    pid_file: &Path,
+) -> Frame {
+    let mut inbox = Inbox::default();
+    call(stream, channel, corr, "bash", key, arguments).await;
+    wait_for_shell_start(stream, &mut inbox, channel, corr, pid_file, true).await;
+    let urgent = serde_json::to_vec(&yield_body(key, URGENT_NOTICE)).unwrap();
+    request_handoff(stream, &mut inbox, channel, corr * 10, &urgent).await;
+    inbox
+        .reply(
+            stream,
+            channel,
+            corr,
+            Duration::from_secs(10),
+            "urgent hand-back",
+        )
+        .await
 }
 
 async fn assert_setting_off(

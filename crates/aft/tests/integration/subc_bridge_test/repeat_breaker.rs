@@ -5,17 +5,16 @@ use aft::protocol::{RawRequest, Response};
 use serde_json::json;
 use tokio::time::Instant;
 
-use crate::test_helpers::{hold_bash_until_release_command, ReleaseOnDrop};
+use crate::call_yield_test::{bind_personal, hand_back_personal_bash, held_command};
+use crate::test_helpers::ReleaseOnDrop;
 
 use super::super::repeat_breaker_test as fixture;
-use super::personal::{approved_tool, bind_chat_configured, CH};
+use super::personal::{approved_tool, CH};
 use super::{
     bridge_executor_config, open_fake_daemon_session, remove_test_env, run_subc_bridge_test_inner,
-    send_connection_goodbye, tool_result_is_error, tool_result_text, wait_for_path_event,
+    send_connection_goodbye, tool_result_is_error, tool_result_text, write_bind_project_config,
     FakeDaemonInput, FakeDaemonSession,
 };
-
-const PROMOTED_DONE: &str = "repeat-native-promoted";
 
 pub(super) fn run_bash_answer_paths() {
     // Production mode applies the route bind's config document, which enables
@@ -54,8 +53,8 @@ fn bash_repeat_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
 /// Subc answers bash on its own deferred path rather than through the shared
 /// tool-call runner. A model repeating one bash command must be steered on the
 /// third call whichever way the path answers it: at once by the rewrite, by the
-/// foreground wait when the command finishes, or by promoting a command that
-/// outlives the wait.
+/// foreground wait when the command finishes, or by handing back a task after
+/// an urgent message. Personal shells do not hand back tasks on a timer.
 async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {
         mut stream,
@@ -64,18 +63,19 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
         ..
     } = open_fake_daemon_session(input).await;
     fixture::write_rewritten_grep_fixture(&root1);
-    bind_chat_configured(
-        &mut stream,
+    write_bind_project_config(
         &root1,
-        CH,
-        10,
-        "opencode",
-        "head",
-        "repeat-breaker-bash-session",
-        json!({
+        &json!({
             "bash": { "rewrite": true },
             "indexes": { "trigram": false, "semantic": false, "callgraph": false },
         }),
+    );
+    bind_personal(
+        &mut stream,
+        &root1,
+        CH,
+        "opencode",
+        "repeat-breaker-bash-session",
     )
     .await;
     let root_id =
@@ -92,14 +92,14 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
     );
     fixture::shorten_repeat_span(&executor, &root1);
 
-    let gate = tempfile::tempdir_in(&root1).expect("repeat promotion gate");
+    let gate = tempfile::tempdir_in(&root1).expect("repeat hand-back gate");
     let started = gate.path().join("started");
     let release = gate.path().join("release");
     let _release_on_drop = ReleaseOnDrop::new(release.clone());
-    let hold_command = hold_bash_until_release_command(&started, &release, PROMOTED_DONE);
+    let hold_command = held_command(&started, &release);
     let mut rewritten = Vec::new();
     let mut finished = Vec::new();
-    let mut promoted = Vec::new();
+    let mut handed_back = Vec::new();
     let mut third_round_after = None;
 
     for (index, description) in fixture::DESCRIPTIONS.into_iter().enumerate() {
@@ -121,7 +121,7 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
             (10, "finished", finished_arguments),
             (
                 20,
-                "promoted",
+                "hand-back",
                 json!({
                     "command": hold_command,
                     "description": description,
@@ -131,7 +131,12 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
             ),
         ] {
             let corr = 900 + offset + index as u64;
-            let frame = approved_tool(&mut stream, corr, "bash", arguments).await;
+            let frame = if kind == "hand-back" {
+                let key = format!("repeat-hand-back-{corr}");
+                hand_back_personal_bash(&mut stream, CH, corr, &key, arguments, &started).await
+            } else {
+                approved_tool(&mut stream, corr, "bash", arguments).await
+            };
             let text = tool_result_text(&frame);
             assert!(!tool_result_is_error(&frame), "{kind}: {text}");
             let task_id = match kind {
@@ -146,18 +151,20 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
                     None
                 }
                 _ => {
-                    fixture::assert_promoted(&text);
-                    let (_, suffix) = text.split_once("promoted to background: ").unwrap();
+                    assert!(
+                        text.contains("Detached because a message arrived."),
+                        "{text}"
+                    );
+                    let (_, suffix) = text.split_once("running in background as ").unwrap();
                     let task = suffix
                         .split(|c: char| c == '.' || c.is_whitespace())
                         .next()
                         .unwrap()
                         .to_owned();
                     assert!(task.starts_with("bash-"), "{text}");
-                    promoted.push(text);
-                    // The shell cannot complete before the promotion reply.
-                    wait_for_path_event(&started, "promoted repeat command start").await;
-                    std::fs::write(&release, b"release").expect("release promoted repeat command");
+                    handed_back.push(text);
+                    // The shell cannot complete before the hand-back reply.
+                    std::fs::write(&release, b"release").expect("release handed-back shell");
                     Some(task)
                 }
             };
@@ -171,10 +178,10 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
                 .await;
                 let text = tool_result_text(&completion);
                 assert!(!tool_result_is_error(&completion), "{task_id}: {text}");
-                assert!(text.contains(PROMOTED_DONE), "{task_id}: {text}");
+                assert!(text.contains("released"), "{task_id}: {text}");
                 // Reuse the same shell command in every round, with a fresh gate.
-                std::fs::remove_file(&started).expect("reset promotion start marker");
-                std::fs::remove_file(&release).expect("reset promotion release file");
+                std::fs::remove_file(&started).expect("reset shell start marker");
+                std::fs::remove_file(&release).expect("reset shell release file");
             }
         }
         if index == 0 {
@@ -187,7 +194,7 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
 
     fixture::assert_transport_repeat_sequence(&rewritten);
     fixture::assert_third_call_steers("foreground-finished bash", &finished, true);
-    // Each promotion names a new task, so the output drifts.
-    fixture::assert_third_call_steers("promoted bash", &promoted, false);
+    // Each hand-back names a new task, so the output drifts.
+    fixture::assert_third_call_steers("handed-back bash", &handed_back, false);
     send_connection_goodbye(&mut stream).await;
 }
