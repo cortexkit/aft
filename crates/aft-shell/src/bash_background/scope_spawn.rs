@@ -90,12 +90,19 @@ pub(super) fn spawn_detached_child(
                 .map_err(|error| format!("failed to create masked sudo output pipes: {error}"))?;
             crate::local_secret::sudo::name_task(&paths.task_id);
             let give_way = crate::give_way::requested(env);
-            return crate::local_secret::sudo::spawn(command, workdir, stdout, stderr, give_way)
-                .map_err(|refusal| {
-                    crate::local_secret::sudo::record_spawn_refusal(refusal);
-                    format!("{}: {}", refusal.code(), refusal.render_for(Program::Sudo))
-                })?
-                .ok_or_else(|| "sudo_not_started: sudo handoff disappeared".to_owned());
+            return crate::local_secret::sudo::spawn(
+                command,
+                workdir,
+                &paths.session_dir,
+                stdout,
+                stderr,
+                give_way,
+            )
+            .map_err(|refusal| {
+                crate::local_secret::sudo::record_spawn_refusal(refusal);
+                format!("{}: {}", refusal.code(), refusal.render_for(Program::Sudo))
+            })?
+            .ok_or_else(|| "sudo_not_started: sudo handoff disappeared".to_owned());
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(args) = crate::local_secret::program_input::launch_args() {
@@ -121,7 +128,7 @@ pub(super) fn spawn_detached_child(
                     let required = masks.has_mask();
                     let mut capture = |outputs| {
                         let (lock, probe) = super::super::detached_output::create(paths)?;
-                        masks.capture(outputs, lock, probe)
+                        masks.capture(&paths.task_id, outputs, lock, probe)
                     };
                     if required {
                         let (writers, process) = capture([stdout, stderr]).map_err(|error| {

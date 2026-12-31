@@ -1281,6 +1281,14 @@ impl BgTaskRegistry {
         if replay_liveness::has_live_launch_owner(&metadata) {
             return Ok(());
         }
+        #[cfg(unix)]
+        if metadata.detached_output && metadata.session_id == session_id {
+            self.inner.local_secret_masks.claim_restart_preview(
+                session_id,
+                &paths.control_dir,
+                || super::super::detached_output::claim_preview(&metadata, &paths),
+            );
+        }
         // Disk fallback and remote checkpoints can replace the DB metadata.
         // A foreign ack only changes the durable column, so reconcile it
         // before any recovery write or completion enqueue uses the snapshot.
