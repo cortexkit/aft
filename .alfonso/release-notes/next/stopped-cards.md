@@ -1,1 +1,1 @@
-- Approvals can now say “You stopped this” on an AFT approval card closed when you stop an agent or run. A card still needed by another call stays open.
+- When you stop a Fonso, its open cards from AFT say "You stopped this" once they close. Requires Approvals 0.100.0 or newer. A card that another call still needs stays open.
