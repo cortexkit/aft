@@ -1206,6 +1206,23 @@ fn sandbox_programs_declaration_is_live_user_only_and_guarded() {
 }
 
 #[test]
+fn config_settings_bash_filters_have_one_row_pattern_in_both_files() {
+    let schema = validated();
+    let filters = &schema.normalized()["properties"]["bash"]["properties"]["filters"];
+    assert_eq!(filters["patternProperties"].as_object().unwrap().len(), 1);
+    assert!(filters.get("maxProperties").is_none());
+    let settings = json!({"bash":{"filters":{
+        "acme-tool": {"filter":{"matches":["acme-tool"]},"strip":{"patterns":["["]},"cap":{"max_lines":5}},
+        "other": {"shortcircuit":{"when":"^Done$","replacement":"Done"}}
+    }}});
+    for layer in [Layer::User, Layer::Workspace, Layer::Project] {
+        schema
+            .validate_layer(layer, &settings, &ValidationContext::default())
+            .unwrap();
+    }
+}
+
+#[test]
 fn sandbox_worker_escape_route_declaration_names_both_choices() {
     let schema = validated();
     let fields = &schema.normalized()["properties"];

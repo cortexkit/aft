@@ -77,3 +77,63 @@ fn copy_maps(target: &mut Value, source: &Value) {
             .extend(entries.clone());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_project_bash_uses_contributing_files_not_the_merged_user_tier() {
+        let layers = [
+            LayerValue::new(
+                Layer::User,
+                json!({"bash":{"env":{"TZ":"user"},"filters":{"shared":{"cap":{"max_lines":5}}}}}),
+            ),
+            LayerValue::new(
+                Layer::Workspace,
+                json!({"bash":{"env":{"WORKSPACE_ONLY":"workspace"}}}),
+            ),
+            LayerValue::new(
+                Layer::Project,
+                json!({
+                    "bash":{"env":{"TZ":"project"},"filters":{"shared":{"cap":{"max_lines":1}}}},
+                    "harnesses":{"opencode":{"bash":{"env":{"PROJECT_ONLY":"project"}}}}
+                }),
+            ),
+        ];
+        let mut effective =
+            json!({"bash":{"env":{"TZ":"project","NOT_IN_A_FILE":"ignore"},"rewrite":false}});
+        let project = separate(&mut effective, &layers, true);
+        let harness = crate::harness::Harness::Opencode;
+        let tier = validate_user(&effective).unwrap();
+        let mut config = crate::config_resolve::resolve_config_for_mode(
+            &[tier],
+            Some(&harness),
+            crate::config_resolve::ConfigMode::Subc(None),
+        )
+        .config;
+        project.apply(&mut config, Some(&harness));
+        assert_eq!(config.bash.env.get("TZ").map(String::as_str), Some("user"));
+        assert_eq!(
+            config.bash.env.get("WORKSPACE_ONLY").map(String::as_str),
+            Some("workspace")
+        );
+        assert!(!config.bash.env.contains_key("NOT_IN_A_FILE"));
+        assert!(!config.bash.env.contains_key("PROJECT_ONLY"));
+        assert_eq!(
+            config
+                .bash
+                .project_env
+                .get("PROJECT_ONLY")
+                .map(String::as_str),
+            Some("project")
+        );
+        assert_eq!(config.bash.filters["shared"]["cap"]["max_lines"], 5);
+        assert_eq!(
+            config.bash.project_filter_settings["shared"]["cap"]["max_lines"],
+            1
+        );
+        assert!(config.bash.project_settings_stamped);
+        assert!(!config.experimental_bash_rewrite);
+    }
+}

@@ -103,7 +103,7 @@ impl AppContext {
             let mut paths = self.filter_registry_paths(&config);
             paths.settings.project_approved = approved;
             let Some(lookup) = self.filter_project_lookup(&paths) else {
-                registry.reset(paths, Some(generation));
+                registry.reset_for_local_paths(paths, generation);
                 return;
             };
             let stamp = compress::trust::ChangeStamp::read(&lookup.storage);

@@ -118,6 +118,7 @@ struct FilterRegistrySlot {
     trust_stamp: Option<trust::ChangeStamp>,
     retry_lookup_at: Option<Instant>,
     approved_settings: bool,
+    local_paths: bool,
 }
 
 /// How long the project service gets to come back before it is asked again.
@@ -179,11 +180,26 @@ impl SharedFilterRegistry {
         let _ = self.reset_for_project(paths, expected_generation, None);
     }
 
+    pub fn reset_for_local_paths(&self, paths: FilterRegistryPaths, generation: u64) {
+        let stamp = paths.storage_dir.as_deref().map(trust::ChangeStamp::read);
+        let _ = self.reset_paths(paths, Some(generation), stamp, true);
+    }
+
     pub fn reset_for_project(
         &self,
         paths: FilterRegistryPaths,
         expected_generation: Option<u64>,
         trust_stamp: Option<trust::ChangeStamp>,
+    ) -> Option<u64> {
+        self.reset_paths(paths, expected_generation, trust_stamp, false)
+    }
+
+    fn reset_paths(
+        &self,
+        paths: FilterRegistryPaths,
+        expected_generation: Option<u64>,
+        trust_stamp: Option<trust::ChangeStamp>,
+        local_paths: bool,
     ) -> Option<u64> {
         let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
         if expected_generation.is_some_and(|generation| generation != slot.generation) {
@@ -192,6 +208,7 @@ impl SharedFilterRegistry {
         slot.generation = slot.generation.wrapping_add(1);
         slot.project = None;
         slot.trust_stamp = trust_stamp;
+        slot.local_paths = local_paths;
         slot.retry_lookup_at = None;
         slot.approved_settings = paths.settings.project_approved;
         // A person may have edited the filter files, so read them again.
@@ -229,7 +246,7 @@ impl SharedFilterRegistry {
 
     pub fn project_lookup(&self) -> Option<Arc<ProjectLookup>> {
         let slot = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        if slot.trust_stamp.is_some() {
+        if slot.trust_stamp.is_some() && !slot.local_paths {
             Some(
                 slot.project
                     .clone()

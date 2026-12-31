@@ -415,6 +415,12 @@ fn project_trust_withdrawal_overrides_inherited_worktree_trust() {
         &[],
         &[("BASHENV_TEST_WORKTREE", "from-worktree")],
     );
+    ctx.update_config(|config| {
+        config
+            .bash
+            .project_filter_settings
+            .insert("worktree-filter".into(), json!({}));
+    });
     let command = "printf '%s' \"${BASHENV_TEST_WORKTREE-unset}\"";
     assert_eq!(
         run_output(
@@ -424,12 +430,14 @@ fn project_trust_withdrawal_overrides_inherited_worktree_trust() {
         ),
         "unset"
     );
+    assert!(ctx.filter_registry().lookup("worktree-filter").is_none());
 
     trust(storage.path(), main.path());
     assert_eq!(
         run_output(&ctx, worktree.path(), &request("worktree-trusted", command)),
         "from-worktree"
     );
+    assert!(ctx.filter_registry().lookup("worktree-filter").is_some());
 
     let change = |command| {
         serde_json::from_value(
@@ -444,6 +452,7 @@ fn project_trust_withdrawal_overrides_inherited_worktree_trust() {
     assert!(response.success);
     assert_eq!(response.data["trusted"], false);
     assert!(!project_env_trusted(&ctx));
+    assert!(ctx.filter_registry().lookup("worktree-filter").is_none());
 
     let response = crate::commands::trust_filter_project::handle_trust_filter_project(
         &change("trust_filter_project"),
@@ -763,6 +772,9 @@ fn project_settings_trust_tracks_protection_without_rebuilding_the_context() {
     };
     assert_command("off", "unset", false, false);
     protection.0.store(2, Ordering::Release);
+    ctx.update_config(|config| config.bash.project_settings_stamped = false);
+    assert_command("on-with-unstamped-view", "unset", false, false);
+    ctx.update_config(|config| config.bash.project_settings_stamped = true);
     assert_command("on", "approved", true, false);
     protection.0.store(1, Ordering::Release);
     assert_command("off-again", "unset", false, false);

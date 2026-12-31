@@ -183,6 +183,17 @@ fn configure_fixture(fixture: &Path) {
     .unwrap();
 }
 
+fn bash_text(bytes: &[u8]) -> String {
+    let reply: Value = serde_json::from_slice(bytes).unwrap();
+    reply["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected a Bash tool reply: {reply}"))
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[tokio::test]
 #[ignore = "requires CK_SUBC_DEV_BIN with project settings and scripted Linux approval"]
 async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
@@ -298,12 +309,15 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
         .request(&route, probe.clone(), CallOptions::default())
         .await
         .unwrap();
-    let before = String::from_utf8_lossy(&before);
+    let before = bash_text(&before);
     assert!(
         before.contains("from_user:from_workspace:unset"),
         "{before}"
     );
-    assert!(before.contains("FILTER_NOISE"), "{before}");
+    assert!(
+        before.lines().any(|line| line.trim() == "FILTER_NOISE"),
+        "{before}"
+    );
     let generation = approve(&mut operator, "config.plan").await;
     let shown = eventually(
         &daemon,
@@ -330,9 +344,9 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
                 .request(&route, probe.clone(), CallOptions::default())
                 .await
                 .unwrap();
-            output = String::from_utf8_lossy(&bytes).into_owned();
+            output = bash_text(&bytes);
             if output.contains("from_user:from_workspace:from_project")
-                && !output.contains("FILTER_NOISE")
+                && !output.lines().any(|line| line.trim() == "FILTER_NOISE")
             {
                 break;
             }
