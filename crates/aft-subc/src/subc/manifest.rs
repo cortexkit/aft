@@ -489,6 +489,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 crate::page_collect::CAPABILITY.to_string(),
                 super::permissions::CAPABILITY.to_string(),
                 super::shell_scan::CAPABILITY.to_string(),
+                super::shell_scan::PROJECT_CAPABILITY.to_string(),
                 super::shells::CAPABILITY.to_string(),
                 // Ask the daemon to name, at route bind, the person's own app that opened
                 // the route (Alfonso Desktop) when it trusts that build; the desktop's
@@ -1178,6 +1179,7 @@ mod tests {
                 "page-collect/v1",
                 "permissions/v1",
                 "shell-scan/v1",
+                "shell-scan-project/v1",
                 "shells/v1",
                 "operator-app/v1",
                 "system-text-facts/v1",

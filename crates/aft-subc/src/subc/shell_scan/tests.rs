@@ -286,6 +286,41 @@ async fn the_project_folder_must_be_a_real_folder() {
     assert_eq!(reply["data"]["code"], "project_required");
 }
 
+#[tokio::test]
+async fn request_project_is_used_only_on_an_unscoped_route() {
+    let world = world();
+    let mut module = world.module("request-project-module");
+    let project = world.home.join("archive");
+    let cwd = world.home.join("shop");
+    let body = json!({"op": OPERATION, "params": {
+        "command": "ls", "project_root": project, "cwd": cwd,
+    }});
+    let (ty, reply) = world.ask(&module, &body).await;
+    assert_eq!(ty, FrameType::Response);
+    assert_eq!(reply["data"]["project"], json!(project));
+    assert_eq!(reply["data"]["cwd"], json!(cwd));
+
+    let mut stamp = ScopeStamp::new(
+        Principal::Direct,
+        "scope",
+        1,
+        subc_protocol::scope::ScopeKind::Head,
+    );
+    stamp.workdir = Some(cwd.to_str().unwrap().into());
+    module.scope = Some(stamp);
+    let (_, reply) = world.ask(&module, &body).await;
+    assert_eq!(reply["data"]["code"], "invalid_params", "{reply}");
+    assert_eq!(reply["data"]["message"], PROJECT_FROM_SCOPE.message);
+
+    let (_, reply) = world
+        .ask(
+            &module,
+            &json!({"op": OPERATION, "params": {"command": "ls"}}),
+        )
+        .await;
+    assert_eq!(reply["data"]["project"], json!(cwd));
+}
+
 #[test]
 fn a_scope_stamp_decides_the_project_folder() {
     let mut stamp = ScopeStamp::new(
