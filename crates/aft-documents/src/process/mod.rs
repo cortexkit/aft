@@ -61,7 +61,7 @@ impl DocumentReader {
 
     #[cfg(feature = "test-support")]
     pub fn keep_for_test(&self, root: &Path, content: ContentKey, text: DocumentText) {
-        Key::new(root, text.format, content).put(&Ok(Arc::new(text)));
+        Key::new(root, text.format, content).put(&Ok(Arc::new(text)), &mut Writes::default());
     }
 
     /// Read bytes already opened and hashed by the caller. `None` means the
