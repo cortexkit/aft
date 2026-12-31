@@ -98,8 +98,7 @@ fn epub() -> Vec<u8> {
 #[test]
 fn document_tools_extract_real_word_powerpoint_and_epub_files() {
     let dir = tempfile::tempdir().unwrap();
-    let mut aft =
-        AftProcess::spawn_with_env(&[("AFT_STORAGE_DIR", dir.path().join("store").as_os_str())]);
+    let mut aft = AftProcess::spawn();
     let mut send = |value: serde_json::Value| aft.send(&value.to_string());
     for (filename, bytes, format, selector, body) in [
         (
@@ -175,5 +174,66 @@ fn document_tools_extract_real_word_powerpoint_and_epub_files() {
     assert!(
         text.contains("Milestones") && text.contains("Twilight"),
         "{array}"
+    );
+}
+
+fn xlsx() -> Vec<u8> {
+    let book = format!(
+        r#"<workbook xmlns:r="{R}"><sheets><sheet name="Budget" sheetId="1" r:id="tab" state="hidden"/></sheets></workbook>"#
+    );
+    let rels = format!(
+        r#"<Relationships><Relationship Id="tab" Type="{R}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+    );
+    let root = format!(
+        r#"<Relationships><Relationship Id="book" Type="{R}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+    );
+    zip(&[
+        ("_rels/.rels", &root),
+        ("xl/workbook.xml", &book),
+        ("xl/_rels/workbook.xml.rels", &rels),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<worksheet><sheetData>
+            <row r="2"><c r="A2" t="inlineStr"><is><t>red | blue</t></is></c><c r="C2"><v>42</v></c></row>
+            <row r="8"><c r="A8" t="inlineStr"><is><t>south</t></is></c><c r="C8"><v>16</v></c></row>
+        </sheetData></worksheet>"#,
+        ),
+    ])
+}
+
+#[test]
+fn document_tools_extract_sparse_workbook_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("forecast.xlsx");
+    std::fs::write(&file, xlsx()).unwrap();
+    let mut aft = AftProcess::spawn();
+    let mut send = |value: serde_json::Value| aft.send(&value.to_string());
+
+    let outline = send(json!({"id":"outline-book", "command":"outline", "file":file}));
+    assert!(
+        outline["text"]
+            .as_str()
+            .unwrap()
+            .contains("Budget  A2:C8, hidden"),
+        "{outline}"
+    );
+    assert_eq!(outline["parts"][0]["header_line"], 2);
+    let zoom =
+        send(json!({"id":"zoom-book", "command":"zoom", "file":file, "symbols":["Budget!A1:D9"]}));
+    assert_eq!(zoom["kind"], "document_cells", "{zoom}");
+    assert_eq!(zoom["name"], "Budget!A2:C8");
+    assert_eq!(
+        zoom["content"],
+        "| Row | A | C |\n| --- | --- | --- |\n| 2 | red \\| blue | 42 |\n| 8 | south | 16 |\n"
+    );
+    assert_eq!(
+        zoom["document_notice"],
+        "Shown: A2:C8. The sheet has no cells beyond that."
+    );
+    let absent =
+        send(json!({"id":"absent-book", "command":"zoom", "file":file, "symbols":"Budget!B2"}));
+    assert_eq!(
+        absent["message"],
+        "No cells with content in Budget!B2. The sheet uses A2:C8."
     );
 }
