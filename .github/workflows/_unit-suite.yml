@@ -74,7 +74,7 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Rust + plugin unit tests on Linux (fast inner loop)
+  # Rust unit tests on Linux
   #
   # Build the non-watcher inventory once for both integration and unit shards.
   # Archive checks run beside the shards; source-only checks can start sooner.
@@ -298,7 +298,6 @@ jobs:
     if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs:
       - unit-linux
-      - unit-linux-bun
       - unit-linux-nextest-archive
       - unit-linux-native-inputs
       - unit-linux-default-guards
@@ -359,11 +358,6 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: ${{ runner.environment == 'self-hosted' || env.AFT_CI_CACHE_READ_ONLY == 'true' }}
       # Use the integration shards' cache and pins for the real-server libtest.
       - uses: actions/cache/restore@v4
         if: runner.environment == 'github-hosted'
@@ -445,10 +439,11 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_release_tested_run.py -v
           python3 -m unittest discover -s scripts/lib -p test_release_macos_app.py -v
           python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
-          python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
           bash scripts/release-ci-gate.test.sh
           python3 -m unittest discover -s scripts/lib -p test_ci_run_parallel.py -v
           COMMANDS
+      - name: Validate release-notes rendering
+        run: node scripts/check-release-notes.mjs .alfonso/release-notes/v*.md
       - name: Nightly cost gate measurement checks
         run: |
           python3 scripts/telemetry/test_cpu_precision.py
@@ -471,96 +466,6 @@ jobs:
           # stay serialized; conformance enables the test-timing-hooks feature.
           AFT_GATE_PHASES: watcher,conformance
           AFT_GATE_SKIP_RELEASE_STORM: "1"
-
-  unit-linux-bun:
-    name: Bun unit tests (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-          package-manager-cache: ${{ inputs.cache_write }}
-
-      - name: Install workspace deps
-        uses: ./.github/actions/bun-install-retry
-
-      - name: Bun lint
-        run: bun run lint
-
-      - name: Pi changelog tests
-        run: python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
-
-      # The publish job refuses a package.json shape this validator rejects,
-      # and a shape change lands on main days before anyone tags. Running it
-      # here means a train cannot land a shape the release would later refuse
-      # (v0.56.0's first publish died on a stale ./tui export pin).
-      - name: Validate npm package shapes
-        run: node scripts/validate-packages.mjs
-
-      # Same reasoning one step down: release notes land on main in a train,
-      # often days before release.sh reads them as the GitHub release body.
-      # GitHub renders that body with breaks:true, so a hard-wrapped paragraph
-      # ships as ragged short lines (v0.57.1 did). Catch it at train time.
-      - name: Validate release-notes rendering
-        run: node scripts/check-release-notes.mjs .alfonso/release-notes/v*.md
-
-      - name: Build aft-bridge dist (workspace consumers depend on it)
-        run: bun run --cwd packages/aft-bridge build
-
-      - name: Build pi-plugin dist (Pi RPC tests need it)
-        # tests/pi-rpc spawns real Pi processes that load
-        # packages/pi-plugin/dist/index.js. Build it before bun test recurses
-        # into that workspace.
-        run: bun run --cwd packages/pi-plugin build
-
-      - name: Bun typecheck
-        run: bun run typecheck
-
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          components: rustfmt
-
-      - name: Check CMake for wasm-grammars
-        shell: bash
-        run: bash scripts/check-cmake.sh
-
-      - name: Restore stored dependencies
-        uses: ./.github/actions/deps-cache-restore
-        with:
-          folder: linux-dev
-
-      - name: Cargo build (debug — needed by plugin e2e tests)
-        run: cargo build --features wasm-grammars -p agent-file-tools
-
-      # cortexkit/subconscious is public, so the default job-scoped token can
-      # read its pinned release assets, including on fork pull requests.
-      - name: Fetch pinned subc-core
-        id: subc_core
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          path="$(./scripts/fetch-subc-core.sh)"
-          echo "path=$path" >> "$GITHUB_OUTPUT"
-          echo "wire_version=$(./scripts/fetch-subc-core.sh --print-wire-version)" >> "$GITHUB_OUTPUT"
-
-      - name: Bun test (all packages)
-        run: bun run test:unit
-        env:
-          # Tests don't need real cache locations — keep them out of the runner's
-          # ~/.cache to avoid cross-test pollution.
-          AFT_CACHE_DIR: ${{ runner.temp }}/aft-cache
-          AFT_BINARY_PATH: ${{ github.workspace }}/target/debug/aft
-          SUBC_CORE_BIN: ${{ steps.subc_core.outputs.path }}
-          SUBC_CORE_WIRE_VERSION: ${{ steps.subc_core.outputs.wire_version }}
 
   unit-linux-real-daemon:
     name: Real-daemon tool-provider tests (Linux)
@@ -588,86 +493,6 @@ jobs:
           path: ${{ runner.temp }}/aft-real-daemon-diagnostics/
           if-no-files-found: ignore
           retention-days: 3
-
-  plugin-e2e-linux:
-    name: Plugin e2e (${{ matrix.suite }}, Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
-    # ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - suite: opencode-ndjson
-            package: opencode-plugin
-            args: "--path-ignore-patterns '**/subc-parity.e2e.test.ts'"
-          - suite: opencode-subc
-            package: opencode-plugin
-            args: "--test-name-pattern 'subc transport parity sweep'"
-          - suite: pi
-            package: pi-plugin
-            args: ""
-          - suite: bridge
-            package: aft-bridge
-            args: ""
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          components: rustfmt, clippy
-      - name: Check CMake for wasm-grammars
-        shell: bash
-        run: bash scripts/check-cmake.sh
-
-      - name: Restore stored dependencies
-        uses: ./.github/actions/deps-cache-restore
-        with:
-          folder: linux-dev
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-          package-manager-cache: ${{ inputs.cache_write }}
-      - name: Install search parity dependency
-        run: bash scripts/apt-install.sh ripgrep
-      - name: Install workspace deps
-        uses: ./.github/actions/bun-install-retry
-      - name: Build aft-bridge dist
-        run: bun run --cwd packages/aft-bridge build
-      - name: Build aft before running e2e
-        run: cargo build --features wasm-grammars -p agent-file-tools --bin aft
-      - name: Fetch pinned subc-core
-        id: subc_core
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          path="$(./scripts/fetch-subc-core.sh)"
-          echo "path=$path" >> "$GITHUB_OUTPUT"
-          echo "wire_version=$(./scripts/fetch-subc-core.sh --print-wire-version)" >> "$GITHUB_OUTPUT"
-      # Real process startup, git fixtures and module attachment can exceed Bun's
-      # five-second unit default. Individual deadline assertions remain unchanged.
-      - name: Run e2e suite
-        working-directory: packages/${{ matrix.package }}
-        run: time bun test --timeout 30000 src/__tests__/e2e/ ${{ matrix.args }}
-        env:
-          AFT_CACHE_DIR: ${{ runner.temp }}/aft-cache
-          AFT_BINARY_PATH: ${{ github.workspace }}/target/debug/aft
-          SUBC_CORE_BIN: ${{ steps.subc_core.outputs.path }}
-          SUBC_CORE_WIRE_VERSION: ${{ steps.subc_core.outputs.wire_version }}
-          AFT_SUBC_E2E_LOG_DIR: ${{ runner.temp }}/aft-subc-e2e-logs
-      - name: Upload subc diagnostics on failure
-        if: failure()
-        uses: ./.github/actions/upload-artifact-retry
-        with:
-          name: subc-e2e-logs-${{ matrix.suite }}-linux
-          path: ${{ runner.temp }}/aft-subc-e2e-logs/
-          if-no-files-found: ignore
-          retention-days: 14
 
   # Branch protection requires each numbered shard's exact check name. Literal
   # job names let skipped PRs report all nine checks without reserving runners;
@@ -980,11 +805,6 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -1071,11 +891,6 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -1167,11 +982,6 @@ jobs:
         with:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -1214,11 +1024,6 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -1288,11 +1093,6 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -1360,7 +1160,6 @@ jobs:
       - unit-macos-nextest-3
       - unit-macos-watcher
       - unit-macos-conformance
-      - unit-macos-bun
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -1379,10 +1178,9 @@ jobs:
           INTEGRATION_3_RESULT: ${{ needs.unit-macos-nextest-3.result }}
           WATCHER_RESULT: ${{ needs.unit-macos-watcher.result }}
           CONFORMANCE_RESULT: ${{ needs.unit-macos-conformance.result }}
-          BUN_RESULT: ${{ needs.unit-macos-bun.result }}
         run: |
           set -euo pipefail
-          for lane in ARCHIVE LIBTEST_ARCHIVE BIN_ARCHIVE INVENTORY NATIVE_CHECKS LIBTEST INTEGRATION INTEGRATION_2 INTEGRATION_3 WATCHER CONFORMANCE BUN; do
+          for lane in ARCHIVE LIBTEST_ARCHIVE BIN_ARCHIVE INVENTORY NATIVE_CHECKS LIBTEST INTEGRATION INTEGRATION_2 INTEGRATION_3 WATCHER CONFORMANCE; do
             result_var="${lane}_RESULT"
             result="${!result_var}"
             if [[ "$result" != "success" ]]; then
@@ -1407,11 +1205,6 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -1446,11 +1239,6 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -1485,11 +1273,6 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -1531,11 +1314,6 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -1625,11 +1403,6 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -1756,123 +1529,10 @@ jobs:
           fi
           cargo test --features wasm-grammars --features test-hooks --locked -p agent-file-tools --features test-timing-hooks --test integration "$test_name" -- --exact
 
-  unit-macos-bun:
-    name: Bun unit tests (macOS)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
-    runs-on: macos-26
-    timeout-minutes: 95
-    env:
-      CARGO_BUILD_JOBS: "2"
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-      - uses: ./.github/actions/native-ci-state
-
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-          package-manager-cache: false
-
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          components: rustfmt, clippy, rust-analyzer
-
-      - name: Check CMake for wasm-grammars
-        shell: bash
-        run: bash scripts/check-cmake.sh
-
-      - name: Restore stored dependencies
-        uses: ./.github/actions/deps-cache-restore
-        with:
-          folder: macos-dev
-
-      - name: Install workspace deps
-        uses: ./.github/actions/bun-install-retry
-
-      - name: Bun lint
-        run: bun run lint
-
-      - name: Build aft-bridge dist (workspace consumers depend on it)
-        run: bun run --cwd packages/aft-bridge build
-
-      - name: Build pi-plugin dist (Pi RPC tests need it)
-        run: bun run --cwd packages/pi-plugin build
-
-      - name: Bun typecheck
-        run: bun run typecheck
-
-      - name: Cargo build (debug — needed by plugin tests)
-        run: python3 scripts/ci-stage-aft.py cargo rustc --features wasm-grammars -p agent-file-tools --bin aft
-        env:
-          CARGO_TARGET_DIR: ${{ env.AFT_CI_JOB_DIR }}/cargo-target
-          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target
-
-      - name: Install GitHub CLI for pinned helper downloads
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh_version=2.105.0
-          gh_sha256=2a5d03103ae444927383b93d9ffd65579a26e2eb900ce1cf11f55258d5319ded
-          if command -v gh >/dev/null 2>&1 && installed=$(gh --version); then
-            case "${installed%%$'\n'*}" in
-              "gh version $gh_version"|"gh version $gh_version "*)
-                printf '%s\n' "$installed"
-                exit 0
-                ;;
-            esac
-          fi
-
-          dist="gh_${gh_version}_macOS_arm64"
-          install_dir="$(mktemp -d "$AFT_CI_JOB_DIR/gh.XXXXXX")"
-          archive="$install_dir/$dist.zip"
-          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
-            --proto '=https' --proto-redir '=https' --output "$archive" \
-            "https://github.com/cli/cli/releases/download/v${gh_version}/${dist}.zip"
-          printf '%s  %s\n' "$gh_sha256" "$archive" | shasum -a 256 --check
-          unzip -q "$archive" -d "$install_dir"
-          rm "$archive"
-          bin="$install_dir/$dist/bin"
-          "$bin/gh" --version
-          printf '%s\n' "$bin" >> "$GITHUB_PATH"
-
-      - name: Fetch pinned subc-core
-        id: subc_core
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          path="$(./scripts/fetch-subc-core.sh)"
-          echo "path=$path" >> "$GITHUB_OUTPUT"
-          echo "wire_version=$(./scripts/fetch-subc-core.sh --print-wire-version)" >> "$GITHUB_OUTPUT"
-
-      - name: Bun test (all packages)
-        run: |
-          unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
-          # Several plugin tests spawn the debug binary at the repository's
-          # target/debug/aft. This lane builds into a target folder outside the
-          # checkout, so link that path to the binary it built.
-          mkdir -p target/debug
-          ln -sfn "$AFT_BINARY_PATH" target/debug/aft
-          bun run test:unit
-        env:
-          AFT_TEST_NATIVE_FIXTURE_TIMING: "1"
-          AFT_CACHE_DIR: ${{ runner.temp }}/aft-cache
-          AFT_BINARY_PATH: ${{ env.AFT_CI_JOB_DIR }}/aft
-          SUBC_CORE_BIN: ${{ steps.subc_core.outputs.path }}
-          SUBC_CORE_WIRE_VERSION: ${{ steps.subc_core.outputs.wire_version }}
-
   # ---------------------------------------------------------------------------
   # Rust unit and integration tests on Windows
   # Catches platform-conditional code paths (#[cfg(target_os = "windows")])
-  # and Windows process/path/signal differences. Same suite as Linux but on a
-  # real Windows runner — does NOT spin up OpenCode, that's the e2e job.
+  # and Windows process/path/signal differences on a Windows runner.
   #
   # Build the full non-watcher nextest archive once on a GitHub-hosted runner.
   # The shards below share it through artifacts. The watcher tests run one at a
@@ -1899,11 +1559,6 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -2000,11 +1655,6 @@ jobs:
       - uses: ./.github/actions/native-ci-state
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -2055,11 +1705,6 @@ jobs:
       - uses: ./.github/actions/native-ci-state
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -2112,11 +1757,6 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -2212,11 +1852,6 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -2280,11 +1915,6 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -2310,11 +1940,6 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -2340,11 +1965,6 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -2378,11 +1998,6 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -2415,101 +2030,3 @@ jobs:
         shell: pwsh
         env:
           RUSTFLAGS: "-D warnings"
-
-  # ---------------------------------------------------------------------------
-  # Bash permission flow on Windows
-  # Scoped to bash.test.ts only: covers the runAsk + Effect runtime path on
-  # Windows for OS-parity peace of mind. The runAsk fix itself is platform-
-  # agnostic JavaScript semantics — Linux/macOS in the unit-linux and
-  # unit-macos jobs already cover that. This Windows job is intentionally
-  # scoped to the bash permission bridge; Rust integration coverage is handled
-  # by unit-windows-cargo.
-  #
-  # Why a real bun runner on Windows: this exercises the BinaryBridge
-  # spawning aft.exe over NDJSON via stdio on the Windows process model. It
-  # catches a class of bugs that Linux+macOS bun + Windows native E2E miss
-  # individually — Effect-runtime semantics under bun's Windows process
-  # spawn implementation.
-  #
-  # Within bash.test.ts, tests asserting Unix-shell OUTPUT SEMANTICS (exact raw
-  # byte equality, POSIX `pwd` shape, cat/grep rewrite over forward-slash paths)
-  # are skipOnWindows-skipped by design: AFT's hoisted bash runs through
-  # PowerShell with backslash Windows paths, those rewrite scenarios are already
-  # Unix-only (crates/aft/tests/integration/bash_rewrite_test.rs), and Linux+macOS
-  # cover them. The permission-flow tests this job exists for run and gate here.
-  #
-  # The x64 check is required on main even though the job does not fail the
-  # unit suite. On arm64 the job fails the advisory workflow instead.
-  # ---------------------------------------------------------------------------
-
-  unit-windows-bash:
-    name: Bash permission e2e (Windows)
-    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
-    runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    # Without stored dependencies the arm64 runner spends about 16 minutes
-    # building aft before the tests start.
-    timeout-minutes: 40
-    continue-on-error: ${{ !inputs.windows_arm64_only }}
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-      - uses: ./.github/actions/native-ci-state
-        with:
-          rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
-
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-          package-manager-cache: false
-
-      - uses: ./.github/actions/windows-ci-defender
-      - uses: ./.github/actions/windows-ci-pagefile
-
-      - uses: ./.github/actions/windows-unit-rust
-
-      - name: Check CMake for wasm-grammars
-        shell: bash
-        run: bash scripts/check-cmake.sh
-
-      # The program built below switches it off again, because it is tested as
-      # people run it. The crates stored for the test builds need the same setting.
-      - uses: ./.github/actions/windows-ci-sqlite
-
-      - name: Restore stored dependencies
-        uses: ./.github/actions/deps-cache-restore
-        with:
-          folder: ${{ inputs.windows_arm64_only && 'windows-arm64-dev' || 'windows-x64-dev' }}
-
-      - name: Install workspace deps
-        uses: ./.github/actions/bun-install-retry
-
-      - name: Build aft-bridge dist (workspace consumers depend on it)
-        run: bun run --cwd packages/aft-bridge build
-
-      - name: Build pi-plugin dist (Pi RPC tests need it)
-        run: bun run --cwd packages/pi-plugin build
-        shell: pwsh
-
-      - name: Cargo build (debug — bash.test.ts spawns the real aft binary)
-        run: python scripts/ci-stage-aft.py cargo rustc --features wasm-grammars -p agent-file-tools --bin aft
-        shell: pwsh
-        env:
-          LIBSQLITE3_FLAGS: ""
-          CARGO_TARGET_DIR: ${{ env.AFT_CI_JOB_DIR }}/cargo-target
-          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target
-
-      - name: Bun test (bash permission flow — full bridge + plugin + Rust)
-        run: bun test src/__tests__/e2e/bash.test.ts
-        working-directory: packages/opencode-plugin
-        shell: pwsh
-        env:
-          AFT_CACHE_DIR: ${{ runner.temp }}/aft-cache
-          AFT_BINARY_PATH: ${{ env.AFT_CI_JOB_DIR }}/aft.exe

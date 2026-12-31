@@ -47,18 +47,11 @@ runs:
       if: inputs.platform == 'linux'
       with:
         node-version: "24"
-        package-manager-cache: ${{ runner.environment == 'github-hosted' && env.AFT_CI_CACHE_READ_ONLY != 'true' }}
+        package-manager-cache: false
     - name: Install Pyright integration dependency
       if: inputs.platform == 'linux'
       shell: bash
       run: npm install --global --fetch-retries=5 --fetch-retry-mintimeout=10000 --fetch-retry-maxtimeout=60000 pyright@1.1.411
-    - uses: oven-sh/setup-bun@v2
-      if: inputs.platform == 'linux'
-      with:
-        bun-version-file: .bun-version
-        token: ${{ github.token }}
-        no-cache: ${{ runner.environment == 'self-hosted' || env.AFT_CI_CACHE_READ_ONLY == 'true' }}
-
     # Install TypeScript 7's native server and the TypeScript 5 fallback server;
     # without these pinned binaries, the TypeScript LSP integration tests skip.
     - uses: actions/cache/restore@v4

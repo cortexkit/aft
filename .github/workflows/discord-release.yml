@@ -43,7 +43,7 @@ jobs:
     name: Post to Discord
     runs-on: ubuntu-latest
     # Don't block the release pipeline on Discord delivery — if the webhook
-    # is down or misconfigured, the npm/crates/GitHub artifacts are already
+    # is down or misconfigured, the crates and GitHub artifacts are already
     # published and the announcement can be retried via workflow_dispatch.
     continue-on-error: true
     steps:

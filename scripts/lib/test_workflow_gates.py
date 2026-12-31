@@ -42,7 +42,6 @@ NATIVE_STATE_SETUP = {"uses": "./.github/actions/native-ci-state"}
 WINDOWS_UNIT_NATIVE_STATE_SETUP = {**NATIVE_STATE_SETUP, "with": {"rust-target": WINDOWS_UNIT_RUST_TARGET}}
 SKIP_ON_ARM64 = "!inputs.windows_arm64_only && "
 ARTIFACT_PREFIX = "${{ env.AFT_CI_ARTIFACT_PREFIX }}"
-SOAK_BUN_CACHE = "${{ env.AFT_CI_CACHE_READ_ONLY == 'true' && 'true' || inputs.no-cache }}"
 
 
 ENGINE_SOURCE_AUDIT = re.compile(
@@ -148,191 +147,6 @@ class CargoIncrementalWorkflowTests(unittest.TestCase):
         workflow["jobs"]["build"]["env"][CARGO_INCREMENTAL] = "0"
         composite["env"] = {CARGO_INCREMENTAL: "1"}
         self.assertRegex(cargo_incremental_violations(workflow, actions)[0], r"^publish: .* overrides CARGO_INCREMENTAL=0")
-
-
-class BunSetupWorkflowTests(unittest.TestCase):
-    # Workflows install Bun through the local retry wrapper so a transient
-    # runner failure while unpacking the archive retries once instead of
-    # failing the job. The wrapper forwards its inputs to the pinned
-    # upstream action, so this checks the wrapper call sites and the
-    # wrapper definition separately.
-    WRAPPER = "./.github/actions/setup-bun"
-    # crates-retry.yml checks the repo out under automation/ instead of the
-    # workspace root, so the wrapper resolves through that checkout there.
-    # This is the only workflow where the automation-relative path is valid.
-    CRATES_WRAPPER = "./automation/.github/actions/setup-bun"
-    WRAPPERS = (WRAPPER, CRATES_WRAPPER)
-    UPSTREAM = "oven-sh/setup-bun@v2"
-
-    def test_setup_bun_uses_only_the_committed_version_file_and_workflow_token(self) -> None:
-        root = Path(__file__).resolve().parents[2]
-        github = root / ".github"
-        pin = ".bun-version"
-        self.assertRegex((root / pin).read_text().strip(), r"\A\d+\.\d+\.\d+\Z")
-        definitions = {
-            path: workflow_gates.parse_workflow(str(path))
-            for directory in (github / "workflows", github / "actions")
-            for pattern in ("*.yml", "*.yaml")
-            for path in directory.rglob(pattern)
-        }
-        groups = {
-            (path, name): job.get("steps", [])
-            for path, config in definitions.items()
-            for name, job in config.get("jobs", {"composite": config.get("runs", {})}).items()
-        }
-        wrapper_definitions = {
-            key for key in groups
-            if key[0].parent.name == "setup-bun" and key[0].name in ("action.yml", "action.yaml")
-        }
-
-        def ordered_steps(path, group, ancestors=(), through_wrapper=False):
-            self.assertNotIn(path, ancestors, f"recursive composite action: {path}")
-            for index, step in enumerate(groups[path, group]):
-                yield (path, group, index), step, through_wrapper
-                action = step.get("uses", "")
-                if action.startswith("./.github/actions/"):
-                    for name in ("action.yml", "action.yaml"):
-                        nested = root / action / name
-                        if (nested, "composite") in groups:
-                            yield from ordered_steps(
-                                nested, "composite", (*ancestors, path),
-                                through_wrapper or action == self.WRAPPER,
-                            )
-                            break
-
-        setup_action = "oven-sh/setup-bun@"
-        expected_sites = {
-            (path, group, index)
-            for (path, group), steps in groups.items()
-            for index, step in enumerate(steps)
-            if step.get("uses", "").startswith(setup_action)
-        } - {
-            (path, group, index)
-            for path, group in wrapper_definitions
-            for index, step in enumerate(groups[path, group])
-            if step.get("uses", "").startswith(setup_action)
-        }
-        # No workflow may run the upstream action directly: every setup goes
-        # through the retry wrapper. Composite actions keep their own direct
-        # uses, checked in the caller's job like any other nested setup.
-        direct = sorted(
-            (path, group, index)
-            for (path, group), steps in groups.items()
-            for index, step in enumerate(steps)
-            if step.get("uses", "") == self.UPSTREAM
-            and path.is_relative_to(github / "workflows")
-        )
-        self.assertEqual(direct, [], "workflows must set up Bun through the retry wrapper")
-        wrapper_sites = {
-            (path, group, index)
-            for (path, group), steps in groups.items()
-            for index, step in enumerate(steps)
-            if step.get("uses", "") in self.WRAPPERS
-            and path.is_relative_to(github / "workflows")
-        }
-        crates_wrapper_sites = {
-            site for site in wrapper_sites
-            if groups[site[0], site[1]][site[2]].get("uses", "") == self.CRATES_WRAPPER
-        }
-        self.assertTrue(
-            all(path == github / "workflows/crates-retry.yml" for path, _, _ in crates_wrapper_sites),
-            "the automation-relative wrapper path is only valid where the repo is checked out under automation/",
-        )
-        workflow_refs = {
-            "",
-            "${{ github.sha }}",
-            # Landing policy validates the original PR head when there is one.
-            "${{ github.event.pull_request.head.sha || github.sha }}",
-        }
-        seen_sites = set()
-        checked_wrapper_sites = set()
-        for path, job in groups:
-            if not path.is_relative_to(github / "workflows"):
-                continue
-            checkout_pins = set()
-            # Composite steps use the caller's workspace and earlier checkouts.
-            # Steps nested in the retry wrapper forward `${{ inputs.* }}`, so
-            # their inputs are checked on the wrapper definition instead.
-            for site, step, through_wrapper in ordered_steps(path, job):
-                action = step.get("uses", "")
-                inputs = step.get("with") or {}
-                if action.startswith("actions/checkout@"):
-                    checkout_pin = PurePosixPath(inputs.get("path", ".")) / pin
-                    checkout_pins.discard(checkout_pin)
-                    # Do not rely on a checkout of another repository or an
-                    # arbitrary ref such as a release tag that predates the pin.
-                    if (
-                        not step.get("if")
-                        and not inputs.get("sparse-checkout")
-                        and inputs.get("repository", "${{ github.repository }}") == "${{ github.repository }}"
-                        and inputs.get("ref", "") in workflow_refs
-                    ):
-                        checkout_pins.add(checkout_pin)
-                if action in self.WRAPPERS:
-                    checked_wrapper_sites.add(site)
-                    with self.subTest(workflow=path.relative_to(root), job=job, step=site):
-                        self.assertNotIn("bun-version", inputs, "direct versions, including latest, override .bun-version")
-                        self.assertNotIn("bun-download-url", inputs, "custom URLs bypass the shared version pin")
-                        self.assertEqual(inputs.get("token"), "${{ github.token }}")
-                        self.assertIn(
-                            PurePosixPath(inputs.get("bun-version-file") or ""), checkout_pins,
-                            f"Bun must read {pin} from a preceding checkout of the workflow source; "
-                            f"valid paths: {[str(p) for p in sorted(checkout_pins)]}",
-                        )
-                elif action.startswith(setup_action) and not through_wrapper:
-                    seen_sites.add(site)
-                    with self.subTest(workflow=path.relative_to(root), job=job, step=site):
-                        self.assertNotIn("bun-version", inputs, "direct versions, including latest, override .bun-version")
-                        self.assertNotIn("bun-download-url", inputs, "custom URLs bypass the shared version pin")
-                        self.assertEqual(inputs.get("token"), "${{ github.token }}")
-                        self.assertIn(
-                            PurePosixPath(inputs.get("bun-version-file") or ""), checkout_pins,
-                            f"Bun must read {pin} from a preceding checkout of the workflow source; "
-                            f"valid paths: {[str(p) for p in sorted(checkout_pins)]}",
-                        )
-        self.assertTrue(expected_sites, "no Bun setup sites found")
-        self.assertEqual(seen_sites, expected_sites, "a Bun setup site was not checked in its caller's job")
-        self.assertTrue(wrapper_sites, "no Bun setup wrapper sites found")
-        self.assertEqual(
-            checked_wrapper_sites, wrapper_sites,
-            "a wrapper call site was not checked in its caller's job",
-        )
-
-    def test_setup_bun_wrapper_retries_the_pinned_upstream_action(self) -> None:
-        root = Path(__file__).resolve().parents[2]
-        action = workflow_gates.parse_workflow(str(root / ".github/actions/setup-bun/action.yml"))
-        declared = action.get("inputs", {})
-        self.assertEqual(set(declared), {"bun-version", "bun-version-file", "no-cache", "token"})
-        # An input passed through `with:` replaces the inner action's default
-        # even when empty, so each default repeats oven-sh/setup-bun's own.
-        upstream_defaults = {
-            "bun-version": "",
-            "bun-version-file": "",
-            "no-cache": "false",
-            "token": "${{ github.token }}",
-        }
-        for name, spec in declared.items():
-            with self.subTest(input=name):
-                self.assertEqual(spec.get("default"), upstream_defaults[name])
-        self.assertEqual(action["runs"]["using"], "composite")
-        steps = action["runs"]["steps"]
-        self.assertEqual(len(steps), 2)
-        first, second = steps
-        for step in steps:
-            with self.subTest(step=step.get("name")):
-                self.assertEqual(step["uses"], self.UPSTREAM)
-                self.assertEqual(step.get("with"), {
-                    "bun-version": "${{ inputs.bun-version }}",
-                    "bun-version-file": "${{ inputs.bun-version-file }}",
-                    "no-cache": SOAK_BUN_CACHE,
-                    "token": "${{ inputs.token }}",
-                })
-        self.assertEqual(first.get("id"), "attempt-1")
-        self.assertTrue(first.get("continue-on-error"), "the first attempt must not fail the job before the retry")
-        self.assertEqual(
-            second.get("if"), "${{ !cancelled() && steps.attempt-1.outcome == 'failure' }}",
-        )
-        self.assertNotIn("continue-on-error", second, "a failed retry must fail the job")
 
 
 class ReleaseMacMiniWindowTests(unittest.TestCase):
@@ -1593,7 +1407,7 @@ class NightlySoakTests(unittest.TestCase):
     def test_passes_lane_and_cache_policy_to_every_nested_suite(self) -> None:
         root = Path(__file__).resolve().parents[2] / ".github/workflows"
         tests = workflow_gates.parse_workflow(str(root / "tests.yml"))
-        for workflow_name in ("tests.yml", "_unit-suite.yml", "_e2e-suite.yml"):
+        for workflow_name in ("tests.yml", "_unit-suite.yml"):
             with self.subTest(workflow=workflow_name):
                 workflow = workflow_gates.parse_workflow(str(root / workflow_name))
                 self.assertEqual(workflow["env"]["AFT_CI_ARTIFACT_PREFIX"],
@@ -1603,7 +1417,7 @@ class NightlySoakTests(unittest.TestCase):
                 cache_write = workflow["on"]["workflow_call"]["inputs"]["cache_write"]
                 self.assertEqual(cache_write["type"], "boolean")
                 self.assertEqual(cache_write["default"], "true")
-        for suite in ("unit", "unit-windows-arm64", "e2e"):
+        for suite in ("unit", "unit-windows-arm64"):
             with self.subTest(suite=suite):
                 params = tests["jobs"][suite]["with"]
                 self.assertEqual(params["soak_lane"], "${{ inputs.soak_lane || '' }}")
@@ -1704,24 +1518,33 @@ jobs:
         root = Path(__file__).resolve().parents[2]
         workflow = workflow_gates.parse_workflow(str(root / ".github/workflows/tests.yml"))
         task_scopes = workflow["jobs"]["unit-linux-task-scopes"]
-        required = {
+        required = [
             context for line in (root / ".github/required-checks.txt").read_text().splitlines()
             if (context := line.partition("#")[0].strip())
+        ]
+        native_checks = {
+            "Landing policy", task_scopes["name"], "search-quality-gate",
+            "Unit / Cargo check deny-warnings (Windows)", "Unit / Cargo libtest + watcher (Windows)",
+            "Unit / MSRV check (rustc 1.92)", "Unit / Release storm (Linux)",
+            "Unit / Sandbox real-kernel Landlock probes", "Unit / Worker GitHub reads (required Landlock)",
+            "Unit / Unit tests (Linux)", "Unit / Unit tests (macOS)",
         }
-        self.assertIn(task_scopes["name"], required)
-        self.assertEqual(len(required), 31)
+        for platform in ("Linux", "macOS", "Windows"):
+            native_checks.add(f"Unit / Cargo test archive ({platform})")
+            native_checks.update(f"Unit / Cargo integration shard {shard}/3 ({platform})" for shard in (1, 2, 3))
+        self.assertCountEqual(required, native_checks)
         jobs = {job.get("name", job_id): job for job_id, job in workflow["jobs"].items()}
-        for job_id in ("unit", "e2e"):
-            caller = workflow["jobs"][job_id]
-            suite = workflow_gates.parse_workflow(str(root / caller["uses"]))
-            for job in suite["jobs"].values():
-                name = f"{caller['name']} / {job['name']}"
-                self.assertNotIn(name, jobs)
-                jobs[name] = job
+        caller = workflow["jobs"]["unit"]
+        suite = workflow_gates.parse_workflow(str(root / caller["uses"]))
+        for job in suite["jobs"].values():
+            name = f"{caller['name']} / {job['name']}"
+            self.assertNotIn(name, jobs)
+            jobs[name] = job
         for context in required:
             with self.subTest(context=context):
                 self.assertIn(context, jobs)
                 self.assertNotIn("strategy", jobs[context])
+                self.assertNotIn("continue-on-error", jobs[context])
                 if " / " in context or context == task_scopes["name"]:
                     self.assertIn(workflow_gates.landing_condition(jobs[context]["if"]), (
                         "${{ github.event_name != 'pull_request' }}",
@@ -1766,8 +1589,7 @@ jobs:
                     work = steps[1:]
                     self.assertEqual(work[0]["uses"], "actions/setup-python@v6")
                     self.assertEqual(work[1], WINDOWS_UNIT_NATIVE_STATE_SETUP if platform == "windows" else NATIVE_STATE_SETUP)
-                    self.assertEqual(work[2]["uses"], "./.github/actions/setup-bun")
-                    self.assertEqual(work[3]["uses"], "actions/setup-node@v5")
+                    self.assertEqual(work[2]["uses"], "actions/setup-node@v5")
                     setup = [{"uses": WINDOWS_PAGEFILE_ACTION}] if platform == "windows" else []
                     # Hosted macOS shards save filtered system logs when they fail.
                     diagnostics = [{
@@ -1779,7 +1601,7 @@ jobs:
                             "artifact-name": f"macos-integration-shard-{shard}-kernel-log",
                         },
                     }] if platform == "macos" else []
-                    self.assertEqual(work[4:], [*setup, step, *diagnostics])
+                    self.assertEqual(work[3:], [*setup, step, *diagnostics])
         action = workflow_gates.parse_workflow(str(root / ".github/actions/integration-shard/action.yml"))
         self.assertEqual(action["runs"]["using"], "composite")
         steps = action["runs"]["steps"]
@@ -2173,25 +1995,6 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         self.jobs = workflow_gates.parse_workflow(str(root / ".github/workflows/_unit-suite.yml"))["jobs"]
 
-    def test_fetched_daemon_jobs_read_wire_version_from_the_shared_pin(self) -> None:
-        root = Path(__file__).resolve().parents[2]
-        consumers = 0
-        for name in ("_unit-suite.yml", "beta-pin-gate.yml"):
-            workflow = workflow_gates.parse_workflow(str(root / ".github/workflows" / name))
-            for job in workflow["jobs"].values():
-                steps = job.get("steps", [])
-                fetches = [step for step in steps if step.get("id") == "subc_core"]
-                if not fetches:
-                    continue
-                self.assertEqual(len(fetches), 1)
-                self.assertIn("./scripts/fetch-subc-core.sh --print-wire-version", fetches[0]["run"])
-                for step in steps:
-                    env = step.get("env", {})
-                    if env.get("SUBC_CORE_BIN") == "${{ steps.subc_core.outputs.path }}":
-                        self.assertEqual(env.get("SUBC_CORE_WIRE_VERSION"), "${{ steps.subc_core.outputs.wire_version }}")
-                        consumers += 1
-        self.assertEqual(consumers, 4)
-
     def test_real_daemon_job_runs_ignored_tool_provider_tests_on_landing_events(self) -> None:
         job = self.jobs["unit-linux-real-daemon"]
         self.assertEqual(job["name"], "Real-daemon tool-provider tests (Linux)")
@@ -2390,12 +2193,62 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", shared)
         self.assertNotIn("continue-on-error", run)
 
+    def test_typescript_cache_must_contain_runnable_programs_with_the_pinned_versions(self) -> None:
+        installer = REPO_ROOT / "scripts/install-typescript-test-servers.sh"
+        self.assertIn("--save-exact --save-dev --ignore-scripts --no-audit --no-fund", installer.read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exports = root / "env"
+            npm = root / "npm"
+            npm.write_text("#!/bin/sh\necho 'unexpected npm install for a populated cache' >&2\nexit 1\n")
+            npm.chmod(0o755)
+            for folder, package, version, library in (
+                ("ts7", "typescript", "7.0.2", "@typescript/typescript-linux-x64/lib/tsc"),
+                ("ts5", "typescript", "5.9.3", "typescript/lib/tsserver.js"),
+                ("ts5", "typescript-language-server", "6.0.1", None),
+                ("ts4", "typescript", "4.9.5", "typescript/lib/tsserver.js"),
+            ):
+                modules = root / folder / "node_modules"
+                manifest = modules / package / "package.json"
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                manifest.write_text(json.dumps({"version": version}, indent=2))
+                if library:
+                    path = modules / library
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                name = "tsc" if package == "typescript" else package
+                program = modules / ".bin" / name
+                program.parent.mkdir(exist_ok=True)
+                program.write_text(f"#!/bin/sh\necho '{'Version ' if name == 'tsc' else ''}{version}'\n")
+                program.chmod(0o755)
+
+            def check_install():
+                return subprocess.run(["bash", str(installer), str(root)], capture_output=True, text=True, timeout=15,
+                                      env={**os.environ, "GITHUB_ENV": str(exports), "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"})
+
+            installed = check_install()
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            self.assertCountEqual(exports.read_text().splitlines(), [
+                f"AFT_TEST_TS{major}_NODE_MODULES={root.resolve()}/ts{major}/node_modules" for major in (7, 5, 4)
+            ])
+            exports.unlink()
+            ts7 = root / "ts7/node_modules/.bin/tsc"
+            ts7.write_text("#!/bin/sh\necho 'Version 7.0.3'\n")
+            for missing in (False, True):
+                with self.subTest(missing=missing):
+                    if missing:
+                        ts7.unlink()
+                    bad = check_install()
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertIn("to report Version 7.0.2", bad.stderr)
+                    self.assertFalse(exports.exists())
+
     def test_required_linux_check_aggregates_shards_and_preserves_isolated_phases(self) -> None:
         summary = self.jobs["unit-linux-summary"]
         self.assertEqual(summary["name"], "Unit tests (Linux)")
         self.assertEqual(workflow_gates.landing_condition(summary["if"]), "${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         self.assertEqual(set(summary["needs"]), {
-            "unit-linux", "unit-linux-bun", "unit-linux-nextest-archive", "unit-linux-libtest-shard",
+            "unit-linux", "unit-linux-nextest-archive", "unit-linux-libtest-shard",
             "unit-linux-nextest", "unit-linux-nextest-2", "unit-linux-nextest-3",
             "unit-linux-native-inputs", "unit-linux-default-guards",
             "unit-linux-archive-probes", "unit-linux-inventory-proof",
@@ -2413,19 +2266,18 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
                     env={**os.environ, "NEEDS": json.dumps(needs)},
                 )
                 self.assertEqual(proc.returncode == 0, result == "success", proc.stdout + proc.stderr)
-        rust, packages = self.jobs["unit-linux"], self.jobs["unit-linux-bun"]
-        self.assertEqual(packages["if"], rust["if"])
-        for lane in (rust, packages):
-            self.assertNotIn("needs", lane)
-            self.assertNotIn("continue-on-error", lane)
+        rust = self.jobs["unit-linux"]
+        self.assertNotIn("needs", rust)
+        self.assertNotIn("continue-on-error", rust)
         self.assertNotRegex(json.dumps(rust), r"(?i)\bbunx?\b")
         gate, = [step for step in rust["steps"] if step.get("run") == "./scripts/rust-test-gate.sh"]
         self.assertEqual(gate["env"]["AFT_GATE_PHASES"], "watcher,conformance")
         self.assertNotIn("if", gate)
         self.assertNotIn("continue-on-error", gate)
-        package_tests, = [step for step in packages["steps"] if step.get("run") == "bun run test:unit"]
-        self.assertNotIn("if", package_tests)
-        self.assertNotIn("continue-on-error", package_tests)
+        release_notes, = [step for step in rust["steps"] if step.get("name") == "Validate release-notes rendering"]
+        self.assertEqual(release_notes["run"], "node scripts/check-release-notes.mjs .alfonso/release-notes/v*.md")
+        self.assertNotIn("if", release_notes)
+        self.assertNotIn("continue-on-error", release_notes)
 
 
 WINDOWS_PAGEFILE_ACTION = "./.github/actions/windows-ci-pagefile"
@@ -2464,13 +2316,13 @@ class TrainResultWorkflowTests(unittest.TestCase):
     """Main skips its heavy jobs only for a train's result, and nothing else ever does."""
 
     # These look at the commit or at the pull request itself, or run a manual comparison.
-    ALWAYS = {"landing-policy", "release-notices", "pr-checks", "pr-package-checks", "train-result"}
+    ALWAYS = {"landing-policy", "release-notices", "pr-checks", "train-result"}
     MANUAL = {"unit-linux-storm-profile-probe"}
 
     def setUp(self) -> None:
         self.tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))["jobs"]
         self.suites = {name: workflow_gates.parse_workflow(str(REPO_ROOT / self.tests[name]["uses"]))["jobs"]
-                       for name in ("unit", "unit-windows-arm64", "e2e")}
+                       for name in ("unit", "unit-windows-arm64")}
 
     @staticmethod
     def runs(condition: str, **values: object) -> bool:
@@ -2603,28 +2455,27 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         action = "./.github/actions/windows-ci-defender"
         calls = []
-        for filename in ("_unit-suite.yml", "_e2e-suite.yml"):
-            suite = workflow_gates.parse_workflow(str(root / ".github/workflows" / filename))
-            for name, job in suite["jobs"].items():
-                steps = job.get("steps", [])
-                direct = [i for i, step in enumerate(steps) if step.get("uses") == action]
-                if job.get("runs-on") not in ("windows-2025", WINDOWS_UNIT_RUNNER):
-                    self.assertEqual(direct, [], name)
-                    continue
-                shared = [step for step in steps if step.get("uses") == "./.github/actions/integration-shard"]
-                if shared:
-                    self.assertEqual(shared[0]["with"]["platform"], "windows")
-                else:
-                    # Jobs that run tests move TEMP first, so that the exclusions cover it.
-                    moved = [i for i, step in enumerate(steps) if step.get("uses") == "./.github/actions/windows-ci-temp"]
-                    self.assertEqual(moved, [5] if name in ("unit-windows-libtest-shard", "unit-windows-watcher") else [], name)
-                    self.assertEqual(direct, [5 + len(moved)], name)
-                    self.assertNotIn("continue-on-error", steps[direct[0]])
-                    calls.append(name)
+        suite = workflow_gates.parse_workflow(str(root / ".github/workflows/_unit-suite.yml"))
+        for name, job in suite["jobs"].items():
+            steps = job.get("steps", [])
+            direct = [i for i, step in enumerate(steps) if step.get("uses") == action]
+            if job.get("runs-on") != WINDOWS_UNIT_RUNNER:
+                self.assertEqual(direct, [], name)
+                continue
+            shared = [step for step in steps if step.get("uses") == "./.github/actions/integration-shard"]
+            if shared:
+                self.assertEqual(shared[0]["with"]["platform"], "windows")
+            else:
+                # Jobs that run tests move TEMP first, so that the exclusions cover it.
+                moved = [i for i, step in enumerate(steps) if step.get("uses") == "./.github/actions/windows-ci-temp"]
+                self.assertEqual(moved, [4] if name in ("unit-windows-libtest-shard", "unit-windows-watcher") else [], name)
+                self.assertEqual(direct, [4 + len(moved)], name)
+                self.assertNotIn("continue-on-error", steps[direct[0]])
+                calls.append(name)
         self.assertEqual(set(calls), {
             "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
             "unit-windows-native-inputs", "unit-windows-inventory-proof",
-            "unit-windows-check", "unit-windows-bash", "e2e-windows",
+            "unit-windows-check",
         })
         shared = workflow_gates.parse_workflow(str(root / ".github/actions/integration-shard/action.yml"))
         for step, uses in zip(shared["runs"]["steps"], ("./.github/actions/windows-ci-temp", action)):
@@ -2700,18 +2551,16 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
 
     def test_windows_tests_run_hosted_without_narli_machine_state(self) -> None:
         suite = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
-        e2e = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_e2e-suite.yml"))
         jobs = suite["jobs"]
         hosted = {name: jobs[name] for name in (
             "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
             "unit-windows-native-inputs", "unit-windows-inventory-proof",
             "unit-windows-cargo", "unit-windows-cargo-2", "unit-windows-cargo-3",
-            "unit-windows-check", "unit-windows-bash",
+            "unit-windows-check",
         )}
-        hosted["e2e-windows"] = e2e["jobs"]["e2e-windows"]
         for name, job in hosted.items():
             with self.subTest(job=name):
-                self.assertEqual(job["runs-on"], "windows-2025" if name == "e2e-windows" else WINDOWS_UNIT_RUNNER)
+                self.assertEqual(job["runs-on"], WINDOWS_UNIT_RUNNER)
                 # These runners have four processors, 16 GB and a 32 GB paging file.
                 self.assertNotIn("CARGO_BUILD_JOBS", job.get("env", {}))
                 self.assertNotIn("AFT_CI_TARGET_DIR", str(job))
@@ -2723,7 +2572,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
 
         for name in (
             "unit-windows-nextest-archive", "unit-windows-watcher",
-            "unit-windows-native-inputs", "unit-windows-bash", "e2e-windows",
+            "unit-windows-native-inputs",
         ):
             with self.subTest(job=name, setting="stored dependencies"):
                 uses = [step.get("uses", "") for step in hosted[name]["steps"]]
@@ -2736,11 +2585,10 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         self.assertEqual(len(warning_checks), 2)
         self.assertTrue(all("cargo check " in step["run"] for step in warning_checks))
 
-        for workflow in (suite, e2e):
-            for name, job in workflow["jobs"].items():
-                with self.subTest(job=name):
-                    self.assertNotIn("narli", str(job.get("runs-on", "")))
-                    self.assertNotIn("narli", str(job.get("strategy", {})))
+        for name, job in jobs.items():
+            with self.subTest(job=name):
+                self.assertNotIn("narli", str(job.get("runs-on", "")))
+                self.assertNotIn("narli", str(job.get("strategy", {})))
 
     def test_windows_release_builds_and_shipped_e2e_run_hosted(self) -> None:
         release = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/release.yml"))
@@ -2772,25 +2620,24 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
             if command.get("shell") == "bash" and "runner.environment == 'self-hosted'" not in command.get("if", ""):
                 self.assertLess(path_setup, i)
 
-        for filename in ("_unit-suite.yml", "_e2e-suite.yml"):
-            workflow = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows" / filename))
-            for name, job in workflow["jobs"].items():
-                if job.get("runs-on") not in ("windows-2025", WINDOWS_UNIT_RUNNER):
-                    continue
-                with self.subTest(job=name):
-                    steps = job["steps"]
-                    setup = next(
-                        i for i, step in enumerate(steps)
-                        if step.get("uses") == "./.github/actions/native-ci-state"
-                    )
-                    python = next(
-                        i for i, step in enumerate(steps)
-                        if step.get("uses") == "actions/setup-python@v6"
-                    )
-                    self.assertLess(python, setup)
-                    for i, step in enumerate(steps):
-                        if "run" in step:
-                            self.assertLess(setup, i, f"{name}: command runs before Git for Windows PATH setup")
+        workflow = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
+        for name, job in workflow["jobs"].items():
+            if job.get("runs-on") != WINDOWS_UNIT_RUNNER:
+                continue
+            with self.subTest(job=name):
+                steps = job["steps"]
+                setup = next(
+                    i for i, step in enumerate(steps)
+                    if step.get("uses") == "./.github/actions/native-ci-state"
+                )
+                python = next(
+                    i for i, step in enumerate(steps)
+                    if step.get("uses") == "actions/setup-python@v6"
+                )
+                self.assertLess(python, setup)
+                for i, step in enumerate(steps):
+                    if "run" in step:
+                        self.assertLess(setup, i, f"{name}: command runs before Git for Windows PATH setup")
 
 
 class WindowsArm64WorkflowTests(unittest.TestCase):
@@ -2798,7 +2645,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
         "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
         "unit-windows-native-inputs", "unit-windows-inventory-proof",
         "unit-windows-cargo", "unit-windows-cargo-2", "unit-windows-cargo-3",
-        "unit-windows-check", "unit-windows-bash",
+        "unit-windows-check",
     }
 
     def setUp(self) -> None:
@@ -2880,10 +2727,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
             with self.subTest(job=name):
                 job = jobs[name]
                 self.assertEqual(job["runs-on"], WINDOWS_UNIT_RUNNER)
-                if name == "unit-windows-bash":
-                    self.assertEqual(job["continue-on-error"], "${{ !inputs.windows_arm64_only }}")
-                else:
-                    self.assertNotIn("continue-on-error", job)
+                self.assertNotIn("continue-on-error", job)
 
     def test_a_named_rust_version_is_the_one_that_is_installed(self) -> None:
         # The action's version refs (`@1.100.1`) ignore a `toolchain` input; only `@master` reads it.
@@ -2912,9 +2756,6 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
                 steps = job["steps"]
                 native_state = next(step for step in steps if step.get("uses") == NATIVE_STATE_SETUP["uses"])
                 self.assertEqual(native_state, WINDOWS_UNIT_NATIVE_STATE_SETUP)
-                bun = next(step for step in steps if step.get("uses") == "./.github/actions/setup-bun")
-                self.assertEqual(bun["with"]["bun-version-file"], ".bun-version")
-                self.assertEqual(bun["with"]["no-cache"], "true")
                 node = next(step for step in steps if step.get("uses") == "actions/setup-node@v5")
                 self.assertEqual(node["with"]["package-manager-cache"], "false")
                 if any(step.get("uses") == "./.github/actions/integration-shard" for step in steps):
@@ -3314,7 +3155,6 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
 
     def test_macos_tests_run_hosted_without_mac_mini_holds(self) -> None:
         suite = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
-        e2e = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_e2e-suite.yml"))
         tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
         acceptance_path = ".github/workflows/sandbox-acceptance.yml"
         acceptance = workflow_gates.parse_workflow(str(REPO_ROOT / acceptance_path))
@@ -3325,14 +3165,13 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         self.assertNotIn("if", acceptance["jobs"]["macos"])
         jobs = suite["jobs"]
         hosted = {name: jobs[name] for name in jobs["unit-macos"]["needs"]}
-        hosted["e2e-macos"] = e2e["jobs"]["e2e-macos"]
         for name, job in hosted.items():
             with self.subTest(job=name):
                 self.assertEqual(job["runs-on"], "macos-26")
                 self.assertEqual(job["env"]["CARGO_BUILD_JOBS"], "2")
                 self.assertNotIn("AFT_CI_TARGET_DIR", str(job))
                 self.assertNotIn("steps.macos-hold", str(job))
-        for workflow in (tests, suite, e2e, acceptance):
+        for workflow in (tests, suite, acceptance):
             for name, job in workflow["jobs"].items():
                 with self.subTest(job=name):
                     self.assertNotIn("mac-mini", str(job.get("runs-on", "")))
@@ -3456,7 +3295,6 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
             "unit-macos-nextest-3",
             "unit-macos-watcher",
             "unit-macos-conformance",
-            "unit-macos-bun",
         }
 
         self.assertIn("name: Unit tests (macOS)", summary)
@@ -3487,7 +3325,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode == 0, result == "success", proc.stdout + proc.stderr)
 
-    def test_macos_rust_buckets_and_bun_suite_keep_separate_coverage(self) -> None:
+    def test_macos_rust_buckets_keep_separate_coverage(self) -> None:
         integration_archive = workflow_job("unit-macos-nextest-archive")
         self.assertIn("scripts/ci-macos-integration-archive.py archive", integration_archive)
         self.assertIn("scripts/ci-macos-integration-archive.py list", integration_archive)
@@ -3535,16 +3373,6 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         conformance = workflow_job("unit-macos-conformance")
         self.assertIn("AFT_GATE_PHASES: conformance", conformance)
         self.assertNotRegex(conformance, r"(?i)\bbunx?\b")
-
-        root = Path(__file__).resolve().parents[2]
-        jobs = workflow_gates.parse_workflow(str(root / ".github/workflows/_unit-suite.yml"))["jobs"]
-        packages = jobs["unit-macos-bun"]
-        self.assertEqual(packages["if"], jobs["unit-macos-conformance"]["if"])
-        self.assertNotIn("needs", packages)
-        self.assertNotIn("continue-on-error", packages)
-        tests, = [step for step in packages["steps"] if "bun run test:unit" in step.get("run", "")]
-        self.assertNotIn("if", tests)
-        self.assertNotIn("continue-on-error", tests)
 
     def test_bash_timeout_contract_reuses_the_macos_conformance_build(self) -> None:
         root = Path(__file__).resolve().parents[2]
@@ -3700,12 +3528,8 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         self.assertIn("./scripts/rust-test-gate.sh", conformance)
         self.assertNotIn("AFT_BINARY_PATH", conformance)
 
-        packages = workflow_job("unit-macos-bun")
-        self.assertIn("cargo rustc --features wasm-grammars -p agent-file-tools", packages)
-        self.assertIn("AFT_BINARY_PATH: ${{ env.AFT_CI_JOB_DIR }}/aft", packages)
-        for job in (conformance, packages):
-            self.assertNotIn("needs:", job.split("    steps:", 1)[0])
-            self.assertNotIn("actions/download-artifact", job)
+        self.assertNotIn("needs:", conformance.split("    steps:", 1)[0])
+        self.assertNotIn("actions/download-artifact", conformance)
 
 
 class StageAftTests(unittest.TestCase):
@@ -3777,8 +3601,7 @@ class StageAftTests(unittest.TestCase):
 
 class NativeSelfHostedWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.suites = [workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows" / filename))
-                       for filename in ("_unit-suite.yml", "_e2e-suite.yml")]
+        self.suite = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
         spec = importlib.util.spec_from_file_location("native_ci_state", REPO_ROOT / "scripts/ci-native-state.py")
         assert spec is not None and spec.loader is not None
         self.state = importlib.util.module_from_spec(spec)
@@ -3824,44 +3647,25 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
             self.assertEqual((repo / "vectors/a.json").read_bytes(), b'{"a": 1}\n{"b": 2}\n')
 
     def native_jobs(self):
-        return [(name, job) for suite in self.suites for name, job in suite["jobs"].items()
+        return [(name, job) for name, job in self.suite["jobs"].items()
                  if job.get("runs-on") in ("macos-26", "windows-2025", WINDOWS_UNIT_RUNNER)]
 
     def test_required_native_check_names_are_unchanged(self) -> None:
-        names = {f"{prefix} / {job['name']}" for prefix, suite in zip(("Unit", "E2E"), self.suites)
-                 for job in suite["jobs"].values()}
+        names = {f"Unit / {job['name']}" for job in self.suite["jobs"].values()}
         tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
         names.update(job["name"] for job in tests["jobs"].values())
         required = {
             "Unit / Unit tests (macOS)", "Unit / Cargo test archive (macOS)",
-            "E2E / E2E (macOS native)", "Unit / Bash permission e2e (Windows)",
             "Unit / Cargo check deny-warnings (Windows)", "Unit / Cargo libtest + watcher (Windows)",
-            "Unit / Cargo test archive (Windows)", "E2E / E2E (Windows native)",
+            "Unit / Cargo test archive (Windows)",
         }
         required.update(f"Unit / Cargo integration shard {shard}/3 ({platform})"
                         for platform in ("macOS", "Windows") for shard in (1, 2, 3))
         self.assertEqual(required - names, set())
 
-    def test_native_e2e_uses_the_job_local_binary(self) -> None:
-        jobs = {**self.suites[0]["jobs"], **self.suites[1]["jobs"]}
-        for job, binary, command in (
-            ("unit-windows-bash", "aft.exe", "bun test src/__tests__/e2e/bash.test.ts"),
-            ("unit-macos-bun", "aft", "bun run test:unit"),
-            ("e2e-windows", "aft.exe", "tests/windows-e2e/run.ps1"),
-            ("e2e-macos", "aft", "tests/macos-e2e/run.sh"),
-        ):
-            with self.subTest(job=job):
-                paths = [step.get("env", {}).get("AFT_BINARY_PATH") for step in jobs[job]["steps"]
-                         if command in step.get("run", "")]
-                self.assertEqual(paths, [f"${{{{ env.AFT_CI_JOB_DIR }}}}/{binary}"])
-
-    def test_windows_native_e2e_allows_a_cold_build(self) -> None:
-        job = self.suites[1]["jobs"]["e2e-windows"]
-        self.assertEqual(int(job["timeout-minutes"]), 60)
-
     def test_hosted_native_jobs_prepare_job_local_state_without_machine_cleanup(self) -> None:
         jobs = self.native_jobs()
-        self.assertEqual(len(jobs), 24)
+        self.assertEqual(len(jobs), 20)
         for name, job in jobs:
             with self.subTest(job=name):
                 steps = job["steps"]
@@ -3884,17 +3688,8 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
                 # A hosted-only composite gates every nested transfer as well.
                 if "runner.environment == 'github-hosted'" in step.get("if", ""):
                     continue
-                if action in ("oven-sh/setup-bun@v2", "./.github/actions/setup-bun"):
-                    no_cache = step["with"].get("no-cache", "")
-                    if no_cache == SOAK_BUN_CACHE:
-                        # Pass-through inside the retry wrapper: the wrapper's
-                        # own inputs are checked where the wrapper is used.
-                        continue
-                    self.assertIn(no_cache, ("true", "${{ runner.environment == 'self-hosted' || env.AFT_CI_CACHE_READ_ONLY == 'true' }}"))
                 if action == "actions/setup-node@v5":
-                    self.assertIn(step["with"]["package-manager-cache"], (
-                        "false", "${{ runner.environment == 'github-hosted' && env.AFT_CI_CACHE_READ_ONLY != 'true' }}",
-                    ))
+                    self.assertEqual(step["with"]["package-manager-cache"], "false")
                 if action == "actions/setup-python@v6":
                     self.assertNotIn("cache", step.get("with", {}))
                 self.assertFalse(any(service in action for service in (
@@ -3904,11 +3699,10 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
                     composite = workflow_gates.parse_workflow(str(REPO_ROOT / action / "action.yml"))
                     check(composite["runs"]["steps"], action)
         checked = 0
-        for suite in self.suites:
-            for name, job in suite["jobs"].items():
-                if "self-hosted" in job.get("runs-on", []):
-                    check(job["steps"], name)
-                    checked += 1
+        for name, job in self.suite["jobs"].items():
+            if "self-hosted" in job.get("runs-on", []):
+                check(job["steps"], name)
+                checked += 1
         self.assertEqual(checked, 0)
 
     def test_native_jobs_prepare_host_tools_and_rust_components_before_use(self) -> None:
@@ -3922,8 +3716,7 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
                 if name == "unit-macos-conformance":
                     self.assertFalse(any(re.search(r"setup-(?:bun|node)", step.get("uses", "")) for step in steps))
                 else:
-                    self.assertEqual(steps[3]["uses"], "./.github/actions/setup-bun")
-                    self.assertEqual(steps[4]["uses"], "actions/setup-node@v5")
+                    self.assertEqual(steps[3]["uses"], "actions/setup-node@v5")
                 rust = [step for step in steps if step.get("uses") in (rust_action, windows_rust)]
                 if not rust:
                     platform = next(step["with"]["platform"] for step in steps
@@ -3939,80 +3732,6 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
                     first_use = next((i for i, step in enumerate(steps)
                                       if re.search(r"\bcargo\b|scripts/check-path-deps.py", step.get("run", ""))), len(steps))
                     self.assertLess(steps.index(rust[0]), first_use)
-        packages = self.suites[0]["jobs"]["unit-macos-bun"]["steps"]
-        gh = next(step for step in packages if step.get("name") == "Install GitHub CLI for pinned helper downloads")
-        fetch = next(step for step in packages if step.get("name") == "Fetch pinned subc-core")
-        self.assertNotIn("brew", gh["run"])
-        self.assertLess(packages.index(gh), packages.index(fetch))
-
-    def test_macos_gh_install_checks_the_version_and_zip_digest_before_use(self) -> None:
-        packages = self.suites[0]["jobs"]["unit-macos-bun"]["steps"]
-        step = next(step for step in packages if step.get("name") == "Install GitHub CLI for pinned helper downloads")
-        script = step["run"]
-        version = re.search(r"(?m)^gh_version=([\d.]+)$", script)
-        pin = re.search(r"(?m)^gh_sha256=([0-9a-f]{64})$", script)
-        assert version is not None and pin is not None, "expected a pinned GitHub CLI release and checksum"
-        version = version[1]
-        dist = f"gh_{version}_macOS_arm64"
-        url = f"https://github.com/cli/cli/releases/download/v{version}/{dist}.zip"
-        test_binary = f"#!/bin/sh\necho 'gh version {version} (fixture)'\n"
-        cases = ((version, False, True), (None, True, True), (version + "0", True, True), (None, False, False))
-        for installed, matching_hash, success in cases:
-            with self.subTest(installed=installed, matching_hash=matching_hash), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                job = root / "job folder"
-                job.mkdir()
-                tools = root / "tools"
-                tools.mkdir()
-                for command in ("mktemp", "shasum", "unzip", "rm"):
-                    path = shutil.which(command)
-                    assert path is not None, f"{command} is required for the offline installer contract test"
-                    (tools / command).symlink_to(path)
-                curl = tools / "curl"
-                curl.write_text('''#!/bin/bash
-set -euo pipefail
-printf '%s\\n' "${!#}" > "$DOWNLOAD_LOG"
-while [[ "$1" != --output ]]; do shift; done
-/bin/cp "$ZIP_FIXTURE" "$2"
-''')
-                curl.chmod(0o755)
-                if installed is not None:
-                    gh = tools / "gh"
-                    gh.write_text(f"#!/bin/sh\necho 'gh version {installed} (existing)'\n")
-                    gh.chmod(0o755)
-                fixture = root / "offline.zip"
-                with zipfile.ZipFile(fixture, "w") as archive:
-                    entry = zipfile.ZipInfo(f"{dist}/bin/gh")
-                    entry.create_system = 3  # Preserve the Unix executable bit when unzipping.
-                    entry.external_attr = 0o100755 << 16
-                    archive.writestr(entry, test_binary)
-                fixture_hash = hashlib.sha256(fixture.read_bytes()).hexdigest()
-                path_file = root / "github-path"
-                path_file.touch()
-                log = root / "download-url"
-                result = subprocess.run(
-                    ["/bin/bash", "-c", script.replace(pin[1], fixture_hash) if matching_hash else script],
-                    env={**os.environ, "PATH": str(tools), "AFT_CI_JOB_DIR": str(job), "GITHUB_PATH": str(path_file),
-                         "ZIP_FIXTURE": str(fixture), "DOWNLOAD_LOG": str(log)},
-                    capture_output=True, text=True,
-                )
-                self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
-                if installed == version:
-                    self.assertFalse(log.exists(), "already pinned; no download should occur")
-                    self.assertEqual(path_file.read_text(), "")
-                else:
-                    self.assertEqual(log.read_text().strip(), url)
-                    if success:
-                        installed_bin = Path(path_file.read_text().strip())
-                        self.assertTrue(installed_bin.is_relative_to(job))
-                        self.assertEqual((installed_bin / "gh").read_text(), test_binary)
-                        self.assertIn(f"gh version {version} (fixture)", result.stdout)
-                        self.assertFalse(list(job.glob("*/*.zip")), "remove the downloaded zip after installation")
-                    else:
-                        self.assertIn("checksum did NOT match", result.stderr)
-                        self.assertEqual(path_file.read_text(), "")
-                        self.assertFalse(list(job.glob("*/*/bin/gh")), "do not unpack an unverified zip")
-
     def test_local_archive_consumers_keep_run_scoped_paths(self) -> None:
         for name, job in self.native_jobs():
             for step in job["steps"]:
@@ -4031,23 +3750,18 @@ while [[ "$1" != --output ]]; do shift; done
                 run = step.get("run", "")
                 env = step.get("env", {})
                 if "CARGO_TARGET_DIR" in env:
-                    if "scripts/ci-stage-aft.py" in run:
-                        self.assertEqual(env["CARGO_TARGET_DIR"], "${{ env.AFT_CI_JOB_DIR }}/cargo-target", name)
-                        self.assertEqual(env["CARGO_BUILD_BUILD_DIR"], "${{ github.workspace }}/target", name)
-                        self.assertNotIn("--legacy-msvc-profile-dir", run, name)
-                    else:
-                        self.assertEqual(env["CARGO_TARGET_DIR"], "${{ env.AFT_CI_TARGET_DIR }}", name)
+                    self.assertEqual(env["CARGO_TARGET_DIR"], "${{ env.AFT_CI_TARGET_DIR }}", name)
+                    self.assertNotIn("--legacy-msvc-profile-dir", run, name)
                     self.assertRegex(run, r"cargo (build|rustc|check|nextest (archive|list)|test)|ci-macos-integration-archive.py", name)
                 runs_tests = cargo_test_execution_lines(run) or any(command in run for command in (
-                    "rust-test-gate.sh", "ci-windows-probes.py", "bun run test:unit", "bun test ",
-                    "tests/macos-e2e/run.sh", "tests/windows-e2e/run.ps1",
+                    "rust-test-gate.sh", "ci-windows-probes.py",
                 ))
                 if runs_tests and not ("-- --list" in run and "-- --exact" not in run):
                     checked += 1
                     self.assertNotIn("CARGO_TARGET_DIR", env, name)
                     self.assertNotIn("CARGO_BUILD_TARGET_DIR", env, name)
                     self.assertNotIn("CARGO_BUILD_BUILD_DIR", env, name)
-        self.assertGreater(checked, 10)
+        self.assertEqual(checked, 9)
         action = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/integration-shard/action.yml"))
         for step in action["runs"]["steps"]:
             if "rust-test-gate.sh" in step.get("run", ""):
@@ -4473,8 +4187,8 @@ while [[ "$1" != --output ]]; do shift; done
                         self.assertIn("Managed jq: jq-1.8.1", result.stdout)
 
     def test_self_hosted_workflows_validate_system_python_instead_of_running_its_installer(self) -> None:
-        suites = self.suites + [workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows" / name))
-                                for name in ("tests.yml", "release.yml", "_release-macos.yml")]
+        suites = [self.suite, *(workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows" / name))
+                               for name in ("tests.yml", "release.yml", "_release-macos.yml"))]
         checked = 0
         for suite in suites:
             for name, job in suite["jobs"].items():
@@ -4814,8 +4528,6 @@ REQUIRED_DATA_UPLOADS = {
     "macos-libtest-archive",
     "macos-bin-archive",
     WINDOWS_ARCHIVE_ARTIFACT,
-    "e2e-linux-${{ inputs.cargo_profile }}-binary",
-    "e2e-opencode2-${{ inputs.cargo_profile }}-binary",
     "search-quality-aft-${{ github.sha }}",
     "queue-context-${{ github.sha }}",
 }
@@ -4882,12 +4594,11 @@ class ArtifactRetryTests(unittest.TestCase):
     def calls(self, action: str) -> list[tuple[str, str, dict]]:
         return [entry for entry in self.steps if entry[2].get("uses") == action]
 
-    def test_traversal_reaches_the_unit_and_e2e_suites_and_shard_action(self) -> None:
+    def test_traversal_reaches_the_unit_suite_and_shard_action(self) -> None:
         files = {relative for relative, _, _ in self.steps}
         for expected in (
             ".github/workflows/tests.yml",
             ".github/workflows/_unit-suite.yml",
-            ".github/workflows/_e2e-suite.yml",
             ".github/actions/integration-shard/action.yml",
             ".github/actions/upload-artifact-retry/action.yml",
             ".github/actions/download-artifact-retry/action.yml",
@@ -4911,11 +4622,10 @@ class ArtifactRetryTests(unittest.TestCase):
 
     def test_artifact_consumers_get_actions_read_through_reusable_workflows(self) -> None:
         unit = "./.github/workflows/_unit-suite.yml"
-        e2e = "./.github/workflows/_e2e-suite.yml"
         for path in ("tests.yml", "rust-pr-advisory.yml"):
             workflow = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows" / path))
             for name, job in workflow["jobs"].items():
-                if job.get("uses") in (unit, e2e):
+                if job.get("uses") == unit:
                     with self.subTest(workflow=path, job=name):
                         self.assertEqual(job["permissions"]["actions"], "read")
 
@@ -5101,14 +4811,6 @@ class ArtifactRetryTimeBudgetTests(unittest.TestCase):
             if timeout < caps + RETRY_MARGIN_MINUTES
         ]
         self.assertEqual(short, [], "raise these jobs' timeout-minutes; do not shrink their test caps")
-
-    def test_budget_scan_sees_the_capped_opencode2_matrix(self) -> None:
-        budgets = {(relative, job_id): caps for relative, job_id, _, caps in retry_job_budgets()}
-        self.assertGreaterEqual(len(budgets), 15)
-        self.assertAlmostEqual(budgets[(".github/workflows/_e2e-suite.yml", "e2e-opencode2-linux")], 28.5)
-        # A nested download and a job with multiple sequential downloads both count.
-        self.assertEqual(budgets[(".github/workflows/_unit-suite.yml", "unit-macos-nextest")], 15)
-        self.assertEqual(budgets[(".github/workflows/_unit-suite.yml", "unit-macos-inventory-proof")], 51)
 
     def test_step_caps_read_timeout_commands_and_step_limits(self) -> None:
         for step, minutes in (

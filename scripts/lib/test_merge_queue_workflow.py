@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -68,49 +69,50 @@ class MergeQueueWorkflowTests(unittest.TestCase):
     def test_release_branches_get_full_push_ci(self) -> None:
         self.assertIn("release/**", self.workflow["on"]["push"]["branches"])
 
-    def test_required_reusable_suites_skip_pr_leaf_jobs_not_callers(self) -> None:
-        jobs = self.workflow["jobs"]
-        for job_id, name, file in (
-            ("unit", "Unit", "_unit-suite.yml"),
-            ("e2e", "E2E", "_e2e-suite.yml"),
-        ):
-            job = jobs[job_id]
-            self.assertEqual(job["name"], name)
-            self.assertEqual(job["uses"], f"./.github/workflows/{file}")
-            # A skipped caller would report none of its jobs' names, so it always runs.
-            self.assertEqual(job["if"], "${{ !cancelled() }}")
-            called = workflow_gates.parse_workflow(str(ROOT / ".github/workflows" / file))
-            self.assertIn("workflow_call", called["on"])
-            for nested_id, nested in called["jobs"].items():
-                condition = workflow_gates.landing_condition(nested.get("if", ""))
-                if nested_id == "unit-linux-storm-profile-probe":
-                    self.assertEqual(job_id, "unit")
-                    self.assertEqual(condition, "${{ inputs.storm_profile_probe && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
-                    required = (ROOT / ".github/required-checks.txt").read_text().splitlines()
-                    self.assertNotIn(f"{name} / {nested['name']}", required)
-                    continue
-                self.assertIn(condition, (
-                    "${{ github.event_name != 'pull_request' }}",
-                    "${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}",
-                    "${{ always() && github.event_name != 'pull_request' }}",
-                    # A results collector runs whenever the leaf jobs it reads can run.
-                    "${{ always() && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}",
-                    "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}",
-                    "${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}",
-                    "${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}",
-                ))
-                self.assertNotIn("github.ref", condition)
-        self.assertEqual(jobs["e2e"]["with"]["cargo_profile"], "stage")
+    def test_ci_does_not_run_the_retired_plugin_suites(self) -> None:
+        github = ROOT / ".github"
+        retired = re.compile(
+            r"packages/|tests/(docker|pi-rpc|macos-e2e|windows-e2e|helpers)/|"
+            r"setup-bun|bun-install-retry|\bbunx?\s|validate-packages\.mjs"
+        )
+        for path in (*github.glob("workflows/*.yml"), *github.glob("actions/*/action.yml")):
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertNotRegex(path.read_text(), retired)
 
-    def test_pr_checks_keep_rust_and_package_coverage_in_independent_jobs(self) -> None:
+    def test_required_unit_suite_skips_pr_leaf_jobs_not_the_caller(self) -> None:
+        jobs = self.workflow["jobs"]
+        job = jobs["unit"]
+        self.assertEqual(job["name"], "Unit")
+        self.assertEqual(job["uses"], "./.github/workflows/_unit-suite.yml")
+        # A skipped caller would report none of its jobs' names.
+        self.assertEqual(job["if"], "${{ !cancelled() }}")
+        called = workflow_gates.parse_workflow(str(ROOT / job["uses"]))
+        self.assertIn("workflow_call", called["on"])
+        for nested_id, nested in called["jobs"].items():
+            condition = workflow_gates.landing_condition(nested.get("if", ""))
+            if nested_id == "unit-linux-storm-profile-probe":
+                self.assertEqual(condition, "${{ inputs.storm_profile_probe && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
+                required = (ROOT / ".github/required-checks.txt").read_text().splitlines()
+                self.assertNotIn(f"Unit / {nested['name']}", required)
+                continue
+            self.assertIn(condition, (
+                "${{ github.event_name != 'pull_request' }}",
+                "${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}",
+                "${{ always() && github.event_name != 'pull_request' }}",
+                # A results collector runs whenever the leaf jobs it reads can run.
+                "${{ always() && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}",
+                "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}",
+                "${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}",
+                "${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}",
+            ))
+            self.assertNotIn("github.ref", condition)
+
+    def test_pr_checks_keep_independent_rust_source_coverage(self) -> None:
         jobs = self.workflow["jobs"]
         job = jobs["pr-checks"]
-        packages = jobs["pr-package-checks"]
         self.assertEqual(job["if"], "${{ github.event_name == 'pull_request' }}")
-        self.assertEqual(packages["if"], job["if"])
-        for lane in (job, packages):
-            self.assertNotIn("needs", lane)
-            self.assertNotIn("continue-on-error", lane)
+        self.assertNotIn("needs", job)
+        self.assertNotIn("continue-on-error", job)
         commands = "\n".join(step.get("run", "") for step in job["steps"])
         for command in (
             "cargo fmt --all -- --check",
@@ -125,15 +127,6 @@ class MergeQueueWorkflowTests(unittest.TestCase):
         self.assertNotIn("cargo test", commands)
         self.assertNotRegex(commands, r"\bbun (run|test|install)\b")
         self.assertFalse(any("bun" in step.get("uses", "") for step in job["steps"]))
-        for command in (
-            "bun run lint",
-            "bun run --cwd packages/aft-bridge build",
-            "bun run typecheck",
-            "node scripts/validate-packages.mjs",
-        ):
-            step, = [step for step in packages["steps"] if step.get("run") == command]
-            self.assertNotIn("if", step)
-            self.assertNotIn("continue-on-error", step)
 
     def test_search_quality_prs_validate_descriptors_without_builds_or_corpora(self) -> None:
         jobs = self.workflow["jobs"]
@@ -152,7 +145,7 @@ class MergeQueueWorkflowTests(unittest.TestCase):
                 "Evaluate committed search-quality reference",
             ):
                 self.assertEqual(step.get("if"), "${{ github.event_name != 'pull_request' }}")
-            if step.get("name") == "Build the product binary when the artifact is absent":
+            if step.get("name") == "Build aft-pipe when the measurement artifact is absent":
                 self.assertEqual(step["if"], "${{ github.event_name != 'pull_request' && steps.release-aft.outputs.available != 'true' }}")
 
     def test_landing_policy_reports_original_commits_on_pr_group_and_main(self) -> None:

@@ -596,8 +596,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     action = step.get("uses", "")
                     if action.startswith("dtolnay/rust-toolchain@"):
                         self.assertNotIn("if", step)
-                    if action == "./.github/actions/setup-bun":
-                        self.assertEqual(step["with"]["no-cache"], "true")
+                    self.assertNotIn("setup-bun", action)
                     if step.get("run", "").startswith("cargo build"):
                         self.assertEqual(step["env"]["CARGO_TARGET_DIR"],
                                          "${{ env.AFT_CI_TARGET_DIR || format('{0}/target', github.workspace) }}")
@@ -740,60 +739,6 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
 
     def workflow(self, name):
         return parser.parse_workflow(str(ROOT / ".github/workflows" / name))
-
-    def test_main_and_train_native_e2e_use_the_staging_selector(self):
-        self.assertEqual(self.workflow("tests.yml")["jobs"]["e2e"]["with"]["cargo_profile"], "stage")
-        suite = self.workflow("_e2e-suite.yml")
-        self.assertEqual(suite["on"]["workflow_call"]["inputs"]["cargo_profile"]["default"], "stage")
-        self.assertFalse(any(job.startswith("release-library-") for job in suite["jobs"]))
-        for suffix, name in (("macos", "E2E (macOS native)"), ("windows", "E2E (Windows native)")):
-            job = suite["jobs"][f"e2e-{suffix}"]
-            self.assertEqual(job["name"], name)
-            self.assertNotIn("needs", job)
-            self.assertEqual(parser.landing_condition(job["if"]), "${{ github.event_name != 'pull_request' }}")
-            self.assertNotIn("pack-binary", commands(job))
-
-    def test_macos_landing_e2e_uses_debug_without_changing_publication(self):
-        job = self.workflow("_e2e-suite.yml")["jobs"]["e2e-macos"]
-        self.assertEqual(job["env"]["CARGO_PROFILE"], "${{ inputs.cargo_profile == 'stage' && 'dev' || 'release' }}")
-        self.assertEqual(job["env"]["CARGO_PROFILE_DEV_DEBUG"], "line-tables-only")
-        self.assertIn('cargo rustc --profile "$CARGO_PROFILE"', commands(job))
-        for command in ('codesign -f -s - "$AFT_CI_JOB_DIR/aft"',
-                        'codesign --verify --strict "$AFT_CI_JOB_DIR/aft"',
-                        '"$AFT_CI_JOB_DIR/aft" --version'):
-            self.assertIn(command, commands(job))
-        run = next(step for step in job["steps"] if "bash tests/macos-e2e/run.sh" in step.get("run", "").splitlines())
-        self.assertEqual(run["env"]["AFT_BINARY_PATH"], "${{ env.AFT_CI_JOB_DIR }}/aft")
-
-    def test_macos_e2e_reuses_coreutils_without_write_access_to_homebrew(self):
-        source = (ROOT / "tests/macos-e2e/run.sh").read_text()
-        start = source.index('echo "── Installing GNU coreutils')
-        end = source.index("# ---- Install OpenCode", start)
-        for executable in ("timeout", "gtimeout"):
-            with self.subTest(executable=executable), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                tools = root / "bin"
-                tools.mkdir()
-                for name in ("bash", "mkdir", "ln"):
-                    installed = shutil.which(name)
-                    assert installed is not None
-                    (tools / name).symlink_to(installed)
-                executables = {
-                    tools / executable: '#!/bin/sh\nprintf "fixture timeout\\n"\n',
-                    tools / "brew": '#!/bin/sh\necho "brew must not run, even for prefix queries" >&2\nexit 99\n',
-                }
-                for path, content in executables.items():
-                    path.write_text(content)
-                    path.chmod(0o755)
-                result = subprocess.run(
-                    [str(tools / "bash"), "-e", "-c", source[start:end] + "\ntimeout --version\n"],
-                    capture_output=True, text=True,
-                    env={**os.environ, "PATH": str(tools), "RUNNER_TEMP": str(root / "runner-temp")},
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("fixture timeout", result.stdout)
-                expected = tools / "timeout" if executable == "timeout" else root / "runner-temp/aft-e2e-tools/timeout"
-                self.assertIn(str(expected), result.stdout)
 
     def test_every_publish_job_requires_a_run_that_passed_shipped_e2e(self):
         jobs = self.workflow("release.yml")["jobs"]
