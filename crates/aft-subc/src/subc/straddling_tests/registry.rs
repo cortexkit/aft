@@ -2,10 +2,82 @@ mod tests {
     use crate::bash_background::persistence::{task_paths, PersistedTask};
     use crate::bash_background::watches::{PatternMatch, WatchPattern};
     use crate::bash_background::BgTaskStatus;
-    use crate::protocol::BashPatternMatchFrame;
+    use crate::db::bash_watches::{self, BashPatternWatchRow};
+    use aft_base::task_watch_lines::{format_watch_line_batch, LineBatch, RetryGap, WatchLine};
     use aft_engine::test_bridge::bash_remote::registry_support::registry_cases::*;
     use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
     use std::time::Instant;
+
+    fn save_existing_gap(
+        storage: &std::path::Path,
+        task: &str,
+        watch: &str,
+        version: u64,
+        missing_offset: u64,
+        retained_line: Option<(u64, &str)>,
+    ) {
+        let conn = crate::db::open(&storage.join("aft.db")).unwrap();
+        let row = bash_watches::get_bash_pattern_watch(&conn, "opencode", "session", task, watch)
+            .unwrap();
+        let mut batch = LineBatch {
+            version: Some(version),
+            pending_id: Some(format!("{watch}:{version}")),
+            snapshot: true,
+            retry_gap: Some(RetryGap {
+                reason: "retry_overflow".into(),
+                dropped_notifications: 1,
+                known_missing_occurrences: u64::from(retained_line.is_some()),
+                first_offset: Some(missing_offset),
+                last_offset: Some(missing_offset),
+                evicted_through: version,
+                eviction_epoch: "previous-connection".into(),
+                last_match_version: missing_offset,
+                ..RetryGap::default()
+            }),
+            ..LineBatch::default()
+        };
+        if let Some((offset, text)) = retained_line {
+            batch.lines.push(WatchLine {
+                stream: "output".into(),
+                offset,
+                end_offset: offset + 1,
+                text: text.into(),
+                count: 1,
+                unavailable: false,
+            });
+        }
+        let registered = row.is_some();
+        let mut row = row.unwrap_or_else(|| BashPatternWatchRow {
+            harness: "opencode".into(),
+            session_id: "session".into(),
+            task_id: task.into(),
+            watch_id: watch.into(),
+            pattern_kind: "substring".into(),
+            pattern: String::new(),
+            once: false,
+            each_line: false,
+            created_at: 0,
+            stdout_offset: 0,
+            stderr_offset: 0,
+            pty_offset: 0,
+            scanning: false,
+            pending_match: false,
+            match_text: None,
+            match_offset: None,
+            match_context: None,
+            match_batch: None,
+        });
+        row.pending_match = true;
+        row.match_text = Some("watch delivery gap".into());
+        row.match_offset = Some(version as i64);
+        row.match_context = Some(format_watch_line_batch(task, &batch));
+        row.match_batch = Some(serde_json::to_string(&batch).unwrap());
+        if registered {
+            bash_watches::upsert_bash_pattern_watch(&conn, &row).unwrap();
+        } else {
+            bash_watches::upsert_delivery_gap(&conn, &row).unwrap();
+        }
+    }
 
     #[test]
     fn recovered_terminal_reply_matches_live_status_text() {
@@ -96,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_overflow_sticky_gap_survives_restart_and_exact_ack() {
+    fn saved_gap_survives_restart_and_requires_exact_ack() {
         let dir = tempfile::tempdir().unwrap();
         let (registry, task, _, _) = each_line_running_fixture(dir.path());
         let _reap = KillTasksOnDrop::new(registry.clone());
@@ -123,18 +195,14 @@ mod tests {
         second.match_offset = 30;
         second.match_text = "READY second".into();
         persist_watch_match(&registry, "session", task.task_id(), &mut second, 40, 0, 0);
-        let frame = BashPatternMatchFrame::new(
+        save_existing_gap(
+            dir.path(),
             task.task_id(),
-            "session",
             &watch,
-            "READY first",
+            31,
             10,
-            "READY first",
-            false,
+            Some((30, "READY second")),
         );
-        let candidate = crate::subc::watch_delivery::stalled_route_eviction(frame)
-            .expect("stalled FIFO overflow must retain a watch-gap candidate");
-        registry.retain_retry_gap("opencode", &candidate).unwrap();
         let pending = registry
             .pending_pattern_matches_for_session("session")
             .into_iter()
@@ -181,23 +249,7 @@ mod tests {
             .pending_pattern_matches_for_session("session")
             .iter()
             .any(|f| f.watch_id == watch));
-        // An evicted duplicate of the acknowledged frame must not reopen the gap.
-        restarted.retain_retry_gap("opencode", &candidate).unwrap();
-        assert!(!restarted
-            .pending_pattern_matches_for_session("session")
-            .iter()
-            .any(|f| f.watch_id == watch));
-        let later = BashPatternMatchFrame::new(
-            task.task_id(),
-            "session",
-            &watch,
-            "another lost notice",
-            20,
-            "another lost notice",
-            false,
-        );
-        let later = crate::subc::watch_delivery::stalled_route_eviction(later).unwrap();
-        restarted.retain_retry_gap("opencode", &later).unwrap();
+        save_existing_gap(dir.path(), task.task_id(), &watch, 41, 20, None);
         let newer = restarted
             .pending_pattern_matches_for_session("session")
             .into_iter()
@@ -215,21 +267,11 @@ mod tests {
     }
 
     #[test]
-    fn retry_overflow_gap_only_does_not_consume_once_watch_and_recoverable_batches_are_not_lost() {
+    fn saved_gap_without_matches_does_not_consume_once_watch() {
         let dir = tempfile::tempdir().unwrap();
         let (registry, task, _, watch) = each_line_running_fixture_with_once(dir.path(), true);
         let _reap = KillTasksOnDrop::new(registry.clone());
-        let frame = BashPatternMatchFrame::new(
-            task.task_id(),
-            "session",
-            &watch,
-            "unpersisted",
-            10,
-            "unpersisted",
-            true,
-        );
-        let candidate = crate::subc::watch_delivery::stalled_route_eviction(frame).unwrap();
-        registry.retain_retry_gap("opencode", &candidate).unwrap();
+        save_existing_gap(dir.path(), task.task_id(), &watch, 11, 10, None);
         let pending = registry
             .pending_pattern_matches_for_session("session")
             .pop()
@@ -260,33 +302,14 @@ mod tests {
             .unwrap();
         assert!(matched.once);
         assert!(matched.batch.as_ref().unwrap().retry_gap.is_none());
-        let candidate =
-            crate::subc::watch_delivery::stalled_route_eviction(matched.clone()).unwrap();
-        registry.retain_retry_gap("opencode", &candidate).unwrap();
-        let recovered = registry
-            .pending_pattern_matches_for_session("session")
-            .pop()
-            .unwrap();
-        assert_eq!(recovered.match_offset, matched.match_offset);
-        assert!(recovered.batch.unwrap().retry_gap.is_none());
     }
 
     #[test]
-    fn retry_overflow_retired_watch_gap_ack_prevents_replay_after_restart() {
+    fn acknowledged_saved_gap_for_retired_watch_does_not_replay_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let (registry, task, _, _) = each_line_running_fixture(dir.path());
         let _reap = KillTasksOnDrop::new(registry.clone());
-        let frame = BashPatternMatchFrame::new(
-            task.task_id(),
-            "session",
-            "retired-watch",
-            "old match",
-            10,
-            "old match",
-            false,
-        );
-        let candidate = crate::subc::watch_delivery::stalled_route_eviction(frame).unwrap();
-        registry.retain_retry_gap("opencode", &candidate).unwrap();
+        save_existing_gap(dir.path(), task.task_id(), "retired-watch", 11, 10, None);
         let notice = registry
             .pending_pattern_matches_for_session("session")
             .into_iter()
@@ -304,7 +327,6 @@ mod tests {
             .unwrap()
             .unwrap();
         let (restarted, _, _) = registry_with_db_and_frames(dir.path());
-        restarted.retain_retry_gap("opencode", &candidate).unwrap();
         assert!(!restarted
             .pending_pattern_matches_for_session("session")
             .iter()
@@ -312,20 +334,10 @@ mod tests {
     }
 
     #[test]
-    fn retry_overflow_missing_task_keeps_a_session_gap_until_exact_ack() {
+    fn saved_gap_for_missing_task_stays_pending_until_exact_ack() {
         let dir = tempfile::tempdir().unwrap();
-        let (registry, _, _) = registry_with_db_and_frames(dir.path());
-        let frame = BashPatternMatchFrame::new(
-            "missing-task",
-            "session",
-            "missing-watch",
-            "match",
-            10,
-            "match",
-            false,
-        );
-        let candidate = crate::subc::watch_delivery::stalled_route_eviction(frame).unwrap();
-        registry.retain_retry_gap("opencode", &candidate).unwrap();
+        let (_registry, _, _) = registry_with_db_and_frames(dir.path());
+        save_existing_gap(dir.path(), "missing-task", "missing-watch", 11, 10, None);
         let (restarted, _, _) = registry_with_db_and_frames(dir.path());
         let notice = restarted
             .pending_pattern_matches_for_session("session")
@@ -333,10 +345,7 @@ mod tests {
             .unwrap();
         assert_eq!(notice.task_id, "missing-task");
         assert!(!notice.once);
-        assert!(restarted.has_unacked_wakes_for_session("session"));
-        assert!(restarted
-            .unacked_wake_keys()
-            .contains("match\0session\0missing-task\0missing-watch"));
+        assert_eq!(notice.watch_id, "missing-watch");
         assert!(restarted
             .ack_pattern_match_for_session(
                 "session",
@@ -355,11 +364,6 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert!(restarted
-            .pending_pattern_matches_for_session("session")
-            .is_empty());
-        assert!(!restarted.has_unacked_wakes_for_session("session"));
-        restarted.retain_retry_gap("opencode", &candidate).unwrap();
         assert!(restarted
             .pending_pattern_matches_for_session("session")
             .is_empty());

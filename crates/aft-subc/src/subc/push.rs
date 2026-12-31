@@ -1,38 +1,24 @@
-//! Push-frame classification, fan-out, buffering, replay, and background wake plumbing.
+//! Request-correlated progress and internal events for runner notices.
 
-use super::wire::{
-    send_reliable_writer_frame, try_enqueue_shared_push_frame, try_enqueue_writer_frame,
-    WriterEnqueueOutcome,
-};
+use super::wire::{try_enqueue_writer_frame, WriterEnqueueOutcome};
 use super::*;
 
-#[derive(Clone, Copy, Debug)]
-pub struct BgWakeState {
-    pub(super) next_nudge_at: Instant,
-    pub(super) nudges_sent: u32,
+pub(super) type PushEnvelope = (ProjectRootId, PushFrame);
+pub type LossyPushEnvelope = (u64, ProjectRootId, PushFrame);
+
+#[derive(Clone)]
+pub(super) struct PushSenders {
+    pub(super) lossy_tx: mpsc::Sender<LossyPushEnvelope>,
+    pub(super) reliable_tx: ReliableIngress,
+    pub(super) lossy_overflow: Arc<LossyOverflow>,
+    pub(super) lossy_seq: Arc<AtomicU64>,
 }
-
-impl BgWakeState {
-    pub(super) fn armed(now: Instant) -> Self {
-        Self {
-            next_nudge_at: now,
-            nudges_sent: 0,
-        }
-    }
-}
-
-pub type BgWakePending = HashMap<RouteChannel, BgWakeState>;
-
-// Retain all observing routes so each wake uses its own subscription correlation.
-pub type BgSubsBySession =
-    HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), HashSet<RouteChannel>>;
 
 #[derive(Default)]
 pub(super) struct ReliableIngressState {
     pub(super) overflowed: AtomicU64,
     pub(super) unrecoverable: AtomicU64,
     completions_missed: AtomicBool,
-    watches_missed: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -67,31 +53,11 @@ impl ReliableIngress {
                 frame.ingress_missed.unwrap().store(true, Ordering::Release);
                 self.state.completions_missed.store(true, Ordering::Release);
             }
-            PushFrame::BashPatternMatch(frame) if frame.durable_pending => {
-                self.state.watches_missed.store(true, Ordering::Release);
-            }
+            // The match is still recorded in the watch store.
+            PushFrame::BashPatternMatch(frame) if frame.durable_pending => {}
             _ => {
                 self.state.unrecoverable.fetch_add(1, Ordering::Relaxed);
             }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ReplayKey {
-    pub(super) root: ProjectRootId,
-    pub(super) principal: Option<String>,
-    pub(super) harness: String,
-    pub(super) session: String,
-}
-
-impl ReplayKey {
-    pub(super) fn from_identity(identity: &RouteIdentity) -> Self {
-        Self {
-            root: identity.root.clone(),
-            principal: identity.task_identity().principal,
-            harness: identity.harness.clone(),
-            session: identity.session.clone(),
         }
     }
 }
@@ -100,132 +66,34 @@ mod completion_dedupe;
 #[path = "completion_settlement.rs"]
 mod completion_settlement;
 
-type UnackedCompletions =
-    Arc<std::sync::Mutex<HashMap<ProjectRootId, HashMap<String, HashSet<String>>>>>;
-
-/// Plugin offers remain eligible until acknowledged. Runner sessions use
-/// session.send instead; durable plugin delivery writes run off-thread.
 #[derive(Default)]
 pub(super) struct CompletionDelivery {
     pub(super) ingress: Arc<ReliableIngressState>,
-    state: Arc<std::sync::Mutex<CompletionOffers>>,
-    pub(super) registries:
-        std::sync::Mutex<HashMap<ProjectRootId, crate::bash_background::BgTaskRegistry>>,
-    unacked: UnackedCompletions,
-    #[cfg(test)]
-    settlement_gate: std::sync::Mutex<Option<completion_settlement::TestGate>>,
-    buffered: AtomicU64,
-    dropped: AtomicU64,
+    state: Arc<StdMutex<CompletionSettlements>>,
+    pub(super) registries: StdMutex<HashMap<ProjectRootId, crate::bash_background::BgTaskRegistry>>,
 }
 
-#[derive(Debug, Default)]
-struct CompletionOffers {
-    admitted: HashSet<(ProjectRootId, String)>,
+#[derive(Default)]
+struct CompletionSettlements {
     settling: HashSet<completion_dedupe::TaskKey>,
     settled: completion_dedupe::Tombstones,
-    recipients: HashMap<(ProjectRootId, String), HashSet<RouteChannel>>,
-    retry_copies: HashMap<(ProjectRootId, String), usize>,
-}
-
-impl std::fmt::Debug for CompletionDelivery {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CompletionDelivery")
-            .field("state", &self.state)
-            .finish_non_exhaustive()
-    }
-}
-
-fn caller_acknowledges_completions(principal: Option<&str>) -> bool {
-    !principal.is_some_and(|principal| principal.starts_with("reserved:"))
-}
-
-enum CompletionSend {
-    Send,
-    Hold,
-    Settled,
 }
 
 impl CompletionDelivery {
     pub(super) fn push_health(&self, watches: &super::watch_delivery::WatchDelivery) -> Value {
         let mut health = watches.health();
-        health["completions"] = self.health();
         health["ingress_overflowed_total"] = json!(self.ingress.overflowed.load(Ordering::Relaxed));
         health["ingress_unrecoverable_total"] =
             json!(self.ingress.unrecoverable.load(Ordering::Relaxed));
         health
     }
 
-    fn admit(&self, root: &ProjectRootId, task: &str) -> bool {
-        if self.durably_delivered(root, task) {
-            return false;
-        }
-        let key = (root.clone(), task.into());
-        let mut state = self.state.lock().unwrap();
-        !state.settling.contains(&key)
-            && !state.settled.contains(&key)
-            && state.admitted.insert(key)
-    }
-
-    fn forget(&self, root: &ProjectRootId, task: &str) {
-        let mut state = self.state.lock().unwrap();
-        let key = (root.clone(), task.into());
-        // A failed copy must not re-offer to another route while a successful
-        // recipient is still open. Its durable record still awaits an ack.
-        if !state.recipients.contains_key(&key) && !state.retry_copies.contains_key(&key) {
-            state.admitted.remove(&key);
-        }
-    }
-
-    fn retry_queued(&self, key: &ReplayKey, frame: &PushFrame) {
-        if let Some(task) = completed_task_id(frame) {
-            *self
-                .state
-                .lock()
-                .unwrap()
-                .retry_copies
-                .entry((key.root.clone(), task.into()))
-                .or_default() += 1;
-        }
-    }
-
-    fn retry_finished(&self, key: &ReplayKey, frame: &PushFrame) {
-        if let Some(task) = completed_task_id(frame) {
-            let mut state = self.state.lock().unwrap();
-            let task_key = (key.root.clone(), task.into());
-            if let Some(copies) = state.retry_copies.get_mut(&task_key) {
-                *copies -= 1;
-                if *copies == 0 {
-                    state.retry_copies.remove(&task_key);
-                }
-            }
-        }
-    }
-
-    fn offered(&self, key: &ReplayKey, task: &str, channel: RouteChannel) {
-        if !caller_acknowledges_completions(key.principal.as_deref()) {
-            self.settle(key, task);
-            return;
-        }
-        {
-            let mut state = self.state.lock().unwrap();
-            let task_key = (key.root.clone(), task.into());
-            if state.settled.contains(&task_key) {
-                return;
-            }
-            state.admitted.insert(task_key.clone());
-            if !state
-                .recipients
-                .entry(task_key)
-                .or_default()
-                .insert(channel)
-            {
-                return;
-            }
-        }
-    }
-
     fn registry(&self, root: &ProjectRootId) -> Option<crate::bash_background::BgTaskRegistry> {
         self.registries.lock().unwrap().get(root).cloned()
+    }
+
+    pub(super) fn remove_registry(&self, root: &ProjectRootId) {
+        self.registries.lock().unwrap().remove(root);
     }
 
     pub(super) fn keep_registry(
@@ -254,420 +122,101 @@ impl CompletionDelivery {
             .unwrap_or(false)
     }
 
-    fn settle(&self, key: &ReplayKey, task: &str) -> bool {
+    fn settle(
+        &self,
+        root: &ProjectRootId,
+        owner: &crate::bash_background::TaskIdentity,
+        task: &str,
+    ) -> bool {
+        let task_key = (root.clone(), task.to_owned());
         {
             let mut state = self.state.lock().unwrap();
-            let task_key = (key.root.clone(), task.into());
-            if state.settled.contains(&task_key) || !state.settling.insert(task_key) {
+            if state.settled.contains(&task_key) || !state.settling.insert(task_key.clone()) {
                 return false;
             }
         }
-        self.queue_write(key, task, None)
-    }
-
-    fn queue_write(&self, key: &ReplayKey, task: &str, offers: Option<usize>) -> bool {
-        // Synced task-file and SQLite writes must not block binds or live pushes.
-        // A crash before the queued mark lands may repeat the completion once
-        // after restart; that is preferable to blocking every route's bind.
+        // Synced task-file and SQLite writes must not block route dispatch.
         let queued = self
-            .registry(&key.root)
+            .registry(root)
             .ok_or_else(|| "registry is not attached".to_string())
             .and_then(|registry| {
                 completion_settlement::enqueue(completion_settlement::Settlement {
                     registry,
-                    key: key.clone(),
-                    task: task.into(),
-                    unacked: Arc::clone(&self.unacked),
+                    task_key: task_key.clone(),
+                    owner: owner.clone(),
                     state: Arc::clone(&self.state),
-                    offers,
-                    #[cfg(test)]
-                    gate: self.settlement_gate.lock().unwrap().take(),
                 })
             });
-        match queued {
-            Ok(()) => true,
-            Err(error) => {
-                log::warn!("subc completion push: task={task} could not queue durable runner completion delivery key={key:?}: {error}; suppressing near-term replay");
-                completion_dedupe::finished(&self.state, (key.root.clone(), task.into()));
-                false
-            }
+        if let Err(error) = queued {
+            log::warn!("runner notice task={task}: could not queue durable settlement for {owner:?}: {error}; suppressing near-term replay");
+            completion_dedupe::finished(&self.state, task_key);
+            return false;
         }
+        true
     }
-
-    fn prepare(&self, key: &ReplayKey, frame: &PushFrame) -> CompletionSend {
-        let Some(task) = completed_task_id(frame) else {
-            return CompletionSend::Send;
-        };
-        if self.is_settled(&key.root, task) {
-            return CompletionSend::Settled;
-        }
-        let Some(registry) = self.registry(&key.root) else {
-            return CompletionSend::Send;
-        };
-        if caller_acknowledges_completions(key.principal.as_deref()) {
-            return CompletionSend::Send;
-        }
-        let cutoff = match registry.runner_completion_delivery_cutover() {
-            Ok(cutoff) => cutoff,
-            Err(error) => {
-                log::warn!("subc completion push: task={task} waiting for runner completion cutover: {error}");
-                return CompletionSend::Hold;
-            }
-        };
-        if registry
-            .completion_finished_at(task)
-            .is_some_and(|finished| finished < cutoff)
-        {
-            self.settle(key, task);
-            CompletionSend::Settled
-        } else {
-            CompletionSend::Send
-        }
-    }
-
-    pub(super) fn route_closed(&self, channel: RouteChannel) {
-        let mut state = self.state.lock().unwrap();
-        let mut released = Vec::new();
-        state.recipients.retain(|key, recipients| {
-            if recipients.remove(&channel) && recipients.is_empty() {
-                released.push(key.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for (root, task) in released {
-            let key = (root.clone(), task.clone());
-            if state.settling.contains(&key) || state.retry_copies.contains_key(&key) {
-                continue;
-            }
-            state.admitted.remove(&key);
-            log::info!("subc completion push: task={task} outcome=eligible_for_replay root={} closed_route={channel} reason=all_previously_offered_routes_closed; registry ack decides whether replay is needed", root.as_path().display());
-        }
-    }
-
-    pub(super) fn health(&self) -> serde_json::Value {
-        let unacked = self.unacked.lock().unwrap();
-        let sessions: Vec<_> = unacked
-            .iter()
-            .flat_map(|(root, sessions)| {
-                sessions.iter().map(move |(session, tasks)| {
-                    json!({
-                        "root": root.as_path(), "session": session, "unacked": tasks.len(),
-                    })
-                })
-            })
-            .collect();
-        json!({
-            "buffered_total": self.buffered.load(Ordering::Relaxed),
-            "dropped_total": self.dropped.load(Ordering::Relaxed),
-            "unacked_by_session": sessions,
-            "unacked_total": unacked.values().flat_map(|sessions| sessions.values()).map(HashSet::len).sum::<usize>(),
-        })
-    }
-}
-
-fn completion_buffered(
-    metrics: &DispatchPathMetrics,
-    key: &ReplayKey,
-    frame: &PushFrame,
-    reason: &str,
-) {
-    if let Some(task) = completed_task_id(frame) {
-        metrics
-            .completion_delivery
-            .buffered
-            .fetch_add(1, Ordering::Relaxed);
-        log::info!("subc completion push: task={task} outcome=buffered key={key:?} reason={reason} durable=unacked_registry");
-    }
-}
-
-fn completion_dropped(
-    metrics: &DispatchPathMetrics,
-    key: &ReplayKey,
-    frame: &PushFrame,
-    reason: &str,
-) {
-    if let Some(task) = completed_task_id(frame) {
-        metrics
-            .completion_delivery
-            .dropped
-            .fetch_add(1, Ordering::Relaxed);
-        metrics.completion_delivery.forget(&key.root, task);
-        log::info!("subc completion push: task={task} outcome=dropped key={key:?} reason={reason}");
-        log::warn!("subc completion push dropped: task={task} key={key:?} reason={reason}; check unacked registry state for recovery");
-    }
-}
-
-pub(super) fn discard_replay_frame(
-    metrics: &DispatchPathMetrics,
-    key: &ReplayKey,
-    frame: PushFrame,
-    reason: &str,
-) {
-    completion_dropped(metrics, key, &frame, reason);
-    metrics.watch_delivery.evicted(key.clone(), frame);
-}
-
-pub(super) fn purge_completion_root(
-    metrics: &DispatchPathMetrics,
-    root: &ProjectRootId,
-    push_buffer: &PushBuffer,
-    retry_buffer: &RetryBuffer,
-) {
-    for (key, queue) in push_buffer.iter().filter(|(key, _)| &key.root == root) {
-        for frame in queue {
-            completion_dropped(metrics, key, frame, "root_reclaimed");
-        }
-    }
-    for queue in retry_buffer.values() {
-        for (key, frame) in queue.iter().filter(|(key, _)| &key.root == root) {
-            completion_dropped(metrics, key, frame, "root_reclaimed");
-        }
-    }
-    let mut state = metrics.completion_delivery.state.lock().unwrap();
-    state.admitted.retain(|key| &key.0 != root);
-    state.recipients.retain(|(key, _), _| key != root);
-    state.retry_copies.retain(|(key, _), _| key != root);
-    metrics
-        .completion_delivery
-        .registries
-        .lock()
-        .unwrap()
-        .remove(root);
-    metrics
-        .completion_delivery
-        .unacked
-        .lock()
-        .unwrap()
-        .remove(root);
 }
 
 pub(super) fn recover_registry_completions_after_maintenance(
     kind: MaintenanceDrainKind,
-    writer_tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     registry: &crate::bash_background::BgTaskRegistry,
     routes: &HashMap<RouteChannel, RouteIdentity>,
-    root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    push_buffer: &mut PushBuffer,
     root: &ProjectRootId,
-    lifecycle_probe: Option<&SubcTestLifecycleProbe>,
 ) {
-    // Only the configure tail loads durable tasks after bind. Watcher, LSP,
-    // config reload and ordinary completion drains cannot discover more tasks.
+    // Only the configure tail loads durable tasks after bind.
     if kind == MaintenanceDrainKind::ConfigureTail {
-        recover_registry_completions(
-            writer_tx,
-            metrics,
-            registry,
-            routes,
-            root_channels,
-            push_buffer,
-            root,
-            lifecycle_probe,
-        );
+        recover_registry_completions(metrics, registry, routes, root);
     }
 }
 
-/// Replay durable completions on bind and after a configure tail, which can
-/// recover tasks after the bind ack has already installed their route.
+/// Offer durable completions on bind and after the configure tail loads tasks.
 pub(super) fn recover_registry_completions(
-    writer_tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     registry: &crate::bash_background::BgTaskRegistry,
     routes: &HashMap<RouteChannel, RouteIdentity>,
-    root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    push_buffer: &mut PushBuffer,
     root: &ProjectRootId,
-    lifecycle_probe: Option<&SubcTestLifecycleProbe>,
 ) {
-    metrics
-        .completion_delivery
-        .registries
-        .lock()
-        .unwrap()
-        .insert(root.clone(), registry.clone());
-    let state = Arc::downgrade(&metrics.completion_delivery.state);
+    let delivery = &metrics.completion_delivery;
+    delivery.keep_registry(root.clone(), registry);
+    let state = Arc::downgrade(&delivery.state);
     let ack_root = root.clone();
     registry.set_completion_delivery_listener(Arc::new(move |task| {
         if let Some(state) = state.upgrade() {
             completion_dedupe::finished(&state, (ack_root.clone(), task.into()));
         }
     }));
-    metrics
-        .completion_delivery
-        .unacked
-        .lock()
-        .unwrap()
-        .insert(root.clone(), registry.pending_completion_ids());
     let identities: HashSet<_> = routes
         .values()
         .filter(|route| &route.root == root && route.trust.allows_bash_observation())
         .map(RouteIdentity::task_identity)
-        .filter(|identity| {
-            metrics.test_legacy_route_edge.load(Ordering::Relaxed)
-                || super::runner_notices::is_runner(identity)
-        })
+        .filter(super::runner_notices::is_runner)
         .collect();
-    push_buffer.expire(metrics);
-    let mut already_queued: HashSet<_> = push_buffer
-        .iter()
-        .filter(|(key, _)| &key.root == root)
-        .flat_map(|(_, queue)| {
-            queue
-                .iter()
-                .filter_map(completed_task_id)
-                .map(str::to_owned)
-        })
-        .collect();
-    let mut retired_backlog = 0usize;
-    let mut retired_runner = 0usize;
-    let mut queued_replays = 0usize;
+    let mut retired_runner = 0;
+    let mut queued_replays = 0;
     for identity in identities {
         let _scope = crate::bash_background::task_identity_scope(Some(identity.clone()));
-        let key = ReplayKey {
-            root: root.clone(),
-            principal: identity.principal.clone(),
-            harness: identity.harness.clone(),
-            session: identity.session.clone(),
-        };
         for completion in registry.pending_completions_for_session(&identity.session) {
-            // Legacy records have no recorded launching identity. Keep their
-            // existing memory replay behavior, but do not guess which caller
-            // should receive a recovered task after restart.
+            // Records without a launching identity cannot be attributed safely.
             if completion.launching_identity.as_ref() != Some(&identity) {
                 continue;
             }
-            if super::runner_notices::is_runner(&identity) {
-                let task_id = completion.task_id.clone();
-                if super::runner_notices::retired(&identity) {
-                    if metrics.completion_delivery.settle(&key, &task_id) {
-                        retired_runner += 1;
-                        log::info!("runner notice task={task_id} delivered-as-unsendable: thalamus-pi was retired");
-                    }
-                    continue;
+            if super::runner_notices::retired(&identity) {
+                let task = &completion.task_id;
+                if delivery.settle(root, &identity, task) {
+                    retired_runner += 1;
+                    log::info!("runner notice task={task} delivered-as-unsendable: thalamus-pi was retired");
                 }
-                // Runner notices never enter the route replay buffer. The
-                // scheduler deduplicates them until delivery is durable.
-                if super::runner_notices::enqueue(registry.clone(), completion.into_push_frame()) {
-                    queued_replays += 1;
-                }
-                continue;
-            }
-            // A queued mark may hold the task state lock while syncing storage.
-            // Do not inspect that task's metadata again from the route runtime.
-            if metrics
-                .completion_delivery
-                .is_settled(root, &completion.task_id)
+            } else if super::runner_notices::enqueue(registry.clone(), completion.into_push_frame())
             {
-                continue;
+                queued_replays += 1;
             }
-            // Earlier versions pushed runner completions without recording
-            // delivery. Their pre-cutover backlog has unknown delivery state;
-            // retire it rather than announce potentially days-old commands again.
-            if !caller_acknowledges_completions(identity.principal.as_deref()) {
-                let Ok(cutoff) = registry.runner_completion_delivery_cutover() else {
-                    continue;
-                };
-                if registry
-                    .completion_finished_at(&completion.task_id)
-                    .is_some_and(|finished| finished < cutoff)
-                {
-                    if metrics
-                        .completion_delivery
-                        .settle(&key, &completion.task_id)
-                    {
-                        retired_backlog += 1;
-                    }
-                    continue;
-                }
-            }
-            if !metrics.completion_delivery.admit(root, &completion.task_id) {
-                continue;
-            }
-            let task = completion.task_id.clone();
-            if !already_queued.insert(task) {
-                continue;
-            }
-            let key = ReplayKey {
-                root: root.clone(),
-                principal: identity.principal.clone(),
-                harness: identity.harness.clone(),
-                session: identity.session.clone(),
-            };
-            buffer_push_frame(metrics, push_buffer, key, completion.into_push_frame());
-            queued_replays += 1;
-        }
-        if let Some(channel) = root_channels
-            .get(root)
-            .into_iter()
-            .flatten()
-            .find(|channel| {
-                routes.get(channel).is_some_and(|route| {
-                    route.trust.allows_bash_observation() && route.task_identity() == identity
-                })
-            })
-        {
-            let key = ReplayKey {
-                root: root.clone(),
-                principal: identity.principal.clone(),
-                harness: identity.harness.clone(),
-                session: identity.session.clone(),
-            };
-            replay_buffered_push_frames(
-                writer_tx,
-                metrics,
-                *channel,
-                push_buffer,
-                &key,
-                BindTrust::FirstParty,
-                lifecycle_probe,
-            );
         }
     }
-    if retired_backlog > 0 || retired_runner > 0 || queued_replays > 0 {
+    if retired_runner > 0 || queued_replays > 0 {
         log::info!(
-            "subc completion recovery: root={} queued_runner_backlog_retirements={retired_backlog} retired_runner_completions={retired_runner} queued_completion_replays={queued_replays}",
+            "subc completion recovery: root={} retired_runner_completions={retired_runner} queued_completion_replays={queued_replays}",
             root.as_path().display()
         );
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct CompletedTaskIds {
-    order: VecDeque<String>,
-    set: HashSet<String>,
-}
-
-impl CompletedTaskIds {
-    fn remember(&mut self, task_id: &str) {
-        if self.set.contains(task_id) {
-            return;
-        }
-        if self.order.len() >= COMPLETED_TASK_SUPPRESSION_MAX {
-            if let Some(evicted) = self.order.pop_front() {
-                self.set.remove(&evicted);
-            }
-        }
-        let task_id = task_id.to_string();
-        self.order.push_back(task_id.clone());
-        self.set.insert(task_id);
-    }
-
-    fn contains(&self, task_id: &str) -> bool {
-        self.set.contains(task_id)
-    }
-}
-
-fn frame_session(frame: &PushFrame) -> Option<&str> {
-    match frame {
-        PushFrame::BashCompleted(completed) => Some(completed.session_id.as_str()),
-        PushFrame::BashLongRunning(long_running) => Some(long_running.session_id.as_str()),
-        PushFrame::BashPatternMatch(pattern_match) => Some(pattern_match.session_id.as_str()),
-        PushFrame::ConfigureWarnings(_) | PushFrame::StatusChanged(_) | PushFrame::Progress(_) => {
-            None
-        }
     }
 }
 
@@ -689,54 +238,11 @@ fn frame_is_reliable(frame: &PushFrame) -> bool {
     )
 }
 
-fn frame_is_bash_observation(frame: &PushFrame) -> bool {
-    matches!(
-        frame,
-        PushFrame::BashCompleted(_)
-            | PushFrame::BashLongRunning(_)
-            | PushFrame::BashPatternMatch(_)
-    )
-}
-
 fn completed_task_id(frame: &PushFrame) -> Option<&str> {
     match frame {
         PushFrame::BashCompleted(completed) => Some(completed.task_id.as_str()),
         _ => None,
     }
-}
-
-fn durable_bg_session_key(
-    root: &ProjectRootId,
-    frame: &PushFrame,
-) -> Option<(
-    ProjectRootId,
-    String,
-    Option<crate::bash_background::TaskIdentity>,
-)> {
-    match frame {
-        PushFrame::BashCompleted(completed) => Some((
-            root.clone(),
-            completed.session_id.clone(),
-            completed.launching_identity.clone(),
-        )),
-        PushFrame::BashPatternMatch(pattern_match) => Some((
-            root.clone(),
-            pattern_match.session_id.clone(),
-            pattern_match.launching_identity.clone(),
-        )),
-        _ => None,
-    }
-}
-
-fn long_running_task_id(frame: &PushFrame) -> Option<&str> {
-    match frame {
-        PushFrame::BashLongRunning(long_running) => Some(long_running.task_id.as_str()),
-        _ => None,
-    }
-}
-
-fn should_drop_lossy_push(completed_tasks: &CompletedTaskIds, frame: &PushFrame) -> bool {
-    long_running_task_id(frame).is_some_and(|task_id| completed_tasks.contains(task_id))
 }
 
 pub(super) fn routed_progress_job(
@@ -923,17 +429,6 @@ pub(super) fn coalesce_push_batch(
     slots.into_iter().flatten().collect()
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct FanOutResult {
-    /// Channels matching the frame's project/session scope. Reliable Push frames
-    /// that match a channel but hit writer backpressure are held in retry_buffer
-    /// instead of being mistaken for detach replay.
-    matched_channels: usize,
-    /// Frames accepted by the writer queue immediately. Lossy frames that are not
-    /// accepted are dropped; reliable frames are retried on transient backpressure.
-    pub sent_frames: usize,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PushSendOutcome {
     Sent,
@@ -973,697 +468,16 @@ fn try_send_push_body(
     }
 }
 
-fn try_send_shared_push_body(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    channel: RouteChannel,
-    body: Arc<Vec<u8>>,
-) -> PushSendOutcome {
-    let body_len = match u32::try_from(body.len()) {
-        Ok(body_len) => body_len,
-        Err(_) => {
-            log::warn!("subc attach: Push body exceeds the wire length limit");
-            return PushSendOutcome::PermanentFailure;
-        }
-    };
-    let mut push_frame = match Frame::build_with_version(
-        PROTOCOL_VERSION,
-        FrameType::Push,
-        control_flags(),
-        channel.channel,
-        channel.epoch,
-        0,
-        Vec::new(),
-    ) {
-        Ok(frame) => frame,
-        Err(error) => {
-            log::warn!("subc attach: failed to build shared Push frame: {error}");
-            return PushSendOutcome::PermanentFailure;
-        }
-    };
-    push_frame.header.len = body_len;
-    match try_enqueue_shared_push_frame(writer_tx, metrics, push_frame, body) {
-        WriterEnqueueOutcome::Enqueued => PushSendOutcome::Sent,
-        WriterEnqueueOutcome::Full(_) => PushSendOutcome::Backpressure,
-        WriterEnqueueOutcome::Closed => {
-            log::warn!("subc attach: writer closed while sending Push frame");
-            PushSendOutcome::PermanentFailure
-        }
-    }
-}
-
-fn try_send_push_frame(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    channel: RouteChannel,
-    frame: &PushFrame,
-) -> PushSendOutcome {
-    let body = match serde_json::to_vec(frame) {
-        Ok(body) => body,
-        Err(error) => {
-            log::warn!("subc attach: failed to serialize PushFrame: {error}");
-            return PushSendOutcome::PermanentFailure;
-        }
-    };
-    try_send_push_body(writer_tx, metrics, channel, 0, &body)
-}
-
-fn try_send_bg_stream_frame(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    channel: RouteChannel,
-    sub: &BgSub,
-    ty: FrameType,
-    body: Vec<u8>,
-) -> PushSendOutcome {
-    let frame = match Frame::build_with_version(
-        sub.ver,
-        ty,
-        sub.flags,
-        channel.channel,
-        channel.epoch,
-        sub.corr,
-        body,
-    ) {
-        Ok(frame) => frame,
-        Err(error) => {
-            log::warn!("subc attach: failed to build bg_events stream frame: {error}");
-            return PushSendOutcome::PermanentFailure;
-        }
-    };
-    match try_enqueue_writer_frame(writer_tx, metrics, frame) {
-        WriterEnqueueOutcome::Enqueued => PushSendOutcome::Sent,
-        WriterEnqueueOutcome::Full(_) => PushSendOutcome::Backpressure,
-        WriterEnqueueOutcome::Closed => {
-            log::warn!("subc attach: writer closed while sending bg_events stream frame");
-            PushSendOutcome::PermanentFailure
-        }
-    }
-}
-
-fn try_send_bg_stream_data(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    channel: RouteChannel,
-    sub: &BgSub,
-) -> PushSendOutcome {
-    let body = match serde_json::to_vec(&json!({ "op": "bg_events" })) {
-        Ok(body) => body,
-        Err(error) => {
-            log::warn!("subc attach: failed to serialize bg_events stream payload: {error}");
-            return PushSendOutcome::PermanentFailure;
-        }
-    };
-    try_send_bg_stream_frame(
-        writer_tx,
-        metrics,
-        channel,
-        sub,
-        FrameType::StreamData,
-        body,
-    )
-}
-
-/// The StreamEnd that closes a held bg_events stream on the corr it was opened with.
-pub(super) fn build_bg_stream_end(channel: RouteChannel, sub: &BgSub) -> Result<Frame, SubcError> {
-    Frame::build_with_version(
-        sub.ver,
-        FrameType::StreamEnd,
-        sub.flags,
-        channel.channel,
-        channel.epoch,
-        sub.corr,
-        Vec::new(),
-    )
-    .map_err(SubcError::FrameBuild)
-}
-
-pub(super) async fn send_reliable_bg_stream_end(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    channel: RouteChannel,
-    sub: &BgSub,
-) -> Result<(), SubcError> {
-    let frame = build_bg_stream_end(channel, sub)?;
-    send_reliable_writer_frame(writer_tx, metrics, frame, "bg_events StreamEnd").await
-}
-
-const BG_WAKE_REARM_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
-const BG_WAKE_REARM_MAX_BACKOFF: Duration = Duration::from_secs(30);
-
-fn bg_wake_backoff(nudges_sent: u32) -> Duration {
-    let exponent = nudges_sent.saturating_sub(1).min(5);
-    BG_WAKE_REARM_INITIAL_BACKOFF
-        .saturating_mul(1_u32 << exponent)
-        .min(BG_WAKE_REARM_MAX_BACKOFF)
-}
-
-pub(super) fn emit_bg_event_wakes(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    bg_subs: &HashMap<RouteChannel, BgSub>,
-    bg_wake_pending: &mut BgWakePending,
-) {
-    emit_bg_event_wakes_at(writer_tx, metrics, bg_subs, bg_wake_pending, Instant::now());
-}
-
-fn emit_bg_event_wakes_at(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    bg_subs: &HashMap<RouteChannel, BgSub>,
-    bg_wake_pending: &mut BgWakePending,
-    now: Instant,
-) {
-    // A stream nudge is only a prompt to drain durable state. Keep retry state
-    // until maintenance observes that ack removed every item; plugin-side task-id
-    // dedupe makes a duplicate nudge harmless while closing the lost-frame gap.
-    let pending_channels: Vec<RouteChannel> = bg_wake_pending.keys().copied().collect();
-    for channel in pending_channels {
-        let Some(sub) = bg_subs.get(&channel) else {
-            bg_wake_pending.remove(&channel);
-            continue;
-        };
-        let Some(state) = bg_wake_pending.get_mut(&channel) else {
-            continue;
-        };
-        if now < state.next_nudge_at {
-            continue;
-        }
-        if try_send_bg_stream_data(writer_tx, metrics, channel, sub) != PushSendOutcome::Sent {
-            continue;
-        }
-        metrics.record_bg_nudge_enqueued(&sub.root, &sub.session, channel);
-        if state.nudges_sent > 0 {
-            metrics.record_bg_wake_rearm();
-        }
-        state.nudges_sent = state.nudges_sent.saturating_add(1);
-        state.next_nudge_at = now + bg_wake_backoff(state.nudges_sent);
-    }
-}
-
-/// Always bump the epoch for (root, session) when arming a wake on `channel`,
-/// even if the channel was already present in the pending set. This ensures
-/// that later maintenance logic holding an older epoch value cannot suppress a
-/// wake that was armed after the maintenance snapshot was taken.
-pub(super) fn arm_bg_wake(
-    root: ProjectRootId,
-    session: crate::bash_background::TaskIdentity,
-    channel: RouteChannel,
-    bg_wake_pending: &mut BgWakePending,
-    bg_wake_epoch: &mut HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), u64>,
-    metrics: &DispatchPathMetrics,
-) {
-    metrics.record_bg_arm_hit(&root, &session.session, channel);
-    *bg_wake_epoch.entry((root, session)).or_default() += 1;
-    bg_wake_pending.insert(channel, BgWakeState::armed(Instant::now()));
-}
-
-pub(super) fn clear_stale_bg_wakes_for_empty_sessions(
-    root_id: &ProjectRootId,
-    empty_bg_sessions: &[(crate::bash_background::TaskIdentity, u64)],
-    bg_sub_by_session: &BgSubsBySession,
-    bg_wake_pending: &mut BgWakePending,
-    bg_wake_epoch: &HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), u64>,
-) {
-    for (session, epoch_at_submit) in empty_bg_sessions {
-        let key = (root_id.clone(), session.clone());
-        if bg_wake_epoch.get(&key).copied() == Some(*epoch_at_submit) {
-            if let Some(channels) = bg_sub_by_session.get(&key) {
-                for channel in channels {
-                    bg_wake_pending.remove(channel);
-                }
-            }
-        }
-    }
-}
-
-static RELIABLE_PUSH_EVICTIONS: AtomicU64 = AtomicU64::new(0);
-
-pub(super) fn reliable_push_evictions() -> u64 {
-    RELIABLE_PUSH_EVICTIONS.load(Ordering::Relaxed)
-}
-
-fn bounded_push_back<T>(queue: &mut VecDeque<T>, item: T) -> Option<T> {
-    let evicted = if queue.len() >= PUSH_BUFFER_MAX_PER_KEY {
-        let evicted = queue.pop_front();
-        let total = RELIABLE_PUSH_EVICTIONS
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        // Keep overload observable without logging once per lost notification.
-        if total.is_power_of_two() {
-            log::warn!("subc reliable Push buffer overflow: evicted_total={total}");
-        }
-        evicted
-    } else {
-        None
-    };
-    queue.push_back(item);
-    evicted
-}
-
-fn buffer_push_frame(
-    metrics: &DispatchPathMetrics,
-    push_buffer: &mut PushBuffer,
-    key: ReplayKey,
-    frame: PushFrame,
-) {
-    push_buffer.expire(metrics);
-    completion_buffered(metrics, &key, &frame, "awaiting_matching_route_or_replay");
-    if let Some(evicted) = bounded_push_back(push_buffer.queue(&key), frame) {
-        discard_replay_frame(metrics, &key, evicted, "replay_buffer_eviction");
-    }
-    push_buffer.expire(metrics);
-}
-
-pub(super) fn buffer_retry_frame(
-    metrics: &DispatchPathMetrics,
-    retry_buffer: &mut RetryBuffer,
-    channel: RouteChannel,
-    key: ReplayKey,
-    frame: PushFrame,
-) {
-    completion_buffered(metrics, &key, &frame, "writer_backpressure_or_retry_fifo");
-    metrics.completion_delivery.retry_queued(&key, &frame);
-    if let Some((key, frame)) =
-        bounded_push_back(retry_buffer.entry(channel).or_default(), (key, frame))
-    {
-        metrics.completion_delivery.retry_finished(&key, &frame);
-        completion_dropped(metrics, &key, &frame, "retry_buffer_eviction");
-        metrics.watch_delivery.evicted(key, frame);
-    }
-}
-
-pub(super) fn migrate_retry_buffer_to_push_buffer(
-    metrics: &DispatchPathMetrics,
-    retry_buffer: &mut RetryBuffer,
-    channel: RouteChannel,
-    push_buffer: &mut PushBuffer,
-) -> usize {
-    push_buffer.expire(metrics);
-    let Some(frames) = retry_buffer.remove(&channel) else {
-        return 0;
-    };
-    let migrated = frames.len();
-    for (key, frame) in frames {
-        metrics.completion_delivery.retry_finished(&key, &frame);
-        buffer_push_frame(metrics, push_buffer, key, frame);
-    }
-    migrated
-}
-
-pub(super) fn replay_buffered_push_frames(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    channel: RouteChannel,
-    push_buffer: &mut PushBuffer,
-    key: &ReplayKey,
-    trust: BindTrust,
-    lifecycle_probe: Option<&SubcTestLifecycleProbe>,
-) -> usize {
-    push_buffer.expire(metrics);
-    let runner = super::runner_notices::is_runner(&crate::bash_background::TaskIdentity {
-        principal: key.principal.clone(),
-        harness: key.harness.clone(),
-        session: key.session.clone(),
-    });
-    if runner {
-        if let Some(queue) = push_buffer.get_mut(key) {
-            queue.retain(|frame| matches!(frame, PushFrame::Progress(_)));
-        }
-    }
-    // Tasks saved without launching_identity can still replay within the same
-    // root, harness and session without matching the caller's principal.
-    if trust.allows_bash_observation() && !runner {
-        let legacy_keys: Vec<_> = push_buffer
-            .keys()
-            .filter(|candidate| {
-                candidate.root == key.root
-                    && candidate.harness == key.harness
-                    && candidate.session == key.session
-                    && *candidate != key
-            })
-            .cloned()
-            .collect();
-        for legacy_key in legacy_keys {
-            let Some(queue) = push_buffer.get_mut(&legacy_key) else {
-                continue;
-            };
-            let (legacy, owned): (VecDeque<_>, VecDeque<_>) =
-                std::mem::take(queue).into_iter().partition(|frame| {
-                    frame_is_bash_observation(frame) && frame_task_identity(frame).is_none()
-                });
-            *queue = owned;
-            if queue.is_empty() {
-                push_buffer.remove(&legacy_key);
-            }
-            for frame in legacy {
-                buffer_push_frame(metrics, push_buffer, key.clone(), frame);
-            }
-        }
-    }
-    let mut sent = 0;
-    let remove_empty;
-
-    {
-        let Some(queue) = push_buffer.get_mut(key) else {
-            return 0;
-        };
-
-        while let Some(frame) = queue.pop_front() {
-            if frame_is_bash_observation(&frame) && !trust.allows_bash_observation() {
-                completion_dropped(metrics, key, &frame, "untrusted_replay_route");
-                continue;
-            }
-            match metrics.completion_delivery.prepare(key, &frame) {
-                CompletionSend::Settled => continue,
-                CompletionSend::Hold => {
-                    queue.push_front(frame);
-                    break;
-                }
-                CompletionSend::Send => {}
-            }
-            match try_send_push_frame(writer_tx, metrics, channel, &frame) {
-                PushSendOutcome::Sent => {
-                    sent += 1;
-                    if let Some(task) = completed_task_id(&frame) {
-                        metrics.completion_delivery.offered(key, task, channel);
-                        log::info!("subc completion push: task={task} outcome=replayed key={key:?} route={channel}");
-                    }
-                    if let (Some(probe), Some(task_id), Some(session_id)) = (
-                        lifecycle_probe,
-                        completed_task_id(&frame),
-                        frame_session(&frame),
-                    ) {
-                        probe.reliable_completion_replayed(channel, task_id, session_id);
-                    }
-                }
-                PushSendOutcome::Backpressure => {
-                    queue.push_front(frame);
-                    break;
-                }
-                PushSendOutcome::PermanentFailure => {
-                    completion_dropped(metrics, key, &frame, "permanent_replay_send_failure");
-                    log::warn!(
-                        "subc attach: dropping buffered reliable Push for root {} harness {} session {} after permanent send failure",
-                        key.root.as_path().display(),
-                        key.harness,
-                        key.session
-                    );
-                }
-            }
-        }
-
-        remove_empty = queue.is_empty();
-    }
-
-    if remove_empty {
-        push_buffer.remove(key);
-    }
-
-    sent
-}
-
-fn drain_retry_buffer_for_channel(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    channel: RouteChannel,
-    retry_buffer: &mut RetryBuffer,
-) -> usize {
-    let mut sent = 0;
-    let remove_empty;
-
-    {
-        let Some(queue) = retry_buffer.get_mut(&channel) else {
-            return 0;
-        };
-
-        while let Some((key, frame)) = queue.pop_front() {
-            match metrics.completion_delivery.prepare(&key, &frame) {
-                CompletionSend::Settled => {
-                    metrics.completion_delivery.retry_finished(&key, &frame);
-                    continue;
-                }
-                CompletionSend::Hold => {
-                    queue.push_front((key, frame));
-                    break;
-                }
-                CompletionSend::Send => {}
-            }
-            match try_send_push_frame(writer_tx, metrics, channel, &frame) {
-                PushSendOutcome::Sent => {
-                    sent += 1;
-                    metrics.completion_delivery.retry_finished(&key, &frame);
-                    if let Some(task) = completed_task_id(&frame) {
-                        metrics.completion_delivery.offered(&key, task, channel);
-                        log::info!("subc completion push: task={task} outcome=replayed key={key:?} route={channel} source=retry");
-                    }
-                }
-                PushSendOutcome::Backpressure => {
-                    queue.push_front((key, frame));
-                    break;
-                }
-                PushSendOutcome::PermanentFailure => {
-                    metrics.completion_delivery.retry_finished(&key, &frame);
-                    completion_dropped(metrics, &key, &frame, "permanent_retry_send_failure");
-                    log::warn!(
-                        "subc attach: dropping retry-buffered reliable Push for route {channel} root {} harness {} session {} after permanent send failure",
-                        key.root.as_path().display(),
-                        key.harness,
-                        key.session
-                    );
-                }
-            }
-        }
-
-        remove_empty = queue.is_empty();
-    }
-
-    if remove_empty {
-        retry_buffer.remove(&channel);
-    }
-
-    sent
-}
-
-pub(super) fn drain_retry_buffers_for_bound_routes(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    retry_buffer: &mut RetryBuffer,
-) -> usize {
-    let channels: Vec<RouteChannel> = routes.keys().copied().collect();
-    channels
-        .into_iter()
-        .map(|channel| drain_retry_buffer_for_channel(writer_tx, metrics, channel, retry_buffer))
-        .sum()
-}
-
-fn matching_route_channels(
+fn progress_route(
     routes: &HashMap<RouteChannel, RouteIdentity>,
     root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
     root: &ProjectRootId,
-    frame: &PushFrame,
-) -> Vec<RouteChannel> {
-    if matches!(
-        frame,
-        PushFrame::StatusChanged(_) | PushFrame::ConfigureWarnings(_)
-    ) {
-        return Vec::new();
-    }
-    if let PushFrame::Progress(progress) = frame {
-        let Some(channels) = root_channels.get(root) else {
-            return Vec::new();
-        };
-        let Some(origin) = progress.origin else {
-            return Vec::new();
-        };
-        let route = route_key(origin.channel, origin.epoch);
-        return if channels.contains(&route)
-            && routes
-                .get(&route)
-                .is_some_and(|identity| &identity.root == root)
-        {
-            vec![route]
-        } else {
-            Vec::new()
-        };
-    }
-
-    matching_session_route_channels(
-        routes,
-        root_channels,
-        root,
-        frame_session(frame),
-        frame_is_bash_observation(frame),
-    )
-    .into_iter()
-    .filter(|channel| {
-        if routes
-            .get(channel)
-            .is_some_and(super::runner_notices::runner_route)
-            && frame_is_bash_observation(frame)
-        {
-            return false;
-        }
-        frame_task_identity(frame).is_none_or(|owner| {
-            routes
-                .get(channel)
-                .is_some_and(|route| route.task_identity() == *owner)
-        })
-    })
-    .collect()
-}
-
-fn matching_session_route_channels(
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    root: &ProjectRootId,
-    session: Option<&str>,
-    bash_observation: bool,
-) -> Vec<RouteChannel> {
-    let Some(channels) = root_channels.get(root) else {
-        return Vec::new();
-    };
-    channels
-        .iter()
-        .copied()
-        .filter(|channel| {
-            let Some(identity) = routes.get(channel) else {
-                return !bash_observation && session.is_none();
-            };
-            if bash_observation && !identity.trust.allows_bash_observation() {
-                return false;
-            }
-            match session {
-                Some(session) => identity.session == session,
-                None => true,
-            }
-        })
-        .collect()
-}
-
-fn buffer_detached_reliable_push_frame(
-    metrics: &DispatchPathMetrics,
-    push_buffer: &mut PushBuffer,
-    session_identity: &SessionIdentities,
-    root: &ProjectRootId,
-    frame: &PushFrame,
-    lifecycle_probe: Option<&SubcTestLifecycleProbe>,
-) {
-    let Some(session) = frame_session(frame) else {
-        log::warn!(
-            "subc attach: dropping reliable project-scoped Push for root {} because no route is bound",
-            root.as_path().display()
-        );
-        return;
-    };
-
-    if let Some(owner) = frame_task_identity(frame) {
-        buffer_push_frame(
-            metrics,
-            push_buffer,
-            ReplayKey {
-                root: root.clone(),
-                principal: owner.principal.clone(),
-                harness: owner.harness.clone(),
-                session: owner.session.clone(),
-            },
-            frame.clone(),
-        );
-        if let (Some(probe), Some(task_id)) = (lifecycle_probe, completed_task_id(frame)) {
-            probe.reliable_completion_retained(task_id, session);
-        }
-        return;
-    }
-
-    if let Some((key, trust)) = session_identity.replay_key(root, session) {
-        if frame_is_bash_observation(frame) && !trust.allows_bash_observation() {
-            completion_dropped(metrics, &key, frame, "untrusted_retained_identity");
-            return;
-        }
-        buffer_push_frame(metrics, push_buffer, key, frame.clone());
-        if let (Some(probe), Some(task_id)) = (lifecycle_probe, completed_task_id(frame)) {
-            probe.reliable_completion_retained(task_id, session);
-        }
-    } else {
-        if let Some(task) = completed_task_id(frame) {
-            metrics
-                .completion_delivery
-                .dropped
-                .fetch_add(1, Ordering::Relaxed);
-            metrics.completion_delivery.forget(root, task);
-            log::info!("subc completion push: task={task} outcome=dropped root={} session={session} reason=no_retained_identity", root.as_path().display());
-            log::warn!("subc completion push dropped: task={task} reason=no_retained_identity");
-        }
-        log::warn!(
-            "subc attach: dropping reliable Push for root {} session {} because no retained harness identity is known",
-            root.as_path().display(),
-            session
-        );
-    }
-}
-
-pub fn fan_out_lossy_push_frame(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    root: &ProjectRootId,
-    frame: &PushFrame,
-) -> FanOutResult {
-    if let PushFrame::BashLongRunning(_) = frame {
-        if frame_task_identity(frame).is_some_and(super::runner_notices::is_runner) {
-            if let Some(registry) = metrics.completion_delivery.registry(root) {
-                super::runner_notices::enqueue(registry, frame.clone());
-            }
-            return FanOutResult::default();
-        }
-    }
-    if !metrics.test_legacy_route_edge.load(Ordering::Relaxed)
-        && !matches!(frame, PushFrame::Progress(_))
-    {
-        return FanOutResult::default();
-    }
-    let matching_channels = matching_route_channels(routes, root_channels, root, frame);
-    let matched_channels = matching_channels.len();
-    if matched_channels == 0 {
-        return FanOutResult::default();
-    }
-
-    if let PushFrame::Progress(progress) = frame {
-        return FanOutResult {
-            matched_channels,
-            sent_frames: send_progress_chunks(writer_tx, metrics, matching_channels[0], progress),
-        };
-    }
-
-    let body = match serde_json::to_vec(frame) {
-        Ok(body) => body,
-        Err(error) => {
-            log::warn!("subc attach: failed to serialize PushFrame for fan-out: {error}");
-            return FanOutResult {
-                matched_channels,
-                sent_frames: 0,
-            };
-        }
-    };
-
-    // Route headers differ, but every recipient can retain the one serialized body.
-    let body = Arc::new(body);
-    let sent_frames = matching_channels
-        .into_iter()
-        .filter(|&channel| {
-            matches!(
-                try_send_shared_push_body(writer_tx, metrics, channel, Arc::clone(&body)),
-                PushSendOutcome::Sent
-            )
-        })
-        .count();
-
-    FanOutResult {
-        matched_channels,
-        sent_frames,
-    }
+    progress: &crate::protocol::ProgressFrame,
+) -> Option<RouteChannel> {
+    let origin = progress.origin?;
+    let route = route_key(origin.channel, origin.epoch);
+    (root_channels.get(root)?.contains(&route) && &routes.get(&route)?.root == root)
+        .then_some(route)
 }
 
 /// Bound the complete JSON body, not just raw text: some control characters
@@ -1724,112 +538,14 @@ fn send_progress_chunks(
     sent
 }
 
-pub fn fan_out_reliable_push_frame(
-    writer_tx: &WriterSender,
+pub(super) fn process_reliable_push_frame(
     metrics: &DispatchPathMetrics,
     routes: &HashMap<RouteChannel, RouteIdentity>,
-    root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    session_identity: &SessionIdentities,
-    retry_buffer: &mut RetryBuffer,
-    push_buffer: &mut PushBuffer,
-    root: &ProjectRootId,
-    frame: &PushFrame,
-    lifecycle_probe: Option<&SubcTestLifecycleProbe>,
-) -> FanOutResult {
-    let matching_channels = matching_route_channels(routes, root_channels, root, frame);
-    let matched_channels = matching_channels.len();
-    if matched_channels == 0 {
-        buffer_detached_reliable_push_frame(
-            metrics,
-            push_buffer,
-            session_identity,
-            root,
-            frame,
-            lifecycle_probe,
-        );
-        return FanOutResult::default();
-    }
-
-    let mut sent_frames = 0;
-    for channel in matching_channels {
-        let Some(identity) = routes.get(&channel) else {
-            log::warn!(
-                "subc attach: dropping reliable Push for stale route channel {channel} with no route identity"
-            );
-            continue;
-        };
-        let key = ReplayKey::from_identity(identity);
-
-        match metrics.completion_delivery.prepare(&key, frame) {
-            CompletionSend::Settled => continue,
-            CompletionSend::Hold => {
-                buffer_push_frame(metrics, push_buffer, key, frame.clone());
-                break;
-            }
-            CompletionSend::Send => {}
-        }
-
-        if retry_buffer
-            .get(&channel)
-            .is_some_and(|queue| !queue.is_empty())
-        {
-            buffer_retry_frame(metrics, retry_buffer, channel, key, frame.clone());
-            continue;
-        }
-
-        match try_send_push_frame(writer_tx, metrics, channel, frame) {
-            PushSendOutcome::Sent => {
-                sent_frames += 1;
-                if let Some(task) = completed_task_id(frame) {
-                    metrics.completion_delivery.offered(&key, task, channel);
-                }
-            }
-            PushSendOutcome::Backpressure => {
-                buffer_retry_frame(metrics, retry_buffer, channel, key, frame.clone());
-            }
-            PushSendOutcome::PermanentFailure => {
-                completion_dropped(metrics, &key, frame, "permanent_live_send_failure");
-                log::warn!(
-                    "subc attach: dropping reliable Push for route {channel} root {} harness {} session {} after permanent send failure",
-                    key.root.as_path().display(),
-                    key.harness,
-                    key.session
-                );
-            }
-        }
-    }
-
-    if sent_frames > 0 {
-        if let Some(task) = completed_task_id(frame) {
-            log::info!("subc completion push: task={task} outcome=sent routes={sent_frames} matched={matched_channels} root={} owner={:?}", root.as_path().display(), frame_task_identity(frame));
-        }
-    }
-
-    FanOutResult {
-        matched_channels,
-        sent_frames,
-    }
-}
-
-pub fn process_reliable_push_frame(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    session_identity: &SessionIdentities,
-    retry_buffer: &mut RetryBuffer,
-    push_buffer: &mut PushBuffer,
-    completed_tasks: &mut CompletedTaskIds,
     root: ProjectRootId,
     frame: PushFrame,
-    lifecycle_probe: Option<&SubcTestLifecycleProbe>,
-) -> Option<(
-    ProjectRootId,
-    String,
-    Option<crate::bash_background::TaskIdentity>,
-)> {
+) {
     if let PushFrame::ConfigureWarnings(warning) = &frame {
-        // Runner warnings go through session.send, not the old configure-warning Push.
+        // Send a root-wide warning to each bound runner when no session is named.
         for route in routes.values().filter(|route| {
             route.root == root
                 && super::runner_notices::runner_route(route)
@@ -1840,26 +556,19 @@ pub fn process_reliable_push_frame(
         }) {
             super::runner_notices::warning(route, &root, warning);
         }
-        return None;
+        return;
     }
-    let durable_bg_session = durable_bg_session_key(&root, &frame);
     if frame_task_identity(&frame).is_some_and(super::runner_notices::is_runner) {
         let task = completed_task_id(&frame).map(str::to_string);
         if let Some(owner) =
             frame_task_identity(&frame).filter(|owner| super::runner_notices::retired(owner))
         {
             if let Some(task) = &task {
-                let key = ReplayKey {
-                    root: root.clone(),
-                    principal: owner.principal.clone(),
-                    harness: owner.harness.clone(),
-                    session: owner.session.clone(),
-                };
-                if metrics.completion_delivery.settle(&key, task) {
+                if metrics.completion_delivery.settle(&root, owner, task) {
                     log::info!("runner notice task={task} delivered-as-unsendable: thalamus-pi was retired");
                 }
             }
-            return None;
+            return;
         }
         if let Some(registry) = metrics.completion_delivery.registry(&root) {
             if !task
@@ -1875,186 +584,36 @@ pub fn process_reliable_push_frame(
                 "a runner notice wasn't sent because its project isn't known"
             );
         }
-        return None;
-    }
-    // Runner notices consume the internal event above. Production routes do
-    // not receive the old completion or watch pushes.
-    if !metrics.test_legacy_route_edge.load(Ordering::Relaxed) {
-        return None;
-    }
-    if let Some(task_id) = completed_task_id(&frame) {
-        completed_tasks.remember(task_id);
-        if !metrics.completion_delivery.admit(&root, task_id) {
-            log::info!("subc completion push: task={task_id} outcome=deduplicated root={} reason=already_queued_or_live_recipient", root.as_path().display());
-            return durable_bg_session;
-        }
-        // A root with no open routes need not run maintenance until a caller
-        // reconnects. Count its pending task as soon as the completion arrives.
-        if let Some(session) = frame_session(&frame) {
-            metrics
-                .completion_delivery
-                .unacked
-                .lock()
-                .unwrap()
-                .entry(root.clone())
-                .or_default()
-                .entry(session.into())
-                .or_default()
-                .insert(task_id.into());
-        }
-    }
-    let _ = fan_out_reliable_push_frame(
-        writer_tx,
-        metrics,
-        routes,
-        root_channels,
-        session_identity,
-        retry_buffer,
-        push_buffer,
-        &root,
-        &frame,
-        lifecycle_probe,
-    );
-    durable_bg_session
-}
-
-fn arm_durable_bg_wake(
-    metrics: &DispatchPathMetrics,
-    bg_sub_by_session: &BgSubsBySession,
-    bg_wake_pending: &mut BgWakePending,
-    bg_wake_epoch: &mut HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), u64>,
-    root: ProjectRootId,
-    session: String,
-    owner: Option<crate::bash_background::TaskIdentity>,
-) {
-    let mut matched = false;
-    for ((sub_root, identity), channels) in bg_sub_by_session {
-        if sub_root != &root
-            || identity.session != session
-            || owner.as_ref().is_some_and(|owner| owner != identity)
-        {
-            continue;
-        }
-        matched = true;
-        *bg_wake_epoch
-            .entry((root.clone(), identity.clone()))
-            .or_default() += 1;
-        for channel in channels {
-            metrics.record_bg_arm_hit(&root, &session, *channel);
-            bg_wake_pending.insert(*channel, BgWakeState::armed(Instant::now()));
-        }
-    }
-    if !matched {
-        let live_root_subscriptions = bg_sub_by_session
-            .keys()
-            .filter(|(sub_root, _)| sub_root == &root)
-            .count();
-        metrics.record_bg_arm_miss(&root, &session, live_root_subscriptions);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn process_reliable_push_and_arm_bg_wake(
-    writer_tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    session_identity: &SessionIdentities,
-    retry_buffer: &mut RetryBuffer,
-    push_buffer: &mut PushBuffer,
-    completed_tasks: &mut CompletedTaskIds,
-    bg_sub_by_session: &BgSubsBySession,
-    bg_wake_pending: &mut BgWakePending,
-    bg_wake_epoch: &mut HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), u64>,
-    root: ProjectRootId,
-    frame: PushFrame,
-    lifecycle_probe: Option<&SubcTestLifecycleProbe>,
-) {
-    if let Some((root, session, owner)) = process_reliable_push_frame(
-        writer_tx,
-        metrics,
-        routes,
-        root_channels,
-        session_identity,
-        retry_buffer,
-        push_buffer,
-        completed_tasks,
-        root,
-        frame,
-        lifecycle_probe,
-    ) {
-        arm_durable_bg_wake(
-            metrics,
-            bg_sub_by_session,
-            bg_wake_pending,
-            bg_wake_epoch,
-            root,
-            session,
-            owner,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) fn drain_reliable_push_turn(
-    writer_tx: &WriterSender,
     metrics: &DispatchPathMetrics,
     routes: &HashMap<RouteChannel, RouteIdentity>,
-    root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    session_identity: &SessionIdentities,
-    retry_buffer: &mut RetryBuffer,
-    push_buffer: &mut PushBuffer,
-    completed_tasks: &mut CompletedTaskIds,
-    bg_sub_by_session: &BgSubsBySession,
-    bg_wake_pending: &mut BgWakePending,
-    bg_wake_epoch: &mut HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), u64>,
     reliable_rx: &mut mpsc::Receiver<PushEnvelope>,
     first: Option<PushEnvelope>,
-    lifecycle_probe: Option<&SubcTestLifecycleProbe>,
+) -> (usize, bool) {
+    drain_reliable_batch(metrics, reliable_rx, first, |root, frame| {
+        process_reliable_push_frame(metrics, routes, root, frame);
+    })
+}
+
+fn drain_reliable_batch(
+    metrics: &DispatchPathMetrics,
+    reliable_rx: &mut mpsc::Receiver<PushEnvelope>,
+    first: Option<PushEnvelope>,
+    mut process: impl FnMut(ProjectRootId, PushFrame),
 ) -> (usize, bool) {
     let mut processed = 0;
-
-    if let Some((root, frame)) = first {
-        process_reliable_push_and_arm_bg_wake(
-            writer_tx,
-            metrics,
-            routes,
-            root_channels,
-            session_identity,
-            retry_buffer,
-            push_buffer,
-            completed_tasks,
-            bg_sub_by_session,
-            bg_wake_pending,
-            bg_wake_epoch,
-            root,
-            frame,
-            lifecycle_probe,
-        );
+    for (root, frame) in first
+        .into_iter()
+        .chain(std::iter::from_fn(|| reliable_rx.try_recv().ok()))
+    {
+        process(root, frame);
         processed += 1;
-    }
-
-    while processed < RELIABLE_PUSH_DRAIN_BUDGET {
-        let Ok((root, frame)) = reliable_rx.try_recv() else {
-            return (processed, false);
-        };
-        process_reliable_push_and_arm_bg_wake(
-            writer_tx,
-            metrics,
-            routes,
-            root_channels,
-            session_identity,
-            retry_buffer,
-            push_buffer,
-            completed_tasks,
-            bg_sub_by_session,
-            bg_wake_pending,
-            bg_wake_epoch,
-            root,
-            frame,
-            lifecycle_probe,
-        );
-        processed += 1;
+        if processed == RELIABLE_PUSH_DRAIN_BUDGET {
+            break;
+        }
     }
 
     let deferred = !reliable_rx.is_empty();
@@ -2067,33 +626,8 @@ pub(super) fn drain_reliable_push_turn(
     (processed, deferred)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn recover_reliable_ingress(
-    writer: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    executor: &Executor,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    identities: &SessionIdentities,
-    retry: &mut RetryBuffer,
-    buffered: &mut PushBuffer,
-    completed: &mut CompletedTaskIds,
-    subscriptions: &BgSubsBySession,
-    wakes: &mut BgWakePending,
-    wake_epochs: &mut HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), u64>,
-    probe: Option<&SubcTestLifecycleProbe>,
-) {
+pub(super) fn recover_reliable_ingress(metrics: &DispatchPathMetrics, executor: &Executor) {
     let ingress = &metrics.completion_delivery.ingress;
-    if ingress.watches_missed.swap(false, Ordering::AcqRel) {
-        // Watch subscribers pull their own authenticated pending state. A
-        // broadcast wake needs no overflow map of sessions or match payloads.
-        for (key, channels) in subscriptions {
-            *wake_epochs.entry(key.clone()).or_default() += 1;
-            for channel in channels {
-                wakes.insert(*channel, BgWakeState::armed(Instant::now()));
-            }
-        }
-    }
     if !ingress.completions_missed.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -2104,24 +638,7 @@ pub(super) fn recover_reliable_ingress(
     let registries = actors
         .iter()
         .map(|(root, ctx)| (root, ctx.bash_background()));
-    recover_ingress_completions(registries, metrics, |root, frame| {
-        process_reliable_push_and_arm_bg_wake(
-            writer,
-            metrics,
-            routes,
-            root_channels,
-            identities,
-            retry,
-            buffered,
-            completed,
-            subscriptions,
-            wakes,
-            wake_epochs,
-            root,
-            frame,
-            probe,
-        );
-    });
+    recover_ingress_completions(registries, metrics);
 }
 
 fn recover_ingress_completions<'a>(
@@ -2132,7 +649,6 @@ fn recover_ingress_completions<'a>(
         ),
     >,
     metrics: &DispatchPathMetrics,
-    mut push: impl FnMut(ProjectRootId, PushFrame),
 ) {
     let ingress = &metrics.completion_delivery.ingress;
     let mut budget = RELIABLE_PUSH_DRAIN_BUDGET;
@@ -2152,29 +668,19 @@ fn recover_ingress_completions<'a>(
                 if super::runner_notices::retired(owner) {
                     metrics
                         .completion_delivery
-                        .registries
-                        .lock()
-                        .unwrap()
-                        .insert(root.clone(), registry.clone());
-                    let key = ReplayKey {
-                        root: root.clone(),
-                        principal: owner.principal.clone(),
-                        harness: owner.harness.clone(),
-                        session: owner.session.clone(),
-                    };
+                        .keep_registry(root.clone(), registry);
                     metrics
                         .completion_delivery
                         .is_settled(root, &completion.task_id)
                         || metrics
                             .completion_delivery
-                            .settle(&key, &completion.task_id)
+                            .settle(root, owner, &completion.task_id)
                 } else {
                     // Runner delivery can address the recorded owner without a
                     // live route. Keep the marker if its scheduler is full.
                     super::runner_notices::enqueue(registry.clone(), completion.into_push_frame())
                 }
             } else {
-                push(root.clone(), completion.into_push_frame());
                 true
             };
             if offered {
@@ -2195,29 +701,31 @@ pub(super) fn process_lossy_push_frame(
     metrics: &DispatchPathMetrics,
     routes: &HashMap<RouteChannel, RouteIdentity>,
     root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    completed_tasks: &CompletedTaskIds,
     root: ProjectRootId,
     frame: PushFrame,
 ) {
-    // An inline result can finish a task without a completion Push reaching
-    // this connection. Check the registry before sending a queued reminder.
-    if should_drop_lossy_push(completed_tasks, &frame)
-        || long_running_task_id(&frame).is_some_and(|task_id| {
-            metrics
-                .completion_delivery
-                .registry(&root)
-                .is_some_and(|registry| registry.task_has_published_terminal(task_id))
-        })
-    {
-        if let Some(task_id) = long_running_task_id(&frame) {
-            log::debug!(
-                "subc attach: dropping stale BashLongRunning Push for completed task {task_id}"
-            );
+    match &frame {
+        PushFrame::Progress(progress) => {
+            if let Some(route) = progress_route(routes, root_channels, &root, progress) {
+                send_progress_chunks(writer_tx, metrics, route, progress);
+            }
         }
-        return;
+        PushFrame::BashLongRunning(reminder) => {
+            if reminder
+                .launching_identity
+                .as_ref()
+                .is_some_and(super::runner_notices::is_runner)
+            {
+                if let Some(registry) = metrics.completion_delivery.registry(&root) {
+                    // An inline result can publish a terminal before a queued reminder is handled.
+                    if !registry.task_has_published_terminal(&reminder.task_id) {
+                        super::runner_notices::enqueue(registry, frame);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
-
-    let _ = fan_out_lossy_push_frame(writer_tx, metrics, routes, root_channels, &root, &frame);
 }
 
 #[cfg(test)]
@@ -2226,19 +734,10 @@ pub(super) fn process_lossy_push_batch(
     metrics: &DispatchPathMetrics,
     routes: &HashMap<RouteChannel, RouteIdentity>,
     root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    completed_tasks: &CompletedTaskIds,
     batch: Vec<PushEnvelope>,
 ) {
     for (root, frame) in coalesce_push_batch(batch) {
-        process_lossy_push_frame(
-            writer_tx,
-            metrics,
-            routes,
-            root_channels,
-            completed_tasks,
-            root,
-            frame,
-        );
+        process_lossy_push_frame(writer_tx, metrics, routes, root_channels, root, frame);
     }
 }
 
@@ -2247,7 +746,6 @@ pub fn process_lossy_push_envelope_batch(
     metrics: &DispatchPathMetrics,
     routes: &HashMap<RouteChannel, RouteIdentity>,
     root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    completed_tasks: &CompletedTaskIds,
     mut batch: Vec<LossyPushEnvelope>,
 ) {
     batch.sort_by_key(|(order, _, _)| *order);
@@ -2257,15 +755,7 @@ pub fn process_lossy_push_envelope_batch(
             .map(|(_, root, frame)| (root, frame))
             .collect(),
     ) {
-        process_lossy_push_frame(
-            writer_tx,
-            metrics,
-            routes,
-            root_channels,
-            completed_tasks,
-            root,
-            frame,
-        );
+        process_lossy_push_frame(writer_tx, metrics, routes, root_channels, root, frame);
     }
 }
 
@@ -2285,7 +775,6 @@ mod completion_recovery_tests;
 mod tests {
     use super::super::test_support::*;
     use super::*;
-    use crate::protocol::{BashLongRunningFrame, BashPatternMatchFrame};
 
     /// Delay command exit until its background-launch reply has been received.
     /// A terminal launch reply includes command output and acknowledges the task,
@@ -2335,320 +824,6 @@ mod tests {
             *bound_harness = harness.to_string();
         }
         route
-    }
-
-    #[test]
-    fn production_push_edge_keeps_progress_but_suppresses_old_route_fanout() {
-        let (_dir, root) = test_root("production-push-edge");
-        let channel = route_key(1, 7);
-        let routes = HashMap::from([(channel, caller_route(&root, "direct", "opencode"))]);
-        let roots = HashMap::from([(root.clone(), HashSet::from([channel]))]);
-        let metrics = DispatchPathMetrics::new();
-        metrics
-            .test_legacy_route_edge
-            .store(false, Ordering::Relaxed);
-        let (writer, mut rx) = mpsc::channel(16);
-        let mut retry = RetryBuffer::default();
-        let mut retained = PushBuffer::default();
-        let mut completed = CompletedTaskIds::default();
-        for frame in [
-            completion_frame_with_session("task", "moved-session"),
-            pattern_match_frame("moved-session"),
-            configure_warnings_frame(Some("moved-session")),
-        ] {
-            assert_eq!(
-                matching_route_channels(&routes, &roots, &root, &frame),
-                if matches!(frame, PushFrame::ConfigureWarnings(_)) {
-                    Vec::new()
-                } else {
-                    vec![channel]
-                }
-            );
-            assert!(process_reliable_push_frame(
-                &writer,
-                &metrics,
-                &routes,
-                &roots,
-                &SessionIdentities::default(),
-                &mut retry,
-                &mut retained,
-                &mut completed,
-                root.clone(),
-                frame,
-                None,
-            )
-            .is_none());
-        }
-        process_lossy_push_envelope_batch(
-            &writer,
-            &metrics,
-            &routes,
-            &roots,
-            &completed,
-            vec![
-                (
-                    1,
-                    root.clone(),
-                    long_running_frame_with_session("task", "moved-session", 42),
-                ),
-                (
-                    2,
-                    root.clone(),
-                    PushFrame::StatusChanged(crate::protocol::StatusChangedFrame::new(
-                        None,
-                        json!({}),
-                    )),
-                ),
-            ],
-        );
-        assert!(rx.try_recv().is_err());
-        assert!(retained.iter().next().is_none());
-
-        let progress = originated_progress("still sent");
-        assert_eq!(
-            fan_out_lossy_push_frame(&writer, &metrics, &routes, &roots, &root, &progress)
-                .sent_frames,
-            1
-        );
-        assert_eq!(rx.try_recv().unwrap().header.ty, FrameType::Push);
-    }
-
-    #[test]
-    fn retired_broadcasts_match_no_route_and_bash_frames_skip_runner_routes() {
-        let (_dir, root) = test_root("runner-frame-cutover");
-        let runner = caller_route(&root, "reserved:broca", "broca");
-        let plugin = caller_route(&root, "direct", "opencode");
-        let pi = caller_route(&root, "direct", "pi");
-        let routes = HashMap::from([
-            (route_key(1, 1), runner.clone()),
-            (route_key(2, 1), plugin.clone()),
-            (route_key(3, 1), pi),
-        ]);
-        let roots = HashMap::from([(
-            root.clone(),
-            HashSet::from([route_key(1, 1), route_key(2, 1), route_key(3, 1)]),
-        )]);
-        for frame in [
-            PushFrame::StatusChanged(crate::protocol::StatusChangedFrame::new(None, json!({}))),
-            PushFrame::ConfigureWarnings(crate::protocol::ConfigureWarningsFrame::new(
-                root.as_path().display().to_string(),
-                vec![],
-            )),
-        ] {
-            assert!(matching_route_channels(&routes, &roots, &root, &frame).is_empty());
-        }
-        let mut frame = completion_frame_with_session("owned-task", "moved-session");
-        if let PushFrame::BashCompleted(frame) = &mut frame {
-            frame.launching_identity = Some(runner.task_identity());
-        }
-        assert!(matching_route_channels(&routes, &roots, &root, &frame).is_empty());
-        if let PushFrame::BashCompleted(frame) = &mut frame {
-            frame.launching_identity = Some(plugin.task_identity());
-        }
-        assert_eq!(
-            matching_route_channels(&routes, &roots, &root, &frame),
-            vec![route_key(2, 1)]
-        );
-    }
-
-    fn assert_task_notice_isolation(other_principal: &str, other_harness: &str) {
-        let (_dir, root) = test_root("task-notice-caller-root");
-        let owner = caller_route(&root, "direct", "opencode");
-        let other = caller_route(&root, other_principal, other_harness);
-        let owner_channel = route_key(1, 1);
-        let other_channel = route_key(2, 1);
-        let routes = HashMap::from([
-            (owner_channel, owner.clone()),
-            (other_channel, other.clone()),
-        ]);
-        let root_channels =
-            HashMap::from([(root.clone(), HashSet::from([owner_channel, other_channel]))]);
-        let subscriptions = HashMap::from([
-            (
-                (root.clone(), owner.task_identity()),
-                HashSet::from([owner_channel]),
-            ),
-            (
-                (root.clone(), other.task_identity()),
-                HashSet::from([other_channel]),
-            ),
-        ]);
-        let metrics = DispatchPathMetrics::new();
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(16);
-        let mut retry = RetryBuffer::new();
-        let mut buffered = PushBuffer::default();
-        let mut completed = CompletedTaskIds::default();
-        let mut pending = BgWakePending::new();
-        let mut epochs = HashMap::new();
-        let mut completion = completion_frame_with_session("owned-task", "moved-session");
-        if let PushFrame::BashCompleted(frame) = &mut completion {
-            frame.launching_identity = Some(owner.task_identity());
-        }
-        let mut pattern = BashPatternMatchFrame::new(
-            "owned-task",
-            "moved-session",
-            "watch",
-            "ready",
-            1,
-            "ready",
-            true,
-        );
-        pattern.launching_identity = Some(owner.task_identity());
-        for frame in [completion.clone(), PushFrame::BashPatternMatch(pattern)] {
-            process_reliable_push_and_arm_bg_wake(
-                &writer_tx,
-                &metrics,
-                &routes,
-                &root_channels,
-                &SessionIdentities::default(),
-                &mut retry,
-                &mut buffered,
-                &mut completed,
-                &subscriptions,
-                &mut pending,
-                &mut epochs,
-                root.clone(),
-                frame,
-                None,
-            );
-            assert_eq!(writer_rx.try_recv().unwrap().header.channel, 1);
-            assert!(writer_rx.try_recv().is_err());
-            assert_eq!(
-                pending.keys().copied().collect::<HashSet<_>>(),
-                HashSet::from([owner_channel])
-            );
-        }
-        let bg_subs = HashMap::from([
-            (
-                owner_channel,
-                BgSub {
-                    corr: 11,
-                    ver: PROTOCOL_VERSION,
-                    flags: control_flags(),
-                    root: root.clone(),
-                    session: "moved-session".into(),
-                },
-            ),
-            (
-                other_channel,
-                BgSub {
-                    corr: 22,
-                    ver: PROTOCOL_VERSION,
-                    flags: control_flags(),
-                    root: root.clone(),
-                    session: "moved-session".into(),
-                },
-            ),
-        ]);
-        emit_bg_event_wakes(&writer_tx, &metrics, &bg_subs, &mut pending);
-        let nudge = writer_rx.try_recv().unwrap();
-        assert_eq!((nudge.header.channel, nudge.header.corr), (1, 11));
-        assert!(writer_rx.try_recv().is_err());
-
-        let mut long = BashLongRunningFrame::new("owned-task", "moved-session", "sleep", 100);
-        long.launching_identity = Some(owner.task_identity());
-        let result = fan_out_lossy_push_frame(
-            &writer_tx,
-            &metrics,
-            &routes,
-            &root_channels,
-            &root,
-            &PushFrame::BashLongRunning(long),
-        );
-        assert_eq!(result.sent_frames, 1);
-        assert_eq!(writer_rx.try_recv().unwrap().header.channel, 1);
-        assert!(writer_rx.try_recv().is_err());
-
-        // The owner disconnects while the other consumer stays bound. Retain the
-        // next command's notice by its launch identity, not the last route using
-        // the session id. The earlier completion was already delivered.
-        let mut completion = completion_frame_with_session("detached-task", "moved-session");
-        if let PushFrame::BashCompleted(frame) = &mut completion {
-            frame.launching_identity = Some(owner.task_identity());
-        }
-        let detached_routes = HashMap::from([(other_channel, other.clone())]);
-        let detached_channels = HashMap::from([(root.clone(), HashSet::from([other_channel]))]);
-        fan_out_reliable_push_frame(
-            &writer_tx,
-            &metrics,
-            &detached_routes,
-            &detached_channels,
-            &SessionIdentities::default(),
-            &mut retry,
-            &mut buffered,
-            &root,
-            &completion,
-            None,
-        );
-        assert!(writer_rx.try_recv().is_err());
-        assert_eq!(
-            replay_buffered_push_frames(
-                &writer_tx,
-                &metrics,
-                other_channel,
-                &mut buffered,
-                &ReplayKey::from_identity(&other),
-                BindTrust::FirstParty,
-                None
-            ),
-            0
-        );
-        let reconnect = caller_route(&root, "direct", "opencode");
-        assert_eq!(
-            replay_buffered_push_frames(
-                &writer_tx,
-                &metrics,
-                route_key(3, 9),
-                &mut buffered,
-                &ReplayKey::from_identity(&reconnect),
-                BindTrust::FirstParty,
-                None
-            ),
-            1
-        );
-        let replay = writer_rx.try_recv().unwrap();
-        assert_eq!((replay.header.channel, replay.header.epoch), (3, 9));
-        assert_eq!(
-            push_frame_task_id(&replay).as_deref(),
-            Some("detached-task")
-        );
-        assert!(writer_rx.try_recv().is_err());
-        assert!(buffered.queues_for_test().is_empty());
-
-        if other_harness == "opencode" {
-            buffer_push_frame(
-                &metrics,
-                &mut buffered,
-                ReplayKey::from_identity(&other),
-                completion_frame_with_session("legacy-task", "moved-session"),
-            );
-            assert_eq!(
-                replay_buffered_push_frames(
-                    &writer_tx,
-                    &metrics,
-                    route_key(3, 9),
-                    &mut buffered,
-                    &ReplayKey::from_identity(&reconnect),
-                    BindTrust::FirstParty,
-                    None
-                ),
-                1
-            );
-            assert_eq!(
-                push_frame_task_id(&writer_rx.try_recv().unwrap()).as_deref(),
-                Some("legacy-task")
-            );
-        }
-    }
-
-    #[test]
-    fn plugin_task_notices_isolate_principals_and_reconnect() {
-        assert_task_notice_isolation("reserved:prefrontal-core", "opencode");
-    }
-
-    #[test]
-    fn plugin_task_notices_isolate_harnesses_and_reconnect() {
-        assert_task_notice_isolation("reserved:thalamus-harness", "opencode2");
     }
 
     #[tokio::test]
@@ -2828,37 +1003,19 @@ mod tests {
             "reserved:prefrontal-core"
         );
 
-        let root_channels = HashMap::from([(
-            root.clone(),
-            HashSet::from([route_key(1, 1), route_key(9, 1)]),
-        )]);
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(4);
-        let result = fan_out_reliable_push_frame(
-            &writer_tx,
-            &DispatchPathMetrics::new(),
-            &routes,
-            &root_channels,
-            &SessionIdentities::default(),
-            &mut RetryBuffer::new(),
-            &mut PushBuffer::default(),
-            &root,
-            &completion,
-            None,
-        );
-        assert_eq!(result.matched_channels, 0);
-        assert_eq!(result.sent_frames, 0);
         let notice_metadata = ctx
             .bash_background()
             .notice_metadata(&task_id)
             .expect("notice task must remain registered");
         assert!(
             !notice_metadata.completion_delivered,
-            "fan-out consumed completion before notice offer"
+            "completion must remain pending until runner notice delivery"
         );
-        assert!(super::super::runner_notices::enqueue(
-            ctx.bash_background().clone(),
-            completion
-        ));
+        let metrics = DispatchPathMetrics::new();
+        metrics
+            .completion_delivery
+            .keep_registry(root.clone(), ctx.bash_background());
+        process_reliable_push_frame(&metrics, &routes, root, completion);
         let notice = capture
             .receiver
             .recv_timeout(Duration::from_secs(30))
@@ -2867,10 +1024,6 @@ mod tests {
         assert_eq!(
             notice.request["params"]["send_id"],
             format!("aft:bash:{task_id}")
-        );
-        assert!(
-            writer_rx.try_recv().is_err(),
-            "neither the head nor run tool route receives a completion frame"
         );
         ctx.bash_background().shutdown();
     }
@@ -2916,21 +1069,13 @@ mod tests {
         let (_dir, root) = test_root("subc-progress-origin");
         let (routes, roots) = progress_routes(&root, 2);
         let (tx, mut rx) = mpsc::channel(8);
-        let result = fan_out_lossy_push_frame(
+        process_lossy_push_frame(
             &tx,
             &DispatchPathMetrics::new(),
             &routes,
             &roots,
-            &root,
-            &originated_progress("private output"),
-        );
-        assert_eq!(
-            result.sent_frames, 1,
-            "progress must not broadcast to sibling routes"
-        );
-        assert_eq!(
-            result.matched_channels, 1,
-            "only the originating route may match"
+            root,
+            originated_progress("private output"),
         );
         let frame = rx.try_recv().unwrap();
         assert_eq!(frame.header.channel, 1);
@@ -2954,7 +1099,6 @@ mod tests {
             &DispatchPathMetrics::new(),
             &routes,
             &roots,
-            &CompletedTaskIds::default(),
             vec![(root, originated_progress(&chunk))],
         );
         let mut received = String::new();
@@ -2987,7 +1131,6 @@ mod tests {
             &DispatchPathMetrics::new(),
             &routes,
             &roots,
-            &CompletedTaskIds::default(),
             vec![(root, originated_progress(&chunk))],
         );
         let mut output_bytes = 0;
@@ -3015,36 +1158,33 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let metrics = DispatchPathMetrics::new();
         let unscoped = progress_frame("request-a", ProgressKind::Stdout, "unscoped");
-        assert_eq!(
-            fan_out_lossy_push_frame(&tx, &metrics, &routes, &roots, &root, &unscoped).sent_frames,
-            0
+        process_lossy_push_frame(&tx, &metrics, &routes, &roots, root.clone(), unscoped);
+        assert!(
+            rx.try_recv().is_err(),
+            "unscoped progress stays off the wire"
         );
         routes.remove(&route_key(1, 7));
-        assert_eq!(
-            fan_out_lossy_push_frame(
-                &tx,
-                &metrics,
-                &routes,
-                &roots,
-                &root,
-                &originated_progress("gone")
-            )
-            .sent_frames,
-            0
+        process_lossy_push_frame(
+            &tx,
+            &metrics,
+            &routes,
+            &roots,
+            root.clone(),
+            originated_progress("gone"),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "detached progress stays off the wire"
         );
         routes.insert(route_key(1, 8), route_identity(&root, "same-session"));
         roots.get_mut(&root).unwrap().insert(route_key(1, 8));
-        assert_eq!(
-            fan_out_lossy_push_frame(
-                &tx,
-                &metrics,
-                &routes,
-                &roots,
-                &root,
-                &originated_progress("old epoch")
-            )
-            .sent_frames,
-            0
+        process_lossy_push_frame(
+            &tx,
+            &metrics,
+            &routes,
+            &roots,
+            root,
+            originated_progress("old epoch"),
         );
         assert!(rx.try_recv().is_err());
     }
@@ -3072,138 +1212,61 @@ mod tests {
         assert_eq!(chunks, ["b", "new a"]);
     }
 
-    #[tokio::test]
-    async fn bg_stream_end_waits_for_writer_capacity_instead_of_dropping() {
-        let metrics = Arc::new(DispatchPathMetrics::new());
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(1);
-        let blocker = Frame::build(FrameType::Ping, control_flags(), 0, 0, 1, Vec::new())
-            .expect("build blocker frame");
-        assert!(try_enqueue_writer_frame(&writer_tx, &metrics, blocker).is_enqueued());
-
-        let send_tx = writer_tx.clone();
-        let send_metrics = Arc::clone(&metrics);
-        let send = tokio::spawn(async move {
-            send_reliable_bg_stream_end(
-                &send_tx,
-                &send_metrics,
-                route_key(7, 3),
-                &BgSub {
-                    corr: 41,
-                    ver: PROTOCOL_VERSION,
-                    flags: control_flags(),
-                    root: test_root("bg-stream-end-root").1,
-                    session: "stream-end-session".to_string(),
-                },
-            )
-            .await
-        });
-        tokio::task::yield_now().await;
-        assert!(!send.is_finished(), "StreamEnd was dropped on backpressure");
-
-        let first = writer_rx.recv().await.expect("blocker frame");
-        assert_eq!(first.header.ty, FrameType::Ping);
-        tokio::time::timeout(Duration::from_secs(30), send)
-            .await
-            .expect("StreamEnd enqueue timed out")
-            .expect("StreamEnd task panicked")
-            .expect("StreamEnd enqueue failed");
-        let terminal = writer_rx.recv().await.expect("StreamEnd frame");
-        assert_eq!(terminal.header.ty, FrameType::StreamEnd);
-        assert_eq!(terminal.header.channel, 7);
-        assert_eq!(terminal.header.epoch, 3);
-        assert_eq!(terminal.header.corr, 41);
+    #[test]
+    fn internal_events_use_their_expected_ingress_lanes() {
+        for frame in [
+            completion_frame("done"),
+            PushFrame::BashPatternMatch(crate::protocol::BashPatternMatchFrame::task_exit(
+                "done", "session", "exited", "exited",
+            )),
+            PushFrame::ConfigureWarnings(crate::protocol::ConfigureWarningsFrame::new(
+                "root",
+                vec![],
+            )),
+        ] {
+            assert!(frame_is_reliable(&frame), "{frame:?}");
+        }
+        for frame in [
+            long_running_frame("running", 42),
+            progress_frame("request-1", ProgressKind::Stdout, "chunk"),
+        ] {
+            assert!(!frame_is_reliable(&frame), "{frame:?}");
+        }
     }
 
-    #[tokio::test]
-    async fn reliable_push_drain_budget_defers_without_reordering() {
+    #[test]
+    fn reliable_push_drain_budget_defers_without_reordering() {
         let (_dir, root) = test_root("reliable-budget-root");
-        let session = "session-budget".to_string();
-        let mut routes = HashMap::new();
-        routes.insert(
-            route_key(1, 1),
-            RouteIdentity::new(Arc::new(RouteIdentityData {
-                output_scope: Default::default(),
-                root: root.clone(),
-                project_root: root.as_path().to_path_buf(),
-                harness: "opencode".to_string(),
-                session: session.clone(),
-                role: super::super::tool_provider::RouteRole::Legacy,
-                trust: BindTrust::FirstParty,
-                spawn_principal: AuthenticatedPrincipal::FirstParty,
-                consumer_elicitation_capable: false,
-                held_reply: false,
-                held_update: false,
-                call_keepalive: false,
-                call_yield: false,
-                held_release: false,
-                tool_result_body: false,
-                disabled_tools: Arc::default(),
-                run_scope: OnceLock::new(),
-                call_mode: subc_protocol::call_mode::CallMode::Classic,
-                scope: None,
-                made_tool_call: AtomicBool::new(false),
-                run_owner: None,
-            })),
-        );
-        let mut root_channels = HashMap::new();
-        root_channels.insert(root.clone(), HashSet::from([route_key(1, 1)]));
-        let session_identity = SessionIdentities::default();
-        let mut retry_buffer = RetryBuffer::new();
-        let mut push_buffer = PushBuffer::default();
-        let mut completed_tasks = CompletedTaskIds::default();
-        let bg_sub_by_session = HashMap::new();
-        let mut bg_wake_pending = BgWakePending::new();
-        let mut bg_wake_epoch = HashMap::new();
+        let owner = caller_route(&root, "reserved:thalamus-harness", "opencode2").task_identity();
         let metrics = DispatchPathMetrics::new();
-        let (writer_tx, mut writer_rx) =
-            mpsc::channel::<WriterFrame>(RELIABLE_PUSH_DRAIN_BUDGET + 8);
-        let (reliable_tx, mut reliable_rx) =
-            mpsc::channel::<PushEnvelope>(RELIABLE_PUSH_DRAIN_BUDGET + 8);
+        let (ingress, mut receiver) =
+            ReliableIngress::channel(metrics.completion_delivery.ingress.clone());
         let total = RELIABLE_PUSH_DRAIN_BUDGET + 3;
-        let first = (
-            root.clone(),
-            completion_frame_with_session("budget-0", &session),
-        );
-        for index in 1..total {
-            reliable_tx
-                .try_send((
-                    root.clone(),
-                    completion_frame_with_session(&format!("budget-{index}"), &session),
-                ))
-                .expect("queue reliable frame");
+        for index in 0..total {
+            let PushFrame::BashCompleted(mut completion) =
+                completion_frame(&format!("budget-{index}"))
+            else {
+                unreachable!()
+            };
+            completion.launching_identity = Some(owner.clone());
+            ingress.send((root.clone(), PushFrame::BashCompleted(completion)));
         }
-
-        let (processed, deferred_by_budget) = drain_reliable_push_turn(
-            &writer_tx,
-            &metrics,
-            &routes,
-            &root_channels,
-            &session_identity,
-            &mut retry_buffer,
-            &mut push_buffer,
-            &mut completed_tasks,
-            &bg_sub_by_session,
-            &mut bg_wake_pending,
-            &mut bg_wake_epoch,
-            &mut reliable_rx,
-            Some(first),
-            None,
-        );
-
+        let mut delivered = Vec::new();
+        let first = receiver.try_recv().unwrap();
+        let (processed, deferred) =
+            drain_reliable_batch(&metrics, &mut receiver, Some(first), |seen_root, frame| {
+                assert_eq!(seen_root, root);
+                assert_eq!(frame_task_identity(&frame), Some(&owner));
+                delivered.push(completed_task_id(&frame).unwrap().to_string());
+            });
         assert_eq!(processed, RELIABLE_PUSH_DRAIN_BUDGET);
-        assert!(deferred_by_budget);
+        assert!(deferred);
         assert_eq!(
             metrics
                 .reliable_push_budget_deferrals
                 .load(Ordering::Relaxed),
             1
         );
-
-        let mut delivered = Vec::new();
-        for _ in 0..RELIABLE_PUSH_DRAIN_BUDGET {
-            let frame = writer_rx.try_recv().expect("budgeted push frame");
-            delivered.push(push_frame_task_id(&frame).expect("push task id"));
-        }
         assert_eq!(
             delivered,
             (0..RELIABLE_PUSH_DRAIN_BUDGET)
@@ -3211,257 +1274,20 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let next_first = reliable_rx.recv().await.expect("deferred reliable frame");
-        drain_reliable_push_turn(
-            &writer_tx,
-            &metrics,
-            &routes,
-            &root_channels,
-            &session_identity,
-            &mut retry_buffer,
-            &mut push_buffer,
-            &mut completed_tasks,
-            &bg_sub_by_session,
-            &mut bg_wake_pending,
-            &mut bg_wake_epoch,
-            &mut reliable_rx,
-            Some(next_first),
-            None,
-        );
-        let mut deferred = Vec::new();
-        while let Ok(frame) = writer_rx.try_recv() {
-            deferred.push(push_frame_task_id(&frame).expect("deferred push task id"));
-        }
-        assert_eq!(deferred, vec!["budget-32", "budget-33", "budget-34"]);
-    }
-
-    #[test]
-    fn frame_classification_matches_push_delivery_contract() {
-        let completion = completion_frame_with_session("done", "session-a");
-        assert_eq!(frame_session(&completion), Some("session-a"));
-        assert!(frame_is_reliable(&completion));
-
-        let long_running = long_running_frame_with_session("long", "session-b", 42);
-        assert_eq!(frame_session(&long_running), Some("session-b"));
-        assert!(!frame_is_reliable(&long_running));
-
-        let pattern_match = pattern_match_frame("session-c");
-        assert_eq!(frame_session(&pattern_match), Some("session-c"));
-        assert!(frame_is_reliable(&pattern_match));
-        let (_root_dir, root) = test_root("pattern-match-bg-wake-root");
+        let next = receiver.try_recv().unwrap();
+        let mut tail = Vec::new();
         assert_eq!(
-            durable_bg_session_key(&root, &pattern_match),
-            Some((root, "session-c".to_string(), None)),
-            "a durable pattern match needs the same repeating bg_events wake as a completion"
-        );
-
-        let tagged_warnings = configure_warnings_frame(Some("session-d"));
-        assert_eq!(frame_session(&tagged_warnings), None);
-        assert!(frame_is_reliable(&tagged_warnings));
-
-        let untagged_warnings = configure_warnings_frame(None);
-        assert_eq!(frame_session(&untagged_warnings), None);
-        assert!(frame_is_reliable(&untagged_warnings));
-
-        let progress = progress_frame("request-1", ProgressKind::Stdout, "chunk");
-        assert_eq!(frame_session(&progress), None);
-        assert!(!frame_is_reliable(&progress));
-    }
-
-    #[test]
-    fn legacy_completion_frame_routes_only_to_its_session() {
-        let (_root_dir, root) = test_root("subc-session-routing-root");
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(8);
-        let metrics = DispatchPathMetrics::new();
-        let identity1 = route_identity(&root, "session-1");
-        let identity2 = route_identity(&root, "session-2");
-        let mut routes = HashMap::new();
-        routes.insert(route_key(1, 1), identity1.clone());
-        routes.insert(route_key(2, 1), identity2.clone());
-        let mut root_channels = HashMap::new();
-        root_channels.insert(
-            root.clone(),
-            HashSet::from([route_key(1, 1), route_key(2, 1)]),
-        );
-        let mut session_identity = SessionIdentities::default();
-        session_identity.remember(&identity1);
-        session_identity.remember(&identity2);
-        let mut retry_buffer = HashMap::new();
-        let mut push_buffer = PushBuffer::default();
-
-        let session_result = fan_out_reliable_push_frame(
-            &writer_tx,
-            &metrics,
-            &routes,
-            &root_channels,
-            &session_identity,
-            &mut retry_buffer,
-            &mut push_buffer,
-            &root,
-            &completion_frame_with_session("session-only", "session-1"),
-            None,
+            drain_reliable_batch(&metrics, &mut receiver, Some(next), |_, frame| {
+                tail.push(completed_task_id(&frame).unwrap().to_string());
+            }),
+            (3, false)
         );
         assert_eq!(
-            session_result,
-            FanOutResult {
-                matched_channels: 1,
-                sent_frames: 1,
-            }
+            tail,
+            (RELIABLE_PUSH_DRAIN_BUDGET..total)
+                .map(|index| format!("budget-{index}"))
+                .collect::<Vec<_>>()
         );
-        assert!(retry_buffer.is_empty());
-        assert!(push_buffer.queues_for_test().is_empty());
-        let session_push = writer_rx.try_recv().expect("session push queued");
-        assert_eq!(session_push.header.ty, FrameType::Push);
-        assert_eq!(session_push.header.channel, 1);
-        assert!(
-            writer_rx.try_recv().is_err(),
-            "session-scoped frame must not broadcast to sibling sessions"
-        );
-    }
-
-    #[test]
-    fn detached_replay_bounds_the_number_of_session_keys() {
-        const KEYS: usize = 256;
-        let (_root_dir, root) = test_root("replay-key-count");
-        let metrics = DispatchPathMetrics::new();
-        let mut push_buffer = PushBuffer::default();
-        for index in 0..=KEYS {
-            buffer_push_frame(
-                &metrics,
-                &mut push_buffer,
-                ReplayKey {
-                    root: root.clone(),
-                    principal: Some("direct".into()),
-                    harness: "opencode".into(),
-                    session: format!("closed-{index}"),
-                },
-                completion_frame(&format!("task-{index}")),
-            );
-        }
-        assert_eq!(push_buffer.queues_for_test().len(), KEYS);
-        assert!(!push_buffer.keys().any(|key| key.session == "closed-0"));
-        assert!(push_buffer
-            .keys()
-            .any(|key| key.session == format!("closed-{KEYS}")));
-    }
-
-    #[test]
-    fn push_buffer_drops_oldest_per_replay_key() {
-        let (_root_dir, root) = test_root("subc-buffer-bound-root");
-        let key = ReplayKey {
-            root,
-            principal: Some("direct".to_string()),
-            harness: "opencode".to_string(),
-            session: "session-1".to_string(),
-        };
-        let mut push_buffer = PushBuffer::default();
-        let total = PUSH_BUFFER_MAX_PER_KEY + 3;
-
-        for index in 0..total {
-            buffer_push_frame(
-                &DispatchPathMetrics::new(),
-                &mut push_buffer,
-                key.clone(),
-                completion_frame(&format!("task-{index}")),
-            );
-        }
-
-        let buffered = push_buffer
-            .queues_for_test()
-            .get(&key)
-            .expect("buffer entry");
-        assert_eq!(buffered.len(), PUSH_BUFFER_MAX_PER_KEY);
-        let tasks: Vec<String> = buffered
-            .iter()
-            .filter_map(completion_task)
-            .map(str::to_string)
-            .collect();
-        assert_eq!(tasks.first().map(String::as_str), Some("task-3"));
-        assert_eq!(
-            tasks.last().map(String::as_str),
-            Some(format!("task-{}", total - 1).as_str())
-        );
-    }
-
-    #[test]
-    fn replay_buffered_push_frames_drains_to_bound_channel() {
-        let (_root_dir, root) = test_root("subc-buffer-replay-root");
-        let key = ReplayKey {
-            root,
-            principal: Some("direct".to_string()),
-            harness: "opencode".to_string(),
-            session: "session-1".to_string(),
-        };
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(4);
-        let metrics = DispatchPathMetrics::new();
-        let mut push_buffer = PushBuffer::default();
-        buffer_push_frame(
-            &DispatchPathMetrics::new(),
-            &mut push_buffer,
-            key.clone(),
-            completion_frame("task-a"),
-        );
-        buffer_push_frame(
-            &DispatchPathMetrics::new(),
-            &mut push_buffer,
-            key.clone(),
-            completion_frame("task-b"),
-        );
-
-        let replayed = replay_buffered_push_frames(
-            &writer_tx,
-            &metrics,
-            route_key(3, 1),
-            &mut push_buffer,
-            &key,
-            BindTrust::FirstParty,
-            None,
-        );
-
-        assert_eq!(replayed, 2);
-        assert!(!push_buffer.queues_for_test().contains_key(&key));
-        for expected_task in ["task-a", "task-b"] {
-            let frame = writer_rx.try_recv().expect("replayed push");
-            assert_eq!(frame.header.ty, FrameType::Push);
-            assert_eq!(frame.header.channel, 3);
-            let body: serde_json::Value = serde_json::from_slice(&frame.body).expect("push body");
-            assert_eq!(body["task_id"].as_str(), Some(expected_task));
-        }
-        assert!(writer_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn replay_buffered_push_frames_skips_bash_for_untrusted_route() {
-        let (_root_dir, root) = test_root("subc-buffer-replay-untrusted-root");
-        let key = ReplayKey {
-            root,
-            principal: Some("direct".to_string()),
-            harness: "mcp".to_string(),
-            session: "session-1".to_string(),
-        };
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(4);
-        let metrics = DispatchPathMetrics::new();
-        let mut push_buffer = PushBuffer::default();
-        buffer_push_frame(
-            &DispatchPathMetrics::new(),
-            &mut push_buffer,
-            key.clone(),
-            completion_frame("task-a"),
-        );
-
-        let replayed = replay_buffered_push_frames(
-            &writer_tx,
-            &metrics,
-            route_key(3, 1),
-            &mut push_buffer,
-            &key,
-            BindTrust::Untrusted,
-            None,
-        );
-
-        assert_eq!(replayed, 0);
-        assert!(!push_buffer.queues_for_test().contains_key(&key));
-        assert!(writer_rx.try_recv().is_err());
     }
 
     #[test]
@@ -3678,9 +1504,7 @@ mod tests {
             .await
             .unwrap();
         let large = originated_progress(&"x".repeat(64 * 1024));
-        let outcome = fan_out_lossy_push_frame(&writer, &metrics, &routes, &roots, &root, &large);
-        assert_eq!(outcome.matched_channels, 1);
-        assert_eq!(outcome.sent_frames, 1);
+        process_lossy_push_frame(&writer, &metrics, &routes, &roots, root, large);
         assert_eq!(writer.capacity(), 0);
 
         let send = {
@@ -3719,389 +1543,6 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    #[test]
-    fn lossy_fanout_shares_one_body_and_stamps_each_route_header() {
-        const MATCHING_ROUTES: usize = 8;
-
-        let (_root_dir, root) = test_root("subc-shared-lossy-body-root");
-        let frame = long_running_frame_with_session("task", "same-session", 42);
-        let expected_body = serde_json::to_vec(&frame).expect("serialize reminder Push frame");
-        let expected_headers: HashSet<_> = (1..=MATCHING_ROUTES)
-            .map(|channel| route_key(channel as u16, (channel * 10) as u32))
-            .collect();
-        let routes = expected_headers
-            .iter()
-            .map(|&channel| (channel, route_identity(&root, "same-session")))
-            .collect();
-        let mut root_channels = HashMap::new();
-        root_channels.insert(root.clone(), expected_headers.clone());
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(MATCHING_ROUTES);
-        let metrics = DispatchPathMetrics::new();
-
-        assert_eq!(
-            fan_out_lossy_push_frame(&writer_tx, &metrics, &routes, &root_channels, &root, &frame,),
-            FanOutResult {
-                matched_channels: MATCHING_ROUTES,
-                sent_frames: MATCHING_ROUTES,
-            }
-        );
-
-        let mut seen_headers = HashSet::new();
-        for index in 0..MATCHING_ROUTES {
-            let queued = writer_rx.try_recv().expect("queued Push frame");
-            if index == 0 {
-                assert_eq!(
-                    queued.shared_push_body_strong_count(),
-                    Some(MATCHING_ROUTES),
-                    "all route frames must retain the same payload allocation"
-                );
-            }
-            assert_eq!(queued.frame().header.ty, FrameType::Push);
-            assert_eq!(queued.body(), expected_body.as_slice());
-            seen_headers.insert(RouteChannel {
-                channel: queued.frame().header.channel,
-                epoch: queued.frame().header.epoch,
-            });
-        }
-        assert_eq!(seen_headers, expected_headers);
-    }
-
-    #[test]
-    fn reliable_push_backpressure_buffers_and_retries_on_tick() {
-        let (_root_dir, root) = test_root("subc-retry-buffer-root");
-        let identity = route_identity(&root, "session-1");
-        let key = ReplayKey::from_identity(&identity);
-        let mut routes = HashMap::new();
-        routes.insert(route_key(9, 1), identity.clone());
-        let mut root_channels = HashMap::new();
-        root_channels.insert(root.clone(), HashSet::from([route_key(9, 1)]));
-        let mut session_identity = SessionIdentities::default();
-        session_identity.remember(&identity);
-        let mut retry_buffer = HashMap::new();
-        let mut push_buffer = PushBuffer::default();
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(1);
-        let metrics = DispatchPathMetrics::new();
-        writer_tx
-            .try_send(WriterFrame::plain(
-                Frame::build(FrameType::Ping, control_flags(), 0, 0, 1, Vec::new()).unwrap(),
-            ))
-            .expect("prefill writer queue");
-
-        let result = fan_out_reliable_push_frame(
-            &writer_tx,
-            &metrics,
-            &routes,
-            &root_channels,
-            &session_identity,
-            &mut retry_buffer,
-            &mut push_buffer,
-            &root,
-            &completion_frame("retry-task"),
-            None,
-        );
-
-        assert_eq!(
-            result,
-            FanOutResult {
-                matched_channels: 1,
-                sent_frames: 0,
-            }
-        );
-        assert!(push_buffer.queues_for_test().is_empty());
-        assert_eq!(
-            retry_buffer.get(&route_key(9, 1)).map(VecDeque::len),
-            Some(1)
-        );
-        assert_eq!(&retry_buffer[&route_key(9, 1)][0].0, &key);
-
-        let queued = writer_rx.try_recv().expect("prefilled frame");
-        assert_eq!(queued.header.ty, FrameType::Ping);
-        assert_eq!(
-            drain_retry_buffer_for_channel(
-                &writer_tx,
-                &metrics,
-                route_key(9, 1),
-                &mut retry_buffer
-            ),
-            1
-        );
-        let retried = writer_rx.try_recv().expect("retried reliable push");
-        assert_eq!(retried.header.ty, FrameType::Push);
-        assert_eq!(retried.header.channel, 9);
-        assert_eq!(push_frame_task_id(&retried).as_deref(), Some("retry-task"));
-        assert!(!retry_buffer.contains_key(&route_key(9, 1)));
-    }
-
-    #[test]
-    fn reliable_push_fifo_gates_new_frames_behind_retry_buffer() {
-        let (_root_dir, root) = test_root("subc-retry-fifo-root");
-        let identity = route_identity(&root, "session-1");
-        let mut routes = HashMap::new();
-        routes.insert(route_key(9, 1), identity.clone());
-        let mut root_channels = HashMap::new();
-        root_channels.insert(root.clone(), HashSet::from([route_key(9, 1)]));
-        let mut session_identity = SessionIdentities::default();
-        session_identity.remember(&identity);
-        let mut retry_buffer = HashMap::new();
-        let mut push_buffer = PushBuffer::default();
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(1);
-        let metrics = DispatchPathMetrics::new();
-        writer_tx
-            .try_send(WriterFrame::plain(
-                Frame::build(FrameType::Ping, control_flags(), 0, 0, 1, Vec::new()).unwrap(),
-            ))
-            .expect("prefill writer queue");
-
-        let first = completion_frame("fifo-1");
-        let second = completion_frame("fifo-2");
-        let _ = fan_out_reliable_push_frame(
-            &writer_tx,
-            &metrics,
-            &routes,
-            &root_channels,
-            &session_identity,
-            &mut retry_buffer,
-            &mut push_buffer,
-            &root,
-            &first,
-            None,
-        );
-        let queued = writer_rx.try_recv().expect("free writer capacity");
-        assert_eq!(queued.header.ty, FrameType::Ping);
-
-        let _ = fan_out_reliable_push_frame(
-            &writer_tx,
-            &metrics,
-            &routes,
-            &root_channels,
-            &session_identity,
-            &mut retry_buffer,
-            &mut push_buffer,
-            &root,
-            &second,
-            None,
-        );
-        assert!(
-            writer_rx.try_recv().is_err(),
-            "second reliable frame must not bypass pending retry frame"
-        );
-        let queued_tasks: Vec<_> = retry_buffer[&route_key(9, 1)]
-            .iter()
-            .filter_map(|(_, frame)| completion_task(frame))
-            .collect();
-        assert_eq!(queued_tasks, vec!["fifo-1", "fifo-2"]);
-
-        assert_eq!(
-            drain_retry_buffer_for_channel(
-                &writer_tx,
-                &metrics,
-                route_key(9, 1),
-                &mut retry_buffer
-            ),
-            1
-        );
-        let first_sent = writer_rx.try_recv().expect("first reliable push");
-        assert_eq!(push_frame_task_id(&first_sent).as_deref(), Some("fifo-1"));
-        assert_eq!(
-            drain_retry_buffer_for_channel(
-                &writer_tx,
-                &metrics,
-                route_key(9, 1),
-                &mut retry_buffer
-            ),
-            1
-        );
-        let second_sent = writer_rx.try_recv().expect("second reliable push");
-        assert_eq!(push_frame_task_id(&second_sent).as_deref(), Some("fifo-2"));
-        assert!(!retry_buffer.contains_key(&route_key(9, 1)));
-    }
-
-    #[test]
-    fn replay_buffered_push_frames_drains_incrementally_on_backpressure() {
-        let (_root_dir, root) = test_root("subc-incremental-replay-root");
-        let key = ReplayKey {
-            root,
-            principal: Some("direct".to_string()),
-            harness: "opencode".to_string(),
-            session: "session-1".to_string(),
-        };
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(2);
-        let metrics = DispatchPathMetrics::new();
-        writer_tx
-            .try_send(WriterFrame::plain(
-                Frame::build(FrameType::Ping, control_flags(), 0, 0, 1, Vec::new()).unwrap(),
-            ))
-            .expect("prefill writer queue");
-        let mut push_buffer = PushBuffer::default();
-        for task in ["replay-1", "replay-2", "replay-3"] {
-            buffer_push_frame(
-                &DispatchPathMetrics::new(),
-                &mut push_buffer,
-                key.clone(),
-                completion_frame(task),
-            );
-        }
-
-        assert_eq!(
-            replay_buffered_push_frames(
-                &writer_tx,
-                &metrics,
-                route_key(4, 1),
-                &mut push_buffer,
-                &key,
-                BindTrust::FirstParty,
-                None
-            ),
-            1
-        );
-        assert_eq!(
-            push_buffer.queues_for_test().get(&key).map(VecDeque::len),
-            Some(2)
-        );
-        let remaining: Vec<_> = push_buffer.queues_for_test()[&key]
-            .iter()
-            .filter_map(completion_task)
-            .collect();
-        assert_eq!(remaining, vec!["replay-2", "replay-3"]);
-
-        let queued = writer_rx.try_recv().expect("prefilled frame");
-        assert_eq!(queued.header.ty, FrameType::Ping);
-        let first = writer_rx.try_recv().expect("first replayed push");
-        assert_eq!(push_frame_task_id(&first).as_deref(), Some("replay-1"));
-
-        assert_eq!(
-            replay_buffered_push_frames(
-                &writer_tx,
-                &metrics,
-                route_key(4, 1),
-                &mut push_buffer,
-                &key,
-                BindTrust::FirstParty,
-                None
-            ),
-            2
-        );
-        let second = writer_rx.try_recv().expect("second replayed push");
-        let third = writer_rx.try_recv().expect("third replayed push");
-        assert_eq!(push_frame_task_id(&second).as_deref(), Some("replay-2"));
-        assert_eq!(push_frame_task_id(&third).as_deref(), Some("replay-3"));
-        assert!(!push_buffer.queues_for_test().contains_key(&key));
-    }
-
-    #[test]
-    fn goodbye_migrates_retry_buffer_into_detach_replay() {
-        let (_root_dir, root) = test_root("subc-goodbye-migration-root");
-        let key = ReplayKey {
-            root,
-            principal: Some("direct".to_string()),
-            harness: "opencode".to_string(),
-            session: "session-1".to_string(),
-        };
-        let mut retry_buffer = HashMap::new();
-        buffer_retry_frame(
-            &DispatchPathMetrics::new(),
-            &mut retry_buffer,
-            route_key(5, 1),
-            key.clone(),
-            completion_frame("migrated-task"),
-        );
-        let mut push_buffer = PushBuffer::default();
-
-        assert_eq!(
-            migrate_retry_buffer_to_push_buffer(
-                &DispatchPathMetrics::new(),
-                &mut retry_buffer,
-                route_key(5, 1),
-                &mut push_buffer
-            ),
-            1
-        );
-
-        assert!(!retry_buffer.contains_key(&route_key(5, 1)));
-        assert_eq!(
-            push_buffer.queues_for_test().get(&key).map(VecDeque::len),
-            Some(1)
-        );
-        assert_eq!(
-            completion_task(&push_buffer.queues_for_test()[&key][0]),
-            Some("migrated-task")
-        );
-    }
-
-    #[test]
-    fn permanent_push_send_failure_is_dropped_not_retried_forever() {
-        let (_root_dir, root) = test_root("subc-permanent-failure-root");
-        let key = ReplayKey {
-            root,
-            principal: Some("direct".to_string()),
-            harness: "opencode".to_string(),
-            session: "session-1".to_string(),
-        };
-        let (writer_tx, writer_rx) = mpsc::channel::<WriterFrame>(1);
-        let metrics = DispatchPathMetrics::new();
-        drop(writer_rx);
-
-        let mut push_buffer = PushBuffer::default();
-        buffer_push_frame(
-            &DispatchPathMetrics::new(),
-            &mut push_buffer,
-            key.clone(),
-            completion_frame("closed-replay"),
-        );
-        assert_eq!(
-            replay_buffered_push_frames(
-                &writer_tx,
-                &metrics,
-                route_key(4, 1),
-                &mut push_buffer,
-                &key,
-                BindTrust::FirstParty,
-                None
-            ),
-            0
-        );
-        assert!(!push_buffer.queues_for_test().contains_key(&key));
-
-        let mut retry_buffer = HashMap::new();
-        buffer_retry_frame(
-            &DispatchPathMetrics::new(),
-            &mut retry_buffer,
-            route_key(4, 1),
-            key,
-            completion_frame("closed-retry"),
-        );
-        assert_eq!(
-            drain_retry_buffer_for_channel(
-                &writer_tx,
-                &metrics,
-                route_key(4, 1),
-                &mut retry_buffer
-            ),
-            0
-        );
-        assert!(!retry_buffer.contains_key(&route_key(4, 1)));
-    }
-
-    #[test]
-    fn completed_task_suppresses_stale_long_running_lossy_push() {
-        let mut completed_tasks = CompletedTaskIds::default();
-        assert!(!should_drop_lossy_push(
-            &completed_tasks,
-            &long_running_frame("stale-task", 100)
-        ));
-
-        completed_tasks.remember("stale-task");
-
-        assert!(should_drop_lossy_push(
-            &completed_tasks,
-            &long_running_frame("stale-task", 200)
-        ));
-        assert!(!should_drop_lossy_push(
-            &completed_tasks,
-            &long_running_frame("other-task", 200)
-        ));
-    }
-
     #[tokio::test]
     async fn stale_runon_reminder_is_not_dispatched_after_inline_result() {
         use aft_engine::test_bridge::bash_remote::{
@@ -4115,43 +1556,53 @@ mod tests {
         let registry = registry();
         let mut launch = launch(server.connection().clone());
         launch.explicit_runon = true;
-        let id = start_with_launch(
-            &registry,
-            dir.path(),
-            launch,
-            crate::bash_background::HardKill::After(Duration::from_secs(30)),
-        );
+        let owner = crate::bash_background::TaskIdentity {
+            principal: Some("reserved:thalamus-harness".into()),
+            harness: "opencode2".into(),
+            session: "session".into(),
+        };
+        let id = {
+            let _scope = crate::bash_background::task_identity_scope(Some(owner.clone()));
+            start_with_launch(
+                &registry,
+                dir.path(),
+                launch,
+                crate::bash_background::HardKill::After(Duration::from_secs(30)),
+            )
+        };
         server.wait_for_requests("exec.run", 1).await;
+        let capture = super::super::runner_notices::test_endpoint::capture(&id, false);
         let (tx, mut rx) = mpsc::channel(8);
         let metrics = DispatchPathMetrics::new();
         metrics
             .completion_delivery
-            .registries
-            .lock()
-            .unwrap()
-            .insert(root.clone(), registry.clone());
-        let route = route_identity(&root, "session");
-        let routes = HashMap::from([(route_key(1, 1), route.clone())]);
-        let roots = HashMap::from([(root.clone(), HashSet::from([route_key(1, 1)]))]);
-        let mut completed = CompletedTaskIds::default();
-        let deliver = |frame| {
+            .keep_registry(root.clone(), &registry);
+        let deliver = |elapsed| {
+            let PushFrame::BashLongRunning(mut frame) =
+                long_running_frame_with_session(&id, "session", elapsed)
+            else {
+                unreachable!()
+            };
+            frame.launching_identity = Some(owner.clone());
             let _no_task_state = forbid_task_state_locks_for_test();
             process_lossy_push_frame(
                 &tx,
                 &metrics,
-                &routes,
-                &roots,
-                &completed,
+                &HashMap::new(),
+                &HashMap::new(),
                 root.clone(),
-                frame,
+                PushFrame::BashLongRunning(frame),
             );
         };
-        deliver(long_running_frame_with_session(&id, "session", 600_000));
-        assert!(
-            rx.try_recv().is_ok(),
-            "a reminder for a live runon task must reach its route"
+        deliver(600_000);
+        let reminder = capture
+            .receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("running task reminder");
+        assert_eq!(
+            reminder.request["params"]["send_id"],
+            format!("aft:bash-reminder:{id}:600000")
         );
-        let queued = long_running_frame_with_session(&id, "session", 1_200_000);
 
         server.output_gate().notify_one();
         server.completion_gate().notify_one();
@@ -4160,326 +1611,15 @@ mod tests {
         assert!(result.info.status.is_terminal());
         assert_eq!(result.exit_code, Some(0));
         assert!(result.output_preview.contains("started"));
-        // No completion Push has reached dispatch, so its completed-id cache is empty.
-        deliver(queued);
+        // The registry has a terminal even if no completion event reached the frame loop.
+        deliver(1_200_000);
         assert!(
-            rx.try_recv().is_err(),
+            capture
+                .receiver
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
             "dispatch sent a queued reminder after the inline result"
         );
-
-        let mut session_identities = SessionIdentities::default();
-        session_identities.remember(&route);
-        let mut pattern = pattern_match_frame("session");
-        if let PushFrame::BashPatternMatch(frame) = &mut pattern {
-            frame.task_id.clone_from(&id);
-        }
-        for frame in [completion_frame_with_session(&id, "session"), pattern] {
-            let expected = serde_json::to_value(&frame).unwrap();
-            let _no_task_state = forbid_task_state_locks_for_test();
-            let _ = process_reliable_push_frame(
-                &tx,
-                &metrics,
-                &routes,
-                &roots,
-                &session_identities,
-                &mut HashMap::new(),
-                &mut PushBuffer::default(),
-                &mut completed,
-                root.clone(),
-                frame,
-                None,
-            );
-            let delivered: Value = serde_json::from_slice(
-                rx.try_recv()
-                    .expect("terminal observations still dispatch")
-                    .body(),
-            )
-            .unwrap();
-            assert_eq!(delivered, expected);
-        }
-    }
-
-    #[test]
-    fn arm_bg_wake_bumps_epoch_even_when_channel_is_already_pending() {
-        let (_root_dir, root) = test_root("subc-bg-wake-epoch-root");
-        let session = route_identity(&root, "session-1").task_identity();
-        let key = (root.clone(), session.clone());
-        let channel = route_key(7, 1);
-        let metrics = DispatchPathMetrics::new();
-        let mut bg_wake_pending =
-            BgWakePending::from([(channel, BgWakeState::armed(Instant::now()))]);
-        let mut bg_wake_epoch = HashMap::from([(key.clone(), 41_u64)]);
-
-        arm_bg_wake(
-            root,
-            session,
-            channel,
-            &mut bg_wake_pending,
-            &mut bg_wake_epoch,
-            &metrics,
-        );
-
-        assert_eq!(bg_wake_pending.len(), 1);
-        assert!(bg_wake_pending.contains_key(&channel));
-        assert_eq!(bg_wake_epoch.get(&key).copied(), Some(42));
-    }
-
-    #[test]
-    fn dropped_nudge_is_rearmed_with_backoff_until_pending_is_cleared() {
-        let (_root_dir, root) = test_root("subc-bg-dropped-nudge-root");
-        let session = "session-1".to_string();
-        let channel = route_key(7, 1);
-        let metrics = DispatchPathMetrics::new();
-        let bg_subs = HashMap::from([(
-            channel,
-            BgSub {
-                corr: 701,
-                ver: PROTOCOL_VERSION,
-                flags: control_flags(),
-                root,
-                session,
-            },
-        )]);
-        let now = Instant::now();
-        let mut bg_wake_pending = BgWakePending::from([(channel, BgWakeState::armed(now))]);
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(4);
-
-        emit_bg_event_wakes_at(&writer_tx, &metrics, &bg_subs, &mut bg_wake_pending, now);
-        let _dropped = writer_rx.try_recv().expect("first nudge to discard");
-
-        emit_bg_event_wakes_at(
-            &writer_tx,
-            &metrics,
-            &bg_subs,
-            &mut bg_wake_pending,
-            now + Duration::from_millis(999),
-        );
-        assert!(writer_rx.try_recv().is_err(), "retry ran before backoff");
-
-        emit_bg_event_wakes_at(
-            &writer_tx,
-            &metrics,
-            &bg_subs,
-            &mut bg_wake_pending,
-            now + Duration::from_secs(1),
-        );
-        let rearmed = writer_rx.try_recv().expect("rearmed nudge");
-        assert_eq!(rearmed.header.corr, 701);
-        assert_eq!(metrics.bg_wake_rearm_total(), 1);
-
-        emit_bg_event_wakes_at(
-            &writer_tx,
-            &metrics,
-            &bg_subs,
-            &mut bg_wake_pending,
-            now + Duration::from_millis(2_999),
-        );
-        assert!(
-            writer_rx.try_recv().is_err(),
-            "second retry ignored backoff"
-        );
-        emit_bg_event_wakes_at(
-            &writer_tx,
-            &metrics,
-            &bg_subs,
-            &mut bg_wake_pending,
-            now + Duration::from_secs(3),
-        );
-        writer_rx.try_recv().expect("second rearmed nudge");
-        assert_eq!(metrics.bg_wake_rearm_total(), 2);
-    }
-
-    #[test]
-    fn duplicate_session_subscriptions_emit_each_route_correlation() {
-        let (_root_dir, root) = test_root("subc-bg-duplicate-session-root");
-        let session = "shared-session".to_string();
-        let key = (
-            root.clone(),
-            route_identity(&root, &session).task_identity(),
-        );
-        let route_a = route_key(17, 1);
-        let route_b = route_key(23, 4);
-        let metrics = DispatchPathMetrics::new();
-        let mut bg_sub_by_session =
-            HashMap::from([(key.clone(), HashSet::from([route_a, route_b]))]);
-        let mut bg_wake_pending = BgWakePending::new();
-        let mut bg_wake_epoch = HashMap::new();
-
-        arm_durable_bg_wake(
-            &metrics,
-            &bg_sub_by_session,
-            &mut bg_wake_pending,
-            &mut bg_wake_epoch,
-            root.clone(),
-            session.clone(),
-            None,
-        );
-        assert_eq!(bg_wake_pending.len(), 2);
-        assert!(bg_wake_pending.contains_key(&route_a));
-        assert!(bg_wake_pending.contains_key(&route_b));
-        assert_eq!(bg_wake_epoch.get(&key).copied(), Some(1));
-
-        let bg_subs = HashMap::from([
-            (
-                route_a,
-                BgSub {
-                    corr: 1701,
-                    ver: PROTOCOL_VERSION,
-                    flags: control_flags(),
-                    root: root.clone(),
-                    session: session.clone(),
-                },
-            ),
-            (
-                route_b,
-                BgSub {
-                    corr: 2304,
-                    ver: PROTOCOL_VERSION,
-                    flags: control_flags(),
-                    root: root.clone(),
-                    session: session.clone(),
-                },
-            ),
-        ]);
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(4);
-        emit_bg_event_wakes(&writer_tx, &metrics, &bg_subs, &mut bg_wake_pending);
-        let emitted: HashSet<_> = [
-            writer_rx.try_recv().expect("first duplicate-session wake"),
-            writer_rx.try_recv().expect("second duplicate-session wake"),
-        ]
-        .into_iter()
-        .map(|frame| {
-            (
-                route_key(frame.header.channel, frame.header.epoch),
-                frame.header.corr,
-            )
-        })
-        .collect();
-        assert_eq!(emitted, HashSet::from([(route_a, 1701), (route_b, 2304)]));
-
-        remove_bg_subscription_index(&mut bg_sub_by_session, route_b, None);
-        assert_eq!(bg_sub_by_session.get(&key), Some(&HashSet::from([route_a])));
-    }
-
-    #[test]
-    fn stale_maintenance_epoch_does_not_clear_newer_bg_wake() {
-        let (_root_dir, root) = test_root("subc-bg-wake-stale-root");
-        let session = route_identity(&root, "session-1").task_identity();
-        let key = (root.clone(), session.clone());
-        let channel = route_key(8, 1);
-        let metrics = DispatchPathMetrics::new();
-        let mut bg_sub_by_session = HashMap::new();
-        bg_sub_by_session.insert(key.clone(), HashSet::from([channel]));
-        let mut bg_wake_pending = BgWakePending::new();
-        let mut bg_wake_epoch = HashMap::new();
-
-        arm_bg_wake(
-            root.clone(),
-            session.clone(),
-            channel,
-            &mut bg_wake_pending,
-            &mut bg_wake_epoch,
-            &metrics,
-        );
-        let epoch_at_submit = bg_wake_epoch[&key];
-        arm_bg_wake(
-            root.clone(),
-            session.clone(),
-            channel,
-            &mut bg_wake_pending,
-            &mut bg_wake_epoch,
-            &metrics,
-        );
-
-        clear_stale_bg_wakes_for_empty_sessions(
-            &root,
-            &[(session, epoch_at_submit)],
-            &bg_sub_by_session,
-            &mut bg_wake_pending,
-            &bg_wake_epoch,
-        );
-
-        assert!(bg_wake_pending.contains_key(&channel));
-        assert_eq!(bg_wake_epoch.get(&key).copied(), Some(epoch_at_submit + 1));
-    }
-
-    #[test]
-    fn matching_maintenance_epoch_clears_genuinely_stale_bg_wake() {
-        let (_root_dir, root) = test_root("subc-bg-wake-clear-root");
-        let session = route_identity(&root, "session-1").task_identity();
-        let key = (root.clone(), session.clone());
-        let channel = route_key(9, 1);
-        let metrics = DispatchPathMetrics::new();
-        let mut bg_sub_by_session = HashMap::new();
-        bg_sub_by_session.insert(key.clone(), HashSet::from([channel]));
-        let mut bg_wake_pending = BgWakePending::new();
-        let mut bg_wake_epoch = HashMap::new();
-
-        arm_bg_wake(
-            root.clone(),
-            session.clone(),
-            channel,
-            &mut bg_wake_pending,
-            &mut bg_wake_epoch,
-            &metrics,
-        );
-        let epoch_at_submit = bg_wake_epoch[&key];
-
-        clear_stale_bg_wakes_for_empty_sessions(
-            &root,
-            &[(session, epoch_at_submit)],
-            &bg_sub_by_session,
-            &mut bg_wake_pending,
-            &bg_wake_epoch,
-        );
-
-        assert!(!bg_wake_pending.contains_key(&channel));
-    }
-
-    #[test]
-    fn completed_bg_wake_without_subscription_records_rate_and_miss_log() {
-        let (_root_dir, root) = test_root("subc-bg-wake-miss-root");
-        let metrics = DispatchPathMetrics::new();
-        let mut bg_wake_pending = BgWakePending::new();
-        let mut bg_wake_epoch = HashMap::new();
-        super::super::health::take_bg_observability_logs_for_test();
-
-        arm_durable_bg_wake(
-            &metrics,
-            &HashMap::new(),
-            &mut bg_wake_pending,
-            &mut bg_wake_epoch,
-            root.clone(),
-            "session-without-subscription".to_string(),
-            None,
-        );
-
-        assert_eq!(metrics.bg_arm_misses_60s_total(), 1);
-        assert!(bg_wake_pending.is_empty());
-        assert!(bg_wake_epoch.is_empty());
-        assert_eq!(
-            super::super::health::take_bg_observability_logs_for_test(),
-            vec![format!(
-                "subc bg wake: arm MISS root={} session=session-without-subscription live_root_subscriptions=0 suppressed=0",
-                root.as_path().display()
-            )]
-        );
-    }
-}
-
-#[cfg(test)]
-mod reliable_eviction_tests {
-    use super::*;
-
-    #[test]
-    fn reliable_buffer_eviction_is_counted_and_preserves_fifo_of_survivors() {
-        let before = RELIABLE_PUSH_EVICTIONS.load(Ordering::Relaxed);
-        let mut queue = VecDeque::new();
-        for number in 0..=PUSH_BUFFER_MAX_PER_KEY {
-            bounded_push_back(&mut queue, number);
-        }
-        assert_eq!(queue.len(), PUSH_BUFFER_MAX_PER_KEY);
-        assert_eq!(queue.front(), Some(&1));
-        assert!(RELIABLE_PUSH_EVICTIONS.load(Ordering::Relaxed) > before);
+        assert!(rx.try_recv().is_err());
     }
 }

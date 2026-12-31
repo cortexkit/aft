@@ -934,19 +934,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        push::process_reliable_push_frame(
-            &mpsc::channel(4).0,
-            &metrics,
-            &HashMap::new(),
-            &HashMap::new(),
-            &SessionIdentities::default(),
-            &mut RetryBuffer::new(),
-            &mut PushBuffer::default(),
-            &mut push::CompletedTaskIds::default(),
-            root,
-            frame,
-            None,
-        );
+        push::process_reliable_push_frame(&metrics, &HashMap::new(), root, frame);
         let notice = capture
             .receiver
             .recv_timeout(Duration::from_secs(30))

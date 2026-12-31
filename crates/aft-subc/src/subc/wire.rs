@@ -8,14 +8,17 @@ use serde::{Serialize, Serializer};
 use super::{
     control_flags, fmt, mpsc, Arc, AtomicUsize, BindTrust, DispatchPathMetrics, ErrorBody, Flags,
     Frame, FrameType, Ordering, PathBuf, Response, RouteChannel, ToolCallResult, Value,
-    CONTROL_SEND_TIMEOUT, RELIABLE_WRITER_RETRY_INITIAL_BACKOFF, RELIABLE_WRITER_RETRY_MAX_BACKOFF,
+    CONTROL_SEND_TIMEOUT,
 };
 use crate::logging::ToolCallCaller;
 use crate::run_tool_call::{PhaseTrace, ToolCallEgressTiming, ToolCallPhaseDurations};
 use std::borrow::Cow;
+use std::time::Duration;
 use subc_protocol::{HEADER_LEN, MAX_DELIVERED_FRAME_LEN, MAX_FRAME_BODY_LEN};
 
 pub(super) const CLIENT_REPLY_BODY_LIMIT: usize = MAX_DELIVERED_FRAME_LEN as usize - HEADER_LEN;
+const RELIABLE_WRITER_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(10);
+const RELIABLE_WRITER_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(250);
 
 pub type WriterSender = mpsc::Sender<WriterFrame>;
 
@@ -129,11 +132,6 @@ pub(super) struct CompletedToolResponseTrace {
     pub(super) phases: ToolCallPhaseDurations,
 }
 
-enum WriterFrameBody {
-    Owned,
-    SharedPush(Arc<Vec<u8>>),
-}
-
 /// A held reply's reason and whether a yield produced it, recorded by the code
 /// that built the reply so the ledger proxy need not parse the body.
 #[derive(Clone, Debug)]
@@ -143,9 +141,7 @@ pub(super) struct HeldMark {
 }
 
 pub struct WriterFrame {
-    /// The route-specific header. Shared Push bodies remain outside this frame.
     pub frame: Frame,
-    body_storage: WriterFrameBody,
     pub(super) tool_response_trace: Option<ToolResponseWriteTrace>,
     pub held_reply: bool,
     /// Set with `held_reply` by [`WriterFrame::held`].
@@ -194,7 +190,6 @@ impl WriterFrame {
     pub(super) fn plain(frame: Frame) -> Self {
         Self {
             frame,
-            body_storage: WriterFrameBody::Owned,
             tool_response_trace: None,
             held_reply: false,
             held_mark: None,
@@ -223,30 +218,6 @@ impl WriterFrame {
             yielded,
         });
         outgoing
-    }
-
-    pub(super) fn shared_push(frame: Frame, body: Arc<Vec<u8>>) -> Self {
-        debug_assert_eq!(frame.header.len as usize, body.len());
-        Self {
-            frame,
-            body_storage: WriterFrameBody::SharedPush(body),
-            tool_response_trace: None,
-            held_reply: false,
-            held_mark: None,
-            bash_display_handoff: None,
-            bash_drain_detach: false,
-            bash_drain_notice_session: None,
-            native_error_code: None,
-            retained_call_replay: false,
-            response_policy: None,
-            result_projection: None,
-            prepared_projection: None,
-            harness_display: None,
-            ack_receipt: None,
-            ack_completion: None,
-            cancelled_calls: Default::default(),
-            launch_failure: None,
-        }
     }
 
     pub(super) fn with_ack_receipt(
@@ -704,10 +675,11 @@ impl WriterFrame {
     }
 
     /// Check the bytes the daemon will deliver, after any recipient projection.
-    pub(super) fn prepare_service_delivery(
-        &mut self,
-        strip_plugin_sidecars: bool,
-    ) -> Result<(), SubcError> {
+    pub(super) fn prepare_service_delivery(&mut self) -> Result<(), SubcError> {
+        self.prepare_bounded_delivery(true)
+    }
+
+    fn prepare_bounded_delivery(&mut self, strip_plugin_sidecars: bool) -> Result<(), SubcError> {
         self.project_for_delivery(strip_plugin_sidecars)?;
         let body = self.body();
         if body.len() <= CLIENT_REPLY_BODY_LIMIT {
@@ -740,7 +712,7 @@ impl WriterFrame {
 
     #[cfg(test)]
     pub(super) fn prepare_client_delivery(&mut self) -> Result<(), SubcError> {
-        self.prepare_service_delivery(false)
+        self.prepare_bounded_delivery(false)
     }
 
     /// A failed ledger write may report the result, but must not bypass the
@@ -811,18 +783,7 @@ impl WriterFrame {
     }
 
     pub fn body(&self) -> &[u8] {
-        match &self.body_storage {
-            WriterFrameBody::Owned => &self.frame.body,
-            WriterFrameBody::SharedPush(body) => body,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn shared_push_body_strong_count(&self) -> Option<usize> {
-        match &self.body_storage {
-            WriterFrameBody::Owned => None,
-            WriterFrameBody::SharedPush(body) => Some(Arc::strong_count(body)),
-        }
+        &self.frame.body
     }
 
     fn mark_writer_queue_full(&mut self) {
@@ -918,15 +879,6 @@ pub fn try_enqueue_writer_frame(
     frame: Frame,
 ) -> WriterEnqueueOutcome {
     try_enqueue_writer_item(tx, metrics, WriterFrame::plain(frame))
-}
-
-pub(super) fn try_enqueue_shared_push_frame(
-    tx: &WriterSender,
-    metrics: &DispatchPathMetrics,
-    frame: Frame,
-    body: Arc<Vec<u8>>,
-) -> WriterEnqueueOutcome {
-    try_enqueue_writer_item(tx, metrics, WriterFrame::shared_push(frame, body))
 }
 
 pub(super) async fn send_reliable_writer_item(
@@ -3507,7 +3459,7 @@ pub(super) mod tests {
             frame.body, expected_body,
             "tool response wire bytes drifted"
         );
-        frame.prepare_service_delivery(true).unwrap();
+        frame.prepare_service_delivery().unwrap();
         let delivered: Value = serde_json::from_slice(frame.body()).unwrap();
         assert_eq!(
             delivered,

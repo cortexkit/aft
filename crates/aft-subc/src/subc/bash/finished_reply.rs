@@ -250,7 +250,6 @@ mod tests {
                 &self.metrics,
                 &HashMap::new(),
                 &HashMap::new(),
-                &HashMap::new(),
                 0,
                 &persistence::DatabaseWaits::default(),
                 &tool_provider::LedgerEdge::new().0,

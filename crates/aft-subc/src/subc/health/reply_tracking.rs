@@ -120,10 +120,6 @@ impl DispatchPathMetrics {
     }
 
     fn tool_received_value(&self, frame: &Frame, received_at: Instant, body: Option<&Value>) {
-        // bg_events is a held-open subscription, not a unary call awaiting a reply.
-        if body.and_then(|body| body.get("op")).and_then(Value::as_str) == Some("bg_events") {
-            return;
-        }
         let name = body
             .and_then(|body| {
                 ["name", "op", "method"]

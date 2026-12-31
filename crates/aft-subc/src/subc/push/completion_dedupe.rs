@@ -38,11 +38,9 @@ impl Tombstones {
     }
 }
 
-pub(super) fn finished(state: &std::sync::Mutex<CompletionOffers>, key: TaskKey) {
+pub(super) fn finished(state: &std::sync::Mutex<CompletionSettlements>, key: TaskKey) {
     let mut state = state.lock().unwrap();
     state.settling.remove(&key);
-    state.admitted.remove(&key);
-    state.recipients.remove(&key);
     state.settled.insert(key);
 }
 

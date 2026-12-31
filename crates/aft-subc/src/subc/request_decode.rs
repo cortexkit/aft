@@ -68,19 +68,7 @@ pub fn decode_legacy_route_request(envelope: Value) -> Result<RouteRequest, Subc
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum RouteRequest {
-    BgEvents(BgEventsRequest),
     ToolCall(ToolCallRequest),
-}
-
-#[derive(Debug, Deserialize)]
-pub struct BgEventsRequest {
-    pub(super) op: BgEventsOp,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum BgEventsOp {
-    BgEvents,
 }
 
 /// A tool call after the service has decoded the legacy or v1 envelope.

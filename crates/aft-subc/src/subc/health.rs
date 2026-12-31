@@ -11,10 +11,9 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
-    json, Arc, AtomicBool, AtomicU64, AtomicUsize, BgSubsBySession, Duration, Executor, Frame,
-    HashMap, HealthReport, HealthStatus, Instant, Ordering, PendingBind, ProjectRootId,
-    RootHealthSnapshot, RouteChannel, StdMutex, Value, DISPATCH_PATH_BIND_WARN_AFTER,
-    WRITER_QUEUE_CAPACITY,
+    json, Arc, AtomicBool, AtomicU64, AtomicUsize, Duration, Executor, Frame, HashMap,
+    HealthReport, HealthStatus, Instant, Ordering, PendingBind, ProjectRootId, RootHealthSnapshot,
+    RouteChannel, StdMutex, Value, DISPATCH_PATH_BIND_WARN_AFTER, WRITER_QUEUE_CAPACITY,
 };
 use crate::context::{App, AppContext, ArtifactEvictionBlocker};
 use crate::executor::BindBlockerSnapshot;
@@ -336,116 +335,7 @@ impl ReapMetrics {
     }
 }
 
-pub const BG_OBSERVABILITY_INTERVAL: Duration = Duration::from_secs(60);
-const STUCK_PENDING_WATCH_AGE: Duration = Duration::from_secs(10 * 60);
-const STUCK_PENDING_WATCH_SCAN_INTERVAL: Duration = Duration::from_secs(60);
-const STUCK_PENDING_WATCH_LOG_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const INTERACTIVE_OCCUPANCY_WARN_AFTER: Duration = Duration::from_secs(60);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BgEventKind {
-    ArmHit,
-    ArmMiss,
-    NudgeEnqueued,
-    SubscriptionInstalled,
-    SubscriptionEnded,
-}
-
-impl BgEventKind {
-    fn index(self) -> usize {
-        match self {
-            Self::ArmHit => 0,
-            Self::ArmMiss => 1,
-            Self::NudgeEnqueued => 2,
-            Self::SubscriptionInstalled => 3,
-            Self::SubscriptionEnded => 4,
-        }
-    }
-}
-
-const BG_EVENT_RATE_BUCKETS: usize = 60;
-
-#[derive(Clone, Copy, Default)]
-struct BgEventRateBucket {
-    second: u64,
-    counts: [u64; 5],
-}
-
-/// Fixed-size rolling counters keep 60-second wake metrics live without
-/// traversing the per-root observability map on every probe.
-struct BgEventRates {
-    origin: Instant,
-    buckets: StdMutex<[BgEventRateBucket; BG_EVENT_RATE_BUCKETS]>,
-}
-
-impl BgEventRates {
-    fn new() -> Self {
-        Self {
-            origin: Instant::now(),
-            buckets: StdMutex::new([BgEventRateBucket::default(); BG_EVENT_RATE_BUCKETS]),
-        }
-    }
-
-    fn second_at(&self, now: Instant) -> u64 {
-        now.saturating_duration_since(self.origin).as_secs()
-    }
-
-    fn record(&self, kind: BgEventKind, now: Instant) {
-        let second = self.second_at(now);
-        let Ok(mut buckets) = self.buckets.lock() else {
-            return;
-        };
-        let bucket = &mut buckets[(second as usize) % BG_EVENT_RATE_BUCKETS];
-        if bucket.second != second {
-            *bucket = BgEventRateBucket {
-                second,
-                counts: [0; 5],
-            };
-        }
-        bucket.counts[kind.index()] = bucket.counts[kind.index()].saturating_add(1);
-    }
-
-    fn count_60s(&self, kind: BgEventKind) -> u64 {
-        let second = self.second_at(Instant::now());
-        let Ok(buckets) = self.buckets.try_lock() else {
-            return 0;
-        };
-        buckets
-            .iter()
-            .filter(|bucket| second.saturating_sub(bucket.second) < 60)
-            .map(|bucket| bucket.counts[kind.index()])
-            .fold(0u64, u64::saturating_add)
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct BgEventKey {
-    root: ProjectRootId,
-    pub session: String,
-    kind: BgEventKind,
-}
-
-pub struct BgEventRecord {
-    window_start: Instant,
-    event_count: u64,
-    suppressed: u64,
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
-    static BG_OBSERVABILITY_TEST_LOGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn emit_bg_observability_info(line: String) {
-    log::info!("{line}");
-    #[cfg(any(test, feature = "test-hooks"))]
-    BG_OBSERVABILITY_TEST_LOGS.with(|logs| logs.borrow_mut().push(line));
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-pub fn take_bg_observability_logs_for_test() -> Vec<String> {
-    BG_OBSERVABILITY_TEST_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
-}
 
 /// How far back the health report looks at route-bind answer latency.
 pub const BIND_ACK_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -604,8 +494,6 @@ pub struct DispatchPathMetrics {
     pub(super) text_overrides: Arc<super::tool_provider::text_overrides::Registry>,
     pub(super) watch_delivery: Arc<super::watch_delivery::WatchDelivery>,
     pub(super) completion_delivery: super::push::CompletionDelivery,
-    /// Internal transport fixtures can exercise the shared legacy queues.
-    pub(super) test_legacy_route_edge: AtomicBool,
     pub unanswered_tools: StdMutex<HashMap<(super::RouteChannel, u64), UnansweredTool>>,
     pub origin: Instant,
     pub(super) frame_loop_last_tick_ms: AtomicU64,
@@ -655,15 +543,6 @@ pub struct DispatchPathMetrics {
     /// `response_tasks_live`, it leaves out maintenance jobs and binds.
     #[cfg(test)]
     pub(super) lane_replies_live: AtomicUsize,
-    bg_subscriptions: AtomicUsize,
-    bg_wake_pending: AtomicUsize,
-    pub(super) bg_wake_unacked_total: AtomicUsize,
-    bg_wake_rearm_total: AtomicU64,
-    stuck_pending_watch_next_scan_ms: AtomicU64,
-    stuck_pending_watch_scan_running: AtomicBool,
-    stuck_pending_watch_logs: StdMutex<HashMap<String, Instant>>,
-    pub bg_events: StdMutex<HashMap<BgEventKey, BgEventRecord>>,
-    bg_event_rates: BgEventRates,
     reap: ReapMetrics,
     bind_acks: StdMutex<BindAckLatencies>,
     /// Tool calls that named no catalog preset on a route without a scope
@@ -683,7 +562,6 @@ impl DispatchPathMetrics {
             watch_delivery: Arc::default(),
             text_overrides: Arc::default(),
             completion_delivery: Default::default(),
-            test_legacy_route_edge: AtomicBool::new(cfg!(test)),
             unanswered_tools: StdMutex::new(HashMap::new()),
             origin: Instant::now(),
             frame_loop_last_tick_ms: AtomicU64::new(0),
@@ -716,15 +594,6 @@ impl DispatchPathMetrics {
             response_tasks_live: AtomicUsize::new(0),
             #[cfg(test)]
             lane_replies_live: AtomicUsize::new(0),
-            bg_subscriptions: AtomicUsize::new(0),
-            bg_wake_pending: AtomicUsize::new(0),
-            bg_wake_unacked_total: AtomicUsize::new(0),
-            bg_wake_rearm_total: AtomicU64::new(0),
-            stuck_pending_watch_next_scan_ms: AtomicU64::new(0),
-            stuck_pending_watch_scan_running: AtomicBool::new(false),
-            stuck_pending_watch_logs: StdMutex::new(HashMap::new()),
-            bg_events: StdMutex::new(HashMap::new()),
-            bg_event_rates: BgEventRates::new(),
             reap: ReapMetrics::new(),
             bind_acks: StdMutex::new(BindAckLatencies::default()),
             presetless_tool_calls: StdMutex::new(BTreeMap::new()),
@@ -1017,290 +886,6 @@ impl DispatchPathMetrics {
             fields.remove("last_sweep_ms");
         }
         census
-    }
-
-    pub fn record_bg_runtime(
-        &self,
-        subscriptions: usize,
-        wake_pending: usize,
-        unacked_total: usize,
-    ) {
-        self.bg_subscriptions
-            .store(subscriptions, Ordering::Relaxed);
-        self.bg_wake_pending.store(wake_pending, Ordering::Relaxed);
-        self.bg_wake_unacked_total
-            .store(unacked_total, Ordering::Relaxed);
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn bg_runtime_for_test(&self) -> (usize, usize, usize) {
-        (
-            self.bg_subscriptions.load(Ordering::Relaxed),
-            self.bg_wake_pending.load(Ordering::Relaxed),
-            self.bg_wake_unacked_total.load(Ordering::Relaxed),
-        )
-    }
-
-    pub fn record_bg_wake_rearm(&self) {
-        self.bg_wake_rearm_total.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn bg_wake_rearm_total(&self) -> u64 {
-        self.bg_wake_rearm_total.load(Ordering::Relaxed)
-    }
-
-    pub(super) fn warn_stuck_pending_watches(
-        self: &Arc<Self>,
-        executor: &Arc<Executor>,
-        subscriptions: &BgSubsBySession,
-    ) {
-        let now_ms = self.now_ms();
-        let next_scan_ms = self
-            .stuck_pending_watch_next_scan_ms
-            .load(Ordering::Relaxed);
-        if now_ms < next_scan_ms {
-            return;
-        }
-        let next = now_ms.saturating_add(duration_millis_u64(STUCK_PENDING_WATCH_SCAN_INTERVAL));
-        if self
-            .stuck_pending_watch_next_scan_ms
-            .compare_exchange(next_scan_ms, next, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-
-        self.prune_bg_event_records(subscriptions, Instant::now());
-        if subscriptions.is_empty()
-            || self
-                .stuck_pending_watch_scan_running
-                .swap(true, Ordering::Relaxed)
-        {
-            return;
-        }
-        let metrics = Arc::clone(self);
-        let executor = Arc::clone(executor);
-        let subscriptions = subscriptions.clone();
-        // Watch rows live in the shared SQLite database. Even acquiring its
-        // mutex can wait behind a disk-bound retention worker. One outstanding
-        // scan suffices; never queue more scans behind a stalled database.
-        tokio::task::spawn_blocking(move || {
-            struct ScanFinished(Arc<DispatchPathMetrics>);
-            impl Drop for ScanFinished {
-                fn drop(&mut self) {
-                    self.0
-                        .stuck_pending_watch_scan_running
-                        .store(false, Ordering::Relaxed);
-                }
-            }
-            let _finished = ScanFinished(Arc::clone(&metrics));
-            metrics.scan_stuck_pending_watches(&executor, &subscriptions);
-        });
-    }
-
-    fn scan_stuck_pending_watches(&self, executor: &Executor, subscriptions: &BgSubsBySession) {
-        let now = Instant::now();
-        let Ok(mut logged) = self.stuck_pending_watch_logs.lock() else {
-            return;
-        };
-        for ((root, identity), channels) in subscriptions {
-            let session = &identity.session;
-            if channels.is_empty() {
-                continue;
-            }
-            let Some(ctx) = executor.actor_context(root) else {
-                continue;
-            };
-            for (task_id, watch_id, age_ms) in ctx
-                .bash_background()
-                .stuck_pending_watches_for_session(session, STUCK_PENDING_WATCH_AGE)
-            {
-                let key = format!(
-                    "{}\0{session}\0{task_id}\0{watch_id}",
-                    root.as_path().display()
-                );
-                if logged.get(&key).is_some_and(|last| {
-                    now.saturating_duration_since(*last) < STUCK_PENDING_WATCH_LOG_INTERVAL
-                }) {
-                    continue;
-                }
-                logged.insert(key, now);
-                // One scan covers every session's watches, so log each inside
-                // its own session's scope to tag it with that session.
-                crate::log_ctx::with_issuer(session.clone(), &identity.harness, || {
-                    tracing::warn!(
-                        root_path = %root.as_path().display(), session_id = %session,
-                        task_id = %task_id, watch_id = %watch_id, age_ms,
-                        "subc is still waiting for a watch acknowledgement"
-                    );
-                });
-            }
-        }
-        logged.retain(|_, last| {
-            now.saturating_duration_since(*last) < STUCK_PENDING_WATCH_LOG_INTERVAL
-        });
-    }
-
-    pub fn prune_bg_event_records(&self, subscriptions: &BgSubsBySession, now: Instant) {
-        if let Ok(mut events) = self.bg_events.lock() {
-            events.retain(|key, record| {
-                now.saturating_duration_since(record.window_start) < BG_OBSERVABILITY_INTERVAL
-                    || subscriptions.iter().any(|((root, identity), channels)| {
-                        root == &key.root && identity.session == key.session && !channels.is_empty()
-                    })
-            });
-        }
-    }
-
-    pub fn record_bg_event_at(
-        &self,
-        root: &ProjectRootId,
-        session: &str,
-        kind: BgEventKind,
-        now: Instant,
-    ) -> Option<u64> {
-        self.bg_event_rates.record(kind, now);
-        let Ok(mut events) = self.bg_events.lock() else {
-            return None;
-        };
-        let key = BgEventKey {
-            root: root.clone(),
-            session: session.to_string(),
-            kind,
-        };
-        if let Some(record) = events.get_mut(&key) {
-            if now.saturating_duration_since(record.window_start) < BG_OBSERVABILITY_INTERVAL {
-                record.event_count = record.event_count.saturating_add(1);
-                record.suppressed = record.suppressed.saturating_add(1);
-                return None;
-            }
-            let suppressed = record.suppressed;
-            *record = BgEventRecord {
-                window_start: now,
-                event_count: 1,
-                suppressed: 0,
-            };
-            return Some(suppressed);
-        }
-        events.insert(
-            key,
-            BgEventRecord {
-                window_start: now,
-                event_count: 1,
-                suppressed: 0,
-            },
-        );
-        Some(0)
-    }
-
-    fn bg_event_count_60s(&self, kind: BgEventKind) -> u64 {
-        self.bg_event_rates.count_60s(kind)
-    }
-
-    pub(super) fn bg_arm_misses_60s_total(&self) -> u64 {
-        self.bg_event_count_60s(BgEventKind::ArmMiss)
-    }
-
-    fn bg_nudges_enqueued_60s_total(&self) -> u64 {
-        self.bg_event_count_60s(BgEventKind::NudgeEnqueued)
-    }
-
-    pub(super) fn record_bg_arm_hit(
-        &self,
-        root: &ProjectRootId,
-        session: &str,
-        channel: RouteChannel,
-    ) {
-        if let Some(suppressed) =
-            self.record_bg_event_at(root, session, BgEventKind::ArmHit, Instant::now())
-        {
-            emit_bg_observability_info(format!(
-                "subc bg wake: arm HIT root={} session={} channel={} suppressed={suppressed}",
-                root.as_path().display(),
-                session,
-                channel
-            ));
-        }
-    }
-
-    pub fn record_bg_arm_miss(
-        &self,
-        root: &ProjectRootId,
-        session: &str,
-        live_root_subscriptions: usize,
-    ) {
-        if let Some(suppressed) =
-            self.record_bg_event_at(root, session, BgEventKind::ArmMiss, Instant::now())
-        {
-            emit_bg_observability_info(format!(
-                "subc bg wake: arm MISS root={} session={} live_root_subscriptions={} suppressed={suppressed}",
-                root.as_path().display(),
-                session,
-                live_root_subscriptions
-            ));
-        }
-    }
-
-    pub fn record_bg_nudge_enqueued(
-        &self,
-        root: &ProjectRootId,
-        session: &str,
-        channel: RouteChannel,
-    ) {
-        if let Some(suppressed) =
-            self.record_bg_event_at(root, session, BgEventKind::NudgeEnqueued, Instant::now())
-        {
-            emit_bg_observability_info(format!(
-                "subc bg wake: nudge enqueued root={} session={} channel={} suppressed={suppressed}",
-                root.as_path().display(),
-                session,
-                channel
-            ));
-        }
-    }
-
-    pub fn record_bg_subscription_installed(
-        &self,
-        root: &ProjectRootId,
-        session: &str,
-        channel: RouteChannel,
-    ) {
-        if let Some(suppressed) = self.record_bg_event_at(
-            root,
-            session,
-            BgEventKind::SubscriptionInstalled,
-            Instant::now(),
-        ) {
-            emit_bg_observability_info(format!(
-                "subc bg subscription: installed root={} session={} channel={} cause=subscribe suppressed={suppressed}",
-                root.as_path().display(),
-                session,
-                channel
-            ));
-        }
-    }
-
-    pub fn record_bg_subscription_ended(
-        &self,
-        root: &ProjectRootId,
-        session: &str,
-        channel: RouteChannel,
-        cause: &str,
-    ) {
-        if let Some(suppressed) = self.record_bg_event_at(
-            root,
-            session,
-            BgEventKind::SubscriptionEnded,
-            Instant::now(),
-        ) {
-            emit_bg_observability_info(format!(
-                "subc bg subscription: ended root={} session={} channel={} cause={cause} suppressed={suppressed}",
-                root.as_path().display(),
-                session,
-                channel
-            ));
-        }
     }
 
     fn reap_snapshot(&self) -> Value {
@@ -4612,12 +4197,6 @@ fn assemble_health_report_with_settings(
             "live_watchers": shared_app.watcher_count(),
             "live_actor_roots": shared_app.actor_root_count(),
             "open_routes": shared_app.open_route_count(),
-            "bg_subscriptions": dispatch_path_metrics.bg_subscriptions.load(Ordering::Relaxed),
-            "bg_wake_pending": dispatch_path_metrics.bg_wake_pending.load(Ordering::Relaxed),
-            "bg_wake_unacked_total": dispatch_path_metrics.bg_wake_unacked_total.load(Ordering::Relaxed),
-            "bg_wake_rearm_total": dispatch_path_metrics.bg_wake_rearm_total.load(Ordering::Relaxed),
-            "bg_nudges_enqueued_60s_total": dispatch_path_metrics.bg_nudges_enqueued_60s_total(),
-            "bg_arm_misses_60s_total": dispatch_path_metrics.bg_arm_misses_60s_total(),
             "spawned_lsp_children": lsp_children.get("spawned").cloned().unwrap_or(Value::Null),
             "lsp_children_with_deleted_cwd": lsp_children.get("cwd_gone").cloned().unwrap_or(Value::Null),
         }),

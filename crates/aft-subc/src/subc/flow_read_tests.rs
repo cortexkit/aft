@@ -516,10 +516,6 @@ async fn wire_request(
         &mut HashMap::new(),
         &mut HashMap::new(),
         &mut 1,
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        &mut HashMap::new(),
         |_, _| panic!("flow route must not dispatch a general tool"),
         &DeferredResponseSender {
             entries,

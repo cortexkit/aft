@@ -1266,12 +1266,10 @@ fn mark_watches_pending(db: &Arc<crate::db::DbMutex>, task_id: &str) {
         .unwrap();
 }
 
-/// Root-wide wake bookkeeping must count pending watch matches of every
-/// harness that has run tasks on the root, not only of the harness that
-/// configured it last.
+/// Pending matches remain readable from each session's harness on a shared root.
 #[cfg(unix)]
 #[test]
-fn pending_wake_keys_and_counts_cover_every_harness_on_the_root() {
+fn pending_watches_use_each_sessions_harness_on_the_root() {
     let storage = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let (registry, db, _frames) = registry_with_db_and_frames(storage.path());
@@ -1298,17 +1296,15 @@ fn pending_wake_keys_and_counts_cover_every_harness_on_the_root() {
     mark_watches_pending(&db, &opencode_task);
     mark_watches_pending(&db, &runner_task);
 
-    let keys = registry.unacked_wake_keys();
     for (session, task_id, watch_id) in [
         ("ses-oc", &opencode_task, &opencode_watch),
         ("ses-runner", &runner_task, &runner_watch),
     ] {
-        assert!(
-            keys.contains(&format!("match\0{session}\0{task_id}\0{watch_id}")),
-            "pending match of {session} missing from wake keys: {keys:?}"
-        );
+        let matches = registry.pending_pattern_matches_for_session(session);
+        assert_eq!(matches.len(), 1, "pending match for {session}: {matches:?}");
+        assert_eq!(&matches[0].task_id, task_id);
+        assert_eq!(&matches[0].watch_id, watch_id);
     }
-    assert_eq!(registry.unacked_wake_count_for_session(None), 2);
     for (task_id, session) in [(&opencode_task, "ses-oc"), (&runner_task, "ses-runner")] {
         registry
             .kill_with_status(task_id, session, BgTaskStatus::Killed)

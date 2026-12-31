@@ -13,9 +13,7 @@ pub(super) fn bind_config_without_indexes(root: &std::path::Path) -> std::path::
     path
 }
 use super::*;
-use crate::protocol::{
-    BashLongRunningFrame, BashPatternMatchFrame, ConfigureWarningsFrame, ProgressFrame,
-};
+use crate::protocol::{BashLongRunningFrame, ProgressFrame};
 
 pub(crate) async fn assert_deferred_wait_entrypoint(command: &str, release: &std::path::Path) {
     super::bash::assert_deferred_wait_entrypoint_for_test(command, release).await;
@@ -238,33 +236,6 @@ pub(super) fn long_running_frame_with_session(
     ))
 }
 
-pub(super) fn pattern_match_frame(session_id: &str) -> PushFrame {
-    PushFrame::BashPatternMatch(BashPatternMatchFrame {
-        durable_pending: false,
-        launching_identity: None,
-        batch: None,
-        frame_type: "bash_pattern_match",
-        task_id: "task-pattern".to_string(),
-        session_id: session_id.to_string(),
-        watch_id: "watch-1".to_string(),
-        match_text: "needle".to_string(),
-        match_offset: 7,
-        context: "haystack needle".to_string(),
-        once: true,
-        reason: "pattern_match",
-        display_command: None,
-    })
-}
-
-pub(super) fn configure_warnings_frame(session_id: Option<&str>) -> PushFrame {
-    PushFrame::ConfigureWarnings(ConfigureWarningsFrame {
-        frame_type: "configure_warnings",
-        session_id: session_id.map(str::to_string),
-        project_root: "/tmp/subc-test".to_string(),
-        warnings: Vec::new(),
-    })
-}
-
 pub(super) use super::route_test_fixtures::{
     route_identity, route_identity_with_harness, route_identity_with_trust,
 };
@@ -278,11 +249,4 @@ pub(super) fn completion_task(frame: &PushFrame) -> Option<&str> {
         PushFrame::BashCompleted(completion) => Some(completion.task_id.as_str()),
         _ => None,
     }
-}
-
-pub(super) fn push_frame_task_id(frame: &Frame) -> Option<String> {
-    let body: serde_json::Value = serde_json::from_slice(&frame.body).expect("push body");
-    body.get("task_id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
 }

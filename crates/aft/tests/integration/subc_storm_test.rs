@@ -1682,12 +1682,13 @@ async fn drive_completion_saturation_daemon(input: FakeDaemonInput) {
     );
     expect_ack_within(&mut rx, corr, BIND_ACK_BOUND).await;
     corr += 1;
+    let burst_corr = corr;
     send_tool(
         &tx,
         1,
         corr,
-        "subc_test_emit_bash_completed_burst",
-        json!({ "prefix": "saturation", "count": 512 }),
+        "subc_test_emit_runner_completion_burst",
+        json!({ "count": 512 }),
     );
     corr += 1;
     let bind_corr = corr;
@@ -1700,7 +1701,8 @@ async fn drive_completion_saturation_daemon(input: FakeDaemonInput) {
         storm_project_config(false, false, false, 0),
     );
     let started = Instant::now();
-    loop {
+    let (mut bound, mut emitted) = (false, false);
+    while !bound || !emitted {
         let frame = read_frame_from_rx(&mut rx, Duration::from_secs(10), "saturation ack").await;
         if is_ack(&frame, bind_corr) {
             let elapsed = started.elapsed();
@@ -1708,7 +1710,16 @@ async fn drive_completion_saturation_daemon(input: FakeDaemonInput) {
                 elapsed <= BIND_ACK_BOUND,
                 "bind ack behind completion flood took {elapsed:?}"
             );
-            break;
+            bound = true;
+        } else if frame.header.channel == 1 && frame.header.corr == burst_corr {
+            assert_eq!(frame.header.ty, FrameType::Response);
+            let body: Value =
+                serde_json::from_slice(&frame.body).expect("runner event burst response");
+            assert_eq!(
+                body.get("structuredContent").unwrap_or(&body)["emitted"],
+                512
+            );
+            emitted = true;
         }
     }
     send_goodbye_and_wait(&tx).await;

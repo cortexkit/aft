@@ -1,53 +1,25 @@
-use super::{completion_dedupe, CompletionOffers, ReplayKey, UnackedCompletions};
+use super::{completion_dedupe, CompletionSettlements};
 use crate::bash_background::{task_identity_scope, BgTaskRegistry, TaskIdentity};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::OnceLock;
 
 pub(super) struct Settlement {
     pub(super) registry: BgTaskRegistry,
-    pub(super) key: ReplayKey,
-    pub(super) task: String,
-    pub(super) unacked: UnackedCompletions,
-    pub(super) state: std::sync::Arc<std::sync::Mutex<CompletionOffers>>,
-    pub(super) offers: Option<usize>,
-    #[cfg(test)]
-    pub(super) gate: Option<TestGate>,
+    pub(super) task_key: completion_dedupe::TaskKey,
+    pub(super) owner: TaskIdentity,
+    pub(super) state: std::sync::Arc<std::sync::Mutex<CompletionSettlements>>,
 }
 
 impl Settlement {
     fn run(&self) {
-        #[cfg(test)]
-        if let Some(gate) = &self.gate {
-            let _ = gate.entered.send(());
-            let _ = gate.release.recv();
-        }
-        let identity = TaskIdentity {
-            principal: self.key.principal.clone(),
-            harness: self.key.harness.clone(),
-            session: self.key.session.clone(),
-        };
-        let _scope = task_identity_scope(Some(identity));
-        if let Some(offers) = self.offers {
-            if let Err(error) =
-                self.registry
-                    .persist_runner_completion_offer(&self.key.session, &self.task, offers)
-            {
-                log::warn!("subc completion push: task={} could not persist runner offer count={offers} key={:?}: {error}", self.task, self.key);
-            }
-            return;
-        }
-        if self
+        let task = &self.task_key.1;
+        let _scope = task_identity_scope(Some(self.owner.clone()));
+        if !self
             .registry
-            .ack_completions_for_session(Some(&self.key.session), std::slice::from_ref(&self.task))
-            .contains(&self.task)
+            .ack_completions_for_session(Some(&self.owner.session), std::slice::from_ref(task))
+            .contains(task)
         {
-            if let Some(sessions) = self.unacked.lock().unwrap().get_mut(&self.key.root) {
-                if let Some(tasks) = sessions.get_mut(&self.key.session) {
-                    tasks.remove(&self.task);
-                }
-            }
-        } else {
-            log::warn!("subc completion push: task={} could not durably mark runner completion delivered key={:?}; suppressing further offers in this process", self.task, self.key);
+            log::warn!("runner notice task={task}: could not durably settle completion for {:?}; suppressing near-term replay", self.owner);
         }
     }
 }
@@ -60,9 +32,7 @@ enum Work {
 
 impl Drop for Settlement {
     fn drop(&mut self) {
-        if self.offers.is_none() {
-            completion_dedupe::finished(&self.state, (self.key.root.clone(), self.task.clone()));
-        }
+        completion_dedupe::finished(&self.state, self.task_key.clone());
     }
 }
 
@@ -83,7 +53,7 @@ fn sender() -> Result<&'static SyncSender<Work>, &'static String> {
                                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
                                     .is_err()
                                 {
-                                    log::warn!("subc completion push: task={} durable runner completion worker panicked key={:?}; suppressing further offers in this process", job.task, job.key);
+                                    log::warn!("runner notice task={}: durable settlement worker panicked for {:?}; suppressing near-term replay", job.task_key.1, job.owner);
                                 }
                             }
                             #[cfg(test)]
@@ -104,12 +74,6 @@ pub(super) fn enqueue(job: Settlement) -> Result<(), String> {
         .map_err(Clone::clone)?
         .try_send(Work::Settle(job))
         .map_err(|error| error.to_string())
-}
-
-#[cfg(test)]
-pub(super) struct TestGate {
-    pub(super) entered: std::sync::mpsc::Sender<()>,
-    pub(super) release: std::sync::mpsc::Receiver<()>,
 }
 
 #[cfg(test)]

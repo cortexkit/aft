@@ -686,10 +686,6 @@ pub async fn handle_tool_call(
     route_bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
     pending_bash_asks: &mut HashMap<ReverseCorrKey, PendingBashAsk>,
     next_bash_ask_corr: &mut u64,
-    bg_subs: &mut HashMap<RouteChannel, BgSub>,
-    bg_sub_by_session: &mut BgSubsBySession,
-    bg_wake_pending: &mut BgWakePending,
-    bg_wake_epoch: &mut HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), u64>,
     dispatch: DispatchFn,
     deferred_response_tx: &DeferredResponseSender,
     allow_native_passthrough: bool,
@@ -718,10 +714,6 @@ pub async fn handle_tool_call(
         route_bash_cancels,
         pending_bash_asks,
         next_bash_ask_corr,
-        bg_subs,
-        bg_sub_by_session,
-        bg_wake_pending,
-        bg_wake_epoch,
         dispatch,
         deferred_response_tx,
         allow_native_passthrough,
@@ -792,10 +784,6 @@ pub(super) async fn handle_tool_call_with_capabilities(
     route_bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
     pending_bash_asks: &mut HashMap<ReverseCorrKey, PendingBashAsk>,
     next_bash_ask_corr: &mut u64,
-    bg_subs: &mut HashMap<RouteChannel, BgSub>,
-    bg_sub_by_session: &mut BgSubsBySession,
-    bg_wake_pending: &mut BgWakePending,
-    bg_wake_epoch: &mut HashMap<(ProjectRootId, crate::bash_background::TaskIdentity), u64>,
     dispatch: DispatchFn,
     deferred_response_tx: &DeferredResponseSender,
     allow_native_passthrough: bool,
@@ -929,12 +917,10 @@ pub(super) async fn handle_tool_call_with_capabilities(
     }
 
     let explicit_operation = envelope.get("op").and_then(Value::as_str);
-    // Health and flow reads have their own handlers. Only the internal test
-    // harness still drives the old background-event stream.
+    // Health and flow reads have their own handlers.
     if let Some(operation) = explicit_operation.filter(|operation| {
         !tool_provider::recognized_operation(operation)
             && *operation != crate::commands::health_digest::HEALTH_DIGEST_OPERATION
-            && !(allow_native_passthrough && *operation == "bg_events")
     }) {
         let error = subc_protocol::ErrorBody::new(
             "unknown_op",
@@ -993,7 +979,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         request_decode::strip_retired_edge_fields(&mut envelope);
     }
     let not_offered = reply_availability::take_not_offered(&mut envelope);
-    let mut route_request = if identity.role == tool_provider::RouteRole::ToolProviderV1 {
+    let route_request = if identity.role == tool_provider::RouteRole::ToolProviderV1 {
         note_route_tool_call(&identity, metrics);
         let mut envelope = envelope;
         if let Some(body) = envelope.as_object_mut() {
@@ -1165,99 +1151,20 @@ pub(super) async fn handle_tool_call_with_capabilities(
             Err(error) => return Err(error),
         }
     };
+    let RouteRequest::ToolCall(mut call) = route_request;
     if identity.role == tool_provider::RouteRole::Legacy {
-        if let RouteRequest::ToolCall(call) = &mut route_request {
-            if carrier_read_only::restricted(&identity) {
-                call.name = carrier_read_only::internal_name(&call.name).to_owned();
-            }
-            if let Err(error) =
-                admit_confined_call_name(executor, &identity, &mut call.name, confinement.as_ref())
-            {
-                return send_provider_error(tx, metrics, frame, error).await;
-            }
-            if let Err(error) = tool_provider::admit_call_mode(&call.name, &identity.call_mode) {
-                return send_provider_error(tx, metrics, frame, error).await;
-            }
+        if carrier_read_only::restricted(&identity) {
+            call.name = carrier_read_only::internal_name(&call.name).to_owned();
+        }
+        if let Err(error) =
+            admit_confined_call_name(executor, &identity, &mut call.name, confinement.as_ref())
+        {
+            return send_provider_error(tx, metrics, frame, error).await;
+        }
+        if let Err(error) = tool_provider::admit_call_mode(&call.name, &identity.call_mode) {
+            return send_provider_error(tx, metrics, frame, error).await;
         }
     }
-    if matches!(
-        route_request,
-        RouteRequest::BgEvents(BgEventsRequest {
-            op: BgEventsOp::BgEvents
-        })
-    ) {
-        if let Some(old_sub) = bg_subs.get(&route_id).cloned() {
-            metrics.record_bg_subscription_ended(
-                &old_sub.root,
-                &old_sub.session,
-                route_id,
-                "resubscribe",
-            );
-            push::send_reliable_bg_stream_end(tx, metrics, route_id, &old_sub).await?;
-        }
-        // A subscription that arrives while the daemon is draining this module
-        // would hold the drain open exactly like the ones ended by the
-        // `module.draining` notice, so it is ended at once as well. Ending it is
-        // not a delivery loss: completions stay in the per-session registry until
-        // acked, and the bridge drains them after it resubscribes.
-        let end_cause = if !identity.trust.allows_bash_observation() {
-            Some("subscribe-denied")
-        } else if module_draining {
-            Some("module-draining")
-        } else {
-            None
-        };
-        if let Some(end_cause) = end_cause {
-            bg_subs.remove(&route_id);
-            bg_wake_pending.remove(&route_id);
-            remove_bg_subscription_index(bg_sub_by_session, route_id, Some(&identity));
-            let denied_sub = BgSub {
-                corr: frame.header.corr,
-                ver: frame.header.ver,
-                flags: frame.header.flags,
-                root: identity.root.clone(),
-                session: identity.session.clone(),
-            };
-            metrics.record_bg_subscription_ended(
-                &identity.root,
-                &identity.session,
-                route_id,
-                end_cause,
-            );
-            push::send_reliable_bg_stream_end(tx, metrics, route_id, &denied_sub).await?;
-            return Ok(());
-        }
-        bg_subs.insert(
-            route_id,
-            BgSub {
-                corr: frame.header.corr,
-                ver: frame.header.ver,
-                flags: frame.header.flags,
-                root: identity.root.clone(),
-                session: identity.session.clone(),
-            },
-        );
-        insert_bg_subscription_index(
-            bg_sub_by_session,
-            identity.root.clone(),
-            identity.task_identity(),
-            route_id,
-        );
-        metrics.record_bg_subscription_installed(&identity.root, &identity.session, route_id);
-        push::arm_bg_wake(
-            identity.root.clone(),
-            identity.task_identity(),
-            route_id,
-            bg_wake_pending,
-            bg_wake_epoch,
-            metrics,
-        );
-        return Ok(());
-    }
-
-    let RouteRequest::ToolCall(mut call) = route_request else {
-        unreachable!("background event subscription returned above")
-    };
     if let Err(error) = validate_opaque_call_fields(&call) {
         let refusal = opaque_field_refusal_frame(&frame, &error)?;
         return send_reliable_writer_frame(tx, metrics, refusal, "invalid_request refusal").await;

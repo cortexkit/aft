@@ -1462,55 +1462,6 @@ fn a_census_read_returns_the_old_census_when_no_rollup_publishes_in_time() {
 }
 
 #[test]
-fn bg_observability_rate_limit_reports_suppressed_count_and_lifecycle_lines() {
-    let (_dir, root) = test_root("health-bg-observability-rate");
-    let metrics = DispatchPathMetrics::new();
-    let now = Instant::now();
-    let session = "bg-health-session";
-
-    assert_eq!(
-        metrics.record_bg_event_at(&root, session, BgEventKind::ArmHit, now),
-        Some(0)
-    );
-    assert_eq!(
-        metrics.record_bg_event_at(
-            &root,
-            session,
-            BgEventKind::ArmHit,
-            now + Duration::from_secs(1),
-        ),
-        None
-    );
-    assert_eq!(
-        metrics.record_bg_event_at(
-            &root,
-            session,
-            BgEventKind::ArmHit,
-            now + BG_OBSERVABILITY_INTERVAL,
-        ),
-        Some(1)
-    );
-
-    take_bg_observability_logs_for_test();
-    let channel = super::super::route_key(21, 3);
-    metrics.record_bg_subscription_installed(&root, session, channel);
-    metrics.record_bg_subscription_ended(&root, session, channel, "goodbye");
-    assert_eq!(
-        take_bg_observability_logs_for_test(),
-        vec![
-            format!(
-                "subc bg subscription: installed root={} session=bg-health-session channel=21@3 cause=subscribe suppressed=0",
-                root.as_path().display()
-            ),
-            format!(
-                "subc bg subscription: ended root={} session=bg-health-session channel=21@3 cause=goodbye suppressed=0",
-                root.as_path().display()
-            ),
-        ]
-    );
-}
-
-#[test]
 fn interactive_occupancy_census_names_job_lane_age_and_root_once() {
     let executor = Executor::new();
     let (_dir, root) = test_root("interactive-occupancy-census");
@@ -1592,18 +1543,15 @@ fn bash_posix_spawn_health_reports_forced_fallback() {
 }
 
 #[test]
-fn bg_runtime_health_fields_are_always_present() {
+fn live_runtime_health_fields_are_always_present() {
     let executor = Executor::new();
     let metrics = DispatchPathMetrics::new();
     let app = crate::test_app();
-    let (_dir, root) = test_root("health-bg-runtime-fields");
-    let channel = super::super::route_key(22, 4);
     let cache = HealthRollupCache::new();
     cache.refresh(&executor, &app);
 
     let cold = build_health_report(&cache, &executor, &HashMap::new(), &metrics, &app);
     let cold_metrics = cold.metrics.expect("cold health metrics");
-    let cold_runtime = &cold_metrics["runtime"];
     for (section, field) in [
         ("lsp", "children_total"),
         ("lsp", "children_by_root"),
@@ -1623,40 +1571,12 @@ fn bg_runtime_health_fields_are_always_present() {
             "health omitted {section}.{field}: {cold_metrics:#}"
         );
     }
-    assert_eq!(cold_runtime["bg_subscriptions"].as_u64(), Some(0));
-    assert_eq!(cold_runtime["bg_wake_pending"].as_u64(), Some(0));
-    assert_eq!(cold_runtime["bg_wake_unacked_total"].as_u64(), Some(0));
-    assert_eq!(cold_runtime["bg_wake_rearm_total"].as_u64(), Some(0));
-    assert_eq!(
-        cold_runtime["bg_nudges_enqueued_60s_total"].as_u64(),
-        Some(0)
-    );
-    assert_eq!(cold_runtime["bg_arm_misses_60s_total"].as_u64(), Some(0));
     assert_eq!(
         cold_metrics["cold_build_limiter"]["cap"].as_u64(),
         Some(crate::cold_build_limiter::limit() as u64)
     );
     assert!(cold_metrics["cold_build_limiter"]["holders"].is_array());
     assert!(cold_metrics["cold_build_limiter"]["queued"].is_array());
-
-    metrics.record_bg_runtime(2, 1, 3);
-    metrics.record_bg_wake_rearm();
-    metrics.record_bg_arm_miss(&root, "missing-session", 2);
-    metrics.record_bg_nudge_enqueued(&root, "live-session", channel);
-
-    // The rollup remains unchanged; liveness counters must bypass it.
-    let hot = build_health_report(&cache, &executor, &HashMap::new(), &metrics, &app);
-    let hot_metrics = hot.metrics.expect("hot health metrics");
-    let hot_runtime = &hot_metrics["runtime"];
-    assert_eq!(hot_runtime["bg_subscriptions"].as_u64(), Some(2));
-    assert_eq!(hot_runtime["bg_wake_pending"].as_u64(), Some(1));
-    assert_eq!(hot_runtime["bg_wake_unacked_total"].as_u64(), Some(3));
-    assert_eq!(hot_runtime["bg_wake_rearm_total"].as_u64(), Some(1));
-    assert_eq!(
-        hot_runtime["bg_nudges_enqueued_60s_total"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(hot_runtime["bg_arm_misses_60s_total"].as_u64(), Some(1));
 }
 
 #[test]

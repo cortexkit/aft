@@ -55,17 +55,8 @@ async fn assert_idle_flycheck_persistence(overflow: bool) {
             .find(|path| path.extension().is_some_and(|ext| ext == "json"))
     };
     let mut live_roots = HashMap::from([(root.clone(), RootMeta::new(Instant::now()))]);
-    let probe = |roots: &mut _| {
-        due_maintenance_jobs(
-            roots,
-            Some(&executor),
-            &BgSubsBySession::new(),
-            &BgWakePending::new(),
-            usize::MAX,
-            &HashSet::new(),
-        )
-        .0
-    };
+    let probe =
+        |roots: &mut _| due_maintenance_jobs(roots, Some(&executor), usize::MAX, &HashSet::new()).0;
     *clock.lock() = end_at + DRAIN_TICK_PERIOD;
     assert_eq!(
         probe(&mut live_roots),
@@ -117,7 +108,6 @@ async fn assert_idle_flycheck_persistence(overflow: bool) {
         &executor,
         root.clone(),
         MaintenanceDrainKind::Lsp,
-        Vec::new(),
         &tx,
         &Arc::new(DispatchPathMetrics::new()),
     );

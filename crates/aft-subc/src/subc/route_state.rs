@@ -146,18 +146,12 @@ pub(super) async fn teardown_installed_route(
     routes: &mut HashMap<RouteChannel, RouteIdentity>,
     management_routes: &mut HashMap<RouteChannel, ManagementIdentity>,
     root_channels: &mut RootChannels,
-    bg_subs: &mut HashMap<RouteChannel, BgSub>,
-    bg_sub_by_session: &mut BgSubsBySession,
-    bg_wake_pending: &mut BgWakePending,
     pending_bash_asks: &mut HashMap<ReverseCorrKey, PendingBashAsk>,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     route_bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
     active_tool_calls: &ActiveToolCalls,
     pending_responses: &mut PendingSubcResponses,
     pending_binds: &mut HashMap<RouteChannel, PendingBind>,
-    retry_buffer: &mut RetryBuffer,
-    push_buffer: &mut PushBuffer,
-    session_identity: &mut SessionIdentities,
     shutdown: &Arc<Notify>,
     tool_response_body_limit: usize,
     lifecycle_probe: Option<&SubcTestLifecycleProbe>,
@@ -190,22 +184,6 @@ pub(super) async fn teardown_installed_route(
     }
     remove_installed_route(installed_route_epochs, channel);
     management_routes.remove(&channel);
-    let bg_end_cause = match cancellation_reason {
-        "Goodbye" => "goodbye",
-        "higher-epoch RouteBind" => "higher-epoch",
-        other => other,
-    };
-    end_bg_subscription(
-        tx,
-        metrics,
-        bg_subs,
-        bg_sub_by_session,
-        bg_wake_pending,
-        channel,
-        routes.get(&channel),
-        bg_end_cause,
-    )
-    .await?;
     // Losing a carrier route does not deny a held scoped shell call.
     // Keep its permission ask until the daemon confirms scope end, the
     // caller withdraws, or the ask expires.
@@ -271,8 +249,6 @@ pub(super) async fn teardown_installed_route(
             channel.channel
         );
     }
-    let migrated =
-        push::migrate_retry_buffer_to_push_buffer(metrics, retry_buffer, channel, push_buffer);
     if let Some(identity) = routes.get(&channel).filter(|_| !goodbye_grace) {
         let has_pending_bind = pending_binds
             .values()
@@ -306,7 +282,6 @@ pub(super) async fn teardown_installed_route(
             pending_binds,
             executor,
         );
-        metrics.completion_delivery.route_closed(channel);
         metrics.close_shell_reply_route(channel);
         let has_project_hold = live_roots
             .get(&identity.root)
@@ -339,7 +314,6 @@ pub(super) async fn teardown_installed_route(
             .values()
             .any(|route| route.root == identity.root && route.session == identity.session);
         if !session_still_routed {
-            session_identity.detach(&identity);
             if let Some(ctx) = executor.actor_context(&identity.root) {
                 // The binding goes with the session's last route, but the edit
                 // mode its runner head's catalog recorded stays in aft.db: the
@@ -349,12 +323,6 @@ pub(super) async fn teardown_installed_route(
                     .teardown(identity.root.as_path(), &identity.session);
                 let _ = ctx.release_backup_session_in_background(identity.session.clone());
             }
-        }
-        if migrated > 0 {
-            log::debug!(
-                "subc attach: migrated {migrated} retry-buffered reliable Push frame(s) from route {} into detach replay",
-                channel.channel
-            );
         }
         if let Some(meta) = live_roots.get_mut(&identity.root) {
             if defer_quiesce {
@@ -389,12 +357,6 @@ pub(super) async fn teardown_installed_route(
             quiesce_unbound_root(&identity.root, live_roots, executor);
         }
     } else {
-        if migrated > 0 {
-            log::debug!(
-                "subc attach: migrated {migrated} retry-buffered reliable Push frame(s) from unbound route {} into detach replay",
-                channel.channel
-            );
-        }
         log::debug!("subc attach: unbound route {} torn down", channel.channel);
     }
     Ok(())

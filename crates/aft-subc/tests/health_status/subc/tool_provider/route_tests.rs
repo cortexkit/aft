@@ -28,9 +28,7 @@ fn legacy_decoding_preserves_base_commit_identity() {
     ];
     for (body, name, arguments, flags) in cases {
         let decoded = decode_legacy_route_request(body.clone()).unwrap();
-        let RouteRequest::ToolCall(call) = decoded else {
-            panic!("expected tool call")
-        };
+        let RouteRequest::ToolCall(call) = decoded;
         assert_eq!(call.name, name);
         assert_eq!(call.arguments, arguments);
         assert_eq!(call.preview, flags);
@@ -55,8 +53,4 @@ fn legacy_decoding_preserves_base_commit_identity() {
             assert_eq!(name, health);
         }
     }
-    assert!(matches!(
-        decode_legacy_route_request(json!({"op":"bg_events", "name":"status"})).unwrap(),
-        RouteRequest::BgEvents(_)
-    ));
 }

@@ -9,8 +9,6 @@
 //!
 //! Kinds of held request, and what `module.draining` does with each:
 //!
-//! - `bg_events`: a held background-event stream subscription. Ended with a
-//!   StreamEnd at once; completions stay in the per-session registry.
 //! - `bash:<phase>`: a foreground bash call from spawn to its terminal
 //!   response (`spawning`, `foreground` wait window, `block` to completion,
 //!   `wait` for `wait: true`). Detached into a background task, exactly as a
@@ -871,7 +869,7 @@ impl HeldRequestCensus {
     }
 
     /// The single log line for this census, e.g.
-    /// `subc attach: drain census phase=start held=3 oldest=12.3s kinds=[bash:wait=1 (12.3s), bg_events=2] control_requests=0`.
+    /// `subc attach: drain census phase=start held=2 oldest=12.3s kinds=[bash:wait=1 (12.3s), tool:grep=1 (0.1s)] control_requests=0`.
     /// The `released` line adds `detaching=<n>` after `held` (see [`Self::held`]).
     pub(super) fn line(&self, phase: &str) -> String {
         let kinds = self
@@ -914,7 +912,6 @@ pub(super) fn held_request_census(
     pending_responses: &PendingSubcResponses,
     metrics: &DispatchPathMetrics,
     pending_bash_asks: &HashMap<ReverseCorrKey, PendingBashAsk>,
-    bg_subs: &HashMap<RouteChannel, BgSub>,
     pending_binds: &HashMap<RouteChannel, PendingBind>,
     control_requests: usize,
     database_waits: &persistence::DatabaseWaits,
@@ -958,9 +955,6 @@ pub(super) fn held_request_census(
     }
     for ask in pending_bash_asks.values() {
         census.add("permission_ask", age(ask.asked_at));
-    }
-    for _ in bg_subs.values() {
-        census.add("bg_events", None);
     }
     for bind in pending_binds.values() {
         census.add("route_bind", age(bind.started_at));
@@ -1155,7 +1149,7 @@ mod tests {
         };
         census.add("bash:wait", Some(Duration::from_millis(12_300)));
         census.add("bash:wait", Some(Duration::from_millis(400)));
-        census.add("bg_events", None);
+        census.add("permission_ask", Some(Duration::from_millis(50)));
         census.add("tool:grep", Some(Duration::from_millis(100)));
 
         assert_eq!(census.total(), 4);
@@ -1163,14 +1157,14 @@ mod tests {
             census.counts(),
             vec![
                 ("bash:wait".to_string(), 2),
-                ("bg_events".to_string(), 1),
+                ("permission_ask".to_string(), 1),
                 ("tool:grep".to_string(), 1),
             ]
         );
         assert_eq!(census.oldest(), Some(Duration::from_millis(12_300)));
         assert_eq!(
             census.line("start"),
-            "subc attach: drain census phase=start held=4 oldest=12.3s kinds=[bash:wait=2 (12.3s), bg_events=1, tool:grep=1 (0.1s)] control_requests=1"
+            "subc attach: drain census phase=start held=4 oldest=12.3s kinds=[bash:wait=2 (12.3s), permission_ask=1 (0.1s), tool:grep=1 (0.1s)] control_requests=1"
         );
     }
 

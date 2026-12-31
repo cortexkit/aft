@@ -9019,10 +9019,6 @@ pub(in crate::subc) mod route_tests {
             &mut HashMap::new(),
             &mut HashMap::new(),
             &mut 1,
-            &mut HashMap::new(),
-            &mut HashMap::new(),
-            &mut HashMap::new(),
-            &mut HashMap::new(),
             dispatch,
             &deferred_tx,
             false,
@@ -12482,9 +12478,7 @@ pub(in crate::subc) mod route_tests {
         let bytes = br#"{"name":"write","name":"status","arguments":{}}"#;
         assert!(serde_json::from_slice::<RouteRequest>(bytes).is_err());
         let envelope: Value = serde_json::from_slice(bytes).unwrap();
-        let RouteRequest::ToolCall(call) = decode_legacy_route_request(envelope).unwrap() else {
-            panic!("expected tool call")
-        };
+        let RouteRequest::ToolCall(call) = decode_legacy_route_request(envelope).unwrap();
         assert_eq!(call.name, "status");
     }
 
@@ -13807,7 +13801,6 @@ mod ledger_terminal_tests {
             &std::sync::Arc::default(),
             &crate::subc::PendingSubcResponses::default(),
             &crate::subc::DispatchPathMetrics::new(),
-            &Default::default(),
             &Default::default(),
             &Default::default(),
             0,

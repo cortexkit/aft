@@ -5,35 +5,12 @@ use super::*;
 use aft_engine::test_bridge::display_data::AppContextTestExt as _;
 use aft_engine::test_bridge::search_misc::LspManagerTestExt as _;
 
-#[test]
-fn maintenance_bg_runtime_refresh_deduplicates_shared_db_items() {
-    let (_dir_a, root_a) = test_root("health-metric-root-a");
-    let (_dir_b, root_b) = test_root("health-metric-root-b");
-    let duplicate_key = "match\0session-1\0bash-0000000000000001\0watch-00000001";
-    let snapshots = HashMap::from([
-        (root_a, HashSet::from([duplicate_key.to_string()])),
-        (root_b, HashSet::from([duplicate_key.to_string()])),
-    ]);
-    let metrics = DispatchPathMetrics::new();
-
-    record_bg_runtime_from_snapshots(&metrics, 2, 1, &snapshots);
-
-    assert_eq!(metrics.bg_runtime_for_test(), (2, 1, 1));
-}
-
 fn due_maintenance_jobs_without_actor_context(
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     budget: usize,
     pending_bind_roots: &HashSet<ProjectRootId>,
 ) -> (Vec<(ProjectRootId, MaintenanceDrainKind)>, bool) {
-    due_maintenance_jobs(
-        live_roots,
-        None,
-        &HashMap::new(),
-        &BgWakePending::new(),
-        budget,
-        pending_bind_roots,
-    )
+    due_maintenance_jobs(live_roots, None, budget, pending_bind_roots)
 }
 
 #[test]
@@ -81,60 +58,6 @@ fn due_maintenance_jobs_do_not_restart_quiesced_root_work() {
     assert!(!live_roots[&root].maintenance_pending);
 }
 
-#[test]
-fn idle_bg_subscription_queues_no_jobs_until_a_wake_arrives() {
-    let (_dir, root) = test_root("maintenance-idle-bg-subscription");
-    let ctx = test_ctx();
-    assert!(!ctx.completion_drains_have_work());
-
-    let executor = Executor::new();
-    assert!(executor.register_actor(root.clone(), ctx));
-    let mut live_roots = HashMap::from([(root.clone(), RootMeta::new(Instant::now()))]);
-    let session = route_identity(&root, "idle-session").task_identity();
-    let channel = route_key(17, 1);
-    let metrics = DispatchPathMetrics::new();
-    let bg_sub_by_session =
-        HashMap::from([((root.clone(), session.clone()), HashSet::from([channel]))]);
-    let mut bg_wake_pending = BgWakePending::new();
-
-    let (idle_tick_jobs, deferred) = due_maintenance_jobs(
-        &mut live_roots,
-        Some(&executor),
-        &bg_sub_by_session,
-        &bg_wake_pending,
-        MAINTENANCE_SUBMIT_BUDGET,
-        &HashSet::new(),
-    );
-    assert!(idle_tick_jobs.is_empty());
-    assert!(!deferred);
-    assert!(!live_roots[&root].maintenance_pending);
-
-    // A completion can arm its wake after the idle tick's probes. The wake
-    // remains loop-owned state, so the following tick must observe it.
-    let mut bg_wake_epoch = HashMap::new();
-    push::arm_bg_wake(
-        root.clone(),
-        session,
-        channel,
-        &mut bg_wake_pending,
-        &mut bg_wake_epoch,
-        &metrics,
-    );
-    let (next_tick_jobs, deferred) = due_maintenance_jobs(
-        &mut live_roots,
-        Some(&executor),
-        &bg_sub_by_session,
-        &bg_wake_pending,
-        MAINTENANCE_SUBMIT_BUDGET,
-        &HashSet::new(),
-    );
-    assert_eq!(
-        next_tick_jobs,
-        vec![(root, MaintenanceDrainKind::CompletionDrains)]
-    );
-    assert!(!deferred);
-}
-
 /// The Tier-2 refresh scheduler is ticked only from the watcher drain. A
 /// root that falls quiet after its last edit has no watcher work left, so
 /// gating the drain on watcher paths alone would leave the refresh the
@@ -155,14 +78,10 @@ fn quiet_root_with_an_overdue_tier2_deadline_still_gets_a_watcher_drain() {
     let executor = Executor::new();
     assert!(executor.register_actor(root.clone(), Arc::clone(&ctx)));
     let mut live_roots = HashMap::from([(root.clone(), RootMeta::new(Instant::now()))]);
-    let bg_sub_by_session = BgSubsBySession::new();
-    let bg_wake_pending = BgWakePending::new();
 
     let (quiet_jobs, deferred) = due_maintenance_jobs(
         &mut live_roots,
         Some(&executor),
-        &bg_sub_by_session,
-        &bg_wake_pending,
         MAINTENANCE_SUBMIT_BUDGET,
         &HashSet::new(),
     );
@@ -189,8 +108,6 @@ fn quiet_root_with_an_overdue_tier2_deadline_still_gets_a_watcher_drain() {
     let (due_jobs, deferred) = due_maintenance_jobs(
         &mut live_roots,
         Some(&executor),
-        &bg_sub_by_session,
-        &bg_wake_pending,
         MAINTENANCE_SUBMIT_BUDGET,
         &HashSet::new(),
     );
@@ -238,8 +155,6 @@ fn maintenance_probes_count_a_held_source_lock_as_pending_without_waiting() {
         let (idle_jobs, _) = due_maintenance_jobs(
             &mut idle_roots,
             Some(executor.as_ref()),
-            &BgSubsBySession::new(),
-            &BgWakePending::new(),
             MAINTENANCE_SUBMIT_BUDGET,
             &HashSet::new(),
         );
@@ -268,8 +183,6 @@ fn maintenance_probes_count_a_held_source_lock_as_pending_without_waiting() {
             let outcome = due_maintenance_jobs(
                 &mut live_roots,
                 Some(probe_executor.as_ref()),
-                &BgSubsBySession::new(),
-                &BgWakePending::new(),
                 MAINTENANCE_SUBMIT_BUDGET,
                 &HashSet::new(),
             );
@@ -340,8 +253,6 @@ fn due_maintenance_jobs_defer_a_root_while_the_scheduler_lock_is_held() {
             due_maintenance_jobs(
                 &mut live_roots,
                 Some(probe_executor.as_ref()),
-                &BgSubsBySession::new(),
-                &BgWakePending::new(),
                 MAINTENANCE_SUBMIT_BUDGET,
                 &HashSet::new(),
             )
@@ -599,8 +510,6 @@ async fn quiesced_lsp_maintenance_drains_final_events_without_resubmission_loop(
             let (due, _) = due_maintenance_jobs(
                 &mut live_roots,
                 Some(&executor),
-                &BgSubsBySession::new(),
-                &BgWakePending::new(),
                 usize::MAX,
                 &HashSet::new(),
             );
@@ -609,7 +518,6 @@ async fn quiesced_lsp_maintenance_drains_final_events_without_resubmission_loop(
                 &executor,
                 root.clone(),
                 MaintenanceDrainKind::Lsp,
-                Vec::new(),
                 &tx,
                 &metrics,
             );
@@ -632,8 +540,6 @@ async fn quiesced_lsp_maintenance_drains_final_events_without_resubmission_loop(
         let (due, _) = due_maintenance_jobs(
             &mut live_roots,
             Some(&executor),
-            &BgSubsBySession::new(),
-            &BgWakePending::new(),
             usize::MAX,
             &HashSet::new(),
         );
@@ -651,14 +557,7 @@ async fn quiesced_lsp_maintenance_drains_final_events_without_resubmission_loop(
             method: "custom/rebound".into(),
             params: None,
         });
-    submit_maintenance_job(
-        &executor,
-        root,
-        MaintenanceDrainKind::Lsp,
-        Vec::new(),
-        &tx,
-        &metrics,
-    );
+    submit_maintenance_job(&executor, root, MaintenanceDrainKind::Lsp, &tx, &metrics);
     let rebound = tokio::time::timeout(Duration::from_secs(30), rx.recv())
         .await
         .unwrap()
@@ -685,7 +584,6 @@ async fn contended_lsp_maintenance_does_not_requeue_without_progress() {
         &executor,
         root.clone(),
         MaintenanceDrainKind::Lsp,
-        Vec::new(),
         &tx,
         &metrics,
     );
@@ -710,8 +608,6 @@ async fn contended_lsp_maintenance_does_not_requeue_without_progress() {
     let (due, _) = due_maintenance_jobs(
         &mut live_roots,
         Some(&executor),
-        &BgSubsBySession::new(),
-        &BgWakePending::new(),
         usize::MAX,
         &HashSet::new(),
     );
@@ -726,7 +622,6 @@ async fn contended_lsp_maintenance_does_not_requeue_without_progress() {
         &executor,
         root.clone(),
         MaintenanceDrainKind::Lsp,
-        Vec::new(),
         &tx,
         &metrics,
     );
@@ -740,14 +635,7 @@ async fn contended_lsp_maintenance_does_not_requeue_without_progress() {
         "a progressing partial batch requeues"
     );
     assert_eq!(ctx.lsp().pending_event_count_for_test(), 1);
-    submit_maintenance_job(
-        &executor,
-        root,
-        MaintenanceDrainKind::Lsp,
-        Vec::new(),
-        &tx,
-        &metrics,
-    );
+    submit_maintenance_job(&executor, root, MaintenanceDrainKind::Lsp, &tx, &metrics);
     let final_batch = tokio::time::timeout(Duration::from_secs(30), rx.recv())
         .await
         .unwrap()

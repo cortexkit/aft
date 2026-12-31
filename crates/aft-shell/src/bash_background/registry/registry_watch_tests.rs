@@ -171,12 +171,6 @@ fn pending_pattern_match_is_returned_by_drain_contract_until_ack() {
     assert_eq!(second.len(), 1);
     assert_eq!(first[0].task_id, task_id);
     assert_eq!(first[0].watch_id, "watch-00000001");
-    assert_eq!(registry.unacked_wake_count_for_session(Some("session")), 1);
-    let stuck = registry.stuck_pending_watches_for_session("session", Duration::from_secs(10 * 60));
-    assert_eq!(stuck.len(), 1);
-    assert_eq!(stuck[0].0, task_id);
-    assert_eq!(stuck[0].1, "watch-00000001");
-    assert!(stuck[0].2 >= Duration::from_secs(10 * 60).as_millis() as u64);
 
     assert_eq!(
         registry.ack_completions_for_session(Some("session"), &[task_id.to_string()],),
@@ -185,7 +179,6 @@ fn pending_pattern_match_is_returned_by_drain_contract_until_ack() {
     assert!(registry
         .pending_pattern_matches_for_session("session")
         .is_empty());
-    assert_eq!(registry.unacked_wake_count_for_session(Some("session")), 0);
 }
 
 #[test]

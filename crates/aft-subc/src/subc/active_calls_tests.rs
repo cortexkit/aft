@@ -37,7 +37,6 @@ fn claimed_tool_call_stays_counted_until_its_response_is_queued() {
             &metrics,
             &HashMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
             0,
             &persistence::DatabaseWaits::default(),
             &tool_provider::LedgerEdge::new().0,

@@ -24,8 +24,14 @@ fn progress_pressure_bounds_serialized_frames_and_counts_writer_saturation() {
     let metrics = DispatchPathMetrics::new();
     let chunk = "\u{0000}".repeat(15_000);
 
-    let result = fan_out_lossy_push_frame(&tx, &metrics, &routes, &roots, &root, &progress(&chunk));
-    assert_eq!(result.sent_frames, 4, "fill the writer without blocking");
+    process_lossy_push_envelope_batch(
+        &tx,
+        &metrics,
+        &routes,
+        &roots,
+        vec![(0, root, progress(&chunk))],
+    );
+    assert_eq!(tx.capacity(), 0, "fill the writer without blocking");
     assert!(
         metrics.snapshot(&HashMap::new())["writer"]["saturation_count"]
             .as_u64()
@@ -84,14 +90,7 @@ fn progress_pressure_merges_overflow_created_during_channel_drain() {
         "concurrent overflow must join the same batch"
     );
     for batch in [batch, drain_lossy_push_batch(&mut lossy_rx, &overflow)] {
-        process_lossy_push_envelope_batch(
-            &tx,
-            &metrics,
-            &routes,
-            &roots,
-            &CompletedTaskIds::default(),
-            batch,
-        );
+        process_lossy_push_envelope_batch(&tx, &metrics, &routes, &roots, batch);
     }
 
     let frame = rx.try_recv().expect("coalesced progress");

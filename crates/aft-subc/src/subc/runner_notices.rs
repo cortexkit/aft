@@ -1435,6 +1435,10 @@ pub(super) mod test_endpoint {
             endpoints
                 .get(&key)
                 .or_else(|| endpoints.get(&format!("aft:bash:{}", address.identity.session)))
+                .or_else(|| {
+                    let (task, _) = key.strip_prefix("aft:bash-reminder:")?.split_once(':')?;
+                    endpoints.get(&format!("aft:bash:{task}"))
+                })
                 .cloned()?
         };
         let active = endpoint.active.fetch_add(1, Ordering::Relaxed) + 1;
