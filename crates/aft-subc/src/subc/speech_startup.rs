@@ -190,7 +190,6 @@ impl Startup {
         let storage_dir = storage_dir.to_path_buf();
         let relay = relay.clone();
         let generation = format!("{:p}", Arc::as_ptr(control));
-        let describe_supported = control.advertises(subc_protocol::scope::SCOPE_DESCRIBE_OP);
         let speech_control = Arc::downgrade(control);
         let runtime = Handle::current();
         match std::thread::Builder::new()
@@ -221,7 +220,7 @@ impl Startup {
                         })
                     }),
                     generation,
-                    describe_supported,
+                    true,
                     end_notice,
                 );
                 shared.finish_ends(&opened, service);
@@ -305,7 +304,6 @@ mod tests {
             writer,
             Arc::new(crate::subc::DispatchPathMetrics::new()),
             subc_protocol::PROTOCOL_VERSION,
-            vec![],
             vec![],
             Default::default(),
             2,

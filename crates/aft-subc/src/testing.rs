@@ -2,6 +2,10 @@
 
 pub use crate::subc::testing::*;
 
+pub use crate::service_startup::{
+    finish_service_startup, serve_initial_settings, supported_service_ack,
+};
+
 pub mod git_test_support {
     pub use crate::git_test_support::git_command;
 }

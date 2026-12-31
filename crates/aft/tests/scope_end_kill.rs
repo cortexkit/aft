@@ -9,8 +9,7 @@ use std::{
 };
 use subc_protocol::session::ModuleControlRequest;
 use subc_protocol::{
-    BindIdentity, Flags, Frame, FrameType, ModuleHelloAckBody, Principal, Priority, RouteTarget,
-    PROTOCOL_VERSION,
+    BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget, PROTOCOL_VERSION,
 };
 use subc_transport::{
     authenticate_server,
@@ -279,14 +278,8 @@ impl Daemon {
             if hello.header.ty != FrameType::Hello {
                 return Err(format!("expected Hello, received {:?}", hello.header.ty));
             }
-            let ack = ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: ops.iter().map(|op| (*op).into()).collect(),
-                subc_capabilities: vec![],
-                storage: None,
-                machine_id: None,
-                resume_token: None,
-            };
+            let mut ack = aft_subc::testing::supported_service_ack();
+            ack.subc_ops.extend(ops.iter().map(|op| (*op).into()));
             write_frame(
                 &mut socket,
                 &Frame::build(
@@ -301,10 +294,11 @@ impl Daemon {
             )
             .await
             .map_err(|error| format!("sending HelloAck: {error}"))?;
-            Ok(socket)
+            let ready_corr = aft_subc::testing::finish_service_startup(&mut socket, &hello).await;
+            Ok((socket, ready_corr))
         }
         .await;
-        let socket = attached.unwrap_or_else(|error| {
+        let (socket, ready_corr) = attached.unwrap_or_else(|error| {
             let status = child.try_wait();
             let stderr =
                 std::fs::read_to_string(&stderr_path).unwrap_or_else(|error| error.to_string());
@@ -336,7 +330,7 @@ impl Daemon {
             reader,
             parked: VecDeque::new(),
             corr: 100,
-            controls: vec![],
+            controls: vec![(ready_corr, "catalog.update".into())],
             stderr_path,
             frame_trace: Vec::new(),
             #[cfg(feature = "test-timing-hooks")]
@@ -399,6 +393,19 @@ impl Daemon {
             if frame.header.ty == FrameType::Request && frame.header.channel == 0 {
                 let op = body(&frame)["op"].as_str().unwrap_or("").to_owned();
                 self.controls.push((frame.header.corr, op.clone()));
+                if op == "scope.watch" {
+                    // This fixture isolates describe and polling. A refused
+                    // watch exercises polling without pretending the op is absent.
+                    self.send(
+                        FrameType::Error,
+                        0,
+                        0,
+                        frame.header.corr,
+                        Some(json!({"code":"busy","message":"watch temporarily unavailable"})),
+                    )
+                    .await;
+                    continue;
+                }
                 if matches!(op.as_str(), "supervisor.live_roots" | "catalog.update") {
                     let response = if op == "supervisor.live_roots" {
                         json!({"op":"supervisor.live_roots","roots":[],"unknown_root_bindings":0,"total_bindings":0})
@@ -1310,51 +1317,21 @@ async fn rebind_live_epoch_move_survives_then_old_answer_spares_new_epoch() {
 
 #[cfg(feature = "test-timing-hooks")]
 #[tokio::test]
-async fn goodbye_without_tasks_and_nonadvertising_daemon_send_no_describe() {
-    for ops in [vec!["scope.describe"], vec![]] {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("module");
-        let mut daemon = Daemon::spawn(&root, &ops).await;
-        daemon
-            .bind(1, 1, "owner", Some(stamp("owner", 1)), false)
-            .await;
-        if ops.is_empty() {
-            if cfg!(windows) {
-                daemon
-                    .assert_windows_strict_refusal(1, shell(Some("unadvertised"), false, 3))
-                    .await;
-                continue;
-            }
-            let call = daemon
-                .start(1, 1, shell(Some("unadvertised"), false, 3))
-                .await;
-            daemon.allow(1).await;
-            running_task(&mut daemon, 1, call).await;
-            // Without scope.describe advertisement no request is sent.
-            // Closing the route alone still cannot terminate the command.
-            daemon.goodbye(1, 1).await;
-            assert!(daemon
-                .next_matching(Duration::from_millis(700), |frame| frame.header.ty
-                    == FrameType::Request
-                    && frame.header.channel == 0)
-                .await
-                .is_none());
-            assert_eq!(task_metadata(&root)[0].1["status"], "running");
-            assert!(daemon
-                .next_matching(Duration::from_millis(50), |frame| frame.header.channel == 1
-                    && frame.header.corr == call)
-                .await
-                .is_none());
-        } else {
-            daemon.goodbye(1, 1).await;
-            assert!(daemon
-                .next_matching(Duration::from_millis(700), |frame| frame.header.ty
-                    == FrameType::Request
-                    && frame.header.channel == 0)
-                .await
-                .is_none());
-        }
-    }
+async fn goodbye_without_tasks_sends_no_describe() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("module");
+    let mut daemon = Daemon::spawn(&root, &[]).await;
+    daemon
+        .bind(1, 1, "owner", Some(stamp("owner", 1)), false)
+        .await;
+    daemon.goodbye(1, 1).await;
+    assert!(daemon
+        .next_matching(Duration::from_millis(700), |frame| frame.header.ty
+            == FrameType::Request
+            && frame.header.channel == 0
+            && body(frame)["op"] == "scope.describe")
+        .await
+        .is_none());
 }
 
 #[cfg(feature = "test-timing-hooks")]

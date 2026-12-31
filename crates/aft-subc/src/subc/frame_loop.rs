@@ -51,8 +51,12 @@ pub(super) async fn run_module_loop_with_task_scopes(
         shared_app.grant_revoke_gate(),
     )
     .await?;
-    let (gated, project_views) = hello.settings_modes(manage_settings);
-    let settings_approval = hello.settings_approval();
+    if let Some(ack) = &hello.ack {
+        let missing = service_requirements::missing(ack, manage_settings);
+        if !missing.is_empty() {
+            return service_requirements::serve_not_ready(&mut read, &mut write, &missing).await;
+        }
+    }
     let rich_ui_proofs = hello.rich_ui;
     let hello_at = hello.at;
 
@@ -112,34 +116,27 @@ pub(super) async fn run_module_loop_with_task_scopes(
         observer(writer_tx.clone());
     }
     let control_replies = readiness::PendingControlReplies::default();
-    let dependencies =
-        health::dependencies::Dependencies::from_hello_ack(hello.ack.as_ref(), manage_settings);
-    let (negotiated_ver, advertised_ops) = hello.ack.map_or((PROTOCOL_VERSION, vec![]), |ack| {
-        (ack.negotiated_ver, ack.subc_ops)
-    });
+    let acknowledged = hello.ack.is_some();
+    let negotiated_ver = hello.ack.map_or(PROTOCOL_VERSION, |ack| ack.negotiated_ver);
     let control = Arc::new(readiness::DaemonControl::new(
         writer_tx.clone(),
         Arc::clone(&dispatch_path_metrics),
         negotiated_ver,
-        advertised_ops,
         hello.provides,
         control_replies.clone(),
         HELLO_CORR + 1,
     ));
-    if registration::module_consumer_allowed() {
-        control.approval_line.allow_client(connection_file_path);
-    }
     runner_notices::live_epoch::install(&control);
     let claim_lifetime =
         task_scope_runtime::start_claim_services(using_registration, &control, storage_dir)?;
     // A dedicated reader keeps frame reads intact across a settings timeout.
     let (reader_tx, mut reader_rx) = mpsc::channel::<Result<DecodedFrame, SubcError>>(256);
     let reader_task = spawn_reader_task(read, reader_tx);
-    let session = if gated {
+    let session = if let Some(ctx) = &startup_ctx {
         match settings::wait_for_first_view(
             &control,
-            startup_ctx.as_ref().expect("gated startup context"),
-            (user_config_path.as_deref(), project_views),
+            ctx,
+            user_config_path.as_deref(),
             &mut reader_rx,
             &control_replies,
             &writer_tx,
@@ -153,26 +150,18 @@ pub(super) async fn run_module_loop_with_task_scopes(
     } else {
         None
     };
-    let _legacy_settings = startup_ctx.as_ref().filter(|_| !gated).map(|ctx| {
-        settings::LegacySettings::watch(user_config_path.as_deref(), ctx, &executor, &control)
-    });
     let _local_settings = session
         .as_ref()
         .and_then(settings::Session::watch_local_file);
-    let _approved_config = startup_ctx
-        .as_ref()
-        .filter(|_| gated)
-        .map(|ctx| ctx.config_unpinned());
+    let _approved_config = startup_ctx.as_ref().map(|ctx| ctx.config_unpinned());
     if let Some(ctx) = startup_ctx.as_ref() {
         settings::initialize_storage(shared_app.clone(), storage_dir);
         crate::engram_catalog::refresh_catalog(storage_dir);
-        if !gated {
-            settings::legacy_catalog(&control);
-        }
         settings::initialize_task_cleanup(ctx, storage_dir);
     }
-    let approval_watch =
-        settings::ApprovalWatch::start(settings_approval, &shared_app, &control, session.clone());
+    let approval_watch = session.as_ref().map(|session| {
+        settings::ApprovalWatch::start(&shared_app, &control, Some(session.clone()))
+    });
     let settings_notes = settings::EditNotes::start(&shared_app, &control);
     let settings_worker = session.clone().map(|session| {
         let control = control.clone();
@@ -212,7 +201,8 @@ pub(super) async fn run_module_loop_with_task_scopes(
         probe.observe_speech_startup(speech.clone());
     }
     let (run_ready_tx, mut run_ready_rx) = mpsc::unbounded_channel();
-    let readiness_task = readiness::spawn(control.clone(), spawn_role, hello_at, session.clone());
+    let readiness_task = acknowledged
+        .then(|| readiness::spawn(control.clone(), spawn_role, hello_at, session.clone()));
 
     let shutdown = Arc::new(Notify::new());
     // Check the drain deadline before each turn: a saturated arm in the biased
@@ -353,7 +343,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
     let mut database_waits = persistence::DatabaseWaits::default();
     let health_rollup_cache = Arc::new(
         HealthRollupCache::new()
-            .with_dependencies(dependencies.attach(bus_health.clone(), agent_commands.is_some()))
+            .with_dependencies(health::dependencies::Dependencies::with_bus(
+                bus_health.clone(),
+            ))
             .with_storage_disk(storage_dir, startup_ctx.as_deref(), bus_health),
     );
     let health_rollup_worker = HealthRollupWorker::start_for_session(

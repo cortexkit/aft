@@ -1225,46 +1225,61 @@ async fn assert_deferred_reply_survives_backpressure(close_route: bool) {
 }
 
 #[tokio::test]
-async fn fleet_health_names_missing_daemon_settings_capability() {
+async fn service_requirements_recheck_after_connecting_to_a_changed_service() {
     let (_dir, root) = test_support::test_root("fleet-health-missing-capability");
     let ctx = test_support::test_ctx();
-    let mut daemon = Daemon::start_with_ack(
-        root.as_path(),
-        &ctx,
-        json!({
-            "negotiated_ver": PROTOCOL_VERSION,
-            "subc_ops": ["catalog.update", "scope.watch", "scope.describe"],
-            "subc_capabilities": [],
-        }),
-        dispatch,
-        true,
-    )
-    .await;
-    daemon
+    let mut ack = service_requirements::supported_service_ack();
+    let mut compatible =
+        Daemon::start_with_ack(root.as_path(), &ctx, json!(ack), dispatch, false).await;
+    let update = compatible.recv().await;
+    assert_eq!(update.header.ty, FrameType::Request);
+    let body: Value = serde_json::from_slice(&update.body).unwrap();
+    assert_eq!(body["op"], "catalog.update");
+    assert_eq!(body["ready"], true);
+    compatible
         .send(
-            FrameType::Request,
+            FrameType::Response,
             0,
-            1001,
-            json!(ModuleControlRequest::HealthCheck {}),
+            update.header.corr,
+            json!({"op":"catalog.update"}),
         )
         .await;
-    let frame = daemon.reply(0, 1001).await;
-    daemon.finish().await;
+    compatible.finish().await;
 
-    assert_eq!(frame.header.ty, FrameType::Response);
-    let report = serde_json::from_slice::<ModuleControlResponse>(&frame.body)
-        .unwrap()
-        .health_report()
-        .unwrap();
-    assert!(
-        report
-            .detail
-            .as_deref()
-            .unwrap_or("")
-            .contains("config.gate"),
-        "health did not name the missing capability: {report:?}"
+    ack.subc_ops.retain(|op| op != "scope.watch");
+    let mut incompatible =
+        Daemon::start_with_ack(root.as_path(), &ctx, json!(ack), dispatch, false).await;
+    for corr in [1001, 1002] {
+        incompatible
+            .send(
+                FrameType::Request,
+                0,
+                corr,
+                json!(ModuleControlRequest::HealthCheck {}),
+            )
+            .await;
+        let frame = incompatible.recv().await;
+        assert_eq!(
+            (frame.header.ty, frame.header.corr),
+            (FrameType::Response, corr)
+        );
+        let report = serde_json::from_slice::<ModuleControlResponse>(&frame.body)
+            .unwrap()
+            .health_report()
+            .unwrap();
+        assert_eq!(report.status, HealthStatus::Degraded);
+        assert!(report.detail.unwrap().contains("scope.watch"));
+        assert!(report.summary.unwrap().contains("ck upgrade"));
+    }
+    incompatible
+        .send(FrameType::Request, 0, 1003, json!({"op":"route.bind"}))
+        .await;
+    let rejected = incompatible.recv().await;
+    assert_eq!(
+        (rejected.header.ty, rejected.header.corr),
+        (FrameType::Error, 1003)
     );
-    assert_eq!(report.status, HealthStatus::Degraded);
+    incompatible.finish().await;
 }
 
 #[tokio::test]

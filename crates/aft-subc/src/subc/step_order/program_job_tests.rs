@@ -69,7 +69,6 @@ impl Session {
                 Arc::new(DispatchPathMetrics::new()),
                 crate::subc::PROTOCOL_VERSION,
                 vec![],
-                vec![],
                 Default::default(),
                 200,
             ))),

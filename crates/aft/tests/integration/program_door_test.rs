@@ -289,12 +289,10 @@ impl Module {
             &mut stream,
             &hello,
             FrameType::HelloAck,
-            json!({
-                "negotiated_ver":subc_protocol::PROTOCOL_VERSION,
-                "subc_ops":["scope.describe"], "subc_capabilities":[],
-            }),
+            json!(aft_subc::testing::supported_service_ack()),
         )
         .await;
+        aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
         let mut module = Self {
             process,
             daemon,

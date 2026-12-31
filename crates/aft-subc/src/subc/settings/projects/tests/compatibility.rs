@@ -15,41 +15,6 @@ fn control_frame(kind: FrameType, corr: u64, body: Value) -> Frame {
     .unwrap()
 }
 
-async fn negotiate(projects: bool) -> bool {
-    let (module, mut daemon) = tokio::io::duplex(64 * 1024);
-    let (mut read, mut write) = tokio::io::split(module);
-    let revokes = Default::default();
-    let (hello, ()) = tokio::join!(
-        startup::negotiate(&mut read, &mut write, true, true, &revokes),
-        async {
-            let hello = subc_transport::read_frame(&mut daemon)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(hello.header.ty, FrameType::Hello);
-            let mut capabilities = vec![CONFIG_GATE_CAPABILITY];
-            if projects {
-                capabilities.push("config.settings.projects/v1");
-            }
-            let ack = control_frame(
-                FrameType::HelloAck,
-                hello.header.corr,
-                json!({
-                    "negotiated_ver": PROTOCOL_VERSION,
-                    "subc_ops": [],
-                    "subc_capabilities": capabilities,
-                }),
-            );
-            subc_transport::write_frame(&mut daemon, &ack)
-                .await
-                .unwrap();
-        }
-    );
-    let (gated, project_views) = hello.unwrap().settings_modes(true);
-    assert!(gated);
-    project_views
-}
-
 struct Fixture {
     _dir: tempfile::TempDir,
     root: ProjectRootId,
@@ -66,8 +31,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new(projects: bool) -> Self {
-        let project_views = negotiate(projects).await;
+    async fn new() -> Self {
         let (dir, root) = crate::subc::test_support::test_root("gated-project-compatibility");
         // Opening this path as a config file would fail the bind.
         std::fs::create_dir_all(root.as_path().join(".cortexkit/aft.jsonc")).unwrap();
@@ -78,7 +42,6 @@ impl Fixture {
             writer.clone(),
             metrics.clone(),
             PROTOCOL_VERSION,
-            vec![],
             vec![],
             replies.clone(),
             2,
@@ -96,7 +59,7 @@ impl Fixture {
             crate::subc::test_support::test_ctx(),
             validate_user(&user_view.effective).unwrap(),
             user_view,
-            project_views,
+            true,
         ));
         session.mark_ready();
         Self {
@@ -270,31 +233,9 @@ fn capture_runtime(run: impl std::future::Future<Output = ()>) -> Vec<String> {
 }
 
 #[test]
-fn settings_gate_without_project_capability_admits_the_user_view() {
-    let logs = capture_runtime(async {
-        let mut fixture = Fixture::new(false).await;
-        assert!(
-            !fixture.defer_bind().await,
-            "a user-only daemon must not queue a project get"
-        );
-        assert_eq!(fixture.admit(None), Ok(false));
-        assert!(fixture.written.try_recv().is_err());
-    });
-    let mode: Vec<_> = logs
-        .iter()
-        .filter(|line| line.contains("subc attach selected a daemon settings mode"))
-        .collect();
-    assert_eq!(mode.len(), 1, "{logs:?}");
-    assert!(
-        mode[0].starts_with("INFO ") && mode[0].ends_with("state=user_view_only"),
-        "{logs:?}"
-    );
-}
-
-#[test]
 fn settings_definite_project_refusal_admits_user_then_retries_bind_and_change() {
     let logs = capture_runtime(async {
-        let mut fixture = Fixture::new(true).await;
+        let mut fixture = Fixture::new().await;
         for _ in 0..2 {
             assert!(fixture.defer_bind().await);
             let corr = fixture.get().await;
@@ -348,7 +289,7 @@ fn settings_definite_project_refusal_admits_user_then_retries_bind_and_change() 
 #[tokio::test(start_paused = true)]
 async fn settings_project_timeout_warms_only_without_a_view() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let mut fixture = Fixture::new(true).await;
+        let mut fixture = Fixture::new().await;
         assert!(fixture.defer_bind().await);
         fixture.get().await;
         assert_eq!(
@@ -407,7 +348,7 @@ async fn settings_project_registry_unavailable_retries_and_loads_the_project_vie
 }
 
 async fn assert_project_get_retry_loads_view(code: &str) {
-    let mut fixture = Fixture::new(true).await;
+    let mut fixture = Fixture::new().await;
     assert!(fixture.defer_bind().await);
     let first = fixture.get().await;
     let refused_at = tokio::time::Instant::now();
@@ -437,7 +378,7 @@ async fn settings_project_registry_unavailable_exhaustion_leaves_project_unloade
 }
 
 async fn assert_project_get_exhaustion_leaves_project_unloaded(code: &str) {
-    let mut fixture = Fixture::new(true).await;
+    let mut fixture = Fixture::new().await;
     let project =
         fixture
             .session
@@ -452,7 +393,7 @@ async fn assert_project_get_exhaustion_leaves_project_unloaded(code: &str) {
 
 #[tokio::test(start_paused = true)]
 async fn settings_project_busy_exhaustion_keeps_a_loaded_project_view() {
-    let mut fixture = Fixture::new(true).await;
+    let mut fixture = Fixture::new().await;
     assert!(fixture.defer_bind().await);
     let corr = fixture.get().await;
     fixture.respond(
@@ -474,7 +415,7 @@ async fn settings_project_busy_exhaustion_keeps_a_loaded_project_view() {
 
 #[tokio::test(start_paused = true)]
 async fn settings_project_busy_retry_uses_the_remaining_request_budget() {
-    let mut fixture = Fixture::new(true).await;
+    let mut fixture = Fixture::new().await;
     tokio::time::timeout(CONFIG_TIMEOUT + Duration::from_millis(50), async {
         assert!(fixture.defer_bind().await);
         let first = fixture.get().await;
@@ -497,7 +438,7 @@ fn settings_refused_refetch_keeps_the_projects_raised_sandbox() {
 
     let codes = ["declaration_order", "module_ungated"];
     let logs = capture_runtime(async {
-        let mut fixture = Fixture::new(true).await;
+        let mut fixture = Fixture::new().await;
         fixture.session.user().replace(
             validate_user(&json!({
                 "format_on_edit": false,

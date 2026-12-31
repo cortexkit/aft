@@ -2074,7 +2074,6 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
         writer,
         Arc::new(DispatchPathMetrics::new()),
         PROTOCOL_VERSION,
-        vec![subc_protocol::scope::SCOPE_DESCRIBE_OP.into()],
         vec![],
         pending.clone(),
         HELLO_CORR + 1,

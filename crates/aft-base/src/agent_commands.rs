@@ -81,7 +81,6 @@ struct State {
     connection: u64,
     cancel: Option<CancellationToken>,
     storage: Option<PathBuf>,
-    unsupported: bool,
 }
 
 #[derive(Default)]
@@ -94,9 +93,7 @@ struct Declarations {
 impl State {
     fn push(&mut self, event: Event) {
         self.sequence += 1;
-        if !self.unsupported {
-            self.events.push_back((self.sequence, event));
-        }
+        self.events.push_back((self.sequence, event));
     }
 }
 
@@ -183,7 +180,6 @@ impl Declarations {
                 old.cancel();
             }
             state.connection += 1;
-            state.unsupported = false;
             state.connection
         };
         let declarations = self.clone();
@@ -237,16 +233,6 @@ impl Declarations {
                 };
                 match result {
                     Ok(()) => break sent_at,
-                    Err(AgentCommandsError::Unsupported) => {
-                        static LOGGED: OnceLock<()> = OnceLock::new();
-                        LOGGED.get_or_init(|| {
-                            crate::slog_debug!("daemon does not support agent command declarations")
-                        });
-                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        state.unsupported = true;
-                        state.events.clear();
-                        return;
-                    }
                     Err(error) if error.is_retryable() => {
                         tokio::select! {
                             _ = cancel.cancelled() => return,
@@ -887,18 +873,6 @@ mod tests {
         assert_eq!(next.finished[0].cpu_ms, Some(19));
         assert!(next.known.is_none());
         reply.send(Ok(())).unwrap();
-    }
-
-    #[tokio::test]
-    async fn agent_commands_unsupported_is_quiet_and_stops_retrying() {
-        let hub = Arc::new(Declarations::default());
-        let (_connection, mut rx) = sender(&hub);
-        let (_, reply) = receive(&mut rx).await;
-        reply.send(Err(AgentCommandsError::Unsupported)).unwrap();
-        tokio::task::yield_now().await;
-        hub.started(root(42), None);
-        assert!(rx.recv().await.is_none());
-        assert!(hub.state.lock().unwrap().events.is_empty());
     }
 
     #[tokio::test]

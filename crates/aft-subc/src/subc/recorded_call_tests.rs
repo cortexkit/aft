@@ -132,14 +132,12 @@ async fn gated_daemon(
     subc_ops: &[&str],
 ) -> (Daemon, Arc<tool_provider::AdmissionHandoffGate>) {
     let handoff = Arc::new(tool_provider::AdmissionHandoffGate::default());
+    let mut ack = service_requirements::supported_service_ack();
+    ack.subc_ops.extend(subc_ops.iter().map(|op| (*op).into()));
     let daemon = Daemon::start_inner(
         root.as_path(),
         ctx,
-        json!({
-            "negotiated_ver": PROTOCOL_VERSION,
-            "subc_ops": subc_ops,
-            "subc_capabilities": [],
-        }),
+        json!(ack),
         served_dispatch,
         false,
         Some(EdgeGates {

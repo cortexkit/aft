@@ -1008,7 +1008,6 @@ fn control(
         writer,
         Arc::new(DispatchPathMetrics::new()),
         PROTOCOL_VERSION,
-        ops.iter().map(|op| (*op).into()).collect(),
         vec![],
         pending.clone(),
         HELLO_CORR + 1,

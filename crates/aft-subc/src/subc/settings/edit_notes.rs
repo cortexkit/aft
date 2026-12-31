@@ -34,25 +34,22 @@ impl Outlet for Queue {
 /// drops the notes that still wait.
 pub(in crate::subc) struct EditNotes {
     app: Arc<App>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl EditNotes {
-    /// Does nothing with a service that doesn't take notes.
     pub(in crate::subc) fn start(app: &Arc<App>, control: &Arc<readiness::DaemonControl>) -> Self {
-        let task = control.advertises(EDIT_NOTE).then(|| {
-            let (queue, mut waiting) = mpsc::channel::<(Note, FindAuthor)>(WAITING);
-            app.set_settings_notes(Some(Arc::new(Queue(queue))));
-            let control = control.clone();
-            tokio::spawn(async move {
-                while let Some((note, author)) = waiting.recv().await {
-                    // Finding the agent that a worker works for reads the database.
-                    let author = tokio::task::spawn_blocking(author).await;
-                    if let Some(body) = author.ok().flatten().and_then(|who| body(&note, &who)) {
-                        deliver(&control, &body).await;
-                    }
+        let (queue, mut waiting) = mpsc::channel::<(Note, FindAuthor)>(WAITING);
+        app.set_settings_notes(Some(Arc::new(Queue(queue))));
+        let control = control.clone();
+        let task = tokio::spawn(async move {
+            while let Some((note, author)) = waiting.recv().await {
+                // Finding the agent that a worker works for reads the database.
+                let author = tokio::task::spawn_blocking(author).await;
+                if let Some(body) = author.ok().flatten().and_then(|who| body(&note, &who)) {
+                    deliver(&control, &body).await;
                 }
-            })
+            }
         });
         Self {
             app: app.clone(),
@@ -63,10 +60,8 @@ impl EditNotes {
 
 impl Drop for EditNotes {
     fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-            self.app.set_settings_notes(None);
-        }
+        self.task.abort();
+        self.app.set_settings_notes(None);
     }
 }
 

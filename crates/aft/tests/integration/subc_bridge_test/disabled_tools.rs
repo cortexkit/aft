@@ -20,7 +20,8 @@ async fn drive_disabled_tools_daemon(input: FakeDaemonInput) {
             mut stream, root1, ..
         },
         hello,
-    ) = open_fake_daemon_session_with_ops(input, &[MODULE_TO_SUBC_OP_CATALOG_UPDATE]).await;
+    ) = readiness::open_fake_daemon_session_starting(input, &[], true).await;
+    aft_subc::testing::serve_initial_settings(&mut stream).await;
 
     let disabled = ["delete", "bash"];
     assert_eq!(hello.manifest.ready, Some(false));
@@ -39,6 +40,7 @@ async fn drive_disabled_tools_daemon(input: FakeDaemonInput) {
         );
     }
     ack_catalog_update(&mut stream, corr).await;
+    readiness::wait_for_settings_ready(&mut stream).await;
 
     std::fs::write(root1.join("runner-read.txt"), "runner may read me\n").unwrap();
 

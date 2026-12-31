@@ -144,19 +144,17 @@ pub(super) async fn accept(daemon: &mut Daemon, ops: &[&str]) -> tokio::net::Tcp
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&subc_protocol::ModuleHelloAckBody {
-                negotiated_ver: subc_protocol::PROTOCOL_VERSION,
-                subc_ops: ops.iter().map(|op| (*op).into()).collect(),
-                subc_capabilities: Vec::new(),
-                storage: None,
-                machine_id: None,
-                resume_token: None,
+            serde_json::to_vec(&{
+                let mut ack = aft_subc::testing::supported_service_ack();
+                ack.subc_ops.extend(ops.iter().map(|op| (*op).into()));
+                ack
             })
             .unwrap(),
         )
         .unwrap(),
     )
     .await;
+    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
     stream
 }
 

@@ -8,10 +8,7 @@ use cortexkit_role_tool_display::{validate_write, DisplayKind, DisplayLimits, Di
 use cortexkit_role_tool_provider::call_yield::PERSON_MESSAGE;
 use serde_json::{json, Value};
 use subc_protocol::session::{ModuleControlRequest, ModuleControlResponse};
-use subc_protocol::{
-    BindIdentity, Flags, Frame, FrameType, ModuleHelloAckBody, Principal, Priority, RouteTarget,
-    PROTOCOL_VERSION,
-};
+use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget};
 use subc_transport::authenticate_server;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -289,19 +286,12 @@ async fn run_display_case(switch: Option<&str>, yielded: Option<(&str, bool)>) {
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: vec![],
-                subc_capabilities: vec![],
-                storage: None,
-                machine_id: None,
-                resume_token: None,
-            })
-            .unwrap(),
+            serde_json::to_vec(&aft_subc::testing::supported_service_ack()).unwrap(),
         )
         .unwrap(),
     )
     .await;
+    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
     if let Some((reason, exit_immediately)) = yielded {
         assert_yielded_bash_display(
             &mut stream,

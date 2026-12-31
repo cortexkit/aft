@@ -39,6 +39,10 @@ pub mod subc;
 pub mod testing;
 
 #[cfg(any(test, feature = "test-hooks"))]
+#[path = "testing/service_startup.rs"]
+mod service_startup;
+
+#[cfg(any(test, feature = "test-hooks"))]
 mod git_test_support;
 
 #[cfg(test)]

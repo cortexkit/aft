@@ -147,7 +147,11 @@ mod tests {
             answer(Ended, None, true, false),
             Err(ControlError::Timeout),
             Err(ControlError::ConnectionClosed),
-            Err(ControlError::NotAdvertised("scope.describe")),
+            Err(ControlError::Refused {
+                code: "busy".into(),
+                message: "try again".into(),
+                detail: None,
+            }),
         ] {
             assert!(
                 matches!(judge(7, &unknown), Current::Unknown(_)),

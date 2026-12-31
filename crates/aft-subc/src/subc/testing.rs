@@ -304,12 +304,10 @@ pub mod health_status {
         FINDINGS_SNAPSHOT_MAX_AGE_MS, HEALTH_ROLLUP_TTL,
     };
     pub use super::super::installed_routes::{clear_installed_routes, remove_route_channel};
-    pub use super::super::readiness::AGENT_COMMANDS_OP;
     pub use super::super::request_decode::{decode_legacy_route_request, RouteRequest};
     pub use super::super::rich_ui::display::health as display_health;
     pub use super::super::route_bind::PendingBind;
     pub use super::super::route_delivery::install_route;
-    pub use super::super::settings::PROJECT_SETTINGS_CAPABILITY;
     pub use super::super::watch_delivery::health_from_census;
 
     pub mod push {

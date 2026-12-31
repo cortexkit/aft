@@ -1,13 +1,14 @@
 use std::{path::Path, time::Duration};
 
 use aft::{config::IndexKind, context::Executor, db, path_identity::ProjectRootId};
+use aft_subc::testing::{finish_service_startup, supported_service_ack};
 use serde_json::{json, Value};
-use subc_client_rs::config::{ConfigGetReply, ConfigStatus, ConfigView, CONFIG_GATE_CAPABILITY};
+use subc_client_rs::config::{ConfigGetReply, ConfigStatus, ConfigView};
 use subc_protocol::manifest::ProviderRole;
 use subc_protocol::session::{
     ModuleControlRequest, ModuleControlRequestFromModule, ModuleControlResponseToModule,
 };
-use subc_protocol::{Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, PROTOCOL_VERSION};
+use subc_protocol::{Frame, FrameType, ModuleHelloBody};
 use subc_transport::authenticate_server;
 use tokio::net::TcpStream;
 
@@ -44,12 +45,7 @@ async fn open_fake_daemon_with_user_view(
     input: FakeDaemonInput,
     effective: Value,
 ) -> FakeDaemonSession {
-    let (mut session, _) = open_fake_daemon_session_with_features(
-        input,
-        &["catalog.update", "scope.describe", "scope.watch"],
-        &[CONFIG_GATE_CAPABILITY, "config.settings.projects/v1"],
-    )
-    .await;
+    let (mut session, _) = open_fake_daemon_session_starting(input, &[], true).await;
     let stream = &mut session.stream;
     reply_to_settings(stream, "config.declare", json!({"op": "config.declare"})).await;
     let active = ConfigView::new(
@@ -282,31 +278,6 @@ fn subc_standing_managed_user_view_builds_and_retires_without_a_bind() {
     );
 }
 
-#[test]
-fn subc_standing_legacy_user_file_builds_and_retires_without_a_bind() {
-    super::run_subc_bridge_production_test(
-        "subc_standing_legacy_user_file_builds_and_retires_without_a_bind",
-        Duration::from_secs(60),
-        |input| async move {
-            let root = input.callgraph_root.clone();
-            let user_path = input.user_config_path.clone();
-            let db = user_path.with_file_name("aft.db");
-            std::fs::write(&user_path, standing_user_config(&root).to_string()).unwrap();
-            let FakeDaemonSession {
-                mut stream,
-                executor,
-                ..
-            } = super::open_fake_daemon_session(input).await;
-            wait_for_standing_pass(&db, &root).await;
-
-            std::fs::remove_file(user_path).unwrap();
-            wait_for_standing_retirement(&db, &root, &executor).await;
-            send_connection_goodbye(&mut stream).await;
-        },
-        |_, _, _| {},
-    );
-}
-
 fn standing_user_config(root: &Path) -> Value {
     json!({
         "index": {"roots": [{"path": root, "indexes": ["search"]}]},
@@ -360,7 +331,7 @@ async fn wait_for_standing_retirement(db: &Path, root: &Path, executor: &Executo
     );
 }
 
-async fn wait_for_settings_ready(stream: &mut TcpStream) {
+pub(super) async fn wait_for_settings_ready(stream: &mut TcpStream) {
     // The catalog ACK wakes the readiness task. Until that task opens the
     // settings gate, a route bind can still be refused as module_warming.
     // Only the normal health handler reports root_count; its status need not be Ok.
@@ -400,10 +371,10 @@ async fn reply_to_settings(stream: &mut TcpStream, op: &str, reply: Value) {
     .await;
 }
 
-pub(super) async fn open_fake_daemon_session_with_features(
+pub(super) async fn open_fake_daemon_session_starting(
     input: FakeDaemonInput,
     advertised_ops: &[&str],
-    capabilities: &[&str],
+    custom_startup: bool,
 ) -> (FakeDaemonSession, ModuleHelloBody) {
     let FakeDaemonInput {
         listener,
@@ -423,7 +394,7 @@ pub(super) async fn open_fake_daemon_session_with_features(
         ..
     } = input;
     let (stream, hello_body) =
-        accept_fake_module(&listener, &key, &daemon_id, advertised_ops, capabilities).await;
+        accept_fake_module(&listener, &key, &daemon_id, advertised_ops, custom_startup).await;
 
     (
         FakeDaemonSession {
@@ -449,7 +420,7 @@ async fn accept_fake_module(
     key: &[u8],
     daemon_id: &[u8; subc_transport::DAEMON_ID_LEN],
     advertised_ops: &[&str],
-    capabilities: &[&str],
+    custom_startup: bool,
 ) -> (TcpStream, ModuleHelloBody) {
     let (mut stream, _) = listener.accept().await.expect("accept aft client");
     authenticate_server(
@@ -465,6 +436,9 @@ async fn accept_fake_module(
     let hello = read_any_frame_timeout(&mut stream, "ModuleHello").await;
     assert_eq!(hello.header.ty, FrameType::Hello);
     let hello_body: ModuleHelloBody = serde_json::from_slice(&hello.body).expect("hello body");
+    let mut ack = supported_service_ack();
+    ack.subc_ops
+        .extend(advertised_ops.iter().map(|op| (*op).into()));
     send_frame(
         &mut stream,
         Frame::build(
@@ -473,28 +447,26 @@ async fn accept_fake_module(
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: advertised_ops.iter().map(|op| (*op).into()).collect(),
-                subc_capabilities: capabilities
-                    .iter()
-                    .map(|capability| (*capability).into())
-                    .collect(),
-                storage: None,
-                machine_id: None,
-                resume_token: None,
-            })
-            .expect("hello ack body"),
+            serde_json::to_vec(&ack).expect("hello ack body"),
         )
         .expect("hello ack frame"),
     )
     .await;
+    if !custom_startup {
+        finish_service_startup(&mut stream, &hello).await;
+    }
 
     (stream, hello_body)
 }
 
 pub(super) async fn read_ready_catalog_update(stream: &mut TcpStream) -> (u64, Vec<ProviderRole>) {
-    let flip = read_any_frame_timeout(stream, "catalog.update request").await;
+    let flip = loop {
+        let frame = read_any_frame_timeout(stream, "catalog.update request").await;
+        let body: Value = serde_json::from_slice(&frame.body).expect("startup request body");
+        if body["op"] != "config.watch" {
+            break frame;
+        }
+    };
     assert_eq!(flip.header.ty, FrameType::Request);
     assert_eq!(flip.header.channel, 0);
     let body = serde_json::from_slice(&flip.body).expect("catalog.update body");
@@ -528,14 +500,6 @@ pub(super) async fn ack_catalog_update(stream: &mut TcpStream, corr: u64) {
     )
     .await;
 }
-pub(super) fn empty_hello_ack() -> Vec<u8> {
-    serde_json::to_vec(&ModuleHelloAckBody {
-        negotiated_ver: PROTOCOL_VERSION,
-        subc_ops: Vec::new(),
-        subc_capabilities: Vec::new(),
-        storage: None,
-        machine_id: None,
-        resume_token: None,
-    })
-    .expect("hello ack body")
+pub(super) fn supported_hello_ack() -> Vec<u8> {
+    serde_json::to_vec(&supported_service_ack()).expect("hello ack body")
 }

@@ -117,6 +117,8 @@ fn text(result: &Value) -> &str {
 async fn hello(daemon: &mut tokio::io::DuplexStream, ops: Vec<String>) {
     let hello = read_frame(daemon).await.unwrap().unwrap();
     assert_eq!(hello.header.ty, FrameType::Hello);
+    let mut ack = service_requirements::supported_service_ack();
+    ack.subc_ops.extend(ops);
     write_frame(
         daemon,
         &Frame::build(
@@ -125,20 +127,13 @@ async fn hello(daemon: &mut tokio::io::DuplexStream, ops: Vec<String>) {
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: ops,
-                subc_capabilities: vec![],
-                storage: None,
-                machine_id: None,
-                resume_token: None,
-            })
-            .unwrap(),
+            serde_json::to_vec(&ack).unwrap(),
         )
         .unwrap(),
     )
     .await
     .unwrap();
+    crate::service_startup::finish_service_startup(daemon, &hello).await;
 }
 
 #[tokio::test]

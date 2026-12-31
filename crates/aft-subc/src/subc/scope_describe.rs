@@ -369,10 +369,6 @@ fn start_with_scope_source_impl(
             };
             access_grants::sweep::run(sweep_control, sweep_executor, covered, protected).await
         });
-        if !control.advertises(subc_protocol::scope::SCOPE_DESCRIBE_OP) {
-            grant_sweep.await;
-            return;
-        }
         let mut queued: HashMap<scope_watch::Key, ScopeStamp> = HashMap::new();
         let mut retry = HashMap::new();
         let mut pending = HashSet::new();
@@ -989,7 +985,6 @@ pub(crate) async fn confirm_secret_rebind_for_test(
         writer,
         Arc::new(DispatchPathMetrics::new()),
         PROTOCOL_VERSION,
-        vec![subc_protocol::scope::SCOPE_DESCRIBE_OP.into()],
         vec![],
         pending.clone(),
         HELLO_CORR + 1,
@@ -1613,7 +1608,6 @@ mod tests {
             writer,
             Arc::new(DispatchPathMetrics::new()),
             PROTOCOL_VERSION,
-            vec![subc_protocol::scope::SCOPE_DESCRIBE_OP.into()],
             vec![],
             pending.clone(),
             HELLO_CORR + 1,
@@ -1696,7 +1690,6 @@ mod tests {
             writer,
             Arc::new(DispatchPathMetrics::new()),
             PROTOCOL_VERSION,
-            vec![subc_protocol::scope::SCOPE_DESCRIBE_OP.into()],
             vec![],
             pending.clone(),
             HELLO_CORR + 1,

@@ -80,6 +80,7 @@ pub(crate) mod call_yield;
 mod carrier_read_only;
 mod held_release;
 pub(crate) mod lower_hooks;
+mod service_requirements;
 mod stop_session;
 use stop_session::{cancel_active_tool_call, end_withdrawn_bash_ask};
 #[cfg(test)]

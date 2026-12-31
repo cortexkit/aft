@@ -108,7 +108,6 @@ async fn settings_refresh_publishes_text_overrides_without_any_bound_roots() {
         metrics.clone(),
         PROTOCOL_VERSION,
         vec![],
-        vec![],
         replies.clone(),
         2,
     );
@@ -622,7 +621,6 @@ async fn readiness_leaves_settings_unready_until_catalog_update_succeeds() {
         writer,
         Arc::new(DispatchPathMetrics::new()),
         PROTOCOL_VERSION,
-        vec!["catalog.update".into(), "supervisor.live_roots".into()],
         provides.clone(),
         replies.clone(),
         2,
@@ -696,7 +694,6 @@ async fn exercise_bootstrap() {
         writer.clone(),
         metrics.clone(),
         PROTOCOL_VERSION,
-        vec![subc_protocol::session::MODULE_TO_SUBC_OP_CATALOG_UPDATE.into()],
         build_manifest_without(&[]).provides,
         replies.clone(),
         2,
@@ -728,7 +725,7 @@ async fn exercise_bootstrap() {
         startup::drive_first_view(
             &control,
             &ctx,
-            (Some((declaration, Schema::new(schema).unwrap())), false),
+            Some((declaration, Schema::new(schema).unwrap())),
             &mut incoming_rx,
             &replies,
             &writer,
@@ -860,7 +857,6 @@ async fn settings_module_declaration_path_refusal_recovers_only_when_approval_is
                 writer.clone(),
                 metrics.clone(),
                 PROTOCOL_VERSION,
-                vec![subc_protocol::session::MODULE_TO_SUBC_OP_CATALOG_UPDATE.into()],
                 vec![],
                 replies.clone(),
                 2,
@@ -885,7 +881,7 @@ async fn settings_module_declaration_path_refusal_recovers_only_when_approval_is
                 startup::wait_for_first_view(
                     &control,
                     &ctx,
-                    (Some(&selected), true),
+                    Some(&selected),
                     &mut incoming_rx,
                     &replies,
                     &writer,
@@ -911,7 +907,7 @@ async fn settings_module_declaration_path_refusal_recovers_only_when_approval_is
                         frame(
                             FrameType::Response,
                             corr,
-                            json!({"op":"config.modules", "stamped":stamped}),
+                            json!({"op":"config.modules", "stamped":stamped, "modules":[]}),
                         ),
                     )
                     .await;
@@ -949,7 +945,6 @@ async fn settings_first_declaration_timeout_is_retried_without_a_push() {
             metrics.clone(),
             PROTOCOL_VERSION,
             vec![],
-            vec![],
             replies.clone(),
             2,
         );
@@ -963,7 +958,7 @@ async fn settings_first_declaration_timeout_is_retried_without_a_push() {
             startup::drive_first_view(
                 &control,
                 &ctx,
-                (Some((declaration, Schema::new(schema).unwrap())), false),
+                Some((declaration, Schema::new(schema).unwrap())),
                 &mut incoming_rx,
                 &replies,
                 &writer,
@@ -1044,7 +1039,6 @@ async fn permanent_startup_refusal(op: &str, code: &str) {
             metrics.clone(),
             PROTOCOL_VERSION,
             vec![],
-            vec![],
             replies.clone(),
             2,
         );
@@ -1056,7 +1050,7 @@ async fn permanent_startup_refusal(op: &str, code: &str) {
             startup::drive_first_view(
                 &control,
                 &ctx,
-                (Some((declaration, Schema::new(schema).unwrap())), false),
+                Some((declaration, Schema::new(schema).unwrap())),
                 &mut incoming_rx,
                 &replies,
                 &writer,
@@ -1157,7 +1151,6 @@ async fn settings_changed_fetches_and_applies_pending_generation_before_ack() {
             metrics.clone(),
             PROTOCOL_VERSION,
             vec![],
-            vec![],
             replies.clone(),
             2,
         ));
@@ -1224,7 +1217,6 @@ async fn settings_changes_apply_after_approval_is_turned_off() {
             writer.clone(),
             metrics.clone(),
             PROTOCOL_VERSION,
-            vec![],
             vec![],
             replies.clone(),
             2,
@@ -1493,7 +1485,7 @@ async fn settings_two_routes_share_the_project_view_and_unknown_falls_back() {
         let (writer, mut written) = mpsc::channel(16);
         let replies = readiness::PendingControlReplies::default();
         let metrics = Arc::new(DispatchPathMetrics::new());
-        let control = Arc::new(readiness::DaemonControl::new(writer.clone(), metrics.clone(), PROTOCOL_VERSION, vec![], vec![], replies.clone(), 2));
+        let control = Arc::new(readiness::DaemonControl::new(writer.clone(), metrics.clone(), PROTOCOL_VERSION, vec![], replies.clone(), 2));
         let executor = Arc::new(Executor::new());
         let user_view = ConfigView::new(3, json!({"format_on_edit":true,"lsp":{"max_servers":6}}), Default::default(), vec![], ConfigStatus::Active);
         let user = validate_user(&user_view.effective).unwrap();
@@ -1590,7 +1582,6 @@ impl LiveSession {
             writer.clone(),
             metrics.clone(),
             PROTOCOL_VERSION,
-            vec![],
             vec![],
             replies.clone(),
             2,

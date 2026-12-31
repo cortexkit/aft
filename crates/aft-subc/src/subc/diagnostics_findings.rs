@@ -213,17 +213,6 @@ fn collect_dependencies(
                 vec![],
                 "Check ck-bus availability and AFT's bus connection. AFT retries automatically.",
             ),
-            Condition::MissingDaemonFeature(feature) => condition(
-                "daemon_feature",
-                feature.name,
-                Severity::Warn,
-                1,
-                now,
-                now,
-                &feature.detail(),
-                vec![],
-                "Check the daemon's advertised features; use a daemon that advertises this feature.",
-            ),
         });
     }
 }

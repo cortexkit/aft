@@ -18,7 +18,7 @@ mod review;
 mod startup;
 #[cfg(test)]
 mod tests;
-pub(super) use approval::{ApprovalLine, ApprovalWatch};
+pub(super) use approval::ApprovalWatch;
 pub(super) use edit_notes::{record as record_settings_edits, EditNotes};
 pub(super) use projects::{BindWaits, Project, ProjectBind};
 pub(super) type BindSettings<'a> = (&'a Session, Option<ProjectBind>);
@@ -40,10 +40,8 @@ pub(super) fn select_for_bind<'a>(
         .map_err(|reason| ("config_divergence", reason))?;
     Ok((Some(session.user()), selected))
 }
-pub use startup::PROJECT_SETTINGS_CAPABILITY;
 pub(super) use startup::{
-    initialize_storage, initialize_task_cleanup, legacy_catalog, negotiate, wait_for_first_view,
-    LegacySettings,
+    initialize_storage, initialize_task_cleanup, negotiate, wait_for_first_view,
 };
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(5);

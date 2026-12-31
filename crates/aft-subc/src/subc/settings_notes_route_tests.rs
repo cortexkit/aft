@@ -103,7 +103,6 @@ async fn settings_notes_come_from_file_tools_and_commands_of_a_route() {
         writer,
         Arc::new(DispatchPathMetrics::new()),
         PROTOCOL_VERSION,
-        vec!["config.edit_note".into()],
         vec![],
         readiness::PendingControlReplies::default(),
         2,

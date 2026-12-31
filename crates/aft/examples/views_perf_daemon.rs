@@ -1,5 +1,8 @@
 //! Isolated broker for the views performance harness. Only production subc
 //! frames cross into the AFT child; no indexing or readiness internals are used.
+#[path = "../../aft-subc/src/testing/service_startup.rs"]
+mod service_startup;
+
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -11,8 +14,7 @@ use std::{
 };
 use subc_protocol::session::ModuleControlRequest;
 use subc_protocol::{
-    BindIdentity, Flags, Frame, FrameType, ModuleHelloAckBody, Principal, Priority, RouteTarget,
-    PROTOCOL_VERSION,
+    BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget, PROTOCOL_VERSION,
 };
 use subc_transport::{
     authenticate_server,
@@ -217,20 +219,13 @@ async fn main() {
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: vec![],
-                subc_capabilities: vec![],
-                storage: None,
-                machine_id: None,
-                resume_token: None,
-            })
-            .unwrap(),
+            serde_json::to_vec(&service_startup::supported_service_ack()).unwrap(),
         )
         .unwrap(),
     )
     .await
     .unwrap();
+    service_startup::finish_service_startup(&mut stream, &hello).await;
     emit(
         json!({"pid":child.0.id(), "registry":out.join("storage"), "wire_version":PROTOCOL_VERSION, "hello":serde_json::from_slice::<Value>(&hello.body).unwrap()}),
     );

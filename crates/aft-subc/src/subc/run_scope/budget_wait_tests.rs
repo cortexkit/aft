@@ -13,7 +13,6 @@ async fn cancelled_run_budget_wait_never_resumes_after_live_describe() {
         writer,
         Arc::new(DispatchPathMetrics::new()),
         PROTOCOL_VERSION,
-        vec![subc_protocol::scope::SCOPE_DESCRIBE_OP.into()],
         vec![],
         replies.clone(),
         200,
@@ -118,7 +117,6 @@ fn idle_runs_release_records_but_confirmed_end_blocks_rebind() {
         Arc::new(DispatchPathMetrics::new()),
         PROTOCOL_VERSION,
         vec![],
-        vec![],
         Default::default(),
         200,
     )));
@@ -163,7 +161,6 @@ fn ordinary_run_scope_routing_reuses_decoded_json() {
         writer,
         Arc::new(DispatchPathMetrics::new()),
         PROTOCOL_VERSION,
-        vec![],
         vec![],
         Default::default(),
         200,
