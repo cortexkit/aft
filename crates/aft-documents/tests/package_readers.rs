@@ -819,3 +819,41 @@ fn epub_skips_bad_navigation_and_chapters_and_reads_image_spine_items() {
         .any(|gap| gap.kind == GapKind::Picture && gap.place.as_deref() == Some("chapter 3")));
     unread(&text, &["navigation", "chapter 1"]);
 }
+
+#[test]
+fn epub_bitmap_spine_does_not_repeat_the_navigation_fallback() {
+    let bytes = book(
+        r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="left" href="left.jpeg" media-type="image/jpeg" fallback="nav"/>
+            <item id="right" href="right.jpeg" media-type="image/jpeg" fallback="nav"/>"#,
+        r#"<spine><itemref idref="left"/><itemref idref="right"/><itemref idref="nav"/></spine>"#,
+        &[
+            (
+                "txt/nav.xhtml",
+                &xhtml(
+                    r#"<nav epub:type="toc"><h1>Contents</h1><ol><li><a href="left.jpeg">Left<br/>page</a></li></ol></nav>"#,
+                ),
+            ),
+            ("txt/left.jpeg", "pretend picture"),
+            ("txt/right.jpeg", "pretend picture"),
+        ],
+    );
+    let text = read(Format::Epub, &bytes, &Limits::default()).unwrap();
+    assert_eq!(text.parts[0].label, "Left page");
+    assert_eq!(
+        text.parts[0].locator,
+        Locator::Chapter {
+            entry: "txt/left.jpeg".into()
+        }
+    );
+    assert_eq!(text.parts[1].label, "chapter 2");
+    assert_eq!(text.text.matches("# Contents").count(), 1);
+    assert_eq!(
+        text.gaps
+            .iter()
+            .filter(|gap| gap.kind == GapKind::Picture)
+            .count(),
+        2
+    );
+    unread(&text, &[]);
+}

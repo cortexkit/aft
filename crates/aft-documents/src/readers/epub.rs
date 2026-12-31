@@ -43,6 +43,7 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
         .map(Node::text);
     let mut out = TextBuilder::new(limits.text_bytes);
     let mut seen = HashSet::new();
+    let mut rendered_fallbacks = HashSet::new();
     for (index, item) in spine.children(Ns::Opf, "itemref").enumerate() {
         if out.is_full() {
             break;
@@ -54,13 +55,14 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
             if original.is_some_and(|entry| !seen.insert(entry) || entry == opf) {
                 return Err(damaged("repeated EPUB spine part"));
             }
-            let (entry, tree) = chapter(&mut package, &manifest, id, &opf)?;
-            Ok((original, entry, tree))
+            let chapter = chapter(&mut package, &manifest, id, &opf, &mut rendered_fallbacks)?;
+            Ok((original, chapter))
         })();
-        let Some((original, entry, root)) = unread.recover(&place, part)? else {
+        let Some((original, chapter)) = unread.recover(&place, part)? else {
             continue;
         };
-        let body = root
+        let body = chapter
+            .root
             .as_deref()
             .map(|root| root.child(Ns::Html, "body").unwrap_or(root));
         let heading = body.and_then(|body| {
@@ -68,7 +70,7 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
                 .find(|node| markdown::heading(node).is_some())
         });
         let label = labels
-            .get(original.unwrap_or(entry))
+            .get(original.unwrap_or(chapter.entry))
             .cloned()
             .or_else(|| {
                 heading
@@ -82,12 +84,13 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
             None,
             1,
             Locator::Chapter {
-                entry: entry.to_owned(),
+                entry: chapter.entry.to_owned(),
             },
         );
-        if let Some(body) = body {
-            markdown::render(body, &label, limits.text_bytes, &mut out);
-        } else {
+        let pictures = body.map_or(0, |body| {
+            markdown::render(body, &label, limits.text_bytes, &mut out)
+        });
+        if chapter.bitmap && pictures == 0 {
             out.gap(GapKind::Picture, Some(label), 1);
         }
     }
@@ -95,13 +98,26 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
     Ok(out.finish(Format::Epub, title))
 }
 
+struct Chapter<'a> {
+    entry: &'a str,
+    root: Option<Tree>,
+    bitmap: bool,
+}
+
 fn chapter<'a>(
     package: &mut Package<'_>,
     manifest: &'a HashMap<&'a str, Item<'a>>,
     mut id: &'a str,
     opf: &str,
-) -> Result<(&'a str, Option<Tree>)> {
+    rendered_fallbacks: &mut HashSet<&'a str>,
+) -> Result<Chapter<'a>> {
     let mut seen = HashSet::new();
+    let mut bitmap = None;
+    let picture = |entry| Chapter {
+        entry,
+        root: None,
+        bitmap: true,
+    };
     loop {
         if !seen.insert(id) {
             return Err(damaged("cyclic EPUB fallback chain"));
@@ -111,30 +127,50 @@ fn chapter<'a>(
             .ok_or_else(|| damaged("missing EPUB spine item"))?;
         if let Some(entry) = item.entry.as_deref().filter(|entry| *entry != opf) {
             if matches!(item.media, "application/xhtml+xml" | "image/svg+xml") {
+                if let Some(bitmap) = bitmap {
+                    // Fixed-layout books can point every bitmap at the same
+                    // fallback TOC. It is not the text of any of those pages.
+                    if is_navigation(item) || rendered_fallbacks.contains(entry) {
+                        return Ok(picture(bitmap));
+                    }
+                }
                 let root = package.xml(entry)?;
                 if (item.media == "application/xhtml+xml"
                     && root.is(Ns::Html, "html")
                     && root.child(Ns::Html, "body").is_some())
                     || (item.media == "image/svg+xml" && root.is(Ns::Svg, "svg"))
                 {
-                    return Ok((entry, Some(root)));
+                    if bitmap.is_some() {
+                        rendered_fallbacks.insert(entry);
+                    }
+                    return Ok(Chapter {
+                        entry: bitmap.unwrap_or(entry),
+                        root: Some(root),
+                        bitmap: bitmap.is_some(),
+                    });
                 }
                 return Err(damaged("invalid EPUB content part"));
             }
-            if item.fallback.is_none()
-                && matches!(
-                    item.media,
-                    "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif"
-                )
-                && package.has(entry)
+            if matches!(
+                item.media,
+                "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif"
+            ) && package.has(entry)
             {
-                return Ok((entry, None));
+                bitmap = bitmap.or(Some(entry));
             }
         }
-        id = item
-            .fallback
-            .ok_or_else(|| damaged("invalid or external EPUB spine item"))?;
+        match (item.fallback, bitmap) {
+            (Some(fallback), _) => id = fallback,
+            (None, Some(bitmap)) => return Ok(picture(bitmap)),
+            (None, None) => return Err(damaged("invalid or external EPUB spine item")),
+        }
     }
+}
+
+fn is_navigation(item: &Item<'_>) -> bool {
+    item.properties
+        .split_ascii_whitespace()
+        .any(|property| property == "nav")
 }
 
 fn read_manifest<'a>(book: &'a Node, opf: &str) -> Result<HashMap<&'a str, Item<'a>>> {
@@ -251,11 +287,7 @@ fn chapter_labels(
     let mut paths = PathBudget::default();
     if let Some(nav) = manifest
         .values()
-        .filter(|item| {
-            item.properties
-                .split_ascii_whitespace()
-                .any(|property| property == "nav")
-        })
+        .filter(|item| is_navigation(item))
         .min_by_key(|item| item.entry.as_deref())
     {
         let nav = nav

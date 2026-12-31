@@ -18,11 +18,12 @@ pub(super) fn heading(node: &Node) -> Option<usize> {
 
 pub(super) fn label(node: &Node, limit: usize) -> String {
     let mut line = Inline::new(limit);
+    line.keep_breaks = false;
     line.children(node, &mut 0);
     line.line.text().trim().to_owned()
 }
 
-pub(super) fn render(body: &Node, place: &str, limit: usize, out: &mut TextBuilder) {
+pub(super) fn render(body: &Node, place: &str, limit: usize, out: &mut TextBuilder) -> u32 {
     let mut renderer = Render {
         out,
         limit,
@@ -40,6 +41,7 @@ pub(super) fn render(body: &Node, place: &str, limit: usize, out: &mut TextBuild
             .out
             .gap(GapKind::Picture, Some(place.to_owned()), renderer.pictures);
     }
+    renderer.pictures
 }
 
 struct Render<'a> {
@@ -226,6 +228,7 @@ fn integer(node: &Node, name: &str) -> Option<i64> {
 struct Inline {
     line: Line,
     space: bool,
+    keep_breaks: bool,
 }
 
 impl Inline {
@@ -233,6 +236,7 @@ impl Inline {
         Self {
             line: Line::new(limit),
             space: false,
+            keep_breaks: true,
         }
     }
 
@@ -290,10 +294,11 @@ impl Inline {
         } else if node.ns == Ns::Html {
             match node.name.as_str() {
                 "head" | "script" | "style" | "template" | "rp" => {}
-                "br" => {
+                "br" if self.keep_breaks => {
                     self.line.push("<br>");
                     self.space = false;
                 }
+                "br" => self.space = true,
                 "rt" => {
                     self.line.push(" (");
                     self.space = false;
