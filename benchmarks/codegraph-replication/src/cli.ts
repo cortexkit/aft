@@ -13,7 +13,7 @@ const DEFAULT_CODEGRAPH_REPO = "/Users/ufukaltinok/Work/OSS/codegraph";
 
 async function main(): Promise<void> {
   const options = parseCliArgs();
-  const corpus = loadCorpus(options.corpus);
+  const corpus = loadCorpus(options.corpus, options.codebasePath);
   const driver = createDriver(options.driver, {
     codebasePath: options.codebasePath,
     binaryPath: options.binaryPath,
@@ -132,7 +132,7 @@ function parseCliArgs(): CliOptions {
 CodeGraph replication benchmark for AFT
 
 Usage:
-  bun run bench --driver aft --corpus codegraph
+  bun run bench --driver aft --corpus codegraph --codebase /path/to/old-checkout
   bun run bench --driver ripgrep --corpus codegraph --codebase /path/to/repo
 
 Drivers:
@@ -142,9 +142,9 @@ Drivers:
   list-files   naive file listing sanity baseline
 
 Corpora:
-  codegraph            AFT translation of CodeGraph's 12 structured eval shapes
+  codegraph            AFT translation of CodeGraph's 12 structured eval shapes (frozen)
   codegraph-original   Exact CodeGraph upstream structured corpus, for compatible codebases
-  aft                  Supplemental AFT tool-surface cases
+  aft                  Supplemental AFT tool-surface cases (frozen)
   /path/to/file.json   Custom corpus using the same schema
 `);
     process.exit(0);

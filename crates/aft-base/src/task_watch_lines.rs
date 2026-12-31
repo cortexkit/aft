@@ -430,6 +430,47 @@ mod tests {
         assert_eq!(batch.first_dropped_offset, Some(0));
         assert_eq!(batch.lines[0].text, "ERROR final");
     }
+
+    #[test]
+    fn each_line_merges_masked_rows_without_losing_source_spans() {
+        let line = |offset, end_offset, count| WatchLine {
+            stream: "stdout".into(),
+            offset,
+            end_offset,
+            text: "private line".into(),
+            count,
+            unavailable: true,
+        };
+        let mut batch = LineBatch {
+            lines: vec![line(42, 10_283, 1)],
+            masking_limit_bytes: Some(8 * 1024),
+            ..LineBatch::default()
+        };
+        batch.merge(LineBatch {
+            lines: vec![line(10_283, 22_999, 3)],
+            ..LineBatch::default()
+        });
+        assert_eq!(
+            batch
+                .lines
+                .iter()
+                .map(|line| (line.offset, line.end_offset, line.count))
+                .collect::<Vec<_>>(),
+            [(42, 10_283, 1), (10_283, 22_999, 3)]
+        );
+        assert_eq!(
+            format_watch_line_batch("task", &batch),
+            "stdout byte 42: 1 matching line over 8 KiB was not shown; AFT can check lines only up to 8 KiB for secrets.\n\
+             stdout byte 10283 ×3: 3 matching lines over 8 KiB were not shown; AFT can check lines only up to 8 KiB for secrets."
+        );
+        batch.merge(LineBatch {
+            masking_limit_bytes: Some(16 * 1024),
+            ..LineBatch::default()
+        });
+        let text = format_watch_line_batch("task", &batch);
+        assert!(text.contains("over 16 KiB were not shown"), "{text}");
+        assert!(!text.contains("private line"), "{text}");
+    }
 }
 /// Render a bounded line batch; offsets refer to the original, unmasked stream.
 pub fn format_watch_line_batch(task_id: &str, batch: &LineBatch) -> String {

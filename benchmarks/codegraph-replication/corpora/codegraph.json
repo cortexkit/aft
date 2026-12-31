@@ -3,6 +3,7 @@
   "description": "AFT-side translation of CodeGraph's 12 structured retrieval-quality eval cases. Preserves searchNodes vs findRelevantContext shapes while substituting opencode-aft symbols for Elasticsearch symbols.",
   "source": "Translated from /Users/ufukaltinok/Work/OSS/codegraph/__tests__/evaluation/test-cases.ts",
   "attribution": "Methodology and source case shapes from CodeGraph; symbol substitutions are AFT-specific for running against opencode-aft.",
+  "frozenCodebaseRevision": "ba0bfd8843548bb95cf1bb514d31a33887393f8b",
   "cases": [
     {
       "id": "search-class-exact",

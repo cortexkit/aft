@@ -83,25 +83,15 @@
       "name": "aft",
       "local_checkout": true,
       "baseline": false,
-      "role": "workspace and plugins",
+      "role": "Rust workspace",
       "languages": [
         {
           "language": "rust",
           "include_paths": ["crates/"],
           "oracle": {"cargo_check": ["cargo", "check", "--workspace", "--all-targets", "--message-format=json"]}
-        },
-        {
-          "language": "typescript",
-          "include_paths": ["packages/opencode-plugin/src/", "packages/pi-plugin/src/"],
-          "install": ["bun", "install", "--frozen-lockfile"],
-          "oracle": {
-            "fallow_roots": ["packages/opencode-plugin", "packages/pi-plugin"],
-            "knip": false,
-            "tsc_projects": ["packages/opencode-plugin/tsconfig.json", "packages/pi-plugin/tsconfig.json"]
-          }
         }
       ],
-      "why": "This checkout, never fetched: rustc for the Cargo workspace and fallow for both installed plugins. No baseline; its cells are new."
+      "why": "This checkout, never fetched: rustc for the Cargo workspace. The recorded plugin TypeScript results use the old trees named in their captures. No baseline."
     }
   ]
 }

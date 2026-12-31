@@ -35,11 +35,16 @@ Build the test executable from the repo root, then run the benchmark in its own 
 ```bash
 cargo build --release -p agent-file-tools --bin aft-pipe --features wasm-grammars,stdin-loop
 cd benchmarks/codegraph-replication
-bun run bench --driver aft --corpus codegraph
-bun run bench --driver aft-grep --corpus codegraph
-bun run bench --driver ripgrep --corpus codegraph
-bun run bench --driver list-files --corpus codegraph
+bun run bench --driver aft --corpus codegraph --codebase /path/to/old-checkout
+bun run bench --driver aft-grep --corpus codegraph --codebase /path/to/old-checkout
+bun run bench --driver ripgrep --corpus codegraph --codebase /path/to/old-checkout
+bun run bench --driver list-files --corpus codegraph --codebase /path/to/old-checkout
 ```
+
+The built-in `codegraph` and `aft` cases are frozen. For `/path/to/old-checkout`,
+use commit `ba0bfd8843548bb95cf1bb514d31a33887393f8b`, which has all the source
+files these cases name. Custom corpora and `codegraph-original` can still use
+their own target trees.
 
 Options:
 

@@ -40,6 +40,7 @@ export interface CorpusFile {
   description?: string;
   source?: string;
   attribution?: string;
+  frozenCodebaseRevision?: string;
   cases?: EvalTestCase[];
   testCases?: EvalTestCase[];
 }
