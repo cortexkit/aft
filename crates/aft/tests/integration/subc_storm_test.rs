@@ -1973,7 +1973,8 @@ fn create_storm_roots(count: usize) -> (Vec<tempfile::TempDir>, Vec<PathBuf>) {
         )
         .expect("storm readme");
         init_git(dir.path());
-        paths.push(dir.path().to_path_buf());
+        let root = ProjectRootId::from_path(dir.path()).expect("storm root id");
+        paths.push(root.into_path_buf());
         dirs.push(dir);
     }
     (dirs, paths)

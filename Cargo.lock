@@ -961,6 +961,8 @@ dependencies = [
  "sha2 0.10.9",
  "signal-hook",
  "subc-client-rs",
+ "subc-config",
+ "subc-control",
  "subc-daemon",
  "subc-os",
  "subc-protocol",

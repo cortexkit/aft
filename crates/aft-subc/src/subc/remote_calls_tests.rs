@@ -48,15 +48,6 @@ pub(super) fn bind(channel: u16, harness: &str, scope: Value, target: &str) -> V
     })
 }
 
-pub(super) async fn rpc(
-    stream: &mut tokio::io::DuplexStream,
-    channel: u16,
-    corr: u64,
-    body: Value,
-) -> Frame {
-    rpc_with_service(stream, channel, corr, body, None).await
-}
-
 async fn rpc_with_service(
     stream: &mut tokio::io::DuplexStream,
     channel: u16,

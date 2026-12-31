@@ -1055,9 +1055,10 @@ impl Harness for Subject {
     }
     async fn spawn(&self, root: &Path) -> Result<Process, HarnessError> {
         prepare_provider_project(root)?;
-        // Replies echo the spelling sent in BindIdentity. Canonical aliases name
-        // the same files, but substituting them would change the expected bytes.
-        *self.project.lock().unwrap() = Some(root.join("project"));
+        // Replies use the resolved scope workdir, not the spelling on the wire.
+        let project = aft::path_identity::ProjectRootId::from_path(&root.join("project"))
+            .map_err(harness_error)?;
+        *self.project.lock().unwrap() = Some(project.into_path_buf());
         *self.served_tools.lock().unwrap() = None;
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -4513,10 +4514,12 @@ async fn assert_legacy_probe_wire_bytes_at(subject: Subject, root: &Path) {
     );
     let preset = subject.preset.unwrap_or("head");
     let process = subject.spawn(root).await.unwrap();
-    let project = std::fs::canonicalize(subject.project.lock().unwrap().clone().unwrap()).unwrap();
+    let project = subject.project.lock().unwrap().clone().unwrap();
     assert_eq!(
         project,
-        std::fs::canonicalize(process.root.join("project")).unwrap(),
+        aft::path_identity::ProjectRootId::from_path(&process.root.join("project"))
+            .unwrap()
+            .into_path_buf(),
         "the oracle must use the canonical scoped project"
     );
     let route = subject

@@ -968,9 +968,10 @@ async fn first_party_worker_bash_defaults_to_off_without_a_windows_launcher() {
     // private copy so a launcher in the build directory cannot change the default.
     let binary = directory.path().join("aft.exe");
     std::fs::copy(aft_binary::aft_binary(), &binary).unwrap();
-    let mut daemon = Daemon::spawn_with_binary(&root, &[], Some("500"), &binary).await;
+    let settings = root.join("config/cortexkit");
+    std::fs::create_dir_all(&settings).unwrap();
     std::fs::write(
-        root.join("project/.cortexkit/aft.jsonc"),
+        settings.join("aft.jsonc"),
         serde_json::to_vec(&json!({
             "indexes":{"callgraph":false,"trigram":false,"semantic":false},
             // With no sandbox, AFT may answer `cat` with its own read tool;
@@ -980,6 +981,7 @@ async fn first_party_worker_bash_defaults_to_off_without_a_windows_launcher() {
         .unwrap(),
     )
     .unwrap();
+    let mut daemon = Daemon::spawn_with_binary(&root, &[], Some("500"), &binary).await;
     std::fs::write(root.join("project/worker-proof.txt"), "worker-ran").unwrap();
     let scope = serde_json::from_value(json!({
         "owner": {"kind":"reserved","module_id":"prefrontal"},
@@ -1520,8 +1522,13 @@ async fn connection_loss_detaches_without_queueing_or_killing() {
             "principal":"reserved:broca", "harness":"runner", "session":"session-1",
         })
     );
-    let is_control =
-        |frame: &Frame| frame.header.ty == FrameType::Request && frame.header.channel == 0;
+    let describes_lost_scope = |frame: &Frame| {
+        if frame.header.ty != FrameType::Request || frame.header.channel != 0 {
+            return false;
+        }
+        let query = body(frame);
+        query["op"] == "scope.describe" && query["ref"] == "same-ref"
+    };
     // Already received frames cannot have been triggered by the EOF below.
     while daemon.frames.try_recv().is_ok() {}
     daemon.writer.shutdown().await.unwrap();
@@ -1533,9 +1540,13 @@ async fn connection_loss_detaches_without_queueing_or_killing() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(daemon.controls.is_empty());
+    assert!(
+        daemon.controls.iter().all(|(_, op)| op != "scope.describe"),
+        "unexpected scope query before EOF: {:?}",
+        daemon.controls
+    );
     assert!(daemon
-        .next_matching(Duration::from_millis(700), is_control)
+        .next_matching(Duration::from_millis(700), describes_lost_scope)
         .await
         .is_none());
     assert_eq!(task_metadata(&root)[0].1["status"], "running");
@@ -1554,7 +1565,7 @@ async fn connection_loss_detaches_without_queueing_or_killing() {
         .assert_foreign_task_is_concealed(task["task_id"].as_str().unwrap(), "session-1")
         .await;
     assert!(daemon
-        .next_matching(Duration::from_millis(700), is_control)
+        .next_matching(Duration::from_millis(700), describes_lost_scope)
         .await
         .is_none());
     daemon

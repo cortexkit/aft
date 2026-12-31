@@ -175,7 +175,9 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
                 ..
             } = open_fake_daemon_session(input).await;
             let root = ProjectRootId::from_path(&root1).unwrap();
-            let hold = aft_index::data_layer::runtime::hold_builds_for_test(root.as_path());
+            let hold = aft_index::data_layer::runtime::hold_builds_for_test(
+                &root1.canonicalize().unwrap(),
+            );
             std::fs::write(
                 root1.join("open.rs"),
                 "pub fn paired_probe() {}\n// TODO: open deferred rule probe\n",
@@ -200,7 +202,7 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
             let actor = executor.actor_context(&root).unwrap();
             // A personal route can keep its first build idle until a caller
             // needs it. Put that build in flight while publication is held.
-            let checkout = actor.data_checkout().expect("bound text checkout");
+            let checkout = bound_text_checkout(&actor).await;
             checkout.request_refresh();
             assert!(
                 aft::commands::semantic_search::first_text_index_wait_needed(&actor),

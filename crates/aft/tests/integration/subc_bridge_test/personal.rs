@@ -15,6 +15,23 @@ mod outside;
 #[path = "personal/read_rules.rs"]
 mod read_rules;
 
+async fn bound_text_checkout(
+    actor: &AppContext,
+) -> Arc<aft_index::data_layer::runtime::DataCheckout> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(checkout) = actor.data_checkout() {
+                if checkout.checkout().planes().text {
+                    return checkout;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("bound text checkout")
+}
+
 pub(in crate::subc_bridge_test) async fn bind(
     stream: &mut tokio::net::TcpStream,
     root: &std::path::Path,
