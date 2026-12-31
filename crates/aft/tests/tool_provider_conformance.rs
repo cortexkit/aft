@@ -1828,11 +1828,20 @@ async fn s1_scoped_owner_identity_conflicts_and_expired_replay() {
 async fn s1_database_unavailable_refuses_keyed_read_and_shell_but_not_keyless_read() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("module");
+    // Providing a scope here makes the bind helper use ScopeKind::Head rather
+    // than a synthetic Ephemeral scope. That bypasses the worker-policy lookup
+    // so the test can check the call ledger's database refusal independently.
+    let subject = Subject::head();
+    let stamp = RouteStamp {
+        principal: "direct".into(),
+        scope: Some(cortexkit_role_tool_provider::scope::ScopeIdentity {
+            owner: "direct".into(),
+            scope_ref: "ledger-unavailable-head".into(),
+            scope_epoch: 1,
+        }),
+    };
     let process = Subject::head().spawn(&root).await.unwrap();
-    let route = Subject::head()
-        .route(&process, &Subject::head().plain_stamp())
-        .await
-        .unwrap();
+    let route = subject.route(&process, &stamp).await.unwrap();
     std::fs::write(root.join("project/input.txt"), "readable\n").unwrap();
     route
         .raw(
@@ -1851,10 +1860,7 @@ async fn s1_database_unavailable_refuses_keyed_read_and_shell_but_not_keyless_re
     .unwrap();
     drop(conn);
     let process = Subject::head().restart(&root).await.unwrap();
-    let route = Subject::head()
-        .route(&process, &Subject::head().plain_stamp())
-        .await
-        .unwrap();
+    let route = subject.route(&process, &stamp).await.unwrap();
     let marker = root.join("project/should-not-run");
     for body in [
         json!({"name":"read","arguments":{"filePath":"input.txt"},"call_key":"blocked-read"}),

@@ -1569,23 +1569,8 @@ mod tests {
         frame: crate::subc::wire::WriterFrame,
         pending: &readiness::PendingControlReplies,
     ) -> Option<crate::subc::wire::WriterFrame> {
-        // These tests drive polling after a route closes. A refused watch
-        // leaves the scope uncovered without asking for an immediate describe.
-        if frame.header.ty == FrameType::Request && frame.header.channel == 0 {
-            let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
-            if body["op"] == "scope.watch" {
-                pending.resolve(Frame::build(
-                    FrameType::Error,
-                    control_flags(),
-                    0,
-                    0,
-                    frame.header.corr,
-                    br#"{"code":"scope_watch_limit_exceeded","message":"watch slots exhausted"}"#.to_vec(),
-                ).unwrap());
-                return None;
-            }
-        }
         if let Some(reply) = crate::service_startup::ServiceResponder::default()
+            .with_scope_watch_exhausted()
             .response(&frame, &["scope.describe"])
         {
             pending.resolve(reply);

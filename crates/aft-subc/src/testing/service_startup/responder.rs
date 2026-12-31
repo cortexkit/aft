@@ -14,6 +14,7 @@ use subc_protocol::{Flags, Frame, FrameType, Principal, Priority};
 pub struct ServiceResponder {
     user_file: Option<PathBuf>,
     settings_approval: bool,
+    scope_watch_exhausted: bool,
     project_files: HashMap<String, PathBuf>,
     scopes: Vec<ScopeStamp>,
 }
@@ -22,6 +23,12 @@ impl ServiceResponder {
     /// Set the approval state advertised on the settings watch stream.
     pub fn with_settings_approval(mut self, enabled: bool) -> Self {
         self.settings_approval = enabled;
+        self
+    }
+
+    /// Exercise describe polling when a service has no remaining watch slots.
+    pub fn with_scope_watch_exhausted(mut self) -> Self {
+        self.scope_watch_exhausted = true;
         self
     }
 
@@ -81,6 +88,10 @@ impl ServiceResponder {
             }
             "supervisor.agent_commands" => (FrameType::Response, json!({})),
             "scope.describe" => (FrameType::Response, self.describe(body)),
+            "scope.watch" if self.scope_watch_exhausted => (
+                FrameType::Error,
+                json!({"code":"scope_watch_limit_exceeded", "message":"watch slots exhausted"}),
+            ),
             "scope.watch" => (FrameType::Response, self.watch(body)),
             _ => panic!("unexpected service request {op}: {body}"),
         };

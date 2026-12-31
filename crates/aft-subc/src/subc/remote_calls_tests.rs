@@ -54,6 +54,19 @@ pub(super) async fn rpc(
     corr: u64,
     body: Value,
 ) -> Frame {
+    rpc_with_service(stream, channel, corr, body, None).await
+}
+
+async fn rpc_with_service(
+    stream: &mut tokio::io::DuplexStream,
+    channel: u16,
+    corr: u64,
+    body: Value,
+    mut service: Option<&mut crate::service_startup::ServiceResponder>,
+) -> Frame {
+    if let Some(service) = service.as_deref_mut() {
+        service.observe_bind(&body);
+    }
     let epoch = u32::from(channel != 0);
     write_frame(
         stream,
@@ -72,6 +85,13 @@ pub(super) async fn rpc(
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let frame = read_frame(stream).await.unwrap().unwrap();
+            if let Some(reply) = service
+                .as_deref_mut()
+                .and_then(|service| service.response(&frame, &[]))
+            {
+                write_frame(stream, &reply).await.unwrap();
+                continue;
+            }
             if frame.header.corr == corr {
                 return frame;
             }
@@ -90,12 +110,13 @@ pub(super) fn local_runner_bind(channel: u16, root: &Path) -> Value {
 
 async fn call(
     stream: &mut tokio::io::DuplexStream,
+    service: &mut crate::service_startup::ServiceResponder,
     channel: u16,
     corr: u64,
     tool: &str,
 ) -> ErrorBody {
-    let frame = rpc(stream, channel, corr,
-        json!({"op":"tool.call", "name":tool, "preset":"head", "arguments":{}, "call_key":format!("remote-{corr}")})).await;
+    let frame = rpc_with_service(stream, channel, corr,
+        json!({"op":"tool.call", "name":tool, "preset":"head", "arguments":{}, "call_key":format!("remote-{corr}")}), Some(service)).await;
     assert_eq!(frame.header.ty, FrameType::Error);
     serde_json::from_slice(&frame.body).unwrap()
 }
@@ -148,6 +169,7 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
         ),
     );
     let exercise = async {
+        let mut service = crate::service_startup::ServiceResponder::default();
         let hello = read_frame(&mut daemon).await.unwrap().unwrap();
         assert_eq!(hello.header.ty, FrameType::Hello);
         assert!(!String::from_utf8_lossy(&hello.body).contains("scope-federated/v1"));
@@ -159,12 +181,14 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
                 0,
                 0,
                 HELLO_CORR,
-                b"{}".to_vec(),
+                serde_json::to_vec(&crate::service_startup::supported_service_ack()).unwrap(),
             )
             .unwrap(),
         )
         .await
         .unwrap();
+        crate::service_startup::finish_service_startup_with(&mut daemon, &hello, &mut service)
+            .await;
 
         let agent = stamp(json!({"kind":"agent", "agent_id":"remote-agent"}));
         let mut cases = vec![
@@ -236,21 +260,22 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
             if index == 7 {
                 bind.as_object_mut().unwrap().remove("scope");
             }
-            let ack = rpc(&mut daemon, 0, corr, bind).await;
+            let ack = rpc_with_service(&mut daemon, 0, corr, bind, Some(&mut service)).await;
             assert_eq!(
                 ack.header.ty,
                 FrameType::Response,
                 "{}",
                 String::from_utf8_lossy(&ack.body)
             );
-            let error = call(&mut daemon, channel, corr + 1, "read").await;
+            let error = call(&mut daemon, &mut service, channel, corr + 1, "read").await;
             assert_eq!(
                 error.code,
                 if admissible {
                     "remote_folder_not_registered"
                 } else {
                     "remote_call_not_admitted"
-                }
+                },
+                "scope admission case {index}: {error:?}",
             );
         }
         // Neither a valid scope under a different principal nor one with no
@@ -276,17 +301,20 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
             } else {
                 bind.as_object_mut().unwrap().remove("principal");
             }
-            let ack = rpc(&mut daemon, 0, corr, bind).await;
+            let ack = rpc_with_service(&mut daemon, 0, corr, bind, Some(&mut service)).await;
             assert_eq!(ack.header.ty, FrameType::Response);
             assert_eq!(
-                call(&mut daemon, channel, corr + 1, "read").await.code,
+                call(&mut daemon, &mut service, channel, corr + 1, "read")
+                    .await
+                    .code,
                 "remote_call_not_admitted"
             );
-            let late_results = rpc(
+            let late_results = rpc_with_service(
                 &mut daemon,
                 channel,
                 corr + 100,
                 json!({"op":"late_results"}),
+                Some(&mut service),
             )
             .await;
             assert_eq!(late_results.header.ty, FrameType::Error);
@@ -297,11 +325,12 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
                 "remote_call_not_admitted"
             );
         }
-        let malformed = rpc(
+        let malformed = rpc_with_service(
             &mut daemon,
             0,
             87,
             bind(44, "fed:", agent.clone(), "tool_provider"),
+            Some(&mut service),
         )
         .await;
         assert_eq!(malformed.header.ty, FrameType::Error);
@@ -315,11 +344,12 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
         assert_eq!(executor.actor_count(), 0);
         assert_eq!(app.watcher_count(), 0);
 
-        let local_with_stamp = rpc(
+        let local_with_stamp = rpc_with_service(
             &mut daemon,
             0,
             97,
             bind(89, "opencode", agent, "tool_provider"),
+            Some(&mut service),
         )
         .await;
         assert_eq!(local_with_stamp.header.ty, FrameType::Error);
@@ -333,10 +363,17 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
         // The matched registry root needs a live local bind, not just a remote route.
         *registry.lock().unwrap() = self::registry(root.as_path());
         assert_eq!(
-            call(&mut daemon, 1, 101, "write").await.code,
+            call(&mut daemon, &mut service, 1, 101, "write").await.code,
             "remote_folder_not_working"
         );
-        let ack = rpc(&mut daemon, 0, 103, local_runner_bind(90, root.as_path())).await;
+        let ack = rpc_with_service(
+            &mut daemon,
+            0,
+            103,
+            local_runner_bind(90, root.as_path()),
+            Some(&mut service),
+        )
+        .await;
         assert_eq!(
             ack.header.ty,
             FrameType::Response,
@@ -344,7 +381,7 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
             String::from_utf8_lossy(&ack.body)
         );
         for (corr, tool) in [(105, "read"), (107, "write"), (109, "bash")] {
-            let error = call(&mut daemon, 1, corr, tool).await;
+            let error = call(&mut daemon, &mut service, 1, corr, tool).await;
             assert_eq!(error.code, "invalid_request");
             assert!(error.message.contains("schema pin"));
         }
@@ -355,11 +392,12 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
         {
             let channel = 91 + u16::try_from(index).unwrap();
             let corr = 200 + 4 * u64::from(channel);
-            let ack = rpc(
+            let ack = rpc_with_service(
                 &mut daemon,
                 0,
                 corr,
                 bind(channel, harness, Value::Null, "management_surface"),
+                Some(&mut service),
             )
             .await;
             assert_eq!(
@@ -369,11 +407,12 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
                 String::from_utf8_lossy(&ack.body)
             );
             assert_eq!(
-                rpc(
+                rpc_with_service(
                     &mut daemon,
                     channel,
                     corr + 1,
-                    json!({"method":"shells.list"})
+                    json!({"method":"shells.list"}),
+                    Some(&mut service),
                 )
                 .await
                 .header
@@ -381,7 +420,9 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
                 FrameType::Response
             );
             assert_eq!(
-                call(&mut daemon, channel, corr + 2, "read").await.code,
+                call(&mut daemon, &mut service, channel, corr + 2, "read")
+                    .await
+                    .code,
                 "route_not_admitted"
             );
         }

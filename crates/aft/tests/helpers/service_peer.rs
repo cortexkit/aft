@@ -35,6 +35,10 @@ thread_local! {
 
 pub(crate) async fn finish_startup(stream: &mut TcpStream, hello: &Frame, manual_ops: &[&str]) {
     let mut responder = ServiceResponder::default();
+    if manual_ops.contains(&"scope.describe") {
+        // A healthy watch would suppress the polling these callers drive.
+        responder = responder.with_scope_watch_exhausted();
+    }
     finish_service_startup_with(stream, hello, &mut responder).await;
     register(stream, responder, manual_ops);
 }
