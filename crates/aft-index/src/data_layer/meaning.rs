@@ -316,14 +316,18 @@ mod model_probe_tests {
         let reply = AtomicUsize::new(0);
         with_changing_synapse_catalog(
             move || match reply.fetch_add(1, Ordering::SeqCst) {
-                0 | 6 | 7 => models_list_code_sample(false),
-                2 => json!({"result":{"models":"unreadable"}}),
+                0 | 1 | 7 | 8 => models_list_code_sample(false),
+                3 => json!({"result":{"models":"unreadable"}}),
                 _ => models_list_code_sample(true),
             },
             Arc::new(AtomicU64::new(START)),
             START,
             |_| unreachable!("embedding should not be refused"),
             |mut config, _requests| {
+                // The fixture only accepts one connection. Keep its route open
+                // even while the selected model does not use Synapse.
+                config.model = "bekko-embedding-a25m".into();
+                let _route = EmbeddingSelection::resolve(&config, None).unwrap();
                 config.model.clear();
                 config.synapse_builtin_fallback = true;
                 let local = SemanticIndexFingerprint::for_config_dimension(
@@ -355,7 +359,12 @@ mod model_probe_tests {
                 {
                     assert!(probe.due(now));
                     let answer = EmbeddingSelection::resolve(&config, None);
-                    assert_eq!(answer.is_err(), round == 2);
+                    assert_eq!(
+                        answer.is_err(),
+                        round == 2,
+                        "round {round}: {:?}",
+                        answer.as_ref().err()
+                    );
                     assert_eq!(
                         probe.observe(now, answer).unwrap(),
                         changed,
