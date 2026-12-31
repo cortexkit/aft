@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::package::{damaged, Line, Node, Ns, Package, Result};
+use crate::package::{damaged, Line, Node, Ns, Package, Result, Tree, UnreadParts};
 use crate::{DocumentText, Format, GapKind, Limits, Locator, PartKind, TextBuilder};
 
 const PRESENTATION_TYPES: &[&str] = &[
@@ -11,10 +11,13 @@ const PRESENTATION_TYPES: &[&str] = &[
 ];
 
 pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
-    let mut package = Package::open(bytes, limits, true)?;
-    let (main, title) = package.office_main(PRESENTATION_TYPES)?;
+    let mut package = Package::open(bytes, limits)?;
+    let mut unread = UnreadParts::default();
+    let (main, title) = package.office_main(PRESENTATION_TYPES, &mut unread)?;
     let presentation = package.xml(&main)?;
-    let rels = package.relationships(&main)?;
+    let rels = unread
+        .recover("presentation relationships", package.relationships(&main))?
+        .unwrap_or_default();
     if !presentation.is(Ns::Presentation, "presentation") {
         return Err(damaged("invalid presentation part"));
     }
@@ -26,21 +29,36 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
             if out.is_full() {
                 break;
             }
-            let entry = rels.entry(item.required(Ns::Rel, "id")?, "slide")?;
-            if !seen.insert(entry) || entry == main {
-                return Err(damaged("repeated slide part"));
-            }
-            let slide = package.xml(entry)?;
-            if !slide.is(Ns::Presentation, "sld") {
-                return Err(damaged("invalid slide part"));
-            }
-            let slide_rels = package.relationships(entry)?;
-            let layout = match slide_rels.one("slideLayout")? {
+            let place = format!("slide {}", index + 1);
+            let part = (|| {
+                let entry = rels.entry(item.required(Ns::Rel, "id")?, "slide")?;
+                if !seen.insert(entry) || entry == main {
+                    return Err(damaged("repeated slide part"));
+                }
+                let slide = typed_part(&mut package, entry, "slide", "sld")?;
+                Ok((entry, slide))
+            })();
+            let Some((entry, slide)) = unread.recover(&place, part)? else {
+                continue;
+            };
+            let slide_rels = unread
+                .recover(
+                    &format!("{place} relationships"),
+                    package.relationships(entry),
+                )?
+                .unwrap_or_default();
+            let layout = match unread
+                .recover("layout", slide_rels.one("slideLayout"))?
+                .flatten()
+            {
                 Some(layout) => {
                     if !layouts.contains_key(layout) {
-                        layouts.insert(layout.to_owned(), read_layout(&mut package, layout)?);
+                        layouts.insert(
+                            layout.to_owned(),
+                            unread.recover("layout", read_layout(&mut package, layout))?,
+                        );
                     }
-                    layouts.get(layout)
+                    layouts.get(layout).and_then(Option::as_ref)
                 }
                 None => None,
             };
@@ -53,11 +71,12 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
                 &mut out,
             );
             if !out.is_full() {
-                if let Some(entry) = slide_rels.one("notesSlide")? {
-                    let notes = package.xml(entry)?;
-                    if !notes.is(Ns::Presentation, "notes") {
-                        return Err(damaged("invalid speaker notes part"));
-                    }
+                let notes = slide_rels.one("notesSlide").and_then(|entry| {
+                    entry
+                        .map(|entry| typed_part(&mut package, entry, "notesSlide", "notes"))
+                        .transpose()
+                });
+                if let Some(notes) = unread.recover("speaker notes", notes)?.flatten() {
                     let shapes = shapes(&notes, None);
                     if shapes.iter().any(is_note) {
                         out.line("Notes:");
@@ -69,6 +88,7 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
             }
         }
     }
+    unread.emit(&mut out);
     Ok(out.finish(Format::PowerPoint, title))
 }
 
@@ -129,7 +149,9 @@ fn render_slide(
         if out.is_full() {
             break;
         }
-        render_shape(shape.node, &label, limit, out);
+        if shape.role != "sldNum" {
+            render_shape(shape.node, &label, limit, out);
+        }
     }
     if slide.child(Ns::Presentation, "timing").is_some() {
         out.gap(GapKind::Animation, Some(label.clone()), 1);
@@ -140,10 +162,7 @@ fn render_slide(
 type Layout = HashMap<u32, (String, Option<(f64, f64)>)>;
 
 fn read_layout(package: &mut Package<'_>, entry: &str) -> Result<Layout> {
-    let root = package.xml(entry)?;
-    if !root.is(Ns::Presentation, "sldLayout") {
-        return Err(damaged("invalid slide layout part"));
-    }
+    let root = typed_part(package, entry, "slideLayout", "sldLayout")?;
     let mut result = HashMap::new();
     if let Some(tree) = shape_tree(&root) {
         for node in tree.elements() {
@@ -159,6 +178,18 @@ fn read_layout(package: &mut Package<'_>, entry: &str) -> Result<Layout> {
         }
     }
     Ok(result)
+}
+
+fn typed_part(package: &mut Package<'_>, entry: &str, kind: &str, tag: &str) -> Result<Tree> {
+    let root = package.typed_xml(
+        entry,
+        &format!("application/vnd.openxmlformats-officedocument.presentationml.{kind}+xml"),
+    )?;
+    if root.is(Ns::Presentation, tag) {
+        Ok(root)
+    } else {
+        Err(damaged("invalid presentation side part"))
+    }
 }
 
 struct Shape<'a> {
@@ -308,7 +339,11 @@ impl Transform {
 fn render_shape(node: &Node, place: &str, limit: usize, out: &mut TextBuilder) {
     if let Some(body) = node.child(Ns::Presentation, "txBody") {
         for p in body.children(Ns::Drawing, "p") {
-            if !paragraph(p, limit).emit(out) {
+            let line = paragraph(p, limit);
+            if line.text().trim().is_empty() && !line.is_cut() {
+                continue;
+            }
+            if !line.emit(out) {
                 break;
             }
         }
@@ -361,7 +396,7 @@ fn paragraph(node: &Node, limit: usize) -> Line {
     let mut out = Line::new(limit);
     for run in node.elements() {
         if run.is(Ns::Drawing, "br") {
-            out.push("  ");
+            out.push("<br>");
         } else if matches!(run.name.as_str(), "r" | "fld") && run.ns == Ns::Drawing {
             if let Some(text) = run.child(Ns::Drawing, "t") {
                 out.push(&text.text());

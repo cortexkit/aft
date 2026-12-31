@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::styles::W;
 use super::{branch, deleted};
-use crate::package::{damaged, Line, Node, Ns, Relationships, Result};
-use crate::{GapKind, TextBuilder};
+use crate::package::{damaged, Line, Node, Ns, Relationships, Result, UnreadParts};
+use crate::{DocumentError, GapKind, TextBuilder};
 
 #[derive(Default)]
 pub(super) struct Counts {
@@ -48,11 +48,18 @@ impl<'a> References<'a> {
         comments: Option<&'a Node>,
         footnotes: Option<&'a Node>,
         endnotes: Option<&'a Node>,
+        unread: &mut UnreadParts,
     ) -> Result<Self> {
         Ok(Self {
-            comments: index(comments, "comments", "comment")?,
-            footnotes: index(footnotes, "footnotes", "footnote")?,
-            endnotes: index(endnotes, "endnotes", "endnote")?,
+            comments: unread
+                .recover("comments", index(comments, "comments", "comment"))?
+                .unwrap_or_default(),
+            footnotes: unread
+                .recover("footnotes", index(footnotes, "footnotes", "footnote"))?
+                .unwrap_or_default(),
+            endnotes: unread
+                .recover("endnotes", index(endnotes, "endnotes", "endnote"))?
+                .unwrap_or_default(),
             shown_comments: HashSet::new(),
             note_numbers: HashMap::new(),
             notes: Vec::new(),
@@ -74,9 +81,12 @@ impl<'a> References<'a> {
         }))
     }
 
-    fn comment(&mut self, id: &str) -> Option<&'a Node> {
-        let (&id, &comment) = self.comments.get_key_value(id)?;
-        self.shown_comments.insert(id).then_some(comment)
+    fn comment(&mut self, id: &str) -> Result<Option<&'a Node>> {
+        let (&id, &comment) = self
+            .comments
+            .get_key_value(id)
+            .ok_or_else(|| damaged("missing Word comment"))?;
+        Ok(self.shown_comments.insert(id).then_some(comment))
     }
 
     pub(super) fn notes(&self) -> Vec<Note<'a>> {
@@ -107,6 +117,7 @@ pub(super) struct Inline<'a, 'notes> {
     rels: &'a Relationships,
     refs: &'a mut References<'notes>,
     counts: &'a mut Counts,
+    pub(super) unread: &'a mut UnreadParts,
     field: Vec<bool>,
     allow_refs: bool,
     limit: usize,
@@ -117,6 +128,7 @@ impl<'a, 'notes> Inline<'a, 'notes> {
         rels: &'a Relationships,
         refs: &'a mut References<'notes>,
         counts: &'a mut Counts,
+        unread: &'a mut UnreadParts,
         allow_refs: bool,
         limit: usize,
     ) -> Self {
@@ -124,6 +136,7 @@ impl<'a, 'notes> Inline<'a, 'notes> {
             rels,
             refs,
             counts,
+            unread,
             field: Vec::new(),
             allow_refs,
             limit,
@@ -173,14 +186,30 @@ impl<'a, 'notes> Inline<'a, 'notes> {
                     if !self.allow_refs {
                         return Err(damaged("nested Word note reference"));
                     }
-                    let number = self
-                        .refs
-                        .add_note(node.name == "footnoteReference", node.required(W, "id")?)?;
-                    line.push(&format!("[^{number}]"));
+                    let footnote = node.name == "footnoteReference";
+                    let number = node
+                        .required(W, "id")
+                        .and_then(|id| self.refs.add_note(footnote, id));
+                    if let Some(number) = self
+                        .unread
+                        .recover(if footnote { "footnotes" } else { "endnotes" }, number)?
+                    {
+                        line.push(&format!("[^{number}]"));
+                    }
                 }
                 "commentReference" | "commentRangeEnd" if self.allow_refs && self.visible() => {
-                    if let Some(comment) = self.refs.comment(node.required(W, "id")?) {
-                        self.comment(comment, line)?;
+                    let comment = node.required(W, "id").and_then(|id| self.refs.comment(id));
+                    if let Some(Some(comment)) = self.unread.recover("comments", comment)? {
+                        let mut text = Line::new(line.remaining());
+                        let comment = self.comment(comment, &mut text);
+                        if self.unread.recover("comments", comment)?.is_some() {
+                            if !line.text().is_empty()
+                                && !line.text().ends_with(char::is_whitespace)
+                            {
+                                line.push(" ");
+                            }
+                            line.append(&text);
+                        }
                     }
                 }
                 "drawing" | "pict" if self.visible() => self.drawing(node, line),
@@ -199,7 +228,9 @@ impl<'a, 'notes> Inline<'a, 'notes> {
         match node.attr(W, "fldCharType") {
             Some("begin") => {
                 if self.field.len() == 128 {
-                    return Err(damaged("too many nested Word fields"));
+                    return Err(DocumentError::ReaderEnded {
+                        what: "Word field nesting limit reached".into(),
+                    });
                 }
                 self.field.push(false);
             }
@@ -255,14 +286,21 @@ impl<'a, 'notes> Inline<'a, 'notes> {
     }
 
     fn comment(&mut self, node: &Node, line: &mut Line) -> Result<()> {
-        line.push(" [comment, ");
+        line.push("[comment, ");
         line.push(
             node.attr(W, "author")
                 .filter(|author| !author.is_empty())
                 .unwrap_or("unknown"),
         );
         line.push(": ");
-        let mut context = Inline::new(self.rels, self.refs, self.counts, false, self.limit);
+        let mut context = Inline::new(
+            self.rels,
+            self.refs,
+            self.counts,
+            self.unread,
+            false,
+            self.limit,
+        );
         context.note(node, line)?;
         line.push("]");
         Ok(())
@@ -280,11 +318,17 @@ impl<'a, 'notes> Inline<'a, 'notes> {
             if deleted(child) {
                 self.count_deleted();
             } else if child.is(W, "p") {
-                if *between {
-                    line.push("<br>");
+                let mut paragraph = Line::new(line.remaining());
+                self.children(child, &mut paragraph)?;
+                if paragraph.is_cut() {
+                    line.append(&paragraph);
+                } else if !paragraph.text().trim().is_empty() {
+                    if *between {
+                        line.push("<br>");
+                    }
+                    *between = true;
+                    line.push(paragraph.text().trim());
                 }
-                *between = true;
-                self.children(child, line)?;
                 self.note_boxes(child, line, between)?;
             } else if child.is(Ns::Mc, "AlternateContent") {
                 if let Some(choice) = branch(child) {
