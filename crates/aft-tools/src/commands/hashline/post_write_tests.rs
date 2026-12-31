@@ -65,7 +65,7 @@ fn hashline_post_write_formats_all_written_files_but_respects_none() {
     executable(
         &root,
         "prettier",
-        "#!/bin/sh\ncat\nprintf '// formatted\\n'\n",
+        "#!/bin/sh\nsed '/^$/d'\nprintf '// formatted\\n'\n",
     );
     let path_a = root.join("a.ts");
     let path_b = root.join("b.ts");
@@ -145,7 +145,7 @@ case "$2" in
   *a.ts) printf 'let B_SAVED = 3;\n' > b.ts ;;
   *c.ts) printf 'let A_SAVED = 3;\n' > a.ts ;;
 esac
-cat
+sed '/^$/d'
 printf '// formatter result\n'
 "#,
     );
@@ -230,7 +230,7 @@ exit 2
                 "{response:?}"
             );
             assert_eq!(
-                entries[0]["validation_errors"][0]["message"], "synthetic type error",
+                entries[0]["validation_errors"][0]["message"], "TS1234: synthetic type error",
                 "{response:?}"
             );
             assert!(response.data["output"]
