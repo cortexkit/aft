@@ -149,8 +149,10 @@ dependencies = [
 name = "aft-documents"
 version = "0.86.0"
 dependencies = [
+ "quick-xml 0.39.4",
  "serde",
  "serde_json",
+ "zip",
 ]
 
 [[package]]

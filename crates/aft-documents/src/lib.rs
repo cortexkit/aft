@@ -7,6 +7,7 @@
 
 mod error;
 mod format;
+mod package;
 pub mod readers;
 mod text;
 
