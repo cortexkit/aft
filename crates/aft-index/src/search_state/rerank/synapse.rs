@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::{RerankBackend, RerankDoc, RerankError, RerankFingerprint};
 use crate::config::SemanticBackendConfig;
-use crate::synapse_embed::{SynapseEmbeddingError, SynapseRerankTransport};
+use crate::synapse_embed::{is_code_model, SynapseEmbeddingError, SynapseRerankTransport};
 
 // Synapse budgets 8,192 gte-modernbert tokens per call, including three
 // special tokens per query/candidate pair.
@@ -136,16 +136,22 @@ fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, Disc
         let mut defaults = entries.iter().filter(|entry| {
             entry.get("default_for_task").and_then(Value::as_str) == Some("rerank")
         });
-        let entry = defaults
-            .next()
-            .ok_or_else(|| DiscoveryError::Absent(MODEL_REQUIRED.into()))?;
+        let default = defaults.next();
         if defaults.next().is_some() {
             return Err(RerankError::Failed(
                 "models.list marked multiple default reranking models".into(),
             )
             .into());
         }
-        entry
+        default
+            .filter(|entry| is_code_model(entry, "rerank"))
+            .or_else(|| {
+                entries
+                    .iter()
+                    .filter(|entry| is_code_model(entry, "rerank"))
+                    .min_by_key(|entry| reranker_id(entry))
+            })
+            .ok_or_else(|| DiscoveryError::Absent(MODEL_REQUIRED.into()))?
     } else {
         entries
             .iter()
@@ -426,8 +432,37 @@ pub(crate) mod tests {
 
     use super::synapse_fixture::*;
     use crate::synapse_embed::pause_test_support::{
-        legacy_models_list, models_list_default_sample,
+        legacy_models_list, models_list_code_sample, models_list_default_sample,
     };
+
+    #[test]
+    fn synapse_code_model_rerank_skips_text_only_unless_requested() {
+        let mut sample = models_list_code_sample(true);
+        let default = "gte-reranker-modernbert-base-metal";
+        assert!(
+            matches!(discover_pin(&sample, ""), Err(DiscoveryError::Absent(reason)) if reason == MODEL_REQUIRED)
+        );
+        assert!(matches!(discover_pin(&sample, default), Ok(pin) if pin.model == default));
+
+        let rows = sample["result"]["models"].as_array_mut().unwrap();
+        let mut code = rows[0].clone();
+        let model = "code-reranker-fixture";
+        code["model_id"] = json!(model);
+        code["fingerprints"] = json!(["code-rerank-pin"]);
+        code["suited_for"] = json!(["unknown-future-purpose", "code"]);
+        code.as_object_mut().unwrap().remove("default_for_task");
+        code.as_object_mut().unwrap().remove("serving_admission");
+        code["self_check"]["state"] = json!("failed");
+        rows.push(code);
+        assert!(matches!(
+            discover_pin(&sample, ""),
+            Err(DiscoveryError::Absent(_))
+        ));
+        sample["result"]["models"][3]["self_check"]["state"] = json!("pending");
+        assert!(
+            matches!(discover_pin(&sample, ""), Ok(pin) if pin.model == model && pin.revision == "code-rerank-pin")
+        );
+    }
 
     #[test]
     fn synapse_default_reranking_uses_only_the_marked_pin() {

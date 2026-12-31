@@ -184,7 +184,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Resolve Linux x64 release notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         with:
           manifest-paths: crates/aft/Cargo.toml
           target: x86_64-unknown-linux-gnu

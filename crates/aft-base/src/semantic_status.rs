@@ -262,3 +262,5 @@ impl SemanticIndexStatus {
 /// branch switch or copied tree reaches hundreds to thousands of files. 32 sits
 /// well clear of the first group and well below the second.
 pub const SEMANTIC_MASS_REFRESH_MIN_FILES: usize = 32;
+pub const BUILTIN_CODE_MODEL_NOTE: &str =
+    "The Local AI Engine has no model for code on this computer, so AFT uses its own small one.";
