@@ -23,6 +23,8 @@ mod program_hints;
 mod program_input;
 #[path = "sudo_door.rs"]
 mod sudo_door;
+#[path = "restart_preview.rs"]
+mod restart_preview;
 
 struct Fixture {
     binary: PathBuf,
