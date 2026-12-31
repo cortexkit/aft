@@ -1968,6 +1968,9 @@ async fn shells_v1_real_routes_cover_stop_refusals_unknown_agent_watch_cancel_an
         serde_json::from_slice::<Value>(&initial.body).unwrap()["type"],
         "resync"
     );
+    // A watch must stay registered after a Cancel for a different request.
+    // Reusing its correlation must still be rejected as a duplicate.
+    write(&mut daemon, FrameType::Cancel, 41, 30, json!({})).await;
     let duplicate = request(
         &mut daemon,
         41,

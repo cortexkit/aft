@@ -19,12 +19,10 @@ fn quick_stamp(root: &Path, scope_ref: &str) -> subc_protocol::scope::ScopeStamp
     stamp
 }
 
-/// The daemon's side of the connection. Frames that answer no request, such as
-/// task completions, are kept with the channel they arrived on.
+/// The daemon's side of the connection, matching each tool reply to its request.
 struct Wire<'a> {
     stream: &'a mut tokio::net::TcpStream,
     corr: u64,
-    pushes: Vec<(u16, String)>,
 }
 
 impl Wire<'_> {
@@ -36,8 +34,6 @@ impl Wire<'_> {
             Some(subc_protocol::call_mode::CallMode::Classic),
             Some(quick_stamp(root, &format!("scope:{name}"))),
             name,
-            // Completions reach this host as pushes. A model runner gets the same
-            // completion as a message to its session, addressed by the task's scope.
             Principal::Direct,
             false,
         )
@@ -56,7 +52,7 @@ impl Wire<'_> {
             {
                 return frame;
             }
-            self.keep(frame);
+            assert_eq!(frame.header.ty, FrameType::Push, "{frame:?}");
         }
     }
 
@@ -67,12 +63,6 @@ impl Wire<'_> {
             .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
             .expect("read frame")
             .unwrap_or_else(|| panic!("EOF waiting for {label}"))
-    }
-
-    fn keep(&mut self, frame: Frame) {
-        let body = String::from_utf8_lossy(&frame.body).into_owned();
-        assert_eq!(frame.header.ty, FrameType::Push, "{body}");
-        self.pushes.push((frame.header.channel, body));
     }
 
     async fn tool(&mut self, channel: u16, name: &str, arguments: Value) -> String {
@@ -89,21 +79,6 @@ impl Wire<'_> {
             String::from_utf8_lossy(&frame.body)
         );
         reply_text(&frame)
-    }
-
-    /// The channel that is told about the end of `task`.
-    async fn completion_channel(&mut self, task: &str) -> u16 {
-        loop {
-            if let Some((channel, _)) = self
-                .pushes
-                .iter()
-                .find(|(_, body)| body.contains("bash_completed") && body.contains(task))
-            {
-                return *channel;
-            }
-            let frame = self.next("quick session completion").await;
-            self.keep(frame);
-        }
     }
 }
 
@@ -122,7 +97,6 @@ fn quick_sessions_without_an_agent_work_and_stay_apart() {
             let mut wire = Wire {
                 stream: &mut daemon.stream,
                 corr: 100,
-                pushes: Vec::new(),
             };
             let (a, b) = (1, 2);
             wire.bind(&root, a, "quick-a").await;
@@ -183,17 +157,34 @@ fn quick_sessions_without_an_agent_work_and_stay_apart() {
                 )
                 .await;
             assert!(output.contains("foreground-42"), "{output}");
-            for (channel, session, other) in [(a, "quick-a", "quick-b"), (b, "quick-b", "quick-a")]
+            for (channel, session, other_channel, other) in
+                [(a, "quick-a", b, "quick-b"), (b, "quick-b", a, "quick-a")]
             {
                 let marker = root.join(format!("done-{session}"));
                 wire.tool(
                     channel,
                     "bash",
-                    json!({"command":format!("echo done > '{}'", marker.display()), "background":true}),
+                    json!({"command":format!("echo done > '{}'; echo finished-{session}", marker.display()), "background":true}),
                 )
                 .await;
                 let (registry, task) = observed_task(&marker).await;
-                assert_eq!(wire.completion_channel(&task).await, channel);
+                let result = wire
+                    .tool(
+                        channel,
+                        "bash_watch",
+                        json!({"taskId":task,"timeoutMs":15000}),
+                    )
+                    .await;
+                assert!(result.contains(&format!("finished-{session}")), "{result}");
+                let foreign = wire
+                    .request(
+                        other_channel,
+                        json!({"name":"bash_status","preset":"head","arguments":{"taskId":task}}),
+                    )
+                    .await;
+                let denied = reply_text(&foreign);
+                assert!(denied.contains("background task not found:"), "{denied}");
+                assert!(!denied.contains(&format!("finished-{session}")), "{denied}");
                 assert!(registry.status(&task, session, None, None, 0).is_some());
                 assert!(registry.status(&task, other, None, None, 0).is_none());
             }

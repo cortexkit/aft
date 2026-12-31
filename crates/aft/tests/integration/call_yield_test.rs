@@ -1,7 +1,7 @@
 //! `tool.yield` (the tool-provider contract's `call-yield/v1`) over a real
 //! route: a head agent's waiting `bash` call answers at once with its task id
-//! while the command keeps running and later completes to its session as a
-//! notice; a waiting `bash_watch` ends with what it has seen so far; every
+//! while the command keeps running and its result stays with its session;
+//! a waiting `bash_watch` ends with what it has seen so far; every
 //! other call answers `not_yieldable` or `unknown_call`, and nothing is ever
 //! answered twice.
 
@@ -497,8 +497,7 @@ fn thalamus_urgent_notice_wire_sample_hands_back_waiting_head_bash() {
 /// A head's foreground `bash` waiting for its command hands back on
 /// `tool.yield`: the call answers within the contract's five seconds with
 /// the task id, the command keeps running, a second yield is
-/// `unknown_call`, and the command's completion reaches the launching
-/// session's route as a notice, and no other route.
+/// `unknown_call`, and only the launching session can observe the task.
 fn assert_foreground_bash_handoff(test_name: &'static str, request: Vec<u8>) {
     run_subc_bridge_test_with_dispatch(
         test_name,
@@ -518,7 +517,7 @@ fn assert_foreground_bash_handoff(test_name: &'static str, request: Vec<u8>) {
             )
             .await;
             // The same session under another principal, and another session:
-            // neither launched the command, so neither may get its notice.
+            // neither launched the command, so neither may observe the task.
             bind_head(
                 stream,
                 &root,
@@ -595,26 +594,68 @@ fn assert_foreground_bash_handoff(test_name: &'static str, request: Vec<u8>) {
             assert!(alive(pid), "the command still runs after the call ended");
 
             std::fs::write(&release, "").unwrap();
-            let notice = inbox
-                .take(
+            call(
+                stream,
+                1,
+                400,
+                "bash_watch",
+                &unique("handed-back-watch"),
+                json!({"taskId":task,"timeoutMs":30000}),
+            )
+            .await;
+            let completed = inbox
+                .reply(
                     stream,
-                    Duration::from_secs(30),
-                    "completion notice",
-                    |frame| {
-                        frame.header.ty == FrameType::Push
-                            && body(frame)["type"] == "bash_completed"
-                            && body(frame)["task_id"] == task.as_str()
-                    },
+                    1,
+                    400,
+                    Duration::from_secs(35),
+                    "handed-back task completion",
                 )
                 .await;
-            assert_eq!(notice.header.channel, 1, "{}", body(&notice));
-            inbox.collect_for(stream, Duration::from_millis(500)).await;
+            assert_ne!(answer(&completed)["isError"], true, "{}", body(&completed));
             assert!(
-                !inbox.frames.iter().any(|frame| {
-                    frame.header.ty == FrameType::Push && body(frame)["task_id"] == task.as_str()
-                }),
-                "the completion reached a route that did not launch the command"
+                result_text(&completed).contains("released"),
+                "{}",
+                body(&completed)
             );
+            for channel in [2, 3] {
+                call(
+                    stream,
+                    channel,
+                    400,
+                    "bash_status",
+                    &unique("foreign-status"),
+                    json!({"taskId":task}),
+                )
+                .await;
+                let denied = inbox
+                    .reply(
+                        stream,
+                        channel,
+                        400,
+                        Duration::from_secs(5),
+                        "foreign task status",
+                    )
+                    .await;
+                if channel == 2 {
+                    // The Basal route admits file reads only, not shell status.
+                    assert_eq!(denied.header.ty, FrameType::Error);
+                    assert_eq!(body(&denied)["code"], "file_read_exact_route_not_admitted");
+                } else {
+                    assert_eq!(
+                        answer(&denied)["errorCode"],
+                        "task_not_found",
+                        "{}",
+                        body(&denied)
+                    );
+                }
+                assert!(
+                    !result_text(&denied).contains("released"),
+                    "{}",
+                    body(&denied)
+                );
+            }
+            inbox.collect_for(stream, Duration::from_millis(500)).await;
             assert!(
                 !inbox
                     .frames

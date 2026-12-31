@@ -2037,7 +2037,9 @@ class CISpeedWorkflowTests(unittest.TestCase):
     def test_library_does_not_embed_binary_build_revision(self) -> None:
         root = Path(__file__).resolve().parents[2] / "crates/aft"
         emitted = {"AFT_BUILD_GIT_SHA"}
-        self.assertIn('option_env!("AFT_BUILD_GIT_SHA")', (root / "src/main.rs").read_text())
+        executable_roots = {root / "src/main.rs", root / "src/aft_pipe.rs"}
+        for source in sorted(executable_roots):
+            self.assertIn('option_env!("AFT_BUILD_GIT_SHA")', source.read_text(), str(source))
         build_script = (root / "build.rs").read_text()
         for name in emitted:
             self.assertNotIn(
@@ -2045,8 +2047,7 @@ class CISpeedWorkflowTests(unittest.TestCase):
             )
         violations = []
         for source in (root / "src").rglob("*.rs"):
-            # The entry files of the shipped program and of the test-only pipe program.
-            if source in (root / "src/main.rs", root / "src/aft_pipe.rs"):
+            if source in executable_roots:
                 continue
             for name in emitted:
                 if re.search(rf'(?:option_env|env)\s*!\s*\(\s*"{re.escape(name)}"', source.read_text()):

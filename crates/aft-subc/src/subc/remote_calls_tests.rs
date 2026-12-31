@@ -87,6 +87,12 @@ pub(super) async fn rpc(
     .unwrap_or_else(|_| panic!("no reply for correlation {corr}: {body}"))
 }
 
+pub(super) fn local_runner_bind(channel: u16, root: &Path) -> Value {
+    let mut request = bind(channel, "runner", Value::Null, root, "tool_provider");
+    request["principal"] = json!({"kind":"reserved", "module_id":"llm-runner"});
+    request
+}
+
 async fn call(
     stream: &mut tokio::io::DuplexStream,
     channel: u16,
@@ -340,9 +346,7 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
             call(&mut daemon, 1, 101, "write").await.code,
             "remote_folder_not_working"
         );
-        let mut local = bind(90, "opencode", Value::Null, root.as_path(), "tool_provider");
-        local["principal"] = json!({"kind":"direct"});
-        let ack = rpc(&mut daemon, 0, 103, local).await;
+        let ack = rpc(&mut daemon, 0, 103, local_runner_bind(90, root.as_path())).await;
         assert_eq!(
             ack.header.ty,
             FrameType::Response,

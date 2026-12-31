@@ -12,7 +12,7 @@ use subc_transport::authenticate_server;
 use tokio::net::TcpStream;
 
 #[path = "personal.rs"]
-mod personal;
+pub(super) mod personal;
 
 use super::{
     control_flags, expect_health_check_report, read_any_frame_timeout, send_connection_goodbye,
