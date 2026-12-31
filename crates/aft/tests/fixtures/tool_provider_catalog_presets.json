@@ -10,8 +10,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "2dbe5617d4dc29618fa16bd86b4300ad23af1ffd942de35757cd016a79d95149",
-      "catalog_digest": "2dbe5617d4dc29618fa16bd86b4300ad23af1ffd942de35757cd016a79d95149",
+      "generation": "0943b21d2476c407989fa2b83f6ddf66d9b3567fc9caf7cf7133e9be91870da1",
+      "catalog_digest": "0943b21d2476c407989fa2b83f6ddf66d9b3567fc9caf7cf7133e9be91870da1",
       "tools": [
         {
           "remote": true,
@@ -311,7 +311,7 @@
             "code.search/v1",
             "output.read/v1"
           ],
-          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete. Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1258,8 +1258,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "785642acd28193af911d2071d10a4ca33d23a85135e35e89b88395e539b40c17",
-      "catalog_digest": "785642acd28193af911d2071d10a4ca33d23a85135e35e89b88395e539b40c17",
+      "generation": "5d5849a84f7402d7613bdb97771bc15deaaa9b477064de9e3016fb3f5de8e2bd",
+      "catalog_digest": "5d5849a84f7402d7613bdb97771bc15deaaa9b477064de9e3016fb3f5de8e2bd",
       "tools": [
         {
           "remote": true,
@@ -1629,7 +1629,7 @@
             "code.search/v1",
             "output.read/v1"
           ],
-          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete. Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2577,8 +2577,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "8bd2830cfc95273d01e75634bda8c6cc7e67673e2f3c6b7b0f60def2b554ac17",
-      "catalog_digest": "8bd2830cfc95273d01e75634bda8c6cc7e67673e2f3c6b7b0f60def2b554ac17",
+      "generation": "101cda3e855161d6cb1f431a3c72513fe2b1b960d70bad1248ed814e9baee16f",
+      "catalog_digest": "101cda3e855161d6cb1f431a3c72513fe2b1b960d70bad1248ed814e9baee16f",
       "tools": [
         {
           "read_only": true,
@@ -2653,7 +2653,7 @@
             "code.search/v1",
             "output.read/v1"
           ],
-          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete. Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3052,8 +3052,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "8bd2830cfc95273d01e75634bda8c6cc7e67673e2f3c6b7b0f60def2b554ac17",
-      "catalog_digest": "8bd2830cfc95273d01e75634bda8c6cc7e67673e2f3c6b7b0f60def2b554ac17",
+      "generation": "101cda3e855161d6cb1f431a3c72513fe2b1b960d70bad1248ed814e9baee16f",
+      "catalog_digest": "101cda3e855161d6cb1f431a3c72513fe2b1b960d70bad1248ed814e9baee16f",
       "tools": [
         {
           "read_only": true,
@@ -3128,7 +3128,7 @@
             "code.search/v1",
             "output.read/v1"
           ],
-          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete. Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3528,8 +3528,8 @@
     "powershell_available": false,
     "remote_runs": true,
     "reply": {
-      "generation": "ecf2a5c635c51940f8f5dda4ac6497ea7bc0abfc4b7385a61d916f07becc8128",
-      "catalog_digest": "ecf2a5c635c51940f8f5dda4ac6497ea7bc0abfc4b7385a61d916f07becc8128",
+      "generation": "afcf97d45162f98d42d010ab08984b170d605523e35083231fcbfb0c5f84ee11",
+      "catalog_digest": "afcf97d45162f98d42d010ab08984b170d605523e35083231fcbfb0c5f84ee11",
       "tools": [
         {
           "remote": true,
@@ -3841,7 +3841,7 @@
             "code.search/v1",
             "output.read/v1"
           ],
-          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete. Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4789,8 +4789,8 @@
     "powershell_available": true,
     "remote_runs": true,
     "reply": {
-      "generation": "2ed2bcd0744d64d0fd7044c78494d5145a58fa066d41638bfe903c89779453b4",
-      "catalog_digest": "2ed2bcd0744d64d0fd7044c78494d5145a58fa066d41638bfe903c89779453b4",
+      "generation": "52c5127811173a2a8f5ac3223ea6f3caebf40d7e8007d434a3ddd75e9bf54490",
+      "catalog_digest": "52c5127811173a2a8f5ac3223ea6f3caebf40d7e8007d434a3ddd75e9bf54490",
       "tools": [
         {
           "remote": true,
@@ -5172,7 +5172,7 @@
             "code.search/v1",
             "output.read/v1"
           ],
-          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete. Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6120,8 +6120,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "2731f7d50974a6edf32470a13d56654b45636d8c7ede4c2dd5c86a6b7cdbc83e",
-      "catalog_digest": "2731f7d50974a6edf32470a13d56654b45636d8c7ede4c2dd5c86a6b7cdbc83e",
+      "generation": "45a33c918b898fc21f11afb09d889903932852cb6511e343827c61a7aa9153df",
+      "catalog_digest": "45a33c918b898fc21f11afb09d889903932852cb6511e343827c61a7aa9153df",
       "tools": [
         {
           "remote": true,
@@ -6421,7 +6421,7 @@
             "code.search/v1",
             "output.read/v1"
           ],
-          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete. Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7297,8 +7297,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "c41b1c04a1dae1c005a528dc50ffbee9459a9b1fb737d15fac80e498e95e8feb",
-      "catalog_digest": "c41b1c04a1dae1c005a528dc50ffbee9459a9b1fb737d15fac80e498e95e8feb",
+      "generation": "1872ce6a81a1aafdc38c8ce795461bf73d4fa888eaa1760d8be124186be10813",
+      "catalog_digest": "1872ce6a81a1aafdc38c8ce795461bf73d4fa888eaa1760d8be124186be10813",
       "tools": [
         {
           "remote": true,
@@ -7668,7 +7668,7 @@
             "code.search/v1",
             "output.read/v1"
           ],
-          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete. Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8551,8 +8551,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "f9a29a1203e8673ab41dff9bd6f107708b786f1dc2da69a8edf778311838580d",
-      "catalog_digest": "f9a29a1203e8673ab41dff9bd6f107708b786f1dc2da69a8edf778311838580d",
+      "generation": "2930ae46406985e07dc4562b15ec4605f3292834791644be269fc4c164cef32c",
+      "catalog_digest": "2930ae46406985e07dc4562b15ec4605f3292834791644be269fc4c164cef32c",
       "tools": [
         {
           "remote": true,
@@ -8733,7 +8733,7 @@
             "code.search/v1",
             "output.read/v1"
           ],
-          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete. Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9671,8 +9671,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "4ae0c86548512df21780d82edc1a7faa056b8bb7cc0cb968f84896fa4cdadc20",
-      "catalog_digest": "4ae0c86548512df21780d82edc1a7faa056b8bb7cc0cb968f84896fa4cdadc20",
+      "generation": "113dedcc69cb65a3d295fe8efb14ed1a139d95764f50672f9db3adbb0ca2d013",
+      "catalog_digest": "113dedcc69cb65a3d295fe8efb14ed1a139d95764f50672f9db3adbb0ca2d013",
       "tools": [
         {
           "remote": true,
@@ -9943,7 +9943,7 @@
             "code.search/v1",
             "output.read/v1"
           ],
-          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete. Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10885,8 +10885,8 @@
       "hashline": true
     },
     "reply": {
-      "generation": "e2ac9fb49048be5c811a969d7caa2a4a189c35b99407630043749a50d07e4f79",
-      "catalog_digest": "e2ac9fb49048be5c811a969d7caa2a4a189c35b99407630043749a50d07e4f79",
+      "generation": "9258af2cd6cb996b226e7f30631ee3cb16e03ea1124a38cf40fbb68bf19b8f4c",
+      "catalog_digest": "9258af2cd6cb996b226e7f30631ee3cb16e03ea1124a38cf40fbb68bf19b8f4c",
       "tools": [
         {
           "remote": true,
@@ -11102,7 +11102,7 @@
             "code.search/v1",
             "output.read/v1"
           ],
-          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete. Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
