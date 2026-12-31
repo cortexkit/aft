@@ -1,32 +1,30 @@
+pub mod rank;
 mod scope;
+mod visit;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aft_documents::{DocumentText, Format, Part, PartKind};
 use parking_lot::Mutex;
-use rayon::prelude::*;
 
 use super::{empty_grep_result, merge::GrepMerge, GrepParams, GrepScope, PathFilters};
 use crate::data_layer::host::IndexHost;
-use crate::document_list::{source, DocumentList};
+use crate::document_list::source;
 use crate::large_read::{MatchTextKept, ScanLines, WholeLines};
 use crate::pattern_compile::CompiledPattern;
 use crate::search_index::{GrepMatch, GrepResult};
 
 pub struct DocumentGrep {
-    pub handled_paths: HashSet<PathBuf>,
-    pub pending: usize,
-    pub excess: usize,
-    pub failed: Vec<(PathBuf, String)>,
-    pub incomplete_walk: bool,
+    pub report: DocumentReport,
     matches: Accumulator,
 }
 
 impl DocumentGrep {
     pub fn merge(&mut self, text: GrepResult, project: &Path, max_results: usize) -> GrepResult {
-        if self.matches.files_searched == 0 {
+        let files_searched = self.matches.files_searched + self.report.filtered;
+        if files_searched == 0 {
             return text;
         }
         let mut documents = empty_grep_result(text.index_status, false);
@@ -34,7 +32,7 @@ impl DocumentGrep {
         documents.matches = std::mem::take(&mut self.matches.rows)
             .into_values()
             .collect();
-        documents.files_searched = self.matches.files_searched;
+        documents.files_searched = files_searched;
         documents.files_with_matches = self.matches.files_with_matches;
         let mut merge = GrepMerge::new(project, max_results);
         merge.add(text);
@@ -52,6 +50,7 @@ struct Accumulator {
 }
 
 pub use scope::omitted;
+pub use visit::{scan, DocumentReport};
 
 /// Document lookups are independent of text postings. Cached text is matched
 /// in parallel; cache misses are extracted one at a time, newest first.
@@ -68,7 +67,10 @@ pub fn search(
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
     read: impl Fn(&Path, &Path, Instant) -> std::io::Result<source::Outcome>,
 ) -> Option<DocumentGrep> {
-    let candidates = scope::candidates(
+    let pattern = scope::nfc_pattern(pattern);
+    let required = crate::document_list::trigrams::for_pattern(&pattern);
+    let matches = Mutex::new(Accumulator::default());
+    let report = scan(
         ctx,
         scope,
         project,
@@ -77,139 +79,22 @@ pub fn search(
         named_files,
         named_formats,
         deadline,
-    )?;
-    let canonical_root = ctx
-        .canonical_cache_root_opt()
-        .unwrap_or_else(|| project.to_path_buf());
-    let cache = ctx.cache_dir();
-    let list = DocumentList::load(&cache, &canonical_root);
-    let pattern = scope::nfc_pattern(pattern);
-    let required = crate::document_list::trigrams::for_pattern(&pattern);
-    let io = crate::bounded_io::capture();
-    let fence = crate::data_layer::read_fence::capture();
-    let matches = Mutex::new(Accumulator::default());
-    let cancellation = crate::executor::current_job_cancellation();
-    let stopped = || {
-        Instant::now() >= deadline
-            || crate::search_index::cancelled(cancellation.as_ref()).is_some()
-    };
-    let warm: Vec<_> = candidates
-        .files
-        .par_iter()
-        .map(|candidate| {
-            let _io = crate::bounded_io::enter(io.clone());
-            crate::data_layer::read_fence::inherit(fence.clone(), || {
-                if stopped() {
-                    return Lookup::Outcome(source::Outcome::Pending);
-                }
-                let path = &candidate.path;
-                let stamp = match open(path, deadline) {
-                    Ok(stamp) => stamp,
-                    Err(error) => return Lookup::Error(error),
-                };
-                let identity = path
-                    .strip_prefix(&canonical_root)
-                    .ok()
-                    .zip(stamp.as_ref())
-                    .and_then(|(relative, stamp)| list.known(relative, stamp));
-                if identity.is_some_and(|identity| !identity.may_match(&required)) {
-                    matches.lock().files_searched += 1;
-                    return Lookup::Searched;
-                }
-                let known = identity.and_then(|identity| source::known(&cache, identity));
-                match known {
-                    Some(answer) => looked_up(
-                        answer,
-                        path,
-                        &pattern,
-                        params.max_results,
-                        deadline,
-                        &matches,
-                    ),
-                    None => Lookup::Cold,
-                }
-            })
-        })
-        .collect();
-    let mut result = DocumentGrep {
-        handled_paths: HashSet::new(),
-        pending: 0,
-        excess: candidates.excess,
-        failed: Vec::new(),
-        incomplete_walk: candidates.incomplete,
-        matches: Accumulator::default(),
-    };
-    for (candidate, lookup) in candidates.files.into_iter().zip(warm) {
-        let path = candidate.path;
-        let lookup = match lookup {
-            Lookup::Cold if stopped() => Lookup::Outcome(source::Outcome::Pending),
-            Lookup::Cold => match read(&path, &cache, deadline) {
-                Ok(answer) => looked_up(
-                    answer,
-                    &path,
-                    &pattern,
-                    params.max_results,
-                    deadline,
-                    &matches,
-                ),
-                Err(error) => Lookup::Error(error),
-            },
-            other => other,
-        };
-        match lookup {
-            Lookup::Outcome(source::Outcome::NotDocument) => continue,
-            Lookup::Outcome(source::Outcome::Failed(error)) => {
-                result.failed.push((path.clone(), error.to_string()))
-            }
-            Lookup::Outcome(source::Outcome::Pending) => result.pending += 1,
-            Lookup::Outcome(source::Outcome::Text(_)) | Lookup::Searched => {}
-            Lookup::Error(error) => {
-                if aft_base::cloud_files::is_cloud_only_error(&error) {
-                    aft_base::cloud_files::note_omission(&path);
-                } else if error.kind() == std::io::ErrorKind::TimedOut || stopped() {
-                    result.pending += 1;
-                } else {
-                    crate::bounded_io::note_skipped_file(&path, &error.to_string());
-                }
-            }
-            Lookup::Cold => unreachable!(),
-        }
-        result.handled_paths.insert(path);
-    }
-    result.matches = matches.into_inner();
-    Some(result)
-}
-
-enum Lookup {
-    Cold,
-    Error(std::io::Error),
-    Outcome(source::Outcome),
-    Searched,
-}
-
-fn looked_up(
-    answer: source::Outcome,
-    path: &Path,
-    pattern: &CompiledPattern,
-    cap: usize,
-    deadline: Instant,
-    matches: &Mutex<Accumulator>,
-) -> Lookup {
-    match answer {
-        source::Outcome::Text(text) => {
-            let count = match_document(path, &text, pattern, cap, deadline, matches);
+        open,
+        read,
+        |_, identity| identity.may_match(&required),
+        |path, text| {
+            let count =
+                match_document(path, text, &pattern, params.max_results, deadline, &matches);
             let mut matches = matches.lock();
             matches.total += count;
             matches.files_searched += 1;
             matches.files_with_matches += usize::from(count > 0);
-            if Instant::now() >= deadline {
-                Lookup::Outcome(source::Outcome::Pending)
-            } else {
-                Lookup::Searched
-            }
-        }
-        other => Lookup::Outcome(other),
-    }
+        },
+    )?;
+    Some(DocumentGrep {
+        report,
+        matches: matches.into_inner(),
+    })
 }
 
 fn match_document(

@@ -5,7 +5,7 @@ use std::time::Instant;
 use aft_base::native_stat::NativeStat;
 use aft_documents::Format;
 use aft_index::document_list::source::Outcome;
-use aft_index::grep_executor::documents::DocumentGrep;
+use aft_index::grep_executor::documents::DocumentReport;
 use serde_json::{json, Value};
 
 use crate::commands::document::{self, Input, Mode, Opened};
@@ -45,7 +45,7 @@ fn optional<T>(result: Option<io::Result<T>>) -> io::Result<T> {
     result.unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::TimedOut)))
 }
 
-pub(super) fn stamp(path: &Path, deadline: Instant) -> io::Result<Option<NativeStat>> {
+pub(in crate::commands) fn stamp(path: &Path, deadline: Instant) -> io::Result<Option<NativeStat>> {
     optional(crate::bounded_io::with_optional_read(|| {
         crate::bounded_io::run(path, Some(deadline), |path| {
             let opened = checked(&path)?;
@@ -54,7 +54,11 @@ pub(super) fn stamp(path: &Path, deadline: Instant) -> io::Result<Option<NativeS
     }))
 }
 
-pub(super) fn read(path: &Path, cache: &Path, deadline: Instant) -> io::Result<Outcome> {
+pub(in crate::commands) fn read(
+    path: &Path,
+    cache: &Path,
+    deadline: Instant,
+) -> io::Result<Outcome> {
     let input: Option<Input> = optional(crate::bounded_io::with_optional_read(|| {
         crate::bounded_io::run(path, Some(deadline), |path| checked(&path)?.prepare())
     }))?;
@@ -68,7 +72,7 @@ pub(super) fn read(path: &Path, cache: &Path, deadline: Instant) -> io::Result<O
     )
 }
 
-pub(super) fn disclose(body: &mut Value, documents: &DocumentGrep, project: &Path) {
+pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport, project: &Path) {
     if documents.pending > 0 {
         body["documents_pending"] = json!(documents.pending);
         let subject = if documents.pending == 1 {

@@ -10,7 +10,7 @@ use aft_base::pinned_dir::PinnedDir;
 use aft_base::private_storage;
 use aft_store::Digest128;
 
-const MAGIC: &[u8] = b"AFT Document List 1\n";
+const MAGIC: &[u8] = b"AFT Document List 2\n";
 const MAX_BYTES: u64 = 128 << 20;
 const MAX_ROOT_BYTES: u64 = 64 << 10;
 

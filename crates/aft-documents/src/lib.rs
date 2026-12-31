@@ -7,12 +7,14 @@
 
 mod cache;
 mod error;
+pub mod fold;
 mod format;
 pub(crate) mod html;
 #[doc(hidden)]
 pub mod list_storage;
 mod normalize;
 mod package;
+pub mod passages;
 pub mod process;
 pub mod readers;
 mod text;
