@@ -37,17 +37,18 @@ pub fn read(format: Format, bytes: &[u8], limits: &Limits) -> Result<DocumentTex
             break;
         };
         number += 1;
-        // MIME transfer decoding cannot increase the size. Allow for a charset
-        // conversion into UTF-8 (including invalid code units replaced with U+FFFD).
-        budget = budget
-            .checked_sub((raw.len() as u64).saturating_mul(3))
-            .ok_or(DocumentError::UnpacksTooLarge {
-                limit: limits.unpacked_bytes,
-            })?;
-        guard_mime(&parser, raw, &mut budget, limits.unpacked_bytes)?;
-        let root = std::panic::catch_unwind(|| parser.parse(raw))
-            .map_err(|_| damaged())?
-            .ok_or_else(damaged)?;
+        let root = match parse_message(&parser, raw, &mut budget, limits.unpacked_bytes) {
+            Ok(message) => message,
+            Err(DocumentError::UnpacksTooLarge { .. }) if mbox => {
+                text.cut();
+                return Ok(text.finish(format, title));
+            }
+            Err(_) if mbox => {
+                text.gap(GapKind::UnreadPart, Some(message_label(number)), 1);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if !mbox {
             title = root
                 .subject()
@@ -62,10 +63,31 @@ pub fn read(format: Format, bytes: &[u8], limits: &Limits) -> Result<DocumentTex
             render_tree(&root, &mut text, mbox.then_some(number), offset, header);
         }
     }
-    if protected && !readable {
-        return Err(DocumentError::Protected);
+    if !readable {
+        return Err(if protected {
+            DocumentError::Protected
+        } else {
+            damaged()
+        });
     }
     Ok(text.finish(format, title))
+}
+
+fn parse_message<'a>(
+    parser: &MessageParser,
+    raw: &'a [u8],
+    budget: &mut u64,
+    limit: u64,
+) -> Result<Message<'a>, DocumentError> {
+    // MIME transfer decoding cannot increase the size. Allow for a charset
+    // conversion into UTF-8 (including invalid code units replaced with U+FFFD).
+    *budget = budget
+        .checked_sub((raw.len() as u64).saturating_mul(3))
+        .ok_or(DocumentError::UnpacksTooLarge { limit })?;
+    guard_mime(parser, raw, budget, limit)?;
+    std::panic::catch_unwind(|| parser.parse(raw))
+        .map_err(|_| damaged())?
+        .ok_or_else(damaged)
 }
 
 fn damaged() -> DocumentError {
@@ -80,14 +102,23 @@ fn messages(bytes: &[u8]) -> impl Iterator<Item = (usize, usize, &[u8])> {
     let mut lines = bytes.split_inclusive(|&byte| byte == b'\n');
     let mut offset = 0;
     let mut envelope = None;
+    let mut after_empty = true;
     std::iter::from_fn(move || {
         for line in lines.by_ref() {
             let start = offset;
             offset += line.len();
-            if line.starts_with(b"From ") {
-                if let Some((old, header)) = envelope.replace((start, offset)) {
-                    return Some((old, header, &bytes[header..start]));
-                }
+            // Some writers leave body lines starting with "From " unescaped.
+            // Require both a paragraph boundary and recognizable mail headers.
+            let candidate = after_empty && line.starts_with(b"From ");
+            after_empty = matches!(line, b"\n" | b"\r\n");
+            if !candidate {
+                continue;
+            }
+            let Some(prefix) = header_prefix(&bytes[offset..]) else {
+                continue;
+            };
+            if let Some((old, header)) = envelope.replace((start, offset + prefix)) {
+                return Some((old, header, &bytes[header..start]));
             }
         }
         envelope
@@ -96,24 +127,33 @@ fn messages(bytes: &[u8]) -> impl Iterator<Item = (usize, usize, &[u8])> {
     })
 }
 
+fn header_prefix(bytes: &[u8]) -> Option<usize> {
+    if crate::format::is_header(bytes) {
+        return Some(0);
+    }
+    if bytes.starts_with(b">From ") {
+        let prefix = bytes.iter().position(|&byte| byte == b'\n')? + 1;
+        if crate::format::is_header(&bytes[prefix..]) {
+            return Some(prefix);
+        }
+    }
+    None
+}
+
+fn message_label(number: usize) -> String {
+    format!("message {number}")
+}
+
 fn guard_mime(
     parser: &MessageParser,
     raw: &[u8],
     budget: &mut u64,
     limit: u64,
 ) -> Result<(), DocumentError> {
-    let field = raw
-        .split(|&byte| matches!(byte, b'\r' | b'\n'))
-        .next()
-        .ok_or_else(damaged)?;
-    let header = field
-        .iter()
-        .position(|&byte| byte == b':')
-        .is_some_and(|colon| colon != 0 && field[..colon].iter().all(u8::is_ascii_graphic));
     // An empty RFC 5322 header section starts with a newline. A binary file
     // or an arbitrary line without a separator is not an email message.
     let headerless = raw.starts_with(b"\n") || raw.starts_with(b"\r\n");
-    if !header && !headerless {
+    if !crate::format::is_header(raw) && !headerless {
         return Err(damaged());
     }
     mime_structure(parser, raw, budget, limit, 0).map(|_| ())
@@ -294,7 +334,7 @@ fn render_tree(
             continue;
         }
         let label = if is_root {
-            number.map_or_else(|| "message".into(), |n| format!("message {n}"))
+            number.map_or_else(|| "message".into(), message_label)
         } else {
             "attached message".into()
         };
