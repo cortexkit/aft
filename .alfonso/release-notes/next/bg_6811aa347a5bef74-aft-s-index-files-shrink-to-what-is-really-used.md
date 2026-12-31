@@ -1,0 +1,1 @@
+- AFT reclaims more index storage between builds, including for projects with frequently changing worktrees, without interrupting searches.

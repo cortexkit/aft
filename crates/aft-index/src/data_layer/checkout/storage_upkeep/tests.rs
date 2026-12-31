@@ -502,10 +502,10 @@ fn what_a_finished_reader_kept_goes_without_another_publication() {
 }
 
 #[test]
-fn a_pass_is_bounded_and_the_next_goes_on_from_there() {
+fn a_pass_respects_its_deadline_and_can_remove_more_than_sixteen_empty_families() {
     let mut store = Store::new();
     let data = store.storage().join("data");
-    let families = FAMILIES_PER_PASS + 3;
+    let families = SURVEYS_PER_PASS + 3;
     for index in 0..families {
         let id = FamilyId::from_digest(Digest128::of(&index.to_le_bytes()));
         Family::open(&data.join(id.to_string()), id).unwrap();
@@ -528,9 +528,10 @@ fn a_pass_is_bounded_and_the_next_goes_on_from_there() {
         .run_on(&store.layer, &request, Instant::now(), true, &mut None);
     assert_eq!(expired, UpkeepReport::default(), "its time was up");
     let first = store.pass(later, &[]);
-    assert_eq!(first.removed_families, FAMILIES_PER_PASS, "{first:?}");
+    assert_eq!(first.removed_families, families, "{first:?}");
+    assert_eq!(first.surveyed, 0, "{first:?}");
     let second = store.pass(later, &[]);
-    assert_eq!(second.removed_families, 3, "{second:?}");
+    assert_eq!(second, UpkeepReport::default());
     assert!(data.join("not-a-family").exists());
 }
 
