@@ -1,1 +1,0 @@
-- Line-tag edits now honor your formatter and type-checker settings. When a file is formatted, the reply shows its new tag and line numbers, and one undo takes back both the edit and the formatting.
