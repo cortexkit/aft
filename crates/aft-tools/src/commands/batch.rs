@@ -93,6 +93,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     if let Err(response) = super::edit_approval::observe(&req.id, &path, &observation) {
         return response;
     }
+    super::edit_approval::remember_targets([(Path::new(file), path.as_path())]);
 
     // Phase 1: Validate all edits and resolve to byte offsets
     let mut resolved: Vec<ResolvedEdit> = Vec::with_capacity(edits.len());

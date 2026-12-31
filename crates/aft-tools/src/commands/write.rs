@@ -99,6 +99,7 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
     if let Err(response) = super::edit_approval::observe(&req.id, &path, &observation) {
         return response;
     }
+    super::edit_approval::remember_targets([(Path::new(file), path.as_path())]);
 
     if edit::wants_preview(&req.params) {
         let mut result = serde_json::json!({

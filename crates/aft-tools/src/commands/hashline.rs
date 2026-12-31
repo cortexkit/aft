@@ -254,6 +254,14 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                 versions.iter().map(|(path, version)| (*path, version)),
             )
             .map_err(EditFailure::Access)?;
+            super::edit_approval::remember_targets(inputs.iter().flat_map(|input| {
+                std::iter::once((Path::new(input.requested_path), input.canonical_path)).chain(
+                    input
+                        .mv_destination
+                        .as_ref()
+                        .map(|dest| (Path::new(dest.requested_path), dest.write_path)),
+                )
+            }));
         }
         let mut backups = ctx.backup().lock();
         let mut execute = ExecuteContext {

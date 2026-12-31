@@ -15,7 +15,10 @@ pub const STALE_APPROVAL: &str = "personal_approval_stale";
 
 #[derive(Clone)]
 pub enum Baseline {
-    Files(BTreeMap<PathBuf, Version>),
+    Files {
+        versions: BTreeMap<PathBuf, Version>,
+        named_paths: Vec<(PathBuf, PathBuf)>,
+    },
     Paths(Vec<PathBuf>),
     Comment(String, String),
 }
@@ -54,9 +57,16 @@ pub fn approved<T>(baseline: Baseline, run: impl FnOnce() -> T) -> T {
 impl Baseline {
     pub fn paths(&self) -> Vec<&Path> {
         match self {
-            Self::Files(files) => files.keys().map(PathBuf::as_path).collect(),
+            Self::Files { versions, .. } => versions.keys().map(PathBuf::as_path).collect(),
             Self::Paths(paths) => paths.iter().map(PathBuf::as_path).collect(),
             Self::Comment(_, _) => Vec::new(),
+        }
+    }
+
+    pub fn named_paths(&self) -> &[(PathBuf, PathBuf)] {
+        match self {
+            Self::Files { named_paths, .. } => named_paths,
+            _ => &[],
         }
     }
 }
@@ -87,6 +97,20 @@ pub(super) fn observe(
     versions(request_id, [(path, observed.seen())])
 }
 
+/// Keep both spellings used by a preview without changing the identity checked
+/// by the write. Record one pair for each named target, including repeated aliases.
+pub(super) fn remember_targets<'a>(targets: impl IntoIterator<Item = (&'a Path, &'a Path)>) {
+    STAGE.with_borrow_mut(|stage| {
+        if let Some(Stage::Preview(Some(Baseline::Files { named_paths, .. }))) = stage {
+            named_paths.extend(
+                targets
+                    .into_iter()
+                    .map(|(named, path)| (named.into(), path.into())),
+            );
+        }
+    });
+}
+
 pub(super) fn active() -> bool {
     STAGE.with_borrow(Option::is_some)
 }
@@ -106,10 +130,15 @@ pub(super) fn versions<'a>(
         };
         match stage {
             Some(Stage::Preview(saved)) => {
-                *saved = Some(Baseline::Files(files()));
+                *saved = Some(Baseline::Files {
+                    versions: files(),
+                    named_paths: Vec::new(),
+                });
                 Ok(())
             }
-            Some(Stage::Approved(Baseline::Files(approved))) if *approved == files() => Ok(()),
+            Some(Stage::Approved(Baseline::Files {
+                versions: approved, ..
+            })) if *approved == files() => Ok(()),
             Some(Stage::Approved(_)) => Err(stale(request_id)),
             None => Ok(()),
         }

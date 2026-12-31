@@ -29,6 +29,7 @@ struct ResolvedHunk {
 #[derive(Clone)]
 struct ResolvedPath {
     abs: PathBuf,
+    written: PathBuf,
     rel: String,
     /// See [`language_link`].
     language_link: Option<PathBuf>,
@@ -256,6 +257,7 @@ fn resolve_path(
     };
     Ok(ResolvedPath {
         abs,
+        written: input,
         rel,
         language_link,
     })
@@ -899,6 +901,11 @@ fn build_preview_response(
         ) {
             return response;
         }
+        super::edit_approval::remember_targets(resolved.iter().flat_map(|hunk| {
+            std::iter::once(&hunk.source)
+                .chain(hunk.move_dest.as_ref())
+                .map(|path| (path.written.as_path(), path.abs.as_path()))
+        }));
     }
     Response::success(&req.id, result)
 }
@@ -1406,6 +1413,7 @@ mod audit_regressions {
                 },
                 source: ResolvedPath {
                     abs: source.clone(),
+                    written: source.clone(),
                     rel: "source.txt".into(),
                     language_link: None,
                 },
@@ -1413,6 +1421,7 @@ mod audit_regressions {
             };
             let dest = ResolvedPath {
                 abs: destination.clone(),
+                written: destination.clone(),
                 rel: "destination.txt".into(),
                 language_link: None,
             };

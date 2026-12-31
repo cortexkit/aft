@@ -241,6 +241,7 @@ fn handle_append_with_open(
             {
                 return response;
             }
+            super::edit_approval::remember_targets([(Path::new(file), path.as_path())]);
         }
         let append_content = &*appended_with_file_endings(&before_content, append_content);
         let final_content = format!("{}{}", before_content, append_content);
@@ -1164,6 +1165,11 @@ fn handle_glob_edit_match_inner(
     }
 
     if edit::wants_preview(&req.params) {
+        super::edit_approval::remember_targets(
+            pending
+                .iter()
+                .map(|edit| (Path::new(&edit.file_str), edit.path.as_path())),
+        );
         let mut preview_diff = String::new();
         let mut budget = edit::DiffBudget::new(2);
         let mut additions = 0usize;
@@ -2091,6 +2097,7 @@ fn handle_single_file_edit_match(
     if let Err(response) = super::edit_approval::observe(&req.id, &path, &observation) {
         return response;
     }
+    super::edit_approval::remember_targets([(Path::new(file), path.as_path())]);
 
     // Find all positions using progressive fuzzy matching:
     // Pass 1: exact, Pass 2: rstrip, Pass 3: trim, Pass 4: normalized Unicode

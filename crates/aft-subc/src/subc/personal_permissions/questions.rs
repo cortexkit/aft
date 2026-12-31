@@ -1,5 +1,71 @@
 use super::*;
 
+#[derive(Default)]
+struct FilePatterns {
+    resources: Vec<String>,
+    shown: Vec<String>,
+    has_alias: bool,
+}
+
+impl FilePatterns {
+    fn add(
+        &mut self,
+        root: &Path,
+        canonical_root: &Path,
+        written: Option<&Path>,
+        path: &Path,
+        keep_named_inside: bool,
+    ) {
+        use aft_base::read_rules::{cwd_relative_permission_path, same_permission_path};
+
+        let resolved = permission_path(root, canonical_root, path);
+        let (first, second) = if Path::new(&resolved).is_absolute() {
+            if let Some(written) = written {
+                (
+                    permission_path(root, canonical_root, written),
+                    Some(resolved),
+                )
+            } else {
+                (resolved, cwd_relative_permission_path(canonical_root, path))
+            }
+        } else if let Some(written) = written.filter(|_| keep_named_inside) {
+            (permission_path(root, canonical_root, written), None)
+        } else {
+            (resolved, None)
+        };
+        if !self.shown.contains(&first) {
+            self.shown.push(first.clone());
+        }
+        if !self
+            .resources
+            .iter()
+            .any(|known| same_permission_path(known, &first))
+        {
+            self.resources.push(first.clone());
+        }
+        if let Some(second) = second.filter(|second| !same_permission_path(&first, second)) {
+            self.has_alias = true;
+            if !self
+                .resources
+                .iter()
+                .any(|known| same_permission_path(known, &second))
+            {
+                self.resources.push(second);
+            }
+        }
+    }
+
+    fn apply(self, question: &mut Question) {
+        if self.has_alias {
+            question.always = question.patterns.clone();
+            question.message = format!("Allow edit of {}?", self.shown.join(", "));
+            if question.metadata["filepath"].is_string() {
+                question.metadata["filepath"] = json!(self.shown[0]);
+            }
+        }
+    }
+}
+
 /// Questions based on the call's arguments, rather than a diff or a grant
 /// discovered during execution. Search tools check the query before a path rule.
 pub(super) fn from_arguments(
@@ -8,6 +74,7 @@ pub(super) fn from_arguments(
     request: &RawRequest,
     root: &Path,
     canonical_root: &Path,
+    named_targets: &[(&Path, PathBuf)],
 ) -> Option<Question> {
     let params = &request.params;
     let file_patterns = |paths: &[&str]| {
@@ -19,6 +86,17 @@ pub(super) fn from_arguments(
             }
         }
         patterns
+    };
+    let mut files = FilePatterns::default();
+    for (written, resolved) in named_targets {
+        files.add(root, canonical_root, Some(written), resolved, true);
+    }
+    let edit_patterns = || {
+        if files.resources.is_empty() {
+            file_patterns(&named_paths(request))
+        } else {
+            files.resources.clone()
+        }
     };
     let (permission, mut patterns, metadata) = match tool {
         "grep" | "glob" | "search" => {
@@ -69,15 +147,11 @@ pub(super) fn from_arguments(
             let paths = named_paths(request);
             (
                 "edit",
-                file_patterns(&paths),
+                edit_patterns(),
                 json!({"action":"delete", "count":paths.len()}),
             )
         }
-        "move" => (
-            "edit",
-            file_patterns(&named_paths(request)),
-            json!({"action":"move"}),
-        ),
+        "move" => ("edit", edit_patterns(), json!({"action":"move"})),
         "ast_replace" if params["dry_run"] != true => {
             let paths = named_paths(request);
             let mut patterns = file_patterns(&paths);
@@ -101,7 +175,7 @@ pub(super) fn from_arguments(
     if patterns.is_empty() {
         patterns.push(".".into());
     }
-    Some(Question {
+    let mut question = Question {
         permission,
         message: format!("Allow {permission} of {}?", patterns.join(", ")),
         patterns,
@@ -111,7 +185,9 @@ pub(super) fn from_arguments(
         title: None,
         rules_only: false,
         about: None,
-    })
+    };
+    files.apply(&mut question);
+    Some(question)
 }
 
 fn tool_label(tool: &str) -> &'static str {
@@ -390,8 +466,26 @@ pub(super) fn mutation(
         };
         return Some(change(root, patterns, metadata));
     }
+    let mut files = FilePatterns::default();
+    for (written, resolved) in baseline.named_paths() {
+        files.add(root, canonical_root, Some(written), resolved, false);
+    }
+    for path in paths.iter().filter(|path| {
+        !baseline
+            .named_paths()
+            .iter()
+            .any(|(_, resolved)| resolved == **path)
+    }) {
+        files.add(root, canonical_root, None, path, false);
+    }
     if command == "hashline_edit" {
-        let mut patterns = Vec::new();
+        // Hashline's original absolute and relative patterns both remain in
+        // force; a rule on either one may already close an in-project file.
+        let mut patterns = if files.has_alias {
+            files.resources.clone()
+        } else {
+            Vec::new()
+        };
         for path in strings(response, "affected_paths")
             .chain(strings(response, "affected_rel_paths"))
             .chain(strings(response, "mv_destinations"))
@@ -400,7 +494,9 @@ pub(super) fn mutation(
                 patterns.push(path.to_owned());
             }
         }
-        return Some(change(root, patterns, json!({"surface":"hashline"})));
+        let mut question = change(root, patterns, json!({"surface":"hashline"}));
+        files.apply(&mut question);
+        return Some(question);
     }
     let patterns: Vec<_> = strings(
         response,
@@ -412,7 +508,9 @@ pub(super) fn mutation(
     )
     .map(|path| permission_path(root, canonical_root, Path::new(path)))
     .collect();
-    let patterns = if patterns.is_empty() {
+    let patterns = if !files.resources.is_empty() {
+        files.resources.clone()
+    } else if patterns.is_empty() {
         fallback()
     } else {
         patterns
@@ -421,9 +519,7 @@ pub(super) fn mutation(
         .as_str()
         .or_else(|| params["file"].as_str())?;
     let diff = response["preview_diff"].as_str()?;
-    Some(change(
-        root,
-        patterns,
-        json!({"filepath":filepath, "diff":diff}),
-    ))
+    let mut question = change(root, patterns, json!({"filepath":filepath, "diff":diff}));
+    files.apply(&mut question);
+    Some(question)
 }

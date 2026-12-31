@@ -227,29 +227,35 @@ fn prepare(
                     || (run.bare_name == "safety" && safety_preview.is_none())
                 {
                     let mut outside = None;
+                    let mut named_targets = Vec::new();
                     for target in questions::named_paths(&request) {
                         let authorized = match request.command.as_str() {
                             "delete_file" => ctx
                                 .authorize_delete_location(&request.id, target.as_ref())
-                                .map(|_| ()),
+                                .map(|(_, resolved)| resolved),
                             "move_file" => ctx
-                                .validate_write_location(&request.id, target.as_ref())
-                                .map(|_| ()),
-                            _ => ctx
-                                .validate_read_path(
-                                    &request.id,
-                                    &run.identity.session,
-                                    target.as_ref(),
-                                )
-                                .map(|_| ()),
+                                .authorize_write_location(&request.id, target.as_ref())
+                                .map(|(_, resolved)| resolved),
+                            _ => ctx.validate_read_path(
+                                &request.id,
+                                &run.identity.session,
+                                target.as_ref(),
+                            ),
                         };
-                        if let Err(error) = authorized {
-                            if consent::requested_ask(&error).is_none() {
-                                return error;
+                        let resolved = match authorized {
+                            Ok(resolved) => resolved,
+                            Err(error) => {
+                                let Some(grant) = consent::requested_ask(&error) else {
+                                    return error;
+                                };
+                                // A hard refusal on any named path wins over all
+                                // outside questions, even when it comes later.
+                                outside.get_or_insert(error);
+                                grant.path
                             }
-                            // A hard refusal on any named path wins over all
-                            // outside questions, even when it comes later.
-                            outside.get_or_insert(error);
+                        };
+                        if matches!(request.command.as_str(), "delete_file" | "move_file") {
+                            named_targets.push((Path::new(target), resolved));
                         }
                     }
                     let mut questions = Vec::new();
@@ -314,6 +320,7 @@ fn prepare(
                         &request,
                         root,
                         canonical_root,
+                        &named_targets,
                     ));
                     if run.bare_name == "bash_write" {
                         questions.extend(questions::terminal_text(

@@ -271,7 +271,7 @@ fn personal_trial_argument_question_names_all_delete_paths() {
         lsp_hints: None,
         params: args.clone(),
     };
-    let question = questions::from_arguments("delete", &args, &request, root, root).unwrap();
+    let question = questions::from_arguments("delete", &args, &request, root, root, &[]).unwrap();
     assert_eq!(question.permission, "edit");
     assert_eq!(question.patterns, ["a.txt", "b.txt"]);
     assert_eq!(question.metadata, json!({"action":"delete","count":2}));

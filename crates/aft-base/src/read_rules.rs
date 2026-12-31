@@ -247,9 +247,11 @@ pub(crate) fn comparison_path(path: &Path) -> Cow<'_, Path> {
 }
 
 pub(crate) fn relative_to<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
-    if root.parent().is_none() {
-        return None;
-    }
+    root.parent()?;
+    strip_permission_prefix(path, root)
+}
+
+fn strip_permission_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
     if let Ok(tail) = path.strip_prefix(root) {
         return Some(tail);
     }
@@ -266,6 +268,27 @@ pub(crate) fn relative_to<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
         return Some(tail.as_path());
     }
     #[cfg(not(windows))]
+    None
+}
+
+/// A fallback resource for a resolved target whose supplied spelling was not
+/// retained. There is no relative spelling across drives or UNC shares.
+pub fn cwd_relative_permission_path(root: &Path, path: &Path) -> Option<String> {
+    let root = comparison_path(root);
+    let path = comparison_path(path);
+    for (depth, ancestor) in root.ancestors().enumerate() {
+        if !ancestor.is_absolute() {
+            break;
+        }
+        if let Some(tail) = strip_permission_prefix(&path, ancestor) {
+            let mut relative = std::path::PathBuf::new();
+            for _ in 0..depth {
+                relative.push("..");
+            }
+            relative.push(tail);
+            return Some(resource_text(&relative).into_owned());
+        }
+    }
     None
 }
 
