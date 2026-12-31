@@ -953,11 +953,30 @@ pub mod open_probe {
         }
     }
 
+    /// A probe reports every open in the spelling of its own root. On Windows a
+    /// reader may use the `\\?\` form of a path that a test knows without it;
+    /// comparing them as written would miss the open, and a test that no file
+    /// was opened would pass for the wrong reason.
     pub fn record_open(path: &Path) {
+        let opened = comparable(path);
         for (root, opens) in probes().lock().unwrap().iter() {
-            if path.starts_with(root) {
-                opens.lock().unwrap().push(path.to_path_buf());
-            }
+            let Ok(rest) = opened.strip_prefix(comparable(root)) else {
+                continue;
+            };
+            let seen = if rest.as_os_str().is_empty() {
+                root.clone()
+            } else {
+                root.join(rest)
+            };
+            opens.lock().unwrap().push(seen);
+        }
+    }
+
+    fn comparable(path: &Path) -> PathBuf {
+        if cfg!(windows) {
+            crate::windows_path::normalize_windows_path(path)
+        } else {
+            path.to_path_buf()
         }
     }
 }
@@ -965,6 +984,19 @@ pub mod open_probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_sees_an_open_in_either_windows_spelling() {
+        let plain = Path::new(r"D:\made-up\project");
+        let verbatim = Path::new(r"\\?\D:\made-up\project");
+        for (root, opened) in [(plain, verbatim), (verbatim, plain)] {
+            let probe = Probe::new(root);
+            record_open(&opened.join("a.txt"));
+            record_open(Path::new(r"D:\made-up\project-two\b.txt"));
+            assert_eq!(probe.paths(), vec![root.join("a.txt")]);
+        }
+    }
 
     #[test]
     fn storage_root_lookup_uses_supplied_identity_and_containment() {
