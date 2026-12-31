@@ -22,6 +22,9 @@ use crate::{
     DocumentError, DocumentText, EditRefusal, EditRequest, EditedDocument, Format, Limits,
 };
 
+#[cfg(unix)]
+#[doc(hidden)]
+pub use child::probe_confinement;
 pub(crate) use child::recover_pdf;
 pub use child::{run_entry, ENTRY_ARG};
 pub(crate) use wire::MAX_ANSWER_BYTES;

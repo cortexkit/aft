@@ -10,13 +10,29 @@ fn main() -> ExitCode {
 }
 
 #[cfg(unix)]
+const PROBE_ARG: &str = "--probe-confinement";
+
+#[cfg(unix)]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some((first, rest)) = args.split_first() {
         if first == aft_documents::process::ENTRY_ARG {
             return aft_documents::process::run_entry(rest);
         }
+        if first == PROBE_ARG {
+            let parent = rest[0].to_str().unwrap().parse().unwrap();
+            return aft_documents::process::probe_confinement(parent);
+        }
     }
+    let probe = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([PROBE_ARG, &std::process::id().to_string()])
+        .stdin(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(
+        probe.success(),
+        "a reader still reaches a file, the network or another program: {probe}"
+    );
     confined::every_format_is_read();
     println!("confined_reader: every format is read by a confined process");
     ExitCode::SUCCESS
@@ -59,14 +75,6 @@ mod confined {
             assert!(!text.text.trim().is_empty(), "{format:?}");
             assert!(text.text.contains(expected), "{format:?}: {}", text.text);
         }
-        let readers = children();
-        assert!(
-            !readers.is_empty(),
-            "the reader stays for the next document"
-        );
-        for pid in readers {
-            assert!(is_confined(pid), "reader {pid} runs without confinement");
-        }
     }
 
     fn word() -> Vec<u8> {
@@ -90,54 +98,5 @@ mod confined {
             zip.write_all(value.as_bytes()).unwrap();
         }
         zip.finish().unwrap().into_inner()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn children() -> Vec<i32> {
-        let parent = std::process::id().to_string();
-        std::fs::read_dir("/proc")
-            .unwrap()
-            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-            .filter(|pid: &i32| {
-                // Another process can end between the listing and this read.
-                std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
-                    status
-                        .lines()
-                        .any(|line| line.split_whitespace().eq(["PPid:", parent.as_str()]))
-                })
-            })
-            .collect()
-    }
-
-    /// `2` is seccomp's filter mode.
-    #[cfg(target_os = "linux")]
-    fn is_confined(pid: i32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/status"))
-            .unwrap()
-            .lines()
-            .any(|line| line.split_whitespace().eq(["Seccomp:", "2"]))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn children() -> Vec<i32> {
-        let mut pids = [0i32; 64];
-        let count = unsafe {
-            libc::proc_listchildpids(
-                libc::getpid(),
-                pids.as_mut_ptr().cast(),
-                std::mem::size_of_val(&pids) as i32,
-            )
-        };
-        assert!(count >= 0);
-        pids[..count as usize].to_vec()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn is_confined(pid: i32) -> bool {
-        extern "C" {
-            // With no operation it only tells whether the process has a sandbox.
-            fn sandbox_check(pid: i32, operation: *const libc::c_char, kind: i32, ...) -> i32;
-        }
-        unsafe { sandbox_check(pid, std::ptr::null(), 0) == 1 }
     }
 }

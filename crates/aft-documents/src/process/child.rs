@@ -45,16 +45,43 @@ pub fn run_entry(args: &[impl AsRef<OsStr>]) -> ExitCode {
         #[cfg(not(unix))]
         std::process::exit(1);
     }));
+    if let Err(code) = enter(parent) {
+        return code;
+    }
+    if serve().is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Everything a reader does before the first document byte.
+fn enter(parent: u32) -> Result<(), ExitCode> {
     if platform::protect_child().is_err()
         || close_inherited().is_err()
         || platform::watch_parent(parent).is_err()
     {
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
-    if confine_self().is_err() {
-        return ExitCode::from(NOT_CONFINED);
+    confine_self().map_err(|_| ExitCode::from(NOT_CONFINED))
+}
+
+/// Starts like a reader, then tries what a hostile document would want.
+/// Success means that all of it was refused.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn probe_confinement(parent: u32) -> ExitCode {
+    if let Err(code) = enter(parent) {
+        return code;
     }
-    if serve().is_ok() {
+    let refused = std::fs::File::open("/etc/hosts").is_err()
+        && std::fs::write(std::env::temp_dir().join("aft-confined-probe"), b"x").is_err()
+        && std::net::TcpListener::bind("127.0.0.1:0").is_err()
+        && aft_base::process_spawn::with_spawn_lock(|held| {
+            held.spawn(&mut std::process::Command::new("/bin/ls"))
+        })
+        .is_err();
+    if refused {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

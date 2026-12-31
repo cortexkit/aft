@@ -10,6 +10,7 @@ use super::{scope, GrepParams, GrepScope, PathFilters};
 use crate::data_layer::host::IndexHost;
 use crate::document_list::{source, DocumentIdentity, DocumentList};
 
+#[derive(Default)]
 pub struct DocumentReport {
     pub handled_paths: HashSet<PathBuf>,
     pub pending: usize,
