@@ -22,8 +22,8 @@ impl MessageKind {
 
     pub(super) fn title(self) -> &'static str {
         match self {
-            Self::Hint => "Hint from AFT",
-            Self::Warning => "Warning from AFT",
+            Self::Hint => "Hint about tools",
+            Self::Warning => "Warning about tools",
         }
     }
 }
