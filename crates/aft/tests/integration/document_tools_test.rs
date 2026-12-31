@@ -9,6 +9,8 @@ use super::helpers::AftProcess;
 #[cfg(target_os = "linux")]
 #[path = "document_grep_measure.rs"]
 mod measure;
+#[path = "document_search_test.rs"]
+mod search;
 
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -481,11 +483,7 @@ fn xlsx_with_rows(rows: &str) -> Vec<u8> {
     ])
 }
 
-/// AFT keeps the first 20,000 rows of a sheet. A search has to say so, also when
-/// the document list alone answers that the kept ones don't have the words.
-#[test]
-fn document_grep_says_when_words_of_a_document_are_missing() {
-    let dir = tempfile::tempdir().unwrap();
+fn xlsx_with_omitted_tail() -> Vec<u8> {
     let mut rows = String::new();
     for row in 1..=20_001 {
         let word = if row == 20_001 { "violet" } else { "grey" };
@@ -493,7 +491,15 @@ fn document_grep_says_when_words_of_a_document_are_missing() {
             r#"<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>{word}</t></is></c></row>"#
         ));
     }
-    std::fs::write(dir.path().join("long.xlsx"), xlsx_with_rows(&rows)).unwrap();
+    xlsx_with_rows(&rows)
+}
+
+/// AFT keeps the first 20,000 rows of a sheet. A search has to say so, also when
+/// the document list alone answers that the kept ones don't have the words.
+#[test]
+fn document_grep_says_when_words_of_a_document_are_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("long.xlsx"), xlsx_with_omitted_tail()).unwrap();
     std::fs::write(dir.path().join("short.xlsx"), xlsx()).unwrap();
     for indexed in [false, true] {
         let mut aft = AftProcess::spawn();

@@ -1,6 +1,6 @@
 {
-  "generation": "f4550ce83e03712319dcf0df264c554f8a95654a70d1ab95449a87629e2b78bd",
-  "catalog_digest": "f4550ce83e03712319dcf0df264c554f8a95654a70d1ab95449a87629e2b78bd",
+  "generation": "ff1c6c2ca9aa4bfa87be6af1f08c93234a27a9e1420c4505023ae2fe282695c3",
+  "catalog_digest": "ff1c6c2ca9aa4bfa87be6af1f08c93234a27a9e1420c4505023ae2fe282695c3",
   "tools": [
     {
       "read_only": true,
@@ -151,7 +151,7 @@
       "capabilities": [
         "code.search/v1"
       ],
-      "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+      "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nOutside Git repositories it also searches documents (PDF, Office, EPUB, email); inside one, name the document in `path`.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",

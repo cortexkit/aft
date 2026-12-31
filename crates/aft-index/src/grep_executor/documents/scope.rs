@@ -24,7 +24,7 @@ pub(super) struct Candidates {
     pub(super) incomplete: bool,
 }
 
-fn is_plain(root: &Path) -> bool {
+pub fn is_plain(root: &Path) -> bool {
     // At a checkout root, the marker answers the ordinary code-grep question
     // without setting up a repository absence probe or visiting any parents.
     if root.join(".git").symlink_metadata().is_ok() {

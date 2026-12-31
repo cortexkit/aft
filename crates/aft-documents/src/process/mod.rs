@@ -369,7 +369,7 @@ fn ready_child(
     if child.is_none() {
         *child = Some(
             transport::Reader::start(deadline)
-                .map_err(|_| ended("could not launch document reader"))?,
+                .map_err(|error| ended(&format!("could not launch document reader: {error}")))?,
         );
     }
     Ok(child.as_mut().unwrap())

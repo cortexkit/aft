@@ -17,6 +17,7 @@ calamine = "=0.41.0"
 cfb = "=0.17.0"
 flate2 = "1"
 html5ever = "0.38.0"
+icu_casemap = { version = "2.4", default-features = false, features = ["compiled_data"] }
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
 mail-parser = "=0.11.1"
@@ -25,9 +26,11 @@ quick-xml = "0.39.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sheet-xml = { package = "quick-xml", version = "=0.42.0" }
+unicode-segmentation = "1"
 zip = { version = "=9.1.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
+cortexkit-sandbox = "=0.3.15"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
@@ -37,3 +40,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+
+# Its own program is also the reader, so the reader has one thread as in AFT.
+[[test]]
+name = "confined_reader"
+path = "tests/confined_reader.rs"
+harness = false

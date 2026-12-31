@@ -84,9 +84,20 @@ impl Reader {
             },
         )?);
         reader.tx = Some(tx);
-        ready_rx
+        let ready = ready_rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(io::Error::other)??;
+            .map_err(io::Error::other)
+            .and_then(|ready| ready);
+        if let Err(error) = ready {
+            // It closes its pipes by exiting, so its status follows at once.
+            thread::sleep(std::time::Duration::from_millis(20));
+            return Err(match reader.child.try_wait() {
+                Ok(Some(status)) if status.code() == Some(child::NOT_CONFINED.into()) => {
+                    io::Error::other("document reader could not give up its access")
+                }
+                _ => error,
+            });
+        }
         Ok(reader)
     }
 
