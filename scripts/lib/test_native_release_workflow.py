@@ -32,9 +32,9 @@ parser = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(parser)
 
 COVERED = {
-    "darwin-arm64": ("aarch64-apple-darwin", "bash tests/macos-e2e/run.sh", "target/release/aft"),
-    "win32-x64": ("x86_64-pc-windows-msvc", "tests/windows-e2e/run.ps1", "target/x86_64-pc-windows-msvc/release/aft.exe"),
-    "linux-x64": ("x86_64-unknown-linux-gnu", "docker run --rm --platform linux/amd64",  "target/x86_64-unknown-linux-gnu/release/aft"),
+    "darwin-arm64": ("aarch64-apple-darwin", "scripts/lib/shipped_aft_smoke.py shipped", "target/release/aft"),
+    "win32-x64": ("x86_64-pc-windows-msvc", "scripts/lib/shipped_aft_smoke.py shipped", "target/x86_64-pc-windows-msvc/release/aft.exe"),
+    "linux-x64": ("x86_64-unknown-linux-gnu", "scripts/lib/shipped_aft_smoke.py shipped",  "target/x86_64-unknown-linux-gnu/release/aft"),
 }
 PLATFORMS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
 TAG_PUBLISH_GUARD = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
@@ -407,10 +407,15 @@ class OnnxSmokeCleanupTests(unittest.TestCase):
             ort = work / "libonnxruntime.dylib"
             ort.touch()
             binary = work / "aft"
-            message = "aft warmup: semantic_index ready" if ready else "fixture: warmup emitted no ready marker"
-            binary.write_text(f"#!/bin/sh\nprintf '%s\\n' '{message}'\n")
+            binary.touch()
+            message = "aft subc: semantic_index ready" if ready else "fixture: broker emitted no ready marker"
             script = textwrap.dedent(r"""
                 source "$1"
+                python3() {
+                  [ "${1##*/}" = shipped_aft_smoke.py ] && [ "$2" = onnx ] && [ -f "$3" ] &&
+                    [ -d "$4/storage/semantic/models" ] && [ "$5" = --runtime ] && [ "$6" = "$CK_SMOKE_ORT_DYLIB" ] || return 1
+                  printf '%s\n' "$SMOKE_RESULT"
+                }
                 rm_calls=0
                 rm() {
                   rm_calls=$((rm_calls + 1))
@@ -435,7 +440,7 @@ class OnnxSmokeCleanupTests(unittest.TestCase):
                 ["bash", "-e", "-o", "pipefail", "-c", script, "smoke-test",
                  str(ROOT / "scripts/lib/ck-aft-signature.sh"), str(binary)],
                 env={**os.environ, "CK_SMOKE_ORT_DYLIB": str(ort), "CK_SMOKE_MODEL_CACHE": str(models),
-                     "TMPDIR": temp, "CLEANUP_RACE": str(int(cleanup_race))},
+                     "TMPDIR": temp, "SMOKE_RESULT": message, "CLEANUP_RACE": str(int(cleanup_race))},
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(list(work.glob("ck-aft-smoke.*")), [], result.stderr)
@@ -456,14 +461,14 @@ class OnnxSmokeCleanupTests(unittest.TestCase):
         self.assertIn("cleanup attempt 2", result.stderr)
         self.assertIn("workspace removed on retry", result.stderr)
         self.assertNotIn("could not load", result.stderr)
-        self.assertIn("aft warmup: semantic_index ready", result.stderr)
+        self.assertIn("aft subc: semantic_index ready", result.stderr)
 
     def test_onnx_smoke_checks_ready_marker_even_after_cleanup_failure(self):
         result = self.run_smoke(ready=False, cleanup_race=True)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("cleanup attempt 2", result.stderr)
         self.assertIn("ONNX Runtime smoke failed: the signed binary could not load", result.stderr)
-        self.assertIn("warmup emitted no ready marker", result.stderr)
+        self.assertIn("broker emitted no ready marker", result.stderr)
 
 
 class NativeReleaseWorkflowTests(unittest.TestCase):
@@ -497,7 +502,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 uploads = [step["with"]["name"] for step in action["runs"]["steps"] if step.get("uses") == "actions/upload-artifact@v4"]
                 self.assertEqual(uploads, [f"shipped-darwin-{arch}-${{{{ github.sha }}}}"])
 
-    def test_macos_npm_smokes_share_card_checks_on_unchanged_shipped_bytes(self):
+    def test_macos_smokes_share_card_checks_on_unchanged_shipped_bytes(self):
         job = self.workflow("release.yml")["jobs"]["e2e-darwin-arm64"]
         steps = job["steps"]
         smoke = next(i for i, step in enumerate(steps) if step.get("name") == "Verify hardened ONNX and Pulley loads")
@@ -505,11 +510,12 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         after = "\n".join(step.get("run", "") for step in steps[smoke + 1:])
         self.assertIn("unpack-binary", before)
         self.assertIn("ck_aft_check_release_signature target/release/aft", before)
-        self.assertIn("bun run --cwd packages/aft-bridge build", before)
         self.assertIn("verify-binary", after)
+        self.assertNotIn("if", steps[smoke])
+        self.assertNotIn("continue-on-error", steps[smoke])
         run = steps[smoke]["run"]
         for expected in (
-            "ensureOnnxRuntime", 'dir.startsWith(`${root}/onnxruntime/`)',
+            'shipped_aft_smoke.py onnx-install target/release/aft "$smoke/download"',
             'ck_aft_smoke_onnx "$PWD/target/release/aft"',
             'ck_aft_smoke_grammar "$PWD/target/release/aft"',
         ):
@@ -545,7 +551,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     pattern = r"\bpython(?:3)?\s" if tool == "python3" else r"\bnode\s"
                     uses = [i for i, step in enumerate(steps) if re.search(pattern, step.get("run", ""))]
                     if not uses:
-                        self.assertEqual(tool, "python3")
+                        self.assertTrue(tool == "python3" or name == "e2e-win32-x64")
                         continue
                     setup = next(i for i, step in enumerate(steps) if step.get("uses") == action)
                     self.assertLess(setup, uses[0])
@@ -557,7 +563,8 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                         else:
                             self.assertEqual(steps[setup]["if"], "runner.environment == 'github-hosted'")
                 native = next(i for i, step in enumerate(steps) if step.get("uses") == "./.github/actions/native-ci-state")
-                first_use = next(i for i, step in enumerate(steps) if re.search(r"\bnode\s", step.get("run", "")))
+                tool = "python" if name == "e2e-win32-x64" else "node"
+                first_use = next(i for i, step in enumerate(steps) if re.search(rf"\b{tool}\s", step.get("run", "")))
                 self.assertLess(native, first_use)
                 if name.startswith("build-darwin-"):
                     self.assertEqual(steps[native]["with"]["phase"], "python")
@@ -627,7 +634,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("lib/arm64/vcruntime.lib", arm)
         e2e = jobs["e2e-win32-x64"]
         run = next(step for step in e2e["steps"] if step.get("name") == "Run shipped E2E suite")
-        self.assertIn("Remove-Item Env:CARGO_TARGET_DIR, Env:CARGO_BUILD_TARGET_DIR", run["run"])
+        self.assertIn('shipped_aft_smoke.py shipped "$env:AFT_BINARY_PATH"', run["run"])
 
     def test_windows_release_enables_static_crt_for_both_msvc_targets(self):
         with (ROOT / ".cargo/config.toml").open("rb") as handle:
@@ -823,6 +830,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     self.assertNotIn("if", e2e)
                 self.assertNotIn("continue-on-error", e2e)
                 self.assertNotIn("cargo build", commands(e2e))
+                self.assertNotRegex(json.dumps(e2e), r"setup-bun|packages/|tests/(?:docker|macos-e2e|windows-e2e)|aft-pipe")
                 self.assertIn(harness, commands(e2e))
                 download = next(step for step in e2e["steps"] if step.get("uses") == "actions/download-artifact@v4")
                 stage = "signed" if is_macos else "shipped"

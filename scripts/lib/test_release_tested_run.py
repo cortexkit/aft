@@ -108,10 +108,22 @@ class TestedRunTests(unittest.TestCase):
         self.state["artifacts"][str(number)] = [
             {"id": number * 100 + index, "name": name, "expired": False} for index, name in enumerate(names)]
         self.state["reports"][str(number)] = reports
+        steps = ["Download shipped program", "Run shipped E2E suite", "Verify tested bytes are unchanged",
+                 "Upload tested program"]
+        upgrade = ["Download tested program", "Verify and unpack the publishing binary",
+                   "Download the previous public installer", "Check upgrade and rollback over the previous installation"]
+        matrix = {
+            "Shipped E2E (Linux x64)": steps + ["Verify shipped binary provenance"],
+            "Shipped E2E (Windows x64)": steps + ["Verify shipped binary provenance"],
+            "Shipped E2E (macOS ARM64)": steps + ["Verify signed binary provenance",
+                "Verify signature and warm tested binary", "Verify hardened ONNX and Pulley loads"],
+            **{f"Step from public release ({platform})": upgrade
+               for platform in ("linux-x64", "darwin-arm64", "windows-x64")},
+        }
         self.state["jobs"][str(number)] = [
-            {"id": index, "name": f"Step from public release ({platform})", "status": "completed",
-             "conclusion": "success"}
-            for index, platform in enumerate(("linux-x64", "darwin-arm64", "windows-x64"), 1)
+            {"id": index, "name": name, "status": "completed", "conclusion": "success", "steps": [
+                {"name": step, "status": "completed", "conclusion": "success"} for step in required]}
+            for index, (name, required) in enumerate(matrix.items(), 1)
         ]
         return run
 
@@ -245,11 +257,43 @@ class TestedRunTests(unittest.TestCase):
         self.assert_refused(self.ask(), "Step from public release (windows-x64): missing")
         jobs.append(windows)
         run["conclusion"] = "failure"
-        jobs.insert(0, {**windows, "id": 4, "conclusion": "failure"})
+        jobs.insert(0, {**windows, "id": 7, "conclusion": "failure"})
         self.assert_refused(self.ask(), "Step from public release (windows-x64): failure")
         run["conclusion"] = "success"
-        jobs.append({**windows, "id": 5})
+        jobs.append({**windows, "id": 8})
         self.assert_found(self.ask(), 1, self.tested)
+
+    def test_artifacts_cannot_hide_missing_skipped_or_failed_release_steps(self) -> None:
+        self.add_run(1)
+        jobs = self.state["jobs"]["1"]
+        for job_name, step_name in (
+            ("Shipped E2E (macOS ARM64)", "Verify hardened ONNX and Pulley loads"),
+            ("Shipped E2E (Windows x64)", "Run shipped E2E suite"),
+            ("Shipped E2E (Linux x64)", "Verify tested bytes are unchanged"),
+            ("Step from public release (linux-x64)", "Check upgrade and rollback over the previous installation"),
+            ("Step from public release (darwin-arm64)", "Verify and unpack the publishing binary"),
+            ("Step from public release (windows-x64)", "Download the previous public installer"),
+        ):
+            job = next(job for job in jobs if job["name"] == job_name)
+            original = job["steps"].copy()
+            for outcome in ("missing", "skipped", "failure"):
+                with self.subTest(job=job_name, step=step_name, outcome=outcome):
+                    job["steps"] = [step for step in original if step["name"] != step_name]
+                    if outcome != "missing":
+                        job["steps"].append({"name": step_name, "status": "completed", "conclusion": outcome})
+                    self.assert_refused(self.ask(), f"{job_name} / {step_name}: {outcome}")
+            job["steps"] = original
+
+    def test_a_shipped_job_cannot_be_skipped_even_with_a_tested_artifact(self) -> None:
+        self.add_run(1)
+        jobs = self.state["jobs"]["1"]
+        linux = jobs.pop(0)
+        self.assert_refused(self.ask(), "Shipped E2E (Linux x64): missing")
+        jobs.append(linux)
+        for outcome in ("skipped", "failure"):
+            with self.subTest(outcome=outcome):
+                linux["conclusion"] = outcome
+                self.assert_refused(self.ask(), f"Shipped E2E (Linux x64): {outcome}")
 
     def test_the_program_must_report_the_tagged_version(self) -> None:
         self.add_run(1, reports="aft 1.2.2")

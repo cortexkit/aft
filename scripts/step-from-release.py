@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise standalone AFT's upgrade and database-only rollback in a fresh work folder."""
+"""Exercise a published AFT installation's upgrade and database-only rollback."""
 
 from __future__ import annotations
 
@@ -14,6 +14,9 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
+
+from lib.shipped_aft import Broker, BrokerError, Refused
 
 
 HOME_DIRS = {
@@ -80,8 +83,21 @@ def isolated_environment(root: Path) -> dict[str, str]:
     return env
 
 
-class Program:
-    """One stock binary, always in stdin/stdout standalone mode."""
+class CheckedProgram:
+    checks: Checks
+
+    def send(self, command, session=None, **fields) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def ok(self, label, command, session=None, **fields):
+        response = self.send(command, session, **fields)
+        self.checks.equal(label + " accepts " + command, True,
+                          True if response.get("success") is True else response)
+        return {key: value for key, value in response.items() if key not in ("id", "success")}
+
+
+class Program(CheckedProgram):
+    """The previously published 0.x program still accepts stdin requests."""
 
     def __init__(self, path: Path, root: Path, env: dict, checks: Checks):
         self.frames: queue.Queue = queue.Queue()
@@ -107,7 +123,7 @@ class Program:
         finally:
             self.frames.put(None)
 
-    def send(self, command, session=None, **fields):
+    def send(self, command, session=None, **fields) -> dict[str, Any]:
         self.id += 1
         request = dict(id=str(self.id), command=command, **fields)
         if session is not None:
@@ -125,13 +141,6 @@ class Program:
                 self.notices.append(response)
         except (queue.Empty, BrokenPipeError) as error:
             raise Failed(f"{request}: expected a reply; got {error!r}; stderr: {self.stderr()}") from error
-
-    def ok(self, label, command, session=None, **fields):
-        response = self.send(command, session, **fields)
-        self.checks.equal(label + " accepts " + command, True,
-                          True if response.get("success") is True else response)
-        # Commands predating the result body expose their machine fields at top level.
-        return {key: value for key, value in response.items() if key not in ("id", "success")}
 
     def stderr(self):
         return self.stderr_path.read_text(encoding="utf-8", errors="replace")
@@ -168,6 +177,92 @@ class Program:
             self.checks.equal("no persisted-data refusal in logs or in notifications", [],
                               [line for line in (self.stderr() + "\n" + log + "\n" + json.dumps(self.notices, default=str)).splitlines()
                                if BAD_FORMAT.search(line)])
+
+
+class ServiceProgram(CheckedProgram):
+    # Status is not advertised, but the service still accepts its exact shipped pin.
+    STATUS_PIN = "tp1:status:99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa:1"
+
+    def __init__(self, path, root, env, checks):
+        work = root / checks.phase
+        work.mkdir()
+        self.broker = Broker(path, work, env)
+        self.checks = checks
+        self.routes = {}
+
+    def __enter__(self):
+        self.broker.__enter__()
+        return self
+
+    def __exit__(self, typ, exc, trace):
+        self.broker.__exit__(typ, exc, trace)
+        if typ is None:
+            path = self.broker.log_path
+            diagnostics = path.read_text(encoding="utf-8", errors="replace") + "\n" + json.dumps(self.broker.notices)
+            self.checks.equal("no persisted-data refusal in service logs or notices", [],
+                              [line for line in diagnostics.splitlines() if BAD_FORMAT.search(line)])
+
+    def bind(self, project, session, *, personal=False):
+        key = (project, session, personal)
+        if key not in self.routes:
+            self.routes[key] = self.broker.bind(project, session, personal=personal, opencode=not task_session(session))
+        self.routes[session] = self.routes[key]
+
+    def send(self, command, session=None, **fields) -> dict[str, Any]:
+        if command == "version":
+            return dict(success=True, version=self.broker.version)
+        pin = None
+        if command == "status":
+            name, arguments, pin = "status", {}, self.STATUS_PIN
+        elif command in ("write", "read", "outline"):
+            name, arguments = command, {"path": fields.pop("file"), **fields}
+        elif command == "zoom":
+            name, arguments = "zoom", {"batch": [{"target": fields["file"], "symbols": fields["symbol"]}]}
+        elif command == "tool_call":
+            name, arguments = fields["name"], fields["arguments"]
+        elif command == "callers":
+            name, arguments = "callgraph", {"op": "callers", "path": fields.pop("file"), **fields}
+        elif command == "grep":
+            name, arguments = "grep", fields
+        elif command in ("checkpoint", "restore_checkpoint", "undo", "edit_history", "list_checkpoints"):
+            op = {"restore_checkpoint": "restore", "edit_history": "history", "list_checkpoints": "list"}.get(command, command)
+            if "file" in fields:
+                fields["path"] = fields.pop("file")
+            name, arguments = "safety", {"op": op, **fields}
+        elif command == "edit_match":
+            name, arguments = "edit", {"path": fields["file"], "edits": [
+                {"oldString": fields["match"], "newString": fields["replacement"]}]}
+        elif command == "apply_patch":
+            name, arguments = "patch", {"patchText": fields["params"]["patch_text"]}
+        elif command == "delete_file":
+            name, arguments = "delete", {"files": [fields["file"]]}
+        elif command == "move_file":
+            name, arguments = "move", {"path": fields["file"], "destination": fields["destination"]}
+        elif command == "bash":
+            arguments = dict(fields["params"])
+            name = "powershell" if arguments.pop("shell", None) == "powershell" else "bash"
+            del arguments["permissions_granted"]  # The runner has its own sandbox policy.
+        elif command == "bash_status":
+            name, arguments = "bash_status", {"taskId": fields["params"]["task_id"]}
+        else:
+            raise Failed(f"no service operation for {command}")
+        try:
+            reply = self.broker.tool(self.routes[session], name, arguments, schema_pin=pin)
+        except Refused as error:
+            return dict(success=False, code=error.code, message=error.message)
+        data = reply.get("structuredContent", {}).copy()
+        if command == "zoom":
+            entries = data.get("targets", [])
+            if len(entries) != 1 or entries[0]["name"] != fields["symbol"]:
+                raise Failed(f"{session}: expected one zoom answer for {fields['symbol']}: {reply!r}")
+            return entries[0]["response"]
+        if command == "outline" and "text" not in data:
+            data["text"] = "\n".join(part["text"] for part in reply["content"])
+        return {**data, "success": True}
+
+
+def task_session(session):
+    return session in ("step-tasks", "step-task-control")
 
 
 def jsonc(path: Path, comment: str, values: dict):
@@ -213,12 +308,16 @@ def prepare(root: Path, env: dict):
     return user, (git_root, linked, plain)
 
 
-def configure(aft: Program, project: Path, user: Path, session: str):
-    reply = aft.ok(session, "configure", session, harness="opencode", project_root=str(project),
-                   cortexkit_user_config_path=str(user))
-    aft.checks.equal(f"{session} rejected config keys", [], reply.get("config_dropped_keys", []))
+def configure(aft: CheckedProgram, project: Path, user: Path, session: str, *, personal=False):
+    if isinstance(aft, ServiceProgram):
+        aft.bind(project, session, personal=personal)
+        reply = {}
+    else:
+        reply = aft.ok(session, "configure", session, harness="runner" if task_session(session) else "opencode",
+                       project_root=str(project), cortexkit_user_config_path=str(user))
+        aft.checks.equal(f"{session} rejected config keys", [], reply.get("config_dropped_keys", []))
     status = aft.ok(session, "status", session)
-    # Standalone has one active project even when several sessions use it.
+    # The old program keeps one active project; the service keeps one per route.
     aft.checks.equal(f"{session} reports the project just bound", project, Path(status["project_root"]).resolve())
     aft.checks.equal(f"{session} uses the isolated storage", project.parent / "store",
                      Path(status["storage_dir"]).resolve())
@@ -479,6 +578,8 @@ def check_case_rename(root: Path):
 
 def rehearse(old: Path, new: Path, root: Path, checks: Checks):
     env = isolated_environment(root)
+    formats = json.loads(subprocess.check_output([old, "--formats"], cwd=root, env=env, timeout=15))
+    previous = Program if formats["version"].startswith("0.") else ServiceProgram
     case = check_case_rename(root)
     if not case:
         checks.skip("case-only rename", "this filesystem refused a case-only rename outside AFT")
@@ -489,7 +590,7 @@ def rehearse(old: Path, new: Path, root: Path, checks: Checks):
     # One cohort is consumed by the forward undo assertions; the other stays
     # untouched until rollback so the old binary must recover genuinely old work.
     checks.phase = "A-old"
-    with Program(old, root, env, checks) as aft:
+    with previous(old, root, env, checks) as aft:
         version = aft.ok("old program", "version")["version"]
         print(f"INFO A-old: AFT {version}", flush=True)
         for project in projects:
@@ -499,16 +600,17 @@ def rehearse(old: Path, new: Path, root: Path, checks: Checks):
                 seed(aft, project / cohort, session, case)
                 old_entries[session] = inventory(aft, project / cohort, session, case)
             old_answers[project] = answers(aft, project, f"step-{project.name}-forward")
-        main_session = "step-git-forward"
-        checks.equal("Git settings on return to the command project", old_features[main_session],
-                     configure(aft, projects[0], user, main_session))
+        main_session = "step-tasks"
+        old_features[main_session] = configure(aft, projects[0], user, main_session)
+        checks.equal("Git settings on return to the command project", old_features["step-git-forward"],
+                     old_features[main_session])
         check_read_deny(aft, projects[0], main_session)
         checks.skip("saved folder grant", "standalone can query a saved grant but cannot record a person's approval")
         tasks = seed_tasks(aft, main_session)
     save_database(database, copy)
 
     checks.phase = "B-new"
-    with Program(new, root, env, checks) as aft:
+    with ServiceProgram(new, root, env, checks) as aft:
         version = aft.ok("new program", "version")["version"]
         print(f"INFO B-new: AFT {version}", flush=True)
         checks.equal(f"{main_session} effective settings reported in status", old_features[main_session],
@@ -521,6 +623,17 @@ def rehearse(old: Path, new: Path, root: Path, checks: Checks):
         done = wait_reply(aft, "bash_status", main_session, "new command completed",
                           lambda r: r.get("status") == "completed", params={"task_id": task})
         checks.equal("new process uses saved bash.env", "old-release-environment", task_output(done).strip())
+        personal_session = "step-git-forward"
+        personal_dir = projects[0] / "forward"
+        aft.bind(projects[0], personal_session, personal=True)
+        history_name = "edited.txt"
+        personal_result = aft.broker.tool(aft.routes[personal_session], "safety",
+                                          {"op": "history", "path": str(personal_dir / history_name)})
+        rendered = "\n".join(part["text"] for part in personal_result["content"])
+        backup_ids = [entry["backup_id"] for entry in old_entries[personal_session][0][history_name]]
+        seen_ids = re.findall(r"^\d+\. (\S+)", rendered, re.MULTILINE)
+        checks.equal("OpenCode 2 personal chat sees the previous program's undo history", backup_ids,
+                     seen_ids if seen_ids == backup_ids else {"ids": seen_ids, "reply": personal_result})
         for project in projects:
             for cohort in ("forward", "rollback"):
                 session = f"step-{project.name}-{cohort}"
@@ -534,11 +647,25 @@ def rehearse(old: Path, new: Path, root: Path, checks: Checks):
             for name, actual in answers(aft, project, session).items():
                 checks.equal(f"{session} {name} answer after upgrade", old_answers[project][name], actual)
             undo_fixture(aft, project / "forward", session, case)
+        configure(aft, projects[0], user, personal_session)
+        live_file = personal_dir / "written-after-update.txt"
+        write(aft, personal_session, live_file, "written by the candidate\n")
+        live_history = aft.ok("candidate undo history", "edit_history", personal_session, file=str(live_file))["entries"]
+        checks.equal("candidate persisted its new write in the same session", True, bool(live_history))
 
-    checks.phase = "C-rollback"
+    checks.phase = "C-live-reopen"
     check_rollback_floor(old, root, env, checks)
+    with previous(old, root, env, checks) as aft:
+        configure(aft, projects[0], user, personal_session)
+        result = aft.ok("candidate file", "read", personal_session, file=str(live_file))
+        checks.equal("old program reads the new file without restoring the database", True,
+                     "written by the candidate" in json.dumps(result))
+        result = aft.ok("candidate history", "edit_history", personal_session, file=str(live_file))
+        checks.equal("old program reads the candidate's new undo history", live_history, result["entries"])
+
+    checks.phase = "D-rollback"
     restore_database(database, copy)
-    with Program(old, root, env, checks) as aft:
+    with previous(old, root, env, checks) as aft:
         aft.ok("restored program", "version")
         for project in projects:
             session = f"step-{project.name}-rollback"
@@ -559,7 +686,7 @@ def main() -> int:
         old, new, work = args.old.resolve(strict=True), args.new.resolve(strict=True), args.work.resolve()
         checks.equal("programs are distinct files", False, old.samefile(new))
         rehearse(old, new, work, checks)
-    except (Failed, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (Failed, BrokerError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(f"FAIL {checks.phase}: {error}", flush=True)
         print(f"SUMMARY: {checks.passed} passed, 1 failed", flush=True)
         return 1

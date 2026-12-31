@@ -256,7 +256,7 @@ ck_aft_check_system_libraries() (
 )
 
 # Keep the first cleanup failure fatal even if a retry can remove the directory.
-# A process still using the smoke workspace after warmup must not go unnoticed.
+# A process still using the smoke workspace must not go unnoticed.
 ck_aft_cleanup_onnx_smoke() {
   local work="$1" prefix="$2" holders
   if rm -rf "$work"; then
@@ -289,14 +289,15 @@ ck_aft_cleanup_onnx_smoke() {
 
 # Verify the library-validation exception with a real ONNX Runtime load.
 # A flags-only check would pass a binary whose semantic search is dead.
-# Runs `warmup --only semantic` on a one-file project with an isolated HOME and
-# storage, pointing ORT_DYLIB_PATH at an installed runtime.
+# Binds a one-file project with an isolated HOME and storage, and waits for
+# its semantic index to be ready using the installed runtime.
 # Usage: ck_aft_smoke_onnx <binary-or-app> <error-prefix>
 ck_aft_smoke_onnx() {
   local binary="$1" prefix="$2"
   local ort="${CK_SMOKE_ORT_DYLIB:-$HOME/.local/share/cortexkit/aft/onnxruntime/1.24.4/libonnxruntime.dylib}"
   local models="${CK_SMOKE_MODEL_CACHE:-$HOME/.local/share/cortexkit/aft/semantic/models}"
-  local work output status failed=0
+  local work output status failed=0 helper
+  helper="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/shipped_aft_smoke.py"
 
   if [ ! -f "$ort" ]; then
     echo "$prefix: ONNX Runtime smoke cannot run: no runtime at $ort (set CK_SMOKE_ORT_DYLIB)" >&2
@@ -307,10 +308,7 @@ ck_aft_smoke_onnx() {
     return 1
   fi
   work="$(mktemp -d "${TMPDIR:-/tmp}/ck-aft-smoke.XXXXXX")"
-  mkdir -p "$work/home" "$work/storage/semantic" "$work/root"
-  # Keep the template interpolation literal in the TypeScript fixture.
-  # shellcheck disable=SC2016
-  printf 'export function greetUser(name: string) {\n  return `hello ${name}`;\n}\n' > "$work/root/app.ts"
+  mkdir -p "$work/storage/semantic"
   # A copy, so the smoke never writes into the operator's model cache; `-c`
   # clones on APFS and costs no space.
   cp -Rc "$models" "$work/storage/semantic/models" 2>/dev/null || cp -R "$models" "$work/storage/semantic/models"
@@ -327,10 +325,9 @@ ck_aft_smoke_onnx() {
   fi
 
   status=0
-  output="$(env -i PATH=/usr/bin:/bin HOME="$work/home" AFT_STORAGE_DIR="$work/storage" \
-    ORT_DYLIB_PATH="$ort" "$work/ckdev-aft" warmup --root "$work/root" --only semantic --timeout 120000 2>&1)" || status=$?
+  output="$(PYTHONDONTWRITEBYTECODE=1 python3 "$helper" onnx "$work/ckdev-aft" "$work" --runtime "$ort" 2>&1)" || status=$?
   ck_aft_cleanup_onnx_smoke "$work" "$prefix" || failed=1
-  if [ "$status" -ne 0 ] || ! printf '%s\n' "$output" | grep -q '^aft warmup: semantic_index ready$'; then
+  if [ "$status" -ne 0 ] || ! printf '%s\n' "$output" | grep -q '^aft subc: semantic_index ready$'; then
     echo "$prefix: ONNX Runtime smoke failed: the signed binary could not load $ort (exit $status)" >&2
     failed=1
   fi
