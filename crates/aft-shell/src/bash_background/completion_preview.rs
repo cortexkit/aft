@@ -252,7 +252,12 @@ impl BgTaskRegistry {
         }
     }
 
+    /// A command that ended under its launcher needs no proof: the ordinary
+    /// rules after a restart hold for it.
     fn requires_recovered_capture_proof(metadata: &PersistedTask) -> bool {
+        if metadata.launcher_saw_end {
+            return false;
+        }
         let secret_launch = metadata.detached_output
             || metadata.secret_helpers.is_some()
             || metadata.execution_mode.as_deref() == Some("host_sudo");

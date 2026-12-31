@@ -20,6 +20,9 @@ pub struct BgTask {
     /// Absent after replay: secret values must never be persisted or recovered
     /// from payload files. Completion notices withhold output when this is absent.
     pub(super) completion_secrets: Mutex<Option<crate::log_redact::SecretValues>>,
+    /// Whether this process launched the command, rather than taking it over
+    /// from its saved record.
+    pub(super) launched_here: AtomicBool,
     pub(crate) task_id: String,
     pub(crate) session_id: String,
     pub(super) launching_identity: Option<super::super::TaskIdentity>,
@@ -142,6 +145,7 @@ impl BgTask {
             .completion_secrets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(secrets.values);
+        self.launched_here.store(true, Ordering::Release);
     }
 
     pub(super) fn set_remote_completion_environment(

@@ -198,6 +198,7 @@ impl BgTaskRegistry {
             update(metadata);
             if metadata.is_terminal() {
                 super::super::closed_login::drop_program_floor(metadata);
+                metadata.launcher_saw_end |= task.launched_here.load(Ordering::Acquire);
             }
         };
         self.check_attached_for_metadata_write()?;

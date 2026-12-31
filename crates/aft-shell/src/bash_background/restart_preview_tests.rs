@@ -16,6 +16,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_comment("{{ck-secret:fixture}}")
+    }
+
+    fn with_comment(comment: &str) -> Self {
         use crate::local_secret::scrub::LAST_READER_PID;
         let root = tempfile::tempdir().unwrap();
         let original = BgTaskRegistry::default();
@@ -25,11 +29,12 @@ impl Fixture {
         let task = spawn(
             &original,
             root.path(),
-            concat!(
-            "printf 'preview-before%512s\\n' ' '; cat approved; printf '\\n'; cat shaped; printf '\\n'; ",
-            "while [ ! -f release ]; do sleep 0.02; done; ",
-            "if [ -f late ]; then cat late; printf '\\n'; fi; printf 'preview-after\\n' # {{ck-secret:fixture}}",
-        ),
+            &format!(
+                "{}{}{} # {comment}",
+                "printf 'preview-before%512s\\n' ' '; cat approved; printf '\\n'; cat shaped; printf '\\n'; ",
+                "while [ ! -f release ]; do sleep 0.02; done; ",
+                "if [ -f late ]; then cat late; printf '\\n'; fi; printf 'preview-after\\n'",
+            ),
             true,
         );
         let paths = original.task(&task).unwrap().paths.clone();
@@ -37,7 +42,7 @@ impl Fixture {
             super::super::super::persistence::read_task(&paths.json)
                 .unwrap()
                 .completion_has_secret_placeholders,
-            Some(true)
+            Some(comment.contains("ck-secret"))
         );
         let reader = LAST_READER_PID.get();
         assert!(reader > 0);
@@ -209,5 +214,60 @@ fn restart_capture_preview_is_not_checkpointed_again_by_recovery() {
     let last = BgTaskRegistry::default();
     fixture.replay(&last);
     fixture.assert_withheld(&last);
+    last.shutdown();
+}
+
+#[test]
+fn restart_capture_preview_stays_for_a_command_that_ended_before_the_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let original = BgTaskRegistry::default();
+    register(&original, root.path(), ORIGINAL, '0');
+    let task = spawn(&original, root.path(), "printf 'ended-before\\n'", true);
+    wait_done(&original, &task);
+    let record = original.task(&task).unwrap().paths.json.clone();
+    original.detach();
+    let read = || super::super::super::persistence::read_task(&record).unwrap();
+    assert!(read().detached_output);
+
+    let replacement = BgTaskRegistry::default();
+    replacement.replay_session(root.path(), SESSION).unwrap();
+    let status = replacement
+        .status(&task, SESSION, Some(root.path()), Some(root.path()), 8192)
+        .unwrap();
+    assert!(
+        status.output_preview.contains("ended-before"),
+        "{}",
+        status.output_preview
+    );
+    replacement.shutdown();
+}
+
+/// The middle process approves a secret that the first one's reader never
+/// learned of, sees the command end, and restarts as well.
+#[test]
+fn restart_capture_preview_stays_withheld_after_a_second_restart() {
+    let fixture = Fixture::with_comment("no saved key");
+    let middle = BgTaskRegistry::default();
+    fixture.replay(&middle);
+    register(&middle, fixture.root.path(), LATE, '1');
+    fs::write(fixture.root.path().join("late"), LATE).unwrap();
+    fixture.assert_withheld(&middle);
+    middle.detach();
+
+    let last = BgTaskRegistry::default();
+    fixture.replay(&last);
+    let root = Some(fixture.root.path());
+    let status = last
+        .status(&fixture.task, SESSION, root, root, 8192)
+        .unwrap();
+    assert!(fs::read_to_string(&fixture.paths.stdout)
+        .unwrap()
+        .contains(LATE));
+    assert!(
+        status.output_preview.contains(WITHHELD),
+        "{}",
+        status.output_preview
+    );
+    assert!(!status.output_preview.contains(LATE));
     last.shutdown();
 }
