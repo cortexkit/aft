@@ -106,17 +106,19 @@ async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
         if index == 2 {
             tokio::time::sleep_until(third_round_after.expect("first round finished")).await;
         }
+        // The personal catalog uses `wait` to request foreground completion.
+        let finished_arguments = json!({
+            "command": format!("printf '{}\\n'", fixture::FINISHED_MARKER),
+            "description": description,
+            "wait": true,
+        });
         for (offset, kind, arguments) in [
             (
                 0,
                 "rewritten",
                 fixture::rewritten_bash_grep_arguments(description),
             ),
-            (
-                10,
-                "finished",
-                fixture::finished_bash_arguments(description),
-            ),
+            (10, "finished", finished_arguments),
             (
                 20,
                 "promoted",
