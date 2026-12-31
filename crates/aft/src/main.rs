@@ -1,6 +1,16 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
-include!("start_modules.rs");
+// The same modules as start_modules.rs, written out: the scan that lists the
+// log lines for `aft doctor` follows `mod` items, not `include!`.
+#[cfg(feature = "test-hooks")]
+mod conformance_custody_gate;
+#[cfg(feature = "test-hooks")]
+mod conformance_read_gate;
+mod dispatch;
+mod doctor;
+mod offline_manifest;
+mod signals;
+mod startup;
 
 #[cfg(all(test, feature = "stdin-loop"))]
 mod pipe;

@@ -662,11 +662,14 @@ mod tests {
             doc: original.into(),
         };
         let refused = aft_base::config_resolve::resolve_config(&[user]);
-        assert_eq!(refused.errors, [
-            "removed_config_key:semantic.api_key_env; run ck doctor",
-            "removed_config_key:search.rerank.api_key_env; run ck doctor",
-            "removed_config_key:harnesses.pi.semantic.api_key_env; run ck doctor",
-        ]);
+        assert_eq!(
+            refused.errors,
+            [
+                "removed_config_key:semantic.api_key_env; run ck doctor",
+                "removed_config_key:search.rerank.api_key_env; run ck doctor",
+                "removed_config_key:harnesses.pi.semantic.api_key_env; run ck doctor",
+            ]
+        );
         assert!(
             !aft_base::config_fix::migrate_user_config_text(original)
                 .unwrap()

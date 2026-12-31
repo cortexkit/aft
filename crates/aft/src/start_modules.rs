@@ -1,4 +1,5 @@
-// Compile startup into each program so edits do not relink library consumers.
+// The start code for `aft-pipe`, compiled into the program so that edits don't
+// relink the library's users. main.rs names the same modules itself.
 #[cfg(feature = "test-hooks")]
 mod conformance_custody_gate;
 #[cfg(feature = "test-hooks")]

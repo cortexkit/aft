@@ -36,7 +36,7 @@ static DEFINITIONS: LazyLock<BTreeMap<&str, Variants<Entry>>> = LazyLock::new(||
                     }),
                 )),
                 Err(error) => {
-                    log::error!("could not load tool definition {name}.json: {error}");
+                    tracing::error!(tool = %name, %error, "a tool definition could not be loaded");
                     None
                 }
             }
