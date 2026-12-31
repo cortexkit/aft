@@ -8,14 +8,21 @@ fn bit(bytes: &[u8]) -> usize {
     (value.wrapping_mul(0x9e37_79b9) >> (32 - BITS.ilog2())) as usize
 }
 
-/// A compact, Unicode-folded membership filter. Collisions can only make grep
-/// load extra text; the filter cannot rule out a matching literal.
-pub(super) fn of_text(text: &str) -> String {
+/// A compact, Unicode-folded membership filter. Include part labels because
+/// search scores them even when the document doesn't print them in its body.
+pub(super) fn of_document(document: &aft_documents::DocumentText) -> String {
+    let labels = document.parts.iter().map(|part| part.label.as_str());
+    of_fields(std::iter::once(document.text.as_str()).chain(labels))
+}
+
+fn of_fields<'a>(fields: impl IntoIterator<Item = &'a str>) -> String {
     let mut nibbles = [0; BITS / 4];
-    let folded = aft_documents::fold::text(text);
-    for window in folded.as_bytes().windows(3) {
-        let bit = bit(window);
-        nibbles[bit / 4] |= 1 << (bit % 4);
+    for text in fields {
+        let folded = aft_documents::fold::text(text);
+        for window in folded.as_bytes().windows(3) {
+            let bit = bit(window);
+            nibbles[bit / 4] |= 1 << (bit % 4);
+        }
     }
     nibbles
         .into_iter()
@@ -63,14 +70,14 @@ mod tests {
 
     #[test]
     fn document_trigrams_filter_on_folded_unicode() {
-        let saved = of_text("Entries un café\nİŞ Bütçesi Straße ﬁnances");
+        let saved = of_fields(["Entries un café\nİŞ Bütçesi Straße ﬁnances", "Résumé"]);
         let required = |needle: &str| {
             for_pattern(&CompiledPattern::Literal(LiteralSearch {
                 needle: needle.as_bytes().to_vec(),
                 case_insensitive_ascii: true,
             }))
         };
-        for needle in ["CAFE", "un", "ış butcesi", "strasse", "finances"] {
+        for needle in ["CAFE", "un", "ış butcesi", "strasse", "finances", "resume"] {
             assert!(may_match(&saved, &required(needle)), "{needle}");
         }
         assert!(!may_match(&saved, &required("missing invoice")));

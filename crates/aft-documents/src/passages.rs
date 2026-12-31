@@ -16,6 +16,39 @@ pub struct Passage<'a> {
     pub headings: Vec<&'a str>,
 }
 
+impl<'a> Passage<'a> {
+    /// Headings followed by the part label if it is not already a heading.
+    pub fn labels(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.headings.iter().copied().chain(
+            self.part
+                .map(|part| part.label.as_str())
+                .filter(|label| !self.headings.contains(label)),
+        )
+    }
+}
+
+/// Corpus totals independent of the query and the document's current name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Totals {
+    pub passages: usize,
+    pub words: usize,
+}
+
+pub fn totals(document: &DocumentText) -> Totals {
+    let mut totals = Totals::default();
+    for_each(document, |passage| {
+        totals.passages += 1;
+        totals.words += passage
+            .text
+            .lines()
+            .chain(passage.labels())
+            .map(crate::fold::word_count)
+            .sum::<usize>();
+        true
+    });
+    totals
+}
+
 /// Visit passages in source order. The visitor can stop the scan after any
 /// passage by returning false. Part labels and headings are fields, not body
 /// lines. Only an overlong table row can exceed the character ceiling.

@@ -7,6 +7,8 @@ use std::time::Instant;
 use aft_documents::{fold, passages, DocumentText};
 use aho_corasick::AhoCorasick;
 
+use crate::document_list::{trigrams, DocumentIdentity};
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Exact {
     Window,
@@ -30,6 +32,7 @@ pub struct Query {
     phrase: Vec<usize>,
     restart: Vec<usize>,
     seeds: Option<AhoCorasick>,
+    seed_trigrams: Vec<Vec<usize>>,
 }
 
 struct Term {
@@ -53,6 +56,10 @@ impl Term {
             common,
             letters,
         }
+    }
+
+    fn seed(&self) -> &str {
+        &self.text[..self.common.unwrap_or(self.text.len())]
     }
 
     fn variant(&self, word: &str) -> f32 {
@@ -98,18 +105,18 @@ impl Query {
         }
         // Each allowed variation contains either the whole query word or its
         // minimum shared prefix. This test can skip grading, not word counts.
-        let seeds = AhoCorasick::new(
-            terms
-                .iter()
-                .map(|term| &term.text[..term.common.unwrap_or(term.text.len())]),
-        )
-        .ok();
+        let seeds = AhoCorasick::new(terms.iter().map(Term::seed)).ok();
+        let seed_trigrams = terms
+            .iter()
+            .map(|term| trigrams::for_folded(term.seed()))
+            .collect();
         Self {
             terms,
             exact,
             phrase,
             restart,
             seeds,
+            seed_trigrams,
         }
     }
 
@@ -117,30 +124,44 @@ impl Query {
         self.terms.is_empty()
     }
 
+    /// Return the contribution to BM25's corpus totals only if none of the
+    /// query words or their allowed variations can occur in any scored field.
+    pub fn absent_totals(
+        &self,
+        path: &Path,
+        identity: &DocumentIdentity,
+    ) -> Option<passages::Totals> {
+        let mut totals = identity.passage_totals()?;
+        if self.is_empty()
+            || self
+                .seed_trigrams
+                .iter()
+                .any(|seed| identity.may_match(seed))
+        {
+            return None;
+        }
+        let name = file_name(path);
+        if self.seeds.as_ref()?.is_match(fold::text(name).as_bytes()) {
+            return None;
+        }
+        totals.words += totals.passages * fold::word_count(name);
+        Some(totals)
+    }
+
     pub fn scan(&self, path: &Path, document: &DocumentText, deadline: Instant) -> Corpus {
         let mut corpus = Corpus::new(self);
         if self.is_empty() {
             return corpus;
         }
-        let file_name = path
-            .file_name()
-            .and_then(|part| part.to_str())
-            .unwrap_or_default();
         let mut file = Terms::new(self);
-        file.add(self, file_name, 2.0);
+        file.add(self, file_name(path), 2.0);
         passages::for_each(document, |passage| {
             if Instant::now() >= deadline {
                 return false;
             }
             let mut evidence = file.clone();
-            for heading in &passage.headings {
-                evidence.add(self, heading, 2.0);
-            }
-            if let Some(part) = passage
-                .part
-                .filter(|part| !passage.headings.contains(&part.label.as_str()))
-            {
-                evidence.add(self, &part.label, 2.0);
+            for label in passage.labels() {
+                evidence.add(self, label, 2.0);
             }
             let mut position = Position::new(self);
             let mut lines = Vec::new();
@@ -206,6 +227,12 @@ impl Query {
         });
         corpus
     }
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|part| part.to_str())
+        .unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -320,6 +347,11 @@ impl Corpus {
         for (total, count) in self.df.iter_mut().zip(other.df) {
             *total += count;
         }
+    }
+
+    pub fn add_absent(&mut self, totals: passages::Totals) {
+        self.passages += totals.passages;
+        self.length += totals.words;
     }
 
     pub fn ranked(self) -> Vec<Hit> {

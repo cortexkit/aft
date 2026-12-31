@@ -126,11 +126,18 @@ impl Scope {
             deadline,
             grep::documents::stamp,
             grep::documents::read,
-            |_, identity| {
+            |path, identity| {
+                if pattern
+                    .as_ref()
+                    .is_some_and(|pattern| pattern.may_match(identity))
+                {
+                    return true;
+                }
+                if let Some(totals) = query.absent_totals(path, identity) {
+                    corpus.lock().add_absent(totals);
+                    return false;
+                }
                 !query.is_empty()
-                    || pattern
-                        .as_ref()
-                        .is_some_and(|pattern| pattern.may_match(identity))
             },
             |path, text| {
                 if let Some(pattern) = &pattern {

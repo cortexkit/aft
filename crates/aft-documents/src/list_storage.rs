@@ -10,6 +10,8 @@ use aft_base::pinned_dir::PinnedDir;
 use aft_base::private_storage;
 use aft_store::Digest128;
 
+// 0.87.0 wrote format 1 with ASCII-only folding. Each reader rejects the
+// other's header before it can use a filter with incompatible word spellings.
 const MAGIC: &[u8] = b"AFT Document List 2\n";
 const MAX_BYTES: u64 = 128 << 20;
 const MAX_ROOT_BYTES: u64 = 64 << 10;

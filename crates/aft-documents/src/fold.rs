@@ -78,6 +78,12 @@ pub fn words<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) {
     emit_run(&text[start..], east, &mut emit);
 }
 
+pub fn word_count(value: &str) -> usize {
+    let mut count = 0;
+    words(&text(value), |_| count += 1);
+    count
+}
+
 fn east_asian(ch: char) -> bool {
     use icu_properties::{props::Script, CodePointMapData};
     matches!(

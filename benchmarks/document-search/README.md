@@ -13,7 +13,7 @@ Temporary corpora go in the system temporary directory by default and are delete
 The warm-cache latency case is separate and runs with the same optimized profile:
 
 ```sh
-cargo test --profile stage --features test-hooks -p agent-file-tools --test integration -- document_search_measure_saved_corpus --ignored --nocapture
+AFT_TEST_AFT_BINARY="$PWD/target/stage/aft" cargo test --features test-hooks -p agent-file-tools --test integration -- document_search_measure_saved_corpus --ignored --nocapture
 ```
 
-That case fills the real document cache and folder list for 5,000 Word documents with about 100 KB of extracted text each. It reports end-to-end times for two five-word questions, one with hits and one without. These benchmarks are not CI jobs.
+That case fills the real document cache and folder list for 5,000 Word documents with about 100 KB of extracted text each. It reports end-to-end times for three five-word questions: one with selective hits, one with no hits, and one with a word in almost every file. The integration harness uses the optimized binary named by `AFT_TEST_AFT_BINARY`. These benchmarks are not CI jobs.

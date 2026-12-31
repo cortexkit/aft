@@ -42,6 +42,8 @@ pub enum DocumentIdentity {
         /// trigrams answer alone has to say so, too.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         leaves_out_words: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passage_totals: Option<aft_documents::passages::Totals>,
     },
 }
 
@@ -58,6 +60,7 @@ impl DocumentIdentity {
             failure,
             trigrams: None,
             leaves_out_words: false,
+            passage_totals: None,
         }
     }
 
@@ -69,6 +72,7 @@ impl DocumentIdentity {
             failure: Some(reason),
             trigrams: None,
             leaves_out_words: false,
+            passage_totals: None,
         }
     }
 
@@ -80,13 +84,22 @@ impl DocumentIdentity {
         if let Self::Document {
             trigrams,
             leaves_out_words,
+            passage_totals,
             ..
         } = &mut self
         {
-            *trigrams = Some(trigrams::of_text(&text.text));
+            *trigrams = Some(trigrams::of_document(text));
             *leaves_out_words = text.leaves_out_words();
+            *passage_totals = Some(aft_documents::passages::totals(text));
         }
         self
+    }
+
+    pub(crate) fn passage_totals(&self) -> Option<aft_documents::passages::Totals> {
+        match self {
+            Self::Document { passage_totals, .. } => *passage_totals,
+            Self::NotDocument => None,
+        }
     }
 
     pub(crate) fn leaves_out_words(&self) -> bool {
@@ -190,6 +203,68 @@ fn relative_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_search_filter_preserves_bm25_totals_and_possible_field_hits() {
+        use crate::grep_executor::documents::rank::{Corpus, Query};
+        use aft_documents::{Locator, PartKind, TextBuilder};
+        use std::time::{Duration, Instant};
+
+        let query = Query::new("kündigung deposits");
+        let mut unrelated = TextBuilder::new(1 << 20);
+        unrelated.begin(
+            PartKind::Page,
+            "page 4",
+            None,
+            1,
+            Locator::Page { number: 4 },
+        );
+        unrelated.line("# Invoice total");
+        unrelated.line(&"The date is July. ".repeat(200));
+        let unrelated = unrelated.finish(Format::Word, None);
+        let content = ContentKey::of(b"unrelated");
+        let saved =
+            DocumentIdentity::from_content(Format::Word, content, None).with_text(&unrelated);
+        let base = Path::new("old invoice.docx");
+        let totals = query
+            .absent_totals(base, &saved)
+            .expect("nonmatch can skip saved text");
+        assert!(query
+            .absent_totals(Path::new("Eigenkündigung.docx"), &saved)
+            .is_none());
+        assert!(query
+            .absent_totals(
+                base,
+                &DocumentIdentity::from_content(Format::Word, content, None)
+            )
+            .is_none());
+
+        let mut metadata_hit = unrelated.clone();
+        metadata_hit.parts[0].label = "Deposit accounts".into();
+        assert!(query
+            .absent_totals(
+                base,
+                &DocumentIdentity::from_content(Format::Word, content, None)
+                    .with_text(&metadata_hit)
+            )
+            .is_none());
+
+        let mut hit = TextBuilder::new(1024);
+        hit.line("An Eigenkündigung does affect the deposit.");
+        let hit = hit.finish(Format::Word, None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut full = query.scan(base, &unrelated, deadline);
+        let mut filtered = Corpus::new(&query);
+        filtered.add_absent(totals);
+        let path = Path::new("notes.docx");
+        full.add(query.scan(path, &hit, deadline));
+        filtered.add(query.scan(path, &hit, deadline));
+        let full = full.ranked();
+        let filtered = filtered.ranked();
+        assert_eq!(full.len(), 1);
+        assert_eq!(filtered.len(), full.len());
+        assert_eq!(full[0].score.to_bits(), filtered[0].score.to_bits());
+    }
 
     #[test]
     fn document_list_drops_changed_and_damaged_entries() {

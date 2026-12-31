@@ -200,9 +200,12 @@ fn document_search_measure_saved_corpus() {
         let ready = aft_documents::list_storage::load(&cache, &root)
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .is_some_and(|list| {
-                list["entries"]
-                    .as_object()
-                    .is_some_and(|entries| entries.len() == COUNT)
+                list["entries"].as_object().is_some_and(|entries| {
+                    entries.len() == COUNT
+                        && entries.values().all(|entry| {
+                            entry["identity"]["Document"]["passage_totals"].is_object()
+                        })
+                })
             });
         if ready {
             break;
@@ -222,10 +225,11 @@ fn document_search_measure_saved_corpus() {
     for (kind, query) in [
         ("hit", "does lease require refundable deposits"),
         ("miss", "orchards blossom beneath distant mountains"),
+        ("common", "compare yearly inventory transfers overseas"),
     ] {
         for repeat in 0..3 {
             let started = Instant::now();
-            let response = search(&mut aft, json!({"query":query,"top_k":5}));
+            let response = aft.send(&json!({"id":"doc-timing", "command":"tool_call", "name":"search", "arguments":{"query":query,"topK":5}}).to_string());
             eprintln!(
                 "document-search warm_{kind} repeat={repeat} wall_ms={:.1} results={} pending={}",
                 started.elapsed().as_secs_f64() * 1_000.0,
@@ -235,7 +239,7 @@ fn document_search_measure_saved_corpus() {
             assert_eq!(response["success"], true, "{response}");
             assert_eq!(
                 response["result_count"],
-                if kind == "hit" { 5 } else { 0 },
+                if kind == "miss" { 0 } else { 5 },
                 "{response}"
             );
             assert!(response.get("documents_pending").is_none(), "{response}");
