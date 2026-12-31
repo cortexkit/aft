@@ -100,10 +100,8 @@ fn brackets(text: &str) -> Result<usize, &'static str> {
                     return Ok(at + 1);
                 }
             }
-            '\'' => {
-                if !matches!(chars.next(), Some((_, '\'' | '[' | ']' | '#' | '@'))) {
-                    return Err("a table column name isn't written correctly");
-                }
+            '\'' if !matches!(chars.next(), Some((_, '\'' | '[' | ']' | '#' | '@'))) => {
+                return Err("a table column name isn't written correctly");
             }
             _ => {}
         }

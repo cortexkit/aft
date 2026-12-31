@@ -520,7 +520,7 @@ impl<'b> Parser<'_, 'b> {
                         .parse(source, (tab, self.at.1), depth + 1)
                         .map(|(value, _)| value);
                 }
-                self.table(Some(token.text), "[#Data]").or_else(|_| {
+                self.table(Some(token.text), "[#Data]").or({
                     if self.binding {
                         Ok(Value::SCALAR)
                     } else {
