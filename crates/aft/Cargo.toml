@@ -262,6 +262,9 @@ windows-sys = { version = "0.61", features = [
 cortexkit-windows-program-info = "=0.1.2"
 
 [dev-dependencies]
+# The standalone service examples share aft-subc's responder without test hooks.
+subc-config = "=0.2.21"
+subc-control = "=0.52.42"
 aft-tools = { path = "../aft-tools", version = "=0.86.0", features = ["test-support"] }
 aft-engine = { path = "../aft-engine", version = "=0.86.0", features = ["test-support"] }
 aft-github = { path = "../aft-github", version = "0.86.0", features = ["test-support"] }

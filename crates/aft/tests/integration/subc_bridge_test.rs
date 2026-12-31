@@ -155,14 +155,15 @@ pub(super) struct SubcBridgeTestRoots {
 
 impl SubcBridgeTestRoots {
     fn new() -> Self {
-        let root1 = tempfile::tempdir().expect("root1 tempdir");
-        let root2 = tempfile::tempdir().expect("root2 tempdir");
-        let failed_root = tempfile::tempdir().expect("failed root tempdir");
-        let push_burst_root = tempfile::tempdir().expect("push burst root tempdir");
-        let slow_root = tempfile::tempdir().expect("slow root tempdir");
-        let callgraph_root = tempfile::tempdir().expect("callgraph root tempdir");
-        let canonical_callgraph_root = std::fs::canonicalize(callgraph_root.path())
-            .unwrap_or_else(|_| callgraph_root.path().to_path_buf());
+        let parent = ProjectRootId::from_path(&std::env::temp_dir()).expect("fixture tempdir");
+        let project_dir = || tempfile::tempdir_in(parent.as_path());
+        let root1 = project_dir().expect("root1 tempdir");
+        let root2 = project_dir().expect("root2 tempdir");
+        let failed_root = project_dir().expect("failed root tempdir");
+        let push_burst_root = project_dir().expect("push burst root tempdir");
+        let slow_root = project_dir().expect("slow root tempdir");
+        let callgraph_root = project_dir().expect("callgraph root tempdir");
+        let canonical_callgraph_root = callgraph_root.path().canonicalize().unwrap();
         // Register the fixture's writer capability before transport timing begins.
         aft::root_cache::configure_artifact_access(
             &canonical_callgraph_root,
@@ -179,7 +180,6 @@ impl SubcBridgeTestRoots {
         .expect("callgraph source file");
         let storage = tempfile::tempdir().expect("storage tempdir");
         let conn_dir = tempfile::tempdir().expect("connection tempdir");
-
         Self {
             root1,
             root2,

@@ -1,5 +1,10 @@
 //! Isolated macOS allocation experiment; see docs/investigations/daemon-malloc-small-2026-09.md.
 //! The broker speaks the production subc transport to a separate AFT child.
+#[cfg(feature = "test-hooks")]
+use aft_subc::testing as service_startup;
+// Reuse the startup code without test hooks; this broker doesn't use the other fixture helpers.
+#[cfg(not(feature = "test-hooks"))]
+#[allow(dead_code)]
 #[path = "../../aft-subc/src/testing/service_startup.rs"]
 mod service_startup;
 

@@ -101,10 +101,10 @@ pub(super) async fn fixture(
     if matches!(scenario, Held | PureHeld | RouteClose | FrozenCatalog) {
         std::fs::write(root.join("reduced-feed"), "").map_err(harness_error)?;
     }
-    let project = root.join("project");
+    let process = subject.spawn(root).await?;
+    let project = subject.project.lock().unwrap().clone().unwrap();
     let held = matches!(scenario, Held | PureHeld);
     let shell_release = held.then(|| ShellRelease(project.join("custody-release")));
-    let process = subject.spawn(root).await?;
     // The unfiltered head catalog does not offer a watch tool. The worker
     // preset offers it without needing a model-specific catalog or call.
     let worker = matches!(scenario, PureHeld | RefusalAfterDispatch);

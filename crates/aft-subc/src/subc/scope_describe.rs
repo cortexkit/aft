@@ -1012,10 +1012,9 @@ pub(crate) async fn confirm_secret_rebind_for_test(
         {
             break;
         }
-        let frame = tokio::time::timeout_at(until, frames.recv())
+        let frame = tokio::time::timeout_at(until, next_fixture_describe(&mut frames, &pending))
             .await
-            .expect("head epoch change was not applied")
-            .unwrap();
+            .expect("head epoch change was not applied");
         let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
         let is_head = body["ref"].as_str() == Some(stamp.scope_ref.as_str());
         let answer = ModuleControlResponseToModule::ScopeDescribe {

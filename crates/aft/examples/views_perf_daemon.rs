@@ -1,5 +1,10 @@
 //! Isolated broker for the views performance harness. Only production subc
 //! frames cross into the AFT child; no indexing or readiness internals are used.
+#[cfg(feature = "test-hooks")]
+use aft_subc::testing as service_startup;
+// Reuse the startup code without test hooks; this broker doesn't use the other fixture helpers.
+#[cfg(not(feature = "test-hooks"))]
+#[allow(dead_code)]
 #[path = "../../aft-subc/src/testing/service_startup.rs"]
 mod service_startup;
 

@@ -262,7 +262,7 @@ fn personal_ask_to_change_deferred_search_and_inspect_cover_inside_and_outside()
                 )
                 .await;
                 let actor = executor.actor_context(&root_id).unwrap();
-                let checkout = actor.data_checkout().expect("bound text checkout");
+                let checkout = bound_text_checkout(&actor).await;
                 checkout.request_refresh();
                 assert!(aft::commands::semantic_search::first_text_index_wait_needed(&actor));
 
