@@ -126,6 +126,7 @@ impl SourceStamp {
     /// hash limit gets a zero hash.
     pub fn collect(path: &Path) -> std::io::Result<Self> {
         let metadata = fs::metadata(path)?;
+        crate::cloud_files::require_local_metadata(path, &metadata)?;
         let content_hash = hash_file_if_small(path, metadata.len())?.unwrap_or_else(zero_hash);
         Ok(Self::new(&metadata, content_hash))
     }
@@ -469,6 +470,7 @@ pub fn invalidate_verify_memo_strict(root: &Path) {
 
 pub fn collect(path: &Path) -> std::io::Result<FileFreshness> {
     let metadata = fs::metadata(path)?;
+    crate::cloud_files::require_local_metadata(path, &metadata)?;
     let mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
     let size = metadata.len();
     let content_hash = hash_file_if_small(path, size)?.unwrap_or_else(zero_hash);
@@ -644,6 +646,16 @@ fn verify_file_inner(
     };
     let new_size = metadata.len();
     let new_mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
+    if !crate::cloud_files::content_is_local(path, &metadata) {
+        return if new_size == cached.size
+            && new_mtime == cached.mtime
+            && cached.content_hash != zero_hash()
+        {
+            FreshnessVerdict::HotFresh
+        } else {
+            FreshnessVerdict::Stale
+        };
+    }
     if new_size == cached.size && new_mtime == cached.mtime {
         if hash_matching_metadata {
             if new_size > CONTENT_HASH_SIZE_CAP || cached.content_hash == zero_hash() {

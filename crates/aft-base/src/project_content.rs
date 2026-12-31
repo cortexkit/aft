@@ -371,7 +371,7 @@ pub fn is_excluded_walk_entry(
     file_type: Option<&std::fs::FileType>,
     sidecars: &crate::live_db_files::WalkSidecarRefresh,
 ) -> bool {
-    admit_using(path, file_type, |path, metadata| {
+    admit_using(path, file_type, false, |path, metadata| {
         crate::live_db_files::is_live_sqlite_walk_entry_with_metadata(path, metadata, sidecars)
     })
     .is_err()
@@ -739,11 +739,24 @@ pub fn reader_bounded(
     deadline: Option<std::time::Instant>,
     authorized_task_artifact: bool,
 ) -> std::io::Result<crate::bounded_io::Reader> {
-    admit_bounded(path, authorized_task_artifact)?;
+    admit_bounded(path, authorized_task_artifact, false)?;
     crate::bounded_io::reader(path, deadline)
 }
 
-fn admit_bounded(path: &Path, authorized_task_artifact: bool) -> std::io::Result<()> {
+/// Open a file discovered by a search only if its content is local.
+pub fn reader_bounded_local(
+    path: &Path,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<crate::bounded_io::Reader> {
+    admit_bounded(path, false, true)?;
+    crate::bounded_io::reader(path, deadline)
+}
+
+fn admit_bounded(
+    path: &Path,
+    authorized_task_artifact: bool,
+    local_only: bool,
+) -> std::io::Result<()> {
     if authorized_task_artifact {
         if is_sqlite_or_metadata(path) || std::fs::symlink_metadata(path)?.file_type().is_symlink()
         {
@@ -753,7 +766,12 @@ fn admit_bounded(path: &Path, authorized_task_artifact: bool) -> std::io::Result
             ));
         }
     } else {
-        admit(path, None)?;
+        admit_using(
+            path,
+            None,
+            local_only,
+            crate::live_db_files::is_live_sqlite_file_with_metadata,
+        )?;
     }
     #[cfg(any(test, feature = "test-support"))]
     record_open(path);
@@ -764,7 +782,7 @@ fn admit_bounded(path: &Path, authorized_task_artifact: bool) -> std::io::Result
 /// view work can hold paths admitted before storage was configured.
 pub fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
     let path = path.as_ref();
-    let observed_file = admit(path, None)?;
+    let observed_file = admit_content(path)?;
     #[cfg(any(test, feature = "test-support"))]
     record_open(path);
     use std::io::Read;
@@ -796,7 +814,7 @@ pub fn open(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
 
 /// Open as [`open`] and return the metadata already checked on the opened file.
 pub fn open_with_metadata(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
-    let observed_file = admit(path, None)?;
+    let observed_file = admit_content(path)?;
     #[cfg(any(test, feature = "test-support"))]
     record_open(path);
     crate::io_accounting::WORK
@@ -810,6 +828,16 @@ fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<
     admit_using(
         path,
         file_type,
+        false,
+        crate::live_db_files::is_live_sqlite_file_with_metadata,
+    )
+}
+
+fn admit_content(path: &Path) -> std::io::Result<bool> {
+    admit_using(
+        path,
+        None,
+        true,
         crate::live_db_files::is_live_sqlite_file_with_metadata,
     )
 }
@@ -817,6 +845,7 @@ fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<
 fn admit_using(
     path: &Path,
     file_type: Option<&std::fs::FileType>,
+    local_only: bool,
     is_live: impl FnOnce(&Path, Option<&std::fs::Metadata>) -> bool,
 ) -> std::io::Result<bool> {
     // Walker types are enough for name/storage exclusions and for entries that
@@ -862,6 +891,13 @@ fn admit_using(
     if excluded_alias || is_live(path, metadata.as_ref()) {
         Err(excluded_error())
     } else {
+        if let Some(metadata) = metadata.as_ref().filter(|_| local_only) {
+            if metadata.file_type().is_symlink() {
+                crate::cloud_files::require_local(path)?;
+            } else {
+                crate::cloud_files::require_local_metadata(path, metadata)?;
+            }
+        }
         Ok(metadata.as_ref().is_some_and(std::fs::Metadata::is_file))
     }
 }

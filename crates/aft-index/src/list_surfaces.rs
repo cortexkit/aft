@@ -322,7 +322,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         list_id: "payload.skipped_files",
         unit: Unit::Files,
         narrow: &["path"],
-        reasons: &[ReasonEntry { reason: Reason::Cap, kind: ReasonKind::Selecting, predicate_name: "disclose_large_read_skips" }],
+        reasons: &[ReasonEntry { reason: Reason::Cap, kind: ReasonKind::Selecting, predicate_name: "disclose_skips" }],
     },
     SurfaceEntry {
         requires: None,
@@ -331,7 +331,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         list_id: "payload.skipped_files",
         unit: Unit::Files,
         narrow: &["path"],
-        reasons: &[ReasonEntry { reason: Reason::Cap, kind: ReasonKind::Selecting, predicate_name: "disclose_large_read_skips" }],
+        reasons: &[ReasonEntry { reason: Reason::Cap, kind: ReasonKind::Selecting, predicate_name: "disclose_skips" }],
     },
     SurfaceEntry {
         requires: None,

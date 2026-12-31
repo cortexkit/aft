@@ -25,6 +25,7 @@ pub(super) struct Reads {
     unread: usize,
     retained_bytes: usize,
     prepared: HashMap<PathBuf, (OutlineFileContentStats, bool)>,
+    pub(super) cloud_only: HashSet<PathBuf>,
     pub(super) omitted: usize,
     pub(super) stopped: bool,
     pub(super) sources: HashMap<PathBuf, SmallSource>,
@@ -117,6 +118,13 @@ impl Reads {
                         crate::bounded_io::check_request_deadline(&path, budget.deadline)?;
                     }
                 }
+                if leaf_request.is_some()
+                    && aft_base::cloud_files::require_local(&path)
+                        .is_err_and(|error| aft_base::cloud_files::is_cloud_only_error(&error))
+                {
+                    aft_base::cloud_files::note_omission(&path);
+                    return Ok(Ok((unknown(), None, true)));
+                }
                 let result = match inspect(&path, at, retain_source) {
                     Ok(content) => Ok(content),
                     Err(error) => {
@@ -136,7 +144,7 @@ impl Reads {
                         }
                     }
                 };
-                Ok(result)
+                Ok(result.map(|(stats, source)| (stats, source, false)))
             })
         });
         if result.is_none() {
@@ -145,9 +153,12 @@ impl Reads {
             return Ok((unknown(), true));
         }
         self.examined += 1;
-        let (stats, source) = result
+        let (stats, source, cloud_only) = result
             .and_then(Result::ok)
-            .unwrap_or_else(|| Ok((unknown(), None)))?;
+            .unwrap_or_else(|| Ok((unknown(), None, false)))?;
+        if cloud_only {
+            self.cloud_only.insert(path.to_path_buf());
+        }
         if let Some(source) = source
             .filter(|source| self.retained_bytes + source.text.len() <= SOURCE_RETENTION_BYTES)
         {

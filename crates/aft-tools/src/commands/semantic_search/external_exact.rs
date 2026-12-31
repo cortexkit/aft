@@ -495,6 +495,7 @@ fn sweep_after_metadata(
 }
 
 fn read_sweep_text(path: &Path) -> std::io::Result<Option<String>> {
+    aft_base::cloud_files::require_local_for_search(path)?;
     let mut reader = crate::bounded_io::reader(path, None)?;
     let size = reader.size_at_open();
     crate::large_read::allow_whole(crate::large_read::Site::ExternalSweep, path, size)?;

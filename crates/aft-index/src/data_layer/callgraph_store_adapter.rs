@@ -2034,6 +2034,11 @@ impl TraceFileFacts {
         if let Some(cached) = self.files.borrow().get(file) {
             return Ok(cached.clone());
         }
+        if aft_base::cloud_files::require_local(file)
+            .is_err_and(|error| aft_base::cloud_files::is_cloud_only_error(&error))
+        {
+            return Ok(None);
+        }
         let source = aft_base::call_places::read_to_string(file)?;
         let parsed = match detect_language_from_source(file, &source).or_else(|| {
             crate::parser::dynamic_language_for_extension(file, cfg!(feature = "wasm-grammars"))
@@ -2807,7 +2812,9 @@ impl DeclarationSources {
                 .is_some_and(|text| callgraph::parameters_continue_below(text, node.lang));
         if continues && !self.by_file.contains_key(&node.file) {
             let path = store.project_root().join(&node.file);
-            let source = match aft_base::call_places::read_to_string(&path) {
+            let source = match aft_base::cloud_files::require_local(&path)
+                .and_then(|()| aft_base::call_places::read_to_string(&path))
+            {
                 Ok(source) => {
                     let hash = crate::cache_freshness::hash_bytes(source.as_bytes());
                     content_matches_store(store, &node.file, hash)?.then_some(source)
@@ -4128,6 +4135,9 @@ fn file_matches_store(
     file: &str,
     path: &Path,
 ) -> StoreAdapterResult<bool> {
+    if aft_base::cloud_files::require_local(path).is_err() {
+        return Ok(true);
+    }
     let Ok(mut reader) = std::fs::File::open(path) else {
         return Ok(true);
     };
@@ -4151,6 +4161,7 @@ fn file_matches_store(
 fn read_source_lines_at(path: &Path, wanted: &BTreeSet<usize>) -> Option<HashMap<usize, String>> {
     use std::io::BufRead;
     let last = *wanted.last()?;
+    aft_base::cloud_files::require_local(path).ok()?;
     let reader = std::io::BufReader::new(aft_base::call_places::open(path).ok()?);
     let mut lines = HashMap::with_capacity(wanted.len());
     for (index, line) in reader.lines().enumerate() {

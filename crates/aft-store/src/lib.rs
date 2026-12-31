@@ -11,6 +11,7 @@
 
 pub mod cache;
 pub mod checkout;
+pub mod cloud_files;
 pub mod content;
 pub mod family;
 pub mod graph;

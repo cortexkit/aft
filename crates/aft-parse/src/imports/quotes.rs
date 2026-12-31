@@ -222,7 +222,7 @@ fn config_setting<T>(
             "prettier.config.mjs",
             "package.json",
         ] {
-            let Ok(mut config) = std::fs::File::open(dir.join(name)) else {
+            let Ok(mut config) = crate::bounded_io::open_content_file(&dir.join(name)) else {
                 continue;
             };
             reads += 1;

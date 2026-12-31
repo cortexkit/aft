@@ -118,6 +118,7 @@ use crate::harness::Harness;
 /// Prefer this over `std::fs::read_to_string` for any file a user or tool may
 /// rewrite while AFT runs: the user and project config files.
 pub fn open_config_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    crate::cloud_files::require_local(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]

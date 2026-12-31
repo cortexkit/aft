@@ -815,6 +815,16 @@ pub fn note_skipped_file(path: &Path, reason: &str) {
 /// commands and workers that inherit the budget share the collector rather
 /// than adding a response field.
 pub fn with_skip_disclosure(run: impl FnOnce() -> Response) -> Response {
+    with_skips(false, run)
+}
+
+/// Report how many cloud-only files could not be outlined without replacing
+/// the outline command's own list of skipped files.
+pub fn with_cloud_disclosure(run: impl FnOnce() -> Response) -> Response {
+    with_skips(true, run)
+}
+
+fn with_skips(only_when_cloud: bool, run: impl FnOnce() -> Response) -> Response {
     let _scope = enter_disclosure_if_absent();
     let budget = capture().unwrap();
     let root = {
@@ -841,7 +851,11 @@ pub fn with_skip_disclosure(run: impl FnOnce() -> Response) -> Response {
         if budget.disclosure_only {
             response = finish_response_without_skips(response);
         }
-        disclose_large_read_skips(&mut response);
+        if only_when_cloud {
+            disclose_skips(&mut response, true);
+        } else {
+            disclose_large_read_skips(&mut response);
+        }
     }
     response
 }
@@ -870,6 +884,11 @@ pub fn skip_disclosure_active() -> bool {
 
 test_support_visibility! {
 pub(crate) fn disclose_large_read_skips(response: &mut Response) {
+    disclose_skips(response, false);
+}
+}
+
+fn disclose_skips(response: &mut Response, only_cloud: bool) {
     if !response.success {
         return;
     }
@@ -881,7 +900,10 @@ pub(crate) fn disclose_large_read_skips(response: &mut Response) {
     if skipped.scopes != 0 {
         return;
     }
-    if let Some(existing) = response.data["skipped_files"].as_array() {
+    if let Some(existing) = response.data["skipped_files"]
+        .as_array()
+        .filter(|_| !only_cloud)
+    {
         for entry in existing {
             if let (Some(file), Some(reason)) = (entry["file"].as_str(), entry["reason"].as_str()) {
                 let reasons = skipped.files.entry(PathBuf::from(file)).or_default();
@@ -896,7 +918,11 @@ pub(crate) fn disclose_large_read_skips(response: &mut Response) {
             }
         }
     }
-    let SkipCollector { files, walk_permission_denials, .. } = &mut *skipped;
+    let SkipCollector {
+        files,
+        walk_permission_denials,
+        ..
+    } = &mut *skipped;
     for (path, reason) in walk_permission_denials {
         if let Some(reasons) = files.get_mut(path) {
             reasons.remove(reason.as_str());
@@ -909,12 +935,44 @@ pub(crate) fn disclose_large_read_skips(response: &mut Response) {
         return;
     }
     let total = files.len();
-    let names = files.iter().take(20).map(|(path, reasons)| {
+    let is_cloud =
+        |reasons: &std::collections::BTreeSet<String>| reasons.contains(crate::cloud_files::REASON);
+    let cloud_count = files.values().filter(|reasons| is_cloud(reasons)).count();
+    if only_cloud && cloud_count == 0 {
+        return;
+    }
+    let names = files.iter().filter(|(_, reasons)| is_cloud(reasons))
+        .chain(files.iter().filter(|(_, reasons)| !only_cloud && !is_cloud(reasons)))
+        .take(20).map(|(path, reasons)| {
         let mut entry = serde_json::json!({"file":path,"reason":reasons.iter().cloned().collect::<Vec<_>>().join("; ")});
         if reasons.len() > 1 { entry["reasons"] = serde_json::json!(reasons); }
         entry
     }).collect::<Vec<_>>();
     response.data["complete"] = serde_json::json!(false);
+    if cloud_count > 0 {
+        let paths: Vec<_> = names
+            .iter()
+            .zip(0..cloud_count)
+            .map(|(entry, _)| &entry["file"])
+            .collect();
+        response.data["cloud_only"] = serde_json::json!({"count": cloud_count, "paths": paths});
+    }
+    if only_cloud {
+        let text = response.data["text"].as_str().unwrap_or_default();
+        let footer = response.data["structure_footer"]
+            .as_str()
+            .unwrap_or_default();
+        let (body, footer) = text
+            .strip_suffix(footer)
+            .map_or((text, ""), |body| (body.trim_end(), footer));
+        response.data["text"] = [body, &cloud_gap_text(cloud_count as u64), footer]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            .into();
+        return;
+    }
     response.data["skipped_files"] = serde_json::json!(names);
     response.data["skipped_files_remaining"] = serde_json::json!(total - names.len());
     let envelope = crate::list_envelope::skipped_files_envelope(names.len(), total);
@@ -928,8 +986,6 @@ pub(crate) fn disclose_large_read_skips(response: &mut Response) {
         response.data["text"] =
             serde_json::json!(append_skipped_files_text(text.to_string(), &response.data));
     }
-}
-
 }
 
 pub fn append_skipped_files_text(text: String, data: &serde_json::Value) -> String {
@@ -968,7 +1024,9 @@ fn skipped_files_text(data: &serde_json::Value) -> String {
     let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
     for file in files {
         if let (Some(path), Some(reason)) = (file["file"].as_str(), file["reason"].as_str()) {
-            groups.entry(reason).or_default().push(path);
+            if reason != crate::cloud_files::REASON {
+                groups.entry(reason).or_default().push(path);
+            }
         }
     }
     let mut gap = groups
@@ -976,6 +1034,14 @@ fn skipped_files_text(data: &serde_json::Value) -> String {
         .map(|(reason, names)| format!("{reason}\n{}", names.join("\n")))
         .collect::<Vec<_>>()
         .join("\n\n");
+    if let Some(count) = data["cloud_only"]["count"].as_u64() {
+        let note = cloud_gap_text(count);
+        gap = if gap.is_empty() {
+            note
+        } else {
+            format!("{note}\n\n{gap}")
+        };
+    }
     let closed = &data["closed_paths_left_out"];
     if let Some(count) = closed["count"].as_u64().filter(|count| *count > 0) {
         let prefix = if closed["at_least"] == true {
@@ -1006,6 +1072,14 @@ fn skipped_files_text(data: &serde_json::Value) -> String {
         gap.push_str(&trailer);
     }
     gap
+}
+
+fn cloud_gap_text(count: u64) -> String {
+    if count == 1 {
+        "1 file is only in the cloud, so AFT didn't read it.".to_string()
+    } else {
+        format!("{count} files are only in the cloud, so AFT didn't read them.")
+    }
 }
 thread_local! {
     static CURRENT: RefCell<Option<Budget>> = const { RefCell::new(None) };
@@ -2890,6 +2964,7 @@ impl Reader {
 /// for a FIFO writer. Judge the opened handle so replacing an admitted path
 /// cannot bypass the regular-file check.
 pub fn open_content_file(path: &Path) -> io::Result<std::fs::File> {
+    crate::cloud_files::require_local(path)?;
     crate::call_places::for_itself(|| open_content_file_with_observation(path, false, false))
         .map(|(file, _)| file)
 }
@@ -3037,7 +3112,10 @@ fn regular_read(path: &Path, no_follow: bool, at: Option<Instant>) -> io::Result
 }
 /// [`read`] a manifest or configuration file that AFT reads for itself.
 pub fn read_config(path: &Path) -> io::Result<Vec<u8>> {
-    crate::call_places::for_itself(|| read(path, None))
+    crate::call_places::for_itself(|| {
+        run(path, None, |path| crate::cloud_files::require_local(&path))?;
+        read(path, None)
+    })
 }
 pub fn read_to_string(path: &Path) -> io::Result<String> {
     String::from_utf8(read(path, None)?)

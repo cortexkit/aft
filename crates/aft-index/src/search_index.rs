@@ -33,6 +33,11 @@ use crate::search_state::request_files::{Fetched, FileStat, RequestFile, Request
 
 pub mod exact_lane;
 mod file_scan;
+#[cfg(test)]
+use file_scan::open_grep_file_after_open;
+pub(crate) use file_scan::{
+    is_binary_grep_input, open_grep_file, open_named_grep_file, GrepFileRead, LargeGrepFile,
+};
 mod indexed_glob;
 pub use crate::search_state::memo;
 #[doc(hidden)]
@@ -2476,6 +2481,9 @@ fn search_candidate_file(
     // A file that could not be read, wholly or (in steps) part way, is
     // skipped; a timeout flags the scan capped.
     let read_failed = |error: std::io::Error| {
+        if aft_base::cloud_files::is_cloud_only_error(&error) {
+            aft_base::cloud_files::note_omission(&file.path);
+        }
         if error.kind() == std::io::ErrorKind::PermissionDenied {
             floor_disclosure.record_matched_source_exclusion(&file.path);
         }
@@ -3785,94 +3793,6 @@ fn read_indexed_file_bytes(path: &Path, deadline: Option<Instant>) -> std::io::R
     }
 }
 
-/// A grep input the way its scan will read it.
-pub(crate) enum GrepFileRead {
-    /// The whole file.
-    Whole(Vec<u8>),
-    /// A large text file to read in steps.
-    Large(LargeGrepFile),
-}
-
-/// A large grep input opened through the grep opener, its first bytes read.
-pub(crate) struct LargeGrepFile {
-    pub(crate) reader: crate::bounded_io::Reader,
-    /// The bytes the binary check read; the scan starts with them.
-    pub(crate) head: Vec<u8>,
-}
-
-/// Open a grep input and check its first 1,024 bytes for binary data before
-/// reserving the rest of the file. A text file is then read whole, except
-/// that one whose size at open is a large read, when `stream` says the scan
-/// can read it in steps, is returned open instead. Admission, the binary
-/// check and the deadline are the same either way.
-pub(crate) fn open_grep_file(
-    path: &Path,
-    deadline: Option<Instant>,
-    authorized_task_artifact: bool,
-    site: crate::large_read::Site,
-    stream: impl FnOnce() -> bool,
-) -> std::io::Result<GrepFileRead> {
-    open_grep_file_after_open(
-        path,
-        deadline,
-        authorized_task_artifact,
-        site,
-        stream,
-        || {},
-    )
-}
-
-#[derive(Debug)]
-struct BinaryGrepInput;
-
-impl std::fmt::Display for BinaryGrepInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("binary grep input")
-    }
-}
-
-impl std::error::Error for BinaryGrepInput {}
-
-pub(crate) fn is_binary_grep_input(error: &std::io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|cause| cause.is::<BinaryGrepInput>())
-}
-
-fn open_grep_file_after_open(
-    path: &Path,
-    deadline: Option<Instant>,
-    authorized_task_artifact: bool,
-    site: crate::large_read::Site,
-    stream: impl FnOnce() -> bool,
-    after_open: impl FnOnce(),
-) -> std::io::Result<GrepFileRead> {
-    let mut reader =
-        crate::project_content::reader_bounded(path, deadline, authorized_task_artifact)?;
-    after_open();
-    let sniff_bytes = reader.size_at_open().min(1024) as usize;
-    let prefix = reader.chunk(Vec::new(), sniff_bytes)?;
-    if crate::zero_gaps::binary_prefix(&prefix, prefix.len() as u64 == reader.size_at_open()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            BinaryGrepInput,
-        ));
-    }
-    if prefix.len() < 1024 {
-        return Ok(GrepFileRead::Whole(prefix));
-    }
-    if crate::large_read::is_large(reader.size_at_open()) && stream() {
-        return Ok(GrepFileRead::Large(LargeGrepFile {
-            reader,
-            head: prefix,
-        }));
-    }
-    crate::large_read::allow_whole(site, path, reader.size_at_open())?;
-    // Bound the small branch too: a log can grow after its descriptor opens.
-    let remaining = reader.size_at_open().saturating_sub(prefix.len() as u64) as usize;
-    reader.append(prefix, remaining).map(GrepFileRead::Whole)
-}
-
 #[cfg(test)]
 mod grep_binary_prefix_tests {
     use super::*;
@@ -4032,6 +3952,7 @@ mod grep_binary_prefix_tests {
                                 file.write_all(&[b'y'; 2048]).unwrap();
                             }
                         },
+                        false,
                     )
                     .expect("growth beyond the opened size must not affect binary admission")
                 });

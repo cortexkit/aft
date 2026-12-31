@@ -95,7 +95,10 @@ impl BoundedIgnoreRules {
         let file = directory.join(name);
         // Do not follow a link at an ignore file or read outside the carve-out
         // through a redirected directory. Check before opening the file.
-        if !file.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        if !file
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && crate::cloud_files::content_is_local(&file, &meta))
+        {
             return None;
         }
         let file = crate::policy_path::policy_path(&file);

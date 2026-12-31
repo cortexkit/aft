@@ -39,6 +39,7 @@ pub fn visit_lines(
     mut visit: impl FnMut(usize, usize, &[u8]),
 ) -> io::Result<()> {
     use std::io::{BufRead, Read};
+    aft_base::cloud_files::require_local_for_search(path)?;
     let file = aft_base::call_places::open(path)?;
     let size = file.metadata()?.len();
     let mut reader = io::BufReader::with_capacity(64 * 1024, file.take(size));

@@ -209,11 +209,21 @@ impl FileSystem for ResolverFs {
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        read_contents(path, || guarded(path, |path| self.0.read(path)))
+        read_contents(path, || {
+            guarded(path, |path| {
+                aft_base::cloud_files::require_local(path)?;
+                self.0.read(path)
+            })
+        })
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        read_contents(path, || guarded(path, |path| self.0.read_to_string(path)))
+        read_contents(path, || {
+            guarded(path, |path| {
+                aft_base::cloud_files::require_local(path)?;
+                self.0.read_to_string(path)
+            })
+        })
     }
 
     fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {

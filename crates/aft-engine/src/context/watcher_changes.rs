@@ -171,8 +171,9 @@ impl AppContext {
         }
 
         let captured_at = Instant::now();
-        let content = match std::fs::read_to_string(file_path) {
+        let content = match crate::project_content::read_to_string(file_path) {
             Ok(content) => content,
+            Err(error) if aft_base::cloud_files::is_cloud_only_error(&error) => return false,
             Err(err) => {
                 crate::slog_warn!(
                     "skipping LSP resync for {} after external edit: {}",

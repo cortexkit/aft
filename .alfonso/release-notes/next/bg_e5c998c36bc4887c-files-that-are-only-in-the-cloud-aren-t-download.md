@@ -1,0 +1,1 @@
+In a folder from iCloud Drive, OneDrive or Dropbox, AFT leaves files alone whose content is only in the cloud. It downloads one only when an agent opens exactly that file, and searches say how many they left out.

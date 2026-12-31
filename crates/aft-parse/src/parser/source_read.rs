@@ -39,6 +39,11 @@ impl super::FileParser {
     }
 }
 
+pub(super) fn read_local_source(path: &Path) -> io::Result<String> {
+    aft_base::cloud_files::require_local(path)?;
+    read_source(path)
+}
+
 pub fn read_source(path: &Path) -> io::Result<String> {
     #[cfg(any(test, feature = "test-support"))]
     super::work_counters::SOURCE_READS.with(|count| count.set(count.get() + 1));
@@ -55,4 +60,23 @@ pub fn read_source(path: &Path) -> io::Result<String> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     record_whole(Site::ParseSource, source.len());
     Ok(source)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cloud_header_language_detection_does_not_read_source() {
+        use super::super::{detect_language, work_counters, LangId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote.h");
+        std::fs::write(&path, "namespace cpp { int x; }\n").unwrap();
+        let _cloud = aft_base::cloud_files::test_support::mark_cloud_only(&path);
+        let before = work_counters::SOURCE_READS.with(|count| count.get());
+        assert_eq!(detect_language(&path), Some(LangId::C));
+        assert_eq!(
+            work_counters::SOURCE_READS.with(|count| count.get()),
+            before
+        );
+    }
 }
