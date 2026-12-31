@@ -150,6 +150,9 @@ pub(super) enum Written {
     Stopped,
     TooLarge,
     Budget,
+    /// The whole budget of a pass went into a replacement that got too large.
+    /// This many victims are left to try with the next pass's budget.
+    TooMany(usize),
 }
 
 fn unix_ms(at: SystemTime) -> u64 {
@@ -174,6 +177,7 @@ pub(super) fn survey(
     snapshot: &Snapshot,
     limits: Limits,
     room: u64,
+    most_victims: usize,
     now: SystemTime,
     stop: &dyn Fn() -> bool,
 ) -> Result<Survey, DataError> {
@@ -247,7 +251,8 @@ pub(super) fn survey(
         return Ok(Survey::Empty(retry_at));
     }
     // Size estimates rank candidates; the writer checks the real costs.
-    let selected = fitting(victims, room, limits.source_batch);
+    let mut selected = fitting(victims, room, limits.source_batch);
+    selected.truncate(most_victims);
     if selected.iter().map(Victim::freed).sum::<u64>() < limits.min_freed {
         return Ok(if room < limits.max_written {
             // A fresh pass might fit the candidates. Do not memoize this result.
@@ -292,6 +297,11 @@ enum Replacement {
 }
 
 impl Plan {
+    #[cfg(test)]
+    pub(super) fn victims(&self) -> usize {
+        self.victims.len()
+    }
+
     /// Write what is still read from the segments at `places` into a new one.
     fn write_replacement(
         &self,
@@ -356,6 +366,7 @@ impl Plan {
             if stop() {
                 return Ok(Written::Stopped);
             }
+            let whole_budget = budget.room() == self.max_written;
             let mut chosen = &self.victims[..];
             let (id, victims, removed, allowance) = loop {
                 let removed: u64 = chosen.iter().map(|victim| victim.len).sum();
@@ -366,10 +377,12 @@ impl Plan {
                     (removed.saturating_sub(1) / 2).min(removed.saturating_sub(self.min_freed));
                 let allowance = worthwhile.min(self.max_written).min(budget.room());
                 if allowance < MIN_REPLACEMENT_ROOM {
-                    return Ok(if budget.exhausted() {
-                        Written::Budget
-                    } else {
+                    return Ok(if !budget.exhausted() {
                         Written::TooLarge
+                    } else if whole_budget {
+                        Written::TooMany(chosen.len())
+                    } else {
+                        Written::Budget
                     });
                 }
                 let places: HashSet<_> = chosen.iter().map(|victim| victim.place).collect();
