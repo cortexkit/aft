@@ -668,6 +668,12 @@ impl Runtime {
         Some(self.ssh.as_ref()?.listener())
     }
 
+    pub(crate) fn note_person_stop(&self) {
+        if let Some(waits) = &self.approval_waits {
+            waits.note_person_stop();
+        }
+    }
+
     pub(crate) fn stop(&mut self) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.continuation.detached() {

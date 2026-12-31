@@ -98,6 +98,7 @@ pub(crate) mod card_words;
 mod codemode;
 mod codemode_owners;
 mod consent;
+pub(crate) use consent::person_stop;
 #[cfg(all(test, unix))]
 mod consent_withdraw_wire_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

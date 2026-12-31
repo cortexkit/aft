@@ -53,13 +53,13 @@ reqwest.workspace = true
 rustls.workspace = true
 cortexkit-tls = { version = "=0.1.5", features = ["tokio"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-cortexkit-role-tool-provider = "=0.15.49"
+cortexkit-role-tool-provider = "=0.15.50"
 schemars = "1"
 subc-protocol = "=0.40.30"
 subc-transport = { version = "=0.20.7", optional = true }
-subc-client-rs = "=0.52.47"
+subc-client-rs = "=0.52.48"
 subc-jsonc = "=0.1.9"
-subc-os = { version = "=0.1.103", features = ["tokio"] }
+subc-os = { version = "=0.1.104", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
 vt100 = "0.16"
 jsonc-parser = { version = "0.33", features = ["cst"] }

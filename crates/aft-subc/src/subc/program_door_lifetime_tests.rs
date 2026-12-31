@@ -20,9 +20,15 @@ struct Transport {
     answer: Option<&'static str>,
     reported: Notify,
     reports: Mutex<Vec<Value>>,
+    person_stopped: bool,
 }
 
 impl ConsentTransport for Transport {
+    fn supports_person_stopped(&self, _: Duration) -> crate::subc::CapabilityFuture {
+        let capable = self.person_stopped;
+        Box::pin(async move { capable })
+    }
+
     fn call(&self, call: ConsentCall) -> ConsentFuture {
         match call.method {
             "consent.request" => {
@@ -54,7 +60,12 @@ impl ConsentTransport for Transport {
                 }
             }
             "consent.withdraw" => {
-                assert_eq!(call.params["elicitation_id"], ELICITATION_ID);
+                let expected = if self.person_stopped {
+                    json!({"elicitation_id": ELICITATION_ID, "reason":"person_stopped"})
+                } else {
+                    json!({"elicitation_id": ELICITATION_ID})
+                };
+                assert_eq!(call.params, expected);
                 self.withdrawals.fetch_add(1, Ordering::SeqCst);
                 self.withdrawn.notify_one();
                 Box::pin(async { Ok(json!({"state":"withdrawn"})) })
@@ -130,7 +141,12 @@ fn card(cwd: PathBuf) -> Card {
 
 #[tokio::test]
 async fn program_door_card_cancellation_withdraws_even_before_the_receipt() {
-    for (cancel_during_filing, lose_first_reply) in [(false, false), (true, false), (false, true)] {
+    for (cancel_during_filing, lose_first_reply, person_stopped) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         tokio::time::timeout(Duration::from_secs(8), async {
             let registry = BgTaskRegistry::default();
             let dir = tempfile::tempdir().unwrap();
@@ -157,6 +173,7 @@ async fn program_door_card_cancellation_withdraws_even_before_the_receipt() {
             ));
             let transport = Arc::new(Transport {
                 lose_first_reply,
+                person_stopped,
                 ..Transport::default()
             });
             let ask = QueuedDoorCards {
@@ -182,6 +199,9 @@ async fn program_door_card_cancellation_withdraws_even_before_the_receipt() {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].elicitation_id, ELICITATION_ID);
                 assert!(registry.program_door_wait(&id, "door-lifetime").is_some());
+            }
+            if person_stopped {
+                registry.kill_withdrawn(&id, true).unwrap();
             }
             waiting.abort();
             assert!(waiting.await.err().unwrap().is_cancelled());

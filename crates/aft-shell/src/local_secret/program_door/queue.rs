@@ -117,6 +117,10 @@ pub struct CardSlot {
 }
 
 impl CardSlot {
+    pub fn person_stopped(&self) -> bool {
+        self.task.person_stopped()
+    }
+
     /// Called once the card has been filed. False means the command can no
     /// longer wait for an answer; the backend must withdraw the card.
     pub fn filed(&mut self) -> bool {

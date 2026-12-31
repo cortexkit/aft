@@ -224,10 +224,17 @@ impl BgTaskRegistry {
     /// Kill a running call's task because its caller withdrew the call
     /// (`tool.withdraw`). The task is named by the call ledger row, so it is
     /// found by id alone; its status reason is [`WITHDRAWN_REASON`].
-    pub fn kill_withdrawn(&self, task_id: &str) -> Result<BgTaskSnapshot, String> {
+    pub fn kill_withdrawn(
+        &self,
+        task_id: &str,
+        person_stopped: bool,
+    ) -> Result<BgTaskSnapshot, String> {
         let session_id = self
             .registered_task_session(task_id)
             .ok_or_else(|| format!("background task not found: {task_id}"))?;
+        if person_stopped {
+            self.note_person_stop(task_id);
+        }
         self.kill_with_status_reason(
             task_id,
             &session_id,

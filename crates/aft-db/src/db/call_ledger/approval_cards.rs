@@ -62,17 +62,41 @@ pub fn ended_call(conn: &Connection, ask: &AskKey) -> rusqlite::Result<Option<St
     .optional()
 }
 
-pub(super) fn mark(conn: &Connection, key: &Key, event: &str) -> rusqlite::Result<bool> {
+pub fn person_stopped(conn: &Connection, ask: &AskKey) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT COALESCE(json_extract(pending, '$._aft_ledger.person_stopped'), 0)
+         FROM access_asks WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND args_hash=?4",
+    )?
+    .query_row(
+        params![
+            ask.scope.owner,
+            ask.scope.scope_ref,
+            ask.scope.epoch.to_string(),
+            ask.args_hash
+        ],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(|stopped| stopped.unwrap_or(false))
+}
+
+pub(super) fn mark(
+    conn: &Connection,
+    key: &Key,
+    event: &str,
+    person_stopped: bool,
+) -> rusqlite::Result<bool> {
     Ok(conn
         .prepare_cached(
-            "UPDATE access_asks SET pending=json_set(pending, '$._aft_ledger.withdraw', 1)
+            "UPDATE access_asks SET pending=json_set(pending, '$._aft_ledger.withdraw', 1,
+                 '$._aft_ledger.person_stopped', ?4)
          WHERE call_key IS NOT NULL AND json_valid(pending)
          AND json_extract(pending, '$._aft_ledger.carrier')=?1
          AND json_extract(pending, '$._aft_ledger.key')=?2
          AND json_extract(pending, '$._aft_ledger.event')=?3
          AND json_extract(pending, '$._aft_ledger.withdraw') IS NULL",
         )?
-        .execute(params![key.carrier, key.call_key, event])?
+        .execute(params![key.carrier, key.call_key, event, person_stopped])?
         > 0)
 }
 
@@ -83,7 +107,7 @@ pub(super) fn mark_recovered(conn: &Connection, row: &Row) -> rusqlite::Result<b
             super::parse_body(&frame.body)["detail"]["reason"] == RESTART_REASON
         })
     {
-        return mark(conn, &row.key, &row.event_id);
+        return mark(conn, &row.key, &row.event_id, false);
     }
     Ok(false)
 }
@@ -95,7 +119,7 @@ pub(super) fn mark_page_entry(
 ) -> rusqlite::Result<bool> {
     if entry["kind"] == "not_started" && entry["reason"] == RESTART_REASON {
         if let Some(event_id) = entry["event_id"].as_str() {
-            return mark(conn, key, event_id);
+            return mark(conn, key, event_id, false);
         }
     }
     Ok(false)

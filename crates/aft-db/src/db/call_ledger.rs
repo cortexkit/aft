@@ -1853,7 +1853,8 @@ pub fn withdraw(
     now: i64,
     max_body: usize,
 ) -> rusqlite::Result<Withdrawal> {
-    withdraw_with_waiter(conn, key, stamp, now, max_body, None).map(|(withdrawal, _)| withdrawal)
+    withdraw_with_waiter(conn, key, stamp, now, max_body, None, false)
+        .map(|(withdrawal, _)| withdrawal)
 }
 
 /// A call that still waits for its turn in its step, so it has no row yet.
@@ -1875,6 +1876,7 @@ pub fn withdraw_with_waiter(
     now: i64,
     max_body: usize,
     waiter: Option<WaitingCall<'_>>,
+    person_stopped: bool,
 ) -> rusqlite::Result<(Withdrawal, bool)> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     reduce_expired(&tx, key, now)?;
@@ -1930,7 +1932,7 @@ pub fn withdraw_with_waiter(
                 now,
                 None,
             )?;
-            marked = approval_cards::mark(&tx, key, &row.event_id)?;
+            marked = approval_cards::mark(&tx, key, &row.event_id, person_stopped)?;
             held_withdrawn = true;
             WithdrawAnswer::Withdrawn
         }
