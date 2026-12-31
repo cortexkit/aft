@@ -1601,7 +1601,7 @@ struct OutlineFileContentStats {
 
 mod document;
 mod files_read;
-use document::{document_outline, document_outline_row};
+use document::{document_outline, DocumentSummaries};
 #[cfg(test)]
 mod files_tests;
 
@@ -1775,7 +1775,7 @@ fn handle_outline_files_mode(
     let mut empty_targets = Vec::new();
     let mut skipped_files = Vec::new();
     let mut names_folder = false;
-    let mut reads = files_read::Reads::new(crate::root_cache::cache_root(&ctx.config()));
+    let mut reads = files_read::Reads::new(DocumentSummaries::new(ctx));
     let mut unchecked_targets = 0;
     // Files that already have their row. Folders of one call can overlap, and
     // a file can be named beside a folder that holds it.
@@ -3374,6 +3374,7 @@ fn outline_many_files(
     }
 
     let mut writer = MultiFileTreeWriter::new(&budget);
+    let documents = DocumentSummaries::new(ctx);
     let mut batch_parser = outline_provider_parser(ctx);
     let mut fallback_parser = FileParser::new()
         .with_source_capture()
@@ -3448,10 +3449,10 @@ fn outline_many_files(
         }
         if metadata.is_file() {
             crate::run_tool_call::read_trace::note_file(metadata.len());
-            if let Some(input) = super::document::probe(&path, false) {
+            if let Some((text, incomplete)) =
+                documents.batch_row(req, ctx, &path, &rel_path, discovered)
+            {
                 capture::batch_file(index.0, &path, "document");
-                let (text, incomplete) =
-                    document_outline_row(req, ctx, input, &path, &rel_path, discovered);
                 writer.content_incomplete |= incomplete;
                 if !writer.push_text(text, Vec::new(), Some(path), None) {
                     break;
@@ -9285,7 +9286,7 @@ impl<T> Boxed for GenericBox<T> { pub fn boxed(&self) {} }
     }
 
     fn inspect_outline_file_content(path: &Path) -> std::io::Result<OutlineFileContentStats> {
-        files_read::inspect(path, None, false, None).map(|(stats, _)| stats)
+        files_read::inspect(path, None, false, None, false).map(|(stats, _)| stats)
     }
 
     #[test]

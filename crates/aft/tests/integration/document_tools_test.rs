@@ -312,7 +312,10 @@ fn document_tools_extract_real_word_powerpoint_and_epub_files() {
         "{folder}"
     );
     assert!(!text.contains("Milestones"), "{folder}");
-    assert!(text.contains("Star atlas"), "{folder}");
+    // Reading a document doesn't give an unindexed folder a file stamp. A
+    // folder outline can identify the format, but must not hash it for a title.
+    assert!(text.contains("atlas.epub  EPUB"), "{folder}");
+    assert!(!text.contains("Star atlas"), "{folder}");
     let array = send(
         json!({"id":"array-doc", "command":"outline", "files":[dir.path().join("slides.pptx"),dir.path().join("atlas.epub")]}),
     );
@@ -321,6 +324,51 @@ fn document_tools_extract_real_word_powerpoint_and_epub_files() {
         text.contains("Milestones") && text.contains("Twilight"),
         "{array}"
     );
+}
+
+#[test]
+fn document_outline_discovery_uses_the_root_list_in_both_folder_views() {
+    use aft_base::native_stat::NativeStat;
+    use aft_documents::Format;
+    use aft_index::document_list::{DocumentIdentity, DocumentList};
+    use aft_store::ContentKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let bytes = slides();
+    let listed = root.join("cached.pptx");
+    std::fs::write(&listed, &bytes).unwrap();
+    std::fs::write(root.join("unlisted.pptx"), &bytes).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, &root, false, &[]);
+    let read = aft.send(&json!({"id":"read-slides", "command":"read", "file":listed}).to_string());
+    assert_eq!(read["kind"], "document", "{read}");
+    let stamp = NativeStat::read(&listed).unwrap();
+    let reusable = stamp.reuse_supported;
+    let mut list = DocumentList::default();
+    list.insert(
+        "cached.pptx".into(),
+        stamp,
+        DocumentIdentity::from_content(Format::PowerPoint, ContentKey::of(&bytes), None),
+    );
+    list.publish(&aft.cache_dir().join("aft"), &root).unwrap();
+
+    for mut request in [json!({"files":true}), json!({})] {
+        request["id"] = json!("outline-documents");
+        request["command"] = json!("outline");
+        request["directory"] = json!(root);
+        let result = aft.send(&request.to_string());
+        assert_eq!(result["success"], true, "{result}");
+        let text = result["text"].as_str().unwrap();
+        for (name, known) in [("cached.pptx", reusable), ("unlisted.pptx", false)] {
+            let row = text
+                .lines()
+                .find(|row| row.contains(name))
+                .unwrap_or_else(|| panic!("missing {name}: {result}"));
+            assert!(row.contains("PowerPoint"), "{result}");
+            assert_eq!(row.contains("1 slide"), known, "{result}");
+        }
+    }
 }
 
 fn xlsx() -> Vec<u8> {
