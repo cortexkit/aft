@@ -174,7 +174,7 @@ pub(super) fn catalog_description_parts(
     Some(&entry(name, variant)?.parts)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(super) fn base_names() -> impl Iterator<Item = &'static str> {
     DEFINITIONS
         .keys()

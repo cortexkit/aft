@@ -539,15 +539,7 @@ jobs:
           folder: linux-dev
 
       - name: Cargo build (debug — needed by plugin e2e tests)
-        # Build all enabled binary targets, including hashline-schema-artifact.
         run: cargo build --features wasm-grammars -p agent-file-tools
-
-      # Compare the committed hashline schema to the Rust generator from the
-      # debug build instead of invoking Cargo again.
-      - name: Native generated-schema byte gate
-        run: bun packages/opencode-plugin/scripts/build-tool-schemas.ts --check
-        env:
-          AFT_HASHLINE_SCHEMA_GENERATOR: ${{ github.workspace }}/target/debug/hashline-schema-artifact
 
       # cortexkit/subconscious is public, so the default job-scoped token can
       # read its pinned release assets, including on fork pull requests.

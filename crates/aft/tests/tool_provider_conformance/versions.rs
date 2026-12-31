@@ -1,6 +1,8 @@
+use aft::subc::manifest::build_manifest;
 use cortexkit_role_tool_provider::catalog::ToolVersion;
 use cortexkit_role_tool_provider_conformance::{MinorVersionProbe, ToolVersionFixture};
 use serde_json::{json, Value};
+use subc_protocol::manifest::ProviderRole;
 
 pub(super) const CASES: [&str; 5] = [
     "tool_versions_older_minor_accepted",
@@ -11,17 +13,19 @@ pub(super) const CASES: [&str; 5] = [
 ];
 
 pub(super) fn fixture() -> ToolVersionFixture {
-    let schemas: Value =
-        serde_json::from_str(include_str!("../../../aft-subc/src/subc_tool_schemas.json")).unwrap();
-    let mut read = schemas["read"].clone();
-    // The generator's description parts are not part of any offered input schema.
-    read.as_object_mut().unwrap().remove("description_parts");
-    let mut older = read.clone();
-    let properties = older["properties"].as_object_mut().unwrap();
-    let path = properties.remove("path").unwrap();
-    properties.insert("filePath".into(), path);
-    older["required"] = json!(["filePath"]);
-    let mut newer = read;
+    // Keep the older argument contract even if the current read schema changes.
+    let older = serde_json::from_str(include_str!("read_v1_0_schema.json")).unwrap();
+    let mut newer = build_manifest()
+        .provides
+        .into_iter()
+        .find_map(|role| match role {
+            ProviderRole::ToolProvider { tools, .. } => tools
+                .into_iter()
+                .find(|tool| tool.name == "read")
+                .map(|tool| tool.schema),
+            _ => None,
+        })
+        .expect("the manifest advertises read");
     newer["properties"]["futureArgument"] = json!({"type":"boolean"});
     ToolVersionFixture {
         tool: "read".into(),

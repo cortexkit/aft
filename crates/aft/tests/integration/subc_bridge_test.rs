@@ -11679,23 +11679,22 @@ async fn drive_module_hello_health_manifest_daemon(input: FakeDaemonInput) {
         })
         .expect("manifest should provide agent tools");
     management_surface::assert_advertised_operations(&hello_body.manifest.provides);
-    let schema_count = serde_json::from_str::<serde_json::Map<String, Value>>(include_str!(
-        "../../../aft-subc/src/subc_tool_schemas.json"
-    ))
-    .expect("embedded subc tool schemas should be a JSON object")
-    .len();
-    // The powershell tool is advertised only where pwsh resolves, so a host
-    // without it serves one tool fewer than the embedded schema artifact.
+    // PowerShell has a base definition but is advertised only where pwsh resolves.
     let pwsh_available = which::which("pwsh").is_ok();
-    assert_eq!(
-        tools.iter().any(|tool| tool.name == "powershell"),
-        pwsh_available,
-        "powershell must be advertised exactly when pwsh is on PATH"
-    );
+    let expected: HashSet<_> = aft::subc::base_tool_definition_names_for_test()
+        .filter(|&name| pwsh_available || name != "powershell")
+        .collect();
     assert_eq!(
         tools.len(),
-        schema_count - usize::from(!pwsh_available),
-        "manifest tool count must match embedded schema key count"
+        expected.len(),
+        "manifest tool count must match the available definition count"
+    );
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<HashSet<_>>(),
+        expected
     );
     for tool in tools {
         assert!(

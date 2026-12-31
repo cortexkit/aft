@@ -207,9 +207,7 @@ pub fn governed_edit_manifest_entry(arm: EditSchemaArm) -> GovernedEditManifestE
 
 /// Serialize both arms into the governed dual-mode artifact document.
 ///
-/// Regeneration of committed `subc_tool_schemas.json` / plugin manifests must
-/// source the hashline arm exclusively from this document. The legacy arm is
-/// included so a single binary can publish either without rebuilding.
+/// The contract tests compare the schemas and dispatch metadata for both arms.
 pub fn regenerate_governed_edit_artifacts() -> Value {
     let legacy = governed_edit_manifest_entry(EditSchemaArm::Legacy);
     let hashline = governed_edit_manifest_entry(EditSchemaArm::Hashline);
