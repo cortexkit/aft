@@ -2563,6 +2563,8 @@ fn offer_with_clock(
                         .clone()
                         .filter(|_| completion)
                     {
+                        // The preview was masked when rendered. Retry the same
+                        // bytes, not a fresh preview under the current daemon.
                         request
                     } else if completion {
                         let policy = crate::bash_background::persistence::RunnerNoticePolicy {
