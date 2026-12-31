@@ -41,7 +41,8 @@ fn native_restart_preview_balanced_without_a_program_start() {
     );
     let layout = resolve_task(&f.storage, SESSION, &id).unwrap();
     let saved = read_task_at(&layout).unwrap();
-    assert!(saved.sandbox_native && saved.detached_output);
+    assert!(saved.sandbox_native);
+    assert!(layout.paths.control_dir.join("output-reader").is_file());
     assert_eq!(saved.program_door_results, Some(Vec::new()));
     wait_for("first output", || {
         fs::metadata(&layout.paths.stdout).is_ok_and(|file| file.len() > 0)
