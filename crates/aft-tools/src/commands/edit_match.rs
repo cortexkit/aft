@@ -257,10 +257,17 @@ fn handle_append_with_open(
     let existed = version.exists();
     edit::mutation::before_check(path.as_path());
     let file_locks = edit::mutation::lock_files(&[path.as_path()]);
-    if let Err(error) = version
-        .check(path.as_path())
-        .and_then(|()| version.require_text(path.as_path()))
-    {
+    if let Err(error) = version.check(path.as_path()).and_then(|()| {
+        // Nobody can look into a file that may only be written, such as some logs.
+        // An append leaves its bytes as they are.
+        let write_only = edit::mutation::read_regular(path.as_path())
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+        if write_only {
+            Ok(())
+        } else {
+            version.require_text(path.as_path())
+        }
+    }) {
         return Response::from_error(&req.id, &error);
     }
 
