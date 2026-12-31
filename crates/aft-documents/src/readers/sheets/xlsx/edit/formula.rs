@@ -1,6 +1,6 @@
 //! Check and spell a new formula as a worksheet expression before writing it.
 
-mod functions;
+pub(super) mod functions;
 mod lex;
 mod shape;
 
@@ -95,6 +95,7 @@ impl<'a> Validator<'a> {
             at,
             index: 0,
             names: Vec::new(),
+            binding: false,
         };
         let value = parser.expression(0, true, false, depth)?;
         if parser.peek().is_some() {
@@ -138,6 +139,7 @@ struct Parser<'a, 'b> {
     at: CellId,
     index: usize,
     names: Rewrites,
+    binding: bool,
 }
 
 impl<'b> Parser<'_, 'b> {
@@ -292,6 +294,8 @@ impl<'b> Parser<'_, 'b> {
         let builtin = functions::lookup(name);
         let stored = if let Some(function) = builtin {
             Some(format!("{}{}", function.prefix, function.name))
+        } else if self.binding {
+            None
         } else {
             self.env
                 .custom_call(name, self.at)
@@ -308,6 +312,22 @@ impl<'b> Parser<'_, 'b> {
         if let Some(stored) = stored.filter(|stored| stored != token.text) {
             self.names.push((token.range(), stored));
         }
+        // LET/LAMBDA bind names locally. Parse their expressions before
+        // rejecting the whole call; those names aren't workbook names.
+        let binding = self.binding;
+        self.binding |= matches!(name, "LET" | "LAMBDA");
+        let arguments = self.arguments(name, depth);
+        self.binding = binding;
+        let arguments = arguments?;
+        if builtin.is_some_and(|function| !function.permits(arguments.len())) {
+            return Err(Problem::Syntax(
+                "the function has the wrong number of arguments",
+            ));
+        }
+        shape::call(name, builtin.is_some(), &arguments).map_err(|_| Problem::Shape)
+    }
+
+    fn arguments(&mut self, name: &str, depth: usize) -> Result<Vec<Value>, Problem> {
         self.require("(", "an opening parenthesis is missing")?;
         let mut arguments = Vec::new();
         if !self.eat(")") {
@@ -332,12 +352,7 @@ impl<'b> Parser<'_, 'b> {
                 }
             }
         }
-        if builtin.is_some_and(|function| !function.permits(arguments.len())) {
-            return Err(Problem::Syntax(
-                "the function has the wrong number of arguments",
-            ));
-        }
-        shape::call(name, builtin.is_some(), &arguments).map_err(|_| Problem::Shape)
+        Ok(arguments)
     }
 
     fn array(&mut self) -> Result<Value, Problem> {
@@ -487,8 +502,13 @@ impl<'b> Parser<'_, 'b> {
                         .parse(source, (tab, self.at.1), depth + 1)
                         .map(|(value, _)| value);
                 }
-                self.table(Some(token.text), "[#Data]")
-                    .map_err(|_| Problem::Syntax("the name isn't defined in this workbook"))
+                self.table(Some(token.text), "[#Data]").or_else(|_| {
+                    if self.binding {
+                        Ok(Value::SCALAR)
+                    } else {
+                        Err(Problem::Syntax("the name isn't defined in this workbook"))
+                    }
+                })
             }
             _ => Err(Problem::Syntax("a value or cell reference is missing")),
         }

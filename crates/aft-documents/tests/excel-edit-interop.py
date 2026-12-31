@@ -10,6 +10,7 @@ import argparse
 import csv
 import datetime
 import json
+import re
 import subprocess
 import tempfile
 from decimal import Decimal, InvalidOperation
@@ -24,10 +25,8 @@ def openpyxl_values(source, planned):
     differences = []
     try:
         for sheet, cells in planned.items():
-            for address, (expected, _) in cells.items():
-                actual = workbook[sheet][address].value
-                if isinstance(actual, datetime.datetime):
-                    actual = actual.date().isoformat()
+            for address, (expected, *_) in cells.items():
+                actual = normalize_temporal(workbook[sheet][address].value)
                 if actual != expected or isinstance(actual, bool) != isinstance(expected, bool):
                     differences.append(f"{sheet}!{address}: {actual!r}, expected {expected!r}")
     finally:
@@ -35,7 +34,27 @@ def openpyxl_values(source, planned):
     return differences
 
 
-def calc_values(source, planned, scratch):
+def normalize_temporal(value):
+    if isinstance(value, datetime.datetime):
+        return value.isoformat(sep=" ", timespec="seconds") if value.time() != datetime.time() else value.date().isoformat()
+    if isinstance(value, datetime.time):
+        return value.isoformat(timespec="seconds")
+    if isinstance(value, datetime.timedelta):
+        hours, remainder = divmod(round(value.total_seconds()), 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"{hours}:{minutes:02}:{seconds:02}"
+    return value
+
+
+def calc_version():
+    version = subprocess.run(["soffice", "--version"], check=True, timeout=30, capture_output=True, text=True).stdout
+    installed = re.search(r"LibreOffice\s+(\d+)\.(\d+)", version)
+    if not installed:
+        raise SystemExit("Could not read the LibreOffice version.")
+    return tuple(map(int, installed.groups()))
+
+
+def calc_values(source, planned, scratch, version):
     # Export every sheet as a separate UTF-8 CSV using calculated values, not formulas.
     subprocess.run(
         [
@@ -53,6 +72,7 @@ def calc_values(source, planned, scratch):
         capture_output=True,
     )
     differences = []
+    stored_only = 0
     for sheet, cells in planned.items():
         export = scratch / f"{source.stem}-{sheet}.csv"
         if not export.is_file() and len(planned) == 1:
@@ -62,12 +82,17 @@ def calc_values(source, planned, scratch):
             continue
         with export.open(encoding="utf-8-sig", newline="") as handle:
             rows = list(csv.reader(handle))
-        for address, (_, expected) in cells.items():
+        for address, (_, expected, *minimum) in cells.items():
+            # XLOOKUP first shipped in Calc 24.8. The openpyxl check always
+            # checks the formula, even when this version can't calculate it.
+            if minimum and version < tuple(minimum[0]):
+                stored_only += 1
+                continue
             row, col = coordinate_to_tuple(address)
             actual = rows[row - 1][col - 1] if row <= len(rows) and col <= len(rows[row - 1]) else ""
             if not matches_csv(actual, expected):
                 differences.append(f"{sheet}!{address}: {actual!r}, expected {expected!r}")
-    return differences
+    return differences, stored_only
 
 
 def matches_csv(actual, expected):
@@ -90,6 +115,7 @@ def main():
     planned = json.loads((folder / "expected.json").read_text(encoding="utf-8"))
     if not planned:
         raise SystemExit("No workbooks to check.")
+    version = calc_version()
     failures = []
     print("File | openpyxl values and formulas | LibreOffice calculated CSV", flush=True)
     print("--- | --- | ---", flush=True)
@@ -97,8 +123,11 @@ def main():
         source = folder / filename
         direct = openpyxl_values(source, cells)
         with tempfile.TemporaryDirectory(prefix="excel-edit-interop-", dir=folder) as temp:
-            calc = calc_values(source, cells, Path(temp))
-        print(f"{filename} | {'DIFFERS' if direct else 'matches'} | {'DIFFERS' if calc else 'matches'}", flush=True)
+            calc, stored_only = calc_values(source, cells, Path(temp), version)
+        calc_status = "DIFFERS" if calc else "matches"
+        if stored_only:
+            calc_status += f" ({stored_only} checked as a stored formula only)"
+        print(f"{filename} | {'DIFFERS' if direct else 'matches'} | {calc_status}", flush=True)
         failures.extend(f"{filename} ({reader}): {message}" for reader, results in (("openpyxl", direct), ("LibreOffice", calc)) for message in results)
     if failures:
         raise SystemExit("\n".join(failures))

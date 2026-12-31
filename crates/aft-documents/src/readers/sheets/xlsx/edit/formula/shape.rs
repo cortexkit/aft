@@ -137,7 +137,8 @@ pub(super) fn call(name: &str, builtin: bool, args: &[Value]) -> Result<Value, (
         | "MAP" | "RANDARRAY" | "SCAN" | "TAKE" | "TEXTSPLIT" | "TOCOL" | "TOROW" | "VSTACK"
         | "WRAPCOLS" | "WRAPROWS" | "ANCHORARRAY" | "FREQUENCY" | "LINEST" | "LOGEST" | "TREND"
         | "GROWTH" | "MINVERSE" | "MMULT" | "MODE.MULT" | "MUNIT" | "TRANSPOSE" | "FILTERXML"
-        | "PY" | "PQSOURCE" | "COPILOT" | "STOCKHISTORY" => Err(()),
+        | "PY" | "PQSOURCE" | "COPILOT" | "STOCKHISTORY" | "GROUPBY" | "PIVOTBY" | "IMPORTCSV"
+        | "IMPORTTEXT" | "REGEXEXTRACT" | "TRIMRANGE" | "REDUCE" | "SINGLE" => Err(()),
         "SUM" | "SUMPRODUCT" | "AVERAGE" | "AVERAGEA" | "AVEDEV" | "COUNT" | "COUNTA"
         | "COUNTBLANK" | "MIN" | "MAX" | "MINA" | "MAXA" | "MEDIAN" | "PRODUCT" | "SUMSQ"
         | "AND" | "OR" | "XOR" | "GEOMEAN" | "HARMEAN" | "DEVSQ" | "KURT" | "SKEW" | "SKEW.P"
@@ -145,12 +146,20 @@ pub(super) fn call(name: &str, builtin: bool, args: &[Value]) -> Result<Value, (
         | "STDEVPA" | "VAR" | "VAR.S" | "VAR.P" | "VARA" | "VARP" | "VARPA" | "ROWS"
         | "COLUMNS" | "AREAS" | "SUMXMY2" | "SUMX2MY2" | "SUMX2PY2" | "CORREL" | "COVAR"
         | "COVARIANCE.P" | "COVARIANCE.S" | "PEARSON" | "RSQ" | "SLOPE" | "INTERCEPT" | "STEYX"
-        | "CONCAT" | "NPV" => {
+        | "CONCAT" | "NPV" | "PERCENTOF" => {
             // These are scalar reductions with range arguments. NPV's first
             // argument is a rate, not part of the list of cash flows.
             if name == "NPV" {
                 at(args, 0).scalar()?;
             }
+            Ok(Value::SCALAR)
+        }
+        "ARRAYTOTEXT" | "XNPV" | "IRR" | "XIRR" | "MIRR" => {
+            scalar_except(args, |i| match name {
+                "ARRAYTOTEXT" | "IRR" | "MIRR" => i == 0,
+                "XIRR" => i < 2,
+                _ => (1..=2).contains(&i),
+            })?;
             Ok(Value::SCALAR)
         }
         "SUMIF" | "AVERAGEIF" | "COUNTIF" => {
@@ -177,6 +186,9 @@ pub(super) fn call(name: &str, builtin: bool, args: &[Value]) -> Result<Value, (
             let search = at(args, 1).shape;
             let answer = at(args, 2).shape;
             if !vector(search) || !vector(answer) {
+                return Err(());
+            }
+            if !search.multiple() && answer.multiple() {
                 return Err(());
             }
             if let (Shape::Grid(rows, cols), Shape::Grid(ret_rows, ret_cols)) = (search, answer) {

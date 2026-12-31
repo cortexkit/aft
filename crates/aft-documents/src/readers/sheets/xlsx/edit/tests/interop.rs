@@ -60,9 +60,77 @@ fn excel_edit_interop_generate() {
         std::fs::write(directory.join(&filename), result.bytes).unwrap();
         expected[filename] = serde_json::json!({"Dates": {"A1": ["2027-03-01", "2027-03-01"], "B1": ["=DAY(A1)", 1]}});
     }
+    let formulas = edit_formulas();
+    std::fs::write(directory.join("formulas.xlsx"), formulas.bytes).unwrap();
+    expected["formulas.xlsx"] = serde_json::json!({
+        "Formula examples": {
+            "C1": ["=_xlfn.XLOOKUP(3,A1:A3,B1:B3)", 7, [24, 8]],
+            "D1": ["=SUMIFS(B1:B3,A1:A3,\">=3\")", 16],
+            "E1": ["=IFERROR(VLOOKUP(99,A1:B3,2,FALSE),\"\")", ""],
+            "F1": ["=25%*B3", 2.25],
+            "G1": ["=\"She said \"\"yes\"\"\"", "She said \"yes\""],
+            "H1": ["=SUM(Sales[Amount])", 7],
+            "I1": ["=SUMPRODUCT(A1:A3*B1:B3)", 67],
+        },
+        "Budget": {"A2": ["Pencil", "Pencil"], "B2": [7, 7]},
+    });
+    let entries = edit_entries();
+    std::fs::write(directory.join("entries.xlsx"), entries.bytes).unwrap();
+    expected["entries.xlsx"] = serde_json::json!({
+        "Entry examples": {
+            "A1": ["00123", "00123"], "B1": ["1234567890123456", "1234567890123456"],
+            "C1": ["67890", "67890"], "D1": ["2027-04-03 10:30:15", "2027-04-03 10:30:15"],
+            "E1": ["10:30:00", "10:30:00"], "F1": ["112:05:30", "112:05:30"],
+        }
+    });
     std::fs::write(
         directory.join("expected.json"),
         serde_json::to_string_pretty(&expected).unwrap(),
     )
     .unwrap();
+}
+
+fn edit_formulas() -> EditedDocument {
+    let table = rules::sales(false);
+    let table_xml = part(&table, "xl/tables/table1.xml");
+    let table_rels = part(&table, "xl/worksheets/_rels/sheet1.xml.rels");
+    let style = part(&table, STYLES);
+    let budget = part(&table, SHEET);
+    let budget = budget
+        .split_once('>')
+        .unwrap()
+        .1
+        .strip_suffix("</worksheet>")
+        .unwrap();
+    let outputs = (2..=8)
+        .map(|col| format!("<c r='{}'><v>0</v></c>", address((0, col))))
+        .collect::<String>();
+    let examples = format!("<sheetData><row r='1'><c r='A1'><v>2</v></c><c r='B1'><v>5</v></c>{outputs}</row><row r='2'><c r='A2'><v>3</v></c><c r='B2'><v>7</v></c></row><row r='3'><c r='A3'><v>4</v></c><c r='B3'><v>9</v></c></row></sheetData>");
+    let bytes = workbook(
+        &[("Budget", budget), ("Formula examples", &examples)],
+        "",
+        &[
+            ("xl/tables/table1.xml", "", &table_xml),
+            ("xl/worksheets/_rels/sheet1.xml.rels", "", &table_rels),
+            (STYLES, "styles", &style),
+        ],
+    );
+    let edit = r#"| 1 | 2 | 5 | =XLOOKUP(3,A1:A3,B1:B3) | =SUMIFS(B1:B3,A1:A3,">=3") | =IFERROR(VLOOKUP(99,A1:B3,2,FALSE),"") | =25%*B3 | ="She said ""yes""" | =SUM(Sales[Amount]) | =SUMPRODUCT(A1:A3*B1:B3) |"#;
+    rules::edit_value(&bytes, "| 1 | 2 | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |", edit).unwrap()
+}
+
+fn edit_entries() -> EditedDocument {
+    let styles = rules::styles(
+        "<numFmts count='3'><numFmt numFmtId='164' formatCode='yyyy-mm-dd hh:mm:ss'/><numFmt numFmtId='165' formatCode='hh:mm:ss'/><numFmt numFmtId='166' formatCode='[hh]:mm:ss'/></numFmts>",
+        "<xf numFmtId='49'/><xf numFmtId='164'/><xf numFmtId='165'/><xf numFmtId='166'/>",
+    );
+    let data = "<sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>00456</t></is></c><c r='B1'><v>1</v></c><c r='C1' s='1'><v>1</v></c><c r='D1' s='2'><v>45000</v></c><c r='E1' s='3'><v>0.5</v></c><c r='F1' s='4'><v>1</v></c></row></sheetData>";
+    let bytes = workbook(
+        &[("Entry examples", data)],
+        "",
+        &[(STYLES, "styles", &styles)],
+    );
+    edit(&bytes, |text| text.lines().map(|line| if line.starts_with("| 1 |") {
+        "| 1 | 00123 | 1234567890123456 | 67890 | 2027-04-03 10:30:15 | 10:30 | 112:05:30 |\n".to_owned()
+    } else { format!("{line}\n") }).collect()).unwrap()
 }

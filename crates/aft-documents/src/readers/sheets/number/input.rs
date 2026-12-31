@@ -264,35 +264,42 @@ fn time_entry(text: &str, kind: TimeStyle, epoch: bool) -> Option<f64> {
 }
 
 fn clock(text: &str, elapsed: Option<char>) -> Option<f64> {
-    let part = |value: &str, width, max| -> Option<u32> {
-        if value.len() > width || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        value.parse().ok().filter(|&value| value <= max)
-    };
     let (first, rest) = match text.split_once(':') {
         Some(pair) => pair,
         None if elapsed == Some('s') => {
-            return Some(f64::from(part(text, 9, 255_611_376)?) / 86400.0)
+            return Some(f64::from(clock_part(text, 10, u32::MAX)?) / 86400.0)
         }
         None => return None,
     };
     let (second, third) = rest
         .split_once(':')
         .map_or((rest, None), |(m, s)| (m, Some(s)));
-    let second = part(second, 2, 59)?;
+    let short = |value: &str| {
+        if value.len() != 2 {
+            return None;
+        }
+        clock_part(value, 2, 59)
+    };
+    let second = short(second)?;
     let seconds = if elapsed == Some('m') && third.is_none() {
-        f64::from(part(first, 9, 4_260_189)? * 60 + second)
+        f64::from(clock_part(first, 10, u32::MAX)?) * 60.0 + f64::from(second)
     } else {
         let hours = if elapsed.is_some() {
-            part(first, 8, 71_003_160)?
+            clock_part(first, 10, u32::MAX)?
         } else {
-            part(first, 2, 23)?
+            clock_part(first, 2, 23)?
         };
-        let seconds = third.map_or(Some(0), |value| part(value, 2, 59))?;
+        let seconds = third.map_or(Some(0), short)?;
         f64::from(hours) * 3600.0 + f64::from(second * 60 + seconds)
     };
     Some(seconds / 86400.0)
+}
+
+fn clock_part(value: &str, width: usize, max: u32) -> Option<u32> {
+    if value.len() > width || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().filter(|&value| value <= max)
 }
 
 fn iso(text: &str) -> Option<(u32, u32, u32)> {

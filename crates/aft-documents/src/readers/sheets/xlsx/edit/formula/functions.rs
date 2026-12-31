@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy)]
-pub(super) struct Function {
+pub(in crate::readers::sheets::xlsx::edit) struct Function {
     pub name: &'static str,
     pub prefix: &'static str,
     counts: &'static str,
@@ -20,7 +20,7 @@ impl Function {
     }
 }
 
-pub(super) fn lookup(name: &str) -> Option<Function> {
+pub(in crate::readers::sheets::xlsx::edit) fn lookup(name: &str) -> Option<Function> {
     static FUNCTIONS: OnceLock<HashMap<&'static str, Function>> = OnceLock::new();
     FUNCTIONS
         .get_or_init(|| {
@@ -47,7 +47,7 @@ pub(super) fn lookup(name: &str) -> Option<Function> {
         .copied()
 }
 
-pub(super) fn without_prefix(name: &str) -> &str {
+pub(in crate::readers::sheets::xlsx::edit) fn without_prefix(name: &str) -> &str {
     name.strip_prefix("_XLFN._XLWS.")
         .or_else(|| name.strip_prefix("_XLFN."))
         .unwrap_or(name)

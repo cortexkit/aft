@@ -424,6 +424,7 @@ pub(super) fn builtin(id: u32) -> Option<&'static str> {
         45 => "mm:ss",
         46 => "[h]:mm:ss",
         47 => "mm:ss.0",
+        49 => "@",
         _ => return None,
     })
 }

@@ -4,6 +4,7 @@ use ::zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 use super::*;
 
+mod entry;
 mod interop;
 mod preservation;
 mod rules;
