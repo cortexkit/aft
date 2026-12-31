@@ -9846,6 +9846,7 @@ async fn drive_pending_bind_health_daemon(input: FakeDaemonInput) {
         }),
     )
     .await;
+    service_peer::serve_project_config(&mut stream).await;
     state.wait_until("pending bind configure started", |inner| {
         inner.slow_configure_started > started_before
     });
@@ -10617,7 +10618,6 @@ async fn send_route_bind_with_harness_session_principal_and_doc_epoch(
     principal: Option<Principal>,
     mut doc: Value,
 ) {
-    let consumer_capabilities: Option<Vec<String>> = None;
     if doc
         .as_object_mut()
         .and_then(|doc| doc.remove("subc_test_slow_configure"))
@@ -10644,7 +10644,7 @@ async fn send_route_bind_with_harness_session_principal_and_doc_epoch(
             },
             identity: BindIdentity::new(harness.to_string(), session.to_string()),
             principal,
-            consumer_capabilities,
+            consumer_capabilities: None,
             admission_facts: Default::default(),
             scope: None,
             role_versions: None,

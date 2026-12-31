@@ -2251,6 +2251,9 @@ pub(super) fn start_io(
         loop {
             match read_frame(&mut read_half).await {
                 Ok(Some(frame)) => {
+                    if peer.lock().unwrap().cancel_watch(&frame) {
+                        continue;
+                    }
                     let reply = peer.lock().unwrap().response(&frame);
                     if let Some(reply) = reply {
                         if !replies.upgrade().is_some_and(|tx| tx.send(reply).is_ok()) {

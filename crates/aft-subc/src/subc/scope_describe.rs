@@ -1569,6 +1569,10 @@ mod tests {
         frame: crate::subc::wire::WriterFrame,
         pending: &readiness::PendingControlReplies,
     ) -> Option<crate::subc::wire::WriterFrame> {
+        if frame.header.ty == FrameType::Cancel && frame.header.channel == 0 {
+            // An epoch change cancels the previous scope-watch stream.
+            return None;
+        }
         if let Some(reply) = crate::service_startup::ServiceResponder::default()
             .with_scope_watch_exhausted()
             .response(&frame, &["scope.describe"])

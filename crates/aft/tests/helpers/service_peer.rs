@@ -25,6 +25,10 @@ impl Peer {
         let manual: Vec<_> = self.manual_ops.iter().map(String::as_str).collect();
         self.responder.response(frame, &manual)
     }
+
+    pub(crate) fn cancel_watch(&mut self, frame: &Frame) -> bool {
+        self.responder.cancel_watch(frame)
+    }
 }
 
 // Socket fixtures run on their own current-thread runtimes. Key by the remote
@@ -72,6 +76,9 @@ pub(crate) async fn read_service_frame(
     stream: &mut TcpStream,
 ) -> Result<Option<Frame>, FrameIoError> {
     while let Some(frame) = read_frame(stream).await? {
+        if with_peer(stream, |peer| peer.cancel_watch(&frame)) == Some(true) {
+            continue;
+        }
         let response = with_peer(stream, |peer| peer.response(&frame)).flatten();
         if let Some(response) = response {
             write_frame(stream, &response).await?;
@@ -80,6 +87,36 @@ pub(crate) async fn read_service_frame(
         }
     }
     Ok(None)
+}
+
+/// A driver that waits for configure to enter a gate must first let a deferred
+/// bind fetch its settings view.
+pub(crate) async fn serve_project_config(stream: &mut TcpStream) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let frame = read_frame(stream)
+                .await
+                .unwrap()
+                .expect("project config request");
+            if frame.header.ty == FrameType::Push
+                || with_peer(stream, |peer| peer.cancel_watch(&frame)) == Some(true)
+            {
+                continue;
+            }
+            let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+            let reply = with_peer(stream, |peer| peer.response(&frame))
+                .flatten()
+                .unwrap_or_else(|| {
+                    panic!("expected a service request before configure, got {body}")
+                });
+            write_frame(stream, &reply).await.unwrap();
+            if body["op"] == "config.get" && body["project_id"].is_string() {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("module did not request its project settings");
 }
 
 fn with_peer<T>(stream: &TcpStream, visit: impl FnOnce(&mut Peer) -> T) -> Option<T> {

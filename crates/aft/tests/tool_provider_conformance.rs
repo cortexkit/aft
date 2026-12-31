@@ -827,6 +827,7 @@ fn spawn_reader(
                     continue;
                 }
                 FrameType::Push => continue,
+                FrameType::Cancel if wire.service.lock().unwrap().cancel_watch(&frame) => continue,
                 FrameType::Request if frame.header.channel == 0 => {
                     let reply = wire.service.lock().unwrap().response(&frame, &[]).unwrap();
                     if let Err(error) = wire.send(&reply).await {

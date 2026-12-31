@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -15,6 +15,7 @@ pub struct ServiceResponder {
     user_file: Option<PathBuf>,
     settings_approval: bool,
     scope_watch_exhausted: bool,
+    watches: HashSet<u64>,
     project_files: HashMap<String, PathBuf>,
     scopes: Vec<ScopeStamp>,
 }
@@ -69,6 +70,9 @@ impl ServiceResponder {
         if manual_ops.contains(&op) {
             return None;
         }
+        if matches!(op, "config.watch" | "scope.watch") {
+            self.watches.insert(request.header.corr);
+        }
         let (kind, body) = match op {
             "config.declare" => {
                 self.user_file = Some(PathBuf::from(
@@ -79,6 +83,20 @@ impl ServiceResponder {
                 (FrameType::Response, json!({"op": op}))
             }
             "config.get" => self.config_get(body),
+            "config.modules" => (
+                FrameType::Response,
+                json!({"op": op, "stamped": self.settings_approval, "modules": [
+                    {"module_id": "aft", "gated": self.settings_approval}
+                ]}),
+            ),
+            "config.status" => {
+                let mut status = subc_control::config::ConfigStatus::default();
+                status.approval = Some(subc_control::config::ConfigApproval::new(
+                    self.settings_approval,
+                    None,
+                ));
+                (FrameType::Response, json!({"op": op, "status": status}))
+            }
             "config.watch" => (
                 FrameType::StreamData,
                 json!({"op": op, "event": "resync", "stamped": self.settings_approval, "modules": []}),
@@ -107,6 +125,14 @@ impl ServiceResponder {
             )
             .expect("fixture service reply frame"),
         )
+    }
+
+    /// Consume cancellation of a watch answered by this responder. Cancellations
+    /// for other streams remain visible to the test that owns those streams.
+    pub fn cancel_watch(&mut self, frame: &Frame) -> bool {
+        frame.header.ty == FrameType::Cancel
+            && frame.header.channel == 0
+            && self.watches.remove(&frame.header.corr)
     }
 
     fn config_get(&self, body: Value) -> (FrameType, Value) {
@@ -257,7 +283,7 @@ mod tests {
         let owner = json!({"kind":"reserved","module_id":"test-owner"});
         service.observe_bind(&json!({"op":"route.bind","scope":{
             "owner":owner,"ref":"chat","scope_epoch":3,"kind":"head",
-            "project_id":"project","workdir":project.path(),
+            "project_id":"project","workdir":project.path(),"owner_authorized":true,
         }}));
 
         let get = service
@@ -267,6 +293,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(get.header.corr, 42);
+        assert_eq!(
+            get.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&get.body)
+        );
         let view = serde_json::from_slice::<ConfigGetReply>(&get.body)
             .unwrap()
             .active
