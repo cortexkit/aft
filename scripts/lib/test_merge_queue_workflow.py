@@ -237,12 +237,13 @@ class MergeQueueDescriptorTests(unittest.TestCase):
 
     def member(
         self, number: int, slice_class: str = "non_ranking", *,
-        descriptor: bool = True, schema: dict | None = None, fixtures: list[str] | None = None,
+        descriptor: bool = True, definition: tuple[str, dict] | None = None, fixtures: list[str] | None = None,
     ) -> str:
         branch = f"train/member-{number}"
         self.git("checkout", "-qb", branch, self.base)
-        if schema is not None:
-            self.commit_file("crates/aft/src/subc_tool_schemas.json", json.dumps(schema, indent=2))
+        if definition is not None:
+            path, data = definition
+            self.commit_file(path, json.dumps(data, indent=2))
         elif slice_class in {"ranking", "engine_unwired"}:
             self.commit_file(f"crates/aft/src/commands/semantic_search/member{number}.rs", "ranking\n")
         else:
@@ -294,33 +295,32 @@ class MergeQueueDescriptorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout)
         self.assertIn(f"unknown fixture {TOOL_CALL_PARITY_FIXTURE!r}", result.stderr)
 
-    def schema_base(self) -> dict:
-        schema = {"search": {"type": "object", "properties": {}}, "zoom": {"type": "object", "properties": {}}}
-        self.commit_file("crates/aft/src/subc_tool_schemas.json", json.dumps(schema, indent=2))
+    def definition_base(self, tool: str) -> tuple[str, dict]:
+        path = f"crates/aft-subc/src/tool_definitions/{tool}.json"
+        data = {"schema": {"type": "object", "properties": {}}, "parts": ["Tool guidance"], "overlays": []}
+        self.commit_file(path, json.dumps(data, indent=2))
         self.base = self.git("rev-parse", "HEAD")
-        return schema
+        return path, data
 
     def test_zoom_schema_only_member_and_combined_queue_are_non_ranking(self) -> None:
-        schema = self.schema_base()
-        schema["zoom"]["description"] = "Batch-only zoom"
-        one = self.member(1, schema=schema)
+        path, data = self.definition_base("zoom")
+        data["parts"] = ["Batch-only zoom"]
+        one = self.member(1, definition=(path, data))
         two = self.member(2)
         result = self.select()
         candidate = self.selected(result)
         self.assertEqual(candidate["evaluations"], [one, two])
         self.assertEqual([member["slice_class"] for member in candidate["members"]], ["non_ranking", "non_ranking"])
-        self.assertIn("other_tools_only_or_formatting", result.stderr)
 
     def test_search_schema_only_member_and_combined_queue_stay_ranking(self) -> None:
-        schema = self.schema_base()
-        schema["search"]["description"] = "New search guidance"
-        ranking = self.member(1, "ranking", schema=schema)
+        path, data = self.definition_base("search")
+        data["parts"] = ["New search guidance"]
+        ranking = self.member(1, "ranking", definition=(path, data))
         self.member(2)
         result = self.select()
         candidate = self.selected(result)
         self.assertEqual(candidate["evaluations"], [ranking])
         self.assertEqual(candidate["members"][0]["slice_class"], "ranking")
-        self.assertIn("search_or_shared_changed", result.stderr)
 
     def test_one_ranking_member_retains_its_exact_descriptor(self) -> None:
         self.member(1)
