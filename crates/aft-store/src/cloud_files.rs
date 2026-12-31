@@ -55,11 +55,19 @@ pub mod test_support {
 
     static CLOUD_ONLY: LazyLock<Mutex<BTreeSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
-    /// Marks a fixture path for all threads until the guard is dropped.
+    /// One spelling per file: on Windows a walk may name a fixture by its long
+    /// path while the test holds the short one, and a Mac has two names for its
+    /// temporary folder.
+    fn one_spelling(path: &Path) -> PathBuf {
+        path.canonicalize().unwrap_or_else(|_| path.to_owned())
+    }
+
+    /// Marks a fixture file for all threads until the guard is dropped.
     #[must_use]
     pub fn mark_cloud_only(path: &Path) -> CloudOnly {
-        assert!(CLOUD_ONLY.lock().unwrap().insert(path.to_owned()));
-        CloudOnly(path.to_owned())
+        let path = one_spelling(path);
+        assert!(CLOUD_ONLY.lock().unwrap().insert(path.clone()));
+        CloudOnly(path)
     }
 
     #[derive(Debug)]
@@ -72,7 +80,8 @@ pub mod test_support {
     }
 
     pub(super) fn is_cloud_only(path: &Path) -> bool {
-        CLOUD_ONLY.lock().unwrap().contains(path)
+        let marked = CLOUD_ONLY.lock().unwrap();
+        !marked.is_empty() && marked.contains(&one_spelling(path))
     }
 }
 

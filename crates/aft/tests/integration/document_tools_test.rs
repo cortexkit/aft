@@ -157,6 +157,44 @@ fn document_grep_in_git_requires_a_named_extension_and_verifies_pdf_magic() {
     );
 }
 
+/// The OpenCode 2 end-to-end matrix (`tests/docker/opencode2/scenarios/grep`)
+/// expects exactly these lines for the same files.
+#[test]
+fn document_grep_names_five_broken_documents_and_counts_the_rest() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(".git")).unwrap();
+    let folder = root.path().join("document-errors");
+    std::fs::create_dir(&folder).unwrap();
+    for index in 1..=6 {
+        let cut_off = format!("PK\u{3}\u{4}cut off {index}");
+        std::fs::write(folder.join(format!("broken-{index}.docx")), cut_off).unwrap();
+    }
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root.path(), false, &[]);
+    let reply = grep(
+        &mut aft,
+        "documentErrors ScenarioMarker",
+        json!({"path": folder, "include": "*.docx"}),
+    );
+    let text = reply["text"].as_str().unwrap();
+    let lines = text.lines().collect::<Vec<_>>();
+    let start = lines
+        .iter()
+        .position(|line| *line == "Couldn't search these documents:")
+        .unwrap_or_else(|| panic!("{reply}"));
+    for line in &lines[start + 1..start + 6] {
+        let (file, reason) = line.split_once(": ").unwrap();
+        assert!(file.starts_with("document-errors/broken-"), "{reply}");
+        assert_eq!(
+            reason,
+            "The file is damaged or incomplete, so AFT can't read its text."
+        );
+    }
+    assert_eq!(lines[start + 6], "and 1 more");
+    assert_eq!(reply["documents_unreadable"], 6);
+    assert!(!text.contains("shown 5 of 6"), "{reply}");
+}
+
 #[test]
 fn document_tools_extract_pdf_text_and_identify_its_page() {
     let root = tempfile::tempdir().unwrap();
