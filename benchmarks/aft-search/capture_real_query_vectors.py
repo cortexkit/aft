@@ -25,6 +25,7 @@ from pathlib import Path
 
 from embedding_fixture_server import Server
 from minilm_embedder import MODEL_ID, MiniLmEmbedder
+from measurement_binary import ensure_binary
 from run_real_query import (
     DEFAULT_BINARY,
     FIXTURE_PROVIDER_MODEL,
@@ -57,8 +58,7 @@ def run(args: argparse.Namespace) -> int:
     output = Path(args.output).resolve()
     query_texts = {str(row["query"]) for row in rows}
     binary = Path(args.binary).resolve()
-    if not binary.is_file():
-        raise InputFault(f"aft_binary_missing:{binary}")
+    ensure_binary(binary)
     embedder = MiniLmEmbedder()
     vectors: dict[str, list[float]] = {}
 

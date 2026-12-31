@@ -1,10 +1,9 @@
 #![cfg(unix)]
 
-//! Cross-language parity gate for subc native responses -> agent-facing text.
+//! Agent-facing text from native subc replies.
 //!
-//! Feeds the golden fixtures captured from the current TypeScript OpenCode tool
-//! wrappers (`scripts/capture-subc-parity.ts`) through `aft::subc_format` and
-//! asserts the rendered text matches byte-for-byte.
+//! Feeds frozen OpenCode fixtures through `aft::subc_format` and checks
+//! the rendered text byte-for-byte.
 
 use std::fs;
 use std::path::{Path, PathBuf};

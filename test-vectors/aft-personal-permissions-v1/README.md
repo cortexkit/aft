@@ -3,6 +3,8 @@
 These are frozen AFT 0.82.0 recordings from OpenCode and Pi tool registrations
 with a fake host and a real AFT binary. Paths use `/harness-fixture` for the
 project and `/harness-outside` for the neighbouring checkout.
+The recorded JSON is the version at commit
+`8d2242dfdb565feec578082cc471ed2d8a7b1250`. There is no live recorder.
 
 - Each `opencode/*.json` file records the permission arguments for the named
   case, including the OpenCode 2 `shell` action. Rust replays these files in

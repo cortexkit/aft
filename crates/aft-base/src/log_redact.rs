@@ -5,10 +5,8 @@
 //! bound for the log file passes through [`aft_redactor`] once before it is
 //! written (see `logging::TeeWriter`).
 //!
-//! Shared token and URL patterns are also exercised by the CLI sanitizer in
-//! `packages/aft-cli/src/lib/sanitize.ts` through
-//! `tests/fixtures/log_redaction_cases.json`. The durable sink additionally masks
-//! contextual secret fields and private-key records before shortening them.
+//! The durable sink also masks contextual secret fields and private-key
+//! records before shortening them.
 //!
 //! What is masked:
 //! - known service tokens and keys, JWTs, AWS access key IDs, and
@@ -31,9 +29,9 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex, Replacer};
 
-/// Replacement for a token-shaped secret. Matches the CLI sanitizer.
+/// Replacement for a token-shaped secret.
 pub const SECRET_PLACEHOLDER: &str = "<REDACTED_SECRET>";
-/// Replacement for URL userinfo. Matches the CLI sanitizer.
+/// Replacement for URL userinfo.
 pub const URL_CREDENTIAL_PLACEHOLDER: &str = "***";
 
 /// A `key=` query value shorter than this is treated as an ordinary word.

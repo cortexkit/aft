@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Manual AFT semantic-search baseline harness.
 
-The runner talks to the `aft` stdin/stdout NDJSON protocol directly, mirroring
-the lightweight BinaryBridge transport shape used by the TypeScript plugins.
+The runner talks to `aft-pipe` over stdin and stdout using newline-delimited JSON.
 """
 
 from __future__ import annotations
@@ -20,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import bench_rerank
+from measurement_binary import DEFAULT_BINARY, ensure_binary
 from ndjson_stream import NdjsonStream
 
 
@@ -182,7 +182,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         nargs="?",
         help="Baseline JSON to compare against when --mode compare is used.",
     )
-    parser.add_argument("--binary", default="../../target/release/aft", help="Path to the aft binary to measure.")
+    parser.add_argument("--binary", default=DEFAULT_BINARY, help="Path to the aft-pipe binary to measure.")
     parser.add_argument(
         "--project-root",
         default="../..",
@@ -595,8 +595,7 @@ def run_harness(args: argparse.Namespace) -> JsonObject:
     project_root = Path(args.project_root).resolve()
     binary = Path(args.binary).resolve()
     fixtures_path = Path(getattr(args, "fixtures_path", args.fixtures)).resolve()
-    if not binary.exists():
-        raise FileNotFoundError(f"aft binary not found: {binary}")
+    ensure_binary(binary)
     fixtures = load_fixtures(fixtures_path, project_root)
 
     client = AftClient(binary, project_root, args.ready_timeout)

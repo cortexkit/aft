@@ -1,24 +1,28 @@
 {
-  "aft_search_registered": true,
-  "bash": {
-    "env": {
-      "TZ": "Etc/GMT"
-    }
-  },
   "cache_dir": "{ABSOLUTE_ROOT}/aft-cache",
-  "disabled_tools": [
-    "aft_delete",
-    "aft_move"
-  ],
-  "experimental_bash_background": true,
-  "experimental_bash_compress": true,
-  "experimental_bash_rewrite": true,
+  "hashline_enabled": false,
   "file_access": {
     "outside_project": "ask_to_change"
   },
   "indexes": {
-    "callgraph": true,
+    "trigram": true,
     "semantic": true,
-    "trigram": true
-  }
+    "callgraph": true
+  },
+  "aft_search_registered": true,
+  "experimental_bash_rewrite": true,
+  "experimental_bash_compress": true,
+  "experimental_bash_background": true,
+  "bash": {
+    "env": {
+      "TZ": "Etc/GMT"
+    },
+    "project_env": {
+      "TZ": "project"
+    }
+  },
+  "disabled_tools": [
+    "aft_delete",
+    "aft_move"
+  ]
 }

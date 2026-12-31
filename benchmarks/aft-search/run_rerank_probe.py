@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 import bench_rerank
+from measurement_binary import ensure_binary
 from run_concept_recall import DEFAULT_QUERY_PACK, check_query_pack, load_fixtures, vector_server
 from run_real_query import (
     DEFAULT_BINARY,
@@ -221,6 +222,7 @@ def run(args: argparse.Namespace) -> int:
     # away from the live daemon's storage.
     os.environ["AFT_STORAGE_DIR"] = tempfile.mkdtemp(prefix="aft-rerank-probe-storage-")
     binary = Path(args.binary).resolve()
+    ensure_binary(binary)
     manifest, tree, pack_path, pack = load_inputs(Path(args.manifest).resolve())
     fixtures = load_fixtures(HERE / "fixtures.json")
     query_pack = read_pack(Path(args.query_pack))

@@ -1,11 +1,9 @@
 #![cfg(unix)]
 
-//! Cross-language parity gate for subc agent args -> native command translation.
+//! Native command translation from subc agent arguments.
 //!
-//! Feeds the golden fixtures captured from the current TypeScript OpenCode tool
-//! wrappers (`scripts/capture-subc-parity.ts`) through `aft::subc_translate` and
-//! asserts the native command payload matches byte-for-byte after deterministic
-//! JSON key sorting.
+//! Feeds frozen OpenCode fixtures through `aft::subc_translate` and checks
+//! the native payload byte-for-byte after deterministic JSON key sorting.
 
 use std::fs;
 use std::path::{Path, PathBuf};

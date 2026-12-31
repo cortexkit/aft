@@ -1,5 +1,5 @@
 {
   "rejected": [
-    "removed_config_key:callgraph_chunk_size; run npx @cortexkit/aft doctor --fix"
+    "removed_config_key:callgraph_chunk_size; run ck doctor"
   ]
 }

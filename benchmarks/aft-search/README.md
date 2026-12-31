@@ -7,11 +7,15 @@ same pinned repos Vera uses.
 
 ## Setup
 
-Build the release binary first:
+The runners build the release-profile `aft-pipe` measurement binary if it is
+missing. To build it ahead of time:
 
 ```bash
-cargo build --release -p agent-file-tools
+cargo build --release -p agent-file-tools --bin aft-pipe --features wasm-grammars,stdin-loop
 ```
+
+These measurements do not check the published program. To measure a revision
+that predates `aft-pipe`, pass its `aft` with `--binary`.
 
 Provision the Vera-compatible corpus and pinned real-query evidence from the
 repository root:
@@ -57,12 +61,12 @@ Equivalent explicit invocation:
 
 ```bash
 uv run python run.py \
-  --binary ../../target/release/aft \
+  --binary ../../target/release/aft-pipe \
   --project-root ../.. \
   --out baseline.json
 ```
 
-The runner starts `aft`, sends a user-tier `configure` document with search and
+The runner starts `aft-pipe`, sends a user-tier `configure` document with search and
 semantic search enabled, waits for the semantic index to be ready, runs
 `semantic_search(top_k=5)` for every fixture, and writes the baseline-shaped JSON
 report. A local embedding model and ONNX Runtime are required.
@@ -83,7 +87,7 @@ nightly runner does not currently install its model/runtime prerequisites.
 ```bash
 python3 provision_corpus.py
 python3 run_exact_recall.py \
-  --binary ../../target/release/aft \
+  --binary ../../target/release/aft-pipe \
   --out results/exact-recall.json
 ```
 
@@ -108,7 +112,7 @@ python3 run_exact_recall.py --semantic --ready-timeout 5400 \
 ## Real-query quality gate
 
 After the exact-recall corpus has been provisioned once, this command provisions
-or repairs the pinned real-query evidence tree, builds `target/release/aft`
+or repairs the pinned real-query evidence tree, builds `target/release/aft-pipe`
 unless `AFT_BINARY_PATH` names a binary, runs exact recall and concept recall,
 replays every included real-query row, writes an ignored score under `.bench/`,
 and passes that score to the predicate:
@@ -394,7 +398,7 @@ tune weights, damping and RRF constants, without training on the gate answers:
 ```bash
 python3 benchmarks/aft-search/run_real_query.py --tuning-only \
   --manifest benchmarks/aft-search/split-tuning-manifest.json --profile paged \
-  --binary target/release/aft \
+  --binary target/release/aft-pipe \
   --exact-score benchmarks/aft-search/.bench/search-quality/exact.json \
   --concept-score benchmarks/aft-search/.bench/search-quality/concept.json \
   --output benchmarks/aft-search/.bench/search-quality/tuning.json
@@ -549,11 +553,12 @@ this opt-in for correctness fixes that move results without lowering scores;
 ranking descriptors that target a mechanism still have to improve it.
 
 An `engine_unwired` descriptor may declare `schema_description_change` when
-only the literal description strings in the Pi `SearchParams` block change.
-Set `before` to the frozen reference's `capability.schema_sha256`, `after` to
-the shipped block's SHA-256, and give a one-line `reason`. The gate checks the
-committed blocks on both sides and requires the replay to identify the shipped
-block. It compares the rest of the capability record and every ranking row as
+only existing description strings of primitive parameters change in the Rust
+search definition. Set `before` to the frozen reference's
+`capability.schema_sha256`, `after` to the SHA-256 of the shipped definition's
+canonical `schema` JSON, and give a one-line `reason`. The gate checks the
+committed definitions on both sides and requires the replay to identify the
+shipped schema. It compares the rest of the capability record and every ranking row as
 usual. Moving a setting, changing its type, or editing its default is not a
 description change.
 
@@ -931,7 +936,7 @@ From `benchmarks/aft-search`:
 
 ```bash
 python3 run-fusion-quality \
-  --binary ../../target/release/aft \
+  --binary ../../target/release/aft-pipe \
   --project-root ../.. \
   --out results/search-fusion-quality.json \
   --summary results/search-fusion-quality-summary.tsv

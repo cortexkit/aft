@@ -1645,7 +1645,9 @@ class CISpeedWorkflowTests(unittest.TestCase):
             effective_env = workflow["env"] | build["env"]
             self.assertIn("CARGO_INCREMENTAL", effective_env["CROSS_BUILD_ENV_PASSTHROUGH"].split())
             self.assertFalse(any(step.get("name") == "Check CMake for wasm-grammars" for step in job["steps"]))
-        self.assertIn("cargo build --release -p agent-file-tools --features wasm-grammars", (root / "scripts/dev-rebuild.sh").read_text())
+        dev_rebuild = (root / "scripts/dev-rebuild.sh").read_text()
+        self.assertIn("cargo build --release -p agent-file-tools --features wasm-grammars", dev_rebuild)
+        self.assertNotRegex(dev_rebuild, r"\b(bun|npm)\b|packages/")
 
     def test_default_build_guard_executes_refusals_with_cmake_unavailable(self) -> None:
         path = Path(__file__).resolve().parents[2] / ".github/workflows/grammar-loader.yml"

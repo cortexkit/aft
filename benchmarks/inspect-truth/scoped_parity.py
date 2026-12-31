@@ -106,9 +106,10 @@ def build_pair(baseline_sources: Path, out: Path, after_binary: Path | None = No
                 for path, content in sources.items():
                     (tree / path).write_text(content)
             instrument(tree)
-            subprocess.run(["cargo", "build", "--release", "-p", "agent-file-tools", "--bin", "aft", "-j", "4"], cwd=tree, env=env, check=True)
+            subprocess.run([*truth.aft_pipe.build_command(), "-j", "4"], cwd=tree, env=env, check=True)
             binary = out / f"aft-{name}"
-            shutil.copy2(Path(env["CARGO_TARGET_DIR"]) / "release/aft", binary)
+            program = truth.aft_pipe.binary_path(tree, target=env["CARGO_TARGET_DIR"])
+            shutil.copy2(program, binary)
             binaries[name] = binary
     persistent = ROOT / "target/scoped-parity-pair"
     persistent.mkdir(exist_ok=True)

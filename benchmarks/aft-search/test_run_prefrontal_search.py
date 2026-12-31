@@ -113,6 +113,7 @@ class ExtraRowsTest(unittest.TestCase):
             self.write_extra()
         binary = self.root / "aft"
         binary.write_text("fixture")
+        binary.chmod(0o755)
         corpus = self.root / "corpus.toml"
         corpus.write_text("fixture")
         fixtures = self.root / "main.json"

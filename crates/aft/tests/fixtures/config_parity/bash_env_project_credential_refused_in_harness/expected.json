@@ -1,5 +1,5 @@
 {
   "rejected": [
-    "invalid_security_config:bash"
+    "project.jsonc has blocked bash.env key PARITY_GITHUB_TOKEN in harnesses.pi; environment startup hooks, lookup roots, interpreter injectors, Git redirection, AFT controls, sandbox controls and credentials cannot be configured by a project; set it in user config if you need it"
   ]
 }

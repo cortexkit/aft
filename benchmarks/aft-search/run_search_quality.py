@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Sequence
 
+from measurement_binary import DEFAULT_BINARY, ensure_binary
 from run_exact_recall import clone_root_for
-from run_real_query import load_capability
+from run_real_query import DEFAULT_SCHEMA, load_capability
 from search_quality_lib import InputFault
 from setup_corpus import parse_corpus_toml
 
@@ -44,8 +44,8 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--to-profile")
     result.add_argument("--dry-run", action="store_true")
     result.add_argument("--profile", choices=("single_page", "paged"))
-    result.add_argument("--binary", default=os.environ.get("AFT_BINARY_PATH", str(ROOT / "target/release/aft")))
-    result.add_argument("--schema", default=str(ROOT / "packages/pi-plugin/src/tools/semantic.ts"))
+    result.add_argument("--binary", default=DEFAULT_BINARY)
+    result.add_argument("--schema", default=str(DEFAULT_SCHEMA))
     result.add_argument("--corpus", default=str(HERE / "corpus/corpus.toml"))
     result.add_argument("--ready-timeout", type=float, default=600.0)
     result.add_argument("--score-output", default=str(HERE / ".bench/search-quality/score.json"))
@@ -67,18 +67,6 @@ def selected_profile(args: argparse.Namespace) -> str:
         if profile in {"single_page", "paged"}:
             return str(profile)
     return "single_page"
-
-
-def ensure_binary(path: Path) -> None:
-    if path.is_file():
-        print(f"quality_binary:{path}", flush=True)
-        return
-    if os.environ.get("AFT_BINARY_PATH"):
-        raise InputFault(f"aft_binary_missing:{path}")
-    command(["cargo", "build", "--features", "wasm-grammars", "--release", "-p", "agent-file-tools"])
-    if not path.is_file():
-        raise InputFault(f"aft_binary_missing_after_build:{path}")
-    print(f"quality_binary:{path}", flush=True)
 
 
 def gate_arguments(args: argparse.Namespace, score_path: Path) -> list[str]:

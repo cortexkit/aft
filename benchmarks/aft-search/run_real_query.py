@@ -20,6 +20,7 @@ from typing import Any, Iterator, Mapping, Optional, Sequence
 import bench_rerank
 from embedding_fixture_server import Server
 from evidence_tree import evidence_tree_sha256
+from measurement_binary import DEFAULT_BINARY, ensure_binary
 from ndjson_stream import NdjsonStream
 from provision_evidence import evidence_root
 from run import strip_verbatim_prefix
@@ -29,6 +30,7 @@ from search_quality_lib import (
     INVARIANCE_DEPTH,
     METRICS,
     PAGE_INVARIANCE_FAILED_FIELD,
+    SEARCH_PARAMS_PATH,
     SEMANTIC_BUILDING_NOT_APPLICABLE_FIELD,
     InputFault,
     aggregate_real_query,
@@ -42,6 +44,7 @@ from search_quality_lib import (
     profile_requests,
     row_metrics,
     search_params_block,
+    search_params_schema,
     sha256_file,
     split_rows_not_applicable,
     validate_profile_score,
@@ -51,8 +54,7 @@ from vector_pack import read_pack
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-DEFAULT_BINARY = os.environ.get("AFT_BINARY_PATH", str(ROOT / "target/release/aft"))
-DEFAULT_SCHEMA = ROOT / "packages/pi-plugin/src/tools/semantic.ts"
+DEFAULT_SCHEMA = ROOT / SEARCH_PARAMS_PATH
 PROBE_TEXT = "semantic index fingerprint probe"
 # Exit code reserved for "this platform cannot evaluate the reference pair", so
 # a caller can tell it apart from an ordinary input fault (2).
@@ -395,8 +397,7 @@ def load_capability(path: Path) -> JsonObject:
                 raise InputFault("capability_schema_invalid:offset_bounds")
             capability["offset_bounds"] = {"minimum": int(minimum.group(1)), "maximum": int(maximum.group(1))}
         return capability
-    if not isinstance(value, Mapping) or not isinstance(value.get("properties"), Mapping):
-        raise InputFault("capability_schema_invalid")
+    value = search_params_schema(value)
     digest = hashlib.sha256(canonical_json(value)).hexdigest()
     offset = value["properties"].get("offset")
     declared = isinstance(offset, Mapping)
@@ -971,16 +972,6 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
     return result
-
-
-def ensure_binary(binary: Path) -> None:
-    if binary.is_file():
-        return
-    if os.environ.get("AFT_BINARY_PATH") or binary != (ROOT / "target/release/aft").resolve():
-        raise InputFault(f"aft_binary_missing:{binary}")
-    result = subprocess.run(["cargo", "build", "--release", "-p", "agent-file-tools"], cwd=ROOT, check=False)
-    if result.returncode or not binary.is_file():
-        raise InputFault(f"aft_binary_build_failed:{result.returncode}")
 
 
 def run(args: argparse.Namespace) -> int:

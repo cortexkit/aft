@@ -1,7 +1,7 @@
 {
   "rejected": [
-    "removed_config_key:views.callgraph_copies; run npx @cortexkit/aft doctor --fix",
-    "removed_config_key:views.enabled; run npx @cortexkit/aft doctor --fix",
-    "removed_config_key:worktree.ram_overlay; run npx @cortexkit/aft doctor --fix"
+    "removed_config_key:views.callgraph_copies; run ck doctor",
+    "removed_config_key:views.enabled; run ck doctor",
+    "removed_config_key:worktree.ram_overlay; run ck doctor"
   ]
 }
