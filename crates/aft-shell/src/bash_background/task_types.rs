@@ -20,6 +20,9 @@ pub struct BgTask {
     /// Absent after replay: secret values must never be persisted or recovered
     /// from payload files. Completion notices withhold output when this is absent.
     pub(super) completion_secrets: Mutex<Option<crate::log_redact::SecretValues>>,
+    /// Whether this process launched the command, rather than taking it over
+    /// from its saved record.
+    pub(super) launched_here: AtomicBool,
     pub(crate) task_id: String,
     pub(crate) session_id: String,
     pub(super) launching_identity: Option<super::super::TaskIdentity>,
@@ -102,6 +105,7 @@ pub struct BgTask {
     pub(super) remote_cancel_notify: tokio::sync::Notify,
     /// Wakes the remote output loop when the task's cancel or stop state changes.
     pub(super) remote_control: remote::stream_wait::ControlChanges,
+    pub(super) person_stopped: AtomicBool,
     pub(super) local_capture_command: std::sync::OnceLock<runon_capture::LocalCommand>,
     pub(super) runon_copy_overlaps: Mutex<runon_capture::Overlaps>,
     pub(super) staged_probe: Mutex<Option<std::sync::mpsc::Receiver<bool>>>,
@@ -124,6 +128,11 @@ pub struct BgTask {
 }
 
 impl BgTask {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn person_stopped(&self) -> bool {
+        self.person_stopped.load(Ordering::Acquire)
+    }
+
     pub(super) fn set_completion_secrets(
         &self,
         metadata: &mut PersistedTask,
@@ -136,6 +145,7 @@ impl BgTask {
             .completion_secrets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(secrets.values);
+        self.launched_here.store(true, Ordering::Release);
     }
 
     pub(super) fn set_remote_completion_environment(
@@ -167,8 +177,17 @@ impl BgTask {
         false
     }
 
+    /// Whether a record of the end still lacks the note that this process,
+    /// which launched the command, saw it.
+    pub(super) fn owes_end_note(&self, metadata: &PersistedTask) -> bool {
+        metadata.is_terminal()
+            && !metadata.launcher_saw_end
+            && self.launched_here.load(Ordering::Acquire)
+    }
+
     pub(super) fn mark_terminal_now(&self, metadata: &mut PersistedTask) {
         self.revoke_local_secret_listeners();
+        metadata.launcher_saw_end |= self.owes_end_note(metadata);
         #[cfg(windows)]
         if let Some(job) = self
             .local_secret_job

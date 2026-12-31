@@ -396,9 +396,12 @@ pub(super) async fn drive_first_view(
                     reply => {
                         let reply: ConfigGetReply = first_reply("config.get", reply)?;
                         let recovery = reply.pending.as_ref().and_then(|_| reply.active.clone());
-                        let (view, notice) =
-                            own_file::usable(view_from_reply(reply)?, &input.user_file, schema)
-                                .await;
+                        let view = view_from_reply(reply)?;
+                        if rewrite && own_file::renamed_left_out(&view, &input.user_file).await {
+                            rewrite = false;
+                            continue;
+                        }
+                        let (view, notice) = own_file::usable(view, &input.user_file, schema).await;
                         if let Some(notice) = &notice {
                             tracing::warn!(reason = ?notice.reason, path = %input.user_file, detail = %notice.detail, "AFT could not use the service's settings file as supplied");
                         }

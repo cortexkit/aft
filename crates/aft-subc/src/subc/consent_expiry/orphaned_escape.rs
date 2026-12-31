@@ -75,10 +75,13 @@ impl Sweep {
                 {
                     return Ok(None);
                 }
-                Ok(asks::get(conn, &candidate.key)?.filter(|ask| {
-                    ask.pending.as_ref().is_some_and(sandbox_escape::is_escape)
-                        && !ask.holder_is_live()
-                }))
+                let person_stopped = approval_cards::person_stopped(conn, &candidate.key)?;
+                Ok(asks::get(conn, &candidate.key)?
+                    .filter(|ask| {
+                        ask.pending.as_ref().is_some_and(sandbox_escape::is_escape)
+                            && !ask.holder_is_live()
+                    })
+                    .map(|ask| (ask, person_stopped)))
             })
             .await?
             else {
@@ -90,7 +93,7 @@ impl Sweep {
             if timeout.is_zero() {
                 return Ok(());
             }
-            withdraw(db, transport, ask, timeout).await?;
+            withdraw(db, transport, ask.0, ask.1, timeout).await?;
         }
         if end {
             *next = 0;
@@ -106,12 +109,18 @@ async fn withdraw(
     db: &Db,
     transport: &dyn ConsentTransport,
     ask: asks::AskRecord,
+    person_stopped: bool,
     timeout: Duration,
 ) -> Result<bool, String> {
     let (Some(id), Some(card_key)) = (ask.elicitation_id.clone(), ask.call_key.clone()) else {
         return Ok(false);
     };
-    let record = match tokio::time::timeout(timeout, transport.withdraw_idle(id, timeout)).await {
+    let request = if person_stopped {
+        transport.withdraw_idle_person_stopped(id, timeout)
+    } else {
+        transport.withdraw_idle(id, timeout)
+    };
+    let record = match tokio::time::timeout(timeout, request).await {
         Ok(Ok(record)) if matches!(sandbox_escape::decode_record(&record), Ok(settled) if settled != super::super::Settlement::Pending) => {
             Some(record)
         }
@@ -160,7 +169,8 @@ pub(in crate::subc::consent) async fn attach_escape_retry(
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let ended = if approval_cards::ended_call(&tx, &key)?.is_some() {
-            asks::get(&tx, &key)?
+            let person_stopped = approval_cards::person_stopped(&tx, &key)?;
+            asks::get(&tx, &key)?.map(|ask| (ask, person_stopped))
         } else {
             approval_cards::attach(&tx, &key, ledger_key.as_ref())?;
             None
@@ -173,7 +183,15 @@ pub(in crate::subc::consent) async fn attach_escape_retry(
         return Ok(());
     };
     if let Some(transport) = sandbox_escape::card_transport() {
-        if withdraw(&db, transport.as_ref(), ask, super::super::UNARY_TIMEOUT).await? {
+        if withdraw(
+            &db,
+            transport.as_ref(),
+            ask.0,
+            ask.1,
+            super::super::UNARY_TIMEOUT,
+        )
+        .await?
+        {
             return Ok(());
         }
     }
@@ -234,6 +252,14 @@ mod tests {
                 }
                 reply
             })
+        }
+
+        fn withdraw_idle_person_stopped(&self, id: String, timeout: Duration) -> ConsentFuture {
+            self.attempts
+                .lock()
+                .unwrap()
+                .push(format!("person_stopped:{id}"));
+            self.withdraw_idle(id, timeout)
         }
     }
 
@@ -327,6 +353,59 @@ mod tests {
         .unwrap()
         .unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn consent_person_stop_survives_restart_before_approvals_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("aft.db");
+        let db = Arc::new(DbMutex::new(crate::db::open(&db_path).unwrap()));
+        seed(&db, "person", &json!({}), &escape());
+        {
+            let conn = db.lock().unwrap();
+            let provider_key = admit(&conn, "person");
+            let scope = ledger::get(&conn, &provider_key).unwrap().unwrap().scope;
+            approval_cards::attach(&conn, &key("person"), Some(&provider_key)).unwrap();
+            let (withdrawn, _) = ledger::withdraw_with_waiter(
+                &conn,
+                &provider_key,
+                scope.as_ref(),
+                wall_now(),
+                usize::MAX,
+                None,
+                true,
+            )
+            .unwrap();
+            assert!(matches!(
+                withdrawn,
+                ledger::Withdrawal::Answer {
+                    held_withdrawn: true,
+                    ..
+                }
+            ));
+        }
+        drop(db);
+
+        let db = Arc::new(DbMutex::new(crate::db::open(&db_path).unwrap()));
+        ledger::recover(&db.lock().unwrap()).unwrap();
+        let approvals = Approvals {
+            db: db.clone(),
+            attempts: Mutex::default(),
+            replies: HashMap::from([("el_person".into(), record("person", "withdrawn"))]),
+            down: false.into(),
+            pause: None,
+        };
+        Sweep::new(2)
+            .run(&db, Some(&approvals), Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(
+            *approvals.attempts.lock().unwrap(),
+            ["person_stopped:el_person", "el_person"]
+        );
+        assert!(asks::get(&db.lock().unwrap(), &key("person"))
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

@@ -45,8 +45,11 @@ assets/                Generated config schema and settings declaration, reposit
 
 ```text
 bin/               Auxiliary binaries (hashline schema artifact generator)
+dispatch.rs        Routes each request to its command handler
 lib.rs             Re-exports the tools, daemon, and lower-crate modules at their existing aft:: paths
 main.rs            Process entry point
+pipe/              Standalone NDJSON loop
+startup.rs         Process startup and mode selection
 ```
 
 `crates/aft/tests/` holds the Rust integration suites, compiled as a few test
@@ -135,7 +138,7 @@ tests use the `.test.ts` suffix.
 - **Agent tool, Pi adapter:** add it under `packages/pi-plugin/src/tools/` and register it in `packages/pi-plugin/src/tool-registration.ts`.
 - **Agent tool argument added, removed or renamed:** regenerate `crates/aft-subc/src/subc_tool_schemas.json` with `bun run --cwd packages/opencode-plugin build:tool-schemas`.
 - **Runner catalog (presets, per-tool tags, capabilities):** `crates/aft-subc/src/subc/tool_provider.rs`; the catalog goldens regenerate with `cargo test -p aft-subc --lib regenerate_tool_provider_catalog -- --ignored`.
-- **Rust command handler:** add it under `crates/aft-tools/src/commands/`, export it from `crates/aft-tools/src/commands/mod.rs`, and add it to the dispatch in `crates/aft/src/main.rs`.
+- **Rust command handler:** add it under `crates/aft-tools/src/commands/`, export it from `crates/aft-tools/src/commands/mod.rs`, and add it to the dispatch in `crates/aft/src/dispatch.rs`.
 - **Management operation (no agent tool):** follow the example in `crates/aft-tools/src/commands/health_digest.rs`.
 - **Shared runtime logic:** put area behavior in the area crate, context coordination in `crates/aft-engine/src/`, and shared primitives in `crates/aft-base/src/`, outside command handlers.
 - **Import language:** implement `ImportSyntax` in `crates/aft-parse/src/imports/` and register it in `crates/aft-parse/src/imports/mod.rs` (`syntax_for`).
@@ -146,7 +149,7 @@ tests use the `.test.ts` suffix.
 - **Language server installer (supported servers, versions, verification):** `crates/aft-lsp-install/src/`; scheduling and publication in `crates/aft-engine/src/lsp_install/`.
 - **Patch parsing or matching:** `crates/aft-edit/src/patch/`.
 - **Hashline apply or repair rule:** `crates/aft-edit/src/hashline/apply/`. Reference input/output fixtures live in `crates/aft-edit/src/hashline/oracle/`.
-- **Sandbox rules:** `crates/aft-db/src/sandbox_profile.rs` (profile), `crates/aft-shell/src/sandbox_spawn.rs` (spawn policy), `crates/aft-shell/src/sandbox_spawn/native_profile.rs` (translation to the shared `cortexkit-sandbox` crate, which implements the Seatbelt, bubblewrap and Landlock backends), `crates/aft-tools/src/cli/sandbox_launch/` (launcher: `native.rs` for macOS and Linux hooks, `linux_host.rs`, Windows).
+- **Sandbox rules:** `crates/aft-db/src/sandbox_profile.rs` (profile), `crates/aft-shell/src/sandbox_spawn.rs` (spawn policy), `crates/aft-shell/src/sandbox_spawn/native_profile.rs` (translation to the `cortexkit-sandbox` crate's backends), `crates/aft-tools/src/cli/sandbox_launch/` (launcher: `native.rs` for macOS and Linux hooks, `linux_host.rs`, Windows).
 - **Access policy and grants:** `crates/aft-db/src/access_policy.rs`; per-call route policy in `crates/aft-subc/src/subc/call_policy.rs`; remote folder grants and consent in `crates/aft-subc/src/subc/remote_consent.rs` and `crates/aft-db/src/db/remote_grant_rows.rs`.
 - **Session trust for a new runner or reserved module:** the exact (module, harness) pair in `HARNESS_SCOPED_FIRST_PARTY_MODULES` (`crates/aft-subc/src/subc/route_trust.rs`).
 - **Agent child environment, git hooks:** `crates/aft-shell/src/agent_child_env.rs`.

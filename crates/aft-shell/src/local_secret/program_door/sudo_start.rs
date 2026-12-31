@@ -489,6 +489,7 @@ async fn run_password(
                     handoff,
                     sudo::StartIo {
                         workdir: &cwd,
+                        session_dir: &task.paths.session_dir,
                         directory: Some(directory),
                         stdin: Some(start.descriptors.stdin.into()),
                         stdout: start.descriptors.stdout.into(),

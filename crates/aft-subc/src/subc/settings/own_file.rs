@@ -1,11 +1,13 @@
 //! AFT's own reading of the user's settings file, for the case that the
-//! service refuses that file.
+//! service refuses that file or leaves out a part of it.
 //!
-//! The service refuses a whole file for one setting that it doesn't accept: an
-//! old name, a typing mistake, or a key that is written out. The plugins only
-//! warn about such a setting, so the file of a person who comes from them can
-//! hold one. AFT must still start: without it no agent can read a file or run a
-//! command.
+//! The service refuses a whole file for one setting that it doesn't accept, such
+//! as a key that is written out. The plugins only warn about such a setting, so
+//! the file of a person who comes from them can hold one. AFT must still start:
+//! without it no agent can read a file or run a command.
+//!
+//! For a setting that it doesn't know, a newer service uses the rest of the file
+//! and names the setting. That can be an old name, which AFT still understands.
 //!
 //! While settings approval is off, the service would use the file as it is. AFT
 //! may therefore read it itself, and leaves out what the service refuses. While
@@ -57,14 +59,7 @@ pub(super) async fn recover_undeclared(
     schema: &Arc<Schema>,
 ) -> (ConfigView, Option<FileNotice>) {
     match recover(approval, file, schema, false).await {
-        Recovery::Own(own) => {
-            let notice = (!matches!(
-                own.notice.skipped,
-                Some(cortexkit_causes::Value::Names { total: 0, .. })
-            ))
-            .then_some(own.notice);
-            (own.view, notice)
-        }
+        Recovery::Own(own) => own.into_parts(),
         Recovery::Rewritten => unreachable!("recovery did not request a rewrite"),
     }
 }
@@ -73,6 +68,17 @@ pub(super) struct OwnView {
     pub(super) view: ConfigView,
     /// What the health report says about the file.
     pub(super) notice: FileNotice,
+}
+
+impl OwnView {
+    /// Without the notice when AFT uses every setting in the file.
+    fn into_parts(self) -> (ConfigView, Option<FileNotice>) {
+        let used_all = matches!(
+            self.notice.skipped,
+            Some(cortexkit_causes::Value::Names { total: 0, .. })
+        );
+        (self.view, (!used_all).then_some(self.notice))
+    }
 }
 
 #[derive(Clone)]
@@ -103,6 +109,35 @@ pub(super) fn history_provenance(
     }
 }
 
+fn leaves_out_user_settings(view: &ConfigView) -> bool {
+    view.left_out
+        .iter()
+        .any(|piece| piece.layer == subc_protocol::config::ConfigLayer::User)
+}
+
+/// Whether AFT gave old names in the file their current ones, because the
+/// service left out a setting. Ask the service again then.
+pub(super) async fn renamed_left_out(view: &ConfigView, file: &str) -> bool {
+    if view.status != ConfigStatus::Unstamped || !leaves_out_user_settings(view) {
+        return false;
+    }
+    let path = PathBuf::from(file);
+    tokio::task::spawn_blocking(move || {
+        settings_approval::note_service_state(Some(false));
+        rename_old(&path)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn rename_old(path: &Path) -> bool {
+    let Some(migration) = aft_base::config_fix::auto_migrate_user_config(path) else {
+        return false;
+    };
+    crate::slog_warn!("config user: {}", migration.notice());
+    true
+}
+
 /// Find settings to use after the service refused `file`. `approval` is whether
 /// settings approval is on, as far as the service said it.
 /// `rewrite` is false once the old names have been tried.
@@ -122,11 +157,8 @@ pub(super) async fn recover(
             )));
         }
         settings_approval::note_service_state(Some(false));
-        if rewrite {
-            if let Some(migration) = aft_base::config_fix::auto_migrate_user_config(&path) {
-                crate::slog_warn!("config user: {}", migration.notice());
-                return Recovery::Rewritten;
-            }
+        if rewrite && rename_old(&path) {
+            return Recovery::Rewritten;
         }
         Recovery::Own(Box::new(own_view(&schema, &path)))
     })
@@ -150,19 +182,22 @@ pub(super) async fn recover(
 }
 
 /// The served view as it is, or AFT's own reading of the file when AFT refuses
-/// a value that the service lets pass. Only while approval is off: an approved
-/// view is AFT's to accept or to refuse as a whole.
+/// a value that the service lets pass, or when the service leaves out a setting.
+/// Only while approval is off: an approved view is AFT's to accept or to refuse
+/// as a whole.
 pub(super) async fn usable(
     view: ConfigView,
     file: &str,
     schema: &Arc<Schema>,
 ) -> (ConfigView, Option<FileNotice>) {
-    if view.status != ConfigStatus::Unstamped || resolve_user(&view).is_ok() {
+    if view.status != ConfigStatus::Unstamped
+        || (resolve_user(&view).is_ok() && !leaves_out_user_settings(&view))
+    {
         return (view, None);
     }
     let (path, schema) = (PathBuf::from(file), schema.clone());
     match tokio::task::spawn_blocking(move || own_view(&schema, &path)).await {
-        Ok(own) => (own.view, Some(own.notice)),
+        Ok(own) => own.into_parts(),
         Err(_) => (view, None),
     }
 }

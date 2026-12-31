@@ -2,7 +2,7 @@ pub use aft_net::secret_proxy::*;
 
 mod git;
 pub(crate) mod git_exec;
-mod git_helper;
+pub(crate) mod git_helper;
 pub(crate) use git::Sources as GitSources;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 #[doc(hidden)]

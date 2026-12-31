@@ -137,14 +137,14 @@ read_required_list() {
 listed="$(read_required_list)"
 if protected="$(gh api "repos/$repo/branches/$main_branch/protection/required_status_checks" \
   --jq '.contexts[]' 2>/dev/null)" && [ -n "$protected" ]; then
-  required="$protected"
-  source_desc="branch protection on $main_branch"
-  if [ -n "$listed" ]; then
-    drift="$(diff <(sort -u <<< "$protected") <(sort -u <<< "$listed") || true)"
-    if [ -n "$drift" ]; then
-      say "warning: $required_list_rel differs from branch protection (< protection, > list); update the list:"
-      printf '%s\n' "$drift" | grep '^[<>]' | sed 's/^/release-ci-gate:   /'
-    fi
+  # The committed list may name more: checks that run only in a train or on main
+  # can't be required of a pull request, but a release needs them all the same.
+  required="$(printf '%s\n%s\n' "$protected" "$listed" | grep -v '^$' | sort -u)"
+  source_desc="branch protection on $main_branch and $required_list_rel"
+  missing="$(comm -23 <(sort -u <<< "$protected") <(sort -u <<< "$listed"))"
+  if [ -n "$listed" ] && [ -n "$missing" ]; then
+    say "warning: $required_list_rel lacks checks that branch protection requires; add them:"
+    sed 's/^/release-ci-gate:   /' <<< "$missing"
   fi
 else
   required="$listed"

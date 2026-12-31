@@ -162,6 +162,16 @@ impl BgTaskRegistry {
         db: &mut DeferredDbWrites<'_>,
     ) -> std::io::Result<()> {
         self.check_attached_for_metadata_write()?;
+        let noted;
+        let metadata = if task.owes_end_note(metadata) {
+            noted = PersistedTask {
+                launcher_saw_end: true,
+                ..metadata.clone()
+            };
+            &noted
+        } else {
+            metadata
+        };
         // Some callers retain the in-memory change even if persistence fails.
         // Callers that roll it back also restore the published metadata.
         task.drain_reply
@@ -198,6 +208,7 @@ impl BgTaskRegistry {
             update(metadata);
             if metadata.is_terminal() {
                 super::super::closed_login::drop_program_floor(metadata);
+                metadata.launcher_saw_end |= task.owes_end_note(metadata);
             }
         };
         self.check_attached_for_metadata_write()?;

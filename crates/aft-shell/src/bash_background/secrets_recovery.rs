@@ -286,16 +286,25 @@ fn restored_local(
     .ok_or_else(invalid)?;
     let (remote, sources) = if let Some(git) = &local.git {
         let plan = ssh.recovered_plan();
-        let client = git.git.verify(plan, Program::Git).ok_or_else(invalid)?;
-        let https = git.https.verify(plan, Program::Git).ok_or_else(invalid)?;
+        let caller_git = git
+            .caller_git
+            .verify(plan, Program::Git)
+            .ok_or_else(invalid)?;
+        let https = git
+            .caller_https
+            .verify(plan, Program::Git)
+            .ok_or_else(invalid)?;
+        // The hand-over has only caller identities. Reapply the source policy
+        // to the installations that are present now.
+        let source_git =
+            crate::secret_proxy::git_helper::SourceGit::select(&caller_git, plan.clone());
         #[cfg(any(test, feature = "test-support"))]
         let fixture = super::test_sources::current().and_then(|setup| {
             crate::secret_proxy::GitSources::with_test_sources(
                 context.clone(),
                 db.clone(),
                 lifetime.stamp(),
-                client.clone(),
-                plan.clone(),
+                source_git.clone(),
                 &setup,
             )
         });
@@ -307,8 +316,7 @@ fn restored_local(
                     context,
                     db,
                     lifetime.stamp(),
-                    client,
-                    plan.clone(),
+                    source_git,
                     transport,
                 )
             })

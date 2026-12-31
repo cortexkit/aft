@@ -136,6 +136,7 @@ impl Plan {
         approved: Approved<Material>,
         lost: tokio::sync::watch::Receiver<bool>,
         registry: &BgTaskRegistry,
+        session_dir: &Path,
     ) -> Result<Handoff, Reason> {
         let stamp = &self.start.authorization;
         let authorization =
@@ -150,11 +151,12 @@ impl Plan {
             }
             registry.set_local_secret_scrubbing(true);
             registry
-                .register_local_secret_mask(
+                .register_local_secret_mask_in(
                     &self.start.session,
                     stamp,
                     &self.start_id,
                     material.expose(),
+                    Some(session_dir),
                 )
                 .map_err(Reason::Other)?;
             Ok(material)

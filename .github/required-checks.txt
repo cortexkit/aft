@@ -5,13 +5,14 @@
 # (GITHUB_TOKEN has no repository administration access). A release is refused
 # unless every name here is a job of the commit's green tests.yml run and that
 # job concluded success, there or, when main skipped it, in the green train run
-# of the same files. So keep this list in step with branch protection: add a
-# name when it becomes required and remove it when it stops being required. Run
-# the gate with a token that can read protection to see any difference.
+# of the same files. So every check that branch protection requires must stand
+# here, and the gate says when one is missing if its token can read protection.
+# The list may hold more: checks that run only in a train or on main, which
+# protection can't require of a pull request.
 # scripts/lib/train_result.py reads the list, too: main skips its heavy jobs only
 # when each of these checks succeeded in the train's run.
 #
-# Captured from GET /repos/cortexkit/aft/branches/main/protection/required_status_checks.
+# Protection: GET /repos/cortexkit/aft/branches/main/protection/required_status_checks.
 E2E / E2E (Linux Docker)
 E2E / E2E (Pi RPC)
 E2E / E2E (Windows native)

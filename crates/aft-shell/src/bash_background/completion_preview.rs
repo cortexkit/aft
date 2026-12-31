@@ -232,6 +232,40 @@ impl BgCompletion {
 }
 
 impl BgTaskRegistry {
+    fn recovered_capture_can_preview(
+        &self,
+        metadata: &PersistedTask,
+        paths: Option<&TaskPaths>,
+    ) -> bool {
+        #[cfg(unix)]
+        return paths.is_some_and(|paths| {
+            super::super::detached_output::preview_is_complete(metadata, paths)
+                && self
+                    .inner
+                    .local_secret_masks
+                    .can_preview_recovered_capture(&metadata.session_id, &paths.control_dir)
+        });
+        #[cfg(not(unix))]
+        {
+            let _ = (metadata, paths);
+            false
+        }
+    }
+
+    /// A command that ended under its launcher needs no proof: the ordinary
+    /// rules after a restart hold for it.
+    fn requires_recovered_capture_proof(metadata: &PersistedTask) -> bool {
+        if metadata.launcher_saw_end {
+            return false;
+        }
+        let secret_launch = metadata.detached_output
+            || metadata.secret_helpers.is_some()
+            || metadata.execution_mode.as_deref() == Some("host_sudo");
+        #[cfg(unix)]
+        let secret_launch = secret_launch || metadata.program_door_results.is_some();
+        secret_launch
+    }
+
     pub(super) fn deduplicate_remote_refusal(
         &self,
         metadata: &PersistedTask,
@@ -1125,16 +1159,27 @@ impl BgTaskRegistry {
             return (cache.output_preview.clone(), true);
         }
         let task = self.task(&metadata.task_id);
+        let paths = task.as_ref().map(|task| &task.paths).or(paths);
         let withhold = |reason| {
             let (text, truncated, _) = withheld_preview(reason, cache);
             (text, truncated)
         };
-        let secrets =
+        let has_live_values = task.as_ref().is_some_and(|task| {
+            task.completion_secrets
+                .lock()
+                .is_ok_and(|values| values.is_some())
+        });
+        let secrets = if !has_live_values && self.recovered_capture_can_preview(metadata, paths) {
+            Default::default()
+        } else if !has_live_values && Self::requires_recovered_capture_proof(metadata) {
+            return withhold(restart_preview_withheld());
+        } else {
             match super::agent_output::agent_secret_values(self, metadata, task.as_deref()) {
                 Ok(values) => values,
                 Err(error) => return withhold(error.reason),
-            };
-        let Some(paths) = task.as_ref().map(|task| &task.paths).or(paths) else {
+            }
+        };
+        let Some(paths) = paths else {
             return withhold(TRUNCATED_PREVIEW_WITHHELD);
         };
         let buffer = BgBuffer::registered(paths, BgMode::Pipes);
@@ -1148,6 +1193,7 @@ impl BgTaskRegistry {
         paths: Option<&TaskPaths>,
     ) -> (String, bool, Option<usize>) {
         let task = self.task(&metadata.task_id);
+        let paths = task.as_ref().map(|task| &task.paths).or(paths);
         let live_values = task.as_ref().and_then(|task| {
             task.completion_secrets
                 .lock()
@@ -1156,9 +1202,10 @@ impl BgTaskRegistry {
         });
         let empty_secrets = crate::log_redact::SecretValues::default();
         let secrets = live_values.as_ref().or_else(|| {
-            metadata
-                .has_safe_completion_redaction_after_restart()
-                .then_some(&empty_secrets)
+            (self.recovered_capture_can_preview(metadata, paths)
+                || (!Self::requires_recovered_capture_proof(metadata)
+                    && metadata.has_safe_completion_redaction_after_restart()))
+            .then_some(&empty_secrets)
         });
         let Some(secrets) = secrets else {
             return withheld_preview(restart_preview_withheld(), cache);
@@ -1169,7 +1216,7 @@ impl BgTaskRegistry {
                 matches!(cache.kind, TerminalOutputKind::PlainBlob { .. }).then_some(0);
             return (String::new(), cache.output_truncated, blob_lines);
         }
-        let Some(paths) = task.as_ref().map(|task| &task.paths).or(paths) else {
+        let Some(paths) = paths else {
             return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
         };
         let buffer = BgBuffer::registered(paths, BgMode::Pipes);

@@ -194,7 +194,7 @@ fn a_parent_folder_that_lost_watcher_events_says_so_until_it_looked_again() {
 }
 
 #[test]
-fn grep_in_an_outside_folder_past_the_listed_ones_is_incomplete() {
+fn grep_in_an_outside_folder_past_the_listed_ones_reads_it() {
     with_ready_parent(
         |root| {
             for index in 0..64 {
@@ -204,8 +204,41 @@ fn grep_in_an_outside_folder_past_the_listed_ones_is_incomplete() {
         },
         |parent, root| {
             let inside = grep_in(parent, "OUTSIDE_TOKEN", &root.join("scripts"));
-            assert_eq!(inside["complete"], false, "{inside:#}");
-            assert_eq!(gaps(&inside)[0]["path"], "scripts", "{inside:#}");
+            assert_eq!(matched_files(&inside).len(), 1, "{inside:#}");
+            assert!(gaps(&inside).is_empty(), "{inside:#}");
+        },
+    );
+}
+
+#[test]
+fn a_named_outside_folder_with_a_change_waits_for_the_next_walk() {
+    with_ready_parent(
+        |root| {
+            write(root, "kit/one.md", "# OUTSIDE_TOKEN\n");
+            write(root, "other/one.md", "# OUTSIDE_TOKEN\n");
+        },
+        |parent, root| {
+            let hold = crate::parent_search::hold_discovery_for_test(root);
+            parent.data_note_paths(&[root.join("kit/new/src/lib.rs")]);
+            assert!(hold.wait_until_started(DEADLINE));
+            // A new repository can be in `kit`, but not in `other`.
+            let kit = grep_in(parent, "OUTSIDE_TOKEN", &root.join("kit"));
+            assert_eq!(kit["complete"], false, "{kit:#}");
+            assert!(matched_files(&kit).is_empty(), "{kit:#}");
+            assert!(
+                gaps(&kit).iter().any(|gap| {
+                    gap["kind"] == "parent_unchecked_path"
+                        && gap["path"].as_str().unwrap().starts_with("kit")
+                }),
+                "{kit:#}"
+            );
+            let other = grep_in(parent, "OUTSIDE_TOKEN", &root.join("other"));
+            assert_eq!(matched_files(&other).len(), 1, "{other:#}");
+            drop(hold);
+            settled(
+                || grep_in(parent, "OUTSIDE_TOKEN", &root.join("kit")),
+                |reply| matched_files(reply).len() == 1 && gaps(reply).is_empty(),
+            );
         },
     );
 }

@@ -2510,8 +2510,6 @@ impl BgTaskRegistry {
         self.save_all_live_secret_lines();
         self.inner.detached.store(true, Ordering::SeqCst);
         self.inner.shutdown.store(true, Ordering::SeqCst);
-        #[cfg(unix)]
-        self.inner.local_secret_masks.forget_detached_readers();
         {
             let proxies = std::mem::take(
                 &mut *self
@@ -2533,6 +2531,22 @@ impl BgTaskRegistry {
         if let Ok(mut tasks) = self.inner.tasks.lock() {
             for task in tasks.values() {
                 if let Ok(mut state) = task.lock_state() {
+                    #[cfg(unix)]
+                    if state.metadata.detached_output
+                        && matches!(&state.runtime, TaskRuntime::Piped(Some(_)))
+                    {
+                        self.inner.local_secret_masks.checkpoint_restart_preview(
+                            &task.session_id,
+                            &task.paths.session_dir,
+                            &task.task_id,
+                            || {
+                                super::detached_output::checkpoint_preview(
+                                    &state.metadata,
+                                    &task.paths,
+                                )
+                            },
+                        );
+                    }
                     match &mut state.runtime {
                         TaskRuntime::Piped(child) => *child = None,
                         TaskRuntime::Pty(runtime) => *runtime = None,
@@ -2542,6 +2556,8 @@ impl BgTaskRegistry {
             }
             tasks.clear();
         }
+        #[cfg(unix)]
+        self.inner.local_secret_masks.forget_detached_readers();
         self.inner
             .project_replay_scan
             .lock()

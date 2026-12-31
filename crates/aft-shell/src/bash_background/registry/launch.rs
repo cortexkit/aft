@@ -958,6 +958,7 @@ impl BgTaskRegistry {
             #[cfg(target_os = "linux")]
             control_rollback: Mutex::new(project_controls),
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
+            launched_here: AtomicBool::new(true),
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             shell_output: Default::default(),
             db_harness: metadata.harness.clone(),
@@ -993,6 +994,7 @@ impl BgTaskRegistry {
             descendant_sample_saved: std::sync::Condvar::new(),
             remote_cancel_notify: tokio::sync::Notify::new(),
             remote_control: Default::default(),
+            person_stopped: Default::default(),
             local_capture_command: Default::default(),
             runon_copy_overlaps: Mutex::default(),
             staged_probe: Mutex::default(),
@@ -1581,6 +1583,7 @@ impl BgTaskRegistry {
             #[cfg(target_os = "linux")]
             control_rollback: Mutex::new(project_controls),
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
+            launched_here: AtomicBool::new(true),
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             shell_output: Default::default(),
             db_harness: metadata.harness.clone(),
@@ -1617,6 +1620,7 @@ impl BgTaskRegistry {
             descendant_sample_saved: std::sync::Condvar::new(),
             remote_cancel_notify: tokio::sync::Notify::new(),
             remote_control: Default::default(),
+            person_stopped: Default::default(),
             local_capture_command: Default::default(),
             runon_copy_overlaps: Mutex::default(),
             staged_probe: Mutex::default(),

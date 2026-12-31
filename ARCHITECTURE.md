@@ -127,12 +127,11 @@ mode runs with the access of the head or worker it serves, and its background
 commands belong to that agent. Flows get read-only operations on call-scoped
 routes, not general tools.
 
-**Access policy.** `AppContext::validate_path` (writes) and
-`AppContext::validate_read_path` (reads) apply the policy from
-`crates/aft-db/src/access_policy.rs`. The daemon edge installs the call's ask
-route and saved-grant scope and enforces the root restrictions for untrusted
-binds and confined workers. Workers ask Cingulate through the daemon, and
-approved grants can be saved in `aft.db`. Plugin heads use the host's
+**Access policy.** `AppContext`'s write and read path validators apply the
+policy from `crates/aft-db/src/access_policy.rs`. The daemon edge installs the
+call's ask route and saved-grant scope and enforces the root restrictions for
+untrusted binds and confined workers. Workers ask Cingulate through the daemon,
+and approved grants can be saved in `aft.db`. Plugin heads use the host's
 permission prompt instead.
 
 **Executor.** `crates/aft-base/src/executor/` schedules jobs per project root.
@@ -174,13 +173,16 @@ alone when bubblewrap or user namespaces are unavailable. On Windows the
 `aft-mxc-launch` program runs commands in an MXC sandbox, without PTY support.
 A required sandbox that cannot be enforced fails closed. Head agents and
 workers in subc mode can pass `escape_sandbox` to ask, through Cingulate, to
-run one command outside it (`crates/aft-subc/src/subc/sandbox_escape.rs`). The
-child environment strips daemon credentials and puts the `gh` shim and managed
-git hooks on `PATH`. Foreground commands that outlast their wait window become
-background tasks. `aft-base` and `aft-compress` handle output: finished output
-is compressed, using project filters only for trusted projects; running output
-is not. Replies and completion previews mask credentials; saved output files
-stay unmasked.
+run one command outside it (`crates/aft-subc/src/subc/sandbox_escape.rs`). On
+macOS and Linux, a local head's command that names a listed program can also
+ask to run only that program outside, through shims on `PATH`
+(`local_secret/program_door/`; program table in
+`crates/aft-db/src/asked_programs/`). The child environment strips daemon
+credentials and puts the `gh` shim and managed git hooks on `PATH`. Foreground
+commands that outlast their wait window become background tasks. Finished
+output is compressed, using project filters only for trusted projects; running
+output is not. Replies and completion previews mask credentials; saved output
+files stay unmasked.
 
 **Remote execution.** With user-tier `remote_exec.enabled`, `aft-shell` sends
 bash calls with `runon` to the daemon's `exec-remote/v1` capability. The job gets
@@ -192,8 +194,10 @@ them.
 local command can use SSH keys, git credentials or a sudo password without
 seeing them. Each use needs a daemon approval or saved rule. `aft-shell` holds
 the material (per-call ssh agent, git proxy route, direct sudo outside the
-sandbox) and masks output. Remote and PTY commands are ineligible, and sudo
-must run in the foreground.
+sandbox) and masks output. Remote and PTY commands are ineligible, and the
+bash `sudo` argument needs a foreground command. Separately, on macOS and Linux
+a command of the form `<program> <args> <<< '{{ck-secret:label}}'` can, once
+approved, hand that program a vault password on stdin.
 
 **Inspect.** `crates/aft-inspect/src/inspect/` reports diagnostics, metrics,
 and TODOs, plus cross-file results such as dead code, unused exports, duplicates,
@@ -205,16 +209,14 @@ diagnostic collection, not which files the cross-file analysis considers.
 
 **LSP.** `crates/aft-inspect/src/lsp/` discovers and runs language servers per
 workspace root, handles JSON-RPC and document sync, and stores diagnostics.
-Servers start when needed and shut down after the idle TTL. They supply
-diagnostics to inspect and edits, and support navigation. Plugins can install
+Servers start when needed and shut down after the idle TTL. Plugins can install
 missing servers.
 
 **Config and trust.** AFT reads user and project JSONC, each with optional
 harness overrides. In subc mode it reads the project file itself and gets
 approved user settings through `config.gate`. It reads the user file itself
-only without the gate, or when the service refuses the file and settings
-approval is off. With approval on, AFT tells the service which agent changed a
-settings file.
+only without the gate, or when settings approval is off and the service refuses
+the file or leaves out a part of it.
 `crates/aft-base/src/config_resolve.rs` merges the two tiers: project values may
 tighten security settings but not weaken them. The daemon edge grants
 first-party binds full replies; reserved modules qualify only for checked
@@ -242,7 +244,6 @@ private snapshot under the agent's read policy.
 session and path; `aft_safety undo` pops them. Named checkpoints are scoped to
 the session, with count and retention limits. For a managed head chat, both
 belong to its agent rather than the chat (`backup/namespace.rs`).
-`crates/aft-edit/src/agent_data/` carries both through engram's session door.
 
 **Health and alerts.** `aft-inspect` ingests authoritative LSP diagnostics.
 `aft-tools` tracks what is new per session and root, appends reminders and the
@@ -269,7 +270,7 @@ permission revocations and one-time approval claims and recovers lost call admis
 | Harness plugins | `packages/opencode-plugin/`, `packages/pi-plugin/` |
 | Bridge, transports, binary resolution | `packages/aft-bridge/src/` (`transport-factory.ts`, `pool.ts`, `bridge.ts`, `subc-transport.ts`, `resolver.ts`) |
 | CLI | `packages/aft-cli/src/`; native subcommands in `crates/aft-tools/src/cli/` |
-| Process entry, standalone loop | `crates/aft/src/main.rs`, `crates/aft-base/src/protocol.rs` |
+| Process entry, standalone loop | `crates/aft/src/` (`main.rs`, `startup.rs`, `dispatch.rs`, `pipe/`), `crates/aft-base/src/protocol.rs` |
 | Subc edge (binds, trust, push, drain) | `crates/aft-subc/src/subc/` |
 | Tool-call pipeline | `crates/aft-tools/src/` (`run_tool_call.rs`, `subc_translate.rs`, `subc_format.rs`, `response_finalize.rs`, `bounded_io_command.rs`, `tool_output.rs`, `commands/tool_call.rs`), `crates/aft-index/src/list_surfaces/` |
 | Tool-provider role | `crates/aft-subc/src/subc/` (`tool_provider.rs`, `remote_policy.rs`, `keepalive.rs`), `crates/aft-db/src/db/call_ledger.rs`, `crates/aft-db/src/db/catalog_edit_modes.rs` |
@@ -281,7 +282,7 @@ permission revocations and one-time approval claims and recovers lost call admis
 | Runtime state | `crates/aft-engine/src/context.rs` (`AppContext`) |
 | ENGRAM backup catalog | `crates/aft-engine/src/engram_catalog.rs` |
 | Index store formats | `crates/aft-store/` |
-| Index store in AFT | `crates/aft-index/src/data_layer/` (checkout, runtime, incremental, meaning), `crates/aft-inspect/src/inspect/data_sources.rs`, `crates/aft-tools/src/` (`data_layer.rs`, `trace_measure_run.rs`, `commands/data_callgraph.rs`, `commands/data_search.rs`) |
+| Index store in AFT | `crates/aft-index/src/data_layer/`, `crates/aft-inspect/src/inspect/data_sources.rs`, `crates/aft-tools/src/` (`data_layer.rs`, `trace_measure_run.rs`, `commands/data_callgraph.rs`, `commands/data_search.rs`) |
 | Text search | `crates/aft-index/src/grep_executor.rs`, `crates/aft-index/src/data_layer/text_scope.rs` |
 | Semantic search | `crates/aft-tools/src/commands/semantic_search/`; `crates/aft-index/src/` (`search_b2/`, `search_state/`, `synapse_embed.rs`, `semantic_index.rs`, `data_layer/vectors.rs`) |
 | Call graph | `crates/aft-parse/src/callgraph_store/` (resolver), `crates/aft-index/src/data_layer/callgraph.rs`, `crates/aft-tools/src/commands/data_callgraph.rs`, `crates/aft-parse/src/callgraph.rs`, `crates/aft-index/src/calls.rs` |
@@ -305,9 +306,6 @@ permission revocations and one-time approval claims and recovers lost call admis
 | Health, alerts | `crates/aft-engine/src/status_snapshot.rs`, `crates/aft-inspect/src/alert_state.rs`, `crates/aft-tools/src/` (`response_finalize.rs`, `commands/health_digest.rs`), `crates/aft-subc/src/subc/health.rs`, `crates/aft-base/src/` (`alert_records.rs`, `memory.rs`) |
 | Watcher | `crates/aft-index/src/` (`watcher_backend/`, `watcher_filter.rs`, `watcher_filter/`), `crates/aft-engine/src/context/watcher_changes.rs` (context wiring) |
 | Persistence | `crates/aft-db/src/db/` |
-
-Paths in the table start at the repository root unless grouped under a source
-directory.
 
 ## Honest Reporting Convention
 

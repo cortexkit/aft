@@ -808,7 +808,7 @@ impl Approved {
             sources: TestSources {
                 consent: approvals.clone(),
                 vault: Arc::new(NoVault),
-                helper: Arc::new(SavedLogin),
+                helper: Some(Arc::new(SavedLogin)),
                 lost,
                 https,
             },
