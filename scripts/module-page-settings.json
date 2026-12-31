@@ -126,6 +126,96 @@
     "note": "Changes that another program made at the same time can appear in the report, too.",
     "set_in": "user or project settings; a project can only turn it off"
   },
+  "/bash/filters": {
+    "values": "one entry for each name you choose, with the settings below",
+    "default": "none",
+    "note": "A settings file can define up to 50 filters, each up to 4 KiB. Your own filters always count; for those of a project, see `/bash/project_filters`."
+  },
+  "/bash/filters/filter": {
+    "description": "Say which commands the filter is for.",
+    "default": "not set"
+  },
+  "/bash/filters/filter/matches": {
+    "description": "The names of the programs whose output the filter shortens.",
+    "values": "a list of program names without spaces",
+    "default": "the filter's own name"
+  },
+  "/bash/filters/filter/description": {
+    "description": "A note about the filter for people. It changes nothing in the output.",
+    "default": "not set"
+  },
+  "/bash/filters/strip": {
+    "description": "Remove lines from the output.",
+    "default": "not set"
+  },
+  "/bash/filters/strip/patterns": {
+    "description": "AFT removes each line that one of these patterns matches.",
+    "values": "a list of regular expressions",
+    "default": "empty"
+  },
+  "/bash/filters/truncate": {
+    "description": "Shorten long lines.",
+    "default": "not set"
+  },
+  "/bash/filters/truncate/line_max": {
+    "description": "AFT cuts longer lines in the middle.",
+    "values": "a whole number of characters",
+    "default": "no limit"
+  },
+  "/bash/filters/cap": {
+    "description": "Limit the number of lines.",
+    "default": "not set"
+  },
+  "/bash/filters/cap/max_lines": {
+    "description": "AFT leaves out the lines that go beyond this number.",
+    "values": "a whole number; with 0, the agent sees no output",
+    "default": "no limit"
+  },
+  "/bash/filters/cap/keep": {
+    "description": "Which part stays when the output is too long.",
+    "values": "`head` (the beginning and the last few lines), `tail` (the end), `middle` (half from the beginning, half from the end)",
+    "default": "`tail`"
+  },
+  "/bash/filters/class_cap": {
+    "description": "Limit the lines of one kind, such as warnings, before the general limit counts.",
+    "default": "not set"
+  },
+  "/bash/filters/class_cap/class": {
+    "description": "The kind of line that the patterns find.",
+    "values": "`error`, `warning`, `failure`, `issue`, `list`, `inventory`, `timing`",
+    "default": "`list`"
+  },
+  "/bash/filters/class_cap/max": {
+    "description": "How many lines of this kind stay.",
+    "values": "a whole number",
+    "default": "a number that fits the kind"
+  },
+  "/bash/filters/class_cap/patterns": {
+    "description": "A line belongs to the kind when one of these patterns matches it.",
+    "values": "a list of regular expressions",
+    "default": "empty"
+  },
+  "/bash/filters/shortcircuit": {
+    "description": "Replace the whole output with one text, for example when a tool found nothing.",
+    "default": "not set"
+  },
+  "/bash/filters/shortcircuit/when": {
+    "description": "AFT replaces the output when this pattern matches it. It needs a replacement text, too.",
+    "values": "a regular expression",
+    "default": "not set"
+  },
+  "/bash/filters/shortcircuit/replacement": {
+    "description": "The text that the agent sees instead.",
+    "default": "not set"
+  },
+  "/bash/filters/ansi": {
+    "description": "Colors and other terminal formatting.",
+    "default": "not set"
+  },
+  "/bash/filters/ansi/strip": {
+    "description": "Remove colors and other terminal formatting from the output.",
+    "default": "`true`"
+  },
   "/bash/project_filters": {
     "note": "Such a filter can hide errors from the agent, so trust a project before you let it use its own."
   },

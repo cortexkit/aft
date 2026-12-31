@@ -621,7 +621,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/bash/project_filters`
 
-**Project output filters.** Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off. Such a filter can hide errors from the agent, so trust a project before you let it use its own.
+**Project output filters.** Choose whether AFT uses every project's own output filters, even if you haven't approved that project's settings. This setting has no effect when Bash output compression is off. Such a filter can hide errors from the agent, so trust a project before you let it use its own.
 
 - **Values:** `always`, `trusted_only` (Trusted projects only)
 - **Default:** `trusted_only`
@@ -797,6 +797,151 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** names with text values
 - **Default:** empty
 - **Set in:** user or project settings; a project's values count only after you trust the project, and yours win
+- **Applies:** at once
+
+### `/bash/filters`
+
+**Command output filters.** Define your own filters for command output. A project can bring its own filters too. A settings file can define up to 50 filters, each up to 4 KiB. Your own filters always count; for those of a project, see `/bash/project_filters`.
+
+- **Values:** one entry for each name you choose, with the settings below
+- **Default:** none
+- **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/filters/filter`
+
+**Filter details.** Say which commands the filter is for.
+
+### `/bash/filters/filter/matches`
+
+**Commands to match.** The names of the programs whose output the filter shortens.
+
+- **Values:** a list of program names without spaces
+- **Default:** the filter's own name
+- **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/filters/filter/description`
+
+**Description.** A note about the filter for people. It changes nothing in the output.
+
+- **Values:** text
+- **Default:** not set
+- **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/filters/strip`
+
+**Text to remove.** Remove lines from the output.
+
+### `/bash/filters/strip/patterns`
+
+**Patterns to remove.** AFT removes each line that one of these patterns matches.
+
+- **Values:** a list of regular expressions
+- **Default:** empty
+- **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/filters/truncate`
+
+**Long lines.** Shorten long lines.
+
+### `/bash/filters/truncate/line_max`
+
+**Maximum characters per line.** AFT cuts longer lines in the middle.
+
+- **Values:** a whole number of characters
+- **Default:** no limit
+- **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/filters/cap`
+
+**Line limit.** Limit the number of lines.
+
+### `/bash/filters/cap/max_lines`
+
+**Maximum lines.** AFT leaves out the lines that go beyond this number.
+
+- **Values:** a whole number; with 0, the agent sees no output
+- **Default:** no limit
+- **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/filters/cap/keep`
+
+**Which lines to keep.** Which part stays when the output is too long.
+
+- **Values:** `head` (the beginning and the last few lines), `tail` (the end), `middle` (half from the beginning, half from the end)
+- **Default:** `tail`
+- **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/filters/class_cap`
+
+**Line limit by category.** Limit the lines of one kind, such as warnings, before the general limit counts.
+
+### `/bash/filters/class_cap/class`
+
+**Category.** The kind of line that the patterns find.
+
+- **Values:** `error`, `warning`, `failure`, `issue`, `list`, `inventory`, `timing`
+- **Default:** `list`
+- **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/filters/class_cap/max`
+
+**Maximum lines in the category.** How many lines of this kind stay.
+
+- **Values:** a whole number
+- **Default:** a number that fits the kind
+- **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/filters/class_cap/patterns`
+
+**Category patterns.** A line belongs to the kind when one of these patterns matches it.
+
+- **Values:** a list of regular expressions
+- **Default:** empty
+- **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/filters/shortcircuit`
+
+**Replace matching output.** Replace the whole output with one text, for example when a tool found nothing.
+
+### `/bash/filters/shortcircuit/when`
+
+**When to replace output.** AFT replaces the output when this pattern matches it. It needs a replacement text, too.
+
+- **Values:** a regular expression
+- **Default:** not set
+- **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/filters/shortcircuit/replacement`
+
+**Replacement text.** The text that the agent sees instead.
+
+- **Values:** text
+- **Default:** not set
+- **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/filters/ansi`
+
+**Terminal formatting.** Colors and other terminal formatting.
+
+### `/bash/filters/ansi/strip`
+
+**Remove terminal formatting.** Remove colors and other terminal formatting from the output.
+
+- **Values:** `true` or `false`
+- **Default:** `true`
+- **Set in:** user or project settings
 - **Applies:** at once
 
 ### `/bash/runon_env`
@@ -1936,6 +2081,58 @@ As `/bash/disclaim_privacy`, for one coding app only.
 ### `/harnesses/bash/env`
 
 As `/bash/env`, for one coding app only.
+
+### `/harnesses/bash/filters`
+
+As `/bash/filters`, for one coding app only.
+
+### `/harnesses/bash/filters/filter/matches`
+
+As `/bash/filters/filter/matches`, for one coding app only.
+
+### `/harnesses/bash/filters/filter/description`
+
+As `/bash/filters/filter/description`, for one coding app only.
+
+### `/harnesses/bash/filters/strip/patterns`
+
+As `/bash/filters/strip/patterns`, for one coding app only.
+
+### `/harnesses/bash/filters/truncate/line_max`
+
+As `/bash/filters/truncate/line_max`, for one coding app only.
+
+### `/harnesses/bash/filters/cap/max_lines`
+
+As `/bash/filters/cap/max_lines`, for one coding app only.
+
+### `/harnesses/bash/filters/cap/keep`
+
+As `/bash/filters/cap/keep`, for one coding app only.
+
+### `/harnesses/bash/filters/class_cap/class`
+
+As `/bash/filters/class_cap/class`, for one coding app only.
+
+### `/harnesses/bash/filters/class_cap/max`
+
+As `/bash/filters/class_cap/max`, for one coding app only.
+
+### `/harnesses/bash/filters/class_cap/patterns`
+
+As `/bash/filters/class_cap/patterns`, for one coding app only.
+
+### `/harnesses/bash/filters/shortcircuit/when`
+
+As `/bash/filters/shortcircuit/when`, for one coding app only.
+
+### `/harnesses/bash/filters/shortcircuit/replacement`
+
+As `/bash/filters/shortcircuit/replacement`, for one coding app only.
+
+### `/harnesses/bash/filters/ansi/strip`
+
+As `/bash/filters/ansi/strip`, for one coding app only.
 
 ### `/harnesses/bash/runon_env`
 
