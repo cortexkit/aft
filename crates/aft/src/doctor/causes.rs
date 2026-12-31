@@ -99,7 +99,7 @@ pub(super) const DATA_FORMAT_FILE_UNREADABLE: Definition = Definition::new(
 pub(super) const DATA_FORMAT_NEEDS_UPDATE: Definition = Definition::new(
     "data_format_needs_update",
     Group::UPDATE,
-    "Some data needs a newer Agent Foundational Toolkit. Run `ck setup --with aft`.",
+    "Some data needs a newer Agent Foundational Toolkit. Install the newest release.",
 );
 pub(super) const PLUGIN_NEEDS_UPDATE: Definition = Definition::new(
     "plugin_needs_update",

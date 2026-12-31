@@ -362,7 +362,7 @@ impl AppContext {
                     return Some(Response::error_with_data(
                         request_id,
                         "database_unavailable",
-                        "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Run `ck setup --with aft`.",
+                        "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Update CortexKit: run ck upgrade in a terminal.",
                         json!({ "retryable": false, "db_version": db_version, "supported": supported }),
                     ));
                 }

@@ -97,7 +97,7 @@
     {
       "code": "data_format_needs_update",
       "group": "update",
-      "about": "Some data needs a newer Agent Foundational Toolkit. Run `ck setup --with aft`."
+      "about": "Some data needs a newer Agent Foundational Toolkit. Install the newest release."
     },
     {
       "code": "database_damaged",
@@ -153,7 +153,7 @@
     {
       "code": "index_from_newer_version",
       "group": "update",
-      "about": "An index was made by a newer version of Agent Foundational Toolkit. Run `ck setup --with aft`."
+      "about": "An index was made by a newer version of Agent Foundational Toolkit. Update Agent Foundational Toolkit."
     },
     {
       "code": "index_update_failed",

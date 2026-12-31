@@ -133,7 +133,7 @@ const SAVED_FOLDER_MOVED: Definition = Definition::new(
 const INDEX_NEEDS_UPDATE: Definition = Definition::new(
     "index_from_newer_version",
     Group::UPDATE,
-    "An index was made by a newer version of Agent Foundational Toolkit. Run `ck setup --with aft`.",
+    "An index was made by a newer version of Agent Foundational Toolkit. Update Agent Foundational Toolkit.",
 );
 const INDEX_FAILED: Definition = Definition::new("index_update_failed", Group::DEFECT, "Agent Foundational Toolkit couldn’t update its indexes for this many projects. Searches can be slower or miss newer changes.").with_values(&[Spec::new("projects", ValueType::Count)]);
 const CORTEX_KIT_TOO_OLD: Definition = Definition::new(

@@ -43,7 +43,7 @@ impl Reason {
             Self::WatchGapUnconfirmed => "Agent Foundational Toolkit is checking whether it missed a message about a running command. There's nothing to do.",
             Self::BusUnavailable => "Agent Foundational Toolkit can't deliver some results of background commands at the moment. Files and commands work. It goes on trying by itself.",
             Self::SavedFolderMoved => "Agent Foundational Toolkit no longer keeps the index of a saved folder up to date, because the folder leads somewhere else now. Other folders can still be indexed.",
-            Self::IndexNeedsUpdate => "A project's index was made by a newer version of Agent Foundational Toolkit. Files and commands work. Run `ck setup --with aft`.",
+            Self::IndexNeedsUpdate => "A project's index was made by a newer version of Agent Foundational Toolkit. Files and commands work. Update this one: `ck upgrade`",
             Self::IndexFailed => "Agent Foundational Toolkit couldn't update its index for a project. Files and commands work; searches there may be slower or miss the newest changes.",
             Self::CortexKitTooOld => "Some parts of Agent Foundational Toolkit need a newer CortexKit. Files, search and commands work. Update it: `ck upgrade`",
             Self::TextIndexOutage => "Agent Foundational Toolkit hasn't got its text index ready for over an hour. Files and commands work; searches may be slower or find less.",

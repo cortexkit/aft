@@ -80,7 +80,7 @@ pub(super) fn finding(module: &PinnedDir) -> Option<Finding> {
     Some(super::finding(
         "store.newer_than_program",
         Severity::Error,
-        format!("AFT's data needs a newer AFT (data format {required}; this AFT reads up to {supported}). Run `ck setup --with aft`."),
+        format!("AFT's data needs a newer AFT (data format {required}; this AFT reads up to {supported}). Run `ck upgrade` to install the newest release."),
         Vec::new(),
         cause,
     ))
@@ -138,7 +138,7 @@ mod tests {
             let finding = finding(&module).unwrap();
             assert_eq!(finding.id().as_str(), "store.newer_than_program");
             assert_eq!(finding.severity(), Severity::Error);
-            assert_eq!(finding.summary(), format!("AFT's data needs a newer AFT (data format {required}; this AFT reads up to {supported}). Run `ck setup --with aft`."));
+            assert_eq!(finding.summary(), format!("AFT's data needs a newer AFT (data format {required}; this AFT reads up to {supported}). Run `ck upgrade` to install the newest release."));
         }
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 2);
     }
@@ -180,7 +180,7 @@ mod tests {
         .unwrap();
         let finding = finding(&PinnedDir::open(home.path()).unwrap()).unwrap();
         assert_eq!(finding.id().as_str(), "store.newer_than_program");
-        assert_eq!(finding.summary(), format!("AFT's data needs a newer AFT (data format {next}; this AFT reads up to {FLOOR_SCHEMA}). Run `ck setup --with aft`."));
+        assert_eq!(finding.summary(), format!("AFT's data needs a newer AFT (data format {next}; this AFT reads up to {FLOOR_SCHEMA}). Run `ck upgrade` to install the newest release."));
     }
 
     #[test]

@@ -312,13 +312,13 @@ mod shared_db_tests {
     }
 
     #[test]
-    fn newer_database_schema_refusal_names_cortexkit_setup_in_both_modes() {
+    fn newer_database_schema_refusal_names_the_update() {
         for with_floor in [false, true] {
             let (_storage, _root, ctx) = failed_database_context_with_floor(with_floor);
             let supported = crate::db::CURRENT_SCHEMA_VERSION;
             let expected = serde_json::json!({
                 "code": "database_unavailable",
-                "message": "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Run `ck setup --with aft`.",
+                "message": "A newer AFT has updated the data that this one shares with it, so this AFT can't edit files or run commands. Reading and searching still work. Update CortexKit: run ck upgrade in a terminal.",
                 "retryable": false,
                 "db_version": supported + 1,
                 "supported": supported,
