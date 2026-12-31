@@ -35,14 +35,8 @@ fn document_edit_batch_append_and_checkpoint_round_trip() {
     let original = word();
     fs::write(&path, &original).unwrap();
     let mut aft = AftProcess::spawn();
-    let cache = tempfile::tempdir().unwrap();
-    let cache_root = fs::canonicalize(cache.path()).unwrap();
-    ok(
-        &mut aft,
-        json!({"id":"document-cache", "command":"configure", "harness":"opencode", "project_root":root.path(),
-        "config":crate::test_helpers::user_config(json!({"storage":{"cache_dir":{"kind":"dir", "path":cache_root}},
-            "indexes":{"trigram":false,"semantic":false,"callgraph":false}}))}),
-    );
+    configure_grep(&mut aft, root.path(), false, &[]);
+    let cache_root = aft.cache_dir().join("aft");
     ok(
         &mut aft,
         json!({"id":"checkpoint-document", "command":"checkpoint", "name":"document", "files":[path]}),
@@ -57,7 +51,7 @@ fn document_edit_batch_append_and_checkpoint_round_trip() {
     assert_ne!(saved, original);
     let cached = aft_documents::DocumentReader::global()
         .known(
-            &cache_root.join("aft"),
+            &cache_root,
             aft_documents::Format::Word,
             &aft_store::ContentKey::of(&saved),
         )
@@ -135,7 +129,7 @@ fn document_edit_mixed_patch_and_undo_preserve_original_bytes() {
     let patch = "*** Begin Patch\n*** Update File: notes.docx\n@@\n-A violet compass.\n+A gold compass.\n+A new paragraph.\n*** Update File: side.txt\n@@\n-before\n+after\n*** End Patch";
     let preview = ok(
         &mut aft,
-        json!({"id":"preview-document", "command":"apply_patch", "patch":patch, "preview":true}),
+        json!({"id":"preview-document", "command":"apply_patch", "patch_text":patch, "preview":true}),
     );
     assert!(
         preview["preview_diff"]
@@ -147,7 +141,7 @@ fn document_edit_mixed_patch_and_undo_preserve_original_bytes() {
     assert_eq!(fs::read(&path).unwrap(), original);
     let applied = ok(
         &mut aft,
-        json!({"id":"patch-document", "command":"apply_patch", "patch":patch}),
+        json!({"id":"patch-document", "command":"apply_patch", "patch_text":patch}),
     );
     assert_eq!(applied["complete"], true, "{applied}");
     assert!(applied["metadata"]["diff"]
@@ -161,7 +155,7 @@ fn document_edit_mixed_patch_and_undo_preserve_original_bytes() {
     ok(
         &mut aft,
         json!({"id":"patch-remove-paragraph", "command":"apply_patch",
-        "patch":"*** Begin Patch\n*** Update File: notes.docx\n@@\n-A new paragraph.\n*** End Patch"}),
+        "patch_text":"*** Begin Patch\n*** Update File: notes.docx\n@@\n-A new paragraph.\n*** End Patch"}),
     );
     assert!(!read(&mut aft)["content"]
         .as_str()
@@ -213,6 +207,45 @@ fn document_edit_refuses_open_word_and_generated_heading_marks() {
         "{response}"
     );
     assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn document_edit_obeys_closed_paths_and_refuses_plain_writers() {
+    let root = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(root.path()).unwrap_or_else(|error| panic!("{error}"));
+    let document = root.join(NAME);
+    fs::write(&document, word()).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, &root, false, &[&document]);
+    let denied = send(
+        &mut aft,
+        batch(json!([{"match":"violet", "replacement":"gold"}])),
+    );
+    assert_eq!(denied["success"], false, "{denied}");
+    assert!(!denied.to_string().contains("Field notes"), "{denied}");
+    assert_eq!(fs::read(&document).unwrap(), word());
+
+    configure_grep(&mut aft, &root, false, &[]);
+    for mut request in [
+        json!({"command":"write", "file":NAME, "content":"text"}),
+        json!({"command":"edit_symbol", "file":NAME, "symbol":"Field notes", "operation":"replace", "content":"text"}),
+        json!({"command":"ast_replace", "paths":[NAME], "lang":"typescript", "pattern":"$NAME", "rewrite":"text"}),
+    ] {
+        request["id"] = json!("unsupported-document-mode");
+        let response = send(&mut aft, request);
+        assert_eq!(response["success"], false, "{response}");
+        assert!(
+            response.to_string().contains("Use edit or patch"),
+            "{response}"
+        );
+    }
+    let created = send(
+        &mut aft,
+        json!({"id":"new-document", "command":"write", "file":"new.docx", "content":"text"}),
+    );
+    assert_eq!(created["success"], false, "{created}");
+    assert!(!root.join("new.docx").exists());
+    assert_eq!(fs::read(document).unwrap(), word());
 }
 
 #[test]
@@ -275,7 +308,7 @@ fn document_edit_worker_keeps_successful_patch_hunks_after_document_refusal() {
     let patch = "*** Begin Patch\n*** Update File: side.txt\n@@\n-before\n+after\n*** Update File: notes.docx\n@@\n-# Field notes\n+Field notes\n*** End Patch";
     let applied = ok(
         &mut aft,
-        json!({"id":"worker-patch-document", "command":"apply_patch", "patch":patch, "worker_session":true}),
+        json!({"id":"worker-patch-document", "command":"apply_patch", "patch_text":patch, "worker_session":true}),
     );
     assert_eq!(applied["partial"], true, "{applied}");
     assert!(applied

@@ -50,21 +50,27 @@ pub(super) struct Document {
 pub(super) fn read(ctx: &AppContext, path: &Path) -> Result<Source, ReadError> {
     let input = if Format::from_name(path).is_some() {
         crate::bounded_io::run(path, None, |path| {
-            let seen = edit::mutation::Version::without_content(&path);
-            let input = Opened::open(&path, true, |_| Ok(()))?.prepare()?;
-            Ok(input.map(|input| (input, seen)))
+            let opened = Opened::open(&path, true, |_| Ok(()))?;
+            let Some(input) = opened.prepare()? else {
+                return Ok(None);
+            };
+            // Get the current stat after the read so hydrating a cloud-only
+            // file doesn't look like somebody else's save.
+            Ok(Some((input, opened.file().metadata()?, opened.identity())))
         })
         .map_err(ReadError::Io)?
     } else {
         None
     };
-    if let Some((input, seen)) = input {
+    if let Some((input, metadata, identity)) = input {
         check_editable(input.format, path).map_err(ReadError::Refused)?;
         if input.oversized {
             return Err(ReadError::Refused(refused(EditRefusal::Limit)));
         }
         let bytes = Arc::from(input.bytes.as_slice());
-        let observation = EditObservation::from_bytes(seen, Arc::clone(&bytes));
+        let observation =
+            EditObservation::from_opened_document(path, metadata, identity, Arc::clone(&bytes))
+                .map_err(ReadError::Refused)?;
         observation.check(path).map_err(ReadError::Refused)?;
         let reading = load(ctx, input).map_err(ReadError::Refused)?;
         return Ok(Source {
@@ -226,7 +232,7 @@ pub(super) fn write_admitted(
     snapshot: impl FnOnce() -> Result<(), AftError>,
 ) -> Result<Vec<String>, AftError> {
     let format = edited.text.format;
-    observation.seen().check_exact_bytes(path)?;
+    observation.check(path)?;
     check_office_lock(format, path)?;
     crate::backup::with_expected_content(&edited.bytes, snapshot)?;
 

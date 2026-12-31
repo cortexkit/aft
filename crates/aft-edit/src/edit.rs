@@ -1673,26 +1673,40 @@ pub struct EditObservation {
     capture: Option<crate::backup::CapturedRegularFile>,
     version: Option<crate::backup::DiskFileVersion>,
     expected: mutation::Version,
+    exact_bytes: bool,
 }
 
 #[doc(hidden)]
 pub mod mutation;
 
 impl EditObservation {
-    /// Retain the identity and bytes read by a caller using a bounded opener.
+    /// Retain the metadata and exact bytes from a checked document handle.
     #[doc(hidden)]
-    pub fn from_bytes(mut expected: mutation::Version, bytes: std::sync::Arc<[u8]>) -> Self {
-        expected.set_bytes(bytes);
-        Self {
-            capture: None,
+    pub fn from_opened_document(
+        path: &Path,
+        metadata: std::fs::Metadata,
+        identity: crate::file_identity::FileIdentity,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> Result<Self, AftError> {
+        let expected = mutation::Version::existing(path, std::sync::Arc::clone(&bytes));
+        expected.confirm_opened_identity(path, identity)?;
+        Ok(Self {
+            capture: Some(crate::backup::CapturedRegularFile::from_opened(
+                metadata, bytes,
+            )),
             version: None,
             expected,
-        }
+            exact_bytes: true,
+        })
     }
 
     #[doc(hidden)]
     pub fn check(&self, path: &Path) -> Result<(), AftError> {
-        self.expected.check(path)
+        if self.exact_bytes {
+            self.expected.check_exact_bytes(path)
+        } else {
+            self.expected.check(path)
+        }
     }
     /// The version of the file that was read.
     #[doc(hidden)]
@@ -1705,6 +1719,7 @@ impl EditObservation {
             capture: None,
             version: None,
             expected: mutation::Version::missing(path),
+            exact_bytes: false,
         }
     }
 }
@@ -1732,6 +1747,7 @@ pub fn read_hdl_edit_source(path: &Path) -> std::io::Result<(String, EditObserva
             capture: None,
             version: None,
             expected,
+            exact_bytes: false,
         },
     ))
 }
@@ -1757,6 +1773,7 @@ pub fn read_edit_bytes(path: &Path) -> std::io::Result<(std::sync::Arc<[u8]>, Ed
             capture,
             version,
             expected,
+            exact_bytes: false,
         },
     ))
 }
@@ -1798,7 +1815,7 @@ pub fn snapshot_observed_admitted(
             op_id,
             capture: observation.capture.as_ref(),
         },
-        &|| observation.expected.check(path),
+        &|| observation.check(path),
     )?;
     log_slow_backup(started, path);
     result

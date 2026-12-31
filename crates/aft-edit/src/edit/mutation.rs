@@ -217,6 +217,20 @@ impl Version {
         }
     }
 
+    pub(super) fn confirm_opened_identity(
+        &self,
+        path: &Path,
+        opened: crate::file_identity::FileIdentity,
+    ) -> Result<(), AftError> {
+        if self.identity == Some(opened) {
+            Ok(())
+        } else {
+            Err(AftError::FileChangedSinceRead {
+                path: path.display().to_string(),
+            })
+        }
+    }
+
     #[doc(hidden)]
     pub fn missing(path: &Path) -> Self {
         Self {

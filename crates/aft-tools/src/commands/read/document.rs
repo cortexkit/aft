@@ -9,10 +9,6 @@ use super::{capture, read_window, RawRequest, Response, SniffedMedia};
 
 const PDF_NO_TEXT: &str = "This PDF has no text layer, so it's attached as a file.";
 
-pub(super) fn read(req: &RawRequest, root: &Path, input: Input) -> Response {
-    read_with_capture(req, root, input, None)
-}
-
 pub(super) fn read_with_capture(
     req: &RawRequest,
     root: &Path,

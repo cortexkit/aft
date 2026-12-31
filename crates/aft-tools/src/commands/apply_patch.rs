@@ -704,7 +704,10 @@ struct UpdateFailure {
 impl UpdateFailure {
     fn not_text(error: &AftError) -> Self {
         Self {
-            message: error.to_string(),
+            message: match error {
+                AftError::InvalidRequest { message } => message.clone(),
+                _ => error.to_string(),
+            },
             rollback_skipped_reason: None,
             refusal: Some(error.to_error_json()),
         }
@@ -717,7 +720,9 @@ impl UpdateFailure {
         }
         if let Some(detail) = self.refusal {
             failure["code"] = detail["code"].clone();
-            failure["kind"] = detail["kind"].clone();
+            if let Some(kind) = detail.get("kind") {
+                failure["kind"] = kind.clone();
+            }
         }
         failure
     }
@@ -821,15 +826,19 @@ fn build_preview_response(
     for resolved_hunk in resolved {
         match &resolved_hunk.hunk {
             Hunk::Add { path, contents } => {
-                if let Err(error) = edit_target::check_new_target(&resolved_hunk.source.abs) {
-                    return Response::from_error(&req.id, &error);
-                }
                 let virtual_content =
                     preview_virtual_content(&virtual_files, &resolved_hunk.source.abs);
                 let exists = virtual_content
-                    .map(|content| content.is_some())
+                    .as_ref()
+                    .map(Option::is_some)
                     .unwrap_or_else(|| resolved_hunk.source.abs.exists());
                 if exists {
+                    if virtual_content.is_none() {
+                        if let Err(error) = edit_target::check_plain_path(&resolved_hunk.source.abs)
+                        {
+                            return Response::from_error(&req.id, &error);
+                        }
+                    }
                     return Response::error(
                         &req.id,
                         "invalid_request",
@@ -837,6 +846,9 @@ fn build_preview_response(
                             "Failed to create {path}: file already exists. Use *** Update File: to modify, or *** Delete File: first if you want to replace it entirely."
                         ),
                     );
+                }
+                if let Err(error) = edit_target::check_new_target(&resolved_hunk.source.abs) {
+                    return Response::from_error(&req.id, &error);
                 }
                 let after = ensure_trailing_newline(contents);
                 patches.push(budget.render(&display_slash(&resolved_hunk.source.abs), "", &after));
@@ -1032,10 +1044,10 @@ fn apply_add(
     write_warnings: &mut Vec<String>,
     admission: &PatchAdmission,
 ) -> Result<AppliedHunkResult, UpdateFailure> {
-    super::edit_target::check_new_target(&resolved.source.abs)
-        .map_err(|error| UpdateFailure::not_text(&error))?;
     if resolved.source.abs.exists() {
         let file = &resolved.source.abs;
+        super::edit_target::check_plain_path(file)
+            .map_err(|error| UpdateFailure::not_text(&error))?;
         if let Ok(bytes) = edit::mutation::read_regular(file) {
             edit::text_target::require_text(file, &bytes)
                 .map_err(|error| UpdateFailure::not_text(&error))?;
@@ -1045,6 +1057,9 @@ fn apply_add(
                 .to_string().into(),
         );
     }
+
+    super::edit_target::check_new_target(&resolved.source.abs)
+        .map_err(|error| UpdateFailure::not_text(&error))?;
 
     let after = ensure_trailing_newline(contents);
     let written = write_patched_file(
