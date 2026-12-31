@@ -160,7 +160,7 @@ impl Daemon {
         };
         // Keep the legacy root-bearing route while using the project-free SDK.
         let mut bind = serde_json::to_value(bind).unwrap();
-        bind["identity"]["project_root"] = json!(root);
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, root);
         write_frame(
             &mut self.stream,
             &Frame::build(
@@ -204,7 +204,8 @@ impl Daemon {
                 1,
                 1,
                 self.corr,
-                serde_json::to_vec(&json!({"name":name,"arguments":arguments})).unwrap(),
+                serde_json::to_vec(&json!({"name":name,"preset":"head", "arguments":arguments}))
+                    .unwrap(),
             )
             .unwrap(),
         )

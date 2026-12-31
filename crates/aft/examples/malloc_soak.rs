@@ -117,7 +117,7 @@ async fn bind(
                 call_mode: None,
             })
             .unwrap();
-            bind["identity"]["project_root"] = serde_json::json!(root.to_path_buf());
+            aft::subc::stamp_bind_workdir_for_test(&mut bind, root.to_path_buf());
 
             bind
         })

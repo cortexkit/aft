@@ -1681,9 +1681,20 @@ async fn s1_keyed_replay_headers_bytes_expiry_and_keyless_legacy_exclusion() {
         call_key: "replay".into(),
     };
     let row = ledger::get(&conn, &key).unwrap().unwrap();
+    assert_eq!(
+        row.scope,
+        Some(ledger::ScopeIdentity {
+            owner: "direct".into(),
+            scope_ref: "conformance-session".into(),
+            scope_epoch: 1,
+        }),
+    );
+    assert_eq!(row.frame.unwrap().body, first.body);
+    // Seed an old unscoped row to keep exercising its expiry-by-deletion rule.
+    conn.execute_batch("UPDATE call_ledger SET owner=NULL,scope_ref=NULL,scope_epoch=NULL,custodian=NULL,late_entry=NULL").unwrap();
+    let row = ledger::get(&conn, &key).unwrap().unwrap();
     assert!(row.scope.is_none());
     assert!(row.late_entry.is_none());
-    assert_eq!(row.frame.unwrap().body, first.body);
     conn.execute(
         "UPDATE call_ledger SET settled_at=?1",
         [ledger::now_ms() - ledger::RETENTION_MS],
@@ -1890,10 +1901,17 @@ async fn s1_keyed_write_during_migration_fails_closed_then_retries_exactly_once(
     let root = dir.path().join("module");
     let gate = DatabaseOpenGate::hold(&root);
     let process = Subject::head().spawn(&root).await.unwrap();
-    let route = Subject::head()
-        .route(&process, &Subject::head().plain_stamp())
-        .await
-        .unwrap();
+    // The test holds database migration open, so the usual readiness probe
+    // would wait on the very gate the first write is meant to encounter.
+    let route = bind_route_declaring(
+        &process,
+        &root.join("project"),
+        "runner",
+        "conformance-session",
+        Some(BTreeMap::from([("tool-provider".into(), "v1".into())])),
+    )
+    .await
+    .unwrap();
     gate.entered().await;
     let marker = root.join("project/keyed-write.txt");
     let body = json!({"name":"write","arguments":{"filePath":"keyed-write.txt","content":"first execution"},"call_key":"migration-write"});
@@ -3452,7 +3470,7 @@ async fn bind_route_stamped_with_kind(
             call_mode: mode,
         })
         .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(project);
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, project);
 
         bind
     };
@@ -3488,7 +3506,7 @@ async fn bind_route_stamped_with_kind(
     Ok(Route {
         wire,
         channel,
-        scoped_preset: stamp.scope.as_ref().map(|_| "head"),
+        scoped_preset: Some("head"),
         legacy_diagnostics: None,
         #[cfg(feature = "test-hooks")]
         yield_bash_ready: None,
@@ -4441,7 +4459,7 @@ async fn real_legacy_probe_wire_bytes_match_pre_flip_baselines() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn legacy_oracle_preserves_supplied_symlink_root() {
+async fn legacy_oracle_uses_canonical_stamped_symlink_root() {
     let fixture = tempfile::tempdir().unwrap();
     let physical = fixture.path().join("physical-root");
     let supplied = fixture.path().join("supplied-root");
@@ -4468,11 +4486,11 @@ async fn assert_legacy_probe_wire_bytes_at(subject: Subject, root: &Path) {
     );
     let preset = subject.preset.unwrap_or("head");
     let process = subject.spawn(root).await.unwrap();
-    let project = subject.project.lock().unwrap().clone().unwrap();
+    let project = std::fs::canonicalize(subject.project.lock().unwrap().clone().unwrap()).unwrap();
     assert_eq!(
         project,
-        process.root.join("project"),
-        "the oracle must use the exact project spelling sent on the route"
+        std::fs::canonicalize(process.root.join("project")).unwrap(),
+        "the oracle must use the canonical scoped project"
     );
     let route = subject
         .route(&process, &subject.plain_stamp())

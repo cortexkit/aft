@@ -8439,7 +8439,7 @@ mod tests {
                     call_mode: None,
                 })
                 .unwrap();
-            bind["identity"]["project_root"] = serde_json::json!("/tmp/project");
+            crate::subc::stamp_bind_workdir_for_test(&mut bind, "/tmp/project");
 
             bind
         };

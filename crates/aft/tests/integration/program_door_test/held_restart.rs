@@ -4,15 +4,24 @@ const HELD_HEAD: u16 = 4;
 const KEY: &str = "approved-after-card";
 
 async fn bind_held_head(module: &mut Module) {
-    module.send(0, 0, u64::from(HELD_HEAD), json!({
-        "op":"route.bind", "route_channel":HELD_HEAD, "epoch":1,
-        "target":{"kind":"tool_provider","module_id":"aft"},
-        "identity":{"harness":"runner", "session":"door-held-head", "project_root":module.fixture.path().join("project")},
-        "principal":{"kind":"reserved", "module_id":"broca"},
-        "scope":scope("head", "door-held-head"), "call_mode":"classic",
-        "role_versions":{"tool-provider":"v1"},
-        "consumer_capabilities":["held-reply/v1", "tool-result/v1"],
-    })).await;
+    let mut stamp = scope("head", "door-held-head");
+    stamp["workdir"] = json!(module.fixture.path().join("project"));
+    module
+        .send(
+            0,
+            0,
+            u64::from(HELD_HEAD),
+            json!({
+                "op":"route.bind", "route_channel":HELD_HEAD, "epoch":1,
+                "target":{"kind":"tool_provider","module_id":"aft"},
+                "identity":{"harness":"runner", "session":"door-held-head"},
+                "principal":{"kind":"reserved", "module_id":"broca"},
+                "scope":stamp, "call_mode":"classic",
+                "role_versions":{"tool-provider":"v1"},
+                "consumer_capabilities":["held-reply/v1", "tool-result/v1"],
+            }),
+        )
+        .await;
     response(module.result(0, u64::from(HELD_HEAD)).await);
     tokio::time::timeout(Duration::from_secs(15), async {
         for corr in 100.. {

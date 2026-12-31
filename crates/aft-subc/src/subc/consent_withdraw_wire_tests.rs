@@ -123,7 +123,7 @@ impl Fixture {
         assert!(f.call(0, 1, json!({
             "op":"route.bind", "route_channel":ROUTE.channel, "epoch":ROUTE.epoch,
             "target":{"kind":"tool_provider","module_id":"aft"},
-            "identity":{"harness":"opencode", "session":f.session, "project_root":f.root.as_path()},
+            "identity":{"harness":"opencode", "session":f.session},
             "principal":{"kind":"reserved", "module_id":"broca"},
             "scope":f.stamp(), "call_mode":"classic", "consumer_capabilities":[result_body::RESULT_FORMAT,"held-reply/v1"],
             "role_versions":{"tool-provider":"v1"},
@@ -133,7 +133,7 @@ impl Fixture {
 
     fn stamp(&self) -> Value {
         json!({"owner":{"kind":"reserved", "module_id":"prefrontal"}, "kind":"head",
-            "ref":self.session, "scope_epoch":1, "owner_authorized":true,
+            "ref":self.session, "scope_epoch":1, "owner_authorized":true, "workdir":self.root.as_path(),
             "attributes":{"agent_id":self.session}})
     }
 

@@ -114,7 +114,7 @@ pub(in crate::subc_bridge_test) async fn bind_chat_configured(
         call_mode: None,
     })
     .unwrap();
-    body["identity"]["project_root"] = json!(root);
+    aft::subc::stamp_bind_workdir_for_test(&mut body, root);
     send_frame(
         stream,
         Frame::build(

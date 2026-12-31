@@ -42,7 +42,7 @@ fn runner_bind(channel: u16, root: &str) -> Value {
         call_mode: None,
     })
     .unwrap();
-    bind["identity"]["project_root"] = json!(PathBuf::from(root));
+    aft::subc::stamp_bind_workdir_for_test(&mut bind, PathBuf::from(root));
     bind
 }
 

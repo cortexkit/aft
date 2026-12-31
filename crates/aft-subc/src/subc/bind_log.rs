@@ -112,46 +112,34 @@ mod tests {
                 lossy_overflow: Arc::new(push::LossyOverflow::default()),
                 lossy_seq: Arc::new(AtomicU64::new(0)),
             };
-            let request = {
-                let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
-                    route_channel: 7,
-                    epoch: 1,
-                    target: RouteTarget::ManagementSurface {
-                        module_id: "aft".into(),
-                    },
-                    identity: subc_protocol::BindIdentity::new(
-                        harness,
-                        if harness == "aft-gh-shim" {
-                            "gh-shim:bind-log"
-                        } else {
-                            "bind-log"
-                        },
-                    ),
-                    principal: principal.clone(),
-                    consumer_capabilities: if capabilities.is_empty() {
-                        None
+            let request = serde_json::to_vec(&ModuleControlRequest::RouteBind {
+                route_channel: 7,
+                epoch: 1,
+                target: RouteTarget::ManagementSurface {
+                    module_id: "aft".into(),
+                },
+                identity: subc_protocol::BindIdentity::new(
+                    harness,
+                    if harness == "aft-gh-shim" {
+                        "gh-shim:bind-log"
                     } else {
-                        Some(capabilities.to_vec())
+                        "bind-log"
                     },
-                    admission_facts: Default::default(),
-                    scope: None,
-                    role_versions: None,
-                    call_mode: None,
-                })
-                .unwrap();
-                bind["identity"]["project_root"] = serde_json::json!(Path::new("."));
-
-                bind
-            };
-            let frame = Frame::build(
-                FrameType::Request,
-                control_flags(),
-                0,
-                0,
-                91,
-                serde_json::to_vec(&request).unwrap(),
-            )
+                ),
+                principal: principal.clone(),
+                consumer_capabilities: if capabilities.is_empty() {
+                    None
+                } else {
+                    Some(capabilities.to_vec())
+                },
+                admission_facts: Default::default(),
+                scope: None,
+                role_versions: None,
+                call_mode: None,
+            })
             .unwrap();
+            let frame =
+                Frame::build(FrameType::Request, control_flags(), 0, 0, 91, request).unwrap();
             handle_control_request(
                 &writer,
                 &writer,
@@ -331,7 +319,7 @@ mod tests {
         let (_, route) = bind_answer(&module, "house-rules", &[]);
         let route = route.expect("a local module gets a route for shell.scan");
         assert!(route.admission == ManagementAdmission::ShellScanOnly);
-        assert_eq!(route.folder.as_deref(), Some(Path::new(".")));
+        assert!(route.folder.is_none());
         let mut operations = 0;
         for role in manifest::build_manifest().provides {
             let subc_protocol::manifest::ProviderRole::ManagementSurface {

@@ -187,7 +187,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = json!(&root);
+        crate::subc::stamp_bind_workdir_for_test(&mut bind, &root);
         send(
             &mut daemon,
             FrameType::Request,

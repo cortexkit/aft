@@ -207,14 +207,9 @@ pub(super) async fn handle_metadata_route_request(
             })
         }
         _ => match &identity.admission {
-            ManagementAdmission::ProjectFree {
-                workdir,
-                legacy_root,
-                ..
-            } => Err(project_folder_refusal(
+            ManagementAdmission::ProjectFree { workdir, .. } => Err(project_folder_refusal(
                 PROJECT_REQUIRED_CODE,
                 workdir.as_deref(),
-                legacy_root.as_deref(),
                 route_key(frame.header.channel, frame.header.epoch),
                 frame.header.corr,
             )),
@@ -253,7 +248,6 @@ mod tests {
     fn project_free_admission() -> ManagementAdmission {
         ManagementAdmission::ProjectFree {
             workdir: None,
-            legacy_root: None,
             model_only: false,
             held_updates: false,
             harness_display: None,

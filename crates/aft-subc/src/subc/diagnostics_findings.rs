@@ -1207,7 +1207,7 @@ mod tests {
         principal: Option<Principal>,
         scope: Option<ScopeStamp>,
     ) -> Value {
-        let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
+        serde_json::to_value(ModuleControlRequest::RouteBind {
             route_channel: channel,
             epoch: 1,
             target: RouteTarget::ManagementSurface {
@@ -1217,13 +1217,11 @@ mod tests {
             principal,
             consumer_capabilities: None,
             admission_facts: Default::default(),
-            scope,
+            scope: scope.map(|scope| scope.with_workdir(Some(root.to_string_lossy().into_owned()))),
             role_versions: None,
             call_mode: Some(subc_protocol::call_mode::CallMode::Flow),
         })
-        .unwrap();
-        bind["identity"]["project_root"] = json!(root);
-        bind
+        .unwrap()
     }
 
     async fn basal_head_flow_request(body: Value) -> Frame {

@@ -2772,7 +2772,7 @@ async fn drive_undecodable_control_request_daemon(input: FakeDaemonInput) {
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(root1.clone());
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, root1.clone());
 
         bind
     })
@@ -3372,7 +3372,7 @@ async fn drive_s1_rejection_daemon(
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(root.clone());
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, root.clone());
 
         bind
     };
@@ -3597,7 +3597,7 @@ async fn drive_readiness_daemon(
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(root.clone());
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, root.clone());
 
         bind
     };
@@ -4875,7 +4875,7 @@ async fn send_tool_call_with_tokens(
     call_key: Option<&str>,
     schema_pin: Option<&str>,
 ) {
-    let mut body = json!({ "name": name, "arguments": arguments });
+    let mut body = json!({ "name": name, "preset":"head", "arguments": arguments });
     if let Some(call_key) = call_key {
         body["call_key"] = json!(call_key);
     }
@@ -8329,7 +8329,7 @@ async fn send_route_bind_with_elicitation_capability(
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(root.to_path_buf());
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, root.to_path_buf());
 
         bind
     };
@@ -9364,7 +9364,7 @@ async fn drive_malformed_fed_harness_bind_production_daemon(
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(root);
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, root);
 
         bind
     };
@@ -10420,30 +10420,23 @@ async fn send_management_route_bind(
     stream: &mut tokio::net::TcpStream,
     route_channel: u16,
     corr: u64,
-    identity_root: &std::path::Path,
     principal: Option<Principal>,
 ) {
-    send_management_route_bind_with_harness(
-        stream,
-        route_channel,
-        corr,
-        identity_root,
-        "prefrontal",
-        principal,
-    )
-    .await;
+    send_management_route_bind_with_harness(stream, route_channel, corr, "prefrontal", principal)
+        .await;
 }
 
 async fn send_management_route_bind_with_harness(
     stream: &mut tokio::net::TcpStream,
     route_channel: u16,
     corr: u64,
-    identity_root: &std::path::Path,
     harness: &str,
     principal: Option<Principal>,
 ) {
-    send_control_request(stream, corr, {
-        let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
+    send_control_request(
+        stream,
+        corr,
+        ModuleControlRequest::RouteBind {
             route_channel,
             epoch: 1,
             target: RouteTarget::ManagementSurface {
@@ -10459,12 +10452,8 @@ async fn send_management_route_bind_with_harness(
             scope: None,
             role_versions: None,
             call_mode: None,
-        })
-        .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(identity_root.to_path_buf());
-
-        bind
-    })
+        },
+    )
     .await;
 }
 
@@ -10667,7 +10656,7 @@ async fn send_route_bind_with_harness_session_principal_and_doc_epoch(
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(root.to_path_buf());
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, root.to_path_buf());
 
         bind
     };
@@ -10732,7 +10721,7 @@ async fn send_tool_call_epoch(
     name: &str,
     arguments: Value,
 ) {
-    let body = json!({ "name": name, "arguments": arguments });
+    let body = json!({ "name": name, "preset":"head", "arguments": arguments });
     send_frame(
         stream,
         Frame::build(

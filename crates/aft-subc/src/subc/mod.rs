@@ -142,13 +142,13 @@ use installed_routes::{insert_route_channel, remove_root_channel};
 use installed_routes::{
     register_actor_for_bind, remove_route_channel, RootChannels, RouteIdentity,
 };
-mod legacy_root;
 mod management;
+mod project_folder;
 use management::{ManagementIdentity, ManagementRouteLifetime};
 mod metadata_route;
 mod remote_calls;
-use legacy_root::*;
 use metadata_route::{handle_metadata_route_request, log_management_refusal};
+use project_folder::{project_folder_refusal, resolve_project_folder, PROJECT_REQUIRED_CODE};
 pub(crate) mod held_task_recovery;
 #[cfg(test)]
 mod idle_reap_frame_loop_tests;
@@ -354,6 +354,8 @@ mod route_state;
 mod route_state_tests;
 #[cfg(any(test, feature = "test-hooks"))]
 mod route_test_fixtures;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use route_test_fixtures::stamp_bind_workdir_for_test;
 mod route_trust;
 #[cfg(test)]
 mod route_trust_tests;

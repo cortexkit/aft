@@ -1590,7 +1590,7 @@ pub(super) async fn send_route_bind(
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(root.to_path_buf());
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, root);
 
         bind
     };
@@ -1623,7 +1623,7 @@ pub(super) async fn send_tool_call(
     name: &str,
     arguments: Value,
 ) {
-    let body = json!({ "name": name, "arguments": arguments });
+    let body = json!({ "name": name, "preset":"head", "arguments": arguments });
     send_frame(
         stream,
         Frame::build(
@@ -1947,11 +1947,10 @@ fn subc_034_project_free_scoped_bind_reads_and_greps_workdir_without_core_approv
 }
 
 #[test]
-fn subc_034_project_matching_legacy_scoped_bind_reads_and_greps_as_before() {
+fn subc_034_project_authorized_scoped_bind_reads_and_greps_workdir() {
     scope_project_case_034(
         |project, _| {
             let mut bind = scope_project_bind_034(project);
-            bind["identity"]["project_root"] = json!(project);
             bind["scope"]["owner_authorized"] = json!(true);
             bind
         },
@@ -1961,7 +1960,7 @@ fn subc_034_project_matching_legacy_scoped_bind_reads_and_greps_as_before() {
 }
 
 #[test]
-fn subc_034_project_mismatching_legacy_scoped_bind_uses_workdir() {
+fn subc_034_project_scoped_bind_ignores_legacy_identity_folder() {
     scope_project_case_034(
         |project, decoy| {
             let mut bind = scope_project_bind_034(project);
@@ -1981,7 +1980,6 @@ fn subc_034_project_relative_scope_workdir_is_refused_before_canonicalization() 
             // This relative directory exists in every AFT test process's working
             // directory. Canonicalizing before validation would wrongly accept it.
             bind["scope"]["workdir"] = json!(".");
-            bind["identity"]["project_root"] = json!(project);
             bind
         },
         Some("invalid_workdir"),
@@ -2003,7 +2001,7 @@ fn subc_034_project_empty_scope_workdir_is_refused() {
 }
 
 #[test]
-fn subc_034_project_missing_scope_workdir_uses_daemon_filled_root() {
+fn subc_034_project_missing_scope_workdir_refuses_project_tools() {
     scope_project_case_034(
         |project, _| {
             let mut bind = scope_project_bind_034(project);
@@ -2012,7 +2010,7 @@ fn subc_034_project_missing_scope_workdir_uses_daemon_filled_root() {
             bind
         },
         None,
-        false,
+        true,
     );
 }
 
@@ -2024,7 +2022,7 @@ fn subc_federated_peer_labels_are_refused_on_tool_provider_binds() {
     ] {
         for extended in [false, true] {
             scope_project_case_034(
-                |project, decoy| {
+                |project, _| {
                     let principal = json!({"kind":"reserved", "module_id":"callosum"});
                     let mut facts = json!({
                         "peer_class": peer_class,
@@ -2044,7 +2042,7 @@ fn subc_federated_peer_labels_are_refused_on_tool_provider_binds() {
                     json!({
                         "op": "route.bind", "route_channel": ROUTE_CHANNEL, "epoch": 1,
                         "target": {"kind":"tool_provider", "module_id":"aft"},
-                        "identity": {"harness":harness, "session":SESSION_ID, "project_root":decoy},
+                        "identity": {"harness":harness, "session":SESSION_ID},
                         "principal": principal,
                         "scope": {
                             "owner": principal, "ref": "peer", "scope_epoch": 1,
@@ -2074,7 +2072,7 @@ fn subc_034_project_unscoped_project_free_route_refuses_files_but_serves_catalog
 }
 
 #[test]
-fn subc_034_project_unscoped_legacy_root_keeps_serving_files() {
+fn subc_034_project_unscoped_legacy_root_is_ignored() {
     scope_project_case_034(
         |project, _| {
             let mut bind = scope_project_bind_034(project);
@@ -2083,17 +2081,16 @@ fn subc_034_project_unscoped_legacy_root_keeps_serving_files() {
             bind
         },
         None,
-        false,
+        true,
     );
 }
 
 #[test]
-fn subc_034_project_unscoped_slash_refuses_read_and_grep_but_serves_catalog() {
+fn subc_034_project_scoped_slash_refuses_read_and_grep_but_serves_catalog() {
     scope_project_case_034(
         |project, _| {
             let mut bind = scope_project_bind_034(project);
-            bind.as_object_mut().unwrap().remove("scope");
-            bind["identity"]["project_root"] = json!("/");
+            bind["scope"]["workdir"] = json!("/");
             bind
         },
         None,

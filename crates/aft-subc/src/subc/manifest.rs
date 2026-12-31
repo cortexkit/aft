@@ -289,6 +289,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 subc_protocol::scope::WORKER_RUNS_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
+                subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 // The service opens a chat in a person's own app only to a module that
                 // says it knows such chats.
                 subc_protocol::scope::SCOPE_PERSONAL_CAPABILITY.to_string(),
@@ -952,6 +953,7 @@ mod tests {
                 "worker-runs/v1".to_string(),
                 "scope-on-behalf-of/v1".to_string(),
                 "scope-workdir/v1".to_string(),
+                "bind-no-project/v1".to_string(),
                 "scope-personal/v1".to_string(),
                 "page-collect/v1".to_string(),
                 "permissions/v1".to_string(),
@@ -985,6 +987,7 @@ mod tests {
                 "worker-runs/v1",
                 "scope-on-behalf-of/v1",
                 "scope-workdir/v1",
+                "bind-no-project/v1",
                 "scope-personal/v1",
                 "page-collect/v1",
                 "permissions/v1",
@@ -1445,7 +1448,7 @@ mod tests {
         assert_eq!(
             top.insert(
                 "capabilities".to_string(),
-                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "scope-personal/v1", "page-collect/v1", "permissions/v1", "read-rules/v1", "shell-scan/v1", "shell-scan-project/v1", "shells/v1", "operator-app/v1", "system-text-facts/v1", "secret-use-fleet/v1", "secret-rule-port/v1", "secret-card-day/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
+                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "bind-no-project/v1", "scope-personal/v1", "page-collect/v1", "permissions/v1", "read-rules/v1", "shell-scan/v1", "shell-scan-project/v1", "shells/v1", "operator-app/v1", "system-text-facts/v1", "secret-use-fleet/v1", "secret-rule-port/v1", "secret-card-day/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
             ),
             None
         );

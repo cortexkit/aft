@@ -38,18 +38,12 @@ pub(super) fn registry(root: &Path) -> EnumerateReply {
     .unwrap()
 }
 
-pub(super) fn bind(
-    channel: u16,
-    harness: &str,
-    scope: Value,
-    legacy: &Path,
-    target: &str,
-) -> Value {
+pub(super) fn bind(channel: u16, harness: &str, scope: Value, target: &str) -> Value {
     json!({
         "op": "route.bind", "route_channel":channel, "epoch":1,
         "target":{"kind":target, "module_id":"aft"},
         "principal":{"kind":"reserved", "module_id":"callosum"},
-        "identity":{"harness":harness, "session":format!("session-{channel}"), "project_root":legacy},
+        "identity":{"harness":harness, "session":format!("session-{channel}")},
         "role_versions":{"tool-provider":"v1"}, "scope":scope,
     })
 }
@@ -88,7 +82,8 @@ pub(super) async fn rpc(
 }
 
 pub(super) fn local_runner_bind(channel: u16, root: &Path) -> Value {
-    let mut request = bind(channel, "runner", Value::Null, root, "tool_provider");
+    let mut request = bind(channel, "runner", Value::Null, "tool_provider");
+    crate::subc::stamp_bind_workdir_for_test(&mut request, root);
     request["principal"] = json!({"kind":"reserved", "module_id":"llm-runner"});
     request
 }
@@ -108,7 +103,6 @@ async fn call(
 #[tokio::test]
 async fn real_binds_enforce_admission_without_opening_a_workdir() {
     let _env = crate::test_env::process_env_lock();
-    let _comparison = scope_workdir_tests::observe_next_comparison();
     let (storage, root) = test_root("remote-call-folder-on-b");
     let lookups = Arc::new(AtomicUsize::new(0));
     let registry = Arc::new(StdMutex::new(EnumerateReply::new(
@@ -238,7 +232,7 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
             }
             let channel = u16::try_from(index + 1).unwrap();
             let corr = u64::from(channel) * 2;
-            let mut bind = bind(channel, REMOTE, scope, root.as_path(), "tool_provider");
+            let mut bind = bind(channel, REMOTE, scope, "tool_provider");
             if index == 7 {
                 bind.as_object_mut().unwrap().remove("scope");
             }
@@ -276,7 +270,7 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
         {
             let channel = 40 + index as u16;
             let corr = u64::from(channel) * 2;
-            let mut bind = bind(channel, REMOTE, scope, root.as_path(), "tool_provider");
+            let mut bind = bind(channel, REMOTE, scope, "tool_provider");
             if let Some(principal) = principal {
                 bind["principal"] = principal;
             } else {
@@ -307,7 +301,7 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
             &mut daemon,
             0,
             87,
-            bind(44, "fed:", agent.clone(), root.as_path(), "tool_provider"),
+            bind(44, "fed:", agent.clone(), "tool_provider"),
         )
         .await;
         assert_eq!(malformed.header.ty, FrameType::Error);
@@ -320,16 +314,12 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
         assert_eq!(lookups.load(Ordering::Relaxed), 3);
         assert_eq!(executor.actor_count(), 0);
         assert_eq!(app.watcher_count(), 0);
-        assert!(
-            scope_workdir_tests::take_comparison_observer().is_some(),
-            "remote bind must not schedule the stamped/legacy workdir comparison"
-        );
 
         let local_with_stamp = rpc(
             &mut daemon,
             0,
             97,
-            bind(89, "opencode", agent, root.as_path(), "tool_provider"),
+            bind(89, "opencode", agent, "tool_provider"),
         )
         .await;
         assert_eq!(local_with_stamp.header.ty, FrameType::Error);
@@ -369,13 +359,7 @@ async fn real_binds_enforce_admission_without_opening_a_workdir() {
                 &mut daemon,
                 0,
                 corr,
-                bind(
-                    channel,
-                    harness,
-                    Value::Null,
-                    Path::new("/"),
-                    "management_surface",
-                ),
+                bind(channel, harness, Value::Null, "management_surface"),
             )
             .await;
             assert_eq!(

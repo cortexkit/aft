@@ -17,7 +17,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::management_dispatch::{send_management_response, send_provider_error};
 use super::{
-    harness_forces_untrusted, principal_label, resolve_route_project_root, settings,
+    harness_forces_untrusted, principal_label, resolve_project_folder, settings,
     DispatchPathMetrics, Executor, ManagementAdmission, ManagementIdentity, ProjectRootId,
     Response, ResponseTaskGuard, WriterSender,
 };
@@ -76,19 +76,6 @@ pub(super) fn admits_bind(
         && scope.is_none_or(|stamp| {
             stamp.attributes.flow_id.is_none() && !stamp.scope_ref.starts_with("flow:")
         })
-}
-
-/// The project folder of a management route, as the bind names it. The scope
-/// stamp decides when the route has one. The folder is checked only when a
-/// scan needs it, because that looks at the disk.
-pub(super) fn route_folder(
-    scope: Option<&ScopeStamp>,
-    legacy_root: Option<PathBuf>,
-) -> Option<PathBuf> {
-    match scope {
-        Some(stamp) => stamp.workdir.as_ref().map(PathBuf::from),
-        None => legacy_root,
-    }
 }
 
 fn admit(identity: &ManagementIdentity) -> Result<(), ErrorBody> {
@@ -176,14 +163,15 @@ impl Call {
     fn answer(&self) -> Result<Value, Refusal> {
         let shell = self.request.shell()?;
         let _ = self.shell.set(shell);
-        let root = resolve_route_project_root(Some(&self.folder), None)
+        let root = resolve_project_folder(Some(&self.folder))
             .ok()
             .flatten()
+            .map(|_| self.folder.as_path())
             .filter(|root| root.is_dir())
             .ok_or(PROJECT_REQUIRED)?;
-        let policy = self.policy(&root);
+        let policy = self.policy(root);
         self.request
-            .reply(shell, &root, TIME_LIMIT, |operation, path| {
+            .reply(shell, root, TIME_LIMIT, |operation, path| {
                 policy
                     .capability_floor(operation, GrantKind::File, path)
                     .is_some()
@@ -286,7 +274,6 @@ pub(super) fn spawn(
             request
                 .project_root()
                 .map(Path::to_path_buf)
-                .or_else(|| identity.folder.clone())
                 .ok_or(PROJECT_PARAM_REQUIRED)?
         };
         Ok(Call {
