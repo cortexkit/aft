@@ -1,5 +1,8 @@
 # Tool Reference
 
+This page uses the names that CortexKit gives to agents. An agent's role and connection
+determine which tools and options it sees.
+
 > **All line numbers are 1-based** (matching editor, git, and compiler conventions).
 > Line 1 is the first line of the file.
 
@@ -30,63 +33,47 @@ say so instead of returning an empty result:
 
 - `grep` and `glob` scan the filesystem while the trigram index is not ready and mark the
   answer `fallback: "filesystem"`.
-- `aft_search` uses whichever lanes are ready and names the ones it left out. With no lane
+- `search` uses whichever lanes are ready and names the ones it left out. With no lane
   ready it refuses with `no_search_lanes_enabled` (both indexes configured off) or
   `search_lanes_unavailable`, with each lane's status and cause. Use `grep` meanwhile.
-- When this computer cannot search by meaning although nothing is broken, `aft_search` answers
+- When this computer cannot search by meaning although nothing is broken, `search` answers
   from text and names. It says why once in a conversation, and every result ends with
   `[semantic: off]`. See [Search by meaning: off](synapse-search-backends.md#search-by-meaning-off).
-- `aft_callgraph` refuses with `callgraph_off`, `callgraph_building` or `callgraph_unavailable`.
-- `aft_inspect` reports dead code as unavailable rather than zero findings.
-- `glob` and `aft_search` leave out indexed paths that no longer exist on disk and count them
+- `callgraph` refuses with `callgraph_off`, `callgraph_building` or `callgraph_unavailable`.
+- `inspect` reports dead code as unavailable rather than zero findings.
+- `glob` and `search` leave out indexed paths that no longer exist on disk and count them
   in `missing_on_disk_dropped`.
 
-## Hoisted tools
+## File tools
 
-These replace the host harness's built-ins under the same names. A tool is registered unless
-its name is in `disabled_tools`; disabling a host name (for example `"grep"`) leaves the
-host's own tool in place. There are no `aft_`-prefixed alternatives. The `bash_status`,
-`bash_watch`, `bash_write`, and `bash_kill` companions register independently of `bash`,
-but only while `bash.background` is on: they act only on background tasks. Apart from that,
-index state and runtime settings never remove a registration: a tool whose index is off or
-building reports that when called. The `bash` arguments follow their features the same way
-(see [shell-tool-surface.md](shell-tool-surface.md)).
-
-The Pi/OMP adapter has no `apply_patch` or `glob` implementation, so those two tools are not
-registered there.
+Work on files through AFT's tools when the session offers them. In a personal
+OpenCode 2 or Pi chat, `disabled_tools` can hide AFT tools without changing the app's
+own tools. Model Runner sessions use their assigned tool catalog instead.
 
 | Tool | Description | Key Params |
 |------|-------------|------------|
 | `read` | File read, directory listing, image/PDF detection | `path`, `startLine`, `endLine`, `offset`, `limit` |
 | `write` | Write file with auto-dirs, backup, format, inline diagnostics | `path`, `content` |
 | `edit` | Find/replace, symbol replace, batch, glob | `path`, `oldString`, `newString`, `symbol`, `content`, `edits[]` |
-| `apply_patch` | `*** Begin Patch` multi-file patch format | `patchText` |
-| `ast_grep_search` | AST pattern search with meta-variables | `pattern`, `lang`, `paths[]`, `globs[]` |
-| `ast_grep_replace` | AST pattern replace (applies by default) | `pattern`, `rewrite`, `lang`, `dryRun` |
+| `patch` | `*** Begin Patch` multi-file patch format | `patchText` |
+| `ast_search` | AST pattern search with meta-variables | `pattern`, `lang`, `paths[]`, `globs[]` |
+| `ast_replace` | AST pattern replace (applies by default) | `pattern`, `rewrite`, `lang`, `dryRun` |
 | `grep` | Trigram-indexed regex search with compressed output | `pattern`, `path`, `include`, `exclude` |
 | `glob` | Indexed file discovery with compressed output | `pattern`, `path` |
 
-## AFT-only tools
-
-Registered unless listed in `disabled_tools`.
+## Navigation and maintenance tools
 
 | Tool | Description | Key Params |
 |------|-------------|------------|
-| `aft_outline` | Structural outline of a file, directory, files, or URL; or indexed file tree | `target` (string or array), `files` |
-| `aft_zoom` | Inspect symbols (same-file or cross-file); opt-in call-graph annotations | `path`, `symbols` (string or array), `targets`, `url`, `callgraph` |
-| `aft_conflicts` | Show all git merge conflicts with line-numbered regions | `path` (optional) |
-| `aft_search` | Hybrid semantic + lexical code search by meaning | `query`, `topK`, `path` |
-| `aft_inspect` | Codebase-health snapshot (TODOs, metrics, dead code, unused exports, duplicates) | `sections`, `scope`, `topK` |
-| `aft_safety` | Undo, history, checkpoints, restore, purge | `op`, `path`, `name` |
-
-Default-off tools (in the default `disabled_tools`; set an explicit list such as `[]` to
-enable them) plus the call graph:
-
-| Tool | Description | Key Params |
-|------|-------------|------------|
-| `aft_delete` | Delete one or more files (or directories) with backup | `files`, `recursive` |
-| `aft_move` | Move or rename a file with backup | `path`, `destination` |
-| `aft_callgraph` | Call graph and data-flow navigation | `op`, `path`, `symbol`, `depth` |
+| `outline` | List symbols in files, directories, or URLs | `target`, `files` |
+| `zoom` | Read symbols, with optional call-graph notes | `path`, `symbols`, `targets`, `url`, `callgraph` |
+| `conflicts` | Locate Git merge conflicts | `path` |
+| `search` | Find code by text and meaning | `query`, `topK`, `path` |
+| `inspect` | Report diagnostics and code health | `sections`, `scope`, `topK` |
+| `safety` | Undo, check history, and manage checkpoints | `op`, `path`, `name` |
+| `delete` | Delete one or more files (or directories) with backup | `files`, `recursive` |
+| `move` | Move or rename a file with backup | `path`, `destination` |
+| `callgraph` | Call graph and data-flow navigation | `op`, `path`, `symbol`, `depth` |
 
 ---
 
@@ -100,7 +87,7 @@ With `github.read` enabled, use `pr://N/diff` for a live unified diff or
 Both accept `pr://OWNER/REPO/N/diff` forms. Each page names the PR head SHA;
 line ranges select the diff body, not the repeated header. Binary changes get
 one line, and paging or the 4 MiB fetch ceiling is disclosed. Diffs are read-only
-views: use `read`, not `aft_outline` or `aft_zoom`. Diff failures never use cached data.
+views: use `read`, not `outline` or `zoom`. Diff failures never use cached data.
 
 ```json
 // Read full file
@@ -128,22 +115,18 @@ names in it, but only when a read of that folder needs no question. It looks at 
 entries of the folder. As in the listing of a folder, a name can appear whose file an OpenCode
 `read` rule denies.
 
-For symbol inspection with call-graph annotations, use `aft_zoom`.
+For symbol inspection with call-graph annotations, use `zoom`.
 
-On OpenCode 1 and 2, `read` rules govern `read`, `aft_outline` and `aft_zoom`.
-Outline and zoom check each file whose content they return, including revision reads.
-A denied file is refused; in a batch it is left out with a permission error for that entry.
-URL targets are not file paths and do not ask for file-read permission.
+In a personal OpenCode 2 chat, AFT follows the app's file permissions. Outline and zoom
+check each file whose content they return, including reads at a Git revision. A batch
+leaves out denied entries and reports why. URL targets don't use file-read permission.
 
-`grep` and `aft_search` use their own permissions, not `read` rules. They can return
-matched lines from files a `read` rule denies. To keep secrets out of search results,
-use path restrictions or deny rules on the search tools too; a `read` deny alone is
-not a search-results filter.
+For search, see [personal chat permissions](#personal-chat-permissions).
 
 #### Reading at a git revision (`ref`)
 
-With [`revision_reads`](config.md#reading-at-a-git-revision) enabled, `read`, `aft_outline` and
-`aft_zoom` take an optional `ref`: any revision git resolves to a commit, such as a branch, a
+With [`revision_reads`](config.md#reading-at-a-git-revision) enabled, `read`, `outline` and
+`zoom` take an optional `ref`: any revision git resolves to a commit, such as a branch, a
 tag (annotated tags resolve to their commit), a full or short SHA, or forms like `HEAD~2`. The
 file comes from git's object store as it is in that commit; the working tree, the index and
 HEAD are never read or changed, so uncommitted work is safe.
@@ -158,13 +141,13 @@ HEAD are never read or changed, so uncommitted work is safe.
 
 - The revision is resolved once per call, and the reply's first line names the commit:
   ``Revision `main` = commit <sha> (read from git's object store, not the working tree)``.
-- `read` keeps its line numbers, ranges, binary detection and size limits. `aft_outline` and
-  `aft_zoom` parse the file with the same parsers, choosing the language from the path. Every
-  file of an `aft_zoom` call, including each `targets` entry, is read at the same revision.
+- `read` keeps its line numbers, ranges, binary detection and size limits. `outline` and
+  `zoom` parse the file with the same parsers, choosing the language from the path. Every
+  file of an `zoom` call, including each `targets` entry, is read at the same revision.
 - The path is checked exactly like a working-tree read: the project-root restriction, read
   permission rules and outside-path prompts all apply to the path you pass.
 - Only files of the session's own repository can be read, including from a linked worktree of
-  it. `aft_outline` at a revision takes a single file, not a directory, an array or a URL.
+  it. `outline` at a revision takes a single file, not a directory, an array or a URL.
   There is no search at a revision.
 - Errors are typed: `revision_path_not_found` (the path does not exist at that revision; the
   message names the revision and commit), `revision_not_found` (the revision names no commit),
@@ -186,7 +169,7 @@ doesn't exist. Backs up any existing content before overwriting.
 Auto-formats using the project's configured formatter (biome, oxfmt, prettier, etc.).
 
 The write returns as soon as the file is written. Diagnostics surface through the AFT status
-bar and `aft_inspect`; set `lsp.diagnostics_on_edit: true` in `aft.jsonc` to additionally wait
+bar and `inspect`; set `lsp.diagnostics_on_edit: true` in `aft.jsonc` to additionally wait
 for and inline fresh LSP diagnostics on every edit.
 
 For partial edits (find/replace), use `edit` instead.
@@ -261,17 +244,17 @@ Creates the file (and parent directories) if missing. Faster than read+write for
 notepad files, or large appendable structures.
 
 The edit returns as soon as the write completes. Diagnostics surface through the AFT status bar
-and `aft_inspect`; set `lsp.diagnostics_on_edit: true` in `aft.jsonc` to additionally wait for
-and inline fresh LSP diagnostics on every edit. Use `aft_safety checkpoint` / `undo` for
+and `inspect`; set `lsp.diagnostics_on_edit: true` in `aft.jsonc` to additionally wait for
+and inline fresh LSP diagnostics on every edit. Use `safety checkpoint` / `undo` for
 recovery before risky edits.
 
 ---
 
-### apply_patch
+### patch
 
 Apply a multi-file patch using the `*** Begin Patch` format. Creates, updates, deletes, and
 renames files. Hunks commit per file: successful hunks are kept and failures are reported, so a
-partial patch leaves the applied changes in place (use `aft_safety` to revert if you want to
+partial patch leaves the applied changes in place (use `safety` to revert if you want to
 abort). A move hunk never deletes the source unless the destination write succeeds.
 
 ```
@@ -290,7 +273,7 @@ abort). A move hunk never deletes the source unless the destination write succee
 Context anchors (`@@`) and hunk lines use fuzzy matching to handle whitespace and Unicode
 differences. When a hunk matches only that way, context lines keep the file's own text, added
 lines move to the file's indentation if it differs by one clear prefix, and the reply says so.
-Diagnostics surface through the AFT status bar and `aft_inspect` (or inline on every edit with `lsp.diagnostics_on_edit: true`).
+Diagnostics surface through the AFT status bar and `inspect` (or inline on every edit with `lsp.diagnostics_on_edit: true`).
 
 With `validate_on_edit: "full"` (or a binary request's `validate: "full"` override),
 formatting and syntax validation still happen per write, but type checking waits until
@@ -313,8 +296,8 @@ type checkers, even though their successful writes are kept.
 
 ### bash
 
-Execute shell commands through AFT's unified bash handler. AFT registers `bash`
-unless `disabled_tools` lists it; the settings under `bash` control its features.
+Run a shell command through AFT. The session's catalog lists the available options.
+The settings under `bash` control how commands run.
 
 **Schema:**
 
@@ -331,7 +314,8 @@ unless `disabled_tools` lists it; the settings under `bash` control its features
 | `escape_sandbox` | string | If the sandbox blocks this command, ask to run it outside. It runs without asking if every program is on the project's allowed list; otherwise the person approves it. Give a one-line reason (160 characters maximum). Not with runon. |
 | `runon` | string | Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" when the command needs the internet, or ",offline" when it surely doesn't: an offline job can start on more servers. `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). |
 
-Runner heads and eligible daemon-stamped workers are offered `escape_sandbox` on macOS, Linux and Windows, even if the sandbox is off when the session starts. If there is no active sandbox when the command runs, the argument has no effect. The plugins offer it only on macOS and Linux and register their schema using the head's sandbox level; plugin-hosted subagents cannot file approval cards.
+CortexKit offers `escape_sandbox` on sessions that can ask for approval. Without an
+active sandbox, there is nothing to leave. See [Sandbox escape](config.md#sandbox-escape).
 
 **Approval for one program start:** In an eligible local main-agent command on macOS or Linux, call a [listed program](module/aft.md#when-a-program-starts) by name to let AFT ask at the start. Don't use `escape_sandbox` just to start `docker` or another listed program that can ask. If a program needs to talk directly to a closed service socket, use `escape_sandbox` for the whole command. A declined or refused program start returns 126; the shell handles that exit code as usual. The command's time limit pauses while its program-start card is open. The reply names programs that ran outside the sandbox.
 
@@ -339,7 +323,7 @@ A program approved to run outside uses the input, output and error streams passe
 
 On macOS and Linux, `bash` refuses `pkill`, `killall` and `kill` commands that would end far more programs than meant, before anything runs, with code `unsafe_kill_refused`: a pattern with fewer than three literal characters, every program of the user, or, on macOS, a `pkill` option after the first pattern. It also checks supported literal `pkill` and `killall` calls against running processes and refuses matches belonging to other CortexKit sessions or services. Your own tasks and programs outside CortexKit do not count. This second check is best effort, and is skipped when the command is already prevented from signalling other sessions. Neither check applies to `runon` jobs or PowerShell.
 
-For calls admitted under the `worker` catalog preset, AFT sets `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` for local bash children only when the private budget file `../.cargo/alfonso-test-threads` exists and contains a decimal integer from 1 through 256 followed by a newline. If the file is missing, unreadable, or invalid, AFT injects neither variable. Existing inherited or per-call values take precedence, and shell command prefixes still override them; head sessions and unscoped plugin worker flags receive no injected budget, and exec-remote requests never carry these variables.
+For calls admitted under the `worker` catalog preset, AFT sets `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` for local bash children only when the private budget file `../.cargo/alfonso-test-threads` exists and contains a decimal integer from 1 through 256 followed by a newline. If the file is missing, unreadable, or invalid, AFT injects neither variable. Existing inherited or per-call values take precedence, and shell command prefixes still override them; head sessions receive no injected budget, and exec-remote requests never carry these variables.
 
 When Agent Coordination offers `awaited-work/v1`, the worker catalog says: “One that runs long moves to the background, and its result reaches you when it ends, even after you end your turn.” If a background command's wake could not be registered, the reply says: “Its end won't wake you. Wait for it with bash_watch before you report.”
 
@@ -347,12 +331,12 @@ A build-server job's time limit can't be changed. It counts from the job's start
 
 **Command environment:**
 
-- **Where it comes from.** In standalone mode AFT runs as a child of the host, so a local command inherits the host's environment. Under the CortexKit daemon, a command inherits the AFT module's environment, not the host's. Sandboxed commands get a filtered environment.
-- **Setting a variable for one command.** Put it in the command text, for example `LC_ALL=C sort names.txt`. On OpenCode 1, AFT also calls the host's `shell.env` plugin hook for each bash call and adds the variables it returns. OpenCode 2 has no equivalent hook a plugin can call.
+- **Where it comes from.** Local commands inherit the AFT module's environment. Sandboxed commands get a filtered environment.
+- **Setting a variable for one command.** Put it in the command text, for example `LC_ALL=C sort names.txt`.
 - **What AFT changes.** Before launch, AFT removes the daemon's credentials. When the GitHub shim is enabled it puts its `gh` shim first on `PATH`, and when git co-author attribution is enabled it points Git at its managed hooks.
 - **Remote `runon` jobs.** The command text, including any `NAME=value` prefix, is sent unchanged. Forwarded variables are filtered by name, case-insensitively: names containing `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `PRIVATE_KEY`, `API_KEY` or `CREDENTIAL`; names starting with `AWS_`, `GH_`, `AFT_`, `CORTEXKIT_`, `CORTEX_`, `CK_` or `SUBC_`; and `SSH_AUTH_SOCK`, `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` are never sent.
 
-AFT sets `CORTEXKIT_MANAGED_CHAT=1` on local commands from CortexKit-managed chats, including agents, workers, code mode, and flows. It lets a nested OpenCode or Pi session keep the person's CortexKit plugin from answering permission questions meant for the managed chat. AFT controls the value, not the call's `env` or the project settings. Standalone and unscoped calls do not inherit it, and AFT does not add it to build-server jobs. This is a safeguard against accidental plugin activation, not a security boundary.
+AFT sets `CORTEXKIT_MANAGED_CHAT=1` on local commands from CortexKit-managed chats, including agents, workers, code mode, and flows. It lets a nested OpenCode or Pi session keep the person's CortexKit plugin from answering permission questions meant for the managed chat. AFT controls the value, not the call's `env` or the project settings. Unscoped calls do not inherit it, and AFT does not add it to build-server jobs. This is a safeguard against accidental plugin activation, not a security boundary.
 
 **Timeout model:** `timeout` is a hard-kill cap, never a polling parameter, and starts after
 process spawn (setup time does not count). Expiry sends SIGTERM to the Unix process group, then
@@ -427,19 +411,15 @@ The job sees exactly the CPUs it gets, so ask for what the command uses: 2c (the
 
 Who is offered `runon`:
 
-- OpenCode and Pi sessions on macOS or Linux in subc mode, when the user config sets
-  `remote_exec.enabled: true`, and the project
-  has not turned remote runs off (see
-  [Configuration](config.md#remote-runs)). The decision is made once when the tool is built;
-  provider discovery happens at call time, without a startup round trip.
+- Eligible sessions get `runon` when Remote Builds is available, the user enables
+  `remote_exec.enabled`, and the project has not turned it off. See
+  [Configuration](config.md#remote-runs).
 - Head catalogs follow the same user setting. Broca worker catalogs instead use that session's
   persisted plan, and offer `runon` only when its `remote_exec.enabled` and the user's `remote_exec.enabled`
   are true, including after
   a paramless refetch or restart.
 
-Default schemas and unavailable sessions contain neither the parameter nor remote-build
-instructions. Standalone NDJSON sessions and Windows never advertise it, whatever the user
-setting says.
+If the session cannot use Remote Builds, its tool catalog leaves out the option.
 
 On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,12gb` for a Rust build. On Windows, every build gets the same machine: use plain `windows`.
 AFT rejects requests that specify memory before sending them if the build server does not support
@@ -516,7 +496,7 @@ direct tool next time.
 flows through five tiers in order:
 
 1. **Specific Rust compressors** — stateful parsers keyed by a specific tool token anywhere in
-   the command (`npx vitest`, `pnpm exec eslint`, etc.). Win first. Currently:
+   the command (`vitest`, `pnpm exec eslint`, etc.). Win first. Currently:
    `git` (status / diff / show / log / branch / blame / add / commit / push / pull / fetch /
    stash), `cargo`, `tsc`, `pytest`, `eslint`, `vitest` / `jest`, `biome`, `prettier`, `ruff`,
    `mypy`, `go`, `golangci-lint`, `playwright`, `next`.
@@ -527,14 +507,11 @@ flows through five tiers in order:
 4. **Built-in TOML filters** — declarative strip + truncate + cap + shortcircuit rules covering
    the long tail of CLI tools. Ships 22 filters: `make`, `ls`, `tree`, `df`, `du`, `find`, `wc`,
    `gradle`, `xcodebuild`, `terraform`, `helm`, `docker`, `kubectl`, `gh`, `ansible-playbook`,
-   `aws`, `curl`, `wget`, `deno`, `pip`, `uv`, `psql`. User-supplied filters at
-   `<storage_dir>/filters/*.toml` override built-ins; project-supplied filters at
-   `<project>/.cortexkit/aft/filters/*.toml` override both but require explicit trust via
-   `npx @cortexkit/aft@latest doctor filters trust`.
+   `aws`, `curl`, `wget`, `deno`, `pip`, `uv`, `psql`. Your filters override
+   built-in filters. Approved project settings can override both.
 5. **Generic fallback** — ANSI stripping plus consecutive-line deduplication and middle-truncate.
 
-Use `npx @cortexkit/aft@latest doctor filters` to inspect what's loaded for the current project. Pass
-`compressed: false` on a bash call to opt out for that invocation.
+Pass `compressed: false` on a bash call to see the raw output.
 
 #### Writing a custom TOML filter
 
@@ -566,11 +543,11 @@ replacement = "my-tool: ok"
 strip = true                          # default true
 ```
 
-Project filters under `.cortexkit/aft/filters/` are an attack vector — a malicious repo could ship a filter
-that strips real failures and replaces them with `tests: ok`. AFT therefore **only loads project
-filters from explicitly trusted projects**. Run `npx @cortexkit/aft@latest doctor filters trust` to
-review and approve them. Inspect the active set with `npx @cortexkit/aft@latest doctor filters` and dump
-a single filter's resolved content with `--show <name>`.
+A project filter can hide real failures. By default, project filter settings count when
+Settings protection is on and you have approved the project's settings. A project that
+AFT trusted before stays trusted. Approval of the settings file doesn't approve old
+TOML files in the project's `.cortexkit/aft/filters/` folder. See
+[Project output filters](settings.md#bashproject_filters).
 
 **Background** — when the background flag is enabled, pass `background: true` to spawn detached.
 The call returns `taskId`; inspect a snapshot with `bash_status({ "taskId": "..." })`; kill with
@@ -582,7 +559,7 @@ AFT's storage directory (by default `~/.local/share/cortexkit/aft`).
 AFT saves background task records and pending notices on disk.
 On Linux, daemon tasks in user scopes can continue to run through an AFT module restart.
 The same systemd user manager must stay active.
-Standalone, PTY, and sandboxed (native-sandbox) commands do not get a task scope.
+Sandboxed PTY commands do not use these scopes.
 
 If the exit marker is missing and the recorded process has exited, AFT reports an unknown outcome (`FateUnknown`).
 An unreachable user manager does not change a live task's `Running` status.
@@ -618,7 +595,7 @@ or `both`; both views are masked.
 For running piped tasks, output is hidden by default. Explicit `outputMode: "raw"` without byte
 offsets shows up to the latest 8 KiB of masked output, when available. This works for both local
 and build-server jobs.
-Optional `outputOffset` / `stderrOffset` (`output_offset` / `stderr_offset` in Pi) read masked stdout/PTY or stderr pages from a byte offset and return the next raw byte offset. The base64 fields carry the masked page bytes, not the original capture.
+Use `outputOffset` or `stderrOffset` to read masked output from a byte offset. The reply returns the next raw byte offset. Its base64 fields contain the masked bytes, not the original capture.
 `extend_timeout`: Add this many milliseconds to the running task's kill limit. Local commands only; a build-server job's limit is fixed and doesn't count waiting in the queue.
 
 **`bash_watch`** — block on or register for a background task's output. In a main session sync
@@ -670,51 +647,24 @@ function keys/ctrl chords. `{ key: "enter" }` emits CR. Expanded input is capped
 
 **PTY** — pass `pty: true` (implies `background: true`) to run interactive programs (python,
 node, vim, even a nested agent) in a real PTY. Drive it with `bash_write` and inspect with
-`bash_status({ outputMode: "screen" })`. PTY sessions are session-scoped and do not survive a
-bridge restart. Subagents cannot spawn PTY tasks.
+`bash_status({ outputMode: "screen" })`. A PTY belongs to the session that started it
+and does not survive an AFT module restart.
 A shell in a PTY starts with an empty history, so that keys alone (up, then enter) can't run an
 old command. AFT sets `HISTFILE=/dev/null` and an empty `fish_history`, unless the call's `env`
 has them, and turns the history file off after your zsh startup files. A startup file of Bash or
 fish that sets its own history, and history tools such as Atuin, still decide for themselves.
 
-**Permissions (OpenCode only)** — bash uses tree-sitter to parse the command into sub-commands
-and asks for permission per sub-command via `ctx.ask({ permission: "bash", patterns, always })`.
-File-touching commands (`rm`, `cp`, `mv`, etc.) also fire
-`ctx.ask({ permission: "external_directory" })` for paths outside the project root. Pi has no
-permission system; bash runs without prompts.
+#### Personal chat permissions
 
-In a personal OpenCode chat connected through CortexKit, AFT search tools follow the agent's
-`read` rules. Files set to `deny` are left out. Files set to `ask` are left out of search results
-that show content; `glob` can still list their names, and you can read one by name after the
-person agrees. This does not cover commands such as `cat` or `rg` run in a shell; shell permissions
-and the sandbox still govern those commands.
+In a personal OpenCode 2 chat, AFT search tools follow the app's `read` rules.
+AFT leaves out files set to `deny`. For files set to `ask`, `glob` can list names,
+but search doesn't return their contents. You can read one by name after the
+person approves. Commands such as `cat` or `rg` follow shell permissions and the
+sandbox instead.
 
-For a Git command with options before the subcommand, such as `git -C sub reset --hard`, AFT also
-sends the text as Git runs it (`git reset --hard`), so a rule for `git reset *` matches. "Always"
-saves `git reset *` and `git -C sub reset *`: this subcommand, in this folder.
-
-**Commands AFT can't read** — with a "deny" or "ask" rule for shell commands, AFT asks about every
-command that has a part it can't read, such as `git stash $x`. OpenCode 1 can't always ask; see
-[Shell commands AFT cannot read](config.md#shell-commands-aft-cannot-read).
-
-**Text for a terminal** — a shell in a PTY runs what `bash_write` types, and your rules for shell
-commands can't check it. So when OpenCode has a "deny" or "ask" rule for shell commands, AFT asks
-before it sends text, and the question has the whole text. Control keys alone, such as
-`{ key: "ctrl-c" }`, need no question. The question uses the text `bash_write <task ID> <text>`
-under `bash` (`shell` on OpenCode 2), and "always" covers only that terminal.
-
-OpenCode 1 can't ask when a general rule such as `"*": "allow"` also matches; AFT then refuses the
-text. Add a rule for `bash_write` to get the question. In OpenCode 1, the text must also be one
-string, because its question can't show a list:
-
-```jsonc
-"permission": {
-  "bash": { "*": "allow", "git tag *": "deny", "bash_write *": "ask" }
-}
-```
-
-On OMP, `bash_write` has the same approval level as `bash`, so the modes `always-ask` and `write`
-ask for it; set `tools.approval.bash_write: prompt` to be asked in `yolo` mode too.
+AFT sends shell permission requests through CortexKit. A shell in a PTY runs the
+text sent by `bash_write`. When your OpenCode shell rules require approval, AFT
+can ask before sending that text. A saved approval for the text covers only that terminal.
 
 For a file outside the project, OpenCode's "always" rule and Cingulate's folder option stay
 file-only for your home folder and the folders above it, drive and volume roots, root-level
@@ -724,7 +674,7 @@ Other folders keep the folder-wide rule.
 
 ---
 
-### ast_grep_search
+### ast_search
 
 Search for structural code patterns using meta-variables. Patterns must be complete AST nodes.
 Groovy path filtering covers `.groovy`, `.gvy`, `.gy`, `.gsh`, `*.gradle`, and `Jenkinsfile` when `lang` is `groovy`.
@@ -751,10 +701,10 @@ returned no matches.
 
 ---
 
-### ast_grep_replace
+### ast_replace
 
 Replace structural code patterns across files. Applies changes by default — set `dryRun: true` to preview.
-Groovy replacements use the same `lang: "groovy"` path rules as `ast_grep_search`, including `*.gradle` and `Jenkinsfile`.
+Groovy replacements use the same `lang: "groovy"` path rules as `ast_search`, including `*.gradle` and `Jenkinsfile`.
 
 ```json
 { "pattern": "console.log($MSG)", "rewrite": "logger.info($MSG)", "lang": "typescript" }
@@ -769,7 +719,7 @@ listed as skipped.
 
 ---
 
-### aft_outline
+### outline
 
 Returns all top-level symbols in a file with their kind, name, line range, visibility, and nested
 `members` (methods in classes, sub-headings in Markdown). Takes a single `target` parameter that
@@ -797,7 +747,7 @@ heading becomes a symbol you can read by name.
 // Outline all source files in a directory
 { "target": "src/auth" }
 
-// Outline a remote document (OpenCode)
+// Outline a remote document (personal OpenCode 2 chat)
 { "target": "https://docs.example.com/api.md" }
 ```
 
@@ -810,7 +760,7 @@ With `revision_reads` enabled, `ref` outlines a single file as it is at a git re
 
 ---
 
-### aft_zoom
+### zoom
 
 Inspect code symbols or documentation sections using one non-empty `batch` array.
 Each entry has a `target` and `symbols` (a string or string array). Targets are auto-detected
@@ -838,7 +788,7 @@ With `revision_reads` enabled, `ref` reads every file of the call at one git rev
 
 ---
 
-### aft_conflicts
+### conflicts
 
 Show all git merge conflicts across a repository in a single call. Resolves the git top level,
 unions index-unmerged files (`git ls-files --unmerged`) with a tracked working-tree marker scan
@@ -876,8 +826,7 @@ Returns output like:
 
 Use `edit` with the full conflict block (including markers) as `oldString` to resolve each conflict.
 
-When a `git merge` or `git rebase` produces conflicts, the plugin automatically appends a hint
-suggesting `aft_conflicts` to the bash output.
+When a merge or rebase reports a conflict, use `conflicts` to locate the markers.
 
 ---
 
@@ -939,7 +888,7 @@ the reply ends with the standard trailer, for example
 
 Parameters: `pattern` (required), `path` (optional — scope to subdirectory or absolute path),
 `include` (glob filter, e.g. `"*.ts"`), `offset` (zero-based count of printed lines to skip,
-default 0). The bridge command also accepts `exclude` (negate glob), `case_sensitive`
+default 0). The tool also accepts `exclude` (negate glob), `case_sensitive`
 (default true) and `max_results` (page size for every page; by default the first page holds 40
 lines and later pages 100).
 
@@ -987,21 +936,19 @@ Narrow the search with a smaller `path` or a more specific `pattern` to continue
 
 ---
 
-### aft_search
+### search
 
 The primary code-search tool: concepts, identifiers, error strings, regex, literals, and
 filenames are auto-routed to the right engine and returned ranked. Works even when you only
 know what the code does, not what it's named (*"where is rate limiting handled"*, *"retry
-logic"*, `^export`, `Cargo.lock`). The semantic lane uses `indexes.semantic` (on by default) and
-[ONNX Runtime](https://onnxruntime.ai/) installed on the system when using the default
-`fastembed` backend.
+logic"*, `^export`, `Cargo.lock`). The semantic lane uses Local AI Engine by default.
+If the model isn't ready, text search still works.
 
 **How it works — hybrid retrieval:** AFT classifies each query by shape (identifier, path,
 error-code, mixed, natural-language) and routes through two lanes:
 
-- **Semantic lane** — local embedding model (all-MiniLM-L6-v2, ~22MB, downloaded on first
-  use) embeds code symbols (functions, classes, methods, structs, file-level summaries for
-  thin files) and matches by cosine similarity. Always runs.
+- **Semantic lane** — the configured embedding model compares the query with indexed code
+  symbols and file summaries when the semantic index and model are available.
 - **Lexical lane** — trigram-index scoring over the same code files, runs for identifier,
   path, error-code, and mixed shapes. Disabled for pure natural-language queries to avoid
   noise.
@@ -1015,13 +962,8 @@ missed but the trigram lane found by exact identifier hit) tag `source: lexical`
 HTML, and config files are intentionally excluded — they crowd out real code matches. Use grep
 for prose.
 
-**Install ONNX Runtime:**
-- **macOS:** `brew install onnxruntime`
-- **Linux (Debian/Ubuntu):** `apt install libonnxruntime`
-- **Linux (other):** Extract your architecture's native library from the [Microsoft.ML.OnnxRuntime 1.24.4 NuGet package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.24.4).
-- **Windows:** `winget install Microsoft.ONNXRuntime`
-
-Without ONNX Runtime, all other AFT tools work normally — only `aft_search` is unavailable.
+If a local backend reports a missing ONNX Runtime, run `ck doctor`. Text
+search still works when the model cannot load.
 
 ```json
 { "query": "authentication middleware that validates JWT tokens" }
@@ -1030,23 +972,10 @@ Without ONNX Runtime, all other AFT tools work normally — only `aft_search` is
 Returns ranked results with relevance scores, provenance tags, and code snippets:
 
 ```
-crates/aft/src/commands/configure.rs
-handle_configure [function] lines 17-253 score 0.648 source semantic (hybrid_boosted)
-    pub fn handle_configure(req: &RawRequest, ctx: &AppContext) -> Response {
-      let root = match req.params.get("project_root")...
-      ...
+src/auth/middleware.rs
+validate_token [function] lines 17-43 score 0.648 source semantic (hybrid_boosted)
 
-packages/opencode-plugin/src/bridge.ts
-checkVersion [method] lines 150-175 score 0.482 source semantic
-    private async checkVersion(): Promise<void> {
-      ...
-
-packages/pi-plugin/src/commands/aft-status.ts
-aft-status [file-summary] [file summary] score 0.504 source semantic
-    /**
-     * /aft-status — show AFT status (version, indexes, LSP, storage).
-
-Found 10 semantic result(s). [index: ready]
+Found 1 semantic result(s). [index: ready]
 ```
 
 The index is built in a background thread at session start, persisted to disk for fast cold
@@ -1054,7 +983,7 @@ start, and uses cAST-style enrichment (file path + kind + name + signature + bod
 for better embedding quality. Files with ≤2 top-level exports additionally produce a
 synthetic "file-summary" chunk that captures filename, parent directory, leading doc
 comment, and export list — this lifts recall for filename-shaped concept queries like
-*"the bridge spawn helper"*.
+*"the language server startup helper"*.
 
 Parameters: `query` (natural language description, or a single auto-routed string), `pattern`
 (a regex for names or text that must appear), `topK` (optional — default 10), `path` (optional —
@@ -1138,13 +1067,13 @@ Set the embedding backend under the `semantic` block in your
 > at an attacker-controlled endpoint or steal your API keys. Project config can still tune
 > `model`, `timeout_ms`, and `max_batch_size`.
 
-**1. `fastembed` (standalone default)** — local ONNX Runtime, no network, no API key. Uses
-`all-MiniLM-L6-v2` (384 dims, ~22MB downloaded on first use). Works fully offline.
+**1. `fastembed`** — runs a local model through ONNX Runtime. It downloads
+`all-MiniLM-L6-v2` on first use and needs no API key.
 
 ```jsonc
 {
-  "indexes": { "semantic": true }
-  // No "semantic" block needed — fastembed is the default.
+  "indexes": { "semantic": true },
+  "semantic": { "backend": "fastembed" }
 }
 ```
 
@@ -1165,10 +1094,9 @@ OpenAI, Together, Voyage, Anyscale, Fireworks, vLLM, LM Studio, etc.
 }
 ```
 
-On the CortexKit stack, store the key in the vault and grant AFT read access to that credential.
-AFT reads ahead and refreshes the key every five minutes; if it has no usable key, search falls
-back to word matches. Use `"api_key": "{env:OPENAI_API_KEY}"` instead in standalone OpenCode or Pi,
-where the vault is not available. Do not paste a literal key into `api_key`.
+Store the key in Credential Vault and grant AFT access to it. AFT refreshes its key
+every five minutes. Without a usable key, search falls back to word matches.
+Do not paste a literal key into `api_key`.
 
 **3. `ollama`** — self-hosted Ollama at its `/api/embeddings` endpoint. No API key required.
 
@@ -1189,7 +1117,7 @@ where the vault is not available. Do not paste a literal key into `api_key`.
 
 | backend | when |
 |---|---|
-| `fastembed` | Standalone default. Offline, free, zero setup beyond ONNX Runtime. Lower recall than larger models but good enough for most code search. |
+| `fastembed` | Runs offline after downloading the runtime and model. |
 | `openai_compatible` | You want higher recall (1536/3072-dim models), already pay for an embeddings API, or your repo is large enough that local CPU embedding is too slow. |
 | `ollama` | You want a local self-hosted model larger than `all-MiniLM-L6-v2` without paying per-token. |
 | `synapse` | CortexKit default. Use Local AI Engine's served embedding model. |
@@ -1200,10 +1128,8 @@ synthetic file-summary chunk format) with every persisted index. Changing any fi
 field deletes the cached index on the next session start and rebuilds from scratch in the
 background — necessary because different models produce different vector dimensions and
 incompatible semantic spaces. For OpenAI-compatible backends on a large repo this can
-mean hundreds of API calls and a few minutes of wall-clock time. `aft_search` returns
-`[index: building]` while the rebuild runs; status is also visible via `/aft-status` and
-the OpenCode TUI sidebar. **First launch on AFT v0.23+** triggers a one-time rebuild
-because `chunking_version` bumped to add file-summary chunks.
+mean hundreds of API calls and a few minutes of wall-clock time. `search` returns
+`[index: building]` while the rebuild runs.
 
 Rotating an API key does **not** trigger a rebuild — the key isn't part of the fingerprint.
 
@@ -1212,13 +1138,12 @@ Rotating an API key does **not** trigger a rebuild — the key isn't part of the
 - **`base_url` is accepted only from user-tier configuration.** It may point to a
   loopback endpoint (such as Ollama at `http://127.0.0.1:11434`), a LAN server, or a
   public endpoint. Project configuration cannot redirect embeddings to another endpoint.
-- The plugin retries failed HTTP requests with exponential backoff before giving up.
 - Vector dimension is detected from the first response and validated on every subsequent
   insert; mismatches abort the build instead of silently corrupting the index.
 
 ---
 
-### aft_inspect
+### inspect
 
 Codebase-health snapshot in a single call. Returns summary stats for TODOs, file/symbol metrics,
 dead code, unused exports, and code duplicates. Use it when starting work in unfamiliar code,
@@ -1240,7 +1165,7 @@ Categories run in two tiers:
 - **Tier 1** (`todos`, `metrics`) — computed synchronously with a ~1s soft deadline. Always
   present in the response.
 - **Tier 2** (`dead_code`, `unused_exports`, `duplicates`, `cycles`, `complexity`) — heavier
-  whole-repository analyses backed by a callgraph snapshot. They run only when `aft_inspect` is
+  whole-repository analyses backed by a callgraph snapshot. They run only when `inspect` is
   called, never in the background, and the call waits until they are current. A cached result
   whose inputs are unchanged answers quickly. The status bar does not show their counts. The
   in-memory dead-code graph is released after 10 minutes without a dead-code request; the next
@@ -1292,7 +1217,7 @@ first line of the tool output:
 | `inspect_terminal` | Header | Meaning |
 |---|---|---|
 | `fresh` | `FRESH` | Completed, and every diagnostics producer gave an authoritative answer. Carries `wait_stamp` (`text` and `phases`). |
-| `partial` | `PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running (1 file); retry aft_inspect.` | Completed with the same payload and `wait_stamp` as `fresh`, but some diagnostics are unknown. The header explains each analyzer's reason and affected file count once. `partial_reason` holds the header text without the `PARTIAL — ` prefix. Full reasons and per-file gaps remain structured. |
+| `partial` | `PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running (1 file); retry inspect.` | Completed with the same payload and `wait_stamp` as `fresh`, but some diagnostics are unknown. The header explains each analyzer's reason and affected file count once. `partial_reason` holds the header text without the `PARTIAL — ` prefix. Full reasons and per-file gaps remain structured. |
 | `interrupted` | `INTERRUPTED — ...` | Cancelled before completion; retry the request. `completed_phases` remains in structured data. |
 | `phase_failed` | `PHASE-FAILED — ...` | Inspection could not finish; address the reported reason and retry or narrow the scope. `completed_phases`, `failed_phase`, `failure_reason` and `failure_detail` remain structured. |
 
@@ -1329,10 +1254,10 @@ Registered unless `disabled_tools` lists it. With `inspect.enabled: false`, it r
 
 ---
 
-### aft_delete
+### delete
 
 Delete one or more files (or directories) with per-file backups. Each file is backed up before
-deletion and can be restored via `aft_safety undo` — one delete call is one undo operation, even
+deletion and can be restored via `safety undo` — one delete call is one undo operation, even
 when it removes many files. Single-file callers pass a single-element array.
 
 ```json
@@ -1344,7 +1269,7 @@ when it removes many files. Single-file callers pass a single-element array.
 ```
 
 Deleting a directory requires `recursive: true`. The tree is backed up before it is removed,
-and one `aft_safety undo` restores it exactly:
+and one `safety undo` restores it exactly:
 
 - directories, including empty ones, with their permissions;
 - file contents;
@@ -1391,7 +1316,7 @@ file fails the call throws an error.
 
 ---
 
-### aft_move
+### move
 
 Move or rename a file. Creates parent directories for the destination automatically. Falls back
 to copy+delete for cross-filesystem moves. Backs up the original before moving.
@@ -1405,7 +1330,7 @@ Returns `{ file, destination, moved, backup_id }` on success.
 ### move_symbol (binary command)
 
 The symbol-relocation command moves a TypeScript/JavaScript symbol and rewrites its
-consumers. It is separate from `aft_move`, which moves a whole file. Source, destination
+consumers. It is separate from `move`, which moves a whole file. Source, destination
 and consumer writes are checkpointed; a write failure or syntax rollback restores the
 operation and does not run the type checker.
 
@@ -1421,7 +1346,7 @@ reported.
 
 ---
 
-### aft_callgraph
+### callgraph
 
 Call graph and data-flow analysis across the workspace.
 
@@ -1435,7 +1360,7 @@ Call graph and data-flow analysis across the workspace.
 | `trace_data` | Follow a value through assignments and parameters. Needs `expression`. |
 
 `path` can name a file in a different Git repository. AFT then needs approval for that
-repository's folder, as `aft_search` does, and answers from the call graph of that repository.
+repository's folder, as `search` does, and answers from the call graph of that repository.
 The first call can give `callgraph_building`. AFT keeps the graphs of the four other
 repositories that were used last in memory. Each call that opens or uses another repository removes
 the unused graphs of older ones. A graph that AFT builds or uses stays until a later call. Your
@@ -1453,7 +1378,7 @@ home folder, the root of a disk, and a folder without Git are refused.
 
 ---
 
-### aft_safety
+### safety
 
 Backup and recovery for risky edits.
 
@@ -1474,12 +1399,12 @@ Backup and recovery for risky edits.
 { "op": "restore", "name": "before-auth-refactor" }
 ```
 
-> **Note:** Backups are persisted to disk (SQLite-backed) and survive bridge and host restarts.
-> Named checkpoints are stored on disk across bridge and daemon restarts, expire after 14 days, and
+> **Note:** Backups survive AFT and service restarts.
+> Named checkpoints also survive restarts, expire after 14 days, and
 > may contain secrets. Each session keeps its 20 newest named checkpoints, and separately the 20
 > newest that AFT made itself. When undo saves a changed file and an older checkpoint goes for it,
 > the reply names that checkpoint in `evicted`.
 > Undo is operation-scoped: a single multi-file delete, directory delete, file move, symbol move,
 > or AST replace is reverted atomically by one `undo` with no `path`. Per-file undo stack is
 > capped at 20 entries — oldest snapshots are evicted when exceeded. History, undo, and
-> checkpoints are session-private even when multiple sessions share one project bridge.
+> checkpoints are private to each session, even on a shared project.

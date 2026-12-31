@@ -34,10 +34,10 @@ Run the commands on this page in a terminal on the computer where CortexKit runs
 
 ### Start using AFT
 
-`ck setup` installs AFT with the rest of CortexKit. If you left it out, add it:
+Set up CortexKit with AFT. AFT 1.0 needs CortexKit service 0.25.68 or newer.
 
 ```sh
-ck setup aft
+ck setup --with aft
 ```
 
 There is nothing to connect: agents in CortexKit get AFT's tools on their own. To see whether AFT runs well:
@@ -166,7 +166,7 @@ On macOS and Linux, a local Fonso command that can show approval cards starts in
 
 AFT doesn't ask about every call to a listed program. For example, `npm test` doesn't ask, but `npm publish` can ask when it uses a saved login. A call that supplies its own token, or one that needs no saved login, can stay inside. Starting a program by its full path or otherwise skipping the command wrapper doesn't take it out of the sandbox. To reach a closed Docker socket without starting `docker`, use `escape_sandbox` for the whole command.
 
-This way of asking doesn't apply to workers, terminal (`pty`) commands, commands with a secret placeholder, remote commands, standalone AFT, Windows, or routes that can't show approval cards. Workers can still ask for the whole command to leave the sandbox where `escape_sandbox` is available. At Open (`off`), only `sudo` uses this way of asking.
+This way of asking doesn't apply to workers, terminal (`pty`) commands, commands with a secret placeholder, remote commands, Windows, or routes that can't show approval cards. Workers can still ask for the whole command to leave the sandbox where `escape_sandbox` is available. At Open (`off`), only `sudo` uses this way of asking.
 
 **Always allow in this project** saves a permission for this program, not the whole shell command. It can cover registered worktrees if you include them on the card. With `/sandbox/escape` set to `ask`, AFT asks again if the program's file changes contents. The pin covers only the file AFT starts. It doesn't cover a script's interpreter or modules, or what the program reads or runs from the project. Publishing cards never offer **Always allow**. With `/sandbox/escape` set to `allow`, ordinary listed programs that would ask can run outside without a card; `sudo`, `su`, `doas` and `pkexec` don't use that setting for their approval.
 
@@ -197,21 +197,6 @@ Windows: agents can run commands on your build servers, as on macOS and Linux, i
 ### Keep files out of the index
 
 AFT leaves out everything that Git ignores. To leave out more, add a file named `.aftignore` to the project, with the same rules as `.gitignore`. An agent can still open such a file by its name, so this doesn't hide secrets.
-
-### Use AFT on its own
-
-You can use AFT without CortexKit, as a plugin for OpenCode, Pi or OMP (oh-my-pi). You need Node.js. Run:
-
-```sh
-npx @cortexkit/aft@latest setup
-```
-
-Setup finds the coding apps on your computer, asks which ones should use AFT, and lets you choose the features. Start a new session afterwards. Some things are different without CortexKit:
-
-- Your coding app asks the questions. There are no cards and no Permissions page.
-- Agents can't ask to leave the sandbox, use saved secrets or use a build server.
-- Search by meaning uses a small model on your processor. AFT downloads it at first use.
-- Pi and OMP don't get the tools for patches and for finding files by name.
 
 ## Features
 
@@ -340,7 +325,7 @@ On every system:
 
 On macOS and Linux, at every level with a sandbox, AFT closes additional saved logins and service sockets for local Fonso and worker commands that can ask to leave the sandbox. This includes terminal and secret-placeholder commands that can use `escape_sandbox`, even though they can't ask at each program start.
 
-The closed places include Docker and Podman sockets, sockets and keys for tools such as Lima and Colima, and saved logins such as Helm's registry config and Vercel's `auth.json`. AFT also closes a Unix socket named by `DOCKER_HOST` or `CONTAINER_HOST` in the command's starting environment. These added shell restrictions don't apply to routes that can't request `escape_sandbox`, remote runs, standalone AFT or Windows. Existing restrictions still apply. The file tools refuse the additional login files and folders regardless of the route or sandbox level.
+The closed places include Docker and Podman sockets, sockets and keys for tools such as Lima and Colima, and saved logins such as Helm's registry config and Vercel's `auth.json`. AFT also closes a Unix socket named by `DOCKER_HOST` or `CONTAINER_HOST` in the command's starting environment. These added shell restrictions don't apply to routes that can't request `escape_sandbox`, remote runs or Windows. Existing restrictions still apply. The file tools refuse the additional login files and folders regardless of the route or sandbox level.
 
 On Linux with Landlock alone, there are two known gaps in local socket protection. AFT can't filter these connections in a container that blocks `pidfd_getfd`. At `credentials` and `standard`, a command can still reach a socket hard-linked into the project.
 
@@ -388,11 +373,11 @@ AFT itself connects to other computers mainly in these cases:
 - **Search:** if you choose an online provider, it gets pieces of your code and your search text. The default provider under CortexKit runs on your computer.
 - **Web pages:** when an agent opens an address, AFT gets the page. It refuses addresses in your own network unless you turn on `/url_fetch_allow_private`.
 - **Downloads:** language servers come from npm and GitHub, and add-ons for some languages from GitHub. A local search model can be downloaded, too. AFT waits seven days before it uses a new version of a language server, because a harmful one is usually found by then. In `/lsp/versions` you can name the version yourself.
-- **Updates:** if you use AFT as a plugin for OpenCode, the plugin checks for a newer version.
+- **Updates:** CortexKit manages AFT updates. Add or update AFT with `ck setup --with aft`.
 - **Saved secrets:** a web request with a placeholder goes to the address that the secret is meant for.
 - **GitHub:** what agents read and write there.
 - **Build servers:** the build computer gets a copy of the project, with changes that aren't committed yet. An approval that you remove on your computer doesn't stop a command there.
-- **Problem reports:** `doctor --issue` sends a report only after you have read it and agreed.
+- **Problem reports:** `ck doctor --issue` sends a report only after you have read it and agreed.
 
 Commands that agents run can send data on their own. AFT doesn't check that.
 
@@ -420,7 +405,6 @@ The lines under each setting mean:
 
 - **Set in:** where the setting counts. A project setting is in the project's own file.
 - **Applies:** when a change starts to work. "At once" means from the next command or request; something that already runs keeps the old value. "After AFT restarts" usually needs nothing from you: CortexKit restarts AFT when AFT has finished its work. To do it yourself, run `ck module restart aft`.
-- **Used by:** some settings are only for people who use AFT as a plugin, without CortexKit's own agents.
 
 [//]: # (settings:begin)
 
@@ -492,7 +476,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/profile/head`
 
-**Main agent sandbox level.** Choose how strictly AFT limits a main agent's shell commands. This is also the level for the main session of OpenCode, Pi and OMP. The old value `relaxed` means `standard`.
+**Main agent sandbox level.** Choose how strictly AFT limits a main agent's shell commands. This also sets the level for your personal OpenCode 2 or Pi chat. The old value `relaxed` means `standard`.
 
 - **Values:** `off`, `credentials` (Credentials only), `standard`, `strict`
 - **Default:** `credentials`
@@ -519,7 +503,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/read_deny`
 
-**Extra blocked paths.** List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on. No approval opens them. Without CortexKit, a project's settings can add paths, but can't remove yours.
+**Extra blocked paths.** List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on. No approval opens them. CortexKit takes this list from your user settings.
 
 - **Values:** a list of full paths
 - **Default:** empty
@@ -621,7 +605,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/bash/project_filters`
 
-**Project output filters.** Choose whether AFT uses every project's own output filters, even if you haven't approved that project's settings. This setting has no effect when Bash output compression is off. Such a filter can hide errors from the agent, so trust a project before you let it use its own.
+**Project output filters.** Choose whether AFT uses every project's own output filters, even if you haven't approved that project's settings. This setting has no effect when Bash output compression is off. By default, AFT uses a project's filters when Settings protection is on and you have approved the project's settings. A project that AFT trusted before stays trusted. A filter can hide errors from your agent, so check what it does before approving it.
 
 - **Values:** `always`, `trusted_only` (Trusted projects only)
 - **Default:** `trusted_only`
@@ -637,45 +621,14 @@ A CortexKit safety level sets these AFT settings:
 - **Set in:** user or project settings
 - **Applies:** to new sessions
 
-### `/bash/host_fallback`
-
-**Fall back to host shell.** When AFT's command service is down, run shell commands directly on this machine after you approve each one.
-
-- **Values:** `true` or `false`
-- **Default:** `false`
-- **Set in:** user or project settings
-- **Applies:** when the coding app next starts, at the latest
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
-
-### `/bash/subagent_background`
-
-**Subagent background commands.** Let subagents run shell commands in the background.
-
-- **Values:** `true` or `false`
-- **Default:** `true`
-- **Set in:** user or project settings
-- **Applies:** when the coding app next starts, at the latest
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
-
 ### `/bash/detach_on_user_message`
 
-**Stop waiting on new message.** Stop waiting on a long shell command when you send a new message. When off, the text `&detach` in a message still ends the wait.
+**Stop waiting on new message.** In your personal OpenCode 2 or Pi chat, a new message normally ends a wait on a shell command. The command keeps running in the background. Turn this off to keep waiting. It does not change how a Fonso or worker waits.
 
 - **Values:** `true` or `false`
 - **Default:** `true`
 - **Set in:** user or project settings
-- **Applies:** to new sessions
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
-
-### `/bash/match_unreadable_text`
-
-**Check unreadable commands by text.** In OpenCode 2, check a shell command that AFT cannot read against your permission rules by its text instead of always asking you.
-
-- **Values:** `true` or `false`
-- **Default:** `false`
-- **Set in:** your user settings only
-- **Applies:** at once
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
+- **Applies:** to new personal chats
 
 ### `/bash/db_schema_hints`
 
@@ -715,13 +668,12 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/bash/watch_sync_max_ms`
 
-**Maximum watch wait (milliseconds).** Set the longest time, in milliseconds, that one wait on a background command can block the agent. This limit is for the main session in OpenCode, Pi and OMP. In CortexKit, a Fonso is told when a command ends, and workers use `/bash/worker_wait_max_ms`.
+**Maximum watch wait (milliseconds).** Set the longest time, in milliseconds, that one wait on a background command can block the agent. This limit applies to synchronous watches in personal chats. A Fonso is told when a command ends. Workers use `/bash/worker_wait_max_ms`.
 
 - **Values:** a whole number above 0; AFT uses at least 1000 and at most 1800000
 - **Default:** `120000`
 - **Set in:** user or project settings
 - **Applies:** at once
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
 
 ### `/bash/worker_wait_max_ms`
 
@@ -780,28 +732,18 @@ A CortexKit safety level sets these AFT settings:
 - **Applies:** at once
 - **Works on:** macOS only
 
-### `/bash/powershell_tool`
-
-**Pi PowerShell tool.** In Pi, add the PowerShell tool when Pi does not report which of its tools are on.
-
-- **Values:** `true` or `false`
-- **Default:** `false`
-- **Set in:** user or project settings
-- **Applies:** to new sessions
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
-
 ### `/bash/env`
 
-**Environment variables.** Set environment variables for every local shell command that agents run. AFT refuses names that could change which program or code runs, such as `LD_PRELOAD`, `NODE_OPTIONS` or `GIT_SSH`. Don't put secrets here.
+**Environment variables.** Set environment variables for every local shell command that agents run. Project values count when Settings protection is on and you have approved the project's settings. A project that AFT trusted before stays trusted. AFT refuses names such as `LD_PRELOAD`, `NODE_OPTIONS` and `GIT_SSH` that can change what code runs. Don't put secrets here.
 
 - **Values:** names with text values
 - **Default:** empty
-- **Set in:** user or project settings; a project's values count only after you trust the project, and yours win
+- **Set in:** user or project settings; your values win
 - **Applies:** at once
 
 ### `/bash/filters`
 
-**Command output filters.** Define your own filters for command output. A project can bring its own filters too. A settings file can define up to 50 filters, each up to 4 KiB. Your own filters always count; for those of a project, see `/bash/project_filters`.
+**Command output filters.** Define your own filters for command output. A project can bring its own filters too. A settings file can define up to 50 filters, each up to 4 KiB. AFT skips filters that are too large or invalid. Your filters count whenever compression is on. See `/bash/project_filters` for project filters.
 
 - **Values:** one entry for each name you choose, with the settings below
 - **Default:** none
@@ -1132,7 +1074,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/search/rerank/backend`
 
-**Provider.** Choose the reranking provider. Without CortexKit, the default is `off`. `onnx` downloads a model and uses a lot of processor time. `remote` sends your question and pieces of your code to the server you choose.
+**Provider.** Choose the reranking provider. `onnx` downloads a model and can use a lot of processor time. `remote` sends your question and pieces of your code to the server you choose.
 
 - **Values:** `off`, `onnx` (Local ONNX model), `remote` (Remote server), `synapse` (Local AI Engine)
 - **Default:** `synapse`
@@ -1161,7 +1103,7 @@ A CortexKit safety level sets these AFT settings:
 
 **API key credential.** Name the CortexKit vault credential for the remote reranking server using a `{vault:<credential id>}` reference. Never put the key itself here; AFT refuses it.
 
-- **Values:** `{vault:<credential id>}`; without CortexKit, `{env:NAME}`
+- **Values:** `{vault:<credential id>}`
 - **Default:** not set
 - **Set in:** your user settings only
 - **Applies:** at once
@@ -1190,7 +1132,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/semantic/backend`
 
-**Provider.** Choose the embedding provider for meaning search. Without CortexKit, the default is `fastembed`, which runs on this computer. With `openai_compatible`, AFT sends pieces of your code to the server you choose.
+**Provider.** Choose the embedding provider for meaning search. With `fastembed`, the model runs on this computer. With `openai_compatible`, AFT sends pieces of your code to the server you choose.
 
 - **Values:** `fastembed`, `openai_compatible` (OpenAI-compatible), `ollama`, `synapse` (Local AI Engine)
 - **Default:** `synapse`
@@ -1219,7 +1161,7 @@ A CortexKit safety level sets these AFT settings:
 
 **API key credential.** Name the CortexKit vault credential for the embedding provider using a `{vault:<credential id>}` reference. Never put the key itself here; AFT refuses it. A new key works within five minutes.
 
-- **Values:** `{vault:<credential id>}`; without CortexKit, `{env:NAME}`
+- **Values:** `{vault:<credential id>}`
 - **Default:** not set
 - **Set in:** your user settings only
 - **Applies:** at once
@@ -1780,51 +1722,15 @@ A CortexKit safety level sets these AFT settings:
 - **Default:** not set
 - **Set in:** user or project settings
 - **Applies:** in your editor only
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
-
-### `/configure_warnings_delivery`
-
-**Missing tool warnings.** Choose how AFT tells you that a formatter, type checker or language server is missing.
-
-- **Values:** `toast` (Pop-up notice), `log` (Log file only), `chat` (Message in the chat)
-- **Default:** `toast`
-- **Set in:** user or project settings
-- **Applies:** when the coding app next starts
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
 
 ### `/disabled_tools`
 
-**Disabled tools.** List the AFT tools to turn off; by default, the move and delete tools are off. Your list replaces the default list, so an empty list turns every tool on. In CortexKit, this setting does nothing: the role of the Fonso or worker decides its tools.
+**Disabled tools.** Leave these AFT tools out of your personal OpenCode 2 or Pi chat. This does not turn off the app's own tools or change the tools available to a Fonso or worker. An explicit user list replaces the default list.
 
 - **Values:** a list of tool names
 - **Default:** `aft_delete`, `aft_move`
 - **Set in:** user or project settings; a project can only add tools, and can't turn off undo or a tool that replaces one of the coding app's own
-- **Applies:** when the coding app next starts
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
-
-### `/pi`
-
-**Pi and OMP.** Settings that apply only to the Pi and OMP agent apps. Used by only AFT's plugins for coding apps, not agents that run in CortexKit.
-
-### `/pi/tool_presentation`
-
-**OMP tool placement.** In Pi and OMP, choose whether AFT tools show at the top level or where the host puts them.
-
-- **Values:** `top_level` or `host_default`
-- **Default:** `top_level`
-- **Set in:** user or project settings
-- **Applies:** when the coding app next starts
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
-
-### `/pi/external_access_ask`
-
-**Ask before outside access.** In Pi, ask before an AFT tool reaches a path outside the project. Pi can ask only in its terminal window. In its print, JSON and RPC modes it allows the access without a question. OMP uses its own approval mode instead.
-
-- **Values:** `true` or `false`
-- **Default:** `true`
-- **Set in:** user or project settings; a project can only turn it on
-- **Applies:** when the coding app next starts, at the latest
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
+- **Applies:** to new personal chats
 
 ### `/approvals`
 
@@ -1833,54 +1739,6 @@ An old setting. Use the "Verify it's you" switch in the settings of Approvals in
 ### `/approvals/card_check`
 
 An old setting. Use the "Verify it's you" switch in the settings of Approvals instead.
-
-### `/auto_update`
-
-**Automatic updates.** In OpenCode, update the AFT plugin automatically when a newer version is published. It works only when your OpenCode settings name the plugin without a version. AFT's setup writes a version, so update with `npx @cortexkit/aft@latest doctor --fix`.
-
-- **Values:** `true` or `false`
-- **Default:** `true`
-- **Set in:** your user settings only
-- **Applies:** when the coding app next starts
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
-
-### `/bridge`
-
-**Plugin connection.** Tune the connection between the agent plugin and AFT. Used by only AFT's plugins for coding apps, not agents that run in CortexKit.
-
-### `/bridge/request_timeout_ms`
-
-**Request time limit (milliseconds).** Fail a request from the plugin to AFT after this many milliseconds; raise it on slow file systems.
-
-- **Values:** a whole number, 1000 or more
-- **Default:** `30000`
-- **Set in:** your user settings only
-- **Applies:** when the coding app next starts
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
-
-### `/subc`
-
-**Connection to CortexKit.** Choose how the agent plugin connects to AFT. Used by only AFT's plugins for coding apps, not agents that run in CortexKit.
-
-### `/subc/connection_file`
-
-**Connection file.** Set the connection file of the CortexKit service, so that the plugin uses the AFT that CortexKit runs instead of starting its own.
-
-- **Values:** the full path of the file
-- **Default:** not set: the plugin starts its own AFT
-- **Set in:** your user settings only
-- **Applies:** when the coding app next starts
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
-
-### `/subc/client_reaper`
-
-**Forget deleted checkouts.** Disconnect from a checkout after its folder goes missing; off by default.
-
-- **Values:** `true` or `false`
-- **Default:** `false`
-- **Set in:** your user settings only
-- **Applies:** when the coding app next starts
-- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
 
 ### `/restrict_to_project_root`
 
@@ -1896,327 +1754,21 @@ For AFT's own speed and quality tests. Leave it out.
 
 ### `/harnesses`
 
-**Per-agent overrides.** Give a setting another value for one coding app only. Put the name of the app under `harnesses`, for example `{"harnesses": {"pi": {"format_on_edit": true}}}`. The names are `opencode` and `pi`; OMP uses `pi`. Used by the plugins only: agents that run in CortexKit don't have such values.
-
-### `/harnesses/edit_mode`
-
-As `/edit_mode`, for one coding app only.
-
-### `/harnesses/format_on_edit`
-
-As `/format_on_edit`, for one coding app only.
-
-### `/harnesses/revision_reads`
-
-As `/revision_reads`, for one coding app only.
-
-### `/harnesses/formatter_timeout_secs`
-
-As `/formatter_timeout_secs`, for one coding app only.
-
-### `/harnesses/type_checker_timeout_secs`
-
-As `/type_checker_timeout_secs`, for one coding app only.
-
-### `/harnesses/validate_on_edit`
-
-As `/validate_on_edit`, for one coding app only.
-
-### `/harnesses/formatter`
-
-As `/formatter`, for one coding app only.
-
-### `/harnesses/checker`
-
-As `/checker`, for one coding app only.
-
-### `/harnesses/configure_warnings_delivery`
-
-As `/configure_warnings_delivery`, for one coding app only.
-
-### `/harnesses/disabled_tools`
-
-As `/disabled_tools`, for one coding app only.
-
-### `/harnesses/restrict_to_project_root`
-
-As `/restrict_to_project_root`, for one coding app only.
-
-### `/harnesses/inspect/enabled`
-
-As `/inspect/enabled`, for one coding app only.
-
-### `/harnesses/inspect/diagnostics_timeout_ms`
-
-As `/inspect/diagnostics_timeout_ms`, for one coding app only.
-
-### `/harnesses/inspect/tier2_pass_timeout_ms`
-
-As `/inspect/tier2_pass_timeout_ms`, for one coding app only.
-
-### `/harnesses/inspect/categories/diagnostics`
-
-As `/inspect/categories/diagnostics`, for one coding app only.
-
-### `/harnesses/inspect/categories/todos`
-
-As `/inspect/categories/todos`, for one coding app only.
-
-### `/harnesses/inspect/categories/dead_code`
-
-As `/inspect/categories/dead_code`, for one coding app only.
-
-### `/harnesses/inspect/categories/unused_exports`
-
-As `/inspect/categories/unused_exports`, for one coding app only.
-
-### `/harnesses/inspect/categories/duplicates`
-
-As `/inspect/categories/duplicates`, for one coding app only.
-
-### `/harnesses/inspect/categories/cycles`
-
-As `/inspect/categories/cycles`, for one coding app only.
-
-### `/harnesses/inspect/categories/complexity`
-
-As `/inspect/categories/complexity`, for one coding app only.
-
-### `/harnesses/inspect/duplicates/expected_mirrors`
-
-As `/inspect/duplicates/expected_mirrors`, for one coding app only.
-
-### `/harnesses/inspect/duplicates/expected_mirrors/source`
-
-As `/inspect/duplicates/expected_mirrors/source`, for one coding app only.
-
-### `/harnesses/inspect/duplicates/expected_mirrors/mirror`
-
-As `/inspect/duplicates/expected_mirrors/mirror`, for one coding app only.
-
-### `/harnesses/git/co_author`
-
-As `/git/co_author`, for one coding app only.
-
-### `/harnesses/pi/tool_presentation`
-
-As `/pi/tool_presentation`, for one coding app only.
-
-### `/harnesses/pi/external_access_ask`
-
-As `/pi/external_access_ask`, for one coding app only.
-
-### `/harnesses/bash/changed_files`
-
-As `/bash/changed_files`, for one coding app only.
-
-### `/harnesses/bash/enabled`
-
-As `/bash/enabled`, for one coding app only.
-
-### `/harnesses/bash/rewrite`
-
-As `/bash/rewrite`, for one coding app only.
-
-### `/harnesses/bash/compress`
-
-As `/bash/compress`, for one coding app only.
-
-### `/harnesses/bash/background`
-
-As `/bash/background`, for one coding app only.
-
-### `/harnesses/bash/host_fallback`
-
-As `/bash/host_fallback`, for one coding app only.
-
-### `/harnesses/bash/subagent_background`
-
-As `/bash/subagent_background`, for one coding app only.
-
-### `/harnesses/bash/detach_on_user_message`
-
-As `/bash/detach_on_user_message`, for one coding app only.
-
-### `/harnesses/bash/match_unreadable_text`
-
-As `/bash/match_unreadable_text`, for one coding app only.
-
-### `/harnesses/bash/db_schema_hints`
-
-As `/bash/db_schema_hints`, for one coding app only.
-
-### `/harnesses/bash/foreground_wait_window_ms`
-
-As `/bash/foreground_wait_window_ms`, for one coding app only.
-
-### `/harnesses/bash/watch_sync_max_ms`
-
-As `/bash/watch_sync_max_ms`, for one coding app only.
-
-### `/harnesses/bash/worker_wait_max_ms`
-
-As `/bash/worker_wait_max_ms`, for one coding app only.
-
-### `/harnesses/bash/priority`
-
-As `/bash/priority`, for one coding app only.
-
-### `/harnesses/bash/linux_scope`
-
-As `/bash/linux_scope`, for one coding app only.
-
-### `/harnesses/bash/linux_scope_max_runtime_secs`
-
-As `/bash/linux_scope_max_runtime_secs`, for one coding app only.
-
-### `/harnesses/bash/memory_limit_mib`
-
-As `/bash/memory_limit_mib`, for one coding app only.
-
-### `/harnesses/bash/disclaim_privacy`
-
-As `/bash/disclaim_privacy`, for one coding app only.
-
-### `/harnesses/bash/env`
-
-As `/bash/env`, for one coding app only.
-
-### `/harnesses/bash/filters`
-
-As `/bash/filters`, for one coding app only.
-
-### `/harnesses/bash/filters/filter/matches`
-
-As `/bash/filters/filter/matches`, for one coding app only.
-
-### `/harnesses/bash/filters/filter/description`
-
-As `/bash/filters/filter/description`, for one coding app only.
-
-### `/harnesses/bash/filters/strip/patterns`
-
-As `/bash/filters/strip/patterns`, for one coding app only.
-
-### `/harnesses/bash/filters/truncate/line_max`
-
-As `/bash/filters/truncate/line_max`, for one coding app only.
-
-### `/harnesses/bash/filters/cap/max_lines`
-
-As `/bash/filters/cap/max_lines`, for one coding app only.
-
-### `/harnesses/bash/filters/cap/keep`
-
-As `/bash/filters/cap/keep`, for one coding app only.
-
-### `/harnesses/bash/filters/class_cap/class`
-
-As `/bash/filters/class_cap/class`, for one coding app only.
-
-### `/harnesses/bash/filters/class_cap/max`
-
-As `/bash/filters/class_cap/max`, for one coding app only.
-
-### `/harnesses/bash/filters/class_cap/patterns`
-
-As `/bash/filters/class_cap/patterns`, for one coding app only.
-
-### `/harnesses/bash/filters/shortcircuit/when`
-
-As `/bash/filters/shortcircuit/when`, for one coding app only.
-
-### `/harnesses/bash/filters/shortcircuit/replacement`
-
-As `/bash/filters/shortcircuit/replacement`, for one coding app only.
-
-### `/harnesses/bash/filters/ansi/strip`
-
-As `/bash/filters/ansi/strip`, for one coding app only.
-
-### `/harnesses/bash/runon_env`
-
-As `/bash/runon_env`, for one coding app only.
-
-### `/harnesses/shell/env_provider/kind`
-
-As `/shell/env_provider/kind`, for one coding app only.
-
-### `/harnesses/shell/env_provider/command`
-
-As `/shell/env_provider/command`, for one coding app only.
-
-### `/harnesses/shell/env_provider/timeout_ms`
-
-As `/shell/env_provider/timeout_ms`, for one coding app only.
-
-### `/harnesses/shell/env_provider/watch`
-
-As `/shell/env_provider/watch`, for one coding app only.
-
-### `/harnesses/url_fetch_allow_private`
-
-As `/url_fetch_allow_private`, for one coding app only.
-
-### `/harnesses/search/rerank/backend`
-
-As `/search/rerank/backend`, for one coding app only.
-
-### `/harnesses/search/rerank/model`
-
-As `/search/rerank/model`, for one coding app only.
-
-### `/harnesses/search/rerank/endpoint`
-
-As `/search/rerank/endpoint`, for one coding app only.
-
-### `/harnesses/search/rerank/api_key`
-
-As `/search/rerank/api_key`, for one coding app only.
-
-### `/harnesses/search/rerank/top_n`
-
-As `/search/rerank/top_n`, for one coding app only.
-
-### `/harnesses/search/rerank/timeout_ms`
-
-As `/search/rerank/timeout_ms`, for one coding app only.
-
-### `/harnesses/file_access/outside_project`
-
-As `/file_access/outside_project`, for one coding app only.
-
-### `/harnesses/github/read`
-
-As `/github/read`, for one coding app only.
-
-### `/harnesses/github/write`
-
-As `/github/write`, for one coding app only.
-
-### `/harnesses/sandbox/write_allow`
-
-As `/sandbox/write_allow`, for one coding app only.
-
-### `/harnesses/sandbox/write_deny`
-
-As `/sandbox/write_deny`, for one coding app only.
-
-### `/harnesses/sandbox/read_deny`
-
-As `/sandbox/read_deny`, for one coding app only.
-
-### `/harnesses/lsp/diagnostics_on_edit`
-
-As `/lsp/diagnostics_on_edit`, for one coding app only.
-
-### `/harnesses/semantic/query_timeout_ms`
-
-As `/semantic/query_timeout_ms`, for one coding app only.
-
-### `/harnesses/semantic/query_instruction`
-
-As `/semantic/query_instruction`, for one coding app only.
+**Per-agent overrides.** Give a session or tool setting its own value for one app. Use `opencode` for OpenCode 2, `pi` for Pi, or `runner` for Model Runner. MCP and federated connections use `mcp:<client>` and `fed:<fingerprint>`. For example, `{"harnesses": {"pi": {"format_on_edit": true}}}` turns on formatting for Pi.
+
+### Settings kept for AFT 0.x
+
+Only AFT 0.x uses these. AFT 1.0 accepts them so both can share one file.
+
+- `/auto_update`
+- `/bash/host_fallback`
+- `/bash/match_unreadable_text`
+- `/bash/powershell_tool`
+- `/bash/subagent_background`
+- `/bridge`
+- `/configure_warnings_delivery`
+- `/pi`
+- `/subc`
 
 [//]: # (settings:end)
 
@@ -2228,30 +1780,15 @@ AFT adds no `ck` commands of its own. These CortexKit commands work with it:
 - `ck module logs aft` shows its log.
 - `ck module restart aft` restarts it.
 - `ck doctor` checks AFT with the rest of CortexKit.
+- `ck doctor --issue` prepares a report about a problem. Review it before sending it.
 
-AFT also has a command line tool of its own. You need Node.js for it. It is mainly for AFT without CortexKit, but the commands under "Clean up" and "Look closer" help in both cases. Add `--help` to a command to see all its options.
+The installed `ck-aft` program also has maintenance commands. Use its full path:
+`~/.local/share/cortexkit/bin/ck-aft` on macOS and Linux, or
+`%LOCALAPPDATA%\cortexkit\bin\ck-aft.exe` on Windows. Add `--help` to see the options.
 
-Set up and repair AFT as a plugin:
-
-- `npx @cortexkit/aft@latest setup` adds AFT to your coding apps and lets you choose features. For one app only, add `--harness opencode`, `--harness pi` or `--harness omp`.
-- `npx @cortexkit/aft@latest setup --plan` shows the features without changing anything. `--yes` accepts the suggested choices, and `--answers <file>` takes them from a file.
-- `npx @cortexkit/aft@latest doctor` checks the plugin, the settings and the search model. It changes nothing.
-- `npx @cortexkit/aft@latest doctor --fix` repairs what it can and asks before each step.
-- `npx @cortexkit/aft@latest doctor --reconfigure` lets you choose the features again.
-
-Look closer:
-
-- `npx @cortexkit/aft@latest doctor lsp <file>` shows which language servers check a file, and why one didn't start.
-- `npx @cortexkit/aft@latest doctor filters` lists the filters that shorten command output. Add `--show <name>` to read one.
-- `npx @cortexkit/aft@latest doctor filters trust` trusts the current project. Its own filters and `/bash/env` values then count. `untrust` takes that back.
-- `npx @cortexkit/aft@latest doctor --profile` shows what AFT spends time on. Add `--memory` for memory or `--writes` for disk writes.
-- `npx @cortexkit/aft@latest doctor --issue` prepares a report about a problem. You read it first, and decide whether to send it.
-
-Clean up:
-
-- `npx @cortexkit/aft@latest backups purge --path <file or folder>` shows which copies would be deleted from this computer's undo history. Add `--yes` to delete them.
-- `npx @cortexkit/aft@latest cache clean-old` deletes the old indexes after you moved the cache to another disk with `/storage/cache_dir`. Stop CortexKit first with `ck stack stop`, and start it again afterwards with `ck stack start`. The command lists the folders and asks.
-- `npx @cortexkit/aft@latest doctor --clear` lets you choose which downloads to delete.
+- `profile` shows where AFT spends CPU time. Add `--memory` for memory or `--writes` for disk writes instead.
+- `backups purge --path <file or folder>` shows which copies would be removed from this computer's undo history. Add `--yes` to remove them.
+- `cache clean-old` removes the old indexes after you move the cache to another disk with `/storage/cache_dir`. Stop CortexKit first. The command lists the folders and asks before deleting them.
 
 ## Troubleshooting
 
@@ -2262,15 +1799,13 @@ Clean up:
 | Free disk space is low. | Free some space. When the disk is full, AFT stops updating its indexes. |
 | AFT couldn't check the free disk space. | Nothing, unless AFT has other problems. |
 | AFT can't read its data format file, so it can't start. | Check that your account can open the file that doctor names. If it can, send a report with `ck doctor --issue`. |
-| AFT's data needs a newer AFT. | Run `ck upgrade`. |
+| AFT's data needs a newer AFT. | Run `ck setup --with aft`. |
 | AFT can't read its settings file. | Open the file at the line that doctor names, and correct it. |
-| The settings file uses old setting names. | Run `ck doctor --fix`. It saves a copy of the file, changes old names to the new ones, and removes settings that no longer exist. |
-
-The last finding is the only one that `ck doctor --fix` can repair.
+| The settings file uses old setting names. | Run `ck doctor` and review the fix it offers for your user settings. It saves a copy of the file before rewriting it. |
 
 ### An agent doesn't have AFT's tools
 
-Run `ck health aft`. If AFT isn't running, start it with `ck module start aft`, then start a new session. If you use AFT as a plugin, run `npx @cortexkit/aft@latest doctor`, and look at `/disabled_tools`.
+Run `ck health aft`. If AFT isn't installed, run `ck setup --with aft`. If it isn't running, start it with `ck module start aft`, then start a new session. For a personal OpenCode 2 or Pi chat, also check `/disabled_tools`.
 
 ### A command was refused because of the sandbox
 
@@ -2299,14 +1834,14 @@ Apple's developer tools aren't installed. Run `xcode-select --install`, then res
 
 ### No errors are shown for a file
 
-The language server may be missing. Run `npx @cortexkit/aft@latest doctor lsp <file>`. An empty list doesn't prove that the file has no errors.
+The language server may be missing. Check the AFT log with `ck module logs aft` for language server startup errors. An empty list of diagnostics doesn't prove that the file has no errors.
 
 ### A setting has no effect
 
 - Run `ck config status`. If CortexKit refused the file, it names the setting.
 - Look at the lines "Set in" and "Applies" of the setting. Some need a new session.
-- CortexKit reads a project's settings only if you approved the folder. Run `ck projects trust <folder>` to see that.
+- When Settings protection is on, approve the project's settings before its `bash.env` and `bash.filters` take effect. A project that AFT trusted before stays trusted.
 
 ### AFT's data takes up too much space
 
-Delete copies for undo with `backups purge`, or move the indexes to another disk with `/storage/cache_dir`. AFT deletes the saved output of commands, old web pages and the indexes of unused checkouts on its own. For a shorter time than a week, change `/idle/checkout_hours`.
+Delete copies for undo with `backups purge` (see [Commands](#commands)), or move the indexes to another disk with `/storage/cache_dir`. AFT deletes the saved output of commands, old web pages and the indexes of unused checkouts on its own. For a shorter time than a week, change `/idle/checkout_hours`.

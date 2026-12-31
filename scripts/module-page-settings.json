@@ -24,14 +24,13 @@
   "/checker": {
     "values": "one entry for each language, such as `typescript`, `python`, `rust` or `go`, set to `tsc`, `tsgo`, `biome`, `pyright`, `ruff`, `cargo`, `go`, `staticcheck` or `none`"
   },
-  "/configure_warnings_delivery": {
-    "applies": "when the coding app next starts"
-  },
+  "/configure_warnings_delivery": { "legacy": true },
   "/disabled_tools": {
-    "note": "Your list replaces the default list, so an empty list turns every tool on. In CortexKit, this setting does nothing: the role of the Fonso or worker decides its tools.",
+    "description": "Leave these AFT tools out of your personal OpenCode 2 or Pi chat. This does not turn off the app's own tools or change the tools available to a Fonso or worker.",
+    "note": "An explicit user list replaces the default list.",
     "values": "a list of tool names",
     "set_in": "user or project settings; a project can only add tools, and can't turn off undo or a tool that replaces one of the coding app's own",
-    "applies": "when the coding app next starts"
+    "applies": "to new personal chats"
   },
   "/indexes": {
     "note": "A project's setting can turn an index off, but can't turn on one that you turned off."
@@ -87,19 +86,12 @@
   "/git/co_author": {
     "values": "`off`, `auto` (the GitHub identity of the Fonso behind the commit) or a name and address in the form `Name <email>`"
   },
-  "/pi/tool_presentation": {
-    "values": "`top_level` or `host_default`",
-    "applies": "when the coding app next starts"
-  },
-  "/pi/external_access_ask": {
-    "note": "Pi can ask only in its terminal window. In its print, JSON and RPC modes it allows the access without a question. OMP uses its own approval mode instead.",
-    "applies": "when the coding app next starts, at the latest"
-  },
+  "/pi": { "legacy": true },
   "/sandbox/profile/worker": {
     "note": "See \"The command sandbox\" under Security for what each level does on your system. On Windows without a working sandbox, the default is `off`."
   },
   "/sandbox/profile/head": {
-    "note": "This is also the level for the main session of OpenCode, Pi and OMP. The old value `relaxed` means `standard`."
+    "note": "This also sets the level for your personal OpenCode 2 or Pi chat. The old value `relaxed` means `standard`."
   },
   "/sandbox/write_allow": {
     "values": "a list of full folder paths",
@@ -111,7 +103,7 @@
   },
   "/sandbox/read_deny": {
     "values": "a list of full paths",
-    "note": "No approval opens them. Without CortexKit, a project's settings can add paths, but can't remove yours."
+    "note": "No approval opens them. CortexKit takes this list from your user settings."
   },
   "/sandbox/close_cortexkit_data": {
     "note": "A Fonso whose project has no folder can also still use its own working folder, `prefrontal/agents/<agent id>/workspace`. This doesn't change what shell commands can reach."
@@ -129,7 +121,7 @@
   "/bash/filters": {
     "values": "one entry for each name you choose, with the settings below",
     "default": "none",
-    "note": "A settings file can define up to 50 filters, each up to 4 KiB. Your own filters always count; for those of a project, see `/bash/project_filters`."
+    "note": "A settings file can define up to 50 filters, each up to 4 KiB. AFT skips filters that are too large or invalid. Your filters count whenever compression is on. See `/bash/project_filters` for project filters."
   },
   "/bash/filters/filter": {
     "description": "Say which commands the filter is for.",
@@ -217,12 +209,15 @@
     "default": "`true`"
   },
   "/bash/project_filters": {
-    "note": "Such a filter can hide errors from the agent, so trust a project before you let it use its own."
+    "note": "By default, AFT uses a project's filters when Settings protection is on and you have approved the project's settings. A project that AFT trusted before stays trusted. A filter can hide errors from your agent, so check what it does before approving it."
   },
-  "/bash/host_fallback": { "applies": "when the coding app next starts, at the latest" },
-  "/bash/subagent_background": { "applies": "when the coding app next starts, at the latest" },
+  "/bash/host_fallback": { "legacy": true },
+  "/bash/subagent_background": { "legacy": true },
+  "/bash/match_unreadable_text": { "legacy": true },
+  "/bash/powershell_tool": { "legacy": true },
   "/bash/detach_on_user_message": {
-    "note": "When off, the text `&detach` in a message still ends the wait."
+    "description": "In your personal OpenCode 2 or Pi chat, a new message normally ends a wait on a shell command. The command keeps running in the background. Turn this off to keep waiting. It does not change how a Fonso or worker waits.",
+    "applies": "to new personal chats"
   },
   "/bash/db_schema_hints": { "note": "This doesn't work on Windows." },
   "/bash/long_running_reminder_interval_ms": { "values": "a whole number above 0" },
@@ -231,7 +226,7 @@
   },
   "/bash/watch_sync_max_ms": {
     "values": "a whole number above 0; AFT uses at least 1000 and at most 1800000",
-    "note": "This limit is for the main session in OpenCode, Pi and OMP. In CortexKit, a Fonso is told when a command ends, and workers use `/bash/worker_wait_max_ms`."
+    "note": "This limit applies to synchronous watches in personal chats. A Fonso is told when a command ends. Workers use `/bash/worker_wait_max_ms`."
   },
   "/bash/worker_wait_max_ms": {
     "values": "a whole number, 60000 or more",
@@ -249,8 +244,8 @@
   },
   "/bash/env": {
     "values": "names with text values",
-    "set_in": "user or project settings; a project's values count only after you trust the project, and yours win",
-    "note": "AFT refuses names that could change which program or code runs, such as `LD_PRELOAD`, `NODE_OPTIONS` or `GIT_SSH`. Don't put secrets here."
+    "set_in": "user or project settings; your values win",
+    "note": "Project values count when Settings protection is on and you have approved the project's settings. A project that AFT trusted before stays trusted. AFT refuses names such as `LD_PRELOAD`, `NODE_OPTIONS` and `GIT_SSH` that can change what code runs. Don't put secrets here."
   },
   "/bash/runon_env": {
     "values": "a list of variable names from `/bash/env`",
@@ -325,7 +320,7 @@
     "note": "Turn it on only if agents need pages from your own network. A web page could otherwise lead an agent to devices there."
   },
   "/semantic/backend": {
-    "note": "Without CortexKit, the default is `fastembed`, which runs on this computer. With `openai_compatible`, AFT sends pieces of your code to the server you choose."
+    "note": "With `fastembed`, the model runs on this computer. With `openai_compatible`, AFT sends pieces of your code to the server you choose."
   },
   "/semantic/model": {
     "values": "the name of a model",
@@ -337,7 +332,7 @@
     "default": "`http://localhost:11434` for Ollama, otherwise not set"
   },
   "/semantic/api_key": {
-    "values": "`{vault:<credential id>}`; without CortexKit, `{env:NAME}`",
+    "values": "`{vault:<credential id>}`",
     "default": "not set",
     "note": "Never put the key itself here; AFT refuses it. A new key works within five minutes."
   },
@@ -359,7 +354,7 @@
     "note": "Meaning search doesn't find files past this number; text search still does."
   },
   "/search/rerank/backend": {
-    "note": "Without CortexKit, the default is `off`. `onnx` downloads a model and uses a lot of processor time. `remote` sends your question and pieces of your code to the server you choose.",
+    "note": "`onnx` downloads a model and can use a lot of processor time. `remote` sends your question and pieces of your code to the server you choose.",
     "set_in": "user or project settings; a project can only choose `off`"
   },
   "/search/rerank/model": {
@@ -372,7 +367,7 @@
     "note": "AFT adds `/rerank` to the address. Put `tei+` in front of it for a Hugging Face TEI server."
   },
   "/search/rerank/api_key": {
-    "values": "`{vault:<credential id>}`; without CortexKit, `{env:NAME}`",
+    "values": "`{vault:<credential id>}`",
     "default": "not set",
     "note": "Never put the key itself here; AFT refuses it."
   },
@@ -388,22 +383,9 @@
     "default": "not set",
     "applies": "in your editor only"
   },
-  "/auto_update": {
-    "note": "It works only when your OpenCode settings name the plugin without a version. AFT's setup writes a version, so update with `npx @cortexkit/aft@latest doctor --fix`.",
-    "applies": "when the coding app next starts"
-  },
-  "/bridge/request_timeout_ms": {
-    "values": "a whole number, 1000 or more",
-    "applies": "when the coding app next starts"
-  },
-  "/subc": { "title": "Connection to CortexKit" },
-  "/subc/connection_file": {
-    "description": "Set the connection file of the CortexKit service, so that the plugin uses the AFT that CortexKit runs instead of starting its own.",
-    "values": "the full path of the file",
-    "default": "not set: the plugin starts its own AFT",
-    "applies": "when the coding app next starts"
-  },
-  "/subc/client_reaper": { "applies": "when the coding app next starts" },
+  "/auto_update": { "legacy": true },
+  "/bridge": { "legacy": true },
+  "/subc": { "legacy": true },
   "/approvals": { "only": "An old setting. Use the \"Verify it's you\" switch in the settings of Approvals instead." },
   "/approvals/card_check": { "only": "An old setting. Use the \"Verify it's you\" switch in the settings of Approvals instead." },
   "/remote_exec": {
@@ -420,6 +402,6 @@
   "/dev": { "only": "Settings for AFT's own speed and quality tests." },
   "/dev/text_overrides": { "only": "For AFT's own speed and quality tests. Leave it out." },
   "/harnesses": {
-    "description": "Give a setting another value for one coding app only. Put the name of the app under `harnesses`, for example `{\"harnesses\": {\"pi\": {\"format_on_edit\": true}}}`. The names are `opencode` and `pi`; OMP uses `pi`. Used by the plugins only: agents that run in CortexKit don't have such values."
+    "description": "Give a session or tool setting its own value for one app. Use `opencode` for OpenCode 2, `pi` for Pi, or `runner` for Model Runner. MCP and federated connections use `mcp:<client>` and `fed:<fingerprint>`. For example, `{\"harnesses\": {\"pi\": {\"format_on_edit\": true}}}` turns on formatting for Pi."
   }
 }

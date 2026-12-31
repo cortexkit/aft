@@ -33,7 +33,8 @@ BEGIN = "[//]: # (settings:begin)"
 END = "[//]: # (settings:end)"
 
 # "only" replaces everything under a heading, for settings nobody should use.
-NOTE_KEYS = {"applies", "default", "description", "note", "only", "set_in", "title", "values"}
+# "legacy" groups settings that AFT accepts but doesn't use.
+NOTE_KEYS = {"applies", "default", "description", "legacy", "note", "only", "set_in", "title", "values"}
 # The schema marks settings that wait for a new session only with this sentence.
 NEXT_SESSION = " Applies to sessions that start after the change."
 APPLIES = {
@@ -42,7 +43,6 @@ APPLIES = {
     "new_sessions": "when a session next opens in the project",
     "module_restart": "after AFT restarts",
 }
-PLUGINS_ONLY = "only AFT's plugins for coding apps, not agents that run in CortexKit"
 SAFETY_LEVELS = ("open", "balanced", "careful", "locked")
 # Angle brackets and braces outside code spans could be read as markup.
 CODE_SPANS = re.compile(r"\{(?:vault|env):[^}]*\}|Name <[^>]+>")
@@ -183,22 +183,29 @@ class Generator:
         self.notes = notes
         self.used: set[str] = set()
         self.blocks: list[str] = []
+        self.legacy: list[str] = []
         for path, note in notes.items():
             if not isinstance(note, dict) or not note or note.keys() - NOTE_KEYS:
                 raise PageError(f"{NOTES.name}: {path} may have only {', '.join(sorted(NOTE_KEYS))}")
+            if "legacy" in note and note != {"legacy": True}:
+                raise PageError(f"{path}: legacy settings may only use a legacy marker")
 
     def note(self, path: str) -> dict:
         self.used.add(path)
         return self.notes.get(path, {})
 
-    def setting(self, path: str, node: dict, inherited: str, plugins_only: bool) -> None:
+    def setting(self, path: str, node: dict, inherited: str) -> None:
         note = self.note(path)
+        if note.get("legacy"):
+            if not node.get("x-ck-hidden"):
+                raise PageError(f"{path}: a legacy setting must be hidden in the schema")
+            self.legacy.append(path)
+            return
         if "only" in note:
             self.blocks.append(f"### {code(path)}\n\n{prose(note['only'])}")
             for child_path, child in children(path, node):
-                self.setting(child_path, child, "", True)
+                self.setting(child_path, child, "")
             return
-        plugins_only = plugins_only or node.get("x-ck-hidden") is True
         text = node.get("description", "").removesuffix(NEXT_SESSION)
         next_session = text != node.get("description", "")
         if "description" in note:
@@ -221,12 +228,9 @@ class Generator:
                 f"- **Applies:** {applies_text(path, node, note, next_session)}",
             ]
             lines += [f"- **Works on:** {self.platforms(path, node)} only"] if "x-ck-platforms" in node else []
-            lines += [f"- **Used by:** {PLUGINS_ONLY}"] if plugins_only else []
-        elif plugins_only:
-            lines[-1] += f" Used by {PLUGINS_ONLY}."
         self.blocks.append("\n".join(lines))
         for child_path, child in children(path, node):
-            self.setting(child_path, child, node.get("description", ""), plugins_only)
+            self.setting(child_path, child, node.get("description", ""))
 
     def platforms(self, path: str, node: dict) -> str:
         names = {"macos": "macOS", "linux": "Linux", "windows": "Windows"}
@@ -234,18 +238,6 @@ class Generator:
             return " and ".join(names[name] for name in node["x-ck-platforms"])
         except KeyError as error:
             raise PageError(f"{path}: unknown platform {error}") from None
-
-    def overrides(self, node: dict) -> None:
-        """One line for each setting that can have its own value for one coding app."""
-        def walk(path: str, child: dict) -> None:
-            if not is_group(child):
-                self.blocks.append(f"### {code('/harnesses' + path)}\n\nAs {code(path)}, for one coding app only.")
-            for item in children(path, child):
-                walk(*item)
-
-        [entry] = node["patternProperties"].values()
-        for name, child in entry["properties"].items():
-            walk(f"/{name}", child)
 
     def sections(self, visible: list[tuple[str, dict]]) -> str:
         grouped: dict[str, list[str]] = {}
@@ -286,12 +278,17 @@ class Generator:
         hidden = [item for item in properties.items() if item[1].get("x-ck-hidden") and item[0] != "harnesses"]
         self.blocks += [self.sections(visible), self.safety_levels()]
         for name, node in visible + hidden:
-            self.setting(f"/{name}", node, self.schema.get("description", ""), False)
+            self.setting(f"/{name}", node, self.schema.get("description", ""))
         note = self.note("/harnesses")
         if "description" not in note:
             raise PageError(f"/harnesses: add \"description\" to {NOTES.name}")
         self.blocks.append(f"### `/harnesses`\n\n**{properties['harnesses']['title']}.** {prose(note['description'])}")
-        self.overrides(properties["harnesses"])
+        if self.legacy:
+            self.blocks.append(
+                "### Settings kept for AFT 0.x\n\n"
+                "Only AFT 0.x uses these. AFT 1.0 accepts them so both can share one file.\n\n"
+                + "\n".join(f"- {code(path)}" for path in sorted(self.legacy))
+            )
         if unused := sorted(self.notes.keys() - self.used):
             raise PageError(f"{NOTES.name}: no setting uses {', '.join(unused)}")
         text = "\n\n".join(self.blocks) + "\n"
