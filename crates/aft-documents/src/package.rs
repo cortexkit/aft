@@ -3,16 +3,18 @@
 mod render;
 mod xml;
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Cursor, Read};
+use std::rc::Rc;
 
 use zip::result::ZipError;
 use zip::ZipArchive;
 
-use crate::{DocumentError, Limits};
+use crate::{DocumentError, GapKind, Limits, TextBuilder};
 
 pub(crate) use render::Line;
-pub(crate) use xml::{Content, Node, Ns};
+pub(crate) use xml::{Content, Node, Ns, Tree};
 
 pub(crate) type Result<T> = std::result::Result<T, DocumentError>;
 
@@ -20,10 +22,43 @@ pub(crate) fn damaged(what: &'static str) -> DocumentError {
     DocumentError::Damaged { what: what.into() }
 }
 
+#[derive(Default)]
+pub(crate) struct UnreadParts {
+    seen: HashSet<String>,
+    order: Vec<String>,
+}
+
+impl UnreadParts {
+    pub(crate) fn add(&mut self, place: &str) {
+        if self.seen.insert(place.to_owned()) {
+            self.order.push(place.to_owned());
+        }
+    }
+
+    pub(crate) fn recover<T>(&mut self, place: &str, part: Result<T>) -> Result<Option<T>> {
+        match part {
+            Ok(value) => Ok(Some(value)),
+            Err(DocumentError::Damaged { .. }) => {
+                self.add(place);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn emit(self, out: &mut TextBuilder) {
+        for place in self.order {
+            out.gap(GapKind::UnreadPart, Some(place), 1);
+        }
+    }
+}
+
 pub(crate) struct Package<'a> {
     zip: ZipArchive<Cursor<&'a [u8]>>,
     unpacked: u64,
     limit: u64,
+    xml_remaining: Rc<Cell<usize>>,
+    types: ContentTypes,
 }
 
 impl<'a> Package<'a> {
@@ -34,13 +69,18 @@ impl<'a> Package<'a> {
             });
         }
         if office && bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
-            return Err(DocumentError::Protected);
+            return Err(if office_encryption_streams(bytes) {
+                DocumentError::Protected
+            } else {
+                damaged("compound file is not an OOXML package")
+            });
         }
-        let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
+        let zip = ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
         let mut declared = 0u64;
         for index in 0..zip.len() {
-            // Raw access checks the headers without instantiating a decompressor.
-            let entry = zip.by_index_raw(index).map_err(zip_error)?;
+            // Read the directory metadata, not each local header. A corrupt
+            // local header in an optional part is handled when it is opened.
+            let entry = zip.by_index_data(index).map_err(zip_error)?;
             if entry.encrypted() {
                 return Err(DocumentError::Protected);
             }
@@ -55,6 +95,8 @@ impl<'a> Package<'a> {
             zip,
             unpacked: 0,
             limit: limits.unpacked_bytes,
+            xml_remaining: Rc::new(Cell::new(xml::TREE_BUDGET)),
+            types: ContentTypes::default(),
         })
     }
 
@@ -62,7 +104,7 @@ impl<'a> Package<'a> {
         self.zip.index_for_name(name).is_some()
     }
 
-    pub(crate) fn xml(&mut self, name: &str) -> Result<Node> {
+    pub(crate) fn xml(&mut self, name: &str) -> Result<Tree> {
         let file = self.zip.by_name(name).map_err(zip_error)?;
         let declared = file.size();
         let mut input = Entry {
@@ -72,7 +114,7 @@ impl<'a> Package<'a> {
             read: 0,
             over: false,
         };
-        let xml = xml::parse(BufReader::new(&mut input));
+        let xml = xml::parse(BufReader::new(&mut input), &self.xml_remaining);
         if input.over {
             return Err(DocumentError::UnpacksTooLarge { limit: self.limit });
         }
@@ -81,6 +123,17 @@ impl<'a> Package<'a> {
             return Err(damaged("ZIP entry has the wrong length"));
         }
         Ok(root)
+    }
+
+    pub(crate) fn typed_xml(&mut self, name: &str, expected: &str) -> Result<Tree> {
+        // A producer can supply only a generic XML default; the caller checks
+        // the root element as well. A conflicting specific type isn't usable.
+        if self.types.get(name).is_some_and(|kind| {
+            !kind.eq_ignore_ascii_case(expected) && !kind.eq_ignore_ascii_case("application/xml")
+        }) {
+            return Err(damaged("wrong content type for optional part"));
+        }
+        self.xml(name)
     }
 
     pub(crate) fn relationships(&mut self, source: &str) -> Result<Relationships> {
@@ -98,36 +151,57 @@ impl<'a> Package<'a> {
         let mut result = Relationships::default();
         let mut path_budget = PathBudget::default();
         for rel in root.children(Ns::PackageRels, "Relationship") {
-            let id = rel.required(Ns::None, "Id")?;
-            let kind = rel.required(Ns::None, "Type")?;
-            let target = rel.required(Ns::None, "Target")?;
+            let Some(kind) = rel.attr(Ns::None, "Type").and_then(relationship_kind) else {
+                continue;
+            };
             let external = rel.attr(Ns::None, "TargetMode") == Some("External");
-            let kind = relationship_kind(kind).unwrap_or_default();
+            let Some(id) = rel.attr(Ns::None, "Id") else {
+                if !external {
+                    result.invalid_kinds.insert(kind.to_owned());
+                }
+                continue;
+            };
+            let target = rel.attr(Ns::None, "Target");
             let (entry, link) = if external {
                 // A hyperlink's URL is display text only. It never names a ZIP entry.
-                (None, (kind == "hyperlink").then(|| target.to_owned()))
-            } else {
-                (Some(path_budget.resolve(source, target)?), None)
-            };
-            if result
-                .by_id
-                .insert(
-                    id.to_owned(),
-                    Relationship {
-                        kind: kind.to_owned(),
-                        entry,
-                        link,
-                    },
+                (
+                    None,
+                    target.filter(|_| kind == "hyperlink").map(str::to_owned),
                 )
-                .is_some()
-            {
-                return Err(damaged("duplicate relationship id"));
+            } else {
+                let entry = target
+                    .map(|target| path_budget.resolve(source, target))
+                    .transpose();
+                (
+                    match entry {
+                        Err(DocumentError::Damaged { .. }) => None,
+                        other => other?,
+                    },
+                    None,
+                )
+            };
+            if let Some(previous) = result.by_id.insert(
+                id.to_owned(),
+                Relationship {
+                    kind: kind.to_owned(),
+                    entry,
+                    link,
+                    external,
+                },
+            ) {
+                result.duplicate_ids.insert(id.to_owned());
+                result.invalid_kinds.insert(previous.kind);
+                result.invalid_kinds.insert(kind.to_owned());
             }
         }
         Ok(result)
     }
 
-    pub(crate) fn office_main(&mut self, types: &[&str]) -> Result<(String, Option<String>)> {
+    pub(crate) fn office_main(
+        &mut self,
+        types: &[&str],
+        unread: &mut UnreadParts,
+    ) -> Result<(String, Option<String>)> {
         let content = self.xml("[Content_Types].xml")?;
         if !content.is(Ns::ContentTypes, "Types") {
             return Err(damaged("invalid content types part"));
@@ -136,81 +210,159 @@ impl<'a> Package<'a> {
         let main = rels
             .one("officeDocument")?
             .ok_or_else(|| damaged("missing main part relationship"))?;
-        let mut overrides = content
-            .children(Ns::ContentTypes, "Override")
-            .filter(|item| {
-                item.attr(Ns::None, "PartName")
-                    .and_then(|path| resolve("", path).ok())
-                    .as_deref()
-                    == Some(main)
-            });
-        let (kind, duplicate) = match overrides.next() {
-            None => {
-                let extension = main.rsplit_once('.').map(|(_, extension)| extension);
-                let mut defaults = content
-                    .children(Ns::ContentTypes, "Default")
-                    .filter(|item| {
-                        item.attr(Ns::None, "Extension")
-                            .zip(extension)
-                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-                    });
-                (
-                    defaults
-                        .next()
-                        .and_then(|item| item.attr(Ns::None, "ContentType")),
-                    defaults.next().is_some(),
-                )
-            }
-            Some(item) => (
-                item.attr(Ns::None, "ContentType"),
-                overrides.next().is_some(),
-            ),
-        };
-        if duplicate || !kind.is_some_and(|kind| types.contains(&kind)) {
+        self.types = ContentTypes::read(&content)?;
+        drop(content);
+        if !self.types.get(main).is_some_and(|kind| {
+            types
+                .iter()
+                .any(|expected| kind.eq_ignore_ascii_case(expected))
+        }) {
             return Err(damaged("wrong content type for main part"));
         }
-        let title = match rels.one("core-properties")? {
-            Some(entry) => self.xml(entry)?.descendant(Ns::Dc, "title").map(Node::text),
-            None => None,
-        };
+        let title = (|| {
+            let Some(entry) = rels.one("core-properties")? else {
+                return Ok(None);
+            };
+            let core = self.typed_xml(
+                entry,
+                "application/vnd.openxmlformats-package.core-properties+xml",
+            )?;
+            if !core.is(Ns::Core, "coreProperties") {
+                return Err(damaged("invalid core properties part"));
+            }
+            Ok(core.descendant(Ns::Dc, "title").map(Node::text))
+        })();
+        let title = unread.recover("core properties", title)?.flatten();
         Ok((main.to_owned(), title))
+    }
+}
+
+fn office_encryption_streams(bytes: &[u8]) -> bool {
+    // Office wraps password-protected OOXML in these compound-file streams.
+    // Older Word and PowerPoint documents also start with the compound-file
+    // signature, so the signature alone doesn't imply a password.
+    let mut package = false;
+    let mut info = false;
+    for record in bytes.chunks_exact(128).skip(4) {
+        if record[66] == 2 {
+            let name_len = u16::from_le_bytes([record[64], record[65]]) as usize;
+            let named = |name: &str| {
+                name_len == (name.len() + 1) * 2
+                    && name
+                        .encode_utf16()
+                        .chain([0])
+                        .zip(record.chunks_exact(2))
+                        .all(|(value, bytes)| bytes == value.to_le_bytes())
+            };
+            package |= named("EncryptedPackage");
+            info |= named("EncryptionInfo");
+            if package && info {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct ContentTypes {
+    overrides: HashMap<String, String>,
+    defaults: HashMap<String, String>,
+}
+
+impl ContentTypes {
+    fn read(root: &Node) -> Result<Self> {
+        let mut result = Self::default();
+        let mut paths = PathBudget::default();
+        for node in root.elements() {
+            let map = if node.is(Ns::ContentTypes, "Override") {
+                let Some(path) = node.attr(Ns::None, "PartName") else {
+                    continue;
+                };
+                let path = match paths.resolve("", path) {
+                    Ok(path) => path,
+                    Err(DocumentError::Damaged { .. }) => continue,
+                    Err(error) => return Err(error),
+                };
+                result.overrides.entry(path)
+            } else if node.is(Ns::ContentTypes, "Default") {
+                let Some(extension) = node.attr(Ns::None, "Extension") else {
+                    continue;
+                };
+                result.defaults.entry(extension.to_ascii_lowercase())
+            } else {
+                continue;
+            };
+            let kind = node
+                .attr(Ns::None, "ContentType")
+                .filter(|kind| kind.len() <= 255)
+                .unwrap_or_default();
+            // An empty value also represents ambiguous duplicate declarations.
+            map.and_modify(String::clear)
+                .or_insert_with(|| kind.to_owned());
+        }
+        Ok(result)
+    }
+
+    fn get(&self, part: &str) -> Option<&str> {
+        self.overrides
+            .get(part)
+            .or_else(|| {
+                let (_, extension) = part.rsplit_once('.')?;
+                self.defaults.get(&extension.to_ascii_lowercase())
+            })
+            .map(String::as_str)
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Relationships {
     by_id: HashMap<String, Relationship>,
+    duplicate_ids: HashSet<String>,
+    invalid_kinds: HashSet<String>,
 }
 
 struct Relationship {
     kind: String,
     entry: Option<String>,
     link: Option<String>,
+    external: bool,
 }
 
 impl Relationships {
     pub(crate) fn entry(&self, id: &str, kind: &str) -> Result<&str> {
         self.by_id
             .get(id)
-            .filter(|rel| rel.kind == kind)
+            .filter(|rel| rel.kind == kind && !self.duplicate_ids.contains(id))
             .and_then(|rel| rel.entry.as_deref())
             .ok_or_else(|| damaged("missing or external part relationship"))
     }
 
     pub(crate) fn one(&self, kind: &str) -> Result<Option<&str>> {
+        if self.invalid_kinds.contains(kind) {
+            return Err(damaged("invalid relationship id"));
+        }
         let mut entries = self
             .by_id
             .values()
-            .filter(|rel| rel.kind == kind)
-            .filter_map(|rel| rel.entry.as_deref());
+            .filter(|rel| rel.kind == kind && !rel.external);
         let first = entries.next();
         if entries.next().is_some() {
             return Err(damaged("multiple relationships for one part"));
         }
-        Ok(first)
+        first
+            .map(|rel| {
+                rel.entry
+                    .as_deref()
+                    .ok_or_else(|| damaged("invalid part relationship target"))
+            })
+            .transpose()
     }
 
     pub(crate) fn hyperlink(&self, id: &str) -> Option<&str> {
+        if self.duplicate_ids.contains(id) {
+            return None;
+        }
         self.by_id.get(id)?.link.as_deref()
     }
 }

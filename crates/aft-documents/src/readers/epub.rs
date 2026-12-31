@@ -2,13 +2,14 @@ mod markdown;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::package::{damaged, resolve, Node, Ns, Package, PathBudget, Result};
-use crate::{DocumentError, DocumentText, Format, Limits, Locator, PartKind, TextBuilder};
+use crate::package::{damaged, resolve, Node, Ns, Package, PathBudget, Result, Tree, UnreadParts};
+use crate::{DocumentError, DocumentText, Format, GapKind, Limits, Locator, PartKind, TextBuilder};
 
 struct Item<'a> {
     entry: Option<String>,
     media: &'a str,
     properties: &'a str,
+    fallback: Option<&'a str>,
 }
 
 pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
@@ -27,11 +28,15 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
         return Err(damaged("invalid EPUB package part"));
     }
     let manifest = read_manifest(&book, &opf)?;
-    check_encryption(&mut package, &manifest)?;
+    let mut unread = UnreadParts::default();
+    unread.recover(
+        "encryption metadata",
+        check_encryption(&mut package, &manifest),
+    )?;
     let spine = book
         .child(Ns::Opf, "spine")
         .ok_or_else(|| damaged("missing EPUB spine"))?;
-    let labels = chapter_labels(&mut package, &manifest, spine)?;
+    let labels = chapter_labels(&mut package, &manifest, spine, &mut unread)?;
     let title = book
         .child(Ns::Opf, "metadata")
         .and_then(|meta| meta.child(Ns::Dc, "title"))
@@ -42,35 +47,35 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
         if out.is_full() {
             break;
         }
-        let id = item.required(Ns::None, "idref")?;
-        let entry = manifest
-            .get(id)
-            .and_then(|item| item.entry.as_deref())
-            .ok_or_else(|| damaged("missing or external EPUB spine item"))?;
-        if !seen.insert(entry) || entry == opf {
-            return Err(damaged("repeated EPUB spine part"));
-        }
-        let root = package.xml(entry)?;
-        let body = if root.is(Ns::Html, "html") {
-            root.child(Ns::Html, "body")
-                .ok_or_else(|| damaged("missing XHTML body"))?
-        } else if root.is(Ns::Svg, "svg") {
-            &root
-        } else {
-            return Err(damaged("invalid EPUB content part"));
+        let place = format!("chapter {}", index + 1);
+        let part = (|| {
+            let id = item.required(Ns::None, "idref")?;
+            let original = manifest.get(id).and_then(|item| item.entry.as_deref());
+            if original.is_some_and(|entry| !seen.insert(entry) || entry == opf) {
+                return Err(damaged("repeated EPUB spine part"));
+            }
+            let (entry, tree) = chapter(&mut package, &manifest, id, &opf)?;
+            Ok((original, entry, tree))
+        })();
+        let Some((original, entry, root)) = unread.recover(&place, part)? else {
+            continue;
         };
-        let heading = body
-            .descendants()
-            .find(|node| markdown::heading(node).is_some());
+        let body = root
+            .as_deref()
+            .map(|root| root.child(Ns::Html, "body").unwrap_or(root));
+        let heading = body.and_then(|body| {
+            body.descendants()
+                .find(|node| markdown::heading(node).is_some())
+        });
         let label = labels
-            .get(entry)
+            .get(original.unwrap_or(entry))
             .cloned()
             .or_else(|| {
                 heading
                     .map(|node| markdown::label(node, limits.text_bytes.min(4096)))
                     .filter(|label| !label.is_empty())
             })
-            .unwrap_or_else(|| format!("chapter {}", index + 1));
+            .unwrap_or(place);
         out.begin(
             PartKind::Chapter,
             &label,
@@ -80,9 +85,56 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
                 entry: entry.to_owned(),
             },
         );
-        markdown::render(body, &label, limits.text_bytes, &mut out);
+        if let Some(body) = body {
+            markdown::render(body, &label, limits.text_bytes, &mut out);
+        } else {
+            out.gap(GapKind::Picture, Some(label), 1);
+        }
     }
+    unread.emit(&mut out);
     Ok(out.finish(Format::Epub, title))
+}
+
+fn chapter<'a>(
+    package: &mut Package<'_>,
+    manifest: &'a HashMap<&'a str, Item<'a>>,
+    mut id: &'a str,
+    opf: &str,
+) -> Result<(&'a str, Option<Tree>)> {
+    let mut seen = HashSet::new();
+    loop {
+        if !seen.insert(id) {
+            return Err(damaged("cyclic EPUB fallback chain"));
+        }
+        let item = manifest
+            .get(id)
+            .ok_or_else(|| damaged("missing EPUB spine item"))?;
+        if let Some(entry) = item.entry.as_deref().filter(|entry| *entry != opf) {
+            if matches!(item.media, "application/xhtml+xml" | "image/svg+xml") {
+                let root = package.xml(entry)?;
+                if (item.media == "application/xhtml+xml"
+                    && root.is(Ns::Html, "html")
+                    && root.child(Ns::Html, "body").is_some())
+                    || (item.media == "image/svg+xml" && root.is(Ns::Svg, "svg"))
+                {
+                    return Ok((entry, Some(root)));
+                }
+                return Err(damaged("invalid EPUB content part"));
+            }
+            if item.fallback.is_none()
+                && matches!(
+                    item.media,
+                    "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif"
+                )
+                && package.has(entry)
+            {
+                return Ok((entry, None));
+            }
+        }
+        id = item
+            .fallback
+            .ok_or_else(|| damaged("invalid or external EPUB spine item"))?;
+    }
 }
 
 fn read_manifest<'a>(book: &'a Node, opf: &str) -> Result<HashMap<&'a str, Item<'a>>> {
@@ -93,14 +145,17 @@ fn read_manifest<'a>(book: &'a Node, opf: &str) -> Result<HashMap<&'a str, Item<
     let mut paths = PathBudget::default();
     for item in manifest.children(Ns::Opf, "item") {
         let id = item.required(Ns::None, "id")?;
-        let href = item.required(Ns::None, "href")?;
-        let entry = if remote(href) {
-            None
-        } else {
-            Some(paths.resolve(opf, href)?)
+        let entry = match item.attr(Ns::None, "href").filter(|href| !remote(href)) {
+            Some(href) => match paths.resolve(opf, href) {
+                Ok(entry) => Some(entry),
+                Err(DocumentError::Damaged { .. }) => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
         };
-        let media = item.required(Ns::None, "media-type")?;
+        let media = item.attr(Ns::None, "media-type").unwrap_or_default();
         let properties = item.attr(Ns::None, "properties").unwrap_or_default();
+        let fallback = item.attr(Ns::None, "fallback");
         if result
             .insert(
                 id,
@@ -108,6 +163,7 @@ fn read_manifest<'a>(book: &'a Node, opf: &str) -> Result<HashMap<&'a str, Item<
                     entry,
                     media,
                     properties,
+                    fallback,
                 },
             )
             .is_some()
@@ -189,6 +245,7 @@ fn chapter_labels(
     package: &mut Package<'_>,
     manifest: &HashMap<&str, Item<'_>>,
     spine: &Node,
+    unread: &mut UnreadParts,
 ) -> Result<HashMap<String, String>> {
     let mut labels = HashMap::new();
     let mut paths = PathBudget::default();
@@ -199,66 +256,97 @@ fn chapter_labels(
                 .split_ascii_whitespace()
                 .any(|property| property == "nav")
         })
-        .filter_map(|item| item.entry.as_deref())
-        .min()
+        .min_by_key(|item| item.entry.as_deref())
     {
-        let root = package.xml(nav)?;
-        let toc = root.descendants().find(|node| {
-            node.is(Ns::Html, "nav")
-                && (node
-                    .attr(Ns::Epub, "type")
-                    .is_some_and(|types| types.split_ascii_whitespace().any(|kind| kind == "toc"))
-                    || node.attr(Ns::None, "role") == Some("doc-toc"))
-        });
-        if let Some(toc) = toc {
-            for link in toc.descendants().filter(|node| node.is(Ns::Html, "a")) {
-                if let Some(href) = link.attr(Ns::None, "href") {
-                    add_label(
-                        &mut labels,
-                        &mut paths,
-                        nav,
-                        href,
-                        markdown::label(link, 1024),
-                    )?;
-                }
-            }
-        }
+        let nav = nav
+            .entry
+            .as_deref()
+            .filter(|_| nav.media == "application/xhtml+xml")
+            .ok_or_else(|| damaged("invalid EPUB navigation item"));
+        unread.recover(
+            "navigation",
+            nav.and_then(|nav| navigation_labels(package, nav, &mut labels, &mut paths)),
+        )?;
     }
-    let ncx = spine
-        .attr(Ns::None, "toc")
-        .and_then(|id| manifest.get(id))
-        .and_then(|item| item.entry.as_deref())
-        .or_else(|| {
+    let ncx = if let Some(id) = spine.attr(Ns::None, "toc") {
+        unread.recover(
+            "NCX",
             manifest
-                .values()
-                .filter(|item| item.media == "application/x-dtbncx+xml")
-                .filter_map(|item| item.entry.as_deref())
-                .min()
-        });
+                .get(id)
+                .ok_or_else(|| damaged("missing EPUB NCX item")),
+        )?
+    } else {
+        manifest
+            .values()
+            .filter(|item| item.media == "application/x-dtbncx+xml")
+            .min_by_key(|item| item.entry.as_deref())
+    };
     if let Some(ncx) = ncx {
-        let root = package.xml(ncx)?;
-        for point in root
-            .descendants()
-            .filter(|node| node.is(Ns::Ncx, "navPoint"))
-        {
-            let href = point
-                .child(Ns::Ncx, "content")
-                .and_then(|item| item.attr(Ns::None, "src"));
-            let name = point
-                .child(Ns::Ncx, "navLabel")
-                .and_then(|label| label.child(Ns::Ncx, "text"));
-            if let (Some(href), Some(name)) = (href, name) {
-                add_label(
-                    &mut labels,
-                    &mut paths,
-                    ncx,
-                    href,
-                    markdown::label(name, 1024),
-                )?;
-            }
-        }
+        let ncx = ncx
+            .entry
+            .as_deref()
+            .filter(|_| ncx.media == "application/x-dtbncx+xml")
+            .ok_or_else(|| damaged("invalid EPUB NCX item"));
+        unread.recover(
+            "NCX",
+            ncx.and_then(|ncx| ncx_labels(package, ncx, &mut labels, &mut paths)),
+        )?;
     }
     Ok(labels)
+}
+
+fn navigation_labels(
+    package: &mut Package<'_>,
+    nav: &str,
+    labels: &mut HashMap<String, String>,
+    paths: &mut PathBudget,
+) -> Result<()> {
+    let root = package.xml(nav)?;
+    if !root.is(Ns::Html, "html") {
+        return Err(damaged("invalid EPUB navigation part"));
+    }
+    let toc = root.descendants().find(|node| {
+        node.is(Ns::Html, "nav")
+            && (node
+                .attr(Ns::Epub, "type")
+                .is_some_and(|types| types.split_ascii_whitespace().any(|kind| kind == "toc"))
+                || node.attr(Ns::None, "role") == Some("doc-toc"))
+    });
+    if let Some(toc) = toc {
+        for link in toc.descendants().filter(|node| node.is(Ns::Html, "a")) {
+            if let Some(href) = link.attr(Ns::None, "href") {
+                add_label(labels, paths, nav, href, markdown::label(link, 1024))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ncx_labels(
+    package: &mut Package<'_>,
+    ncx: &str,
+    labels: &mut HashMap<String, String>,
+    paths: &mut PathBudget,
+) -> Result<()> {
+    let root = package.xml(ncx)?;
+    if !root.is(Ns::Ncx, "ncx") {
+        return Err(damaged("invalid EPUB NCX part"));
+    }
+    for point in root
+        .descendants()
+        .filter(|node| node.is(Ns::Ncx, "navPoint"))
+    {
+        let href = point
+            .child(Ns::Ncx, "content")
+            .and_then(|item| item.attr(Ns::None, "src"));
+        let name = point
+            .child(Ns::Ncx, "navLabel")
+            .and_then(|label| label.child(Ns::Ncx, "text"));
+        if let (Some(href), Some(name)) = (href, name) {
+            add_label(labels, paths, ncx, href, markdown::label(name, 1024))?;
+        }
+    }
+    Ok(())
 }
 
 fn add_label(

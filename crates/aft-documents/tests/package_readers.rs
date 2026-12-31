@@ -48,13 +48,24 @@ fn office(
     related: &[(&str, &str, &str, bool)],
     extra: &[(&str, &str)],
 ) -> Vec<u8> {
+    office_with_types(format, ns, main, related, extra, "")
+}
+
+fn office_with_types(
+    format: Format,
+    ns: &str,
+    main: &str,
+    related: &[(&str, &str, &str, bool)],
+    extra: &[(&str, &str)],
+    extra_types: &str,
+) -> Vec<u8> {
     let kind = match format {
         Format::Word => "wordprocessingml.document",
         Format::PowerPoint => "presentationml.presentation",
         _ => unreachable!(),
     };
     let content_types = format!(
-        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/content/main.xml" ContentType="application/vnd.openxmlformats-officedocument.{kind}.main+xml"/></Types>"#
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/content/main.xml" ContentType="application/vnd.openxmlformats-officedocument.{kind}.main+xml"/>{extra_types}</Types>"#
     );
     let root = rels(&[
         (
@@ -83,6 +94,22 @@ fn office(
     ];
     entries.extend_from_slice(extra);
     zip(&entries)
+}
+
+fn unread(text: &aft_documents::DocumentText, places: &[&str]) {
+    let mut actual: Vec<_> = text
+        .gaps
+        .iter()
+        .filter(|gap| gap.kind == GapKind::UnreadPart)
+        .map(|gap| {
+            assert_eq!(gap.count, 1);
+            gap.place.as_deref().unwrap()
+        })
+        .collect();
+    actual.sort_unstable();
+    let mut expected = places.to_vec();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
 }
 
 fn word_body(ns: &str, rel: &str, body: &str) -> String {
@@ -513,13 +540,13 @@ fn package_readers_reject_truncation_wrong_sizes_bombs_and_deep_xml() {
             ),
             "truncated ZIP: {format:?}"
         );
-        assert!(
-            matches!(
-                read(format, &simple(format, "<unclosed>"), &limits),
-                Err(DocumentError::Damaged { .. })
-            ),
-            "truncated XML: {format:?}"
-        );
+        let truncated = read(format, &simple(format, "<unclosed>"), &limits);
+        match format {
+            Format::Word => assert!(matches!(truncated, Err(DocumentError::Damaged { .. }))),
+            Format::PowerPoint => unread(&truncated.unwrap(), &["slide 1"]),
+            Format::Epub => unread(&truncated.unwrap(), &["chapter 1"]),
+            _ => unreachable!(),
+        }
         let mut wrong = valid;
         forge_unpacked_lengths(&mut wrong);
         assert!(
@@ -569,18 +596,12 @@ fn package_readers_reject_reference_cycles() {
         SPINE,
         &[],
     );
-    for (format, bytes) in [
-        (Format::Word, word),
-        (Format::PowerPoint, ppt),
-        (Format::Epub, epub),
+    for (format, bytes, place) in [
+        (Format::Word, word, "styles"),
+        (Format::PowerPoint, ppt, "slide 1"),
+        (Format::Epub, epub, "chapter 1"),
     ] {
-        assert!(
-            matches!(
-                read(format, &bytes, &Limits::default()),
-                Err(DocumentError::Damaged { .. })
-            ),
-            "cycle: {format:?}"
-        );
+        unread(&read(format, &bytes, &Limits::default()).unwrap(), &[place]);
     }
 }
 
@@ -597,22 +618,39 @@ fn package_reader_refuses_encryption_external_parts_and_custom_entities() {
         read(Format::Word, &encrypted, &limits),
         Err(DocumentError::Protected)
     );
+    let mut compound = [0; 768];
+    compound[..8].copy_from_slice(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1");
+    assert!(matches!(
+        read(Format::Word, &compound, &limits),
+        Err(DocumentError::Damaged { .. })
+    ));
+    for (offset, name) in [(512, "EncryptedPackage"), (640, "EncryptionInfo")] {
+        for (index, ch) in name.encode_utf16().enumerate() {
+            compound[offset + index * 2..offset + index * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        compound[offset + 64..offset + 66]
+            .copy_from_slice(&((2 * (name.len() + 1)) as u16).to_le_bytes());
+        compound[offset + 66] = 2;
+    }
     assert_eq!(
-        read(Format::Word, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", &limits),
+        read(Format::Word, &compound, &limits),
         Err(DocumentError::Protected)
     );
     let malicious = format!(
         r#"<!DOCTYPE w:document [<!ENTITY other SYSTEM "https://example.invalid/never">]>{}"#,
-        word_body(W, R, "<w:p><w:r><w:t>&other;</w:t></w:r></w:p>")
+        word_body(
+            W,
+            R,
+            "<w:p><w:r><w:t>before '&other;' after &amp; &#160;</w:t></w:r></w:p>"
+        )
     );
-    assert!(matches!(
-        read(
-            Format::Word,
-            &office(Format::Word, R, &malicious, &[], &[]),
-            &limits
-        ),
-        Err(DocumentError::Damaged { .. })
-    ));
+    let text = read(
+        Format::Word,
+        &office(Format::Word, R, &malicious, &[], &[]),
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(text.text, "before '' after & \u{a0}\n");
     let external = office(
         Format::PowerPoint,
         R,
@@ -625,10 +663,10 @@ fn package_reader_refuses_encryption_external_parts_and_custom_entities() {
         )],
         &[],
     );
-    assert!(matches!(
-        read(Format::PowerPoint, &external, &limits),
-        Err(DocumentError::Damaged { .. })
-    ));
+    unread(
+        &read(Format::PowerPoint, &external, &limits).unwrap(),
+        &["slide 1"],
+    );
 }
 
 #[test]
@@ -645,4 +683,139 @@ fn package_readers_mark_output_cut_at_the_line_limit() {
     .unwrap();
     assert_eq!(result.text, "start\n");
     assert_eq!(result.gaps[0].kind, GapKind::TextCut);
+}
+
+#[test]
+fn word_keeps_body_and_names_each_damaged_side_kind_once() {
+    let doc = word_body(
+        W,
+        R,
+        r#"<w:p/><w:p/>
+        <w:p><w:pPr><w:numPr><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>Survives</w:t><w:commentReference w:id="1"/><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/></w:r></w:p>
+        <w:sectPr><w:headerReference r:id="missing"/><w:headerReference r:id="missing"/><w:footerReference r:id="footer"/></w:sectPr>"#,
+    );
+    let footer = format!(
+        r#"<w:ftr xmlns:w="{W}"><w:p><w:r><w:t>Wrong declared type</w:t></w:r></w:p></w:ftr>"#
+    );
+    let bytes = office_with_types(
+        Format::Word,
+        R,
+        &doc,
+        &[
+            ("missing", &format!("{R}/header"), "not-there.xml", false),
+            ("footer", &format!("{R}/footer"), "footer.xml", false),
+            ("comments", &format!("{R}/comments"), "broken.xml", false),
+            (
+                "numbering",
+                &format!("{R}/numbering"),
+                "also-missing.xml",
+                false,
+            ),
+            ("foot-1", &format!("{R}/footnotes"), "foot-1.xml", false),
+            ("foot-2", &format!("{R}/footnotes"), "foot-2.xml", false),
+            ("endnotes", &format!("{R}/endnotes"), "bad-end.xml", false),
+        ],
+        &[
+            ("content/footer.xml", &footer),
+            ("content/broken.xml", "<broken>"),
+            ("content/bad-end.xml", "<endnotes/>"),
+        ],
+        r#"<Override PartName="/content/footer.xml" ContentType="application/unknown"/>"#,
+    );
+    let text = read(Format::Word, &bytes, &Limits::default()).unwrap();
+    assert_eq!(text.text, "Survives\n");
+    unread(
+        &text,
+        &[
+            "comments",
+            "numbering",
+            "header",
+            "footer",
+            "footnotes",
+            "endnotes",
+        ],
+    );
+}
+
+#[test]
+fn powerpoint_keeps_slide_order_despite_a_bad_slide_layout_and_notes() {
+    let slide_three = slide(
+        &format!(
+            "{}{}",
+            shape("Readable", 0, 0, ""),
+            shape("42", 0, 1, r#"<p:ph type="sldNum"/>"#)
+        ),
+        false,
+    );
+    let slide_two = slide(&shape("Wrong format", 0, 0, ""), false);
+    let links = rels(&[
+        (
+            "layout",
+            &format!("{R}/slideLayout"),
+            "bad-layout.xml",
+            false,
+        ),
+        ("notes", &format!("{R}/notesSlide"), "missing.xml", false),
+    ]);
+    let bytes = office_with_types(
+        Format::PowerPoint,
+        R,
+        &presentation(r#"<p:sldId r:id="gone"/><p:sldId r:id="wrong"/><p:sldId r:id="good"/>"#),
+        &[
+            ("gone", &format!("{R}/slide"), "absent.xml", false),
+            ("wrong", &format!("{R}/slide"), "bad-type.xml", false),
+            ("good", &format!("{R}/slide"), "present.xml", false),
+        ],
+        &[
+            ("content/bad-type.xml", &slide_two),
+            ("content/present.xml", &slide_three),
+            ("content/_rels/present.xml.rels", &links),
+            ("content/bad-layout.xml", "<truncated>"),
+        ],
+        r#"<Override PartName="/content/bad-type.xml" ContentType="application/unknown"/>"#,
+    );
+    let text = read(Format::PowerPoint, &bytes, &Limits::default()).unwrap();
+    assert_eq!(text.text, "── slide 3 ──\nReadable\n");
+    unread(&text, &["slide 1", "slide 2", "layout", "speaker notes"]);
+}
+
+#[test]
+fn epub_skips_bad_navigation_and_chapters_and_reads_image_spine_items() {
+    let manifest = format!(
+        r#"{CHAPTER}<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        <item id="second" href="second.xhtml" media-type="application/xhtml+xml"/>
+        <item id="picture" href="picture.jpeg" media-type="image/jpeg"/>
+        <item id="fallback" href="second.jpeg" media-type="image/jpeg" fallback="description"/>
+        <item id="description" href="description.xhtml" media-type="application/xhtml+xml"/>"#
+    );
+    let content = xhtml(
+        r#"<h1>Good</h1><p>Be<span epub:type="pagebreak" title="10">10</span>fore</p>
+        <nav hidden="hidden"><ol><li>Not visible</li></ol></nav><epub:switch><epub:case required-namespace="other">Do not duplicate</epub:case><epub:default>Fallback text</epub:default></epub:switch>"#,
+    );
+    let description = xhtml("<p>A picture of a crater</p>");
+    let bytes = book(
+        &manifest,
+        r#"<spine><itemref idref="one"/><itemref idref="second"/><itemref idref="picture"/><itemref idref="fallback"/></spine>"#,
+        &[
+            ("txt/nav.xhtml", "<broken>"),
+            ("txt/pages/moon rise.xhtml", "<broken>"),
+            ("txt/second.xhtml", &content),
+            ("txt/picture.jpeg", "pretend picture"),
+            ("txt/description.xhtml", &description),
+        ],
+    );
+    let text = read(Format::Epub, &bytes, &Limits::default()).unwrap();
+    assert!(
+        text.text
+            .contains("── Good ──\n# Good\n\nBefore\n\nFallback text"),
+        "{}",
+        text.text
+    );
+    assert!(text.text.contains("── chapter 3 ──"));
+    assert!(text.text.contains("A picture of a crater"));
+    assert!(text
+        .gaps
+        .iter()
+        .any(|gap| gap.kind == GapKind::Picture && gap.place.as_deref() == Some("chapter 3")));
+    unread(&text, &["navigation", "chapter 1"]);
 }

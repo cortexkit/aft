@@ -98,6 +98,8 @@ pub enum GapKind {
     RowsLeftOut,
     /// The text reached its limit here.
     TextCut,
+    /// An optional package part could not be read.
+    UnreadPart,
 }
 
 /// Collects a document's text line by line and keeps the count of its lines.

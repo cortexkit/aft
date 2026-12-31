@@ -1,4 +1,7 @@
+use std::cell::Cell;
 use std::io::{BufRead, Read};
+use std::ops::Deref;
+use std::rc::Rc;
 
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::{BytesStart, Event};
@@ -12,7 +15,27 @@ const MAX_DEPTH: usize = 128;
 const MAX_ATTRIBUTES: usize = 256;
 const MAX_BINDINGS: usize = 256;
 const MAX_TOKEN: usize = 8 << 20;
-const TREE_BUDGET: usize = 96 << 20;
+pub(super) const TREE_BUDGET: usize = 400 << 20;
+
+pub(crate) struct Tree {
+    root: Node,
+    remaining: Rc<Cell<usize>>,
+    cost: usize,
+}
+
+impl Deref for Tree {
+    type Target = Node;
+
+    fn deref(&self) -> &Node {
+        &self.root
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        self.remaining.set(self.remaining.get() + self.cost);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ns {
@@ -20,6 +43,7 @@ pub(crate) enum Ns {
     Other,
     PackageRels,
     ContentTypes,
+    Core,
     Rel,
     Dc,
     Word,
@@ -47,6 +71,9 @@ impl Ns {
         Ok(match binding.as_ref() {
             b"http://schemas.openxmlformats.org/package/2006/relationships" => Self::PackageRels,
             b"http://schemas.openxmlformats.org/package/2006/content-types" => Self::ContentTypes,
+            b"http://schemas.openxmlformats.org/package/2006/metadata/core-properties" => {
+                Self::Core
+            }
             b"http://schemas.openxmlformats.org/officeDocument/2006/relationships"
             | b"http://purl.oclc.org/ooxml/officeDocument/relationships" => Self::Rel,
             b"http://purl.org/dc/elements/1.1/" => Self::Dc,
@@ -152,7 +179,7 @@ fn element(item: &Content) -> Option<&Node> {
     }
 }
 
-pub(super) fn parse(input: impl BufRead) -> Result<Node> {
+pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<Tree> {
     let mut reader = NsReader::from_reader(TokenInput {
         input,
         remaining: MAX_TOKEN,
@@ -160,8 +187,9 @@ pub(super) fn parse(input: impl BufRead) -> Result<Node> {
     let mut buf = Vec::new();
     let mut stack = Vec::new();
     let mut root = None;
-    let mut budget = TREE_BUDGET;
+    let mut budget = remaining.get();
     let mut bindings = 0;
+    let mut doctype = false;
     loop {
         buf.clear();
         reader.get_mut().remaining = MAX_TOKEN;
@@ -214,17 +242,28 @@ pub(super) fn parse(input: impl BufRead) -> Result<Node> {
                     .map_err(|_| damaged("invalid XML character reference"))?
                 {
                     Some(ch) => ch.encode_utf8(&mut numeric),
-                    None => {
-                        resolve_xml_entity(&name).ok_or_else(|| damaged("unknown XML entity"))?
-                    }
+                    None => match resolve_xml_entity(&name) {
+                        Some(value) => value,
+                        // Keep the surrounding text without expanding either
+                        // declarations from the document type definition.
+                        None if doctype => continue,
+                        None => return Err(damaged("unknown XML entity")),
+                    },
                 };
                 add_text(value, &mut stack, &mut budget)?;
             }
             Event::Eof if stack.is_empty() => {
-                return root.ok_or_else(|| damaged("XML has no root element"))
+                let root = root.ok_or_else(|| damaged("XML has no root element"))?;
+                let cost = remaining.replace(budget) - budget;
+                return Ok(Tree {
+                    root,
+                    remaining: Rc::clone(remaining),
+                    cost,
+                });
             }
             Event::Eof => return Err(damaged("incomplete XML")),
-            // A document type declaration is metadata, not a source of entities.
+            Event::DocType(_) if stack.is_empty() && root.is_none() && !doctype => doctype = true,
+            Event::DocType(_) => return Err(damaged("misplaced XML doctype")),
             _ => {}
         }
     }
@@ -238,6 +277,7 @@ fn node(
 ) -> Result<Node> {
     // Bound the uniqueness and namespace lookups before doing either of them.
     let mut bindings = 0;
+    let mut attributes = 0;
     for (index, attr) in start.attributes().with_checks(false).enumerate() {
         if index >= MAX_ATTRIBUTES {
             return Err(xml_limit("XML attributes"));
@@ -249,15 +289,17 @@ fn node(
                 return Err(xml_limit("XML namespace bindings"));
             }
             charge(budget, attr.key.as_ref().len() + attr.value.len())?;
+        } else {
+            attributes += 1;
         }
     }
     let (space, name) = reader.resolver().resolve_element(start.name());
     let name = std::str::from_utf8(name.as_ref()).map_err(|_| damaged("invalid XML name"))?;
-    charge(budget, 4 * std::mem::size_of::<Content>() + name.len())?;
+    charge(budget, 2 * std::mem::size_of::<Content>() + name.len())?;
     let mut node = Node {
         ns: Ns::resolve(space)?,
         name: name.into(),
-        attrs: Vec::new(),
+        attrs: Vec::with_capacity(attributes),
         content: Vec::new(),
         bindings,
     };
@@ -271,7 +313,7 @@ fn node(
             .map_err(|_| damaged("invalid XML attribute name"))?;
         charge(
             budget,
-            4 * std::mem::size_of::<(Ns, String, String)>() + name.len() + attr.value.len(),
+            std::mem::size_of::<(Ns, String, String)>() + name.len() + attr.value.len(),
         )?;
         let value = attr
             .decode_and_unescape_value_with(reader.decoder(), resolve_xml_entity)
@@ -284,7 +326,7 @@ fn node(
 
 fn attach(node: Node, stack: &mut [Node], root: &mut Option<Node>) -> Result<()> {
     if let Some(parent) = stack.last_mut() {
-        parent.content.push(Content::Element(node));
+        push_content(parent, Content::Element(node));
     } else if root.replace(node).is_some() {
         return Err(damaged("XML has more than one root element"));
     }
@@ -297,8 +339,8 @@ fn add_text(value: &str, stack: &mut [Node], budget: &mut usize) -> Result<()> {
             charge(budget, 2 * value.len())?;
             last.push_str(value);
         } else if !value.is_empty() {
-            charge(budget, 4 * std::mem::size_of::<Content>() + 2 * value.len())?;
-            parent.content.push(Content::Text(value.into()));
+            charge(budget, 2 * std::mem::size_of::<Content>() + 2 * value.len())?;
+            push_content(parent, Content::Text(value.into()));
         }
     } else if !value.trim().is_empty() {
         return Err(damaged("XML text outside its root"));
@@ -311,6 +353,15 @@ fn charge(budget: &mut usize, bytes: usize) -> Result<()> {
         .checked_sub(bytes)
         .ok_or_else(|| xml_limit("XML tree"))?;
     Ok(())
+}
+
+fn push_content(node: &mut Node, item: Content) {
+    // Most elements have one child. Reserve that slot rather than Vec's
+    // default four so the tree budget need only cover at most double capacity.
+    if node.content.capacity() == 0 {
+        node.content.reserve_exact(1);
+    }
+    node.content.push(item);
 }
 
 fn xml_limit(what: &str) -> DocumentError {
@@ -348,5 +399,30 @@ impl<R: BufRead> Read for TokenInput<R> {
         buf[..size].copy_from_slice(&ready[..size]);
         self.consume(size);
         Ok(size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_xml_budget_covers_all_live_trees() {
+        let xml = b"<root><child>value</child></root>".as_slice();
+        let remaining = Rc::new(Cell::new(TREE_BUDGET));
+        let first = parse(xml, &remaining).unwrap();
+        let cost = TREE_BUDGET - remaining.get();
+        assert!(cost > 0);
+        drop(first);
+        assert_eq!(remaining.get(), TREE_BUDGET);
+
+        let remaining = Rc::new(Cell::new(cost));
+        let first = parse(xml, &remaining).unwrap();
+        assert!(matches!(
+            parse(xml, &remaining),
+            Err(DocumentError::ReaderEnded { .. })
+        ));
+        drop(first);
+        assert!(parse(xml, &remaining).is_ok());
     }
 }

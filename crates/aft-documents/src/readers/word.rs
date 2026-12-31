@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use self::inline::{Counts, Inline, References};
 use self::numbering::{ListState, Numbering};
 use self::styles::{val, Styles, W};
-use crate::package::{damaged, Line, Node, Ns, Package, Relationships, Result};
-use crate::{DocumentText, Format, Limits, Locator, PartKind, TextBuilder};
+use crate::package::{damaged, Line, Node, Ns, Package, Relationships, Result, Tree, UnreadParts};
+use crate::{DocumentError, DocumentText, Format, Limits, Locator, PartKind, TextBuilder};
 
 const WORD_TYPES: &[&str] = &[
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
@@ -18,7 +18,8 @@ const WORD_TYPES: &[&str] = &[
 
 pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
     let mut package = Package::open(bytes, limits, true)?;
-    let (entry, title) = package.office_main(WORD_TYPES)?;
+    let mut unread = UnreadParts::default();
+    let (entry, title) = package.office_main(WORD_TYPES, &mut unread)?;
     let doc = package.xml(&entry)?;
     if !doc.is(W, "document") {
         return Err(damaged("invalid Word document part"));
@@ -26,21 +27,33 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
     let body = doc
         .child(W, "body")
         .ok_or_else(|| damaged("missing Word document body"))?;
-    let rels = package.relationships(&entry)?;
-    let styles = related(&mut package, &rels, "styles")?
-        .as_ref()
-        .map(Styles::read)
-        .transpose()?
+    let rels = unread
+        .recover("document relationships", package.relationships(&entry))?
         .unwrap_or_default();
-    let numbering = related(&mut package, &rels, "numbering")?
-        .as_ref()
-        .map(Numbering::read)
-        .transpose()?
-        .unwrap_or_default();
-    let comments = related(&mut package, &rels, "comments")?;
-    let footnotes = related(&mut package, &rels, "footnotes")?;
-    let endnotes = related(&mut package, &rels, "endnotes")?;
-    let mut refs = References::new(comments.as_ref(), footnotes.as_ref(), endnotes.as_ref())?;
+    let styles =
+        read_related(&mut package, &rels, &mut unread, "styles", Styles::read)?.unwrap_or_default();
+    let numbering = read_related(
+        &mut package,
+        &rels,
+        &mut unread,
+        "numbering",
+        Numbering::read,
+    )?
+    .unwrap_or_default();
+    let mut related = |kind| {
+        unread
+            .recover(kind, related(&mut package, &rels, kind))
+            .map(Option::flatten)
+    };
+    let comments = related("comments")?;
+    let footnotes = related("footnotes")?;
+    let endnotes = related("endnotes")?;
+    let mut refs = References::new(
+        comments.as_deref(),
+        footnotes.as_deref(),
+        endnotes.as_deref(),
+        &mut unread,
+    )?;
     let mut out = TextBuilder::new(limits.text_bytes);
     let mut counts = Counts::default();
     let mut seen = HashSet::new();
@@ -54,7 +67,15 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
         rels: &rels,
         indices: indices(&doc),
     };
-    Render::new(&options, &main, &mut out, &mut refs, &mut counts).blocks(body)?;
+    Render::new(
+        &options,
+        &main,
+        &mut out,
+        &mut refs,
+        &mut counts,
+        &mut unread,
+    )
+    .blocks(body)?;
 
     for section in body.descendants().filter(|node| node.is(W, "sectPr")) {
         if out.is_full() {
@@ -66,15 +87,28 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
                 "footerReference" if reference.ns == W => ("footer", "ftr", "Footer:"),
                 _ => continue,
             };
-            let entry = rels.entry(reference.required(Ns::Rel, "id")?, kind)?;
+            let entry = reference
+                .required(Ns::Rel, "id")
+                .and_then(|id| rels.entry(id, kind));
+            let Some(entry) = unread.recover(kind, entry)? else {
+                continue;
+            };
             if !seen.insert(entry) {
                 continue;
             }
-            let root = package.xml(entry)?;
-            if !root.is(W, tag) {
-                return Err(damaged("invalid Word header or footer part"));
-            }
-            let rels = package.relationships(entry)?;
+            let root = typed_part(&mut package, entry, kind).and_then(|root| {
+                if root.is(W, tag) {
+                    Ok(root)
+                } else {
+                    Err(damaged("invalid Word header or footer part"))
+                }
+            });
+            let Some(root) = unread.recover(kind, root)? else {
+                continue;
+            };
+            let rels = unread
+                .recover(kind, package.relationships(entry))?
+                .unwrap_or_default();
             let source = Source {
                 entry,
                 rels: &rels,
@@ -82,7 +116,16 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
             };
             out.space();
             out.line(label);
-            Render::new(&options, &source, &mut out, &mut refs, &mut counts).blocks(&root)?;
+            let result = Render::new(
+                &options,
+                &source,
+                &mut out,
+                &mut refs,
+                &mut counts,
+                &mut unread,
+            )
+            .blocks(&root);
+            unread.recover(kind, result)?;
         }
     }
     if !out.is_full() {
@@ -91,11 +134,13 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
             &rels,
             &mut refs,
             &mut counts,
+            &mut unread,
             limits.text_bytes,
             &mut out,
         )?;
     }
     counts.emit(&mut out);
+    unread.emit(&mut out);
     Ok(out.finish(Format::Word, title))
 }
 
@@ -104,6 +149,7 @@ fn render_notes(
     rels: &Relationships,
     refs: &mut References<'_>,
     counts: &mut Counts,
+    unread: &mut UnreadParts,
     limit: usize,
     out: &mut TextBuilder,
 ) -> Result<()> {
@@ -112,18 +158,28 @@ fn render_notes(
         return Ok(());
     }
     out.space();
-    let foot_rels = related_rels(
-        package,
-        rels,
-        "footnotes",
-        notes.iter().any(|note| note.footnote),
-    )?;
-    let end_rels = related_rels(
-        package,
-        rels,
-        "endnotes",
-        notes.iter().any(|note| !note.footnote),
-    )?;
+    let foot_rels = unread
+        .recover(
+            "footnotes",
+            related_rels(
+                package,
+                rels,
+                "footnotes",
+                notes.iter().any(|note| note.footnote),
+            ),
+        )?
+        .unwrap_or_default();
+    let end_rels = unread
+        .recover(
+            "endnotes",
+            related_rels(
+                package,
+                rels,
+                "endnotes",
+                notes.iter().any(|note| !note.footnote),
+            ),
+        )?
+        .unwrap_or_default();
     for (index, note) in notes.into_iter().enumerate() {
         if out.is_full() {
             break;
@@ -131,14 +187,48 @@ fn render_notes(
         let note_rels = if note.footnote { &foot_rels } else { &end_rels };
         let mut line = Line::new(limit);
         line.push(&format!("[^{}]: ", index + 1));
-        Inline::new(note_rels, refs, counts, false, limit).note(note.node, &mut line)?;
-        line.emit(out);
+        let result =
+            Inline::new(note_rels, refs, counts, unread, false, limit).note(note.node, &mut line);
+        if unread
+            .recover(
+                if note.footnote {
+                    "footnotes"
+                } else {
+                    "endnotes"
+                },
+                result,
+            )?
+            .is_some()
+        {
+            line.emit(out);
+        }
     }
     Ok(())
 }
 
-fn related(package: &mut Package<'_>, rels: &Relationships, kind: &str) -> Result<Option<Node>> {
-    rels.one(kind)?.map(|entry| package.xml(entry)).transpose()
+fn read_related<T>(
+    package: &mut Package<'_>,
+    rels: &Relationships,
+    unread: &mut UnreadParts,
+    kind: &str,
+    decode: impl FnOnce(&Node) -> Result<T>,
+) -> Result<Option<T>> {
+    let part =
+        related(package, rels, kind).and_then(|part| part.as_deref().map(decode).transpose());
+    Ok(unread.recover(kind, part)?.flatten())
+}
+
+fn related(package: &mut Package<'_>, rels: &Relationships, kind: &str) -> Result<Option<Tree>> {
+    rels.one(kind)?
+        .map(|entry| typed_part(package, entry, kind))
+        .transpose()
+}
+
+fn typed_part(package: &mut Package<'_>, entry: &str, kind: &str) -> Result<Tree> {
+    package.typed_xml(
+        entry,
+        &format!("application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml"),
+    )
 }
 
 fn related_rels(
@@ -207,12 +297,13 @@ impl<'a, 'notes> Render<'a, 'notes> {
         out: &'a mut TextBuilder,
         refs: &'a mut References<'notes>,
         counts: &'a mut Counts,
+        unread: &'a mut UnreadParts,
     ) -> Self {
         Self {
             options,
             source,
             out,
-            inline: Inline::new(source.rels, refs, counts, true, options.limit),
+            inline: Inline::new(source.rels, refs, counts, unread, true, options.limit),
             lists: ListState::default(),
         }
     }
@@ -229,7 +320,11 @@ impl<'a, 'notes> Render<'a, 'notes> {
                 if let Some(heading) = heading {
                     self.begin(heading);
                 }
-                line.emit(self.out);
+                if line.text().trim().is_empty() && !line.is_cut() {
+                    self.out.space();
+                } else {
+                    line.emit(self.out);
+                }
                 self.text_boxes(child, None)?;
             } else if child.is(W, "tbl") {
                 self.table(child)?;
@@ -280,9 +375,11 @@ impl<'a, 'notes> Render<'a, 'notes> {
             line.push(&"#".repeat(usize::from(heading.level.min(6))));
             line.push(" ");
         }
-        self.options
+        let prefix = self
+            .options
             .numbering
-            .prefix(props, style, &mut self.lists, &mut line)?;
+            .prefix(props, style, &mut self.lists, &mut line);
+        self.inline.unread.recover("numbering", prefix)?;
         line.append(&text);
         Ok((line, heading))
     }
@@ -362,7 +459,9 @@ impl<'a, 'notes> Render<'a, 'notes> {
                 *columns = columns
                     .checked_add(span)
                     .filter(|n| *n <= 16_384)
-                    .ok_or_else(|| damaged("too many Word table columns"))?;
+                    .ok_or_else(|| DocumentError::ReaderEnded {
+                        what: "Word table column limit reached".into(),
+                    })?;
                 for _ in 1..span {
                     pending.line.push("  |");
                 }

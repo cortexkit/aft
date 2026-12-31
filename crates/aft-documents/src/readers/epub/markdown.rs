@@ -74,7 +74,7 @@ impl Render<'_> {
     }
 
     fn block(&mut self, node: &Node) {
-        if self.out.is_full() {
+        if self.out.is_full() || skip(node) {
             return;
         }
         if let Some(level) = heading(node) {
@@ -206,6 +206,19 @@ fn is_block(name: &str) -> bool {
     )
 }
 
+fn skip(node: &Node) -> bool {
+    node.attr(Ns::None, "hidden").is_some()
+        || node.attr(Ns::Epub, "type").is_some_and(|types| {
+            types
+                .split_ascii_whitespace()
+                .any(|kind| matches!(kind, "pagebreak" | "page-list"))
+        })
+        || matches!(
+            node.attr(Ns::None, "role"),
+            Some("doc-pagebreak" | "doc-pagelist")
+        )
+}
+
 fn integer(node: &Node, name: &str) -> Option<i64> {
     node.attr(Ns::None, name)?.parse().ok()
 }
@@ -261,7 +274,14 @@ impl Inline {
     }
 
     fn node(&mut self, node: &Node, pictures: &mut u32) {
-        if node.is(Ns::Svg, "svg") {
+        if skip(node) {
+            return;
+        }
+        if node.is(Ns::Epub, "switch") {
+            if let Some(fallback) = node.child(Ns::Epub, "default") {
+                self.children(fallback, pictures);
+            }
+        } else if node.is(Ns::Svg, "svg") {
             let alt = node
                 .child(Ns::Svg, "title")
                 .or_else(|| node.child(Ns::Svg, "desc"))
